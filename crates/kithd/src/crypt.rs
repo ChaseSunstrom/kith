@@ -2249,6 +2249,9 @@ pub async fn ahead(boots: crate::os::Boots) -> Result<Option<String>, String> {
 /// [`pass`] and [`recovery`] to [`keep`], which alone writes the record.
 type Chosen = (Change, tokio::sync::oneshot::Sender<Result<Option<String>, String>>);
 static CHOSEN: std::sync::OnceLock<tokio::sync::mpsc::Sender<Chosen>> = std::sync::OnceLock::new();
+/// Tests' stand-ins for [`keep`], by the node's name.
+#[cfg(test)]
+static STOOD_IN: std::sync::Mutex<Vec<(String, tokio::sync::mpsc::Sender<Chosen>)>> = std::sync::Mutex::new(Vec::new());
 
 /// How long a seal that [`again`] refused waits before it is tried again.
 const UNSEALED_RETRY: Duration = Duration::from_secs(300);
@@ -2823,7 +2826,19 @@ async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body:
 
 /// Have [`keep`] make a change to this node's (`name`'s) record, and what came of it.
 async fn changed(name: &str, change: Change) -> Result<Option<String>, String> {
-    let here = CHOSEN.get().ok_or(format!("{name}'s state is not encrypted"))?;
+    // (A test stands in for `keep` at a node of its own name, as `keep` is one per process.)
+    #[cfg(test)]
+    let stood_in = STOOD_IN
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(node, _)| node == name)
+        .map(|(_, sender)| sender.clone());
+    #[cfg(not(test))]
+    let stood_in = None;
+    let here = stood_in
+        .or_else(|| CHOSEN.get().cloned())
+        .ok_or(format!("{name}'s state is not encrypted"))?;
     let (done, said) = tokio::sync::oneshot::channel();
     let gone = format!("{name} is stopping");
     here.send((change, done)).await.map_err(|_| gone.clone())?;
@@ -3201,8 +3216,12 @@ pub async fn fido2(
     let asked = fido2_asked(given.keys);
     let what = if asked == Ok(false) { "no fido2" } else { "fido2" };
     // (A task of its own, which ends and says what it did whether or not whoever asked is still
-    // there: a record rewritten, and a wait that failed or timed out, are in the audit log.)
-    let task = tokio::spawn(fido2_done(shared, caller, name, given.keys, asked, what));
+    // there: a record rewritten, a wait that failed or timed out, and a request that was given
+    // up, are in the audit log. The stop is the requester's: set when this future is dropped
+    // (the client went away) or ends, so no touch after that enrols or removes anything.)
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stops = StopKeys(Arc::clone(&stop));
+    let task = tokio::spawn(fido2_done(shared, caller, name, given.keys, asked, what, stop));
     let done = task
         .await
         .unwrap_or_else(|_| Err("enrolling the keys failed".to_string()));
@@ -3212,7 +3231,19 @@ pub async fn fido2(
     }
 }
 
-/// What [`fido2`] does, and the audit entry of how it ended (never a secret).
+/// What a request that was given up (`stop` set by [`fido2`]'s end) is recorded as.
+const CANCELLED: &str = "cancelled: whoever asked went away, and nothing was changed";
+
+/// Ends when `stop` is set.
+async fn stopped(stop: &std::sync::atomic::AtomicBool) {
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// What [`fido2`] does, and the audit entry of how it ended (never a secret). `stop` is set
+/// when whoever asked has gone: the hardware wait ends, a forwarded request is let go of, and
+/// nothing is sent to [`keep`] after it.
 async fn fido2_done(
     shared: Arc<Shared>,
     caller: Caller,
@@ -3220,13 +3251,23 @@ async fn fido2_done(
     keys: u64,
     asked: Result<bool, String>,
     what: &'static str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Value, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cancelled = || stop.load(Relaxed).then_some(CANCELLED.to_string());
     let done = async {
         let add = asked?;
         let cluster = shared.cluster.as_ref();
         let cluster = cluster.ok_or("this node is in no cluster: the key of its state is its own to keep")?;
+        if let Some(why) = cancelled() {
+            return Err(why);
+        }
         if name != cluster.me.name {
-            return at_node(&shared, &caller, &name, "fido2", json!({ "keys": keys })).await;
+            let forwarded = at_node(&shared, &caller, &name, "fido2", json!({ "keys": keys }));
+            return tokio::select! {
+                said = forwarded => said,
+                () = stopped(&stop) => Err(CANCELLED.to_string()),
+            };
         }
         if !add {
             let note = changed(&name, Change::Fido2(None)).await?;
@@ -3235,15 +3276,21 @@ async fn fido2_done(
         // (Before any key is asked for a touch: a node that cannot keep them is not asked.)
         changed(&name, Change::Fido2Ready).await?;
         let busy = Enrolling::take()?;
-        // (Set when this request ends, however: whoever asked has gone, or it took too long.)
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _stops = StopKeys(Arc::clone(&stop));
+        let wait = Arc::clone(&stop);
         let made = tokio::task::spawn_blocking(move || {
             let _busy = busy;
-            enrol_keys(&mut hidraw_finder(), &stop, ENROL_WAIT, &|line| eprintln!("{line}"))
+            enrol_keys(&mut hidraw_finder(), &wait, ENROL_WAIT, &|line| eprintln!("{line}"))
         });
         let made = tokio::time::timeout(ENROL_TOTAL, made).await;
+        if made.is_err() {
+            // (So the hardware wait that outlived the total ends too.)
+            stop.store(true, Relaxed);
+        }
         let made = made.map_err(|_| format!("the keys were not enrolled within {} seconds", ENROL_TOTAL.as_secs()))?;
+        // (Touched after whoever asked went: not kept, whatever the keys gave.)
+        if let Some(why) = cancelled() {
+            return Err(why);
+        }
         let made = made.map_err(|_| "enrolling the keys failed".to_string())??;
         changed(&name, Change::Fido2(Some(made))).await?;
         Ok(json!({ "node": name, "keys": FIDO2_KEYS }))
@@ -4204,6 +4251,65 @@ mod tests {
             }
         }
         assert!(audit.contains("\"no fido2\"") && audit.contains("NodeKey/a"), "{audit}");
+    }
+
+    /// A request that is dropped while the keys are waited for (the client went away) ends the
+    /// wait at the hardware, rewrites no record whatever is touched after, and is one audit
+    /// entry that says it was cancelled.
+    #[tokio::test]
+    async fn key_add_dropped_mid_wait_stops_the_keys_and_is_audited_as_cancelled() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("key-add-cancel", node(&ca, "cancel-me"), &[]).await;
+        // `keep`'s place: it answers that the node is ready, and counts every record it is asked to write.
+        let (chosen, mut asked) = tokio::sync::mpsc::channel::<Chosen>(1);
+        STOOD_IN.lock().unwrap().push(("cancel-me".into(), chosen));
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&written);
+        tokio::spawn(async move {
+            while let Some((change, done)) = asked.recv().await {
+                let said = match change {
+                    Change::Fido2Ready => Ok(None),
+                    _ => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        Err("not asked for".to_string())
+                    }
+                };
+                let _ = done.send(said);
+            }
+        });
+        let given = Json(Fido2Given { keys: 2 });
+        let request = tokio::spawn(fido2(
+            State(shared.clone()),
+            Extension(Caller::Admin),
+            Named("cancel-me".into()),
+            given,
+        ));
+        // Mid-wait: the keys are waited for (one enrolment at a time is held), and nothing has ended.
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if Enrolling::take().is_err() {
+                break;
+            }
+        }
+        assert!(Enrolling::take().is_err(), "the keys were not being waited for");
+        // The client goes: the request's future is dropped.
+        request.abort();
+        let mut audit = String::new();
+        for _ in 0..250 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            audit = serde_json::to_string(&shared.audit.tail(100).unwrap()).unwrap();
+            if audit.contains("NodeKey/cancel-me") && Enrolling::take().is_ok() {
+                break;
+            }
+        }
+        // The wait at the hardware ended (the enrolment is let go of), well before its own limit.
+        assert!(
+            Enrolling::take().is_ok(),
+            "the keys are still waited for after the request went"
+        );
+        assert_eq!(audit.matches("NodeKey/cancel-me").count(), 1, "{audit}");
+        assert!(audit.contains("\"fido2\"") && audit.contains("cancelled"), "{audit}");
+        assert_eq!(written.load(Ordering::SeqCst), 0, "a record was asked to be written");
     }
 
     /// A record that would not fit its room is refused, naming the line that would be cut;

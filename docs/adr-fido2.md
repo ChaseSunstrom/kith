@@ -258,7 +258,12 @@ nothing kept. `remove` takes every fido2 line of the record (`fido2_removed`; a 
 fido2 line, and one whose recovery key was not shown, are refused) and **its answer says the
 state's key was not rotated** (section 8). The verb runs as a task of its own, so its audit
 entry (the verb, the outcome, never a secret) is written when the person's request has gone
-(a CLI that timed out) and when the wait failed, as when it is answered. The asking is said on
+(a CLI that timed out) and when the wait failed, as when it is answered. A request that is
+dropped is **cancelled**, not finished: the handler holds the stop (`StopKeys`), so the wait at
+the hardware ends, a forwarded request is let go of, nothing is sent to `keep` for a touch
+after, and the audit entry says it was cancelled
+(`key_add_dropped_mid_wait_stops_the_keys_and_is_audited_as_cancelled`). A touch that completes
+in the instant before the drop is kept, and audited as done. The asking is said on
 kithd's console, which is its log: a person at a node reads it there, or the CLI prints that
 kithd asks in it. The VM test
 (`ci/vm/fido2.sh`, `crypt::vm_keys` driven from `fido2_test`) runs the verbs' own steps on a disk
