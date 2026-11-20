@@ -468,7 +468,16 @@ pub(crate) fn status(store: &Store, who: &Worker, key: &str, said: Option<&Value
         "NodeKey" if live.metadata.name == who.name => only(
             key,
             &fields,
-            &["sealed", "message", "passphrase", "recoverySeen", "duress", "duressAll"],
+            &[
+                "sealed",
+                "message",
+                "passphrase",
+                "pin",
+                "fido2",
+                "recoverySeen",
+                "duress",
+                "duressAll",
+            ],
         ),
         // What its session does (`activity`), and nothing else of the status.
         "Seat" if live.spec["node"] == who.name => {

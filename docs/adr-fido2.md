@@ -236,9 +236,29 @@ would not fit. T-0956 has a test with a record that has every other line.
 (in `pass`), since it needs the cluster to say who the node is. The key verbs have the
 same route and the same permit, so **on a node with no cluster they are refused the same way**
 over the API. This record does not check whether the tree has a local, owner-only route a verb
-could use instead (unverified). **T-0956 decides:** either the verb has a local route for such
-a node, with the same two-touch flow, or a node in no cluster cannot enrol a key and the verb
-says so in those words; either way it has a test on a node with no cluster.
+could use instead (unverified). **T-0976 decided: the second.** A node in no cluster cannot
+enrol or remove a key, and `kith node key add|remove` says so in `pass`'s words; the test is
+`crypt::tests::key_verb_is_refused_on_a_node_in_no_cluster`.
+
+**As built (T-0976).** `kith node key add NAME` is `POST /v1/lock/NAME/fido2 {"keys": 2}`
+and `remove` is `{"keys": 0}` (any other number is refused); the route is passed on to NAME with
+`passphrase` and `recovery` (`kith_api::passed_on`), and the verb is in `crypt::fido2`. The
+touches happen in that handler's blocking task (`enrol_keys`, with a total of 300 s and 120 s a
+key, the CLI's timeout raised to match), never in `keep`, which stays the record's only
+writer: the secrets go to it as `Zeroizing` values in a `Change`, and `keep` wraps the state's
+key, writes the record copy-first (`fido2_added`: `tried` writes, reads back and runs
+`fido2_proves`, and puts the old record back on any failure) and answers. Only one enrolment
+runs at a time at a node (`Enrolling`). A node that already holds keys is refused before any
+key is asked (`fido2_ready`), as is one the cluster locked or forgot. The same key twice is
+refused by the credential's own `CREDENTIAL_EXCLUDED`, in words that say it is one key, with
+nothing kept. `remove` takes both lines (`fido2_removed`; a lone half and a record
+whose recovery key was not shown are refused) and **its answer says the state's key was not
+rotated** (section 8). Each step is in the audit log, never a secret. The VM test
+(`ci/vm/fido2.sh`, `crypt::vm_keys` driven from `fido2_test`) runs these steps on a disk file with
+four stand-ins: the same key twice is refused, two are enrolled, each opens the state alone
+while the other is lost (not plugged in), a third (never enrolled) opens nothing and the node
+refuses a third key as it holds two, and the removal takes both. "Removed" in that test is the
+other stand-in lost or unplugged; the third is refused because two are already held.
 
 ## 5. kithd's size against the budget
 

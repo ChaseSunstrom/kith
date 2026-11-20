@@ -559,6 +559,12 @@ enum NodeCommand {
         #[arg(long)]
         off: bool,
     },
+    /// FIDO2 security keys that open NAME's encrypted state, typed nowhere: touched at its console
+    /// when it starts (docs/adr-fido2.md)
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
     /// Forget the key of NAME's encrypted state for good: what its disk holds can no longer be read
     Wipe {
         name: String,
@@ -584,6 +590,17 @@ enum NodeCommand {
         #[arg(long)]
         off: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// Enrol two security keys at NAME: it asks for them at its own console in turn, plugged in
+    /// and touched twice each, and its state opens by either from then on. Two different keys:
+    /// the same one twice is refused, and none is kept if either fails
+    Add { name: String },
+    /// Take both keys away from NAME: one alone is not removed. This does not change the key of
+    /// its state: a copy of its disk made before, and a key that was lost, still open it
+    Remove { name: String },
 }
 
 #[derive(Args)]
@@ -1809,6 +1826,42 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     "{name} opens its state with its TPM and that PIN, typed at its console when it starts, or with the cluster's key as before; its TPM alone no longer does. {lockout}. Take it away with --off"
                 ),
                 None => println!("{name} has no PIN: it asks the cluster for the key of its state"),
+            }
+        }
+        Command::Node {
+            command: NodeCommand::Key { command },
+        } => {
+            let Backend::Daemon(kithd) = backend()? else {
+                return fail("keys are held by kithd: leave out --store");
+            };
+            let (name, keys) = match &command {
+                KeyCommand::Add { name } => (name, 2),
+                KeyCommand::Remove { name } => (name, 0),
+            };
+            // (Adding waits for two keys to be plugged in and touched, at the node's own console:
+            // kithd gives up on its own after five minutes, so this waits a little longer.)
+            let kithd = match keys {
+                0 => kithd,
+                _ => Kithd {
+                    timeout: kithd.timeout.max(std::time::Duration::from_secs(340)),
+                    ..kithd
+                },
+            };
+            if keys == 2 {
+                eprintln!(
+                    "{name} asks for the first key at its console: plug it in, and touch it twice; then the second"
+                );
+            }
+            let body = serde_json::json!({ "keys": keys }).to_string();
+            let said: serde_json::Value = request(&kithd, "POST", &format!("/v1/lock/{name}/fido2"), body.as_bytes())?;
+            match command {
+                KeyCommand::Add { .. } => println!(
+                    "{name} opens its state with either of the two keys, touched at its console when it starts and no node answers; the cluster's key, its recovery key and its passphrase open it as before. Take both away with `kith node key remove {name}`"
+                ),
+                KeyCommand::Remove { .. } => println!(
+                    "{name} has no security keys. {}",
+                    said["note"].as_str().unwrap_or_default()
+                ),
             }
         }
         Command::Admin {
