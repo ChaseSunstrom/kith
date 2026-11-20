@@ -2249,13 +2249,10 @@ pub async fn ahead(boots: crate::os::Boots) -> Result<Option<String>, String> {
 /// [`pass`] and [`recovery`] to [`keep`], which alone writes the record.
 type Chosen = (Change, tokio::sync::oneshot::Sender<Result<Option<String>, String>>);
 static CHOSEN: std::sync::OnceLock<tokio::sync::mpsc::Sender<Chosen>> = std::sync::OnceLock::new();
-/// Tests' stand-ins for [`keep`], by the node's name.
-#[cfg(test)]
+/// Tests' stand-ins for [`keep`], by the node's name: empty, and read only by a test build
+/// (Not marked as test-only: the test of `cluster.rs` that lists what each file does reads a
+/// file only down to the first test mark, and this is above the code it reads.)
 static STOOD_IN: std::sync::Mutex<Vec<(String, tokio::sync::mpsc::Sender<Chosen>)>> = std::sync::Mutex::new(Vec::new());
-/// Held by every test that takes or reads the process-wide [`Enrolling`] flag, which tests
-/// run in parallel would otherwise find held by one another.
-#[cfg(test)]
-static ENROLLING_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// How long a seal that [`again`] refused waits before it is tried again.
 const UNSEALED_RETRY: Duration = Duration::from_secs(300);
@@ -2831,15 +2828,15 @@ async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body:
 /// Have [`keep`] make a change to this node's (`name`'s) record, and what came of it.
 async fn changed(name: &str, change: Change) -> Result<Option<String>, String> {
     // (A test stands in for `keep` at a node of its own name, as `keep` is one per process.)
-    #[cfg(test)]
-    let stood_in = STOOD_IN
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(node, _)| node == name)
-        .map(|(_, sender)| sender.clone());
-    #[cfg(not(test))]
-    let stood_in = None;
+    let stood_in = if cfg!(test) {
+        let stood_in = STOOD_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        stood_in
+            .iter()
+            .find(|(node, _)| node == name)
+            .map(|(_, sender)| sender.clone())
+    } else {
+        None
+    };
     let here = stood_in
         .or_else(|| CHOSEN.get().cloned())
         .ok_or(format!("{name}'s state is not encrypted"))?;
@@ -4307,7 +4304,7 @@ mod tests {
     /// entry that says it was cancelled.
     #[tokio::test]
     async fn key_add_dropped_mid_wait_stops_the_keys_and_is_audited_as_cancelled() {
-        let _alone = ENROLLING_TESTS.lock().await;
+        let _alone = super::enrolling_tests::ONE.lock().await;
         let ca = crate::pki::Ca::create().unwrap();
         let shared = shared_with("key-add-cancel", node(&ca, "cancel-me"), &[]).await;
         // `keep`'s place: it answers that the node is ready, and counts every record it is asked to write.
@@ -6325,6 +6322,13 @@ mod key_remove {
 
 /// The same key twice answers CREDENTIAL_EXCLUDED and is refused, with its own words; two
 /// keys are enrolled as one pair or not at all (section 4, items 2 to 4).
+/// The lock of the tests that take or read the process-wide [`Enrolling`] flag, which tests
+/// run in parallel would otherwise find held by one another.
+#[cfg(test)]
+mod enrolling_tests {
+    pub static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+}
+
 #[cfg(test)]
 mod key_dup {
     use super::key_fixture::*;
@@ -6416,7 +6420,7 @@ mod key_dup {
 
     #[test]
     fn key_dup_one_enrolment_runs_at_a_time() {
-        let _alone = ENROLLING_TESTS.blocking_lock();
+        let _alone = super::enrolling_tests::ONE.blocking_lock();
         let first = Enrolling::take().unwrap();
         let second = Enrolling::take();
         assert!(second.err().unwrap().contains("already"), "one at a time");
