@@ -594,12 +594,13 @@ enum NodeCommand {
 
 #[derive(Subcommand)]
 enum KeyCommand {
-    /// Enrol two security keys at NAME: it asks for them at its own console in turn, plugged in
-    /// and touched twice each, and its state opens by either from then on. Two different keys:
-    /// the same one twice is refused, and none is kept if either fails
+    /// Enrol two security keys at NAME: plug them into NAME in turn (kithd there says when, in its
+    /// log: its console), each touched twice, and its state opens by either from then on. Two
+    /// different keys: the same one twice is refused, and none is kept if either fails
     Add { name: String },
-    /// Take both keys away from NAME: one alone is not removed. This does not change the key of
-    /// its state: a copy of its disk made before, and a key that was lost, still open it
+    /// Take both keys away from NAME (it is asked for none or two, never one). This does not
+    /// change the key of its state: a copy of its disk made before, and a key that was lost,
+    /// still open it
     Remove { name: String },
 }
 
@@ -1838,18 +1839,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 KeyCommand::Add { name } => (name, 2),
                 KeyCommand::Remove { name } => (name, 0),
             };
-            // (Adding waits for two keys to be plugged in and touched, at the node's own console:
-            // kithd gives up on its own after five minutes, so this waits a little longer.)
+            // (Adding waits for two keys to be plugged into NAME and touched: kithd gives up on
+            // its own after six minutes (and the node asked forwards for a little longer), so
+            // this waits longer still.)
             let kithd = match keys {
                 0 => kithd,
                 _ => Kithd {
-                    timeout: kithd.timeout.max(std::time::Duration::from_secs(340)),
+                    timeout: kithd.timeout.max(std::time::Duration::from_secs(420)),
                     ..kithd
                 },
             };
             if keys == 2 {
                 eprintln!(
-                    "{name} asks for the first key at its console: plug it in, and touch it twice; then the second"
+                    "{name} asks for the first key in its kithd log (its console): plug it into {name}, and touch it twice; then the second"
                 );
             }
             let body = serde_json::json!({ "keys": keys }).to_string();

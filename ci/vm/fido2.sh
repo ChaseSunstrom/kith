@@ -83,8 +83,10 @@ print(hmac.new(random, bytes(range(32)), hashlib.sha256).hexdigest())' "$1" "$2"
     # Two keys at a node (T-0976, the verbs' own steps on a disk file): after the three above, kithd
     # plugs in seeds 4, 5, 6 and 4 again. The same key twice is refused by its credential and leaves
     # nothing on the disk; 4 and 5 are enrolled and read back; each opens the state alone while the other
-    # is lost (not plugged in); a third (6, never enrolled) is refused, and opens nothing; the removal
-    # takes both, and a key then opens nothing. A key that is "removed" here is one lost or unplugged.
+    # is lost (left out by name); a third (6, never enrolled) is refused, and opens nothing; the removal
+    # takes both lines of the disk file (read before and after) and no other, and the state's key is the
+    # same (the recovery key still opens it). "Lost" here is a key filtered out by its hidraw name, not
+    # unplugged. Not covered here: the route's handler, its permit, the node's keep loop and the CLI (unit tests).
     said_clean 'kithd: fido2-test: keys: the same key twice is refused: .*CREDENTIAL_EXCLUDED' \
         || fail "keys: the same key twice was not refused by its credential (CREDENTIAL_EXCLUDED)"
     said_clean 'kithd: fido2-test: keys: enrolled 2 keys, read back from the disk file: ids ' \
@@ -97,10 +99,8 @@ print(hmac.new(random, bytes(range(32)), hashlib.sha256).hexdigest())' "$1" "$2"
         || fail "keys: a third key was not refused with two held"
     said_clean 'kithd: fido2-test: keys: key 3, never enrolled, opens nothing' \
         || fail "keys: a key that was never enrolled opened the state"
-    said_clean 'kithd: fido2-test: keys: both keys removed, 0 lines left, read back from the disk file' \
-        || fail "keys: the removal did not take both lines"
-    said_clean 'kithd: fido2-test: keys: key 1 opens nothing after the removal' \
-        || fail "keys: a removed key still opened the state"
+    said_clean 'kithd: fido2-test: keys: both keys removed: 2 lines on the disk file before, 0 after, every other line as it was and the state.s key unchanged' \
+        || fail "keys: the removal did not take both lines, or changed another"
     # No secret in the log: the two enrolled ids are shown (they are not secret), never an hmac-secret.
     ! grep -aq -- 'keys: .*secret' "$work/clean" || fail "keys: a line of the key steps names a secret"
     echo "vm.sh: ok: the client, through uhid and hidraw, got the hmac-secret each seed says it must be (key 1 ${secret1%"${secret1#????????}"}..., key 2 ${secret2%"${secret2#????????}"}...), the two differ, a withheld touch timed out where a given one was answered, and two keys were enrolled, each opened the state alone, a third was refused and the removal took both"

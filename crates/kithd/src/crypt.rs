@@ -645,7 +645,8 @@ impl Record {
         Ok(with)
     }
 
-    /// This record without its fido2 keys, both: one alone is not removed. Refused until the
+    /// This record without its fido2 keys, all of them (the verb asks for none or two: a record
+    /// that holds one line, as a cut write or an older node leaves, gives it up whole). Refused until the
     /// recovery key was shown, so the record is never left with only a lost key's way in.
     fn without_fido2(&self) -> Result<Record, String> {
         if self.fido2.is_empty() {
@@ -998,9 +999,11 @@ type Enrolled = (Vec<u8>, [u8; 32], zeroize::Zeroizing<[u8; 32]>);
 /// keys' own touch wait is [`crate::fido2::frame`]'s).
 const ENROL_WAIT: Duration = Duration::from_secs(120);
 
-/// How long one request to enrol may take all told (two keys plugged in and each touched
-/// twice); then the keys are let go of and nothing is enrolled.
-const ENROL_TOTAL: Duration = Duration::from_secs(300);
+/// How long one request to enrol may take all told: two keys each waited for as long as
+/// [`ENROL_WAIT`] and, beyond that, 120 s for the four touches; then the keys are let go of and
+/// nothing is enrolled. (The forwarding node and the CLI wait longer than this: see `at_node`
+/// and `kith node key add`.)
+const ENROL_TOTAL: Duration = Duration::from_secs(2 * ENROL_WAIT.as_secs() + 120);
 
 /// Whose enrolment is on: one at a time, as two would fight for the keys that are plugged in.
 static ENROLLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1803,8 +1806,11 @@ fn fido2_removed(record: &Record, config: &Path) -> Result<Record, String> {
 /// steps, through the kernel's uhid and hidraw and the client's real device, on a disk file at
 /// `disk` and not a disk. `nodes` are the hidraw names of four stand-ins: seed 4, seed 5,
 /// seed 6, and seed 4 again (the same key plugged in twice). The same key twice is refused;
-/// two keys are enrolled and read back; either opens the state while the other is lost (not
-/// plugged in); a third is refused, as a key that was never enrolled; both are removed. Each step is said
+/// two keys are enrolled and read back; either opens the state while the other is lost (left
+/// out of what the finder returns, by its name: it stays plugged in); a third is refused, as a
+/// key that was never enrolled; both lines are removed from the disk file and no other, which is
+/// read before and after. Not covered: the route's handler, its permit, the node's `keep` loop
+/// and the CLI (their unit tests are). Each step is said
 /// (`kithd: fido2-test: keys: ...`), never a secret; the first thing that is not as it must be is
 /// the error.
 #[cfg(feature = "fido2-test")]
@@ -1877,7 +1883,9 @@ pub(crate) fn vm_keys(nodes: &[String; 4], disk: &Path) -> Result<(), String> {
     for (n, key, other) in [(1, a, 2), (2, b, 1)] {
         match opens(&held.fido2, &[key]) {
             Some(Typed::Opens(opened, By::Key)) if opened[..] == state[..] => {
-                say(&format!("key {n} opens the state, key {other} lost (not plugged in)"));
+                say(&format!(
+                    "key {n} opens the state, key {other} lost (left out of what is found, by its name)"
+                ));
             }
             _ => return Err(format!("key {n} did not open the state with key {other} lost")),
         }
@@ -1890,15 +1898,40 @@ pub(crate) fn vm_keys(nodes: &[String; 4], disk: &Path) -> Result<(), String> {
         Some(Typed::Wrong) => say("key 3, never enrolled, opens nothing"),
         _ => return Err("a key that was never enrolled opened the state, or was not asked".into()),
     }
-    let none = fido2_removed(&held, disk)?;
-    say(&format!(
-        "both keys removed, {} lines left, read back from the disk file",
-        none.fido2.len()
-    ));
-    if !matches!(opens(&none.fido2, &[a]), Some(Typed::Wrong)) {
-        return Err("key 1 opened the state after both were removed".into());
+    // (The disk file is read here, as a restart would: what is on it before, and after.)
+    let before = Record::read(disk)?.ok_or("the disk file holds no record before the removal")?;
+    if before.fido2.len() != FIDO2_KEYS {
+        return Err(format!(
+            "{} fido2 lines on the disk file before the removal",
+            before.fido2.len()
+        ));
     }
-    say("key 1 opens nothing after the removal");
+    fido2_removed(&held, disk)?;
+    let after = Record::read(disk)?.ok_or("the disk file holds no record after the removal")?;
+    if !after.fido2.is_empty() {
+        return Err(format!(
+            "{} fido2 lines are still on the disk file after the removal",
+            after.fido2.len()
+        ));
+    }
+    // Every other line is as it was, so the state's key is the same (it is not rotated): the
+    // recovery key still opens it.
+    if after
+        != (Record {
+            fido2: Vec::new(),
+            ..before
+        })
+    {
+        return Err("the removal changed a line that is not a fido2 line".into());
+    }
+    if unwrap(&recovery, &after.recovery).as_deref() != Some(&state[..]) {
+        return Err("the recovery key no longer opens the state after the removal".into());
+    }
+    say(&format!(
+        "both keys removed: {} lines on the disk file before, {} after, every other line as it was and the state's key unchanged",
+        held.fido2.len(),
+        after.fido2.len()
+    ));
     let _ = std::fs::remove_file(disk);
     Ok(())
 }
@@ -3149,7 +3182,7 @@ pub struct Fido2Given {
 }
 
 /// `POST /v1/lock/NAME/fido2 {keys}` (`kith node key add` and `remove`): with 2, NAME
-/// enrols two security keys in turn at its own console, two touches each, and its state opens
+/// enrols two security keys in turn (it asks on kithd's console, its log), two touches each, and its state opens
 /// by either from then on; with 0, both are removed (docs/adr-fido2.md section 4). For who
 /// may apply NodeKeys, by `pass`'s route and permit: NAME answers it alone (another node asks
 /// it as itself, having checked the caller), a node in no cluster refuses it as `pass` does,
@@ -3167,12 +3200,33 @@ pub async fn fido2(
     }
     let asked = fido2_asked(given.keys);
     let what = if asked == Ok(false) { "no fido2" } else { "fido2" };
+    // (A task of its own, which ends and says what it did whether or not whoever asked is still
+    // there: a record rewritten, and a wait that failed or timed out, are in the audit log.)
+    let task = tokio::spawn(fido2_done(shared, caller, name, given.keys, asked, what));
+    let done = task
+        .await
+        .unwrap_or_else(|_| Err("enrolling the keys failed".to_string()));
+    match done {
+        Ok(said) => Json(said).into_response(),
+        Err(why) => refuse(StatusCode::CONFLICT, why).into_response(),
+    }
+}
+
+/// What [`fido2`] does, and the audit entry of how it ended (never a secret).
+async fn fido2_done(
+    shared: Arc<Shared>,
+    caller: Caller,
+    name: String,
+    keys: u64,
+    asked: Result<bool, String>,
+    what: &'static str,
+) -> Result<Value, String> {
     let done = async {
         let add = asked?;
         let cluster = shared.cluster.as_ref();
         let cluster = cluster.ok_or("this node is in no cluster: the key of its state is its own to keep")?;
         if name != cluster.me.name {
-            return at_node(&shared, &caller, &name, "fido2", json!({ "keys": given.keys })).await;
+            return at_node(&shared, &caller, &name, "fido2", json!({ "keys": keys })).await;
         }
         if !add {
             let note = changed(&name, Change::Fido2(None)).await?;
@@ -3199,10 +3253,7 @@ pub async fn fido2(
     shared
         .audit
         .record(&caller, what, vec![format!("NodeKey/{name}")], said);
-    match done {
-        Ok(said) => Json(said).into_response(),
-        Err(why) => refuse(StatusCode::CONFLICT, why).into_response(),
-    }
+    done
 }
 
 #[derive(serde::Deserialize)]
@@ -4122,6 +4173,37 @@ mod tests {
             status == StatusCode::CONFLICT && said.contains("not encrypted"),
             "{said}"
         );
+    }
+
+    /// The enrolment runs on its own task, so the audit entry is written when the person's
+    /// request is gone (a CLI that timed out, a dropped connection) as when it is answered: a
+    /// verb that changed or tried to change a node's keys is never unrecorded.
+    #[tokio::test]
+    async fn key_verb_is_audited_when_the_request_is_dropped() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("key-verb-drop", node(&ca, "a"), &[]).await;
+        let given = Json(Fido2Given { keys: 0 });
+        let asked = fido2(
+            State(shared.clone()),
+            Extension(Caller::Admin),
+            Named("a".into()),
+            given,
+        );
+        // Polled once, then dropped, as a caller that went away.
+        tokio::select! {
+            biased;
+            said = asked => panic!("answered before the task could run: {}", said.status()),
+            () = std::future::ready(()) => {}
+        }
+        let mut audit = String::new();
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            audit = serde_json::to_string(&shared.audit.tail(100).unwrap()).unwrap();
+            if audit.contains("NodeKey/a") {
+                break;
+            }
+        }
+        assert!(audit.contains("\"no fido2\"") && audit.contains("NodeKey/a"), "{audit}");
     }
 
     /// A record that would not fit its room is refused, naming the line that would be cut;
@@ -5983,8 +6065,9 @@ mod key_fixture {
     pub const WAIT: Duration = Duration::from_millis(300);
 }
 
-/// `remove` takes both lines of a key and no other, and one alone is not asked for (section 4,
-/// item 6); the state's key is not rotated, and the answer says so (section 8).
+/// `remove` takes every fido2 line of the record and no other; the verb asks for none or two,
+/// never one (section 4, item 6), and a record that holds a lone line gives it up whole; the
+/// state's key is not rotated, and the answer says so (section 8).
 #[cfg(test)]
 mod key_remove {
     use super::key_fixture::*;
@@ -6014,7 +6097,7 @@ mod key_remove {
     }
 
     #[test]
-    fn key_remove_of_one_key_alone_is_refused() {
+    fn key_remove_asked_for_one_key_is_refused_and_a_lone_line_goes_whole() {
         // The verb's body says how many keys: 2 enrol, 0 remove, and nothing between or above.
         assert_eq!(fido2_asked(2), Ok(true));
         assert_eq!(fido2_asked(0), Ok(false));
