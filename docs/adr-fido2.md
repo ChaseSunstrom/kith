@@ -261,9 +261,12 @@ entry (the verb, the outcome, never a secret) is written when the person's reque
 (a CLI that timed out) and when the wait failed, as when it is answered. A request that is
 dropped is **cancelled**, not finished: the handler holds the stop (`StopKeys`), so the wait at
 the hardware ends, a forwarded request is let go of, nothing is sent to `keep` for a touch
-after, and the audit entry says it was cancelled
-(`key_add_dropped_mid_wait_stops_the_keys_and_is_audited_as_cancelled`). A touch that completes
-in the instant before the drop is kept, and audited as done. The asking is said on
+after the check of the stop that comes before the send, and the audit entry says it was
+cancelled (`key_add_dropped_mid_wait_stops_the_keys_and_is_audited_as_cancelled`). A drop
+between that check and the send still rewrites the record, and is audited as done. A request
+forwarded to another node was sent already: the local entry says "cancelled here: node X may
+have applied it, see its audit log", never that nothing was changed
+(`key_add_forwarded_then_dropped_says_the_node_may_have_applied_it`). The asking is said on
 kithd's console, which is its log: a person at a node reads it there, or the CLI prints that
 kithd asks in it. The VM test
 (`ci/vm/fido2.sh`, `crypt::vm_keys` driven from `fido2_test`) runs the verbs' own steps on a disk

@@ -2252,6 +2252,10 @@ static CHOSEN: std::sync::OnceLock<tokio::sync::mpsc::Sender<Chosen>> = std::syn
 /// Tests' stand-ins for [`keep`], by the node's name.
 #[cfg(test)]
 static STOOD_IN: std::sync::Mutex<Vec<(String, tokio::sync::mpsc::Sender<Chosen>)>> = std::sync::Mutex::new(Vec::new());
+/// Held by every test that takes or reads the process-wide [`Enrolling`] flag, which tests
+/// run in parallel would otherwise find held by one another.
+#[cfg(test)]
+static ENROLLING_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// How long a seal that [`again`] refused waits before it is tried again.
 const UNSEALED_RETRY: Duration = Duration::from_secs(300);
@@ -3243,7 +3247,8 @@ async fn stopped(stop: &std::sync::atomic::AtomicBool) {
 
 /// What [`fido2`] does, and the audit entry of how it ended (never a secret). `stop` is set
 /// when whoever asked has gone: the hardware wait ends, a forwarded request is let go of, and
-/// nothing is sent to [`keep`] after it.
+/// nothing is sent to [`keep`] after the check of `stop` that comes before it (a drop between
+/// that check and the send still rewrites the record, and is audited as done).
 async fn fido2_done(
     shared: Arc<Shared>,
     caller: Caller,
@@ -3266,7 +3271,10 @@ async fn fido2_done(
             let forwarded = at_node(&shared, &caller, &name, "fido2", json!({ "keys": keys }));
             return tokio::select! {
                 said = forwarded => said,
-                () = stopped(&stop) => Err(CANCELLED.to_string()),
+                // (Sent already: the node may have applied it, so this does not say nothing changed.)
+                () = stopped(&stop) => Err(format!(
+                    "cancelled here: node {name} may have applied it, see its audit log"
+                )),
             };
         }
         if !add {
@@ -4253,11 +4261,53 @@ mod tests {
         assert!(audit.contains("\"no fido2\"") && audit.contains("NodeKey/a"), "{audit}");
     }
 
+    /// A forwarded request that is dropped is let go of, and the audit entry does not say that
+    /// nothing was changed: the node it was sent to may have applied it.
+    #[tokio::test]
+    async fn key_add_forwarded_then_dropped_says_the_node_may_have_applied_it() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let (a, x) = (node(&ca, "a"), node(&ca, "x"));
+        // A node that accepts the connection and never answers.
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = at(
+            "x",
+            &tcp.local_addr().unwrap().to_string(),
+            Some(crate::pki::print_of(&x.cert).unwrap()),
+        );
+        let shared = shared_with("key-fwd-cancel", a, &[there]).await;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked = fido2_done(
+            shared.clone(),
+            Caller::Admin,
+            "x".into(),
+            2,
+            Ok(true),
+            "fido2",
+            Arc::clone(&stop),
+        );
+        let request = tokio::spawn(asked);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!request.is_finished(), "the forwarded request ended by itself");
+        stop.store(true, Ordering::SeqCst);
+        let said = request.await.unwrap().unwrap_err();
+        assert!(
+            said.contains("may have applied it") && said.contains("node x"),
+            "{said}"
+        );
+        let audit = serde_json::to_string(&shared.audit.tail(100).unwrap()).unwrap();
+        assert!(
+            audit.contains("may have applied it") && !audit.contains("nothing was changed"),
+            "{audit}"
+        );
+        drop(tcp);
+    }
+
     /// A request that is dropped while the keys are waited for (the client went away) ends the
     /// wait at the hardware, rewrites no record whatever is touched after, and is one audit
     /// entry that says it was cancelled.
     #[tokio::test]
     async fn key_add_dropped_mid_wait_stops_the_keys_and_is_audited_as_cancelled() {
+        let _alone = ENROLLING_TESTS.lock().await;
         let ca = crate::pki::Ca::create().unwrap();
         let shared = shared_with("key-add-cancel", node(&ca, "cancel-me"), &[]).await;
         // `keep`'s place: it answers that the node is ready, and counts every record it is asked to write.
@@ -6366,6 +6416,7 @@ mod key_dup {
 
     #[test]
     fn key_dup_one_enrolment_runs_at_a_time() {
+        let _alone = ENROLLING_TESTS.blocking_lock();
         let first = Enrolling::take().unwrap();
         let second = Enrolling::take();
         assert!(second.err().unwrap().contains("already"), "one at a time");
