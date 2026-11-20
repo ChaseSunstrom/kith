@@ -50,6 +50,7 @@ mod keeper;
 mod kube;
 mod kubeproto;
 mod levels;
+mod mdns;
 mod members;
 mod mesh;
 mod metrics;
@@ -207,6 +208,10 @@ struct Args {
     /// Serve HTTPS (port 443, and 80) for Services with `expose`; for edge nodes
     #[arg(long, env = "KITH_INGRESS", requires = "mesh")]
     ingress: bool,
+    /// Answer mDNS queries on the LAN (UDP 5353) for NAME.kith.local, for each Service with `lan`, with
+    /// this node's address on the interface the query came in on (off by default)
+    #[arg(long, env = "KITH_MDNS", requires = "ingress")]
+    mdns: bool,
     /// Get the certificates for exposed hosts from this ACME directory (Let's Encrypt
     /// if none is named); giving this agrees to that authority's terms. On control nodes:
     /// one that serves ingress orders for itself, and the leader for the workers that do
@@ -1293,10 +1298,20 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         };
         let ingress = async {
             // (A control node with --acme alone orders for the workers that serve ingress.)
-            if args.ingress || args.acme.is_some() {
-                let strays = args.ingress.then_some(strays);
-                ingress::run(shared.clone(), args.acme.clone(), strays, stopping.clone()).await;
-            }
+            // (And the node that holds the CA: it makes the certificates of the LAN names, T-1213.)
+            let holds_ca = shared.cluster.as_ref().is_some_and(|cluster| cluster.ca.is_some());
+            let ingress = async {
+                if args.ingress || args.acme.is_some() || holds_ca {
+                    let strays = args.ingress.then_some(strays);
+                    ingress::run(shared.clone(), args.acme.clone(), strays, stopping.clone()).await;
+                }
+            };
+            let lan = async {
+                if args.mdns {
+                    mdns::run(shared.clone(), stopping.clone()).await;
+                }
+            };
+            tokio::join!(ingress, lan);
         };
         let shares = share::run(shared.clone(), state.clone(), stopping.clone());
         let blobs = blobs::run(shared.clone(), stopping.clone());
@@ -1516,6 +1531,21 @@ mod tests {
         ]);
         let ports: Vec<u16> = said.iter().map(|(port, _)| *port).collect();
         assert_eq!(ports, [8443, 5353, 51999, 51998, 80, 443]);
+    }
+
+    /// mDNS for LAN names is off unless `--mdns` is given, and it needs `--ingress`.
+    #[test]
+    fn mdns_flag_is_off_by_default_and_needs_ingress() {
+        use clap::Parser;
+        let parse = |args: &[&str]| super::Args::try_parse_from(["kithd"].into_iter().chain(args.iter().copied()));
+        assert!(!parse(&["--mesh", "--ingress"]).unwrap().mdns);
+        assert!(!parse(&[]).unwrap().mdns);
+        assert!(parse(&["--mesh", "--ingress", "--mdns"]).unwrap().mdns);
+        let alone = parse(&["--mesh", "--mdns"])
+            .err()
+            .expect("--mdns needs --ingress")
+            .to_string();
+        assert!(alone.contains("--ingress"), "{alone}");
     }
 
     /// `--people` needs `--mesh`; its endpoint is a name or an address, with a port; and a kithd

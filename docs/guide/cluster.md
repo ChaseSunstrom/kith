@@ -413,6 +413,37 @@ and drops what a client claims about its origin (`Forwarded`, other `X-Forwarded
 `X-Real-IP`, headers with `_`). Ambiguous framing gets 400; a head is at most 100 headers, ~64
 KiB, 30 seconds. WebSocket is the only upgrade; no HTTP/2, and no `proxyProtocol`.
 
+### A name on the LAN: `NAME.kith.local`
+
+A Service can be reached on the LAN by a name of the house, with no public DNS and no ACME. Give it
+`lan` and start the ingress nodes with `--mdns` (as well as `--ingress`; off unless given):
+
+```yaml
+apiVersion: kith.dev/v1
+kind: Service
+metadata: { name: web }
+spec:
+  selector: { app: web }
+  ports: [{ port: 80 }]
+  lan: {}                # web.kith.local; `lan: { name: wiki }` for wiki.kith.local
+```
+
+- **The name** is one DNS label (letters, digits and `-`, at most 63): `lan.name`, else the Service's
+  own name (a `.` in it becomes `-`). Two Services with one name: the one made first has it, and an
+  Apply of a second is refused. `lan` does not go with `headless` or with `expose` on the same host
+  name, and no `expose.host` may end in `.kith.local`.
+- **The answer.** With `--mdns` a node answers an mDNS query (RFC 6762, UDP 5353) for the name with
+  its own IPv4 address on the interface the query came in on, TTL 120; it serves 443 for it as it does
+  for an `expose`d host. Only IPv4 `A`; no DNS-SD; no unicast replies. A router that does not pass
+  multicast, or a client with no mDNS, does not see it: give the name in the client's hosts file.
+- **The certificate** is made by the cluster's LAN CA, a root of its own that may vouch for
+  `.kith.local` and nothing else (a name constraint in the certificate itself). Its certificate is in the
+  Secret `kith-system/lan-ca` (`ca.crt`) once a Service has `lan`; put it in a client's trust store (or
+  `curl --cacert`) and only the LAN names are trusted by it: `kith get secret lan-ca -n kith-system -o
+  yaml`. The node CA is not handed out for this. Leaves last 90 days and are made again in the last
+  third; they are the Secret `tls-NAME.kith.local` beside the Service, made by the node that holds the
+  CA key, not ordered from ACME.
+
 ### One address for the house
 
 A router can name one address for the whole cluster (as its DHCP server's DNS server, option 6,

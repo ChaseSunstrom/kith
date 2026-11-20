@@ -26,6 +26,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod lan;
+
 /// The name every node certificate is valid for.
 const ANY_NODE: &str = "kith";
 /// What a node's own name is filed under in its certificate.
@@ -112,13 +114,19 @@ fn ca_params() -> CertificateParams {
 pub struct Ca {
     key: KeyPair,
     pub cert: String,
+    /// The root for `NAME.kith.local` (T-1213), held with the key and nothing else.
+    pub lan: lan::Lan,
 }
 
 impl Ca {
     pub fn create() -> Fallible<Ca> {
         let key = tls("making the CA key", KeyPair::generate())?;
         let cert = tls("making the CA certificate", ca_params().self_signed(&key))?.pem();
-        Ok(Ca { key, cert })
+        Ok(Ca {
+            key,
+            cert,
+            lan: lan::Lan::create()?,
+        })
     }
 
     /// A key pair and certificate for the node `name`, as (certificate, key).
@@ -262,10 +270,25 @@ pub fn load(dir: &Path) -> Fallible<Option<(Identity, Option<Ca>)>> {
         true => Some(Ca {
             key: tls("reading the CA key", KeyPair::from_pem(&read("ca.key")?))?,
             cert: identity.ca.clone(),
+            lan: match dir.join("lan.crt").exists() {
+                true => lan::Lan::read(&read("lan.key")?, read("lan.crt")?)?,
+                // A CA node from before the LAN CA: made now, kept for the next start.
+                false => {
+                    let lan = lan::Lan::create()?;
+                    save_lan(dir, &lan)?;
+                    lan
+                }
+            },
         }),
         false => None,
     };
     Ok(Some((identity, ca)))
+}
+
+/// The LAN root into `dir`: its certificate last, as `load` takes its presence to mean the key is there.
+fn save_lan(dir: &Path, lan: &lan::Lan) -> Fallible<()> {
+    write_private(&dir.join("lan.key"), &lan.key_pem())?;
+    write_private(&dir.join("lan.crt"), &lan.cert)
 }
 
 pub fn save(dir: &Path, identity: &Identity, ca: Option<&Ca>) -> Fallible<()> {
@@ -273,6 +296,7 @@ pub fn save(dir: &Path, identity: &Identity, ca: Option<&Ca>) -> Fallible<()> {
     tls(&format!("creating {}", dir.display()), made)?;
     if let Some(ca) = ca {
         write_private(&dir.join("ca.key"), &ca.key.serialize_pem())?;
+        save_lan(dir, &ca.lan)?;
     }
     write_private(&dir.join("node.key"), &identity.key)?;
     write_private(&dir.join("ca.crt"), &identity.ca)?;

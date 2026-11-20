@@ -35,7 +35,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use kith_api::Resource;
-use kith_api::kinds::{NamespaceSpec, Protocol, SecretSpec, ServiceSpec};
+use kith_api::kinds::{LAN_SUFFIX, NamespaceSpec, Protocol, SecretSpec, ServiceSpec};
 use kith_api::store::{Store, now};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -56,6 +56,9 @@ pub(crate) const ACCOUNT: &str = "Secret/kith-system/acme-account";
 /// The ConfigMap (namespace and name) with the account's thumbprint, which a challenge is
 /// answered with: what a worker that serves ingress has of the account.
 pub(crate) const THUMBPRINT: &str = "kith-system/acme";
+/// Where the CA-holding node keeps the LAN root's certificate (`ca.crt`: public, for a client
+/// to trust) once a Service has a LAN name.
+pub(crate) const LAN_CA: &str = "Secret/kith-system/lan-ca";
 /// A host is asked a certificate for once in this many seconds at most, so that a setup
 /// that cannot work does not use up what the authority allows.
 const BETWEEN_ORDERS: u64 = 3600;
@@ -214,7 +217,7 @@ fn exposed_in(store: &Store, prefix: Ipv6Addr, view: bool) -> (BTreeMap<String, 
         let unreported = |service: &Resource| service.status.as_ref().is_none_or(|status| status["address"].is_null());
         services.retain(|service| !unreported(service) || host(service).is_none_or(|claimed| claims[&claimed] < 2));
     }
-    for service in services {
+    for service in services.iter().copied() {
         let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
             continue;
         };
@@ -297,7 +300,96 @@ fn exposed_in(store: &Store, prefix: Ipv6Addr, view: bool) -> (BTreeMap<String, 
             },
         );
     }
+    lan_hosts(&services, prefix, &mut hosts, &mut refused);
     (hosts, refused)
+}
+
+/// The LAN names (T-1213) of the Services that opted in (`spec.lan`), added to `hosts`: each is
+/// `NAME.kith.local`, to its Service's address and first TCP port, with no paths or headers. A
+/// name another Service has already (`services` is in age order: the older keeps it) is refused,
+/// as is a Service whose own name is no LAN name and which says none. A name under `kith.local`
+/// is never an `expose.host` (refused there), so no host is both.
+fn lan_hosts(
+    services: &[&Resource],
+    prefix: Ipv6Addr,
+    hosts: &mut BTreeMap<String, Exposed>,
+    refused: &mut BTreeMap<String, String>,
+) {
+    for service in services {
+        let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
+            continue;
+        };
+        let port = spec.ports.iter().find(|port| port.protocol != Some(Protocol::Udp));
+        let (Some(name), Some(port)) = (spec.lan_name(&service.metadata.name), port) else {
+            continue;
+        };
+        let key = service.key();
+        let host = format!("{name}{LAN_SUFFIX}");
+        let why = if crate::services::headless(service) {
+            Some("a headless Service has no address to answer on the LAN with".to_string())
+        } else if !kith_api::kinds::lan_label(&name) {
+            Some(format!("`{name}` is not a LAN name (one DNS label): give `lan.name`"))
+        } else if hosts.contains_key(&host) {
+            // (Not whose: a namespace learns nothing of another's by it.)
+            Some(format!("the LAN name {host} is already taken by another Service"))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            refused.entry(key).or_insert(why);
+            continue;
+        }
+        let namespace = key.split('/').nth(1).unwrap_or_default().to_string();
+        let address = kith_mesh::service_address(prefix, &namespace, &service.metadata.name);
+        let exposed = Exposed {
+            namespace,
+            service: key,
+            to: SocketAddr::new(address.into(), port.port),
+            proxy: false,
+            routes: Vec::new(),
+            headers: Vec::new(),
+        };
+        hosts.insert(host, exposed);
+    }
+}
+
+/// Refuse an Apply of a Service whose LAN name (`spec.lan`) another Service has, stored or in the
+/// same Apply, or that is no one DNS label (the name a Service's own name gives is not checked
+/// with its spec, which does not know it). (Not whose: a namespace learns nothing of another's
+/// by it.)
+pub fn lan_admitted(store: &Store, resources: &[Resource]) -> Result<(), String> {
+    let batch: Vec<&Resource> = resources.iter().filter(|resource| resource.kind == "Service").collect();
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let named = |service: &Resource| {
+        let spec = serde_json::from_value::<ServiceSpec>(service.spec.clone()).ok()?;
+        spec.lan_name(&service.metadata.name)
+    };
+    let keys: std::collections::BTreeSet<String> = batch.iter().map(|service| service.key()).collect();
+    let stored = store
+        .list(Some("Service"))
+        .filter(|service| !keys.contains(&service.key()));
+    let claims: Vec<(String, String)> = stored
+        .chain(batch.iter().copied())
+        .filter_map(|service| Some((service.key(), named(service)?)))
+        .collect();
+    for service in batch {
+        let (key, Some(name)) = (service.key(), named(service)) else {
+            continue;
+        };
+        if !kith_api::kinds::lan_label(&name) {
+            return Err(format!(
+                "Service {key} would be `{name}{LAN_SUFFIX}` on the LAN, and `{name}` is not one DNS label: give `lan.name`"
+            ));
+        }
+        if claims.iter().any(|(other, theirs)| *other != key && *theirs == name) {
+            return Err(format!(
+                "Service {key} would be {name}{LAN_SUFFIX} on the LAN, which another Service has: give `lan.name` another"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn secret(store: &Store, key: &str) -> BTreeMap<String, String> {
@@ -942,7 +1034,10 @@ fn look(
         let read = read.and_then(|(chain, key)| crate::pki::certified(chain, key, host).ok());
         let good = read.as_ref().and_then(|read| validity(read.cert.first()?));
         if good.is_none_or(|(from, until)| due(from, until, at)) {
-            wanting.push((host.clone(), exposed.clone()));
+            // (A LAN name is no authority's to certify: the node that holds the LAN CA makes it.)
+            if !host.ends_with(LAN_SUFFIX) {
+                wanting.push((host.clone(), exposed.clone()));
+            }
         } else {
             // One that is good was applied by hand or ordered earlier: either way the
             // status says which Secret it is, once.
@@ -992,6 +1087,56 @@ async fn put(shared: &Shared, key: &str, data: Value) -> Result<(), String> {
     };
     // (The ACME account's and the certificates' Secrets: this node's own writes, signed by its key.)
     shared.submit_node(command).await.map(drop).map_err(|e| e.to_string())
+}
+
+/// On the node that holds the CA (`lan`): the LAN root's certificate kept in [`LAN_CA`] while any
+/// Service has a LAN name, and a certificate made for each LAN host that has none good (the
+/// ingress nodes serve it from its Secret as any other: `look`). A host is tried once in half a
+/// minute (`tried`): one the store refuses is not made again at every change of it.
+async fn keep_lan(shared: &Shared, lan: &crate::pki::lan::Lan, prefix: Ipv6Addr, tried: &mut BTreeMap<String, u64>) {
+    let (named, kept, due) = {
+        let state = shared.store.lock().expect("nothing panics holding the store");
+        let hosts = exposed(&state.store, prefix).0;
+        let hosts: Vec<(&String, &Exposed)> = hosts.iter().filter(|(host, _)| host.ends_with(LAN_SUFFIX)).collect();
+        let at = now();
+        let good = |key: &str, host: &str| {
+            let held = secret(&state.store, key);
+            held.get("tls.crt")
+                .zip(held.get("tls.key"))
+                .is_some_and(|(chain, key)| fresh(chain, key, host, at))
+        };
+        let due: Vec<(String, String)> = hosts
+            .iter()
+            .map(|(host, of)| (host.to_string(), tls_secret(host, of)))
+            .filter(|(host, key)| !good(key, host))
+            .collect();
+        let kept = secret(&state.store, LAN_CA).get("ca.crt").cloned();
+        (!hosts.is_empty(), kept, due)
+    };
+    let lately =
+        |tried: &BTreeMap<String, u64>, what: &str| tried.get(what).is_some_and(|at| now().saturating_sub(*at) < 30);
+    if named && kept.as_deref() != Some(lan.cert.as_str()) && !lately(tried, LAN_CA) {
+        tried.insert(LAN_CA.to_string(), now());
+        if let Err(e) = put(shared, LAN_CA, json!({ "ca.crt": lan.cert })).await {
+            eprintln!("kithd: ingress: keeping the LAN CA's certificate: {e}");
+        }
+    }
+    for (host, key) in due {
+        if lately(tried, &host) {
+            continue;
+        }
+        tried.insert(host.clone(), now());
+        let label = host.strip_suffix(LAN_SUFFIX).unwrap_or(&host);
+        let made = lan.issue(label).map_err(|e| e.to_string());
+        let kept = match made {
+            Ok((chain, key_pem)) => put(shared, &key, json!({ "tls.crt": chain, "tls.key": key_pem })).await,
+            Err(e) => Err(e),
+        };
+        match kept {
+            Ok(()) => eprintln!("kithd: ingress: made a LAN certificate for {host}"),
+            Err(e) => eprintln!("kithd: ingress: no LAN certificate for {host}: {e}"),
+        }
+    }
 }
 
 /// Say in the Service's status how its certificate is coming along.
@@ -1152,6 +1297,7 @@ pub async fn run(
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut generation = shared.generation.subscribe();
     let mut tried = BTreeMap::new();
+    let mut lan_tried = BTreeMap::new();
     // (The term whose first order followed a linearizable read: a new leader's store may lag the old leader's.)
     let mut read_term: Option<u64> = None;
     // (Since when orders wait on a worker; the hosts last ordered without waiting on one.)
@@ -1177,6 +1323,9 @@ pub async fn run(
             (worker, wanted, looked)
         };
         let leads = !worker && leading;
+        if let Some(ca) = &cluster.ca {
+            keep_lan(&shared, &ca.lan, prefix, &mut lan_tried).await;
+        }
         if worker && acme.is_some() && !said {
             said = true;
             eprintln!(
@@ -1581,6 +1730,125 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
             refused,
             BTreeMap::from([("Service/default/b".to_string(), said.to_string())])
         );
+    }
+
+    /// Services from `name: spec-lines` pairs, in the namespace `default`.
+    fn lan_services(store: &mut Store, services: &[(&str, &str)]) {
+        for (name, spec) in services {
+            let source = format!(
+                "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: {name} }}\nspec:\n  \
+                 selector: {{ app: {name} }}\n  ports: [{{ port: 8080 }}]\n{spec}\n"
+            );
+            for resource in Resource::from_source(&source).unwrap() {
+                store.apply(resource.unwrap()).unwrap();
+            }
+        }
+    }
+
+    /// A Service that opts in (`lan`) is a host `NAME.kith.local` to its first TCP port; one that
+    /// does not is not; and a name two want goes to the older, the other being refused.
+    #[test]
+    fn a_service_that_opts_in_is_a_host_under_kith_local() {
+        let mut store = Store::default();
+        let prefix = kith_mesh::prefix(b"ca");
+        lan_services(
+            &mut store,
+            &[
+                ("web", "  lan: {}"),
+                ("shop", "  lan: { name: store }"),
+                ("quiet", "  expose: { host: quiet.example.org, via: edge }"),
+                ("dotted.name", "  lan: {}"),
+                ("store", "  lan: {}"),
+            ],
+        );
+        let (hosts, refused) = exposed(&store, prefix);
+        let to = |name: &str| SocketAddr::new(kith_mesh::service_address(prefix, "default", name).into(), 8080);
+        assert_eq!(hosts["web.kith.local"].to, to("web"));
+        assert_eq!(hosts["web.kith.local"].service, "Service/default/web");
+        assert!(hosts["web.kith.local"].routes.is_empty() && !hosts["web.kith.local"].proxy);
+        assert_eq!(hosts["store.kith.local"].service, "Service/default/shop");
+        assert_eq!(hosts["dotted-name.kith.local"].to, to("dotted.name"));
+        assert!(hosts.contains_key("quiet.example.org") && !hosts.contains_key("quiet.kith.local"));
+        assert_eq!(hosts.len(), 4);
+        let said = "the LAN name store.kith.local is already taken by another Service";
+        assert_eq!(
+            refused,
+            BTreeMap::from([("Service/default/store".to_string(), said.to_string())])
+        );
+    }
+
+    /// An Apply whose Service would have a LAN name another has, stored or alongside, is refused,
+    /// its own again is not.
+    #[test]
+    fn a_lan_name_another_service_has_is_refused_when_applied() {
+        let mut store = Store::default();
+        lan_services(&mut store, &[("web", "  lan: {}"), ("plain", "")]);
+        let batch = |name: &str, spec: &str| {
+            let mut other = Store::default();
+            lan_services(&mut other, &[(name, spec)]);
+            other.list(Some("Service")).cloned().collect::<Vec<_>>()
+        };
+        // Itself again, and a Service with no LAN name, are fine.
+        assert!(lan_admitted(&store, &batch("web", "  lan: {}")).is_ok());
+        assert!(lan_admitted(&store, &batch("plain", "")).is_ok());
+        assert!(lan_admitted(&store, &batch("other", "  lan: { name: free }")).is_ok());
+        // Another's, by its name or by one it gives.
+        let err = lan_admitted(&store, &batch("other", "  lan: { name: web }")).unwrap_err();
+        assert!(
+            err.contains("web.kith.local") && err.contains("another Service has"),
+            "{err}"
+        );
+        let taken = batch("web", "  lan: {}");
+        let mut other_namespace = taken.clone();
+        other_namespace[0].metadata.namespace = Some("team".into());
+        assert!(lan_admitted(&store, &other_namespace).is_err());
+        // Two in one Apply.
+        let mut both = batch("one", "  lan: { name: same }");
+        both.extend(batch("two", "  lan: { name: same }"));
+        assert!(lan_admitted(&Store::default(), &both).is_err());
+    }
+
+    /// https for a LAN host is served from the LAN CA through the resolver: a client that trusts
+    /// only the LAN root verifies it for its name, and not for another, and the cluster's own CA
+    /// is no help; where no certificate is held the handshake fails; and no authority is asked.
+    #[tokio::test]
+    async fn https_for_a_lan_host_is_served_from_the_lan_ca() {
+        use crate::pki::lan::{Lan, trusting};
+        let lan = Lan::create().unwrap();
+        let mut store = Store::default();
+        let prefix = kith_mesh::prefix(b"ca");
+        lan_services(&mut store, &[("web", "  lan: {}")]);
+        let (at, serving, web) = open_443_with(Limits::new(8, 8)).await;
+        // Nothing made yet: no order for an authority (a LAN name is the LAN CA's), and no certificate.
+        let (wanting, account, naming) = look(&store, prefix, &web, false);
+        assert!((wanting.is_empty(), account.is_none(), naming.is_empty()) == (true, true, true));
+        let connect = |config: rustls::ClientConfig, name: &'static str| async move {
+            let tcp = TcpStream::connect(at).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from(name).unwrap();
+            let connected = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp);
+            tokio::time::timeout(Duration::from_secs(10), connected)
+                .await
+                .unwrap()
+                .is_ok()
+        };
+        assert!(!connect(trusting(&lan.cert), "web.kith.local").await);
+
+        let (chain, key) = lan.issue("web").unwrap();
+        let held = json!({ "tls.crt": chain, "tls.key": key });
+        store
+            .apply(a_secret("Secret/default/tls-web.kith.local", held).unwrap())
+            .unwrap();
+        let (wanting, _, naming) = look(&store, prefix, &web, false);
+        assert!(wanting.is_empty());
+        // (The status then says which Secret serves it.)
+        assert_eq!(naming.len(), 1);
+        assert_eq!(naming[0].1["secret"], "Secret/default/tls-web.kith.local");
+        assert!(connect(trusting(&lan.cert), "web.kith.local").await);
+        assert!(!connect(trusting(&lan.cert), "other.kith.local").await);
+        assert!(!connect(trusting(&Lan::create().unwrap().cert), "web.kith.local").await);
+        let cluster_ca = crate::pki::Ca::create().unwrap();
+        assert!(!connect(trusting(&cluster_ca.cert), "web.kith.local").await);
+        serving.abort();
     }
 
     /// In a worker's view (which keeps no history to say which came first) a host two Services

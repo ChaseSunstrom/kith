@@ -436,7 +436,19 @@ fn made(store: &Store, prefix: Ipv6Addr, by: (&str, bool), resource: &Resource) 
             let account = key == crate::ingress::ACCOUNT;
             let orders = by.1 || (serves && said && !(account && there(&key)));
             let (hosts, _) = crate::ingress::exposed(store, prefix);
-            orders && (account || hosts.iter().any(|(host, e)| crate::ingress::tls_secret(host, e) == key))
+            // The LAN CA's holder (it alone has the key) makes the certificate of each LAN name, and
+            // keeps the root's own beside it, whether it leads or serves ingress or not (T-1213).
+            let holder = store
+                .get(&format!("Node/{}", by.0))
+                .and_then(|node| node.status.as_ref())
+                .is_some_and(|status| status["ca"] == true);
+            let lan = |host: &String| host.ends_with(kith_api::kinds::LAN_SUFFIX);
+            let for_lan = holder
+                && (key == crate::ingress::LAN_CA
+                    || hosts
+                        .iter()
+                        .any(|(host, e)| lan(host) && crate::ingress::tls_secret(host, e) == key));
+            for_lan || orders && (account || hosts.iter().any(|(host, e)| crate::ingress::tls_secret(host, e) == key))
         }
     };
     match allowed {
@@ -970,6 +982,40 @@ mod tests {
 
     fn resource(value: serde_json::Value) -> kith_api::Resource {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// The LAN root and the certificate of a LAN name are the CA holder's to write, and no other
+    /// node's, nor any other Secret's (T-1213).
+    #[test]
+    fn own_writes_let_the_ca_holder_keep_the_lan_ca_and_a_lan_names_certificate() {
+        let mut store = Store::default();
+        let prefix = kith_mesh::prefix(b"ca");
+        let mut node = |name: &str, status: serde_json::Value| {
+            store.apply(named("Node", name, serde_json::json!({}))).unwrap();
+            store.set_status(&format!("Node/{name}"), Some(status)).unwrap();
+        };
+        node("holder", serde_json::json!({ "ca": true }));
+        node("other", serde_json::json!({}));
+        let service = "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {name: web}\nspec:\n  \
+                       selector: {app: web}\n  ports: [{port: 8080}]\n  lan: {}\n";
+        store
+            .apply(kith_api::Resource::from_source(service).unwrap().remove(0).unwrap())
+            .unwrap();
+        let secret = |name: &str| named("Secret", name, serde_json::json!({}));
+        for (who, name, ok) in [
+            ("holder", "tls-web.kith.local", true),
+            ("other", "tls-web.kith.local", false),
+            ("holder", "tls-other.kith.local", false),
+            ("holder", "tls-web.example.com", false),
+            ("holder", "unrelated", false),
+        ] {
+            let said = made(&store, prefix, (who, false), &secret(name));
+            assert_eq!(said.is_ok(), ok, "{who} writing {name}: {said:?}");
+        }
+        let mut root = secret("lan-ca");
+        root.metadata.namespace = Some("kith-system".into());
+        assert!(made(&store, prefix, ("holder", false), &root).is_ok());
+        assert!(made(&store, prefix, ("other", false), &root).is_err());
     }
 
     fn named(kind: &str, name: &str, spec: serde_json::Value) -> kith_api::Resource {
