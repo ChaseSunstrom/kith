@@ -67,10 +67,7 @@ KITHD_IDLE_RSS = 9 * MB
 # RAISE, kith 3.02 to 3.03 (T-1107): main 7b895da2 builds kith at 3,163,480 B in one folder and
 # 3,167,576 B (877 B over 3.02) in another; T-1016's kith adds a 4 KiB page, so train AY's merged
 # tree is over 3.02 in every folder.
-# RAISE, kith-remote 3.64 to 3.65 (T-0976): kith node key add|remove (two clap subcommands, their
-# help and the two messages) is +8 KB in kith (3,163,480 B to 3,171,672 B, under 3.03) and +4 KB in
-# kith-remote: 3,814,776 B before, 3,818,872 B after, 2,121 B over 3.64, built here; 3.65 keeps a page for a folder.
-SIZE_BUDGETS = {"kith": int(3.03 * MB), "kith-remote": int(3.65 * MB), "kithd": int(KITHD_SIZE * MB)}
+SIZE_BUDGETS = {"kith": int(3.03 * MB), "kith-remote": int(3.64 * MB), "kithd": int(KITHD_SIZE * MB)}
 # name -> (argv after the binary, max peak RSS in bytes)
 RSS_BUDGETS = {"kith apply": (["apply", "-f", "examples"], 4 * MB)}
 
