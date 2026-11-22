@@ -307,20 +307,36 @@ fn wrap(secret: &[u8], key: &[u8]) -> Vec<u8> {
     [&nonce[..], &sealed].concat()
 }
 
-/// This node's lock record's secret, set once by [`keep`]: what a volume key copy this node keeps
-/// for another node's volume is wrapped under (`encrypted.rs`). None on a node with no lock record.
+/// This node's lock record's secret, set once by [`hold`] before anything is served: what a volume
+/// key copy this node keeps for another node's volume is wrapped under (`encrypted.rs`). None on a
+/// node with no lock record.
 static HOLDER: std::sync::OnceLock<zeroize::Zeroizing<Vec<u8>>> = std::sync::OnceLock::new();
+
+pub(crate) fn hold(record: &Record) {
+    let _ = HOLDER.set(zeroize::Zeroizing::new(record.secret.clone()));
+}
 
 pub(crate) fn holder() -> Option<&'static [u8]> {
     HOLDER.get().map(|secret| secret.as_slice())
 }
 
-pub(crate) fn wrap_for_holder(secret: &[u8], key: &[u8]) -> Vec<u8> {
-    wrap(secret, key)
+/// `key` wrapped under `secret` and bound to `bound` (a name: the AAD), so a wrapped copy opens
+/// only where it was made for, and a NodeKey's wrap (no AAD) is not one.
+pub(crate) fn wrap_bound(secret: &[u8], bound: &[u8], key: &[u8]) -> Vec<u8> {
+    let nonce: [u8; NONCE] = random();
+    let mut sealed = zeroize::Zeroizing::new(key.to_vec());
+    let nonced = aead::Nonce::assume_unique_for_key(nonce);
+    let done = sealing(secret).seal_in_place_append_tag(nonced, aead::Aad::from(bound), &mut *sealed);
+    done.expect("a key is short enough to seal");
+    [&nonce[..], &sealed].concat()
 }
 
-pub(crate) fn unwrap_for_holder(secret: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
-    unwrap(secret, wrapped)
+pub(crate) fn unwrap_bound(secret: &[u8], bound: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
+    let (nonce, sealed) = wrapped.split_at_checked(NONCE)?;
+    let mut sealed = zeroize::Zeroizing::new(sealed.to_vec());
+    let nonce = aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
+    let key = sealing(secret).open_in_place(nonce, aead::Aad::from(bound), &mut sealed);
+    key.ok().map(|key| key.to_vec())
 }
 
 fn unwrap(secret: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
@@ -2222,7 +2238,6 @@ pub async fn keep(
     let (mut fits, mut unsealed) = (matches!(by, By::Tpm | By::Pin), None::<(Instant, String)>);
     let (chosen, mut chosen_here) = tokio::sync::mpsc::channel::<Chosen>(1);
     let _ = CHOSEN.set(chosen);
-    let _ = HOLDER.set(zeroize::Zeroizing::new(record.secret.clone()));
     let mut shut = false;
     // The seal made ahead that was tried to be promoted last (once each: one that does not
     // open here is not asked of the TPM again every half minute).
