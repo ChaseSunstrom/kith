@@ -964,6 +964,11 @@ impl Backend {
     }
 }
 
+/// The path `kith node lock`/`unlock`/`seal`/`wipe` ask: the name is one segment (`/` too is escaped).
+fn lock_path(name: &str, what: &str) -> String {
+    format!("/v1/lock/{}?do={what}", escape(name).replace('/', "%2F"))
+}
+
 struct Kithd {
     route: Route,
     /// How long it may stay silent.
@@ -1918,7 +1923,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 NodeCommand::Wipe { name, erase } if name == erase => (name, "wipe"),
                 _ => return fail("--erase is not the node's name: nothing was done"),
             };
-            let _: serde_json::Value = request(&kithd, "POST", &format!("/v1/lock/{name}?do={what}"), b"")?;
+            let _: serde_json::Value = request(&kithd, "POST", &lock_path(&name, what), b"")?;
             println!(
                 "{}",
                 match what {
@@ -3343,5 +3348,17 @@ mod drain_tests {
             &json!({ "node": "a", "image": "i", "ecosystem": "Alpine:v3.19", "packages": 3, "vulnerable": [] }),
         );
         assert_eq!(clean, "i on a: 3 packages (Alpine:v3.19), 0 with advisories in OSV\n");
+    }
+}
+
+#[cfg(test)]
+mod node_lock_tests {
+    use super::lock_path;
+
+    #[test]
+    fn node_lock_escapes_the_name_in_the_path_it_asks() {
+        assert_eq!(lock_path("n1", "lock"), "/v1/lock/n1?do=lock");
+        assert_eq!(lock_path("a/../b?x#y z", "wipe"), "/v1/lock/a%2F..%2Fb%3Fx%23y%20z?do=wipe");
+        assert!(!lock_path("n1&do=wipe", "lock").contains('&'));
     }
 }

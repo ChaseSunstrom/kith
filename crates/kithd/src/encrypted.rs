@@ -60,6 +60,8 @@ const SPREAD: u32 = 30;
 /// How long a node has to answer about a key.
 const QUIET: Duration = Duration::from_secs(5);
 const KEY: usize = 64;
+/// A key in kithd's memory: written over when it is dropped.
+type Secret = zeroize::Zeroizing<Vec<u8>>;
 
 /// Where the volume's file is on its node.
 fn backing(state: &Path, namespace: &str, name: &str) -> PathBuf {
@@ -124,8 +126,11 @@ fn keep(state: &Path, dir: &Dir, key: &[u8]) -> Result<(), String> {
     made.recursive(true).mode(0o700).create(parent).map_err(failed)?;
     // Whole under another name first, then given its name only if nothing has it: a key is
     // there entirely or not at all, and never in place of another.
-    let new = parent.join(format!(".{}.new", dir.name));
-    let _ = std::fs::remove_file(&new);
+    // (A name of its own: two PUTs of one key at once must not meet on one file. One a cut-short
+    // start left is erased with the rest of the volume's key copies.)
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let new = parent.join(format!(".{}.{}.{next}.new", dir.name, std::process::id()));
     let written = File::options().write(true).create_new(true).mode(0o600).open(&new);
     let written = written.and_then(|mut file| {
         std::io::Write::write_all(&mut file, key)?;
@@ -151,9 +156,9 @@ const KEY_FORMAT: u32 = 1;
 
 /// The key this node keeps for the volume. A file of a format newer than this build reads is
 /// refused, not taken for no key (T-0219).
-fn held(state: &Path, dir: &Dir) -> Result<Option<Vec<u8>>, String> {
+fn held(state: &Path, dir: &Dir) -> Result<Option<Secret>, String> {
     let path = kept(state, dir);
-    let Ok(key) = std::fs::read(&path) else {
+    let Ok(key) = std::fs::read(&path).map(Secret::new) else {
         return Ok(None);
     };
     const STAMP: &[u8] = b"kith-volume-key format ";
@@ -193,7 +198,7 @@ pub async fn get(
         (Ok(dir), Some(state)) => match held(state, &dir) {
             Ok(Some(key)) => {
                 eprintln!("kithd: handed {} the key of its volume {namespace}/{name}", dir.node);
-                key.into_response()
+                key.to_vec().into_response()
             }
             Ok(None) => StatusCode::NO_CONTENT.into_response(),
             // (The state's path is this node's: said here, not to the peer.)
@@ -231,7 +236,7 @@ pub async fn put(
 /// (no answer, or a refusal).
 #[derive(Debug, Clone, PartialEq)]
 enum Said {
-    Key(Vec<u8>),
+    Key(Secret),
     None,
     Nothing,
 }
@@ -240,7 +245,7 @@ enum Said {
 #[derive(Debug, PartialEq)]
 enum Plan {
     /// Open it with one of these keys (more than one only after a volume of the same name).
-    Open(Vec<Vec<u8>>),
+    Open(Vec<Secret>),
     /// Make a key and the volume.
     Make,
     Wait(&'static str),
@@ -254,7 +259,7 @@ fn plan(exists: bool, said: &[Said]) -> Plan {
         _ => None,
     };
     let mut keys: Vec<_> = said.iter().filter_map(key).collect();
-    keys.sort();
+    keys.sort_by(|a, b| a[..].cmp(&b[..]));
     keys.dedup();
     match (keys.is_empty(), exists, said.contains(&Said::None)) {
         (false, ..) => Plan::Open(keys),
@@ -274,7 +279,7 @@ async fn ask(client: &reqwest::Client, address: &str, dir: &Dir) -> Said {
     };
     match answer.status() {
         StatusCode::OK => match tokio::time::timeout(QUIET, answer.bytes()).await {
-            Ok(Ok(key)) if key.len() == KEY => Said::Key(key.to_vec()),
+            Ok(Ok(key)) if key.len() == KEY => Said::Key(Secret::new(key.to_vec())),
             _ => Said::Nothing,
         },
         StatusCode::NO_CONTENT => Said::None,
@@ -403,7 +408,7 @@ async fn tend(
     peers: &[Upstream],
     state: &Path,
     (dir, size): (&Dir, u64),
-    key: &mut Option<Vec<u8>>,
+    key: &mut Option<Secret>,
     spread: bool,
 ) -> Result<Option<&'static str>, String> {
     let is_open = open(&root(state, &dir.namespace, &dir.name));
@@ -450,7 +455,7 @@ async fn tend(
         Plan::Wait(why) => return Err(why.into()),
         Plan::Open(keys) => (keys, "opened"),
         Plan::Make => {
-            let mut new = vec![0; KEY];
+            let mut new = Secret::new(vec![0; KEY]);
             let filled = ring::rand::SystemRandom::new().fill(&mut new);
             filled.expect("the kernel gives random bytes");
             let mut keepers = 0;
@@ -599,7 +604,7 @@ struct Found {
 }
 
 /// What [`due`] looks at: the keys this node holds for other nodes' volumes
-/// (`volume-keys/NODE/NS/NAME`, and the `.NAME.new` of a `keep` that was cut short, which holds
+/// (`volume-keys/NODE/NS/NAME`, and the `.NAME.PID.N.new` of a `keep` that was cut short, which holds
 /// one too) and the files of its own (`encrypted/NS/NAME`). It reads the disk and nothing else:
 /// not under the store's lock.
 fn found(state: &Path) -> Vec<Found> {
@@ -734,7 +739,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
     let me = shared.members.me().to_string();
     // The keys of the volumes that are open (for the nodes that join later), and what was
     // last said of each that is not, so that it is said once.
-    let mut keys: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    let mut keys: BTreeMap<String, Option<Secret>> = BTreeMap::new();
     let mut said: BTreeMap<String, String> = BTreeMap::new();
     // What failed to be erased or written, by path or key, said once like `said`.
     let mut unsaid: BTreeMap<String, String> = BTreeMap::new();
@@ -890,7 +895,10 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let key = [7u8; KEY];
         std::fs::write(&file, key).unwrap();
-        assert_eq!(held(&state, &dir).unwrap().as_deref(), Some(&key[..]));
+        assert_eq!(
+            held(&state, &dir).unwrap().as_deref().map(Vec::as_slice),
+            Some(&key[..])
+        );
         let newer = KEY_FORMAT + 1;
         std::fs::write(
             &file,
@@ -1039,11 +1047,17 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         let (first, other) = ([7u8; KEY], [9u8; KEY]);
         assert_eq!(held(&state, &dir).unwrap(), None);
         keep(&state, &dir, &first).unwrap();
-        assert_eq!(held(&state, &dir).unwrap().as_deref(), Some(&first[..]));
+        assert_eq!(
+            held(&state, &dir).unwrap().as_deref().map(Vec::as_slice),
+            Some(&first[..])
+        );
         // The same again is kept already; another is refused, and the first stays.
         keep(&state, &dir, &first).unwrap();
         assert!(keep(&state, &dir, &other).unwrap_err().contains("keeps another key"));
-        assert_eq!(held(&state, &dir).unwrap().as_deref(), Some(&first[..]));
+        assert_eq!(
+            held(&state, &dir).unwrap().as_deref().map(Vec::as_slice),
+            Some(&first[..])
+        );
         // For this node's kithd alone to read, and nothing left beside it.
         let file = state.join("volume-keys/a/default/vault");
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
@@ -1055,7 +1069,8 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
     /// that could keep it says it keeps none; with a file there it waits for the key.
     #[test]
     fn encrypted_volume_is_made_only_where_there_was_none_and_a_node_can_keep_its_key() {
-        let (one, two) = (Said::Key(vec![1; KEY]), Said::Key(vec![2; KEY]));
+        let secret = |byte: u8| Secret::new(vec![byte; KEY]);
+        let (one, two) = (Said::Key(secret(1)), Said::Key(secret(2)));
         assert_eq!(plan(false, &[Said::None, Said::Nothing]), Plan::Make);
         // Alone, or with nobody answering: no key is made that nobody keeps.
         assert!(matches!(plan(false, &[]), Plan::Wait(why) if why.contains("none answers")));
@@ -1066,13 +1081,10 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         // A key that is kept is the key, file or none (a start that ended before the file was whole).
         assert_eq!(
             plan(true, &[Said::None, one.clone(), one.clone()]),
-            Plan::Open(vec![vec![1; KEY]])
+            Plan::Open(vec![secret(1)])
         );
-        assert_eq!(
-            plan(false, &[one.clone(), Said::Nothing]),
-            Plan::Open(vec![vec![1; KEY]])
-        );
-        assert_eq!(plan(true, &[two, one]), Plan::Open(vec![vec![1; KEY], vec![2; KEY]]));
+        assert_eq!(plan(false, &[one.clone(), Said::Nothing]), Plan::Open(vec![secret(1)]));
+        assert_eq!(plan(true, &[two, one]), Plan::Open(vec![secret(1), secret(2)]));
     }
 
     /// Closed, an encrypted volume has no directory for a workload: nothing is made there in
@@ -1513,6 +1525,67 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
             listed.contains(&ghost) && !listed.contains(&vault) && listed.contains(&open),
             "{listed:?}"
         );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A node that restarts with the volume's file made and its key held only on a peer opens
+    /// it from that key; and `tend` gives a new key to the peers before `make` is run, so a
+    /// stop between `make`'s rename and anything after it leaves no file without a kept key (T-0220).
+    #[test]
+    fn encrypted_restart_with_the_key_on_a_peer_opens_the_volume() {
+        let (peer, own) = (state("restart-peer"), state("restart-own"));
+        let dir = asked(&store(""), "default", "vault", "a").unwrap();
+        let key = Secret::new(vec![7; KEY]);
+        // The peer kept it (in its state); the volume's node has the file and no key.
+        keep(&peer, &dir, &key).unwrap();
+        std::fs::create_dir_all(own.join("encrypted/default")).unwrap();
+        std::fs::write(backing(&own, "default", "vault"), b"made").unwrap();
+        assert!(backing(&own, "default", "vault").exists() && held(&own, &dir).unwrap().is_none());
+        let said = [Said::Key(held(&peer, &dir).unwrap().unwrap()), Said::Nothing];
+        assert_eq!(plan(true, &said), Plan::Open(vec![Secret::new(vec![7; KEY])]));
+        // The order in `tend`: the key is given before the file is made.
+        let source = include_str!("encrypted.rs");
+        let tend = &source[source.find("async fn tend(").unwrap()..];
+        let (given, made) = (
+            tend.find("give(&client, &peer.address, &dir, &new)"),
+            tend.find("make(&at, &of, &with, size)"),
+        );
+        assert!(
+            given.unwrap() < made.unwrap(),
+            "the key is given to the peers before make runs"
+        );
+        let _ = (std::fs::remove_dir_all(&peer), std::fs::remove_dir_all(&own));
+    }
+
+    /// Two PUTs of a key at once do not share a temp name: neither gets a spurious refusal, the
+    /// key is kept once, and no temp file is left (T-0221). A key held in memory is wiped on drop.
+    #[test]
+    fn encrypted_key_temp_name_is_unique_and_keys_are_zeroized() {
+        let state = state("temp");
+        let dir = asked(&store(""), "default", "vault", "a").unwrap();
+        let key = vec![9u8; KEY];
+        for _ in 0..50 {
+            let _ = std::fs::remove_dir_all(state.join("volume-keys"));
+            let barrier = std::sync::Barrier::new(2);
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let each = || {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        keep(&state, &dir, &key)
+                    })
+                };
+                [each(), each()].into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert_eq!(
+                std::fs::read_dir(kept(&state, &dir).parent().unwrap()).unwrap().count(),
+                1
+            );
+        }
+        // What `held` gives is wiped when it goes (the type says so).
+        fn wiped<Z: zeroize::ZeroizeOnDrop>(_: &Z) {}
+        let held = held(&state, &dir).unwrap().unwrap();
+        wiped(&held);
         let _ = std::fs::remove_dir_all(&state);
     }
 }
