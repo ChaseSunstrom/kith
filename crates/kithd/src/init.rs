@@ -751,7 +751,7 @@ impl Boot {
         let mut asking = std::collections::HashMap::new();
         for card in self.asking {
             let index = card.index;
-            waiting().push(index);
+            waiting().push((index, std::time::Instant::now()));
             let keep = crate::dhcp::keep(
                 card,
                 self.name.clone(),
@@ -854,9 +854,10 @@ fn took(has: Has, may: Has, gave: Has) -> Has {
 fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Lease) + Send + 'static {
     move |lease| {
         if !late {
-            waiting().retain(|card| *card != index);
+            waiting().retain(|(card, _)| *card != index);
         }
-        if sets_address(late, ADDRESS.get().is_some(), !waiting().is_empty()) {
+        let asking = boot_asking(&waiting(), std::time::Instant::now());
+        if sets_address(late, ADDRESS.get().is_some(), asking) {
             let _ = ADDRESS.set(lease.address);
         }
         let servers: Vec<IpAddr> = match told {
@@ -882,11 +883,24 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
     }
 }
 
-/// The cards of the boot that ask by DHCP and have no lease yet (or are gone).
-static WAITING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// The cards of the boot that ask by DHCP and have no lease yet (or are gone), and when each
+/// began to ask.
+static WAITING: std::sync::Mutex<Vec<(u32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
-fn waiting() -> std::sync::MutexGuard<'static, Vec<u32>> {
+fn waiting() -> std::sync::MutexGuard<'static, Vec<(u32, std::time::Instant)>> {
     WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How long a card of the boot is waited for: its first ask (four DISCOVERs, a second apart)
+/// is over well within it, and a card with no cable never leases: after it a card that came
+/// later may name the node (kithd's `main` waits 60 s for an address, then stops).
+const FIRST_LEASE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether a card of the boot has had no lease for less than [`FIRST_LEASE`] since it began.
+fn boot_asking(waiting: &[(u32, std::time::Instant)], now: std::time::Instant) -> bool {
+    waiting
+        .iter()
+        .any(|(_, since)| now.saturating_duration_since(*since) < FIRST_LEASE)
 }
 
 /// Whether a lease sets the address the node tells the cluster it has ([`ADDRESS`], once):
@@ -1035,7 +1049,7 @@ async fn rescan(
         for index in gone(&seen, &found) {
             seen.retain(|seen| *seen != index);
             held().forget(index);
-            waiting().retain(|card| *card != index);
+            waiting().retain(|(card, _)| *card != index);
             if let Some(task) = asking.remove(&index) {
                 task.abort();
             }
@@ -1629,6 +1643,22 @@ mod tests {
         assert!(!sets_address(true, true, false));
         // The boot card has no lease yet: the late card's is not the node's address.
         assert!(!sets_address(true, false, true));
+    }
+
+    #[test]
+    fn init_a_boot_card_with_no_cable_is_not_waited_for_after_its_first_ask() {
+        let began = std::time::Instant::now();
+        let after = |secs| began + std::time::Duration::from_secs(secs);
+        let waiting = [(2, began)];
+        // Asking still: a late card may not name the node.
+        assert!(boot_asking(&waiting, after(1)));
+        // The first ask is over and no lease came: the late card may.
+        assert!(!boot_asking(&waiting, after(15)));
+        assert!(sets_address(true, false, boot_asking(&waiting, after(30))));
+        // Another boot card that began later is waited for as long.
+        assert!(boot_asking(&[(2, began), (3, after(20))], after(30)));
+        // None waiting.
+        assert!(!boot_asking(&[], began));
     }
 
     #[test]
