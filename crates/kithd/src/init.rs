@@ -891,7 +891,7 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
         held.add(index, took(Has::default(), may, gave));
         drop(held);
         if refused {
-            name_after_wait(lease.address, index);
+            *PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((index, lease.address));
         }
     }
 }
@@ -954,22 +954,48 @@ fn boot_asking(waiting: &[Waited], now: std::time::Instant, carrier: impl Fn(&st
 /// was waited for: when none is any more and no address has been set (a card of the boot that
 /// had a lease would have set it), the late card's lease is the node's, if the card still
 /// holds it.
-fn name_after_wait(address: Ipv4Addr, index: u32) {
-    std::thread::spawn(move || {
-        loop {
-            let left = wait_left(&waiting(), std::time::Instant::now(), has_carrier);
-            if ADDRESS.get().is_some() || !held().has(index) {
-                return;
+/// At most one is kept (a newer refused lease replaces it) and `rescan` looks at it every
+/// scan: no task or thread per lease, so a server that offers over and over adds nothing.
+static PENDING: std::sync::Mutex<Option<(u32, Ipv4Addr)>> = std::sync::Mutex::new(None);
+
+/// What to do with the pending late lease: forget it (an address is set, or its card no
+/// longer holds the lease), keep it (a card of the boot is still waited for) or name the
+/// node by it.
+#[derive(Debug, PartialEq)]
+enum Pending {
+    Forget,
+    Keep,
+    Name,
+}
+
+fn pending_step(address_set: bool, holds: bool, waited: bool) -> Pending {
+    if address_set || !holds {
+        Pending::Forget
+    } else if waited {
+        Pending::Keep
+    } else {
+        Pending::Name
+    }
+}
+
+/// Called every scan: a pending late lease becomes the node's address once no card of the
+/// boot is waited for and the card still holds it.
+fn name_pending() {
+    let mut pending = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((index, address)) = *pending else { return };
+    let waited = boot_asking(&waiting(), std::time::Instant::now(), has_carrier);
+    match pending_step(ADDRESS.get().is_some(), held().has(index), waited) {
+        Pending::Keep => {}
+        Pending::Forget => *pending = None,
+        Pending::Name => {
+            *pending = None;
+            if ADDRESS.set(address).is_ok() {
+                eprintln!(
+                    "kithd: init: no card of the boot is waited for: the node's address is {address}, from a card that came after boot"
+                );
             }
-            let Some(left) = left else { break };
-            std::thread::sleep(left);
         }
-        if ADDRESS.set(address).is_ok() {
-            eprintln!(
-                "kithd: init: no card of the boot is waited for: the node's address is {address}, from a card that came after boot"
-            );
-        }
-    });
+    }
 }
 
 /// Whether a lease sets the address the node tells the cluster it has ([`ADDRESS`], once):
@@ -1101,6 +1127,7 @@ async fn rescan(
     let (mut cannot, mut listing) = (std::collections::HashSet::<u32>::new(), false);
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        name_pending();
         let found = match tokio::task::spawn_blocking(kith_mesh::cards).await {
             Ok(Ok((found, _))) => found,
             other => {
@@ -1761,6 +1788,20 @@ mod tests {
         // finds nothing left to wait for and the address set, so it does nothing.
         assert_eq!(wait_left(&[], after(10), cabled), None);
         assert!(!sets_address(true, true, boot_asking(&[], after(15), cabled)));
+    }
+
+    #[test]
+    fn init_a_pending_late_lease_is_kept_while_a_boot_card_is_waited_for_and_one_at_most() {
+        // Waited for: kept. Not waited for, address unset, lease still held: names the node.
+        assert_eq!(pending_step(false, true, true), Pending::Keep);
+        assert_eq!(pending_step(false, true, false), Pending::Name);
+        // An address set meanwhile, or the card gone: forgotten, never named.
+        assert_eq!(pending_step(true, true, false), Pending::Forget);
+        assert_eq!(pending_step(false, false, false), Pending::Forget);
+        // A second refused lease replaces the first: one slot, no thread or task per lease.
+        let slot = std::sync::Mutex::new(Some((3u32, Ipv4Addr::new(10, 0, 3, 15))));
+        *slot.lock().unwrap() = Some((4, Ipv4Addr::new(10, 0, 4, 15)));
+        assert_eq!(*slot.lock().unwrap(), Some((4, Ipv4Addr::new(10, 0, 4, 15))));
     }
 
     #[test]
