@@ -1,0 +1,657 @@
+//! LAN names over mDNS (T-1213): with `--mdns` on an ingress node, a query on the LAN for
+//! `NAME.kith.local` (RFC 6762) is answered with this node's address on the interface the
+//! query came in on, for each Service that opted in (`spec.lan`). The page is then served from
+//! the ingress on 443 with the certificate the LAN CA made for it (ingress.rs).
+//!
+//! This is a LAN-facing UDP listener, so it is small and shut: off unless asked for; IPv4 `A`
+//! records only; it answers only queries sent to the mDNS group from port 5353 by a host on the
+//! link the packet came in on (a query from another port wants a unicast reply, which this never
+//! sends: a spoofed source could aim it at a third party), and always replies to the group, so
+//! no packet it receives sets where one goes. A packet is read whole or dropped: no bigger than
+//! one frame, at most [`QUESTIONS`] questions, names without a forward pointer. What it answers
+//! is bounded: [`PER_SECOND`] replies a second in all, and a name asked twice is answered once.
+//! The names it knows are those of the store, read again at most once a second and only when
+//! the store has changed.
+//!
+//! Not here: DNS-SD, AAAA, probing for a name another host has (a clash is an admin's to
+//! see), or announcing beyond the one unsolicited answer when the first names are known.
+
+use crate::Shared;
+use kith_api::kinds::LAN_SUFFIX;
+use nix::ifaddrs::getifaddrs;
+use nix::libc;
+use nix::net::if_::{InterfaceFlags, if_nametoindex};
+use nix::sys::socket::sockopt::{IpAddMembership, IpMulticastTtl, Ipv4PacketInfo, ReuseAddr, ReusePort};
+use nix::sys::socket::{
+    AddressFamily, ControlMessage, ControlMessageOwned, IpMembershipRequest, MsgFlags, SockFlag, SockType, SockaddrIn,
+    bind, recvmsg, sendmsg, setsockopt, socket,
+};
+use std::collections::BTreeSet;
+use std::io::{self, IoSlice, IoSliceMut};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::Interest;
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+
+const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+const PORT: u16 = 5353;
+/// How long a client may keep an answer, in seconds.
+const TTL: u32 = 120;
+/// The most a packet may be: one frame. A bigger one is dropped, not cut.
+const MAX_PACKET: usize = 1500;
+/// The most questions one packet may ask (a reply of that many names is under a frame).
+const QUESTIONS: usize = 16;
+/// The replies sent in any one second, whoever asks.
+const PER_SECOND: u32 = 20;
+
+/// An interface this node is on: where it was heard, and the address it answers with.
+#[derive(Clone, Copy, Debug)]
+pub struct Link {
+    pub index: i32,
+    pub addr: Ipv4Addr,
+    pub mask: Ipv4Addr,
+}
+
+/// A name from `at` in `packet`, in lower case, and where it ends. A pointer may point only
+/// backward (so it ends) and only a few times.
+fn name_at(packet: &[u8], mut at: usize) -> Option<(String, usize)> {
+    let (mut name, mut end, mut hops) = (String::new(), None, 0);
+    loop {
+        let len = usize::from(*packet.get(at)?);
+        match len {
+            0 => return Some((name, end.unwrap_or(at + 1))),
+            len if len & 0xc0 == 0xc0 => {
+                let to = (len & 0x3f) << 8 | usize::from(*packet.get(at + 1)?);
+                hops += 1;
+                if hops > 4 || to >= at {
+                    return None;
+                }
+                end.get_or_insert(at + 2);
+                at = to;
+            }
+            len if len > 63 => return None,
+            len => {
+                let label = std::str::from_utf8(packet.get(at + 1..at + 1 + len)?).ok()?;
+                if name.len() + len + 1 > 255 {
+                    return None;
+                }
+                if !name.is_empty() {
+                    name.push('.');
+                }
+                name.push_str(&label.to_ascii_lowercase());
+                at += 1 + len;
+            }
+        }
+    }
+}
+
+/// The answer to a query `packet` for some of `names`, a packet of `A` records with `ours`; or
+/// nothing: for a packet that is no query, is malformed, or asks for no name of ours.
+pub fn answer(packet: &[u8], names: &BTreeSet<String>, ours: Ipv4Addr) -> Option<Vec<u8>> {
+    if packet.len() < 12 || packet.len() > MAX_PACKET {
+        return None;
+    }
+    let word = |at: usize| u16::from_be_bytes([packet[at], packet[at + 1]]);
+    let asked = usize::from(word(4));
+    // A query: not a response, opcode 0.
+    if word(2) & 0xf800 != 0 || asked == 0 || asked > QUESTIONS {
+        return None;
+    }
+    let (mut at, mut wanted) = (12, BTreeSet::new());
+    for _ in 0..asked {
+        let (name, next) = name_at(packet, at)?;
+        let tail = packet.get(next..next + 4)?;
+        at = next + 4;
+        let (kind, class) = (
+            u16::from_be_bytes([tail[0], tail[1]]),
+            u16::from_be_bytes([tail[2], tail[3]]),
+        );
+        // (The top bit of the class asks for a unicast reply: a reply goes to the group all the same.)
+        if class & 0x7fff == 1 && matches!(kind, 1 | 255) && names.contains(&name) {
+            wanted.insert(name);
+        }
+    }
+    (!wanted.is_empty()).then(|| response(wanted.iter(), ours))
+}
+
+/// An unsolicited response: `A` records of `names` for `ours`, with the cache-flush bit.
+fn response<'a>(names: impl Iterator<Item = &'a String>, ours: Ipv4Addr) -> Vec<u8> {
+    let mut out = vec![0, 0, 0x84, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut count = 0u16;
+    for name in names {
+        if name.split('.').any(|label| label.is_empty() || label.len() > 63) {
+            continue;
+        }
+        for label in name.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out.extend_from_slice(&[0, 1, 0x80, 1]);
+        out.extend_from_slice(&TTL.to_be_bytes());
+        out.extend_from_slice(&[0, 4]);
+        out.extend_from_slice(&ours.octets());
+        count += 1;
+    }
+    out[6..8].copy_from_slice(&count.to_be_bytes());
+    out
+}
+
+/// A datagram as it came in.
+struct Heard {
+    packet: Vec<u8>,
+    from: SocketAddrV4,
+    /// The address it was sent to (the group, for an mDNS query).
+    to: Ipv4Addr,
+    /// The interface it came in on.
+    index: i32,
+}
+
+/// At most [`PER_SECOND`] replies in each second.
+struct Limit {
+    since: Instant,
+    sent: u32,
+}
+
+impl Limit {
+    fn allow(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.since) >= Duration::from_secs(1) {
+            (self.since, self.sent) = (now, 0);
+        }
+        self.sent += 1;
+        self.sent <= PER_SECOND
+    }
+}
+
+/// What to send for `heard`, and out of which link: only a query to the group, from the mDNS
+/// port, by a host on the link it came in on, for a name of ours, within the rate.
+fn reply<'a>(
+    heard: &Heard,
+    port: u16,
+    links: &'a [Link],
+    names: &BTreeSet<String>,
+    limit: &mut Limit,
+    now: Instant,
+) -> Option<(Vec<u8>, &'a Link)> {
+    if heard.to != GROUP || heard.from.port() != port {
+        return None;
+    }
+    let link = links.iter().find(|link| link.index == heard.index)?;
+    let (mask, ours) = (u32::from(link.mask), u32::from(link.addr));
+    if u32::from(*heard.from.ip()) & mask != ours & mask {
+        return None;
+    }
+    let out = answer(&heard.packet, names, link.addr)?;
+    limit.allow(now).then_some((out, link))
+}
+
+/// The socket: UDP `port` on every address (shared, as other mDNS responders on the host
+/// share it), told of the interface each datagram came in on, sending with TTL 255.
+fn open(port: u16) -> nix::Result<OwnedFd> {
+    let flags = SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC;
+    let fd = socket(AddressFamily::Inet, SockType::Datagram, flags, None)?;
+    setsockopt(&fd, ReuseAddr, &true)?;
+    setsockopt(&fd, ReusePort, &true)?;
+    setsockopt(&fd, Ipv4PacketInfo, &true)?;
+    setsockopt(&fd, IpMulticastTtl, &255)?;
+    bind(
+        fd.as_raw_fd(),
+        &SockaddrIn::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)),
+    )?;
+    Ok(fd)
+}
+
+/// Join the group on `link`; whether it did.
+fn join(fd: &impl AsFd, link: &Link) -> bool {
+    setsockopt(fd, IpAddMembership, &IpMembershipRequest::new(GROUP, Some(link.addr))).is_ok()
+}
+
+/// The interfaces that are up, carry multicast, have an IPv4 address and are not the loopback or
+/// a tunnel (the mesh's WireGuard is one: its peers are asked for names by other means).
+fn links() -> Vec<Link> {
+    let Ok(all) = getifaddrs() else { return Vec::new() };
+    let skip = InterfaceFlags::IFF_LOOPBACK | InterfaceFlags::IFF_POINTOPOINT;
+    let need = InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING | InterfaceFlags::IFF_MULTICAST;
+    all.filter(|one| one.flags.contains(need) && !one.flags.intersects(skip))
+        .filter_map(|one| {
+            let addr = one.address?.as_sockaddr_in()?.ip();
+            let mask = one.netmask?.as_sockaddr_in()?.ip();
+            let index = i32::try_from(if_nametoindex(one.interface_name.as_str()).ok()?).ok()?;
+            Some(Link { index, addr, mask })
+        })
+        .collect()
+}
+
+/// One datagram, if one is waiting: `Ok(None)` for one to drop (cut short, or with no word of
+/// where it came in).
+fn receive(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<Heard>> {
+    let mut space = nix::cmsg_space!(libc::in_pktinfo);
+    let mut iov = [IoSliceMut::new(buf)];
+    let msg = recvmsg::<SockaddrIn>(fd, &mut iov, Some(&mut space), MsgFlags::empty())?;
+    let (bytes, cut, from) = (msg.bytes, msg.flags.contains(MsgFlags::MSG_TRUNC), msg.address);
+    let info = msg.cmsgs()?.find_map(|one| match one {
+        ControlMessageOwned::Ipv4PacketInfo(info) => Some(info),
+        _ => None,
+    });
+    let (Some(from), Some(info), false) = (from, info, cut) else {
+        return Ok(None);
+    };
+    Ok(Some(Heard {
+        packet: buf[..bytes].to_vec(),
+        from: SocketAddrV4::from(from),
+        to: Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)),
+        index: info.ipi_ifindex,
+    }))
+}
+
+/// Send `bytes` to the group out of `link`, from its address.
+fn send(fd: RawFd, bytes: &[u8], link: &Link, port: u16) {
+    let info = libc::in_pktinfo {
+        ipi_ifindex: link.index,
+        ipi_spec_dst: libc::in_addr {
+            s_addr: u32::from(link.addr).to_be(),
+        },
+        ipi_addr: libc::in_addr { s_addr: 0 },
+    };
+    let to = SockaddrIn::from(SocketAddrV4::new(GROUP, port));
+    // (A reply that does not go is one a client asks for again.)
+    let _ = sendmsg(
+        fd,
+        &[IoSlice::new(bytes)],
+        &[ControlMessage::Ipv4PacketInfo(&info)],
+        MsgFlags::empty(),
+        Some(&to),
+    );
+}
+
+/// Answer on `socket` until told to stop. `links` and `names` are asked for as needed.
+async fn serve(
+    socket: UdpSocket,
+    port: u16,
+    mut links: impl FnMut() -> Vec<Link>,
+    mut names: impl FnMut() -> Arc<BTreeSet<String>>,
+    mut stopping: watch::Receiver<bool>,
+) {
+    let fd = socket.as_raw_fd();
+    let (mut limit, mut joined, mut known) = (
+        Limit {
+            since: Instant::now(),
+            sent: 0,
+        },
+        BTreeSet::new(),
+        Vec::new(),
+    );
+    let (mut announced, mut buf) = (false, vec![0u8; MAX_PACKET]);
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            _ = stopping.changed() => return,
+            _ = tick.tick() => {
+                // Interfaces come and go (a laptop's): join each new one, and the first time
+                // there is a name, say so once.
+                known = links();
+                for link in &known {
+                    if joined.insert((link.index, link.addr)) && !join(&socket, link) {
+                        joined.remove(&(link.index, link.addr));
+                    }
+                }
+                let now = names();
+                if !announced && !now.is_empty() && !known.is_empty() {
+                    announced = true;
+                    for link in &known {
+                        send(fd, &response(now.iter(), link.addr), link, port);
+                    }
+                }
+            }
+            ready = socket.readable() => {
+                if ready.is_err() {
+                    return;
+                }
+                // (Not more than a few at once, so the rest of the node is not held off.)
+                for _ in 0..64 {
+                    let got = socket.try_io(Interest::READABLE, || receive(fd, &mut buf));
+                    let Ok(heard) = got else { break };
+                    let Some(heard) = heard else { continue };
+                    let set = names();
+                    if let Some((out, link)) = reply(&heard, port, &known, &set, &mut limit, Instant::now()) {
+                        send(fd, &out, link, port);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Answer for the LAN names of the store's Services, until `stopping`.
+pub async fn run(shared: Arc<Shared>, stopping: watch::Receiver<bool>) {
+    let Some(cluster) = &shared.cluster else { return };
+    let prefix = crate::mesh::prefix(&cluster.me.ca);
+    let opened = open(PORT)
+        .and_then(|fd| UdpSocket::from_std(fd.into()).map_err(|e| nix::Error::from_raw(e.raw_os_error().unwrap_or(0))));
+    let socket = match opened {
+        Ok(socket) => socket,
+        Err(e) => return eprintln!("kithd: mdns: opening UDP {PORT}: {e}"),
+    };
+    eprintln!("kithd: mdns: answering for NAME{LAN_SUFFIX} on UDP {PORT}");
+    let (mut seen, mut last, mut held) = (u64::MAX, None::<Instant>, Arc::new(BTreeSet::new()));
+    let names = move || {
+        let (now, generation) = (Instant::now(), *shared.generation.borrow());
+        if seen != generation && last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1)) {
+            let state = shared.store.lock().expect("nothing panics holding the store");
+            let hosts = crate::ingress::exposed(&state.store, prefix).0;
+            held = Arc::new(hosts.into_keys().filter(|host| host.ends_with(LAN_SUFFIX)).collect());
+            (seen, last) = (generation, Some(now));
+        }
+        held.clone()
+    };
+    serve(socket, PORT, links, names, stopping).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WEB: &str = "web.kith.local";
+
+    fn names(of: &[&str]) -> BTreeSet<String> {
+        of.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A query: header, then each (name, type, class) as a question.
+    fn query(questions: &[(&str, u16, u16)]) -> Vec<u8> {
+        let mut out = vec![0, 0, 0, 0];
+        out.extend_from_slice(&(questions.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0; 6]);
+        for (name, kind, class) in questions {
+            for label in name.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+            out.extend_from_slice(&kind.to_be_bytes());
+            out.extend_from_slice(&class.to_be_bytes());
+        }
+        out
+    }
+
+    fn links3() -> [Link; 2] {
+        [
+            Link {
+                index: 2,
+                addr: Ipv4Addr::new(10, 9, 0, 1),
+                mask: Ipv4Addr::new(255, 255, 255, 0),
+            },
+            Link {
+                index: 3,
+                addr: Ipv4Addr::new(10, 9, 1, 1),
+                mask: Ipv4Addr::new(255, 255, 255, 0),
+            },
+        ]
+    }
+
+    fn heard(packet: Vec<u8>, from: &str, to: Ipv4Addr, index: i32) -> Heard {
+        Heard {
+            packet,
+            from: from.parse().unwrap(),
+            to,
+            index,
+        }
+    }
+
+    fn fresh() -> Limit {
+        Limit {
+            since: Instant::now(),
+            sent: 0,
+        }
+    }
+
+    /// The (name, address, ttl, class) of each record of a response.
+    fn records(out: &[u8]) -> Vec<(String, Ipv4Addr, u32, u16)> {
+        assert_eq!(&out[..6], &[0, 0, 0x84, 0, 0, 0], "a response, with no questions");
+        let mut at = 12;
+        (0..u16::from_be_bytes([out[6], out[7]]))
+            .map(|_| {
+                let (name, next) = name_at(out, at).unwrap();
+                let word = |at: usize| u16::from_be_bytes([out[at], out[at + 1]]);
+                assert_eq!(word(next), 1, "an A record");
+                assert_eq!(word(next + 8), 4);
+                let ttl = u32::from_be_bytes(out[next + 4..next + 8].try_into().unwrap());
+                let addr = Ipv4Addr::new(out[next + 10], out[next + 11], out[next + 12], out[next + 13]);
+                at = next + 14;
+                (name, addr, ttl, word(next + 2))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mdns_answers_an_a_query_for_an_opted_in_name_with_the_arrival_interfaces_address_and_ttl_120() {
+        let (links, set) = (links3(), names(&[WEB]));
+        for (index, from, ours) in [(2, "10.9.0.7:5353", [10, 9, 0, 1]), (3, "10.9.1.7:5353", [10, 9, 1, 1])] {
+            let ask = heard(query(&[("Web.Kith.Local", 1, 1)]), from, GROUP, index);
+            let (out, link) = reply(&ask, PORT, &links, &set, &mut fresh(), Instant::now()).unwrap();
+            assert_eq!(link.index, index);
+            assert_eq!(records(&out), [(WEB.to_string(), Ipv4Addr::from(ours), 120, 0x8001)]);
+        }
+        // ANY and the unicast-reply bit are answered too; two questions for a name, once; more
+        // names, each.
+        let two = names(&[WEB, "shop.kith.local"]);
+        let ask = query(&[
+            (WEB, 255, 0x8001),
+            (WEB, 1, 1),
+            ("shop.kith.local", 1, 1),
+            ("nope.kith.local", 1, 1),
+        ]);
+        let out = answer(&ask, &two, Ipv4Addr::new(10, 9, 0, 1)).unwrap();
+        assert_eq!(
+            records(&out).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            ["shop.kith.local", WEB]
+        );
+    }
+
+    #[test]
+    fn mdns_answers_nothing_for_another_name_a_name_that_did_not_opt_in_or_what_is_not_an_a_query() {
+        let set = names(&[WEB]);
+        let us = Ipv4Addr::new(10, 9, 0, 1);
+        for ask in [
+            query(&[("other.kith.local", 1, 1)]),
+            query(&[("kith.local", 1, 1)]),
+            query(&[("web.kith.local.example.com", 1, 1)]),
+            query(&[("webkith.local", 1, 1)]),
+            query(&[("sub.web.kith.local", 1, 1)]),
+            query(&[(WEB, 28, 1)]),
+            query(&[(WEB, 12, 1)]),
+            query(&[(WEB, 1, 3)]),
+        ] {
+            assert!(answer(&ask, &set, us).is_none());
+        }
+        // Off, or no Service opted in: no names, nothing to answer.
+        assert!(answer(&query(&[(WEB, 1, 1)]), &BTreeSet::new(), us).is_none());
+        // A response is not a query, nor is another opcode.
+        for flags in [0x8400u16, 0x8000, 0x2800, 0x0800] {
+            let mut ask = query(&[(WEB, 1, 1)]);
+            ask[2..4].copy_from_slice(&flags.to_be_bytes());
+            assert!(answer(&ask, &set, us).is_none(), "{flags:x}");
+        }
+    }
+
+    #[test]
+    fn mdns_answers_nothing_for_a_malformed_or_oversized_packet() {
+        let (set, us) = (names(&[WEB]), Ipv4Addr::new(10, 9, 0, 1));
+        let good = query(&[(WEB, 1, 1)]);
+        assert!(answer(&good, &set, us).is_some());
+        // Cut short anywhere, or empty.
+        for cut in 0..good.len() {
+            assert!(answer(&good[..cut], &set, us).is_none(), "{cut}");
+        }
+        // More questions said than there are, none said, too many said.
+        for count in [0u16, 2, 17, 0xffff] {
+            let mut ask = good.clone();
+            ask[4..6].copy_from_slice(&count.to_be_bytes());
+            assert!(answer(&ask, &set, us).is_none(), "{count}");
+        }
+        // A label longer than its packet, or than a label may be; a bad label type; no end.
+        let mut long = good.clone();
+        long[12] = 63;
+        assert!(answer(&long, &set, us).is_none());
+        let mut kind = good.clone();
+        kind[12] = 0x80;
+        assert!(answer(&kind, &set, us).is_none());
+        let mut open = vec![0u8; 12];
+        open[5] = 1;
+        open.extend_from_slice(&[3, b'w', b'e', b'b']);
+        assert!(answer(&open, &set, us).is_none());
+        // Pointers: to itself, forward, in a loop, and a long chain.
+        let one = |name: &[u8]| {
+            let mut ask = vec![0u8; 12];
+            ask[5] = 1;
+            ask.extend_from_slice(name);
+            ask.extend_from_slice(&[0, 1, 0, 1]);
+            ask
+        };
+        assert!(answer(&one(&[0xc0, 12]), &set, us).is_none());
+        assert!(answer(&one(&[0xc0, 20]), &set, us).is_none());
+        assert!(answer(&one(&[1, b'a', 0xc0, 12]), &set, us).is_none());
+        // Questions that each point at the name of the one before, the last asking (A) for what
+        // is `hops` pointers away from "web": four hops are followed, five not.
+        let chained = |hops: usize| {
+            let mut ask = vec![0u8; 12];
+            ask[5] = (hops + 1) as u8;
+            ask.extend_from_slice(&[3, b'w', b'e', b'b', 0, 0, 28, 0, 1]);
+            let mut before = 12u8;
+            for hop in 0..hops {
+                let at = ask.len() as u8;
+                let kind = if hop + 1 == hops { 1 } else { 28 };
+                ask.extend_from_slice(&[0xc0, before, 0, kind, 0, 1]);
+                before = at;
+            }
+            ask
+        };
+        assert!(answer(&chained(4), &names(&["web"]), us).is_some());
+        assert!(answer(&chained(5), &names(&["web"]), us).is_none());
+        // A name past 255 bytes.
+        let label = "a".repeat(63);
+        let huge = format!("{label}.{label}.{label}.{label}.{label}");
+        assert!(answer(&query(&[(&huge, 1, 1)]), &set, us).is_none());
+        // Over a frame.
+        let mut big = good.clone();
+        big.resize(MAX_PACKET + 1, 0);
+        assert!(answer(&big, &set, us).is_none());
+        // Bytes that are no UTF-8.
+        let mut bad = good;
+        bad[13] = 0xff;
+        assert!(answer(&bad, &set, us).is_none());
+    }
+
+    #[test]
+    fn mdns_answers_only_a_query_to_the_group_from_its_port_on_the_link_it_came_in_on() {
+        let (links, set) = (links3(), names(&[WEB]));
+        let ask = || query(&[(WEB, 1, 1)]);
+        let said = |h: Heard| reply(&h, PORT, &links, &set, &mut fresh(), Instant::now()).is_some();
+        assert!(said(heard(ask(), "10.9.0.7:5353", GROUP, 2)));
+        // To one address (not the group), a legacy unicast query (another port: its reply
+        // would go to whoever the source says), a source off the link, an interface it is not on.
+        assert!(!said(heard(ask(), "10.9.0.7:5353", Ipv4Addr::new(10, 9, 0, 1), 2)));
+        assert!(!said(heard(ask(), "10.9.0.7:40000", GROUP, 2)));
+        assert!(!said(heard(ask(), "10.9.1.7:5353", GROUP, 2)));
+        assert!(!said(heard(ask(), "203.0.113.9:5353", GROUP, 2)));
+        assert!(!said(heard(ask(), "10.9.0.7:5353", GROUP, 9)));
+    }
+
+    #[test]
+    fn mdns_holds_its_rate_limit() {
+        let (links, set) = (links3(), names(&[WEB]));
+        let ask = heard(query(&[(WEB, 1, 1)]), "10.9.0.7:5353", GROUP, 2);
+        let (mut limit, start) = (fresh(), Instant::now());
+        let answered = (0..1000)
+            .filter(|_| reply(&ask, PORT, &links, &set, &mut limit, start).is_some())
+            .count();
+        assert_eq!(answered, PER_SECOND as usize);
+        // A second on, it answers again, and again to the limit.
+        let later = start + Duration::from_millis(1100);
+        let answered = (0..1000)
+            .filter(|_| reply(&ask, PORT, &links, &set, &mut limit, later).is_some())
+            .count();
+        assert_eq!(answered, PER_SECOND as usize);
+        // What it would not answer costs none of it.
+        let other = heard(query(&[("other.kith.local", 1, 1)]), "10.9.0.7:5353", GROUP, 2);
+        let mut limit = fresh();
+        assert!((0..1000).all(|_| reply(&other, PORT, &links, &set, &mut limit, start).is_none()));
+        assert!(reply(&ask, PORT, &links, &set, &mut limit, start).is_some());
+    }
+
+    /// A response is no longer than a frame at the most a packet may ask for.
+    #[test]
+    fn mdns_a_response_for_the_most_names_fits_a_frame() {
+        let label = "a".repeat(63);
+        let all: BTreeSet<String> = (0..QUESTIONS)
+            .map(|n| format!("{n:02}{}{LAN_SUFFIX}", &label[2..]))
+            .collect();
+        let ask: Vec<(String, u16, u16)> = all.iter().map(|name| (name.clone(), 1, 1)).collect();
+        let ask: Vec<(&str, u16, u16)> = ask.iter().map(|(name, a, b)| (name.as_str(), *a, *b)).collect();
+        let out = answer(&query(&ask), &all, Ipv4Addr::new(10, 9, 0, 1)).unwrap();
+        assert_eq!(records(&out).len(), QUESTIONS);
+        assert!(out.len() < 1472, "{}", out.len());
+    }
+
+    /// The real thing on a loopback: a query to the group is answered, one for another name is
+    /// not. (Skipped where the host has no multicast on its loopback.)
+    #[tokio::test]
+    async fn mdns_answers_a_multicast_query_on_a_loopback_socket() {
+        let Ok(lo) = if_nametoindex("lo") else { return };
+        let link = Link {
+            index: lo as i32,
+            addr: Ipv4Addr::LOCALHOST,
+            mask: Ipv4Addr::new(255, 0, 0, 0),
+        };
+        let Ok(first) = open(0) else { return };
+        let first = std::net::UdpSocket::from(first);
+        let port = first.local_addr().unwrap().port();
+        let (Ok(second), true) = (open(port), join(&first, &link)) else {
+            return eprintln!("no multicast on the loopback here: skipped");
+        };
+        assert!(join(&second, &link));
+        let (responder, client) = (
+            UdpSocket::from_std(first).unwrap(),
+            UdpSocket::from_std(second.into()).unwrap(),
+        );
+        let (stop, stopping) = watch::channel(false);
+        let set = Arc::new(names(&[WEB]));
+        let served = tokio::spawn(serve(
+            responder,
+            port,
+            move || vec![link],
+            move || set.clone(),
+            stopping,
+        ));
+        let mut buf = vec![0u8; MAX_PACKET];
+        // What it says on its own first: that it is there (a response is what is heard from here).
+        let mut next = async |client: &UdpSocket, wait: u64| {
+            loop {
+                let heard = tokio::time::timeout(Duration::from_secs(wait), client.recv(&mut buf)).await;
+                match heard {
+                    Ok(Ok(n)) if buf[2] & 0x80 != 0 => return Some(buf[..n].to_vec()),
+                    Ok(Ok(_)) => {}
+                    _ => return None,
+                }
+            }
+        };
+        let Some(unsolicited) = next(&client, 5).await else {
+            served.abort();
+            return eprintln!("no multicast on the loopback here: skipped");
+        };
+        assert_eq!(records(&unsolicited)[0].0, WEB);
+        for (name, answered) in [("other.kith.local", false), (WEB, true)] {
+            send(client.as_raw_fd(), &query(&[(name, 1, 1)]), &link, port);
+            let said = next(&client, if answered { 5 } else { 1 }).await;
+            assert_eq!(said.is_some(), answered, "{name}");
+            if let Some(said) = said {
+                assert_eq!(records(&said), [(WEB.to_string(), Ipv4Addr::LOCALHOST, 120, 0x8001)]);
+            }
+        }
+        stop.send(true).unwrap();
+        served.await.unwrap();
+    }
+}

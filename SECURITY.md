@@ -855,6 +855,31 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   is each node's own word (`status.serves`, and the address it joined from): an ingress worker (its
   Node says `ingress`, below) or a worker that is sent the whole store can say it serves ingress and is
   then answered beside the others; any other worker cannot.
+- **LAN names (`spec.lan`, `--mdns`) are a LAN CA that can vouch for `.kith.local` and a UDP listener.**
+  A Service with `lan` is served on 443 as `NAME.kith.local`, and with `--mdns` (off unless given;
+  needs `--ingress`) the node answers an mDNS query for that name on UDP 5353 with its own IPv4 address
+  on the interface the query came in on. Whoever may write a Service decides which `kith.local` names
+  there are and so which are answered (the first Service to have a name keeps it, as with a host).
+  - *The CA.* The LAN root is a second CA, apart from the node CA, made on a node that holds the CA key and
+    kept beside `ca.key` (`lan.key`, 0600; a control node that joined has none, as it has no CA key). It
+    carries a **name constraint**: permitted DNS `.kith.local` only (the dot matters: `webkith.local` is
+    out), server authentication only, no CA below it. A client that trusts it (and only it: the node CA is
+    not handed out for this) checks every certificate that key signs against the constraint, so a
+    machine that trusts the LAN root cannot be sent to `example.com` by it. This holds only for a client
+    that enforces name constraints (current browsers, curl and rustls do; an old TLS stack may not):
+    trust the root where the clients are known to. Anyone who has the LAN key can make a certificate for
+    any `.kith.local` name; the key is the CA holder's, and the leaf certificates (90 days, renewed in
+    their last third) and the root's certificate (the Secret `kith-system/lan-ca`, `ca.crt`, public) are
+    written by that node alone: another node's write of either is refused.
+  - *The listener.* Off by default. IPv4 `A` only. It reads a datagram only if it was sent to the mDNS
+    group, from source port 5353, by a host on the link it came in on, and no bigger than one frame with at
+    most 16 questions; a query from any other port (which asks for a unicast reply) is not answered, so
+    it cannot be aimed at a third party, and every reply goes to the group. At most 20 replies a second in
+    all; what it would not answer costs none of that. It does not probe or defend a name: a host on the
+    LAN that answers for the same name wins or loses with the client's cache, and an attacker on the
+    LAN can answer `NAME.kith.local` with another address for a client that does not check the
+    certificate (a client that does, checks it against the LAN root, which that attacker cannot make
+    a certificate under). It leaks which `NAME.kith.local` names exist to anyone on the link that asks.
 - **An app of a seat is in its session.** A workload with a claim on a seat that says
   `access: client` is given the seat's directory, where the session's Wayland and
   PipeWire sockets are, and connects as any program the session started would: it can

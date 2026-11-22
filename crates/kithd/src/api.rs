@@ -482,6 +482,7 @@ pub(crate) async fn plan(
         let put = crate::blobs::put_first(&state.store, &resources);
         put.and_then(|()| crate::releases::claims(&state.store, &resources))
             .and_then(|()| crate::exits::admitted(&state.store, &resources))
+            .and_then(|()| crate::ingress::lan_admitted(&state.store, &resources))
             .and_then(|()| crate::pods::unshared(&state.store, &resources))
     };
     claimed.map_err(|why| ApiError::Store(Error::Invalid(why)))?;
