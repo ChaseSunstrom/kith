@@ -9,7 +9,9 @@
 //! impersonate `example.com` to it.
 
 use super::*;
-use rcgen::{GeneralSubtree, NameConstraints};
+#[cfg(test)]
+use rcgen::SanType;
+use rcgen::{CidrSubnet, GeneralSubtree, NameConstraints};
 
 /// Every LAN name ends in this, after one label.
 pub const SUFFIX: &str = kith_api::kinds::LAN_SUFFIX;
@@ -25,33 +27,64 @@ fn root_params() -> CertificateParams {
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    // What a name constraint says is per kind of name (RFC 5280): DNS names are for the suffix
+    // alone; every IP address is excluded (an IP SAN would otherwise be unconstrained); e-mail
+    // addresses are permitted at one host that is no one's (`.invalid`, RFC 2606), which is none.
+    // (rcgen has no URI subtree: a URI is no name a TLS client matches a server against.)
     params.name_constraints = Some(NameConstraints {
-        permitted_subtrees: vec![GeneralSubtree::DnsName(SUFFIX.into())],
-        excluded_subtrees: vec![],
+        permitted_subtrees: vec![
+            GeneralSubtree::DnsName(SUFFIX.into()),
+            GeneralSubtree::Rfc822Name("kith-lan.invalid".into()),
+        ],
+        excluded_subtrees: vec![
+            GeneralSubtree::IpAddress(CidrSubnet::V4([0; 4], [0; 4])),
+            GeneralSubtree::IpAddress(CidrSubnet::V6([0; 16], [0; 16])),
+        ],
     });
     params.not_after = rcgen::date_time_ymd(year_in(5), 1, 1);
     params
 }
 
-/// The LAN root: its key, and its certificate (PEM) as a client is given it to trust.
+/// The LAN root: its key, its certificate (PEM) as a client is given it to trust, and when
+/// that certificate ends (seconds since 1970).
 pub struct Lan {
     key: KeyPair,
     pub cert: String,
+    until: u64,
 }
+
+/// A root with this much left is said to be near its end in the log, at each start.
+const NEAR_END: Duration = Duration::from_secs(180 * 86_400);
 
 impl Lan {
     pub fn create() -> Fallible<Lan> {
+        Lan::made(root_params())
+    }
+
+    fn made(params: CertificateParams) -> Fallible<Lan> {
         let key = tls("making the LAN CA key", KeyPair::generate())?;
-        let cert = tls("making the LAN CA certificate", root_params().self_signed(&key))?.pem();
-        Ok(Lan { key, cert })
+        let cert = tls("making the LAN CA certificate", params.self_signed(&key))?.pem();
+        Lan::read(&key.serialize_pem(), cert)
     }
 
     pub(super) fn read(key: &str, cert: String) -> Fallible<Lan> {
-        ca_cert(&cert)?;
-        Ok(Lan {
+        let der = ca_cert(&cert)?;
+        let (_, until) = crate::ingress::validity(&der).ok_or("the LAN CA's certificate has no validity")?;
+        let lan = Lan {
             key: tls("reading the LAN CA key", KeyPair::from_pem(key))?,
             cert,
-        })
+            until,
+        };
+        let left = lan.until.saturating_sub(kith_api::store::now());
+        if left < NEAR_END.as_secs() {
+            // (Leaves are not made past it, `issue`; the root is made again by removing `lan.key` and
+            // `lan.crt` and restarting, and every client then trusts the new one.)
+            eprintln!(
+                "kithd: the LAN CA's certificate ends in {} days: a new root is needed, and every client that trusts it must be given it again",
+                left / 86_400
+            );
+        }
+        Ok(lan)
     }
 
     pub(super) fn key_pem(&self) -> String {
@@ -62,12 +95,28 @@ impl Lan {
     /// what is not one is refused here as well as by the verifier.
     pub fn issue(&self, label: &str) -> Fallible<(String, String)> {
         valid_name(label)?;
+        let ends = kith_api::store::now() + LEAF_LIFE.as_secs();
+        if ends > self.until {
+            return Err("the LAN CA's certificate ends before a new leaf would: make a new LAN root".into());
+        }
         self.sign(vec![format!("{label}{SUFFIX}")])
     }
 
     /// Whatever `names`, which the root's constraint is for a verifier to refuse (a test's).
     fn sign(&self, names: Vec<String>) -> Fallible<(String, String)> {
-        let mut params = tls("naming the certificate", CertificateParams::new(names))?;
+        let params = tls("naming the certificate", CertificateParams::new(names))?;
+        self.sign_params(params)
+    }
+
+    /// Whatever subject alternative names, as `sign` (a test's: an address, an e-mail).
+    #[cfg(test)]
+    fn sign_sans(&self, sans: Vec<SanType>) -> Fallible<(String, String)> {
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = sans;
+        self.sign_params(params)
+    }
+
+    fn sign_params(&self, mut params: CertificateParams) -> Fallible<(String, String)> {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
@@ -134,6 +183,23 @@ mod tests {
             let (leaf, _) = lan.sign(vec![name.into()]).unwrap();
             assert!(!verified(&lan.cert, &leaf, name), "{name}");
         }
+        // An address is no name under .kith.local: the root vouches for none, whichever way it
+        // is offered (a name constraint on DNS names alone leaves IP SANs free, RFC 5280).
+        for ip in ["192.168.1.10", "10.0.0.1", "127.0.0.1", "fd00::1", "2001:db8::1"] {
+            let addr: std::net::IpAddr = ip.parse().unwrap();
+            let (leaf, _) = lan.sign_sans(vec![SanType::IpAddress(addr)]).unwrap();
+            assert!(!verified(&lan.cert, &leaf, ip), "{ip}");
+            // Nor does an address beside a good name pass for the leaf as a whole.
+            let both = vec![
+                SanType::DnsName("web.kith.local".try_into().unwrap()),
+                SanType::IpAddress(addr),
+            ];
+            let (leaf, _) = lan.sign_sans(both).unwrap();
+            assert!(!verified(&lan.cert, &leaf, "web.kith.local"), "{ip} beside a name");
+        }
+        // E-mail and URI SANs are not tested here: webpki (rustls' verifier) takes no server
+        // name from them and ignores them, so it cannot refuse a leaf for one; the root permits
+        // only a reserved e-mail domain, which a verifier that does check them (OpenSSL) enforces.
         // One name in range does not carry another along.
         let (both, _) = lan.sign(vec!["web.kith.local".into(), "example.com".into()]).unwrap();
         assert!(!verified(&lan.cert, &both, "web.kith.local"));
@@ -142,6 +208,29 @@ mod tests {
         for label in ["", "A", "a.b", "web.kith.local", "-x", "example.com"] {
             assert!(lan.issue(label).is_err(), "{label}");
         }
+    }
+
+    /// No leaf is made that would outlive the root, however the root came by (made, or read back).
+    #[test]
+    fn a_root_near_its_end_makes_no_leaf_that_would_outlive_it() {
+        let soon = root_params_ending(SystemTime::now() + Duration::from_secs(30 * 86_400));
+        let lan = Lan::made(soon).unwrap();
+        let err = lan.issue("web").unwrap_err();
+        assert!(err.contains("ends before"), "{err}");
+        let again = Lan::read(&lan.key.serialize_pem(), lan.cert.clone()).unwrap();
+        assert!(again.issue("web").is_err());
+        // A root with years left is as it was; a leaf may end only as the root does at most.
+        let far = Lan::create().unwrap();
+        let (leaf, _) = far.issue("web").unwrap();
+        let (_, leaf_ends) = crate::ingress::validity(&certs(&leaf).unwrap().remove(0)).unwrap();
+        assert!(leaf_ends <= far.until);
+    }
+
+    fn root_params_ending(at: SystemTime) -> CertificateParams {
+        let mut params = root_params();
+        let secs = at.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(secs);
+        params
     }
 
     #[test]

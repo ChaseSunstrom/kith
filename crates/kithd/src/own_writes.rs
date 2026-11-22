@@ -448,7 +448,14 @@ fn made(store: &Store, prefix: Ipv6Addr, by: (&str, bool), resource: &Resource) 
                     || hosts
                         .iter()
                         .any(|(host, e)| lan(host) && crate::ingress::tls_secret(host, e) == key));
-            for_lan || orders && (account || hosts.iter().any(|(host, e)| crate::ingress::tls_secret(host, e) == key))
+            // (The ACME orders are for hosts that are no LAN name: the leader's or an ingress node's
+            // word is no more than that for a LAN host, whose certificate its holder alone makes.)
+            for_lan
+                || orders
+                    && (account
+                        || hosts
+                            .iter()
+                            .any(|(host, e)| !lan(host) && crate::ingress::tls_secret(host, e) == key))
         }
     };
     match allowed {
@@ -1011,6 +1018,21 @@ mod tests {
         ] {
             let said = made(&store, prefix, (who, false), &secret(name));
             assert_eq!(said.is_ok(), ok, "{who} writing {name}: {said:?}");
+        }
+        // A leader, and a node that serves ingress, that is not the CA holder: `by.1` is the leader,
+        // and an ingress node's own word (status and spec) is the other way in to `orders`.
+        store
+            .apply(named("Node", "edge", serde_json::json!({ "ingress": true })))
+            .unwrap();
+        store
+            .set_status("Node/edge", Some(serde_json::json!({ "serves": { "ingress": true } })))
+            .unwrap();
+        for (who, leader) in [("other", true), ("edge", false), ("edge", true)] {
+            let said = made(&store, prefix, (who, leader), &secret("tls-web.kith.local"));
+            assert!(
+                said.is_err(),
+                "{who} (leader {leader}) writing a LAN certificate: {said:?}"
+            );
         }
         let mut root = secret("lan-ca");
         root.metadata.namespace = Some("kith-system".into());

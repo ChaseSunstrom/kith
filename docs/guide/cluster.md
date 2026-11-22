@@ -436,8 +436,14 @@ spec:
   its own IPv4 address on the interface the query came in on, TTL 120; it serves 443 for it as it does
   for an `expose`d host. Only IPv4 `A`; no DNS-SD; no unicast replies. A router that does not pass
   multicast, or a client with no mDNS, does not see it: give the name in the client's hosts file.
+  It answers on every up multicast interface with an IPv4 address (not a tunnel); `--mdns-interface
+  enp3s0,wlan0` limits it to those. At most 20 replies a second, 4 to any one host.
 - **The certificate** is made by the cluster's LAN CA, a root of its own that may vouch for
-  `.kith.local` and nothing else (a name constraint in the certificate itself). Its certificate is in the
+  `.kith.local` DNS names and nothing else (a name constraint in the certificate itself: no IP
+  address either) for a client that enforces name constraints. It lasts five years and no leaf is
+  made that would outlive it; the log says so in its last 180 days. Making a new root is not yet
+  automatic (follow-up): remove `lan.key` and `lan.crt` on the CA holder, delete the Secrets
+  `tls-NAME.kith.local` so each leaf is made again under it, and trust the new `ca.crt`. Its certificate is in the
   Secret `kith-system/lan-ca` (`ca.crt`) once a Service has `lan`; put it in a client's trust store (or
   `curl --cacert`) and only the LAN names are trusted by it: `kith get secret lan-ca -n kith-system -o
   yaml`. The node CA is not handed out for this. Leaves last 90 days and are made again in the last

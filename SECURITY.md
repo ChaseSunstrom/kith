@@ -862,20 +862,33 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   there are and so which are answered (the first Service to have a name keeps it, as with a host).
   - *The CA.* The LAN root is a second CA, apart from the node CA, made on a node that holds the CA key and
     kept beside `ca.key` (`lan.key`, 0600; a control node that joined has none, as it has no CA key). It
-    carries a **name constraint**: permitted DNS `.kith.local` only (the dot matters: `webkith.local` is
-    out), server authentication only, no CA below it. A client that trusts it (and only it: the node CA is
-    not handed out for this) checks every certificate that key signs against the constraint, so a
-    machine that trusts the LAN root cannot be sent to `example.com` by it. This holds only for a client
-    that enforces name constraints (current browsers, curl and rustls do; an old TLS stack may not):
-    trust the root where the clients are known to. Anyone who has the LAN key can make a certificate for
-    any `.kith.local` name; the key is the CA holder's, and the leaf certificates (90 days, renewed in
-    their last third) and the root's certificate (the Secret `kith-system/lan-ca`, `ca.crt`, public) are
-    written by that node alone: another node's write of either is refused.
+    carries a **name constraint** (RFC 5280, which constrains each kind of name by its own subtrees):
+    DNS names permitted under `.kith.local` only (the dot matters: `webkith.local` is out); every IP
+    address, IPv4 and IPv6, excluded, so no certificate it signs is good for `192.168.1.10` or any
+    other address; e-mail names permitted under a reserved domain only (`kith-lan.invalid`); server
+    authentication only, no CA below it. What it can vouch for is therefore a DNS name under
+    `.kith.local`, and nothing else a client checks. What it cannot: URI names (rcgen has no URI subtree
+    to constrain, and a TLS server name is never a URI), and anything for a client that does not enforce
+    name constraints (current browsers, curl and rustls do; an old TLS stack may not; rustls' verifier
+    takes no name from an e-mail or URI at all, so those two are constrained only for a verifier that
+    uses them, such as OpenSSL's). Trust the root where the clients are known to enforce. Anyone who has
+    the LAN key can make a certificate for any `.kith.local` name; the key is the CA holder's, and the
+    leaf certificates (90 days, renewed in their last third) and the root's certificate (the Secret
+    `kith-system/lan-ca`, `ca.crt`, public) are written by that node alone: another node's write of
+    either is refused, the leader and an ingress node included (the ACME-order rule that lets them
+    write an exposed host's certificate does not cover a `.kith.local` host). The root lasts five years:
+    no leaf is made that would outlive it, and the log says so for the last 180 days (making a new root
+    is a manual follow-up, see the cluster guide).
   - *The listener.* Off by default. IPv4 `A` only. It reads a datagram only if it was sent to the mDNS
     group, from source port 5353, by a host on the link it came in on, and no bigger than one frame with at
     most 16 questions; a query from any other port (which asks for a unicast reply) is not answered, so
     it cannot be aimed at a third party, and every reply goes to the group. At most 20 replies a second in
-    all; what it would not answer costs none of that. It does not probe or defend a name: a host on the
+    all and 4 to any one host; what it would not answer costs none of that. By default it answers on every
+    up, multicast, non-tunnel interface with an IPv4 address; `--mdns-interface NAMES` narrows it to the
+    named ones (a laptop's guest network, say). It does **not** check that a query's IP TTL is 255 (RFC
+    6762's guard against a routed-in packet): the `nix` in use has no safe way to read it and the
+    workspace forbids `unsafe`; the on-link source check covers a source that is not spoofed, the
+    rates bound the rest (a follow-up when a safe form exists). It does not probe or defend a name: a host on the
     LAN that answers for the same name wins or loses with the client's cache, and an attacker on the
     LAN can answer `NAME.kith.local` with another address for a client that does not check the
     certificate (a client that does, checks it against the LAN root, which that attacker cannot make

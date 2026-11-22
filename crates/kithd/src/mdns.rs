@@ -9,7 +9,15 @@
 //! sends: a spoofed source could aim it at a third party), and always replies to the group, so
 //! no packet it receives sets where one goes. A packet is read whole or dropped: no bigger than
 //! one frame, at most [`QUESTIONS`] questions, names without a forward pointer. What it answers
-//! is bounded: [`PER_SECOND`] replies a second in all, and a name asked twice is answered once.
+//! is bounded: [`PER_SECOND`] replies a second in all and [`PER_SOURCE`] to any one host, and a
+//! name asked twice is answered once. With `--mdns-interface` it answers on the named interfaces
+//! only (default: every up, multicast, non-tunnel interface with an IPv4 address).
+//!
+//! One check RFC 6762 allows is not made here: that a query's IP TTL is 255 (a packet that was
+//! routed in has less). Reading it wants IP_RECVTTL (or IP_MINTTL set on the socket), which the
+//! `nix` this crate uses (0.29) has no safe form of, and the workspace forbids `unsafe`; the
+//! source-on-the-link check above does the same work for a source that is not spoofed, and the
+//! rest is bounded by the rates. (A follow-up: a newer `nix`, or a dependency, with a safe form.)
 //! The names it knows are those of the store, read again at most once a second and only when
 //! the store has changed.
 //!
@@ -26,7 +34,7 @@ use nix::sys::socket::{
     AddressFamily, ControlMessage, ControlMessageOwned, IpMembershipRequest, MsgFlags, SockFlag, SockType, SockaddrIn,
     bind, recvmsg, sendmsg, setsockopt, socket,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -46,6 +54,8 @@ const MAX_PACKET: usize = 1500;
 const QUESTIONS: usize = 16;
 /// The replies sent in any one second, whoever asks.
 const PER_SECOND: u32 = 20;
+/// The replies sent in any one second to the queries of one host.
+const PER_SOURCE: u32 = 4;
 
 /// An interface this node is on: where it was heard, and the address it answers with.
 #[derive(Clone, Copy, Debug)]
@@ -150,19 +160,37 @@ struct Heard {
     index: i32,
 }
 
-/// At most [`PER_SECOND`] replies in each second.
+/// At most [`PER_SECOND`] replies in each second in all, and [`PER_SOURCE`] to the queries of
+/// any one host (so one noisy host cannot spend the rest's share).
 struct Limit {
     since: Instant,
     sent: u32,
+    /// What each source has had answered this second (no more entries than [`PER_SECOND`]).
+    by_source: BTreeMap<Ipv4Addr, u32>,
 }
 
 impl Limit {
-    fn allow(&mut self, now: Instant) -> bool {
-        if now.duration_since(self.since) >= Duration::from_secs(1) {
-            (self.since, self.sent) = (now, 0);
+    fn new(now: Instant) -> Self {
+        Limit {
+            since: now,
+            sent: 0,
+            by_source: BTreeMap::new(),
         }
+    }
+
+    fn allow(&mut self, now: Instant, source: Ipv4Addr) -> bool {
+        if now.duration_since(self.since) >= Duration::from_secs(1) {
+            *self = Limit::new(now);
+        }
+        // (Only what is answered is counted, in the whole and by source: what is refused costs
+        // the others nothing, and the table is no bigger than the whole's cap.)
+        let mine = self.by_source.get(&source).copied().unwrap_or(0);
+        if mine >= PER_SOURCE || self.sent >= PER_SECOND {
+            return false;
+        }
+        self.by_source.insert(source, mine + 1);
         self.sent += 1;
-        self.sent <= PER_SECOND
+        true
     }
 }
 
@@ -185,7 +213,7 @@ fn reply<'a>(
         return None;
     }
     let out = answer(&heard.packet, names, link.addr)?;
-    limit.allow(now).then_some((out, link))
+    limit.allow(now, *heard.from.ip()).then_some((out, link))
 }
 
 /// The socket: UDP `port` on every address (shared, as other mDNS responders on the host
@@ -210,12 +238,14 @@ fn join(fd: &impl AsFd, link: &Link) -> bool {
 }
 
 /// The interfaces that are up, carry multicast, have an IPv4 address and are not the loopback or
-/// a tunnel (the mesh's WireGuard is one: its peers are asked for names by other means).
-fn links() -> Vec<Link> {
+/// a tunnel (the mesh's WireGuard is one: its peers are asked for names by other means); of
+/// those, only the ones in `only` when it names any (`--mdns-interface`).
+fn links(only: &[String]) -> Vec<Link> {
     let Ok(all) = getifaddrs() else { return Vec::new() };
     let skip = InterfaceFlags::IFF_LOOPBACK | InterfaceFlags::IFF_POINTOPOINT;
     let need = InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING | InterfaceFlags::IFF_MULTICAST;
     all.filter(|one| one.flags.contains(need) && !one.flags.intersects(skip))
+        .filter(|one| only.is_empty() || only.contains(&one.interface_name))
         .filter_map(|one| {
             let addr = one.address?.as_sockaddr_in()?.ip();
             let mask = one.netmask?.as_sockaddr_in()?.ip();
@@ -276,14 +306,7 @@ async fn serve(
     mut stopping: watch::Receiver<bool>,
 ) {
     let fd = socket.as_raw_fd();
-    let (mut limit, mut joined, mut known) = (
-        Limit {
-            since: Instant::now(),
-            sent: 0,
-        },
-        BTreeSet::new(),
-        Vec::new(),
-    );
+    let (mut limit, mut joined, mut known) = (Limit::new(Instant::now()), BTreeSet::new(), Vec::new());
     let (mut announced, mut buf) = (false, vec![0u8; MAX_PACKET]);
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     loop {
@@ -325,8 +348,9 @@ async fn serve(
     }
 }
 
-/// Answer for the LAN names of the store's Services, until `stopping`.
-pub async fn run(shared: Arc<Shared>, stopping: watch::Receiver<bool>) {
+/// Answer for the LAN names of the store's Services, until `stopping`: on every interface that
+/// qualifies, or only on those `only` names when it names any.
+pub async fn run(shared: Arc<Shared>, only: Vec<String>, stopping: watch::Receiver<bool>) {
     let Some(cluster) = &shared.cluster else { return };
     let prefix = crate::mesh::prefix(&cluster.me.ca);
     let opened = open(PORT)
@@ -335,7 +359,13 @@ pub async fn run(shared: Arc<Shared>, stopping: watch::Receiver<bool>) {
         Ok(socket) => socket,
         Err(e) => return eprintln!("kithd: mdns: opening UDP {PORT}: {e}"),
     };
-    eprintln!("kithd: mdns: answering for NAME{LAN_SUFFIX} on UDP {PORT}");
+    match only.is_empty() {
+        true => eprintln!("kithd: mdns: answering for NAME{LAN_SUFFIX} on UDP {PORT}, on every LAN interface"),
+        false => eprintln!(
+            "kithd: mdns: answering for NAME{LAN_SUFFIX} on UDP {PORT}, on {}",
+            only.join(", ")
+        ),
+    }
     let (mut seen, mut last, mut held) = (u64::MAX, None::<Instant>, Arc::new(BTreeSet::new()));
     let names = move || {
         let (now, generation) = (Instant::now(), *shared.generation.borrow());
@@ -347,7 +377,7 @@ pub async fn run(shared: Arc<Shared>, stopping: watch::Receiver<bool>) {
         }
         held.clone()
     };
-    serve(socket, PORT, links, names, stopping).await;
+    serve(socket, PORT, move || links(&only), names, stopping).await;
 }
 
 #[cfg(test)]
@@ -402,10 +432,7 @@ mod tests {
     }
 
     fn fresh() -> Limit {
-        Limit {
-            since: Instant::now(),
-            sent: 0,
-        }
+        Limit::new(Instant::now())
     }
 
     /// The (name, address, ttl, class) of each record of a response.
@@ -565,21 +592,53 @@ mod tests {
         let (links, set) = (links3(), names(&[WEB]));
         let ask = heard(query(&[(WEB, 1, 1)]), "10.9.0.7:5353", GROUP, 2);
         let (mut limit, start) = (fresh(), Instant::now());
+        // One host gets its share, and no more.
         let answered = (0..1000)
             .filter(|_| reply(&ask, PORT, &links, &set, &mut limit, start).is_some())
             .count();
-        assert_eq!(answered, PER_SECOND as usize);
-        // A second on, it answers again, and again to the limit.
+        assert_eq!(answered, PER_SOURCE as usize);
+        // A second on, it answers again, and again to the share.
         let later = start + Duration::from_millis(1100);
         let answered = (0..1000)
             .filter(|_| reply(&ask, PORT, &links, &set, &mut limit, later).is_some())
             .count();
-        assert_eq!(answered, PER_SECOND as usize);
+        assert_eq!(answered, PER_SOURCE as usize);
+        // The noisy one leaves the others theirs, up to the cap on all of them.
+        let mut limit = fresh();
+        for _ in 0..1000 {
+            reply(&ask, PORT, &links, &set, &mut limit, start);
+        }
+        let others = (1..=250)
+            .filter(|n| {
+                let from = format!("10.9.0.{n}:5353");
+                let other = heard(query(&[(WEB, 1, 1)]), &from, GROUP, 2);
+                (0..PER_SOURCE).all(|_| reply(&other, PORT, &links, &set, &mut limit, start).is_some())
+            })
+            .count();
+        assert_eq!(others, ((PER_SECOND - PER_SOURCE) / PER_SOURCE) as usize);
+        assert_eq!(limit.sent, PER_SECOND);
+        // (Only what is answered is counted, so the table is no bigger than the cap on all.)
+        assert!(limit.by_source.len() <= PER_SECOND as usize);
         // What it would not answer costs none of it.
         let other = heard(query(&[("other.kith.local", 1, 1)]), "10.9.0.7:5353", GROUP, 2);
         let mut limit = fresh();
         assert!((0..1000).all(|_| reply(&other, PORT, &links, &set, &mut limit, start).is_none()));
         assert!(reply(&ask, PORT, &links, &set, &mut limit, start).is_some());
+    }
+
+    /// Named interfaces narrow the links; a name no interface has leaves none (never all).
+    #[test]
+    fn mdns_answers_only_on_the_interfaces_it_is_told_to() {
+        assert!(links(&["no-such-interface0".to_string()]).is_empty());
+        let all = links(&[]);
+        for link in &all {
+            let name = nix::net::if_::if_indextoname(link.index as u32)
+                .unwrap()
+                .into_string()
+                .unwrap();
+            let only = links(&[name]);
+            assert!(!only.is_empty() && only.iter().all(|one| one.index == link.index));
+        }
     }
 
     /// A response is no longer than a frame at the most a packet may ask for.
@@ -597,20 +656,34 @@ mod tests {
     }
 
     /// The real thing on a loopback: a query to the group is answered, one for another name is
-    /// not. (Skipped where the host has no multicast on its loopback.)
+    /// not. A host with no multicast on its loopback fails it, unless `KITH_SKIP_MULTICAST=1` says
+    /// that is known (then it says so and stops): a skip is not to read as a pass.
+    fn no_multicast(why: &str) {
+        let skip = std::env::var("KITH_SKIP_MULTICAST").is_ok_and(|v| v == "1");
+        assert!(
+            skip,
+            "{why}: no multicast on the loopback here (set KITH_SKIP_MULTICAST=1 to skip)"
+        );
+        eprintln!("{why}: no multicast on the loopback here: SKIPPED (KITH_SKIP_MULTICAST=1)");
+    }
+
     #[tokio::test]
     async fn mdns_answers_a_multicast_query_on_a_loopback_socket() {
-        let Ok(lo) = if_nametoindex("lo") else { return };
+        let Ok(lo) = if_nametoindex("lo") else {
+            return no_multicast("no lo");
+        };
         let link = Link {
             index: lo as i32,
             addr: Ipv4Addr::LOCALHOST,
             mask: Ipv4Addr::new(255, 0, 0, 0),
         };
-        let Ok(first) = open(0) else { return };
+        let Ok(first) = open(0) else {
+            return no_multicast("opening");
+        };
         let first = std::net::UdpSocket::from(first);
         let port = first.local_addr().unwrap().port();
         let (Ok(second), true) = (open(port), join(&first, &link)) else {
-            return eprintln!("no multicast on the loopback here: skipped");
+            return no_multicast("joining");
         };
         assert!(join(&second, &link));
         let (responder, client) = (
@@ -640,7 +713,7 @@ mod tests {
         };
         let Some(unsolicited) = next(&client, 5).await else {
             served.abort();
-            return eprintln!("no multicast on the loopback here: skipped");
+            return no_multicast("hearing");
         };
         assert_eq!(records(&unsolicited)[0].0, WEB);
         for (name, answered) in [("other.kith.local", false), (WEB, true)] {

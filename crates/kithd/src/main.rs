@@ -213,6 +213,16 @@ struct Args {
     /// this node's address on the interface the query came in on (off by default)
     #[arg(long, env = "KITH_MDNS", requires = "ingress")]
     mdns: bool,
+    /// Answer mDNS only on these interfaces (comma-separated names, e.g. enp3s0); default: every
+    /// up, multicast, non-tunnel interface with an IPv4 address
+    #[arg(
+        long,
+        env = "KITH_MDNS_INTERFACE",
+        requires = "mdns",
+        value_delimiter = ',',
+        value_name = "NAMES"
+    )]
+    mdns_interface: Vec<String>,
     /// Get the certificates for exposed hosts from this ACME directory (Let's Encrypt
     /// if none is named); giving this agrees to that authority's terms. On control nodes:
     /// one that serves ingress orders for itself, and the leader for the workers that do
@@ -1311,7 +1321,7 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             };
             let lan = async {
                 if args.mdns {
-                    mdns::run(shared.clone(), stopping.clone()).await;
+                    mdns::run(shared.clone(), args.mdns_interface.clone(), stopping.clone()).await;
                 }
             };
             tokio::join!(ingress, lan);
@@ -1549,6 +1559,20 @@ mod tests {
             .expect("--mdns needs --ingress")
             .to_string();
         assert!(alone.contains("--ingress"), "{alone}");
+        // Interfaces to answer on: none named is all; it needs `--mdns`.
+        assert!(
+            parse(&["--mesh", "--ingress", "--mdns"])
+                .unwrap()
+                .mdns_interface
+                .is_empty()
+        );
+        let named = parse(&["--mesh", "--ingress", "--mdns", "--mdns-interface", "enp3s0,wlan0"]).unwrap();
+        assert_eq!(named.mdns_interface, ["enp3s0", "wlan0"]);
+        let alone = parse(&["--mesh", "--ingress", "--mdns-interface", "enp3s0"])
+            .err()
+            .expect("--mdns-interface needs --mdns")
+            .to_string();
+        assert!(alone.contains("--mdns"), "{alone}");
     }
 
     /// `--people` needs `--mesh`; its endpoint is a name or an address, with a port; and a kithd

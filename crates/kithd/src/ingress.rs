@@ -331,7 +331,7 @@ fn lan_hosts(
             Some(format!("`{name}` is not a LAN name (one DNS label): give `lan.name`"))
         } else if hosts.contains_key(&host) {
             // (Not whose: a namespace learns nothing of another's by it.)
-            Some(format!("the LAN name {host} is already taken by another Service"))
+            Some(format!("the LAN name {host} is already taken"))
         } else {
             None
         };
@@ -385,7 +385,7 @@ pub fn lan_admitted(store: &Store, resources: &[Resource]) -> Result<(), String>
         }
         if claims.iter().any(|(other, theirs)| *other != key && *theirs == name) {
             return Err(format!(
-                "Service {key} would be {name}{LAN_SUFFIX} on the LAN, which another Service has: give `lan.name` another"
+                "Service {key} would be {name}{LAN_SUFFIX} on the LAN, and that name is already taken: give `lan.name` another"
             ));
         }
     }
@@ -443,7 +443,7 @@ fn time(tag: u8, text: &[u8]) -> Option<u64> {
 }
 
 /// From when until when the certificate `der` is good.
-fn validity(der: &[u8]) -> Option<(u64, u64)> {
+pub(crate) fn validity(der: &[u8]) -> Option<(u64, u64)> {
     let (_, certificate, _) = element(der)?;
     let (_, mut signed, _) = element(certificate)?;
     // The version (if it says), the serial number, the algorithm, the issuer: then it.
@@ -1770,7 +1770,7 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         assert_eq!(hosts["dotted-name.kith.local"].to, to("dotted.name"));
         assert!(hosts.contains_key("quiet.example.org") && !hosts.contains_key("quiet.kith.local"));
         assert_eq!(hosts.len(), 4);
-        let said = "the LAN name store.kith.local is already taken by another Service";
+        let said = "the LAN name store.kith.local is already taken";
         assert_eq!(
             refused,
             BTreeMap::from([("Service/default/store".to_string(), said.to_string())])
@@ -1794,14 +1794,17 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         assert!(lan_admitted(&store, &batch("other", "  lan: { name: free }")).is_ok());
         // Another's, by its name or by one it gives.
         let err = lan_admitted(&store, &batch("other", "  lan: { name: web }")).unwrap_err();
+        assert!(err.contains("web.kith.local") && err.contains("already taken"), "{err}");
+        // It says the name is taken, not by whom nor in which namespace.
         assert!(
-            err.contains("web.kith.local") && err.contains("another Service has"),
+            !err.contains("another Service") && !err.contains("Service/default/web"),
             "{err}"
         );
         let taken = batch("web", "  lan: {}");
         let mut other_namespace = taken.clone();
         other_namespace[0].metadata.namespace = Some("team".into());
-        assert!(lan_admitted(&store, &other_namespace).is_err());
+        let err = lan_admitted(&store, &other_namespace).unwrap_err();
+        assert!(err.contains("already taken") && !err.contains("default"), "{err}");
         // Two in one Apply.
         let mut both = batch("one", "  lan: { name: same }");
         both.extend(batch("two", "  lan: { name: same }"));
