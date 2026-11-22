@@ -751,7 +751,7 @@ impl Boot {
         let mut asking = std::collections::HashMap::new();
         for card in self.asking {
             let index = card.index;
-            waiting().push((index, std::time::Instant::now()));
+            waiting().push((index, card.name.clone(), std::time::Instant::now()));
             let keep = crate::dhcp::keep(
                 card,
                 self.name.clone(),
@@ -815,6 +815,11 @@ impl Held {
         }
     }
 
+    /// Whether the card `index` has a lease the node holds.
+    fn has(&self, index: u32) -> bool {
+        self.0.iter().any(|(card, _)| *card == index)
+    }
+
     /// The card `index` is gone, and what it gave.
     fn forget(&mut self, index: u32) {
         self.0.retain(|(card, _)| *card != index);
@@ -854,11 +859,15 @@ fn took(has: Has, may: Has, gave: Has) -> Has {
 fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Lease) + Send + 'static {
     move |lease| {
         if !late {
-            waiting().retain(|(card, _)| *card != index);
+            waiting().retain(|(card, ..)| *card != index);
         }
-        let asking = boot_asking(&waiting(), std::time::Instant::now());
-        if sets_address(late, ADDRESS.get().is_some(), asking) {
-            let _ = ADDRESS.set(lease.address);
+        let asking = boot_asking(&waiting(), std::time::Instant::now(), has_carrier);
+        let refused = late && asking && ADDRESS.get().is_none();
+        if sets_address(late, ADDRESS.get().is_some(), asking) && ADDRESS.set(lease.address).is_ok() && late {
+            eprintln!(
+                "kithd: init: no card of the boot is waited for: the node's address is {}, from a card that came after boot",
+                lease.address
+            );
         }
         let servers: Vec<IpAddr> = match told {
             Some(server) => vec![server],
@@ -880,27 +889,87 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
             resolvers(&servers);
         }
         held.add(index, took(Has::default(), may, gave));
+        drop(held);
+        if refused {
+            name_after_wait(lease.address, index);
+        }
     }
 }
 
-/// The cards of the boot that ask by DHCP and have no lease yet (or are gone), and when each
-/// began to ask.
-static WAITING: std::sync::Mutex<Vec<(u32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+/// A card of the boot that asks by DHCP and has no lease yet (or is gone): its link index,
+/// its name, and when it began to ask.
+type Waited = (u32, String, std::time::Instant);
 
-fn waiting() -> std::sync::MutexGuard<'static, Vec<(u32, std::time::Instant)>> {
+static WAITING: std::sync::Mutex<Vec<Waited>> = std::sync::Mutex::new(Vec::new());
+
+fn waiting() -> std::sync::MutexGuard<'static, Vec<Waited>> {
     WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// How long a card of the boot is waited for: its first ask (four DISCOVERs, a second apart)
-/// is over well within it, and a card with no cable never leases: after it a card that came
-/// later may name the node (kithd's `main` waits 60 s for an address, then stops).
+/// How long a card of the boot is waited for whatever its link says: its first ask (four
+/// DISCOVERs, a second apart) is over well within it, and a link takes a few seconds to come
+/// up. After it a card is waited for only while its link has a carrier (a slow DHCP server
+/// is one that may answer); one with no cable never leases, and a card that came later may
+/// name the node (kithd's `main` waits 60 s for an address, then stops).
 const FIRST_LEASE: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Whether a card of the boot has had no lease for less than [`FIRST_LEASE`] since it began.
-fn boot_asking(waiting: &[(u32, std::time::Instant)], now: std::time::Instant) -> bool {
+/// How often a card of the boot with a carrier is looked at again for a lease.
+const POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long until no card of the boot is waited for any more, or none when none is waited for
+/// now: the most any has left of [`FIRST_LEASE`], and [`POLL`] for one past it that has a
+/// carrier (`carrier`, by name).
+fn wait_left(
+    waiting: &[Waited],
+    now: std::time::Instant,
+    carrier: impl Fn(&str) -> bool,
+) -> Option<std::time::Duration> {
     waiting
         .iter()
-        .any(|(_, since)| now.saturating_duration_since(*since) < FIRST_LEASE)
+        .filter_map(|(_, name, since)| {
+            match FIRST_LEASE
+                .checked_sub(now.saturating_duration_since(*since))
+                .filter(|left| !left.is_zero())
+            {
+                Some(left) => Some(left),
+                None => carrier(name).then_some(POLL),
+            }
+        })
+        .max()
+}
+
+/// Whether a link has a carrier (a cable in, a peer there): kernel says in sysfs; a link that
+/// cannot be read has none.
+fn has_carrier(name: &str) -> bool {
+    std::fs::read_to_string(std::path::Path::new("/sys/class/net").join(name).join("carrier"))
+        .is_ok_and(|text| text.trim() == "1")
+}
+
+/// Whether a card of the boot is waited for now (see [`wait_left`]).
+fn boot_asking(waiting: &[Waited], now: std::time::Instant, carrier: impl Fn(&str) -> bool) -> bool {
+    wait_left(waiting, now, carrier).is_some()
+}
+
+/// A lease of a late card that was refused the node's address only because a card of the boot
+/// was waited for: when none is any more and no address has been set (a card of the boot that
+/// had a lease would have set it), the late card's lease is the node's, if the card still
+/// holds it.
+fn name_after_wait(address: Ipv4Addr, index: u32) {
+    std::thread::spawn(move || {
+        loop {
+            let left = wait_left(&waiting(), std::time::Instant::now(), has_carrier);
+            if ADDRESS.get().is_some() || !held().has(index) {
+                return;
+            }
+            let Some(left) = left else { break };
+            std::thread::sleep(left);
+        }
+        if ADDRESS.set(address).is_ok() {
+            eprintln!(
+                "kithd: init: no card of the boot is waited for: the node's address is {address}, from a card that came after boot"
+            );
+        }
+    });
 }
 
 /// Whether a lease sets the address the node tells the cluster it has ([`ADDRESS`], once):
@@ -1049,7 +1118,7 @@ async fn rescan(
         for index in gone(&seen, &found) {
             seen.retain(|seen| *seen != index);
             held().forget(index);
-            waiting().retain(|(card, _)| *card != index);
+            waiting().retain(|(card, ..)| *card != index);
             if let Some(task) = asking.remove(&index) {
                 task.abort();
             }
@@ -1649,16 +1718,59 @@ mod tests {
     fn init_a_boot_card_with_no_cable_is_not_waited_for_after_its_first_ask() {
         let began = std::time::Instant::now();
         let after = |secs| began + std::time::Duration::from_secs(secs);
-        let waiting = [(2, began)];
-        // Asking still: a late card may not name the node.
-        assert!(boot_asking(&waiting, after(1)));
-        // The first ask is over and no lease came: the late card may.
-        assert!(!boot_asking(&waiting, after(15)));
-        assert!(sets_address(true, false, boot_asking(&waiting, after(30))));
-        // Another boot card that began later is waited for as long.
-        assert!(boot_asking(&[(2, began), (3, after(20))], after(30)));
+        let eth = |index| (index, format!("eth{index}"), began);
+        let (cabled, bare) = (|_: &str| true, |_: &str| false);
+        let waiting = [eth(2)];
+        // Asking still (whatever its link says yet): a late card may not name the node.
+        assert!(boot_asking(&waiting, after(1), bare));
+        // The first ask is over and no lease came, and no cable: the late card may.
+        assert!(!boot_asking(&waiting, after(15), bare));
+        assert!(sets_address(true, false, boot_asking(&waiting, after(30), bare)));
+        // A cabled boot card with a slow server is waited for: the late card may not.
+        assert!(boot_asking(&waiting, after(30), cabled));
+        assert!(!sets_address(true, false, boot_asking(&waiting, after(300), cabled)));
+        // Which card has the cable is told by name.
+        let only_eth3 = |name: &str| name == "eth3";
+        assert!(!boot_asking(&waiting, after(30), only_eth3));
+        assert!(boot_asking(&[eth(2), eth(3)], after(30), only_eth3));
         // None waiting.
-        assert!(!boot_asking(&[], began));
+        assert!(!boot_asking(&[], began, cabled));
+    }
+
+    #[test]
+    fn init_a_late_lease_refused_for_a_waited_boot_card_is_the_nodes_when_the_wait_ends() {
+        let began = std::time::Instant::now();
+        let after = |secs| began + std::time::Duration::from_secs(secs);
+        let secs = std::time::Duration::from_secs;
+        // The only card of the boot has no cable; the late card leases at 6 s: refused, and
+        // the re-check is due when the boot card's 15 s are over.
+        let (cabled, bare) = (|_: &str| true, |_: &str| false);
+        let waiting = [(2, "eth0".to_string(), began)];
+        assert!(!sets_address(true, false, boot_asking(&waiting, after(6), bare)));
+        assert_eq!(wait_left(&waiting, after(6), bare), Some(secs(9)));
+        // At 15 s there is no wait left, no address was set: the late card's lease is it.
+        assert_eq!(wait_left(&waiting, after(15), bare), None);
+        assert!(sets_address(true, false, boot_asking(&waiting, after(15), bare)));
+        // The newest card of the boot is the one waited for.
+        let two = [(2, "eth0".to_string(), began), (3, "eth1".to_string(), after(4))];
+        assert_eq!(wait_left(&two, after(6), bare), Some(secs(13)));
+        // A cabled card past its first ask is looked at again every second, for as long as it
+        // has the cable and no lease: the re-check never names the node over a slow server.
+        assert_eq!(wait_left(&waiting, after(30), cabled), Some(secs(1)));
+        // The boot card leased at 10 s (it left the list and set the address): the re-check
+        // finds nothing left to wait for and the address set, so it does nothing.
+        assert_eq!(wait_left(&[], after(10), cabled), None);
+        assert!(!sets_address(true, true, boot_asking(&[], after(15), cabled)));
+    }
+
+    #[test]
+    fn init_held_knows_the_cards_it_has() {
+        let mut held = Held::default();
+        assert!(!held.has(4));
+        held.add(4, Has::default());
+        assert!(held.has(4));
+        held.forget(4);
+        assert!(!held.has(4));
     }
 
     #[test]
