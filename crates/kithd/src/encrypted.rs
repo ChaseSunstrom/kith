@@ -141,6 +141,25 @@ fn temp(parent: &Path, name: &str) -> PathBuf {
     parent.join(format!(".{name}.{}.{next}.new", std::process::id()))
 }
 
+/// Erase the volume's temp files in `parent` (`.NAME.new`, `.NAME.PID.N.new`) that a start cut short
+/// left: a bare copy's is the key in clear, and nothing else would erase it for a day. Run once the
+/// key is kept, when no keep of this key still needs its temp (one that does fails its link, finds
+/// the key kept and is fine).
+fn sweep(parent: &Path, name: &str) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let stray = file.strip_prefix('.').and_then(|rest| rest.strip_suffix(".new"));
+        if stray.is_some_and(|rest| stray_of(rest) == name) {
+            // (Unlinked, not zeroed: a keep in flight may have linked its temp to the kept copy, and
+            // writing zeros through it would wipe the key.)
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// A file written whole at `new` (never there before), on the disk when this returns.
 fn stage(new: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let _ = std::fs::remove_file(new);
@@ -153,6 +172,17 @@ fn stage(new: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// of the state alone (a backup, a snapshot) then holds no key. With a secret, a bare copy of the
 /// same key (kept before) is rewritten wrapped, atomically; a bare one of another key is refused.
 fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Result<(), String> {
+    keep_with(state, dir, key, secret, &stage)
+}
+
+/// [`keep_under`], the temp file written by `write` (a seam for a disk that fails half way).
+fn keep_with(
+    state: &Path,
+    dir: &Dir,
+    key: &[u8],
+    secret: Option<&[u8]>,
+    write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
     let path = kept(state, dir);
     let stored = match secret {
         Some(secret) => {
@@ -169,17 +199,30 @@ fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Res
     // Whole under another name first, then given its name only if nothing has it: a key is
     // there entirely or not at all, and never in place of another.
     let new = temp(parent, &dir.name);
-    let named = stage(&new, &stored).and_then(|()| std::fs::hard_link(&new, &path));
-    let upgrade = named.is_err()
+    let staged = write(&new, &stored);
+    let whole = staged.is_ok();
+    let named = staged.and_then(|()| std::fs::hard_link(&new, &path));
+    // (Only a copy written whole replaces the bare one: a write cut short leaves a part of a file.)
+    let upgrade = whole
+        && named.is_err()
         && secret.is_some()
-        && std::fs::read(&path).is_ok_and(|bare| bare == key)
+        && std::fs::read(&path)
+            .map(Secret::new)
+            .is_ok_and(|bare| bare.as_slice() == key)
         && std::fs::rename(&new, &path).is_ok();
     let _ = std::fs::remove_file(&new);
     match named {
         // (On the disk before the volume's node hears that it is kept.)
-        Ok(()) => File::open(parent).and_then(|parent| parent.sync_all()).map_err(failed),
-        Err(_) if upgrade => File::open(parent).and_then(|parent| parent.sync_all()).map_err(failed),
+        Ok(()) => {
+            sweep(parent, &dir.name);
+            File::open(parent).and_then(|parent| parent.sync_all()).map_err(failed)
+        }
+        Err(_) if upgrade => {
+            sweep(parent, &dir.name);
+            File::open(parent).and_then(|parent| parent.sync_all()).map_err(failed)
+        }
         Err(_) if held_under(state, dir, secret).is_ok_and(|held| held.as_deref().map(Vec::as_slice) == Some(key)) => {
+            sweep(parent, &dir.name);
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -228,10 +271,13 @@ fn seal_bare(state: &Path, secret: &[u8]) {
         let new = temp(parent, &copy.name);
         let done = stage(&new, &stored).and_then(|()| std::fs::rename(&new, &copy.path));
         match done {
-            Ok(()) => eprintln!(
-                "kithd: the key copy of {}/{} is wrapped under this node's lock secret",
-                copy.namespace, copy.name
-            ),
+            Ok(()) => {
+                sweep(parent, &copy.name);
+                eprintln!(
+                    "kithd: the key copy of {}/{} is wrapped under this node's lock secret",
+                    copy.namespace, copy.name
+                )
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&new);
                 eprintln!(
@@ -319,6 +365,8 @@ pub async fn get(
         (Ok(dir), Some(state)) => match held(state, &dir) {
             Ok(Some(key)) => {
                 eprintln!("kithd: handed {} the key of its volume {namespace}/{name}", dir.node);
+                // Known limit: the response body is a copy of the key that is not wiped (the HTTP
+                // layer owns it); only what this module holds is zeroized.
                 key.to_vec().into_response()
             }
             Ok(None) => StatusCode::NO_CONTENT.into_response(),
@@ -1267,6 +1315,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
     }
 
+    /// A disk that fails half way through writing the wrapped copy leaves a part of a file: it must
+    /// not replace the good bare copy (the key is then lost), and no temp file stays.
+    #[test]
+    fn encrypted_key_copy_write_cut_short_keeps_the_bare_copy() {
+        let (dir, secret, key) = (vault(), [5u8; 32], [7u8; KEY]);
+        let state = state("key-cut");
+        keep_under(&state, &dir, &key, None).unwrap();
+        let cut = |new: &Path, bytes: &[u8]| {
+            std::fs::write(new, &bytes[..bytes.len() / 2])?;
+            Err(std::io::Error::other("no space left"))
+        };
+        assert!(keep_with(&state, &dir, &key, Some(&secret), &cut).is_err());
+        let folder = kept(&state, &dir).parent().unwrap().to_path_buf();
+        assert_eq!(std::fs::read(kept(&state, &dir)).unwrap(), key);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        // The next whole write wraps it.
+        keep_under(&state, &dir, &key, Some(&secret)).unwrap();
+        assert!(
+            std::fs::read(kept(&state, &dir))
+                .unwrap()
+                .starts_with(b"kith-volume-key format 2\n")
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// The temp files a cut-short start left for the volume (the key in clear, for a bare copy) are
+    /// erased once the key is kept, and at the wrapping of the bare copies; another volume's stay.
+    #[test]
+    fn encrypted_key_copy_leftover_temp_files_are_erased() {
+        let (dir, secret, key) = (vault(), [5u8; 32], [7u8; KEY]);
+        let state = state("key-sweep");
+        let folder = kept(&state, &dir).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&folder).unwrap();
+        let strays = |names: &[&str]| {
+            for name in names {
+                std::fs::write(folder.join(name), [3u8; KEY]).unwrap();
+            }
+        };
+        let left = |name: &str| folder.join(name).exists();
+        strays(&[".vault.new", ".vault.9.1.new", ".other.9.1.new"]);
+        keep_under(&state, &dir, &key, None).unwrap();
+        assert!(!left(".vault.new") && !left(".vault.9.1.new") && left(".other.9.1.new"));
+        strays(&[".vault.9.2.new"]);
+        seal_bare(&state, &secret);
+        assert!(!left(".vault.9.2.new") && left(".other.9.1.new"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
     /// With no seed file (a node that is not kith OS) the file system is made by the mkfs.ext4 found
     /// on the PATH it is given, run on the device; with neither it says so (T-1031).
     #[test]
@@ -1994,14 +2090,16 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         let state = state("temp");
         let dir = asked(&store(""), "default", "vault", "a").unwrap();
         let key = vec![9u8; KEY];
-        for _ in 0..50 {
+        // (Plain, and wrapped under a lock secret: the other write path.)
+        for round in 0..100 {
+            let secret = (round % 2 == 0).then_some([5u8; 32]);
             let _ = std::fs::remove_dir_all(state.join("volume-keys"));
             let barrier = std::sync::Barrier::new(2);
             let results: Vec<_> = std::thread::scope(|scope| {
                 let each = || {
                     scope.spawn(|| {
                         barrier.wait();
-                        keep(&state, &dir, &key)
+                        keep_under(&state, &dir, &key, secret.as_ref().map(|s| &s[..]))
                     })
                 };
                 [each(), each()].into_iter().map(|t| t.join().unwrap()).collect()

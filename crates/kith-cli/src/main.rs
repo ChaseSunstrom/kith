@@ -964,9 +964,14 @@ impl Backend {
     }
 }
 
-/// The path `kith node lock`/`unlock`/`seal`/`wipe` ask: the name is one segment (`/` too is escaped).
+/// The path `kith node lock`/`unlock`/`seal`/`wipe`/`duress` ask: the name is one segment (`/` too is escaped).
 fn lock_path(name: &str, what: &str) -> String {
     format!("/v1/lock/{}?do={what}", escape(name).replace('/', "%2F"))
+}
+
+/// The path of a node's own lock verb (`recovery`, `encrypt`, `passphrase`, `pin`), the name escaped as above.
+fn lock_verb_path(name: &str, verb: &str) -> String {
+    format!("/v1/lock/{}/{verb}", escape(name).replace('/', "%2F"))
 }
 
 struct Kithd {
@@ -1963,7 +1968,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             };
             // (The node writes the new key before it answers: an answer that is lost on
             // its way leaves a key nobody was shown, and the old one opens no more.)
-            let made = request::<serde_json::Value>(&kithd, "POST", &format!("/v1/lock/{name}/recovery"), b"{}");
+            let made = request::<serde_json::Value>(&kithd, "POST", &lock_verb_path(&name, "recovery"), b"{}");
             let made = made.map_err(|e| {
                 format!("{e}\nNo recovery key was shown. If {name} made one before this failed, the key it had opens it no more: run this again while {name} runs.")
             })?;
@@ -1984,7 +1989,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let said = request::<serde_json::Value>(
                 &kithd,
                 "POST",
-                &format!("/v1/lock/{name}/encrypt"),
+                &lock_verb_path(&name, "encrypt"),
                 body.to_string().as_bytes(),
             )?;
             print!("{}", encrypt_text(&name, cancel, &said)?);
@@ -1996,7 +2001,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return fail("keys are held by kithd: leave out --store");
             };
             let path = match (&name, off) {
-                (Some(name), _) => format!("/v1/lock/{name}?do={}", if off { "no-duress" } else { "duress" }),
+                (Some(name), _) => lock_path(&name, if off { "no-duress" } else { "duress" }),
                 (None, true) => "/v1/duress?off".to_string(),
                 (None, false) => "/v1/duress".to_string(),
             };
@@ -2060,8 +2065,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 false => Some(secret(&format!("A passphrase for {name}'s state: "), true)?),
             };
             let body = serde_json::json!({ "passphrase": passphrase }).to_string();
-            let _: serde_json::Value =
-                request(&kithd, "POST", &format!("/v1/lock/{name}/passphrase"), body.as_bytes())?;
+            let _: serde_json::Value = request(&kithd, "POST", &lock_verb_path(&name, "passphrase"), body.as_bytes())?;
             println!(
                 "{}",
                 match off {
@@ -2132,7 +2136,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 false => Some(secret(&format!("A PIN for {name}'s state, 6 to 32 digits: "), true)?),
             };
             let body = serde_json::json!({ "pin": pin, "untried": untried_tpm }).to_string();
-            let said: serde_json::Value = request(&kithd, "POST", &format!("/v1/lock/{name}/pin"), body.as_bytes())?;
+            let said: serde_json::Value = request(&kithd, "POST", &lock_verb_path(&name, "pin"), body.as_bytes())?;
             match said["lockout"].as_str() {
                 Some(lockout) => println!(
                     "{name} opens its state with its TPM and that PIN, typed at its console when it starts, or with the cluster's key as before; its TPM alone no longer does. {lockout}. Take it away with --off"
@@ -3353,12 +3357,22 @@ mod drain_tests {
 
 #[cfg(test)]
 mod node_lock_tests {
-    use super::lock_path;
+    use super::{lock_path, lock_verb_path};
 
     #[test]
     fn node_lock_escapes_the_name_in_the_path_it_asks() {
+        assert_eq!(lock_verb_path("n1", "pin"), "/v1/lock/n1/pin");
+        assert_eq!(
+            lock_verb_path("a/../b?x", "recovery"),
+            "/v1/lock/a%2F..%2Fb%3Fx/recovery"
+        );
+        assert!(!lock_verb_path("n1/../../x", "encrypt").contains("/../"));
+        assert_eq!(lock_path("a/b", "no-duress"), "/v1/lock/a%2Fb?do=no-duress");
         assert_eq!(lock_path("n1", "lock"), "/v1/lock/n1?do=lock");
-        assert_eq!(lock_path("a/../b?x#y z", "wipe"), "/v1/lock/a%2F..%2Fb%3Fx%23y%20z?do=wipe");
+        assert_eq!(
+            lock_path("a/../b?x#y z", "wipe"),
+            "/v1/lock/a%2F..%2Fb%3Fx%23y%20z?do=wipe"
+        );
         assert!(!lock_path("n1&do=wipe", "lock").contains('&'));
     }
 }
