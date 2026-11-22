@@ -92,8 +92,13 @@ fn inward(ip: std::net::IpAddr, lan: bool) -> bool {
     let v4 = |ip: std::net::Ipv4Addr, lan: bool| {
         let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
         let private = (ip.is_private() || shared) && !lan;
+        // (0.0.0.0/8 "this network", 198.18.0.0/15 benchmarking, 192.0.0.0/24 protocol assignments.)
+        let reserved = ip.octets()[0] == 0
+            || (ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18)
+            || ip.octets()[..3] == [192, 0, 0];
         ip.is_loopback()
             || private
+            || reserved
             || ip.is_link_local()
             || ip.is_unspecified()
             || ip.is_broadcast()
@@ -112,7 +117,18 @@ fn inward(ip: std::net::IpAddr, lan: bool) -> bool {
             let [a, b, c, d] = [ip.octets()[12], ip.octets()[13], ip.octets()[14], ip.octets()[15]];
             let nat64 =
                 ip.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && v4(std::net::Ipv4Addr::new(a, b, c, d), false);
-            let ours = ip.is_loopback() || local || sixtofour || nat64;
+            // (The local-use NAT64 prefix 64:ff9b:1::/48 reaches nothing outside its own network,
+            // whatever it carries: all of it. Teredo, 2001::/32, carries its client's IPv4
+            // address in the last 32 bits, each bit inverted.)
+            let local_nat64 = ip.segments()[..3] == [0x64, 0xff9b, 1];
+            let [a, b, c, d] = [
+                ip.octets()[12] ^ 0xff,
+                ip.octets()[13] ^ 0xff,
+                ip.octets()[14] ^ 0xff,
+                ip.octets()[15] ^ 0xff,
+            ];
+            let teredo = ip.segments()[..2] == [0x2001, 0] && v4(std::net::Ipv4Addr::new(a, b, c, d), false);
+            let ours = ip.is_loopback() || local || sixtofour || nat64 || local_nat64 || teredo;
             ours || ip.to_ipv4_mapped().or(ip.to_ipv4()).is_some_and(|ip| v4(ip, lan))
         }
     }
@@ -1049,6 +1065,42 @@ mod tests {
         assert!(path_allowed("clusters/prod").is_ok());
         for path in ["../x", "a/../b", "/abs", "a//b", "-x", ":(top)"] {
             assert!(path_allowed(path).is_err(), "{path}");
+        }
+    }
+
+    /// The reserved ranges beyond the common ones, and the forms that carry an inward IPv4
+    /// (local-use NAT64, Teredo: its client's address is the last 32 bits, inverted)
+    #[test]
+    fn inward_refuses_reserved_and_teredo_ranges() {
+        for ip in [
+            "0.1.2.3",
+            "0.255.255.255",
+            "198.18.0.1",
+            "198.19.255.254",
+            "192.0.0.8",
+            "64:ff9b:1::7f00:1",
+            "64:ff9b:1::808:808",
+            "64:ff9b:1:ffff:ffff:ffff:a9fe:a9fe",
+            // Teredo carrying 127.0.0.1 (7f00:0001 ^ ffff:ffff = 80ff:fffe)
+            "2001:0:4136:e378:8000:63bf:80ff:fffe",
+            // Teredo carrying 10.1.2.3 (0a01:0203 ^ ffff:ffff = f5fe:fdfc)
+            "2001:0:4136:e378:8000:63bf:f5fe:fdfc",
+        ] {
+            assert!(inward(ip.parse().unwrap(), false), "{ip}");
+            assert!(inward(ip.parse().unwrap(), true), "{ip} (lan)");
+        }
+        // Outside the ranges: just beside them, and a Teredo carrying a public address
+        // (8.8.8.8 = 0808:0808 ^ ffff:ffff = f7f7:f7f7).
+        for ip in [
+            "1.2.3.4",
+            "198.17.255.255",
+            "198.20.0.0",
+            "192.0.1.1",
+            "64:ff9b:2::1",
+            "2001:0:4136:e378:8000:63bf:f7f7:f7f7",
+            "2001:1::1",
+        ] {
+            assert!(!inward(ip.parse().unwrap(), false), "{ip}");
         }
     }
 
