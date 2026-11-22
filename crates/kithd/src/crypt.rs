@@ -307,6 +307,22 @@ fn wrap(secret: &[u8], key: &[u8]) -> Vec<u8> {
     [&nonce[..], &sealed].concat()
 }
 
+/// This node's lock record's secret, set once by [`keep`]: what a volume key copy this node keeps
+/// for another node's volume is wrapped under (`encrypted.rs`). None on a node with no lock record.
+static HOLDER: std::sync::OnceLock<zeroize::Zeroizing<Vec<u8>>> = std::sync::OnceLock::new();
+
+pub(crate) fn holder() -> Option<&'static [u8]> {
+    HOLDER.get().map(|secret| secret.as_slice())
+}
+
+pub(crate) fn wrap_for_holder(secret: &[u8], key: &[u8]) -> Vec<u8> {
+    wrap(secret, key)
+}
+
+pub(crate) fn unwrap_for_holder(secret: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
+    unwrap(secret, wrapped)
+}
+
 fn unwrap(secret: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
     unwrap_kept(secret, wrapped).map(|key| key.to_vec())
 }
@@ -2206,6 +2222,7 @@ pub async fn keep(
     let (mut fits, mut unsealed) = (matches!(by, By::Tpm | By::Pin), None::<(Instant, String)>);
     let (chosen, mut chosen_here) = tokio::sync::mpsc::channel::<Chosen>(1);
     let _ = CHOSEN.set(chosen);
+    let _ = HOLDER.set(zeroize::Zeroizing::new(record.secret.clone()));
     let mut shut = false;
     // The seal made ahead that was tried to be promoted last (once each: one that does not
     // open here is not asked of the TPM again every half minute).
