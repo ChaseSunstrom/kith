@@ -437,13 +437,21 @@ fn wipe(bytes: &mut [u8]) {
     std::hint::black_box(bytes);
 }
 
+/// Open the control device and create the mapping `name`: the control device, and the
+/// kernel's answer for the creation (it carries the device's number).
+fn create(name: &str) -> Result<(File, Vec<u8>)> {
+    let control = control()?;
+    let made = call(&control, CREATE, request(name, 0, None)?)?;
+    Ok((control, made))
+}
+
 /// Make the mapping `name` with the one table `load`, and put it in use. Says where the
 /// opened device is (`/dev/dm-N`). A mapping that fails is removed again.
 fn make(name: &str, load: Result<Vec<u8>>) -> Result<PathBuf> {
-    let control = control()?;
-    // (A table that holds a key is wiped whichever way this ends, the creation failing too.)
-    let made = match call(&control, CREATE, request(name, 0, None)?) {
-        Ok(made) => made,
+    // (A table that holds a key is wiped whichever way this ends, the control or the creation
+    // failing too.)
+    let (control, made) = match create(name) {
+        Ok(created) => created,
         Err(failed) => {
             load.into_iter().for_each(|mut load| wipe(&mut load));
             return Err(failed);
