@@ -192,17 +192,28 @@ pub fn shell(backend: &Backend, name: &str, root: bool, argv: Vec<String>) -> Re
     let Backend::Daemon(kithd) = backend else {
         return fail("a shell is a connection to kithd: not with --store");
     };
-    run(kithd, name, root, argv)
+    let pod = format!("{name}-0");
+    run(kithd, crate::DEFAULT_NAMESPACE, &pod, None, root, argv)
 }
 
-fn run(kithd: &Kithd, name: &str, root: bool, argv: Vec<String>) -> Result<ExitCode, String> {
-    // A terminal on both ends makes it a terminal there; a pipe makes it a pipe.
-    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let argv = if argv.is_empty() {
-        vec!["sh".to_string(), "-c".to_string(), SHELL.to_string()]
-    } else {
-        argv
+/// `kith exec POD COMMAND…`: the command in pod `POD` of `namespace` (a Workload's replica
+/// `NAME-N`), as `kubectl exec` runs it. Its arguments come as `rsync -e 'kith exec'` sends them.
+pub fn exec(
+    backend: &Backend,
+    namespace: &str,
+    pod: &str,
+    container: Option<&str>,
+    argv: Vec<String>,
+) -> Result<ExitCode, String> {
+    let Backend::Daemon(kithd) = backend else {
+        return fail("exec is a connection to kithd: not with --store");
     };
+    run(kithd, namespace, pod, container, false, argv)
+}
+
+/// The exec request for `argv` in `pod`: on a terminal with `tty`, else on pipes with the error
+/// output apart.
+fn exec_path(namespace: &str, pod: &str, container: Option<&str>, tty: bool, root: bool, argv: &[String]) -> String {
     let mut query = vec![format!("tty={tty}"), "stdin=true".into(), "stdout=true".into()];
     if !tty {
         query.push("stderr=true".into());
@@ -210,13 +221,27 @@ fn run(kithd: &Kithd, name: &str, root: bool, argv: Vec<String>) -> Result<ExitC
     if root {
         query.push("root=true".into());
     }
+    query.extend(container.map(|c| format!("container={}", escape(c))));
     query.extend(argv.iter().map(|word| format!("command={}", escape(word))));
-    let path = format!(
-        "/api/v1/namespaces/{}/pods/{}-0/exec?{}",
-        crate::DEFAULT_NAMESPACE,
-        escape(name),
-        query.join("&")
-    );
+    format!("/v1/exec/{}/{}?{}", escape(namespace), escape(pod), query.join("&"))
+}
+
+fn run(
+    kithd: &Kithd,
+    namespace: &str,
+    pod: &str,
+    container: Option<&str>,
+    root: bool,
+    argv: Vec<String>,
+) -> Result<ExitCode, String> {
+    // A terminal on both ends makes it a terminal there; a pipe makes it a pipe.
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let argv = if argv.is_empty() {
+        vec!["sh".to_string(), "-c".to_string(), SHELL.to_string()]
+    } else {
+        argv
+    };
+    let path = exec_path(namespace, pod, container, tty, root, &argv);
     let mut wire = connect(kithd)?;
     let mut buf = upgrade(&mut wire, &path)?;
     // A shell is idle as long as its user is: there is no timeout on it (the terminal's hangup ends it).
@@ -273,6 +298,8 @@ fn run(kithd: &Kithd, name: &str, root: bool, argv: Vec<String>) -> Result<ExitC
         loop {
             let sent = match stdin.read(&mut chunk) {
                 Ok(n @ 1..) => channel(0, &chunk[..n]).and_then(|frame| send(&keys, frame)),
+                // (A signal is no end of the input: rsync's stream would be cut short.)
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 _ => {
                     let _ = channel(255, &[0]).and_then(|frame| send(&keys, frame));
                     return;
@@ -457,6 +484,23 @@ mod tests {
         assert!(
             decode(&[0x82, 0x81, 0, 0, 0, 0, 1]).is_err(),
             "a masked frame from the server"
+        );
+    }
+
+    #[test]
+    fn exec_path_names_the_pod_its_container_and_each_word() {
+        let argv: Vec<String> = ["rsync", "--server", "-e.iLs", ".", "/work/a b"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            exec_path("ci", "sampo-worker-2", Some("py"), false, false, &argv),
+            "/v1/exec/ci/sampo-worker-2?tty=false&stdin=true&stdout=true&stderr=true\
+             &container=py&command=rsync&command=--server&command=-e.iLs&command=.&command=/work/a%20b"
+        );
+        let shell = exec_path("default", "dev-0", None, true, true, &["sh".into()]);
+        assert_eq!(
+            shell,
+            "/v1/exec/default/dev-0?tty=true&stdin=true&stdout=true&root=true&command=sh"
         );
     }
 

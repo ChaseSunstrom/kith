@@ -20,8 +20,8 @@
 //! node B, which is the one that answers it). A failure after the upgrade is a Status on channel
 //! 3 and a close: a client that was refused an upgrade would fall back to another protocol.
 //!
-//! Not carried, said in that Status: attach to the main process, and a NodeWorkload's pod (its
-//! unit runs on the host, not in a container).
+//! Not carried, said in that Status: attach to the main process, and a NodeWorkload's exec unit
+//! (it runs on the host, not in a container; its containers are entered as any other).
 //!
 //! A process whose client has gone is killed (`pump` ends it, and `hop` ends one whose upgrade
 //! fails), but not while kithd is blocked writing its stdin: that one ends when it does.
@@ -73,9 +73,11 @@ const WINDOW: (u16, u16) = (24, 80);
 const COMMAND_MAX: usize = 32 << 10;
 
 /// The most exec sessions open on this node at once, and the most one caller holds: each is a
-/// process, three pipes and a task, so a loop of `kubectl exec` is refused, not queued.
+/// process, three pipes and a task, so a loop of `kubectl exec` is refused, not queued. A test
+/// runner holds one per test slot on every worker it reaches through this node, and a tree's
+/// stream in beside them (24 slots on three nodes, T-1602): half the node's.
 const SESSIONS_MAX: usize = 64;
-const PER_CALLER: usize = 8;
+const PER_CALLER: usize = SESSIONS_MAX / 2;
 
 /// The sessions open now, by the caller that asked. (ponytail: one per process, as a node has one kithd.)
 static OPEN: std::sync::Mutex<BTreeMap<String, usize>> = std::sync::Mutex::new(BTreeMap::new());
@@ -213,14 +215,26 @@ fn place(shared: &Shared, namespace: &str, pod: &str, container: Option<&str>) -
     let state = shared.store.lock().expect("a handler panicked holding the store");
     // (A bare Pod's name too: it is held under the name it was sent as.)
     let (holder, owner, replica) = crate::kube::resolve_pod(&state.store, namespace, pod).ok_or_else(missing)?;
-    if holder == "NodeWorkload" {
-        let why = "a NodeWorkload's pod runs on the host, not in a container: `kith run` runs a command there";
-        return Err(Failed::new(501, "NotImplemented", why));
-    }
     let resource = state
         .store
         .get(&format!("{holder}/{namespace}/{owner}"))
         .ok_or_else(missing)?;
+    // A NodeWorkload's container is entered as any other; its exec unit is a process of the host.
+    if holder == "NodeWorkload" {
+        let template = crate::controller::template_of(resource).map(|(t, _)| t);
+        let named = |t: &kith_api::kinds::Template| match container {
+            Some(name) => t.containers.iter().any(|c| c.name == name),
+            None => t
+                .units()
+                .next()
+                .is_some_and(|first| t.containers.iter().any(|c| &c.name == first)),
+        };
+        if !template.as_ref().is_ok_and(named) {
+            let why =
+                "a NodeWorkload's exec unit runs on the host, not in a container: `kith run` runs a command there";
+            return Err(Failed::new(501, "NotImplemented", why));
+        }
+    }
     let (id, _) = crate::controller::log_of(resource, container, replica)
         .map_err(|e| Failed::new(404, "NotFound", format!("pod {namespace}/{pod}: {e}")))?;
     // (A Job is run by one node, all of its runs.)
@@ -819,6 +833,9 @@ mod tests {
     /// named 429, and a place given back is free for the next.
     #[test]
     fn sessions_are_capped_per_caller_and_per_node_and_given_back() {
+        // A test runner's sessions on three workers and a tree's stream in beside them (T-1602).
+        let runner: Vec<Slot> = (0..21).map(|_| take("cap-runner").unwrap()).collect();
+        drop(runner);
         let mut held: Vec<Slot> = (0..PER_CALLER).map(|_| take("cap-alice").unwrap()).collect();
         let refused = take("cap-alice").err().expect("a ninth session of one caller");
         assert_eq!((refused.code, refused.reason), (429, "TooManyRequests"));
@@ -950,6 +967,11 @@ metadata: {name: agent, namespace: default}
 spec: {template: {exec: [{name: sleep, command: [sleep, '3600']}]}}
 ---
 apiVersion: kith.dev/v1
+kind: NodeWorkload
+metadata: {name: workers, namespace: default}
+spec: {template: {containers: [{name: run, image: busybox}]}}
+---
+apiVersion: kith.dev/v1
 kind: Role
 metadata: {name: execer}
 spec:
@@ -1015,6 +1037,7 @@ spec: {role: execer, subjects: [alice]}
                 ("Workload/default/web", "b"),
                 ("Workload/default/far", "a"),
                 ("Workload/default/solo", "b"),
+                ("NodeWorkload/default/workers", "b"),
             ] {
                 let unit = json!({"replica": 0, "node": node, "state": "running"});
                 let status = json!({"nodes": {"0": node}, "containers": [unit]});
@@ -1039,7 +1062,7 @@ spec: {role: execer, subjects: [alice]}
             assert_eq!(ask("alice", "far-0").await.0, 409, "{spec}");
             assert_eq!(ask("alice", "ghost-0").await.0, 404, "{spec}");
             assert_eq!(ask("alice", "ghost").await.0, 404, "{spec}");
-            // A NodeWorkload's pod is the host's, not a container's.
+            // A NodeWorkload's exec unit is the host's, not a container's.
             assert_eq!(ask("alice", "agent-n0").await.0, 501, "{spec}");
             // An Identity is no node: the hop is not its way past node a.
             assert_eq!(ask_hop(&alice, world.b_port, "alice", "web-0", &spec).await.0, 403);
@@ -1056,6 +1079,11 @@ spec: {role: execer, subjects: [alice]}
         assert_eq!(ask_hop(&a, world.b_port, "bob", "solo", &exec).await.0, 403);
         let (status, why) = ask_hop(&a, world.b_port, "alice", "web-0", &connect).await;
         assert_eq!(status, 502, "{why}");
+        // A NodeWorkload's container is a container: the exec goes on to enter it; a port is still not reached.
+        let (status, why) = ask_hop(&a, world.b_port, "alice", "workers-n0", &exec).await;
+        assert_eq!(status, 422, "{why}");
+        assert!(why.contains("not a unit made here"), "{why}");
+        assert_eq!(ask_hop(&a, world.b_port, "alice", "workers-n0", &connect).await.0, 501);
         // Neither a spec that names nothing nor one that names both is a hop.
         for spec in [
             json!({}),

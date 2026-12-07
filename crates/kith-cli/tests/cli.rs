@@ -293,10 +293,10 @@ fn examples_and_schemas() {
     let sb = Sandbox::new("examples");
     let examples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
     let (code, out, err) = sb.kith(&["lint", "-f", examples]);
-    assert_eq!((code, out.as_str()), (0, "9 resources ok\n"), "{err}");
+    assert_eq!((code, out.as_str()), (0, "10 resources ok\n"), "{err}");
     let (code, out, _) = sb.kith(&["apply", "-f", examples]);
     assert_eq!(code, 0);
-    assert_eq!(out.lines().count(), 9);
+    assert_eq!(out.lines().count(), 10);
     assert_eq!(sb.kith(&["diff", "-f", examples]).0, 0);
 
     let (_, out, _) = sb.kith(&["schema"]);

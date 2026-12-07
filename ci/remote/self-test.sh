@@ -39,6 +39,17 @@ self_test() {
     [ ! -d "$t/send2/in" ] || die "a pushed commit made a bundle"
     [ "$b2" = "$(git -C "$t/w" rev-parse origin/main)" ] || die "a pushed commit's base is not itself"
     ok "a pushed commit: no bundle, it is fetched"
+    # --tree: the working tree as a commit on HEAD, a changed file and an untracked one with it,
+    # and neither the index nor the files touched
+    echo four >"$t/w/f" && echo new >"$t/w/h" && echo staged >"$t/w/g" && git -C "$t/w" add g && echo secret >"$t/w/id.key" && echo secret >"$t/w/.env"
+    before=$(git -C "$t/w" status --porcelain)
+    w=$(cd "$t/w" && tree_commit) || die "--tree made no commit"
+    [ "$(git -C "$t/w" rev-parse "$w^")" = "$c" ] || die "the tree's commit is not on HEAD"
+    [ "$(git -C "$t/w" show "$w:f")$(git -C "$t/w" show "$w:h")$(git -C "$t/w" show "$w:g")" = fournewstaged ] || die "the tree's commit lacks a changed, untracked or staged file"
+    [ "$(git -C "$t/w" ls-tree --name-only "$w" -- id.key .env)" = "" ] || die "--tree sends a key or an .env file to the nodes"
+    [ "$(git -C "$t/w" status --porcelain)" = "$before" ] || die "--tree changed the index or the files: $(git -C "$t/w" status --porcelain)"
+    git -C "$t/w" checkout -q -- f g && git -C "$t/w" reset -q && rm "$t/w/h" "$t/w/id.key" "$t/w/.env" && echo x >"$t/w/g"
+    ok "--tree: the working tree, untracked files too (no key or .env), as a commit on HEAD; index and files left as they were"
     # a fake cargo: --list prints $FAKE_LIST as terse libtest does; a run prints a line a name
     mkdir "$t/bin"
     cat >"$t/bin/cargo" <<'EOF'
@@ -75,6 +86,7 @@ EOF
         j=$(job_json "j$i" "$node" "$i" 3 "$c" "$bases" "--workspace")
         echo "$j" | jq -e --arg v "ci-$node" '.[0] | .kind == "Job" and (.spec.template.containers[0].volumeMounts | map(.volume) | index($v)) != null' >/dev/null || die "Job $i names no Volume ci-$node"
         echo "$j" | jq -e --arg i "$i" '.[0].spec.template.containers[0].env | (map(select(.name == "IDX" and .value == $i)) | length == 1) and (map(select(.name == "N" and .value == "3")) | length == 1)' >/dev/null || die "Job $i has no share"
+        echo "$j" | jq -e '.[0].spec.template.priority == "idle"' >/dev/null || die "Job $i is not idle: the node's own work does not come first"
         script=$(echo "$j" | jq -r '.[0].spec.template.containers[0].command[2]')
         # shellcheck disable=SC2030 # (the PATH is the subshell's: the node's)
         out=$(
