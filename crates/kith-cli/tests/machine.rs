@@ -421,10 +421,7 @@ fn machine_shell_gives_a_terminal_follows_its_window_and_returns_the_exit_code()
         panic!("the request comes first")
     };
     let line = head.lines().next().unwrap();
-    assert!(
-        line.starts_with("GET /v1/exec/default/dev-0?"),
-        "{line}"
-    );
+    assert!(line.starts_with("GET /v1/exec/default/dev-0?"), "{line}");
     for want in ["tty=true", "stdin=true", "stdout=true", "command="] {
         assert!(line.contains(want), "{want} in {line}");
     }
