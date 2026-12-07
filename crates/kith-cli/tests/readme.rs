@@ -34,6 +34,7 @@ docs!(
     "docs/guide/os.md",
     "docs/guide/development.md",
     "docs/guide/numbers.md",
+    "docs/guide/workers.md",
 );
 
 #[test]
