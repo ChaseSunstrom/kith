@@ -7,6 +7,19 @@ a [context](access.md#contexts-a-name-for-a-cluster)).
 [examples/sampo-worker.yaml](../../examples/sampo-worker.yaml) is the worker: a NodeWorkload, so
 one copy on each node, and one on a node that joins later.
 
+The sending machine needs the `kith` that speaks TLS ([Use kith from a laptop](access.md#use-kith-from-a-laptop));
+the default build says `built without the remote feature` to `--server`:
+
+```sh
+cargo build --release -p kith-cli --features remote && install target/release/kith ~/.local/bin/kith
+K="kith --server NODE:7443 --identity DIR"     # DIR: the identity's ca.crt, NAME.crt, NAME.key
+$K exec sampo-worker-n0 -- python3 -c 'import sys; print(sys.version)'
+rsync -a --delete -e "$K exec" tree/ sampo-worker-n0:/work/ID/
+```
+
+A [context](access.md#contexts-a-name-for-a-cluster) saves the two flags. The lines below are
+as a node runs them; elsewhere `$K` goes where they say `kith`:
+
 ```sh
 kith apply -f examples/sampo-worker.yaml
 kith get nodeworkload/sampo-worker -o yaml        # status.nodes: which copy runs on which node

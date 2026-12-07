@@ -42,6 +42,13 @@
 <article>
 <h1 id="test-workers-on-every-machine">Test workers on every machine</h1>
 <p>A test runner on one machine can hand its work to the other machines of the house: a worker on every node of a kith cluster that takes only the CPU that node leaves, and <code>kith exec</code> to put a tree in and run a command there, from any machine that reaches a node (<code>--server NODE:7443</code>, or a <a href="access.html#contexts-a-name-for-a-cluster">context</a>). <a href="https://github.com/ChaseSunstrom/kith/blob/main/examples/sampo-worker.yaml">examples/sampo-worker.yaml</a> is the worker: a NodeWorkload, so one copy on each node, and one on a node that joins later.</p>
+<p>The sending machine needs the <code>kith</code> that speaks TLS (<a href="access.html#use-kith-from-a-laptop">Use kith from a laptop</a>); the default build says <code>built without the remote feature</code> to <code>--server</code>:</p>
+<pre><code class="language-sh">cargo build --release -p kith-cli --features remote &amp;&amp; install target/release/kith ~/.local/bin/kith
+K="kith --server NODE:7443 --identity DIR"     # DIR: the identity's ca.crt, NAME.crt, NAME.key
+$K exec sampo-worker-n0 -- python3 -c 'import sys; print(sys.version)'
+rsync -a --delete -e "$K exec" tree/ sampo-worker-n0:/work/ID/
+</code></pre>
+<p>A <a href="access.html#contexts-a-name-for-a-cluster">context</a> saves the two flags. The lines below are as a node runs them; elsewhere <code>$K</code> goes where they say <code>kith</code>:</p>
 <pre><code class="language-sh">kith apply -f examples/sampo-worker.yaml
 kith get nodeworkload/sampo-worker -o yaml        # status.nodes: which copy runs on which node
 rsync -a --delete -e 'kith exec' tree/ sampo-worker-n1:/work/   # the tree in (only what changed)
