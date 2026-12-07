@@ -40,9 +40,10 @@ python3 ci/bench.py              # the plan's numbers for one node: cached start
 
 The workspace's tests can run on a kith cluster instead, spread over all its nodes, from a commit
 that is not pushed:
-`KITH_REMOTE=ADDR KITH_REMOTE_CREDS=DIR sh ci/remote.sh --fan [COMMIT [CARGO TEST ARGS]]`
-(`COMMIT` is `HEAD` unless named; the arguments are `cargo test`'s and `--workspace` unless
-given), with DIR holding the cluster's `ca.crt` and a client's `root.crt` and `root.key`.
+`KITH_REMOTE=ADDR KITH_REMOTE_CREDS=DIR sh ci/remote.sh --fan [COMMIT|--tree [CARGO TEST ARGS]]`
+(`COMMIT` is `HEAD` unless named; `--tree` is the working tree as it is, a lane's uncommitted
+and untracked files too, but no key, certificate or `.env` file; the arguments are `cargo test`'s and `--workspace` unless given), with
+DIR holding the cluster's `ca.crt` and a client's `root.crt` and `root.key`.
 
 - **What is sent.** Only what GitHub lacks: a `git bundle` of `origin/main..COMMIT`, put into the
   node's Volume `ci-NODE` (made if it is not there). The node fetches the commits the bundle
@@ -66,8 +67,14 @@ given), with DIR holding the cluster's `ca.crt` and a client's `root.crt` and `r
 - **Check it.** `sh ci/remote.sh --self-test` runs offline: the bundle of a commit GitHub lacks,
   shares of 1 to 5 nodes covering each test once, a Job of three nodes against a folder for a
   GitHub, the merged report and the fallback.
+- **Out of the way.** Each `--fan` Job is `priority: idle` ([idle work](workloads.md#idle-work)): it
+  takes the CPU and disk the node's own work leaves.
 
-Not yet: a Job has no low priority, so a run uses the nodes' CPUs as any Job does.
+Measured (2026-12, warm caches, 2581 tests): three kith OS nodes of 16, 8 and 12 threads took
+376 s, the slowest share 342 s; the same code on one 16-thread machine at load 26 took 342 s.
+The gain is the machine it frees, not the time. Not yet: 14 tests fail only inside a
+Job's pod (entering a container's namespaces, the update's redirect tests, port-forward
+sessions), so a run there is not yet a gate.
 
 The VM tests (`sh ci/vm.sh --test NAME`) can go to the same cluster:
 `KITH_REMOTE=ADDR KITH_REMOTE_CREDS=DIR sh ci/remote.sh --vm TEST[,TEST...] [COMMIT]`.
