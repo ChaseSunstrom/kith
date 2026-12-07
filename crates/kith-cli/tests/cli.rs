@@ -337,7 +337,7 @@ fn a_silent_daemon_times_out() {
 #[test]
 fn node_encrypt_asks_its_route_and_shows_the_recovery_key_once() {
     use std::io::{Read, Write};
-    let sb = Sandbox::new("node-encrypt");
+    let sb = Sandbox::short("node-encrypt");
     let socket = sb.0.join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let key = "0123 4567 89ab cdef 0123 4567 89ab cdef";
@@ -422,7 +422,7 @@ fn node_encrypt_asks_its_route_and_shows_the_recovery_key_once() {
 #[test]
 fn node_disk_list_asks_its_route_and_shows_the_disks() {
     use std::io::{Read, Write};
-    let sb = Sandbox::new("node-disk-list");
+    let sb = Sandbox::short("node-disk-list");
     let socket = sb.0.join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
@@ -667,16 +667,34 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert_eq!(kinds, ["kind: Volume", "kind: Workload"], "{out}");
     assert!(out.contains("  node: n1\n  path: dev\n  replicas: 3\n"), "{out}");
     assert!(out.contains("    pod: true\n"), "{out}");
-    assert!(out.contains("    deviceClaims:\n      - ci-kvm-n1\n      - seat\n"), "{out}");
+    assert!(
+        out.contains("    deviceClaims:\n      - ci-kvm-n1\n      - seat\n"),
+        "{out}"
+    );
     assert!(out.contains("        runAsUser: 1234\n"), "{out}");
     assert!(out.contains("image: registry.example/dev:1"), "{out}");
-    assert!(out.contains("volume: dev-kith-dev-work\n            path: /work\n"), "{out}");
+    assert!(
+        out.contains("volume: dev-kith-dev-work\n            path: /work\n"),
+        "{out}"
+    );
     // With no claims named, none is asked for.
-    let (code, out, err) =
-        sandbox.kith(&["package", "render", package, "--name", "dev", "--set", "node=n1", "--set", "image=x:1"]);
+    let (code, out, err) = sandbox.kith(&[
+        "package",
+        "render",
+        package,
+        "--name",
+        "dev",
+        "--set",
+        "node=n1",
+        "--set",
+        "image=x:1",
+    ]);
     assert_eq!(code, 0, "{err}");
     assert!(!out.contains("deviceClaims"), "{out}");
-    assert!(out.contains("        runAsUser: 1000\n") && out.contains("replicas: 2\n"), "{out}");
+    assert!(
+        out.contains("        runAsUser: 1000\n") && out.contains("replicas: 2\n"),
+        "{out}"
+    );
     // What it renders is what `kith apply` takes.
     sandbox.write("rendered.yaml", &out);
     let (code, _, err) = sandbox.kith(&["apply", "-f", "rendered.yaml"]);
