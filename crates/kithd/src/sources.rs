@@ -87,7 +87,10 @@ fn host(url: &str) -> &str {
 /// link-local, shared, unspecified, broadcast, multicast), in whatever form it is
 /// written? With `lan`, the private and shared ranges (10/8, 172.16/12, 192.168/16,
 /// 100.64/10, fc00::/7) are not: a server on the LAN may be asked; the rest still are, and
-/// so is a private address carried inside a 6to4 or NAT64 one (that goes off the LAN).
+/// so is a private address carried inside a 6to4, NAT64, SIIT or Teredo one (that goes off the
+/// LAN). Even with `lan`, refused: the reserved IPv4 ranges (0/8, 192.0.0.0/24, 198.18/15),
+/// the local-use NAT64 prefix 64:ff9b:1::/48 whatever it carries, and a Teredo address
+/// carrying an inward IPv4.
 fn inward(ip: std::net::IpAddr, lan: bool) -> bool {
     let v4 = |ip: std::net::Ipv4Addr, lan: bool| {
         let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
@@ -117,6 +120,8 @@ fn inward(ip: std::net::IpAddr, lan: bool) -> bool {
             let [a, b, c, d] = [ip.octets()[12], ip.octets()[13], ip.octets()[14], ip.octets()[15]];
             let nat64 =
                 ip.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && v4(std::net::Ipv4Addr::new(a, b, c, d), false);
+            // (The SIIT translated form, ::ffff:0:a.b.c.d: neither to_ipv4_mapped nor to_ipv4 reads it.)
+            let siit = ip.segments()[..6] == [0, 0, 0, 0, 0xffff, 0] && v4(std::net::Ipv4Addr::new(a, b, c, d), false);
             // (The local-use NAT64 prefix 64:ff9b:1::/48 reaches nothing outside its own network,
             // whatever it carries: all of it. Teredo, 2001::/32, carries its client's IPv4
             // address in the last 32 bits, each bit inverted.)
@@ -128,7 +133,7 @@ fn inward(ip: std::net::IpAddr, lan: bool) -> bool {
                 ip.octets()[15] ^ 0xff,
             ];
             let teredo = ip.segments()[..2] == [0x2001, 0] && v4(std::net::Ipv4Addr::new(a, b, c, d), false);
-            let ours = ip.is_loopback() || local || sixtofour || nat64 || local_nat64 || teredo;
+            let ours = ip.is_loopback() || local || sixtofour || nat64 || siit || local_nat64 || teredo;
             ours || ip.to_ipv4_mapped().or(ip.to_ipv4()).is_some_and(|ip| v4(ip, lan))
         }
     }
@@ -1079,8 +1084,12 @@ mod tests {
             "198.19.255.254",
             "192.0.0.8",
             "64:ff9b:1::7f00:1",
+            // The whole /48 is refused, whatever it carries: 8.8.8.8 is public, and still refused.
             "64:ff9b:1::808:808",
             "64:ff9b:1:ffff:ffff:ffff:a9fe:a9fe",
+            // SIIT carrying 127.0.0.1 and 10.1.2.3
+            "::ffff:0:7f00:1",
+            "::ffff:0:a01:203",
             // Teredo carrying 127.0.0.1 (7f00:0001 ^ ffff:ffff = 80ff:fffe)
             "2001:0:4136:e378:8000:63bf:80ff:fffe",
             // Teredo carrying 10.1.2.3 (0a01:0203 ^ ffff:ffff = f5fe:fdfc)
@@ -1098,6 +1107,7 @@ mod tests {
             "192.0.1.1",
             "64:ff9b:2::1",
             "2001:0:4136:e378:8000:63bf:f7f7:f7f7",
+            "::ffff:0:808:808",
             "2001:1::1",
         ] {
             assert!(!inward(ip.parse().unwrap(), false), "{ip}");

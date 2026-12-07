@@ -406,16 +406,22 @@ fn control() -> Result<File> {
 pub fn crypt(name: &str, device: &Path, from: u64, sectors: u64, key: &[u8]) -> Result<PathBuf> {
     let device = device.to_str().filter(|path| !path.contains(' '));
     let device = device.ok_or_else(|| Error::other("the device's path cannot be told to the kernel"))?;
-    // (Room for all of it at once, whatever `from` is: growing would leave the key's hex in
-    // freed memory. The tail is " 0 " and " " and a u64's 20 digits at most.)
-    let mut told = String::with_capacity("aes-xts-plain64 ".len() + 2 * key.len() + device.len() + 48);
-    told.push_str("aes-xts-plain64 ");
-    key_hex(&mut told, key);
-    told.push_str(&format!(" 0 {device} {from}"));
+    let told = table_text(device, from, key);
     let load = request(name, SECURE, Some((sectors, "crypt", &told)));
     // (The key is in `told` and in the request: neither is left lying in memory.)
     wipe(&mut told.into_bytes());
     make(name, load)
+}
+
+/// The table's text: the cipher, the key's hex, then the device and where it starts. Its room
+/// is reserved whole, whatever `from` is: growing would leave the key's hex in freed memory.
+/// The tail is " 0 ", " " and a u64's 20 digits at most.
+fn table_text(device: &str, from: u64, key: &[u8]) -> String {
+    let mut told = String::with_capacity("aes-xts-plain64 ".len() + 2 * key.len() + device.len() + 48);
+    told.push_str("aes-xts-plain64 ");
+    key_hex(&mut told, key);
+    told.push_str(&format!(" 0 {device} {from}"));
+    told
 }
 
 /// Append the lowercase hex of `key` to `told`, straight from a digit table: no String
@@ -2940,8 +2946,17 @@ mod tests {
         assert_eq!((told.capacity(), told.as_ptr()), (16, at));
     }
 
+    /// The table's text takes its room whole, the key's 128 digits included: a room that
+    /// left them out would grow, and the key's hex would be left in freed memory.
     #[test]
-    fn key_hex_wipe_zeroes_what_it_is_given() {
+    fn key_hex_table_text_is_reserved_up_front() {
+        let told = table_text("/dev/vda7", 0, &[0xa5; 64]);
+        assert!(told.starts_with("aes-xts-plain64 a5a5") && told.ends_with(" 0 /dev/vda7 0"));
+        assert_eq!(told.capacity(), 16 + 128 + 9 + 48);
+    }
+
+    #[test]
+    fn wipe_zeroes_what_it_is_given() {
         let mut bytes = b"aes-xts-plain64 000fa5ff 0 /dev/vda7 0".to_vec();
         wipe(&mut bytes);
         assert!(bytes.iter().all(|byte| *byte == 0));
