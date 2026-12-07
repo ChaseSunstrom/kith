@@ -3437,7 +3437,7 @@ fn pod_run(call: &Call, namespace: &str, pod: &str, verb: Verb, any: bool) -> Re
     };
     let (of, owner, replica) = named.ok_or_else(nothing)?;
     may(of).map_err(|_| nothing())?;
-    // A NodeWorkload's pod runs on the host, as `kith run` runs there: that takes Exec on `Node`, cluster-wide.
+    // A NodeWorkload runs as the node (its exec unit on the host, its containers with the node's users), as `kith run` does: an exec takes Exec on `Node`, cluster-wide.
     if of == "NodeWorkload" && matches!(verb, Verb::Exec) {
         let node = vec![("Node".to_string(), None)];
         // (Said as a refusal, not as 404: this caller holds the right on the NodeWorkload, so it knows the pod's kind.)

@@ -243,6 +243,26 @@ enum Command {
         #[command(subcommand)]
         command: SourceCommand,
     },
+    /// Run a command in a running pod (`NAME-N`: replica N of a Workload; `NAME-nN`: copy N of a
+    /// NodeWorkload): its input, output, error output and exit code are kith's, and a terminal at both
+    /// ends gives it one.
+    /// `rsync -e 'kith exec' DIR/ POD:/work/` copies a tree in (the image needs rsync)
+    Exec {
+        pod: String,
+        #[arg(short, long, default_value = DEFAULT_NAMESPACE)]
+        namespace: String,
+        /// Which container [default: the first]
+        #[arg(short, long)]
+        container: Option<String>,
+        /// The command and its arguments, after `--` or as they come (`rsync -e` sends them so)
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            required = true,
+            value_name = "COMMAND"
+        )]
+        argv: Vec<String>,
+    },
     /// Dev machines: a Workload that runs as you, its home on a replicated Volume
     Machine {
         #[command(subcommand)]
@@ -1499,6 +1519,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         Command::Machine { command } => return machine::run(command, &backend),
+        Command::Exec {
+            pod,
+            namespace,
+            container,
+            argv,
+        } => return machine::shell::exec(&backend()?, &namespace, &pod, container.as_deref(), argv),
         Command::Lint { files } => {
             let n = load(&files)?.len();
             println!("{n} resource{} ok", if n == 1 { "" } else { "s" });
@@ -3058,6 +3084,38 @@ mod peer_tests {
     use super::{Cli, peer_text};
     use clap::Parser;
     use serde_json::json;
+
+    /// As `rsync -e 'kith exec'` calls it: the pod, then the command with its own flags.
+    #[test]
+    fn exec_takes_the_command_as_rsync_sends_it() {
+        let exec = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(super::Command::Exec {
+                pod,
+                namespace,
+                container,
+                argv,
+            }) => Some((pod, namespace, container, argv)),
+            _ => None,
+        };
+        let (pod, namespace, container, argv) = exec(&[
+            "kith",
+            "exec",
+            "w-1",
+            "rsync",
+            "--server",
+            "-logDtpre.iLsfxCIvu",
+            ".",
+            "/work/",
+        ])
+        .unwrap();
+        assert_eq!((pod.as_str(), namespace.as_str(), container), ("w-1", "default", None));
+        assert_eq!(argv, ["rsync", "--server", "-logDtpre.iLsfxCIvu", ".", "/work/"]);
+        let (_, namespace, container, argv) =
+            exec(&["kith", "exec", "-n", "ci", "-c", "py", "w-0", "--", "python3", "-V"]).unwrap();
+        assert_eq!((namespace.as_str(), container.as_deref()), ("ci", Some("py")));
+        assert_eq!(argv, ["python3", "-V"]);
+        assert!(exec(&["kith", "exec", "w-0"]).is_none(), "a command is needed");
+    }
 
     #[test]
     fn peer_add_asks_for_a_name_a_node_and_a_level() {

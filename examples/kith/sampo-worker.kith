@@ -1,0 +1,43 @@
+// examples/sampo-worker.yaml in kith's own language: a test worker on every node.
+let tools = "/opt/tools";
+
+NodeWorkload {
+    metadata: { name: "sampo-worker" },
+    spec: {
+        template: {
+            priority: "idle",
+            containers: [{
+                name: "worker",
+                image: "mirror.gcr.io/library/python:3.14.10-slim-bookworm",
+                command: ["sh", "-c", """
+                    set -e
+                    t=/opt/tools; mkdir -p \$t
+                    if [ ! -x \$t/usr/bin/rsync ] || [ ! -x \$t/usr/bin/git ]; then
+                      a=/tmp/apt
+                      mkdir -p \$a/lists/partial \$a/archives/partial
+                      apt="apt-get -q -o APT::Sandbox::User=root -o Debug::NoLocking=1"
+                      apt="\$apt -o Dir::State::Lists=\$a/lists -o Dir::Cache=\$a -o Dir::Cache::archives=\$a/archives"
+                      \$apt update
+                      \$apt install -y --download-only --no-install-recommends git rsync
+                      for deb in \$a/archives/*.deb; do dpkg-deb -x "\$deb" \$t; done
+                      rm -rf \$a
+                    fi
+                    echo ready
+                    exec sleep infinity
+                    """],
+                env: [
+                    { name: "PATH", value: "${tools}/usr/bin:/usr/local/bin:/usr/bin:/bin" },
+                    { name: "LD_LIBRARY_PATH", value: "${tools}/usr/lib/x86_64-linux-gnu:${tools}/lib/x86_64-linux-gnu" },
+                    { name: "GIT_EXEC_PATH", value: "${tools}/usr/lib/git-core" },
+                    { name: "GIT_TEMPLATE_DIR", value: "${tools}/usr/share/git-core/templates" },
+                ],
+                volumeMounts: [
+                    { scratch: "tools", path: "/opt" },
+                    { scratch: "work", path: "/work" },
+                ],
+                readiness: { exec: ["sh", "-c", "command -v rsync && command -v git"] },
+                resources: { cpu: "3", memory: "4Gi" },
+            }],
+        },
+    },
+}
