@@ -281,8 +281,15 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
 }
 
 fn sealing(secret: &[u8]) -> aead::LessSafeKey {
+    sealing_for(secret, b"wrap")
+}
+
+/// The key drawn from `secret` for one purpose (`info`): a NodeKey's wrap and a volume key copy's
+/// never share a key.
+fn sealing_for(secret: &[u8], info: &[u8]) -> aead::LessSafeKey {
     let drawn = hkdf::Salt::new(hkdf::HKDF_SHA256, b"kith-lock").extract(secret);
-    let key = drawn.expand(&[b"wrap"], &aead::CHACHA20_POLY1305);
+    let info = [info];
+    let key = drawn.expand(&info, &aead::CHACHA20_POLY1305);
     aead::LessSafeKey::new(aead::UnboundKey::from(key.expect("a key's length")))
 }
 
@@ -306,6 +313,14 @@ pub(crate) fn hold(record: &Record) {
     let _ = HOLDER.set(zeroize::Zeroizing::new(record.secret.clone()));
 }
 
+/// The record whose secret this kithd [`hold`]s: the one this start opens the state with, else the
+/// config partition's own, read and nothing more (no pass, no stop on a record that is not read). A
+/// kithd started again over a mounted state opens nothing, and still keeps wrapped copies.
+pub(crate) fn held_record(opened: Option<&Record>, installing: bool, config: Option<&Path>) -> Option<Record> {
+    let config = config.filter(|_| !installing);
+    opened.cloned().or_else(|| Record::read(config?).ok().flatten())
+}
+
 pub(crate) fn holder() -> Option<&'static [u8]> {
     HOLDER.get().map(|secret| secret.as_slice())
 }
@@ -316,7 +331,8 @@ pub(crate) fn wrap_bound(secret: &[u8], bound: &[u8], key: &[u8]) -> Vec<u8> {
     let nonce: [u8; NONCE] = random();
     let mut sealed = zeroize::Zeroizing::new(key.to_vec());
     let nonced = aead::Nonce::assume_unique_for_key(nonce);
-    let done = sealing(secret).seal_in_place_append_tag(nonced, aead::Aad::from(bound), &mut *sealed);
+    let done =
+        sealing_for(secret, b"volume-key").seal_in_place_append_tag(nonced, aead::Aad::from(bound), &mut *sealed);
     done.expect("a key is short enough to seal");
     [&nonce[..], &sealed].concat()
 }
@@ -325,7 +341,7 @@ pub(crate) fn unwrap_bound(secret: &[u8], bound: &[u8], wrapped: &[u8]) -> Optio
     let (nonce, sealed) = wrapped.split_at_checked(NONCE)?;
     let mut sealed = zeroize::Zeroizing::new(sealed.to_vec());
     let nonce = aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
-    let key = sealing(secret).open_in_place(nonce, aead::Aad::from(bound), &mut sealed);
+    let key = sealing_for(secret, b"volume-key").open_in_place(nonce, aead::Aad::from(bound), &mut sealed);
     key.ok().map(|key| key.to_vec())
 }
 
@@ -3255,6 +3271,54 @@ mod tests {
         assert_eq!(Pass::parse("19456"), None);
         let record = b"kith-lock v1\nsecret: 0707070707070707070707070707070707070707070707070707070707070707\npassphrase: later\n"; // pragma: allowlist secret
         assert_eq!(Record::parse(record).map(|record| record.pass), Some(None));
+    }
+
+    /// A kithd started again over a mounted state opens nothing (`sealed` is None, init's
+    /// `opens_sealed` is false), and still holds the secret of the config partition's record: the
+    /// key copies it keeps are wrapped, and the wrapped ones read, after a restart. No record, or
+    /// the installer: none held. A volume key copy's wrap is not a NodeKey's, and not the other's way (T-1031).
+    #[test]
+    fn lock_record_is_held_by_a_kithd_started_again_over_a_mounted_state() {
+        let path = std::env::temp_dir().join(format!("kith-crypt-held-{}", std::process::id()));
+        std::fs::write(&path, vec![0; AT as usize + ROOM]).unwrap();
+        assert_eq!(
+            held_record(None, false, Some(&path)),
+            None,
+            "no record on the partition"
+        );
+        let record = Record {
+            secret: vec![7; 32],
+            ..Record::default()
+        };
+        let disk = File::options().read(true).write(true).open(&path).unwrap();
+        record.write(&disk, AT).unwrap();
+        assert_eq!(
+            held_record(None, false, Some(&path)),
+            Some(record.clone()),
+            "started again, state mounted"
+        );
+        assert_eq!(held_record(None, true, Some(&path)), None, "the installer holds none");
+        assert_eq!(held_record(None, false, None), None, "no config partition");
+        let other = Record {
+            secret: vec![8; 32],
+            ..Record::default()
+        };
+        assert_eq!(
+            held_record(Some(&other), false, Some(&path)),
+            Some(other),
+            "the opened record first"
+        );
+        let _ = std::fs::remove_file(&path);
+
+        let (key, bound) = ([5u8; 64], b"bound".as_slice());
+        let wrapped = wrap_bound(&record.secret, bound, &key);
+        assert_eq!(unwrap_bound(&record.secret, bound, &wrapped), Some(key.to_vec()));
+        assert_eq!(unwrap(&record.secret, &wrapped), None, "a copy is not a NodeKey's wrap");
+        assert_eq!(
+            unwrap_bound(&record.secret, b"", &wrap(&record.secret, &key)),
+            None,
+            "a NodeKey's wrap is not a copy"
+        );
     }
 
     /// Against a software TPM: a seal of the old form (no tpm-parent:) is sealed again with

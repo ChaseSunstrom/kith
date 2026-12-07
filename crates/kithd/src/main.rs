@@ -940,8 +940,8 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         .map_err(|e| format!("starting: {e}"))?;
     let sealed = boot.as_mut().and_then(|boot| boot.sealed.take());
     // (Before anything is served: the key copies this node keeps are wrapped under its lock secret from the first one.)
-    if let Some((record, _)) = &sealed {
-        crypt::hold(record);
+    if let Some(record) = boot.as_mut().and_then(|boot| boot.held.take()) {
+        crypt::hold(&record);
     }
     // As the first process, SIGTERM and Ctrl-Alt-Del are heard from the start: the kernel
     // drops what process 1 does not handle. (Anywhere else the default, which ends kithd, stays until serving.)

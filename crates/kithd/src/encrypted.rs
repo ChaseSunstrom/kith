@@ -124,7 +124,13 @@ fn keep(state: &Path, dir: &Dir, key: &[u8]) -> Result<(), String> {
 
 /// What a wrapped copy is bound to (its AAD): the node the volume is on, its namespace and name.
 fn bound(dir: &Dir) -> Vec<u8> {
-    format!("kith-vkey|{}|{}|{}", dir.node, dir.namespace, dir.name).into_bytes()
+    // (Each field after its length: a name with a `|` in it cannot be read as another split.)
+    let mut bound = b"kith-vkey".to_vec();
+    for field in [&dir.node, &dir.namespace, &dir.name] {
+        bound.extend((field.len() as u64).to_le_bytes());
+        bound.extend(field.as_bytes());
+    }
+    bound
 }
 
 /// The first line of a wrapped copy (format 2); then the wrapped key.
@@ -451,6 +457,13 @@ fn fresh_fs(device: &Path, seed: Option<File>, path: &std::ffi::OsStr) -> Result
     through.sync_all().map_err(said)
 }
 
+/// Where mkfs.ext4 is looked for: kithd's own PATH, or a usual one when it has none or an empty one
+/// (an empty PATH is searched as the working directory).
+fn mkfs_path(var: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    var.filter(|path| !path.is_empty())
+        .unwrap_or_else(|| "/usr/sbin:/sbin:/usr/bin:/bin".into())
+}
+
 /// Make the volume's file: `size` bytes, and the seed file system written through `key`.
 fn make(state: &Path, dir: &Dir, key: &[u8], size: u64) -> Result<(), String> {
     let path = backing(state, &dir.namespace, &dir.name);
@@ -492,9 +505,7 @@ fn make(state: &Path, dir: &Dir, key: &[u8], size: u64) -> Result<(), String> {
         whole.map_err(|e| format!("room for its {size} bytes: {e}"))?;
         let name = mapping(&dir.namespace, &dir.name);
         let device = map(&new, &name, key)?;
-        // (Kithd's own PATH may be none or a short one; mkfs.ext4 is in /usr/sbin or /sbin.)
-        let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/sbin:/usr/bin:/bin".into());
-        let wrote = fresh_fs(&device, seed.take(), &path);
+        let wrote = fresh_fs(&device, seed.take(), &mkfs_path(std::env::var_os("PATH")));
         let closed = kith_dm_sys::remove(&name);
         wrote?;
         closed.map_err(said)?;
@@ -1278,6 +1289,23 @@ mod tests {
         fresh_fs(&device, File::open(state.join("seed")).ok(), bin.as_os_str()).unwrap();
         assert!(std::fs::read(&device).unwrap().starts_with(b"seed fs"));
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// An empty PATH is none (searched, it is the working directory); the binding of a copy keeps
+    /// its fields apart, so a `|` in a name is no other split (T-1031).
+    #[test]
+    fn encrypted_fresh_fs_empty_path_is_unset_and_the_binding_splits_no_field() {
+        assert_eq!(mkfs_path(Some("".into())), mkfs_path(None));
+        assert_eq!(mkfs_path(Some("/x/bin".into())), std::ffi::OsString::from("/x/bin"));
+        let dir = |node: &str, namespace: &str, name: &str| Dir {
+            namespace: namespace.into(),
+            name: name.into(),
+            node: node.into(),
+            path: String::new(),
+            encrypted: true,
+        };
+        assert_ne!(bound(&dir("a|b", "c", "d")), bound(&dir("a", "b|c", "d")));
+        assert_ne!(bound(&dir("a", "b", "c|d")), bound(&dir("a", "b|c", "d")));
     }
 
     fn state(name: &str) -> PathBuf {
