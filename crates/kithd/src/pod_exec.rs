@@ -11,15 +11,17 @@
 //!                          \-- replica there: POST /v1/pod-hop --> node B (checks it again in
 //!                                             its own store, enters, speaks the channels)
 //! ```
-//! `/v1/pod-hop` is the one route between nodes for a pod: `kubectl port-forward` (kube/portforward.rs) asks
-//! it for a byte stream to a port instead ([`Spec::Connect`]). It has one gate ([`hop`]) and one sender
-//! ([`send`]); what the gate lets through is run by what the body asks.
+//! `/v1/pod-hop` is the one route between nodes for a pod, of three kinds: exec (above), `kubectl port-forward`
+//! (kube/portforward.rs), which asks it for a byte stream to a port ([`Spec::Connect`]), and a VM's live
+//! migration (vm_migrate.rs), the stream to the QEMU waiting for it ([`Spec::Migrate`]: answered at once, by
+//! the node's certificate, with no caller to check). It has one gate ([`hop`]) and one sender ([`send`]); what
+//! the gate lets through is run by what the body asks.
 //! Node A passes the client's bytes on without reading them (the WebSocket is the client's, to
 //! node B, which is the one that answers it). A failure after the upgrade is a Status on channel
 //! 3 and a close: a client that was refused an upgrade would fall back to another protocol.
 //!
-//! Not carried, said in that Status: attach to the main process, and a NodeWorkload's pod (its
-//! unit runs on the host, not in a container).
+//! Not carried, said in that Status: attach to the main process, and a NodeWorkload's exec unit
+//! (it runs on the host, not in a container; its containers are entered as any other).
 //!
 //! A process whose client has gone is killed (`pump` ends it, and `hop` ends one whose upgrade
 //! fails), but not while kithd is blocked writing its stdin: that one ends when it does.
@@ -71,9 +73,11 @@ const WINDOW: (u16, u16) = (24, 80);
 const COMMAND_MAX: usize = 32 << 10;
 
 /// The most exec sessions open on this node at once, and the most one caller holds: each is a
-/// process, three pipes and a task, so a loop of `kubectl exec` is refused, not queued.
+/// process, three pipes and a task, so a loop of `kubectl exec` is refused, not queued. A test
+/// runner holds one per test slot on every worker it reaches through this node, and a tree's
+/// stream in beside them (24 slots on three nodes, T-1602): half the node's.
 const SESSIONS_MAX: usize = 64;
-const PER_CALLER: usize = 8;
+const PER_CALLER: usize = SESSIONS_MAX / 2;
 
 /// The sessions open now, by the caller that asked. (ponytail: one per process, as a node has one kithd.)
 static OPEN: std::sync::Mutex<BTreeMap<String, usize>> = std::sync::Mutex::new(BTreeMap::new());
@@ -190,6 +194,11 @@ impl Ask {
     }
 }
 
+/// Whether an exec's query asks for root (a query that is no exec's is refused later, where it is parsed).
+pub(crate) fn asks_root(query: &str) -> bool {
+    Ask::parse(query).is_ok_and(|ask| ask.root)
+}
+
 /// Where a pod's unit runs: its container's id, and the node.
 struct Placed {
     id: String,
@@ -206,14 +215,26 @@ fn place(shared: &Shared, namespace: &str, pod: &str, container: Option<&str>) -
     let state = shared.store.lock().expect("a handler panicked holding the store");
     // (A bare Pod's name too: it is held under the name it was sent as.)
     let (holder, owner, replica) = crate::kube::resolve_pod(&state.store, namespace, pod).ok_or_else(missing)?;
-    if holder == "NodeWorkload" {
-        let why = "a NodeWorkload's pod runs on the host, not in a container: `kith run` runs a command there";
-        return Err(Failed::new(501, "NotImplemented", why));
-    }
     let resource = state
         .store
         .get(&format!("{holder}/{namespace}/{owner}"))
         .ok_or_else(missing)?;
+    // A NodeWorkload's container is entered as any other; its exec unit is a process of the host.
+    if holder == "NodeWorkload" {
+        let template = crate::controller::template_of(resource).map(|(t, _)| t);
+        let named = |t: &kith_api::kinds::Template| match container {
+            Some(name) => t.containers.iter().any(|c| c.name == name),
+            None => t
+                .units()
+                .next()
+                .is_some_and(|first| t.containers.iter().any(|c| &c.name == first)),
+        };
+        if !template.as_ref().is_ok_and(named) {
+            let why =
+                "a NodeWorkload's exec unit runs on the host, not in a container: `kith run` runs a command there";
+            return Err(Failed::new(501, "NotImplemented", why));
+        }
+    }
     let (id, _) = crate::controller::log_of(resource, container, replica)
         .map_err(|e| Failed::new(404, "NotFound", format!("pod {namespace}/{pod}: {e}")))?;
     // (A Job is run by one node, all of its runs.)
@@ -385,7 +406,11 @@ struct Hop {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Spec {
     Exec(Ask),
-    Connect { port: u16 },
+    Connect {
+        port: u16,
+    },
+    /// The migration stream of a VM replica waiting for one (nodes only: `vm_migrate`).
+    Migrate,
 }
 
 /// `POST /v1/pod-hop`: the node that runs the replica, asked by the node the client reached
@@ -418,6 +443,10 @@ pub async fn hop(
         Ok(hop) => hop,
         Err(e) => return say(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    // A migration is a node's own business (no user asked), so it is answered here: the node's certificate is the gate.
+    if matches!(hop.spec, Spec::Migrate) {
+        return crate::vm_migrate::hop(&shared, &from, &hop.namespace, &hop.pod, upgrade).await;
+    }
     // The first node checked the caller, and so does this one, in its own store: it takes a
     // node's word for who asked, not for what they may do.
     let Some(who) = Caller::named(&hop.caller) else {
@@ -436,6 +465,7 @@ pub async fn hop(
     let verb = match hop.spec {
         Spec::Exec(_) => "exec",
         Spec::Connect { .. } => "portforward",
+        Spec::Migrate => "migrate",
     };
     let audit = |outcome| {
         let what = vec![format!("pod {}/{}", hop.namespace, hop.pod)];
@@ -456,10 +486,15 @@ pub async fn hop(
         audit(Err(why.clone()));
         return say(StatusCode::NOT_FOUND, why);
     };
-    let right = vec![(holder.to_string(), Some(hop.namespace.clone()))];
-    if let Err(refused) = permit(&shared, &who, Verb::Exec, |_| right) {
-        audit(Err("refused".into()));
-        return refused.into_response();
+    // (Root of the container's user namespace takes Apply on the holder as well: whoever may only exec gets a plain exec.)
+    let rooted = matches!(&hop.spec, Spec::Exec(ask) if ask.root);
+    let verbs = [Some(Verb::Exec), rooted.then_some(Verb::Apply)];
+    for verb in verbs.into_iter().flatten() {
+        let right = vec![(holder.to_string(), Some(hop.namespace.clone()))];
+        if let Err(refused) = permit(&shared, &who, verb, |_| right) {
+            audit(Err("refused".into()));
+            return refused.into_response();
+        }
     }
     // (Past the gate: what is asked is done here, or refused with a status that says why.)
     let done = match hop.spec {
@@ -474,12 +509,19 @@ pub async fn hop(
             let key = format!("{holder}/{}/{owner}", hop.namespace);
             crate::kube::portforward::tunnel(&shared, &key, replica, port, upgrade).await
         }
+        // (Answered above, by the node's certificate alone: a user's hop never gets here.)
+        Spec::Migrate => Err((StatusCode::FORBIDDEN, "a migration is a node's".to_string())),
     };
     if let Err((status, why)) = done {
         audit(Err(why.clone()));
         return say(status, why);
     }
     audit(Ok(()));
+    switching()
+}
+
+/// The `101` that hands the connection over to what the hop set up.
+pub(crate) fn switching() -> Response {
     let mut reply = Response::new(Body::empty());
     *reply.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let headers = reply.headers_mut();
@@ -791,6 +833,9 @@ mod tests {
     /// named 429, and a place given back is free for the next.
     #[test]
     fn sessions_are_capped_per_caller_and_per_node_and_given_back() {
+        // A test runner's sessions on three workers and a tree's stream in beside them (T-1602).
+        let runner: Vec<Slot> = (0..21).map(|_| take("cap-runner").unwrap()).collect();
+        drop(runner);
         let mut held: Vec<Slot> = (0..PER_CALLER).map(|_| take("cap-alice").unwrap()).collect();
         let refused = take("cap-alice").err().expect("a ninth session of one caller");
         assert_eq!((refused.code, refused.reason), (429, "TooManyRequests"));
@@ -922,6 +967,11 @@ metadata: {name: agent, namespace: default}
 spec: {template: {exec: [{name: sleep, command: [sleep, '3600']}]}}
 ---
 apiVersion: kith.dev/v1
+kind: NodeWorkload
+metadata: {name: workers, namespace: default}
+spec: {template: {containers: [{name: run, image: busybox}]}}
+---
+apiVersion: kith.dev/v1
 kind: Role
 metadata: {name: execer}
 spec:
@@ -987,6 +1037,7 @@ spec: {role: execer, subjects: [alice]}
                 ("Workload/default/web", "b"),
                 ("Workload/default/far", "a"),
                 ("Workload/default/solo", "b"),
+                ("NodeWorkload/default/workers", "b"),
             ] {
                 let unit = json!({"replica": 0, "node": node, "state": "running"});
                 let status = json!({"nodes": {"0": node}, "containers": [unit]});
@@ -1011,7 +1062,7 @@ spec: {role: execer, subjects: [alice]}
             assert_eq!(ask("alice", "far-0").await.0, 409, "{spec}");
             assert_eq!(ask("alice", "ghost-0").await.0, 404, "{spec}");
             assert_eq!(ask("alice", "ghost").await.0, 404, "{spec}");
-            // A NodeWorkload's pod is the host's, not a container's.
+            // A NodeWorkload's exec unit is the host's, not a container's.
             assert_eq!(ask("alice", "agent-n0").await.0, 501, "{spec}");
             // An Identity is no node: the hop is not its way past node a.
             assert_eq!(ask_hop(&alice, world.b_port, "alice", "web-0", &spec).await.0, 403);
@@ -1028,6 +1079,11 @@ spec: {role: execer, subjects: [alice]}
         assert_eq!(ask_hop(&a, world.b_port, "bob", "solo", &exec).await.0, 403);
         let (status, why) = ask_hop(&a, world.b_port, "alice", "web-0", &connect).await;
         assert_eq!(status, 502, "{why}");
+        // A NodeWorkload's container is a container: the exec goes on to enter it; a port is still not reached.
+        let (status, why) = ask_hop(&a, world.b_port, "alice", "workers-n0", &exec).await;
+        assert_eq!(status, 422, "{why}");
+        assert!(why.contains("not a unit made here"), "{why}");
+        assert_eq!(ask_hop(&a, world.b_port, "alice", "workers-n0", &connect).await.0, 501);
         // Neither a spec that names nothing nor one that names both is a hop.
         for spec in [
             json!({}),
@@ -1051,6 +1107,63 @@ spec: {role: execer, subjects: [alice]}
             "{bob:?}"
         );
         assert!(!verbs("alice via node a").is_empty(), "{entries:?}");
+    }
+
+    /// Root of the container's user namespace is a hand on the Workload's own unit: it takes Apply on the
+    /// holder as well as Exec, checked where the hop arrives. A caller with Exec alone still gets a plain exec.
+    #[tokio::test]
+    async fn exec_root_needs_apply_on_the_holder_where_the_hop_arrives() {
+        let world = crate::api::run::tests::World::new("pod-hop-root").await;
+        world.user("alice");
+        let rooter = "
+---
+apiVersion: kith.dev/v1
+kind: Identity
+metadata: {name: dana}
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: {name: rooter}
+spec:
+  rules:
+    - {kinds: [Workload], verbs: [exec, apply], namespaces: [default]}
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: {name: dana-rooter}
+spec: {role: rooter, subjects: [dana]}
+";
+        for shared in [&world.a, &world.b] {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(&format!("{HOP_STORE}{rooter}")).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            let unit = json!({"replica": 0, "node": "b", "state": "running"});
+            let status = json!({"nodes": {"0": "b"}, "containers": [unit]});
+            state.store.set_status("Workload/default/web", Some(status)).unwrap();
+        }
+        let client = world.a.cluster.as_ref().unwrap().client.clone();
+        let exec = |root: bool| json!({"exec": {"command": ["true"], "container": null, "stdin": false, "root": root}});
+        let (status, why) = ask_hop(&client, world.b_port, "alice", "web-0", &exec(true)).await;
+        assert_eq!(status, 403, "{why}");
+        assert!(why.contains("alice via node a may not apply Workload"), "{why}");
+        // (Past the gate the hop goes on to enter a container this node did not make: 422.)
+        for (who, root) in [("alice", false), ("dana", true), ("dana", false)] {
+            let (status, why) = ask_hop(&client, world.b_port, who, "web-0", &exec(root)).await;
+            assert_eq!(status, 422, "{who} root={root}: {why}");
+        }
+        let entries = world.b.audit.tail(60).unwrap();
+        let refused = |verb: &str, error: &str| {
+            let refused = |e: &&Value| e["who"] == "alice via node a" && e["ok"] == false && e["verb"] == verb;
+            entries
+                .iter()
+                .filter(refused)
+                .filter(|e| e["error"].as_str().unwrap_or_default().contains(error))
+                .count()
+        };
+        assert_eq!(refused("apply", "may not apply Workload"), 1, "{entries:?}");
+        assert_eq!(refused("exec", "refused"), 1, "{entries:?}");
     }
 
     /// The two routes this one replaced are gone: a node that asks for either is told there is no such route,

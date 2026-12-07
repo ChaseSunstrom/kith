@@ -36,6 +36,14 @@ pub fn prefix(ca: &str) -> Ipv6Addr {
     bytes.into()
 }
 
+/// Is `from` in the people's IPv4 range or their /64? (A v4 address as the dual-stack socket shows it too.)
+pub fn holds(people64: Ipv6Addr, from: IpAddr) -> bool {
+    match from.to_canonical() {
+        IpAddr::V4(v4) => v4.octets()[..2] == RANGE.octets()[..2],
+        IpAddr::V6(v6) => v6.octets()[..8] == people64.octets()[..8],
+    }
+}
+
 /// A RemotePeer as the leader reads it: its name, its public key, and the addresses its status holds.
 pub struct Asked {
     pub name: String,
@@ -412,10 +420,13 @@ pub async fn device(
         Ok(public) => public,
         Err(e) => {
             eprintln!("kithd: no people: {e} (it takes root)");
-            // (No device, so what an earlier start said of one is taken back.)
+            // (No device, so what an earlier start said of one is taken back; no table either.)
+            crate::pods::serve_again(&shared);
             return crate::mesh::left(shared, "people", stopping).await;
         }
     };
+    // (Pods made before the people's table get kwg0 passed now.)
+    crate::pods::serve_again(&shared);
     eprintln!("kithd: people on {}: UDP port {port}", kith_mesh::people::DEVICE);
     let status = said(Some(&public), port, endpoint.as_deref());
     let mut generation = shared.generation.subscribe();
@@ -436,6 +447,7 @@ pub async fn device(
         }
     }
     take_away();
+    crate::pods::serve_again(&shared);
     if let Err(e) = crate::mesh::say(&shared, &node, "people", Value::Null).await {
         eprintln!("kithd: people: taking back this node's people: {e}");
     }

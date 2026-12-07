@@ -203,6 +203,14 @@ spec:
 - Until it is open, a workload that mounts it does not start and says so. **A cluster of one
   node cannot have an encrypted volume**; if every node that keeps the key is gone, so is the
   volume.
+- While it is not open, `status.reason` says why (no node has handed over the key, or the key
+  the cluster keeps does not open the file), and `kith get volumes` shows it beside the state.
+- **A Volume gone from the store for a day has its key copies and its file erased, and that
+  cannot be undone.** The volume's node closes it if it is open (unmounts it and removes its
+  mapping; one still in use is left and tried again) and unlinks its file. A node that keeps the
+  key waits for the volume's node to say it no longer holds the file (a node that has said
+  nothing of its files keeps the copy), and a day more. Apply the Volume again inside that day
+  and it is as it was.
 - Not yet: someone with the volume's node's disk *and* another node's disk can open it, unless
   that node's state is [encrypted too](os.md#encrypted-state). A Backup or an Image of it is not
   encrypted. It cannot be `shared`, have `replicas`, or be in `kith-system`; it is not resized;
@@ -369,6 +377,18 @@ passed as written, never through a shell.
   for who asked: see SECURITY.md).
 - **How:** `kith` asks its kithd for a tunnel (`POST /v1/run`); kithd runs the app under
   `waypipe server`, `kith` runs `waypipe client`, and the two are joined. Either end closing
-  kills the app and what it started. The command line is in the audit log: pass no secret.
-- Not yet: a node that vanishes without a word leaves an idle app running on the other; one
-  `kith run` carries one connection; the app's exit status is not returned.
+  kills the app and what it started: each run has its own cgroup on the node (where kithd has
+  one delegated to it), so a program that left its session with `setsid()` is ended too. Node to
+  node, the connection has TCP keepalive, so a node that vanishes without a word is noticed in
+  about a minute. If kithd is killed or restarted, the runs it had are left going until the next
+  kithd starts with the same state directory, which ends them and removes what they left (a
+  kithd with another state directory beside it keeps its own runs). The command line is in the audit
+  log: pass no secret.
+- **Exit status:** `kith run` ends with the carrier's exit status (the local `waypipe client`,
+  or the `--via` program), not the app's: the app's own status does not cross the tunnel. A
+  carrier that a signal ended gives 128 plus the signal. An interrupt (Ctrl-C, SIGTERM) kills the
+  carrier, removes its directory and ends with 128 plus the signal.
+- **Not tested for real:** this was built and tested against stand-in programs. Real waypipe has
+  not been run with it: which side of the pair listens, and what its client exits with, are as
+  its manual says.
+- Not yet: one `kith run` carries one connection; the app's exit status is not returned.

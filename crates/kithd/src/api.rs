@@ -9,6 +9,7 @@
 //! POST   /v1/rollback/<key>?to=N                 -> Change
 //! GET    /v1/logs/<key>[?unit=&replica=&stderr=true&previous=true&offset=N|tail=LINES]
 //!                                                -> {data, next, more}
+//! GET    /v1/scan/<node>?image=REF               -> {node, image, ecosystem, packages, vulnerable} (`scan.rs`)
 //! GET    /v1/metrics[?range=15m|1h|6h|24h]       -> {range, step, end, nodes, workloads} (`metrics.rs`)
 //! GET    /v1/watch[?after=G&kind=Kind&wait=S]    -> {generation, resources}
 //! GET    /v1/audit[?tail=LINES]                  -> [{at, who, verb, what, ok, error}]
@@ -61,6 +62,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/history/{*key}", get(history))
         .route("/v1/rollback/{*key}", post(rollback))
         .route("/v1/logs/{*key}", get(logs))
+        .route("/v1/scan/{node}", get(crate::scan::scan))
         .route("/v1/metrics", get(crate::metrics::serve))
         .route("/v1/restart/{*key}", post(restart))
         .route("/v1/blobs", axum::routing::put(crate::blobs::put))
@@ -84,6 +86,14 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/lock/{name}/pin", post(crate::crypt::pin))
         .route("/v1/lock/{name}/recovery", post(crate::crypt::recovery))
         .route("/v1/lock/{name}/encrypt", post(crate::crypt::encrypt))
+        .route(
+            "/v1/disks/{node}",
+            get(crate::data_disk::verbs::list_all).post(crate::data_disk::verbs::add_one),
+        )
+        .route(
+            "/v1/disks/{node}/{id}",
+            axum::routing::delete(crate::data_disk::verbs::remove_one),
+        )
         .route("/v1/duress", post(crate::crypt::duress_all))
         .route("/v1/seats/{name}/activity", post(crate::seats::activity))
         .route("/v1/drain/{name}", get(drain_plan).post(drain_set))
@@ -222,7 +232,22 @@ fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
         .iter()
         .filter(|resource| unconfined(resource))
         .map(|_| (Verb::Apply, "Unconfined".to_string(), None, None));
-    made.chain(reached(&written)).chain(loose).collect()
+    // A Repository that names a Secret for a registry login has it read by kithd as its writer:
+    // whoever writes one must be allowed to get that Secret (credentials() asks again when it reads).
+    let logins = resources
+        .iter()
+        .filter(|resource| resource.kind == "Repository")
+        .filter_map(|resource| serde_json::from_value::<kith_api::kinds::RepositorySpec>(resource.spec.clone()).ok())
+        .filter_map(|spec| spec.credentials)
+        .map(|login| {
+            (
+                Verb::Get,
+                "Secret".to_string(),
+                Some(login.namespace),
+                Some(login.secret),
+            )
+        });
+    made.chain(reached(&written)).chain(loose).chain(logins).collect()
 }
 
 /// Whether applying `resource` sets a container's seccomp unconfined, or names calls its filter
@@ -435,7 +460,8 @@ fn writer(caller: &Caller) -> &Caller {
 }
 
 /// `resources` with each Release, Source, KindDefinition (its controller acts as the writer) and
-/// Package (a Release renders it with no more than its pusher's rights) written down as
+/// Package (a Release renders it with no more than its pusher's rights) and Repository (its
+/// credentials Secret is read with no more than its writer's rights) written down as
 /// `caller`'s, and, for an Identity, the print of the key it has in `store`: what the client
 /// said of either is not taken. (None, as the local socket's: it acts for no key.)
 pub(crate) fn stamped(store: &Store, caller: &Caller, mut resources: Vec<Resource>) -> Vec<Resource> {
@@ -447,7 +473,7 @@ pub(crate) fn stamped(store: &Store, caller: &Caller, mut resources: Vec<Resourc
     for resource in &mut resources {
         if matches!(
             resource.kind.as_str(),
-            "Release" | "Source" | "KindDefinition" | "Package"
+            "Release" | "Source" | "KindDefinition" | "Package" | "Repository"
         ) {
             let annotations = &mut resource.metadata.annotations;
             annotations.insert(crate::releases::WRITER.into(), who.to_string());
@@ -1158,6 +1184,15 @@ spec: {}
         let bob = Caller::Identity("bob".into());
         assert!(reach(&shared, &bob, &share).is_err(), "bob may not write Volumes");
         assert!(reach(&shared, &bob, &backup).is_err(), "bob may not read Secrets");
+        // A Repository that names a Secret for its login reads it as its writer may: leave to get it.
+        let repo = |more: &str| {
+            let head = "apiVersion: kith.dev/v1\nkind: Repository\nmetadata: {name: r}\n";
+            one(&format!("{head}spec: {{url: 'oci://127.0.0.1:1/kith'{more}}}\n"))
+        };
+        let login = ", credentials: {namespace: default, secret: s}";
+        assert!(reach(&shared, &bob, &repo("")).is_ok());
+        assert!(reach(&shared, &bob, &repo(login)).is_err(), "bob may not read Secrets");
+        assert!(reach(&shared, &Caller::Admin, &repo(login)).is_ok());
         assert!(reach(&shared, &Caller::Admin, &share).is_ok());
         assert!(reach(&shared, &Caller::Admin, &backup).is_ok());
         // An Image gives a Volume's files to every process of every node: leave to read it.

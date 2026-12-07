@@ -26,6 +26,8 @@ pub mod v4;
 // (One link to each node that takes them, opened by `Proxy::linked`; its receiving end is `receive`.)
 mod link;
 mod receive;
+// (A Service that may sleep, and the connection held while it wakes: T-1210.)
+pub(crate) mod wake;
 
 /// KITH_NO_LINK in the environment (ci/vm.sh --test services sets it on one node): this node
 /// says no `status.mesh.link` and opens no link, as a node of before does, so that a cluster of
@@ -37,6 +39,7 @@ pub(crate) fn links_off() -> bool {
 
 use crate::Shared;
 use crate::ingress::{Idle, Limits, Place};
+use crate::levels::Reach;
 use futures_util::FutureExt;
 use kith_api::Resource;
 use kith_api::kinds::{
@@ -232,6 +235,23 @@ fn open_keys(
     listening.keys().copied().filter(|key| Some(*key) != relay).collect()
 }
 
+/// The port of `workload` a connection to the Service port `port` goes to.
+fn target_of(port: &kith_api::kinds::ServicePort, workload: &Resource) -> Option<u16> {
+    match &port.target_port {
+        None => Some(port.port),
+        Some(PortRef::Number(number)) => Some(*number),
+        // A port by name: the container port of that name.
+        Some(PortRef::Name(name)) => {
+            let spec = serde_json::from_value::<WorkloadSpec>(workload.spec.clone()).ok();
+            let containers = spec.into_iter().flat_map(|spec| spec.template.containers);
+            let mut ports = containers.flat_map(|container| container.ports);
+            ports
+                .find(|port| port.name.as_ref() == Some(name))
+                .map(|port| port.port)
+        }
+    }
+}
+
 /// What every Service listens on, and where its connections go: on its IPv6 address, and on its
 /// IPv4 one (`status.addressV4`) where `services` (this node's range for them) holds it and no
 /// Service before it (by key) has it.
@@ -261,19 +281,7 @@ fn table(store: &Store, prefix: Ipv6Addr, services: Option<Range>) -> Table {
             }
             let mut found = Vec::new();
             for workload in &workloads {
-                let target = match &port.target_port {
-                    None => Some(port.port),
-                    Some(PortRef::Number(number)) => Some(*number),
-                    // A port by name: the container port of that name.
-                    Some(PortRef::Name(name)) => {
-                        let spec = serde_json::from_value::<WorkloadSpec>(workload.spec.clone()).ok();
-                        let containers = spec.into_iter().flat_map(|spec| spec.template.containers);
-                        let mut ports = containers.flat_map(|container| container.ports);
-                        ports
-                            .find(|port| port.name.as_ref() == Some(name))
-                            .map(|port| port.port)
-                    }
-                };
+                let target = target_of(port, workload);
                 let pod = workload.spec["template"]["pod"] == true;
                 let nodes = ready_on(workload).into_iter();
                 found.extend(target.into_iter().flat_map(|target| {
@@ -507,6 +515,56 @@ impl Turns {
     }
 }
 
+/// The people's connections to Services on a node started with `--people`: from a peer, to the
+/// Services of its level. (The kernel's table says so first; this is its second look, and what
+/// holds each peer to a few of the places.)
+struct People {
+    /// The people's /64, and its IPv4 range, are the sources that are theirs.
+    people64: Ipv6Addr,
+    /// Places apart from the mesh's, counted by the peer's address whole (never its /64: a
+    /// peer's address is one of the /64's, which many peers share).
+    limits: Limits,
+    reach: Mutex<Reach>,
+}
+
+/// How many of its places one peer holds at a time.
+const PEOPLE_EACH: usize = 8;
+
+impl People {
+    fn new(people64: Ipv6Addr, room: usize) -> People {
+        People {
+            people64,
+            limits: Limits::new(room, PEOPLE_EACH).per_address(),
+            reach: Mutex::default(),
+        }
+    }
+
+    /// The peers and what they reach, as the store says now.
+    fn hold(&self, reach: Reach) {
+        *self.reach.lock().expect("nothing panics holding the reach") = reach;
+    }
+
+    /// Is `from` in the people's ranges?
+    fn holds(&self, from: IpAddr) -> bool {
+        crate::people::holds(self.people64, from)
+    }
+
+    /// A place for a connection from the peer `from` to the Service at `(address, port)`: none
+    /// for another level's, nor for a source that is no peer's (it is not counted either), nor
+    /// for a port the level does not list (a Service listing none is reached on none: fail closed).
+    fn place(&self, from: IpAddr, (address, port): (Ipv6Addr, u16)) -> Option<Place> {
+        let from = from.to_canonical();
+        let allowed = {
+            let reach = self.reach.lock().expect("nothing panics holding the reach");
+            let services = reach.get(&from)?;
+            services
+                .iter()
+                .any(|(at, ports)| *at == address && ports.contains(&port))
+        };
+        allowed.then(|| self.limits.take(from)).flatten()
+    }
+}
+
 struct Proxy {
     shared: Arc<Shared>,
     prefix: Ipv6Addr,
@@ -514,6 +572,8 @@ struct Proxy {
     turns: Turns,
     /// Places for the connections of this node's own clients.
     serving: Limits,
+    /// The people's, with `--people`.
+    people: Option<People>,
     /// Places for the connections another node passes on to a replica here.
     relaying: Limits,
     /// Spares for the over-limit connections of other nodes, to be said no to ([`admit`]).
@@ -529,6 +589,8 @@ struct Proxy {
     // ponytail: one link, so one task (a core) frames and writes everything to a node; a second
     // link per node when a profile of a busy one shows that core full.
     linked: Mutex<BTreeMap<String, (link::Link, Instant)>>,
+    /// The Services that may sleep: what this node met of them, and the connections it holds.
+    naps: wake::Naps,
     /// Where every other node is dialled, in the tests (a node's mesh address is not on the machine).
     #[cfg(test)]
     dial_to: Option<SocketAddr>,
@@ -769,17 +831,60 @@ impl Proxy {
         });
     }
 
+    /// The place for a connection from `from` to the Service `key`: a person's (of the people's
+    /// ranges, `--people`) from the people's places, and only for its level's Services; anyone
+    /// else's from the mesh's. (A Service's IPv4 address is no level's: a person gets none there.)
+    fn place(&self, from: IpAddr, key: (IpAddr, u16)) -> Option<Place> {
+        match &self.people {
+            Some(people) if people.holds(from) => match key {
+                (IpAddr::V6(address), port) => people.place(from, (address, port)),
+                (IpAddr::V4(_), _) => None,
+            },
+            _ => self.serving.take(from),
+        }
+    }
+
+    /// Does a listener take a connection from `from` at all? The mesh's, and with `people` (the
+    /// listeners of the Services only) a person's. Whoever routes one of our addresses to this
+    /// machine from outside is neither.
+    fn takes(&self, from: IpAddr, people: bool) -> bool {
+        self.is_ours(from) || (people && self.people.as_ref().is_some_and(|people| people.holds(from)))
+    }
+
     /// Someone connected to a Service: pass the connection to its next backend that
     /// takes it.
     async fn serve(&self, key: (IpAddr, u16), mut client: TcpStream) {
         // (The place is held while the connection lasts.)
-        let Some(_place) = client.peer_addr().ok().and_then(|from| self.serving.take(from.ip())) else {
+        let Ok(from) = client.peer_addr().map(|from| from.ip()) else {
             return;
         };
-        let backends = {
+        let Some(_place) = self.place(from, key) else {
+            return;
+        };
+        let backends_of = || {
             let table = self.table.lock().expect("nothing panics holding the table");
             table.get(&key).cloned().unwrap_or_default()
         };
+        let mut backends = backends_of();
+        // A Service that may sleep (T-1210) counts the connection, and holds one that finds no
+        // replica while the Workload wakes: until one is ready, or the Service's `start` is up.
+        // (Only a client the Workload's NetworkPolicies let in: the others are not activity.)
+        // (Asked before the store's lock: most Services never sleep.)
+        let met = if self.naps.has(&key) {
+            let state = self.shared.store.lock().expect("nothing panics holding the store");
+            let admits = |behind: &[_]| wake::admitted(&state.store, self.prefix, self.me(), behind);
+            self.naps.meet(key, wake::unix(), admits)
+        } else {
+            None
+        };
+        if let Some(met) = met.as_ref().filter(|_| backends.is_empty()) {
+            match wake::hold(met, || !backends_of().is_empty(), wake::hung_up(&client)).await {
+                Ok(()) => {}
+                Err(wake::Closed::Gone) => return,
+                Err(closed) => return wake::close(&mut client, &closed).await,
+            }
+            backends = backends_of();
+        }
         // (No turn is taken, or kept, for what has nothing behind it.)
         let first = if backends.is_empty() { 0 } else { self.turns.next(key) };
         // What the client has said by now goes with the asking where another node is
@@ -893,8 +998,9 @@ impl Proxy {
         }
     }
 
-    /// Accept on `listener` for good, each connection from the mesh handled by `with`.
-    async fn accept<F, Fut>(self: Arc<Self>, listener: TcpListener, with: F)
+    /// Accept on `listener` for good, each connection from the mesh handled by `with`; with
+    /// `people`, those of the people's ranges too (handled by `with` as well: `serve`).
+    async fn accept<F, Fut>(self: Arc<Self>, listener: TcpListener, people: bool, with: F)
     where
         F: Fn(Arc<Proxy>, TcpStream) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
@@ -905,8 +1011,7 @@ impl Proxy {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            // Whoever routes one of our addresses to this machine from outside is not on the mesh.
-            if self.is_ours(from.ip()) {
+            if self.takes(from.ip(), people) {
                 tokio::spawn(with(self.clone(), stream));
             }
         }
@@ -915,123 +1020,192 @@ impl Proxy {
 
 /// Bytes both ways between a client and a backend, until either ends or `idle` goes by
 /// with no byte moved on one of them.
-/// The bytes move in the kernel (splice(2), a pipe each way) when it takes them, else
-/// through user space. (Only for two bare TCP streams: a TLS stream's bytes are not the
-/// socket's, so ingress's and the mesh's streams go through the copy.)
+///
+/// A way starts on the copy, and once it carries bulk (a read fills the copy's buffer) goes on
+/// in the kernel, by splice(2) through a pipe, not through a buffer here; one that splice or a
+/// pipe is refused for (or that is past [`PIPES_MAX`]) stays on the copy. (Plain TCP only: a TLS stream is bytes to be decrypted, so the ingress's, which
+/// end in TLS, keep `copy_bidirectional`.)
 async fn pass(client: TcpStream, backend: TcpStream, idle: Duration) -> std::io::Result<(u64, u64)> {
-    match spliced(&client, &backend, idle).await {
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => copied(client, backend, idle).await,
-        done => done,
+    let (begun, moved) = (tokio::time::Instant::now(), AtomicU64::new(0));
+    let ((from_client, to_client), (from_backend, to_backend)) = (client.into_split(), backend.into_split());
+    let both = async {
+        tokio::try_join!(
+            pump(from_client, to_backend, begun, &moved),
+            pump(from_backend, to_client, begun, &moved)
+        )
+    };
+    // (The time since a byte last moved either way, asked when it may be up.)
+    let quiet = async {
+        loop {
+            let until = begun + Duration::from_millis(moved.load(Ordering::Relaxed)) + idle;
+            if tokio::time::Instant::now() >= until {
+                return Err::<(u64, u64), _>(std::io::ErrorKind::TimedOut.into());
+            }
+            tokio::time::sleep_until(until).await;
+        }
+    };
+    tokio::select! { out = both => out, out = quiet => out }
+}
+
+/// A pipe: what splice moves bytes through, of the kernel's default 64 KiB. (Made once for a
+/// way of a connection.)
+struct Pipe(std::os::fd::OwnedFd, std::os::fd::OwnedFd);
+
+/// What a splice may move at once: the pipe's size.
+const PIPE: usize = 64 << 10;
+
+/// The most pipes open at once, all connections' ways: two files each, so 4096 of the 65536
+/// kithd has (`NOFILE_WANTED`); a way past it goes by the copy, as one a pipe is refused for.
+const PIPES_MAX: usize = 2048;
+
+/// Pipes open now, to keep within [`PIPES_MAX`].
+static PIPES_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Takes a place of `max` in `open`, if there is one.
+fn take_place(open: &std::sync::atomic::AtomicUsize, max: usize) -> bool {
+    open.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+        .is_ok()
+}
+
+impl Pipe {
+    /// None when there is no room for one, or no pipe (out of files, say): the copy then.
+    fn new() -> Option<Pipe> {
+        #[cfg(test)]
+        if NO_PIPE.get() {
+            return None;
+        }
+        if !take_place(&PIPES_OPEN, PIPES_MAX) {
+            return None;
+        }
+        let made = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_CLOEXEC);
+        let Ok((read, write)) = made else {
+            PIPES_OPEN.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        };
+        #[cfg(test)]
+        PIPES.set(PIPES.get() + 1);
+        Some(Pipe(read, write))
     }
 }
 
-/// [`pass`] through user space.
-async fn copied(client: TcpStream, backend: TcpStream, idle: Duration) -> std::io::Result<(u64, u64)> {
-    let (mut client, mut backend) = (Idle::new(client, idle, None), Idle::new(backend, idle, None));
-    tokio::io::copy_bidirectional(&mut client, &mut backend).await
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        PIPES_OPEN.fetch_sub(1, Ordering::AcqRel);
+        #[cfg(test)]
+        PIPES.set(PIPES.get() - 1);
+    }
+}
+
+/// Splices that moved bytes on this thread (for another module's test).
+#[cfg(test)]
+pub(crate) fn splices() -> u64 {
+    SPLICES.get()
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Test hooks: the bytes spliced on this thread, and a kernel that refuses to.
-    pub(crate) static SPLICED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For the tests of the thread: splices that moved bytes, pipes open, splice refused, and
+    /// no pipe to be had.
+    static SPLICES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PIPES: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NO_PIPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// [`pass`] by splice(2): `Unsupported` (nothing moved yet) when the kernel refuses it.
-async fn spliced(client: &TcpStream, backend: &TcpStream, idle: Duration) -> std::io::Result<(u64, u64)> {
-    use nix::fcntl::OFlag;
-    let pipe = || nix::unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).map_err(refusal);
-    let (up, down) = (pipe()?, pipe()?);
-    // Milliseconds from `start` to the last byte moved, and bytes moved so far.
-    let (start, last, moved) = (Instant::now(), AtomicU64::new(0), AtomicU64::new(0));
-    let halves = async {
-        tokio::try_join!(
-            half(client, backend, up, (&start, &last, &moved)),
-            half(backend, client, down, (&start, &last, &moved))
-        )
-    };
-    // (One time for both ways: bytes moving one way keep the other, as `Idle` does.)
-    let watch = async {
-        loop {
-            let quiet = start
-                .elapsed()
-                .saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));
-            match idle.checked_sub(quiet) {
-                Some(left) if !left.is_zero() => tokio::time::sleep(left).await,
-                _ => return Err(std::io::ErrorKind::TimedOut.into()),
+/// Splices that a filter or an old kernel gives these for do not come again: the copy.
+fn refused(error: &std::io::Error) -> bool {
+    use nix::errno::Errno::{EACCES, EINVAL, ENOSYS, EOPNOTSUPP, EPERM};
+    let errno = error.raw_os_error();
+    [EINVAL, ENOSYS, EPERM, EACCES, EOPNOTSUPP]
+        .iter()
+        .any(|e| errno == Some(*e as i32))
+}
+
+/// The copy's buffer; a read that fills it is a way carrying bulk, which splice is for (small
+/// questions and answers cost splice an extra system call each, and gain nothing).
+const BULK: usize = 16 << 10;
+
+/// One way of [`pass`]: what `from` reads goes to `to`, until `from` ends (then `to` is
+/// shut for writing: it is dropped), counting the bytes, and each that moves is noted in
+/// `moved` for the idle cut. By the copy, until a read fills its buffer: then by splice,
+/// the pipe made then, unless it is refused (and then by the copy for good).
+async fn pump(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    begun: tokio::time::Instant,
+    moved: &AtomicU64,
+) -> std::io::Result<u64> {
+    let note = || moved.store(begun.elapsed().as_millis() as u64, Ordering::Relaxed);
+    let (mut total, mut chunk, mut bulk) = (0u64, vec![0; BULK], false);
+    loop {
+        let read = from.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(total);
+        }
+        note();
+        to.write_all(&chunk[..read]).await?;
+        note();
+        total += read as u64;
+        if read == BULK && !bulk {
+            bulk = true;
+            if let Some(pipe) = Pipe::new()
+                && splice_way(from.as_ref(), to.as_ref(), &pipe, &note, &mut total).await?
+            {
+                return Ok(total);
             }
         }
-    };
-    tokio::select! { done = halves => done, cut = watch => cut }
-}
-
-/// The error for a splice or pipe the kernel will not do: `Unsupported`, for one that has
-/// moved nothing yet and so can go to the copy.
-fn refusal(errno: nix::errno::Errno) -> std::io::Error {
-    use nix::errno::Errno::{EINVAL, EMFILE, ENFILE, ENOSYS, EPERM};
-    match errno {
-        EINVAL | ENOSYS | EPERM | EMFILE | ENFILE => std::io::ErrorKind::Unsupported.into(),
-        other => other.into(),
     }
 }
 
-/// One way of [`spliced`]: `from` into the pipe and out of it into `to`, until `from` ends
-/// (then `to` is told) or one fails. Its bytes.
-async fn half(
-    from: &TcpStream,
-    to: &TcpStream,
-    (pipe_out, pipe_in): (std::os::fd::OwnedFd, std::os::fd::OwnedFd),
-    (start, last, moved): (&Instant, &AtomicU64, &AtomicU64),
-) -> std::io::Result<u64> {
+/// The rest of a way by splice(2) through `pipe`, `total` counting what moves, `note` called
+/// when bytes do: true when `src` ended, false when splice is refused (nothing is in the pipe
+/// then, the copy has all of it still).
+async fn splice_way(
+    src: &TcpStream,
+    dst: &TcpStream,
+    pipe: &Pipe,
+    note: &impl Fn(),
+    total: &mut u64,
+) -> std::io::Result<bool> {
     use nix::fcntl::{SpliceFFlags, splice};
+    use std::io::{Error, ErrorKind::WouldBlock};
     use tokio::io::Interest;
-    // (A pipe holds 64 KiB unless asked for more: each splice is as much as it holds.)
-    const MORE: usize = 1 << 16;
     let flags = SpliceFFlags::SPLICE_F_MOVE | SpliceFFlags::SPLICE_F_NONBLOCK;
-    let mut total = 0;
     loop {
-        from.readable().await?;
-        let read = from.try_io(Interest::READABLE, || {
+        src.readable().await?;
+        let pulled = src.try_io(Interest::READABLE, || {
             #[cfg(test)]
-            if REFUSED.get() {
-                return Err(refusal(nix::errno::Errno::EINVAL));
+            if REFUSE.get() {
+                return Err(Error::from_raw_os_error(nix::errno::Errno::EINVAL as i32));
             }
-            // (Refused with nothing moved on either way: for the copy to do. Past that, a failure.)
-            splice(from, None, &pipe_in, None, MORE, flags).map_err(|e| match moved.load(Ordering::Relaxed) {
-                0 => refusal(e),
-                _ => e.into(),
-            })
+            splice(src, None, &pipe.1, None, PIPE, flags).map_err(Error::from)
         });
-        let mut left = match read {
-            Ok(0) => break,
+        let mut left = match pulled {
+            Ok(0) => return Ok(true),
             Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == WouldBlock => continue,
+            Err(e) if refused(&e) => return Ok(false),
             Err(e) => return Err(e),
         };
         #[cfg(test)]
-        SPLICED.set(SPLICED.get() + left as u64);
-        moved.fetch_add(left as u64, Ordering::Relaxed);
-        total += left as u64;
+        SPLICES.set(SPLICES.get() + 1);
+        note();
+        *total += left as u64;
         while left > 0 {
-            to.writable().await?;
-            match to.try_io(Interest::WRITABLE, || {
-                splice(&pipe_out, None, to, None, left, flags).map_err(std::io::Error::from)
+            dst.writable().await?;
+            match dst.try_io(Interest::WRITABLE, || {
+                splice(&pipe.0, None, dst, None, left, flags).map_err(Error::from)
             }) {
                 Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
                     left -= n;
-                    last.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    note();
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == WouldBlock => {}
                 Err(e) => return Err(e),
             }
         }
     }
-    // (This way is done: the other end hears it, and the other way goes on.)
-    // (A `to` that is gone already has nobody to tell.)
-    let _ = nix::sys::socket::shutdown(std::os::fd::AsRawFd::as_raw_fd(to), nix::sys::socket::Shutdown::Write);
-    Ok(total)
 }
 
 /// What an asking that got no answer means for its client.
@@ -1359,25 +1533,30 @@ async fn within<T>(doing: impl Future<Output = std::io::Result<T>>) -> std::io::
 /// are not listened on here: the ingress has those ports, and sends what is ours on.
 pub async fn run(
     shared: Arc<Shared>,
+    people: bool,
     mut strays: Option<mpsc::UnboundedReceiver<TcpStream>>,
     mut stopping: watch::Receiver<bool>,
 ) {
     let Some(cluster) = &shared.cluster else { return };
     let prefix = crate::mesh::prefix(&cluster.me.ca);
+    let people64 = crate::people::prefix(&cluster.me.ca);
     let proxy = Arc::new(Proxy {
         shared: shared.clone(),
         prefix,
         table: Mutex::default(),
         turns: Turns::default(),
         serving: Limits::new(SERVING, SERVING),
+        people: people.then(|| People::new(people64, SERVING)),
         relaying: Limits::new(RELAYING, RELAYING_PER_NODE).per_node(),
         spares: Limits::new(SPARE, SPARE_PER_NODE).per_node(),
         kept: Mutex::default(),
         links: receive::BOUNDS,
         linked: Mutex::default(),
+        naps: wake::Naps::default(),
         #[cfg(test)]
         dial_to: None,
     });
+    tokio::spawn(wake::run(proxy.clone(), stopping.clone()));
     let me = kith_mesh::node_address(prefix, proxy.me());
     // (False again if the ingress gives up: then the ports are ours after all.)
     let elsewhere = Arc::new(AtomicBool::new(strays.is_some()));
@@ -1480,6 +1659,9 @@ pub async fn run(
         let (mut wanted, reports, plans) = {
             let state = shared.store.lock().expect("nothing panics holding the store");
             let table = table(&state.store, prefix, services);
+            if let Some(people) = &proxy.people {
+                people.hold(crate::levels::reach(&state.store, (prefix, people64), proxy.me()));
+            }
             // (A Service that was refused its host says so, in `expose`; the others say nothing.)
             let refused = crate::ingress::exposed(&state.store, prefix).1;
             // What `kith get service` shows; written by the node that leads the store.
@@ -1513,10 +1695,20 @@ pub async fn run(
             for policy in state.store.list(Some("NetworkPolicy")) {
                 reports.extend(policy_unsaid(policy, unsent).map(|fields| (policy.key(), fields)));
             }
-            let plans = match kernel {
+            // (Without a cluster nothing tells the Workload to sleep or wake: none is held.)
+            let ports = if shared.cluster.is_some() {
+                wake::ports(&state.store, prefix, &table)
+            } else {
+                Default::default()
+            };
+            proxy.naps.set(ports);
+            let mut plans = match kernel {
                 Kernel::Has(..) => kernel_plan(&state.store, &table, proxy.me()),
                 Kernel::Off | Kernel::Stuck(_) => Vec::new(),
             };
+            // (The kernel passes a connection past kithd, which would not meet it: a Service
+            // that may sleep is kithd's.)
+            plans.retain(|plan| !proxy.naps.has(&plan.service));
             (table, reports, plans)
         };
         // Where each replica here the kernel may pass to is asked; then, before anything that
@@ -1614,10 +1806,11 @@ pub async fn run(
                         let take = |proxy: Arc<Proxy>, stream| async move {
                             let _ = proxy.take(stream).await;
                         };
-                        proxy.accept(listener, take).await;
+                        // (The relay is for the other nodes: never for a person.)
+                        proxy.accept(listener, false, take).await;
                     } else {
                         let serve = move |proxy: Arc<Proxy>, stream| async move { proxy.serve(key, stream).await };
-                        proxy.accept(listener, serve).await;
+                        proxy.accept(listener, true, serve).await;
                     }
                 })
             });
@@ -2045,16 +2238,55 @@ fn start() -> Vec<tokio::runtime::Handle> {
 /// A thread called `name` with a runtime of its own, for as long as kithd runs (what is
 /// on it is stopped, not the thread).
 pub fn thread(name: String) -> std::io::Result<tokio::runtime::Handle> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let handle = runtime.handle().clone();
-    let run = move || runtime.block_on(std::future::pending::<()>());
-    std::thread::Builder::new().name(name).spawn(run)?;
-    Ok(handle)
+    thread_by(name, |name, run| {
+        std::thread::Builder::new().name(name).spawn(run).map(drop)
+    })
+}
+
+/// [`thread`] with the spawn given. The runtime is built on the new thread, never on the caller:
+/// a failed spawn would drop it on the async thread, where tokio panics.
+fn thread_by(
+    name: String,
+    spawn: impl FnOnce(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> std::io::Result<tokio::runtime::Handle> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => {
+            let _ = tx.send(Ok(runtime.handle().clone()));
+            runtime.block_on(std::future::pending::<()>());
+        }
+        Err(e) => {
+            let _ = tx.send(Err(e));
+        }
+    };
+    spawn(name, Box::new(run))?;
+    rx.recv().map_err(std::io::Error::other)?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
+    /// runtime to drop there (tokio panics on that).
+    #[tokio::test]
+    async fn a_thread_that_cannot_be_spawned_is_an_error_not_a_panic() {
+        let refused = |_: String, _: Box<dyn FnOnce() + Send>| {
+            Err(std::io::Error::from_raw_os_error(nix::errno::Errno::EAGAIN as i32))
+        };
+        let e = thread_by("refused".into(), refused).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(nix::errno::Errno::EAGAIN as i32));
+    }
+
+    #[tokio::test]
+    async fn a_thread_gives_a_handle_that_runs_tasks() {
+        let handle = thread("runs-tasks".into()).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            let _ = tx.send(std::thread::current().name().map(str::to_owned));
+        });
+        assert_eq!(rx.await.unwrap().as_deref(), Some("runs-tasks"));
+    }
 
     /// What a killed kithd left on the loopback goes: the Services' addresses of this cluster that
     /// are not wanted; the wanted ones, a node's, another cluster's and ::1 stay.
@@ -2072,6 +2304,174 @@ mod tests {
         ];
         let gone: Vec<_> = stale(prefix, present, &BTreeSet::from([kept])).collect();
         assert_eq!(gone, [left]);
+    }
+
+    fn people_of(reach: &[(&str, &[(Ipv6Addr, u16)])]) -> (People, Ipv6Addr) {
+        let people64: Ipv6Addr = "fd12:3456:789a:1::".parse().unwrap();
+        let people = People::new(people64, SERVING);
+        people.hold(
+            reach
+                .iter()
+                .map(|(from, services)| {
+                    let services = services.iter().map(|(address, port)| (*address, vec![*port])).collect();
+                    (from.parse().unwrap(), Arc::new(services))
+                })
+                .collect(),
+        );
+        (people, people64)
+    }
+
+    /// A peer reaches the Services of its own level on the people node, and no other's; a
+    /// source that is not a peer of the people's ranges is not served at all.
+    #[test]
+    fn people_serving_a_peer_reaches_its_own_levels_services_only() {
+        let prefix = kith_mesh::prefix(b"a cluster");
+        let (web, db) = (
+            kith_mesh::service_address(prefix, "default", "web"),
+            kith_mesh::service_address(prefix, "default", "db"),
+        );
+        let (people, _) = people_of(&[
+            ("100.89.0.5", &[(web, 443)]),
+            ("fd12:3456:789a:1::5", &[(web, 443)]),
+            ("100.89.0.6", &[(db, 5432)]),
+        ]);
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        for peer in ["100.89.0.5", "fd12:3456:789a:1::5"] {
+            assert!(
+                people.place(ip(peer), (web, 443)).is_some(),
+                "{peer} reaches its level's Service"
+            );
+            assert!(
+                people.place(ip(peer), (db, 5432)).is_none(),
+                "{peer}: another level's Service"
+            );
+            assert!(
+                people.place(ip(peer), (web, 80)).is_none(),
+                "{peer}: a port its level lacks"
+            );
+        }
+        assert!(people.place(ip("100.89.0.6"), (web, 443)).is_none());
+        assert!(people.place(ip("100.89.0.6"), (db, 5432)).is_some());
+        // Not the people's: outside both ranges, or in a range and no peer's.
+        for from in [
+            "203.0.113.9",
+            "fd00:1:2:3::1",
+            "fd12:3456:789a:2::5",
+            "::1",
+            "127.0.0.1",
+        ] {
+            assert!(!people.holds(ip(from)), "{from} is not in the people's ranges");
+            assert!(people.place(ip(from), (web, 443)).is_none(), "{from} is refused");
+        }
+        for from in ["100.89.0.77", "fd12:3456:789a:1::77", "::ffff:100.89.0.77"] {
+            assert!(people.holds(ip(from)), "{from} is in the people's ranges");
+            assert!(
+                people.place(ip(from), (web, 443)).is_none(),
+                "{from}: no peer's address"
+            );
+        }
+        assert!(
+            people.holds(ip("::ffff:100.89.0.5")),
+            "a v4 peer as the dual-stack socket shows it"
+        );
+        assert!(people.place(ip("::ffff:100.89.0.5"), (web, 443)).is_some());
+        assert!(
+            people.limits.sources.lock().unwrap().len() <= 3,
+            "only a peer is counted"
+        );
+    }
+
+    /// A peer holds 8 of the 4096 places, by its own address; two IPv6 peers of one /64 are two.
+    #[test]
+    fn people_serving_a_peer_holds_a_few_places_of_the_many() {
+        let web = kith_mesh::service_address(kith_mesh::prefix(b"a cluster"), "default", "web");
+        let (people, _) = people_of(&[
+            ("fd12:3456:789a:1::5", &[(web, 443)]),
+            ("fd12:3456:789a:1::6", &[(web, 443)]),
+            ("100.89.0.5", &[(web, 443)]),
+        ]);
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let mut all = Vec::new();
+        for peer in ["fd12:3456:789a:1::5", "fd12:3456:789a:1::6", "100.89.0.5"] {
+            let held: Vec<_> = (0..8).map(|_| people.place(ip(peer), (web, 443))).collect();
+            assert!(held.iter().all(Option::is_some), "{peer} holds 8");
+            assert!(
+                people.place(ip(peer), (web, 443)).is_none(),
+                "{peer}: the 9th is refused"
+            );
+            all.extend(held);
+        }
+        assert_eq!(people.limits.room.available_permits(), SERVING - 24, "of 4096 places");
+    }
+
+    /// A level's Service with no port listed is reached on no port (fail closed), not on all.
+    #[test]
+    fn people_serving_an_empty_port_list_reaches_nothing() {
+        let web = kith_mesh::service_address(kith_mesh::prefix(b"a cluster"), "default", "web");
+        let people = People::new("fd12:3456:789a:1::".parse().unwrap(), SERVING);
+        people.hold(BTreeMap::from([(
+            "100.89.0.5".parse().unwrap(),
+            Arc::new(vec![(web, Vec::new())]),
+        )]));
+        let from: IpAddr = "100.89.0.5".parse().unwrap();
+        for port in [0, 80, 443] {
+            assert!(people.place(from, (web, port)).is_none(), "port {port}");
+        }
+        assert!(people.limits.sources.lock().unwrap().is_empty());
+    }
+
+    /// What `serve` and `accept` do with a source, on a Proxy as `run` makes one: a person is
+    /// taken by the listeners of the Services only, and placed as a peer of its level; the mesh
+    /// keeps the mesh's places; a source in neither is not taken.
+    #[tokio::test]
+    async fn people_serving_admits_by_source_and_listener() {
+        let mut proxy = proxy_of(state_with_web("people-admit").await, 8080, "Workload/default/web", None);
+        let web = kith_mesh::service_address(proxy.prefix, "default", "web");
+        let (people, _) = people_of(&[("100.89.0.5", &[(web, 443)]), ("fd12:3456:789a:1::5", &[(web, 443)])]);
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let (mesh, person, v6_person) = (
+            IpAddr::V6(kith_mesh::node_address(proxy.prefix, "b")),
+            ip("100.89.0.5"),
+            ip("fd12:3456:789a:1::5"),
+        );
+        // Without --people nobody of the ranges is taken, and none is placed as a person.
+        for from in [person, v6_person, ip("203.0.113.9"), ip("fd00:9::1")] {
+            assert!(!proxy.takes(from, true) && !proxy.takes(from, false), "{from}");
+        }
+        assert!(proxy.takes(mesh, true) && proxy.takes(mesh, false));
+        proxy.people = Some(people);
+        for from in [person, v6_person] {
+            assert!(proxy.takes(from, true), "{from}: the Service listeners take a person");
+            assert!(!proxy.takes(from, false), "{from}: the relay and the strays do not");
+            assert!(
+                proxy.place(from, (web.into(), 443)).is_some(),
+                "{from}: its level's Service"
+            );
+            assert!(
+                proxy.place(from, (web.into(), 80)).is_none(),
+                "{from}: not a port its level lists"
+            );
+        }
+        assert!(!proxy.takes(ip("203.0.113.9"), true));
+        assert!(
+            proxy.takes(ip("100.89.0.77"), true),
+            "a source of the range is taken, then refused a place"
+        );
+        assert!(proxy.place(ip("100.89.0.77"), (web.into(), 443)).is_none());
+        // A Service's IPv4 address is no level's: a person of a level that lists the port gets none.
+        let from = ip("100.89.0.2");
+        assert!(proxy.place(from, (ip("10.96.0.5"), 443)).is_none());
+        // The mesh is placed from the mesh's places, whatever its port; a person from the people's.
+        let (kept_mesh, kept_person) = (
+            proxy.place(mesh, (web.into(), 80)),
+            proxy.place(person, (web.into(), 443)),
+        );
+        assert!(kept_mesh.is_some() && kept_person.is_some());
+        assert_eq!(proxy.serving.room.available_permits(), SERVING - 1);
+        assert_eq!(
+            proxy.people.as_ref().unwrap().limits.room.available_permits(),
+            SERVING - 1
+        );
     }
 
     #[test]
@@ -2717,11 +3117,13 @@ spec:
             table: Mutex::new(BTreeMap::from([((IpAddr::V6(Ipv6Addr::LOCALHOST), 80), vec![backend])])),
             turns: Turns::default(),
             serving: Limits::new(SERVING, SERVING),
+            people: None,
             relaying: Limits::new(RELAYING, RELAYING_PER_NODE).per_node(),
             spares: Limits::new(SPARE, SPARE_PER_NODE).per_node(),
             kept: Mutex::default(),
             links: receive::BOUNDS,
             linked: Mutex::default(),
+            naps: wake::Naps::default(),
             dial_to: None,
             shared,
         }
@@ -3324,184 +3726,230 @@ spec:
         eprintln!("pass: {each:.0} questions answered a second");
     }
 
-    /// Bytes both ways through splice, each way ended on its own, and the kernel's work is
-    /// what was done (not the copy's).
+    /// What [`pass`] did on this thread: (splices that moved bytes, pipes still open).
+    fn spliced() -> (u64, i64) {
+        (SPLICES.get(), PIPES.get())
+    }
+
+    /// A megabyte from `client` to `replica`: enough for that way to be bulk (and, in `pass`,
+    /// to go on by splice).
+    async fn warm(client: &mut TcpStream, replica: &mut TcpStream) {
+        let (sent, mut got) = (vec![7u8; 1 << 20], vec![0; 1 << 20]);
+        let (wrote, read) = tokio::join!(client.write_all(&sent), replica.read_exact(&mut got));
+        wrote.unwrap();
+        read.unwrap();
+    }
+
+    /// Small questions and answers never leave the copy: no splice, no pipe.
     #[tokio::test]
-    async fn splice_moves_bytes_both_ways_and_ends_each_way_on_its_own() {
+    async fn splice_waits_for_bulk_so_small_pairs_stay_on_the_copy() {
+        let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
+        let passing = tokio::spawn(pass(held, backend, Duration::from_secs(60)));
+        for _ in 0..200 {
+            client.write_all(&[1; 80]).await.unwrap();
+            let mut asked = [0; 80];
+            replica.read_exact(&mut asked).await.unwrap();
+            replica.write_all(&[2; 200]).await.unwrap();
+            let mut answer = [0; 200];
+            client.read_exact(&mut answer).await.unwrap();
+        }
+        drop((client, replica));
+        assert_eq!(passing.await.unwrap().unwrap(), (200 * 80, 200 * 200));
+        assert_eq!(spliced(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn splice_moves_bytes_both_ways_and_ends_each_way_on_eof() {
         use tokio::io::AsyncReadExt;
         let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
-        let passing = tokio::spawn(pass(held, backend, Duration::from_secs(10)));
-        client.write_all(b"ask").await.unwrap();
-        let mut got = [0; 3];
+        let passing = tokio::spawn(pass(held, backend, Duration::from_secs(60)));
+        warm(&mut client, &mut replica).await;
+        warm(&mut replica, &mut client).await;
+        assert!(spliced().0 > 0);
+        client.write_all(b"question").await.unwrap();
+        let mut got = [0; 8];
         replica.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"ask");
+        assert_eq!(&got, b"question");
         replica.write_all(b"answer").await.unwrap();
         let mut got = [0; 6];
         client.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"answer");
-        // The client is done sending: the replica hears the end, and can still answer.
+        // The client ends its way: the replica sees the end, and can still be heard.
         client.shutdown().await.unwrap();
         assert_eq!(replica.read(&mut got).await.unwrap(), 0);
         replica.write_all(b"late").await.unwrap();
-        let mut late = [0; 4];
-        client.read_exact(&mut late).await.unwrap();
-        assert_eq!(&late, b"late");
-        assert!(!passing.is_finished());
         replica.shutdown().await.unwrap();
-        assert_eq!(client.read(&mut got).await.unwrap(), 0);
-        let counts = tokio::time::timeout(Duration::from_secs(5), passing)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(counts.unwrap(), (3, 10));
-        assert_eq!(SPLICED.get(), 13);
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"late");
+        assert_eq!(passing.await.unwrap().unwrap(), ((1 << 20) + 8, (1 << 20) + 10));
+        assert_eq!(spliced().1, 0);
     }
 
-    /// More than a pipe holds, from both ends at once, arrives whole.
+    /// A transfer far past a pipe's size, the replica slow to take it: all of it arrives, in order.
     #[tokio::test]
-    async fn splice_carries_more_than_a_pipe_holds() {
+    async fn splice_moves_a_large_transfer_whole_against_a_slow_reader() {
         use tokio::io::AsyncReadExt;
-        const BIG: usize = 3 << 20;
-        let ((client, held), (backend, replica)) = (pair().await, pair().await);
-        tokio::spawn(pass(held, backend, Duration::from_secs(10)));
-        let (mut client_read, mut client_write) = client.into_split();
-        let (mut replica_read, mut replica_write) = replica.into_split();
-        let sent: Vec<u8> = (0..BIG).map(|i| (i % 251) as u8).collect();
-        let (up, down) = (sent.clone(), sent.clone());
-        tokio::spawn(async move { client_write.write_all(&up).await.unwrap() });
-        tokio::spawn(async move { replica_write.write_all(&down).await.unwrap() });
-        let (mut at_replica, mut at_client) = (vec![0; BIG], vec![0; BIG]);
-        replica_read.read_exact(&mut at_replica).await.unwrap();
-        client_read.read_exact(&mut at_client).await.unwrap();
-        assert!(at_replica == sent && at_client == sent);
+        const SIZE: usize = 8 << 20;
+        let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
+        let passing = tokio::spawn(pass(held, backend, Duration::from_secs(60)));
+        let sending = tokio::spawn(async move {
+            let block: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
+            for _ in 0..SIZE / block.len() {
+                client.write_all(&block).await.unwrap();
+            }
+            client
+        });
+        let mut got = vec![0; SIZE];
+        for part in got.chunks_mut(1 << 20) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            replica.read_exact(part).await.unwrap();
+        }
+        assert!(
+            got.chunks(65536)
+                .all(|c| c.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8))
+        );
+        drop((sending.await.unwrap(), replica));
+        assert_eq!(passing.await.unwrap().unwrap().0, SIZE as u64);
     }
 
-    /// Bytes moving one way keep the connection against the idle time; none either way ends it.
+    #[tokio::test]
+    async fn splice_leaks_no_pipe_when_a_connection_ends_either_way() {
+        let before = spliced().1;
+        for round in 0..20 {
+            let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
+            let passing = tokio::spawn(pass(held, backend, Duration::from_secs(60)));
+            warm(&mut client, &mut replica).await;
+            // Some end by the client going, some by the replica, some in a reset.
+            // (A way that ends leaves the other to end by itself: both go, one first.)
+            match round % 3 {
+                0 => drop((client, replica)),
+                1 => drop((replica, client)),
+                _ => {
+                    client.set_zero_linger().unwrap();
+                    drop(client);
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(10), passing).await.unwrap();
+        }
+        assert_eq!(spliced().1, before);
+        assert!(before >= 0 && SPLICES.get() > 0);
+    }
+
     #[tokio::test]
     async fn splice_keeps_the_idle_cut() {
         use tokio::io::AsyncReadExt;
         let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
-        let passing = tokio::spawn(pass(held, backend, Duration::from_millis(600)));
+        let passing = tokio::spawn(pass(held, backend, Duration::from_secs(2)));
+        warm(&mut client, &mut replica).await;
+        // Bytes one way only keep it going past the idle time, too...
         for _ in 0..4 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
             client.write_all(b"q").await.unwrap();
             assert_eq!(replica.read_u8().await.unwrap(), b'q');
             assert!(!passing.is_finished());
         }
-        let ended = tokio::time::timeout(Duration::from_secs(5), passing)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        // ...and then silence ends it, and both ends see the hang-up.
+        let ended = tokio::time::timeout(Duration::from_secs(10), passing).await;
+        assert_eq!(
+            ended.unwrap().unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
         assert!(client.read_u8().await.is_err());
         assert!(replica.read_u8().await.is_err());
+        assert!(spliced().0 > 0);
     }
 
-    /// A connection's two pipes are closed with it, however it ended.
-    #[tokio::test]
-    async fn splice_leaks_no_fd() {
-        use tokio::io::AsyncReadExt;
-        let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
-        let before = open();
-        for turn in 0..100 {
-            let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
-            // (Ended three ways: both sides done, both hung up, the idle time.)
-            let idle = Duration::from_millis(if turn % 3 == 2 { 20 } else { 10_000 });
-            let passing = tokio::spawn(pass(held, backend, idle));
-            client.write_all(b"x").await.unwrap();
-            assert_eq!(replica.read_u8().await.unwrap(), b'x');
-            match turn % 3 {
-                0 => {
-                    client.shutdown().await.unwrap();
-                    replica.shutdown().await.unwrap();
-                }
-                1 => drop((client, replica)),
-                _ => {}
-            }
-            let _ = passing.await;
-        }
-        // (Other tests open and close theirs meanwhile: a leak would be 400.)
-        assert!(open() < before + 100, "{before} fds before, {} after", open());
-    }
-
-    /// A kernel that refuses splice gets the copy, and the bytes still pass.
+    /// A kernel (or a filter) that refuses splice: the bytes go on by the copy, both ways.
     #[tokio::test]
     async fn splice_refused_falls_back_to_the_copy() {
         use tokio::io::AsyncReadExt;
-        REFUSED.set(true);
+        REFUSE.set(true);
+        let before = spliced().0;
         let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
-        let passing = tokio::spawn(pass(held, backend, Duration::from_secs(10)));
-        client.write_all(b"ask").await.unwrap();
-        let mut got = [0; 3];
+        let passing = tokio::spawn(pass(held, backend, Duration::from_secs(60)));
+        warm(&mut client, &mut replica).await;
+        client.write_all(b"question").await.unwrap();
+        let mut got = [0; 8];
         replica.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"ask");
-        replica.write_all(b"yes").await.unwrap();
+        assert_eq!(&got, b"question");
+        replica.write_all(b"answer").await.unwrap();
+        let mut got = [0; 6];
         client.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"yes");
-        drop((client, replica));
-        assert_eq!(passing.await.unwrap().unwrap(), (3, 3));
-        assert_eq!(SPLICED.get(), 0);
-        REFUSED.set(false);
+        assert_eq!(&got, b"answer");
+        drop(client);
+        assert_eq!(replica.read(&mut got).await.unwrap(), 0);
+        drop(replica);
+        assert_eq!(passing.await.unwrap().unwrap(), ((1 << 20) + 8, 6));
+        assert_eq!(spliced().0, before);
+        REFUSE.set(false);
     }
 
-    /// Not a check: splice against the copy, the same proxy path, on loopback: 1 GiB over four
-    /// connections, and 20000 small questions and answers over twenty kept ones (`cargo test
-    /// --release -p kithd --bin kithd splice_not_slower_than_copy -- --ignored --nocapture`).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// No pipe to be had (out of files, or past the cap): the connection is not refused, the
+    /// bytes go by the copy.
+    #[tokio::test]
+    async fn splice_without_a_pipe_falls_back_to_the_copy() {
+        use tokio::io::AsyncReadExt;
+        NO_PIPE.set(true);
+        let before = spliced().0;
+        let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
+        let passing = tokio::spawn(pass(held, backend, Duration::from_secs(60)));
+        warm(&mut client, &mut replica).await;
+        client.write_all(b"question").await.unwrap();
+        let mut got = [0; 8];
+        replica.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"question");
+        replica.write_all(b"answer").await.unwrap();
+        let mut got = [0; 6];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"answer");
+        drop((client, replica));
+        assert_eq!(passing.await.unwrap().unwrap(), ((1 << 20) + 8, 6));
+        assert_eq!((spliced().0, spliced().1), (before, 0));
+        NO_PIPE.set(false);
+    }
+
+    /// The count of pipes holds at its cap, and a place freed can be taken again.
+    #[test]
+    fn pipes_stop_at_the_cap() {
+        let open = std::sync::atomic::AtomicUsize::new(0);
+        assert!(take_place(&open, 2) && take_place(&open, 2));
+        assert!(!take_place(&open, 2));
+        open.fetch_sub(1, Ordering::AcqRel);
+        assert!(take_place(&open, 2));
+        assert_eq!(open.load(Ordering::Acquire), 2);
+    }
+
+    /// Not a check: the same proxy path by splice and by the copy, on loopback, for what the
+    /// kept-connection rows (small questions and answers) and a bulk transfer ask of it
+    /// (`cargo test --release -p kithd --bin kithd splice_not_slower_than_copy -- --ignored
+    /// --nocapture`). Splice may not be slower than 0.9 of the copy on either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "a measurement, for whoever changes pass"]
     async fn splice_not_slower_than_copy() {
-        async fn bulk<F, Fut>(proxy: F) -> f64
-        where
-            F: Fn(TcpStream, TcpStream, Duration) -> Fut,
-            Fut: std::future::Future<Output = std::io::Result<(u64, u64)>> + Send + 'static,
-        {
-            const EACH: usize = 256 << 20;
-            let mut ends = Vec::new();
-            for _ in 0..4 {
-                let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
-                tokio::spawn(proxy(held, backend, Duration::from_secs(60)));
-                tokio::spawn(async move {
-                    let chunk = vec![5; 64 << 10];
-                    for _ in 0..EACH / chunk.len() {
-                        client.write_all(&chunk).await.unwrap();
-                    }
-                    client.shutdown().await.unwrap();
-                });
-                ends.push(tokio::spawn(async move {
-                    let (mut buf, mut all) = (vec![0; 64 << 10], 0);
-                    loop {
-                        match replica.read(&mut buf).await.unwrap() {
-                            0 => return all,
-                            n => all += n,
-                        }
-                    }
-                }));
-            }
-            let begun = std::time::Instant::now();
-            let mut all = 0;
-            for end in ends {
-                all += end.await.unwrap();
-            }
-            assert_eq!(all, 4 * EACH);
-            (all >> 20) as f64 / begun.elapsed().as_secs_f64()
+        use tokio::io::AsyncReadExt;
+        async fn copy(client: TcpStream, backend: TcpStream, idle: Duration) -> std::io::Result<(u64, u64)> {
+            let (mut client, mut backend) = (Idle::new(client, idle, None), Idle::new(backend, idle, None));
+            tokio::io::copy_bidirectional(&mut client, &mut backend).await
         }
-        async fn turns<F, Fut>(proxy: F) -> f64
-        where
-            F: Fn(TcpStream, TcpStream, Duration) -> Fut,
-            Fut: std::future::Future<Output = std::io::Result<(u64, u64)>> + Send + 'static,
-        {
-            const TURNS: usize = 1000;
+        type Way = fn(
+            TcpStream,
+            TcpStream,
+            Duration,
+        ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<(u64, u64)>> + Send>>;
+        // Small: 20 kept connections of 1000 question and answer pairs each, 20000 in all.
+        async fn small(way: Way) -> f64 {
             let mut clients = Vec::new();
             for _ in 0..20 {
                 let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
-                tokio::spawn(proxy(held, backend, Duration::from_secs(60)));
+                tokio::spawn(way(held, backend, Duration::from_secs(60)));
                 tokio::spawn(async move {
                     let mut asked = [0; 80];
                     while replica.read_exact(&mut asked).await.is_ok() && replica.write_all(&[7; 200]).await.is_ok() {}
                 });
                 clients.push(tokio::spawn(async move {
                     let mut answer = [0; 200];
-                    for _ in 0..TURNS {
+                    for _ in 0..1000 {
                         client.write_all(&[1; 80]).await.unwrap();
                         client.read_exact(&mut answer).await.unwrap();
                     }
@@ -3511,28 +3959,60 @@ spec:
             for client in clients {
                 client.await.unwrap();
             }
-            (20 * TURNS) as f64 / begun.elapsed().as_secs_f64()
+            20_000.0 / begun.elapsed().as_secs_f64()
         }
-        // (The best of several each, alternating: a shared machine is noisy.)
-        let (mut bulk_splice, mut bulk_copy, mut turns_splice, mut turns_copy) = (0f64, 0f64, 0f64, 0f64);
-        for _ in 0..3 {
-            bulk_splice = bulk_splice.max(bulk(pass).await);
-            bulk_copy = bulk_copy.max(bulk(copied).await);
+        // Bulk: 1 GiB over 4 connections, in MiB a second.
+        async fn bulk(way: Way) -> f64 {
+            let mut clients = Vec::new();
+            for _ in 0..4 {
+                let ((mut client, held), (backend, mut replica)) = (pair().await, pair().await);
+                tokio::spawn(way(held, backend, Duration::from_secs(60)));
+                tokio::spawn(async move {
+                    let mut sink = vec![0; 1 << 20];
+                    while replica.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+                });
+                clients.push(tokio::spawn(async move {
+                    let block = vec![5u8; 1 << 20];
+                    for _ in 0..256 {
+                        client.write_all(&block).await.unwrap();
+                    }
+                    client.shutdown().await.unwrap();
+                    let mut end = [0; 1];
+                    let _ = client.read(&mut end).await;
+                }));
+            }
+            let begun = std::time::Instant::now();
+            for client in clients {
+                client.await.unwrap();
+            }
+            1024.0 / begun.elapsed().as_secs_f64()
         }
-        for _ in 0..15 {
-            turns_splice = turns_splice.max(turns(pass).await);
-            turns_copy = turns_copy.max(turns(copied).await);
+        let (spliced, copied): (Way, Way) = (|a, b, i| Box::pin(pass(a, b, i)), |a, b, i| Box::pin(copy(a, b, i)));
+        // (Five runs of each way, alternating, the median of them: a loaded host swings, which
+        // is why this is no check that runs by itself.)
+        let (mut small_rates, mut bulk_rates) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+        for _ in 0..5 {
+            for (i, way) in [spliced, copied].into_iter().enumerate() {
+                small_rates[i].push(small(way).await);
+                bulk_rates[i].push(bulk(way).await);
+            }
         }
-        eprintln!("bulk MiB/s: splice {bulk_splice:.0}, copy {bulk_copy:.0}");
-        eprintln!("kept connections, answers/s: splice {turns_splice:.0}, copy {turns_copy:.0}");
-        assert!(
-            bulk_splice >= 0.9 * bulk_copy,
-            "bulk: splice {bulk_splice:.0} against copy {bulk_copy:.0}"
+        let median = |rates: &mut Vec<f64>| {
+            rates.sort_by(f64::total_cmp);
+            rates[rates.len() / 2]
+        };
+        let [small_pass, small_copy] = small_rates.each_mut().map(median);
+        let [bulk_pass, bulk_copy] = bulk_rates.each_mut().map(median);
+        eprintln!(
+            "small: pass {small_pass:.0}/s, copy {small_copy:.0}/s ({:.2})",
+            small_pass / small_copy
         );
-        assert!(
-            turns_splice >= 0.9 * turns_copy,
-            "turns: splice {turns_splice:.0} against copy {turns_copy:.0}"
+        eprintln!(
+            "bulk: pass {bulk_pass:.0} MiB/s, copy {bulk_copy:.0} MiB/s ({:.2})",
+            bulk_pass / bulk_copy
         );
+        assert!(small_pass >= 0.97 * small_copy, "small requests slower by pass");
+        assert!(bulk_pass >= 0.9 * bulk_copy, "bulk slower by pass");
     }
 
     #[tokio::test]

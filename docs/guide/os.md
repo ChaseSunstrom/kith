@@ -4,7 +4,7 @@ On a kith OS machine there is the kernel and kithd, nothing else: no systemd, no
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/diagrams/os-dark.svg">
-  <img src="../../docs/assets/diagrams/os-light.svg" alt="kith OS from power-on: the firmware starts systemd-boot, which starts the newest kernel image that has tries left; the image names the hash of its 6 MB read-only root, of which a changed block is refused; kithd is the first process, reads the config partition and mounts the state partition, the two that no update replaces. An update, one node at a time: an OSRelease signed by the release's key (an update from a stick is not signed) is written into the other slot, the node restarts into it, and it is marked good or the node is back on the old slot after three tries" width="100%">
+  <img src="../../docs/assets/diagrams/os-light.svg" alt="kith OS from power-on: the firmware starts systemd-boot, which starts the newest kernel image that has tries left; the image names the hash of its 6 MB read-only root, of which a changed block is refused; kithd is the first process, reads the config partition and mounts the state partition, the two that no update replaces. An update, one node at a time: an OSRelease signed by the release's key (an update from a stick carries its signature after its last piece, when the image holds release keys) is written into the other slot, the node restarts into it, and it is marked good or the node is back on the old slot after three tries" width="100%">
 </picture>
 
 As process 1, kithd:
@@ -73,6 +73,7 @@ sh ci/vm.sh --test image   # boot a copy of it under UEFI in QEMU and check it
 | --- | --- |
 | kernel | 6.18, 13 MB, from kernel.org's source at a pinned version and checksum (`os/kernel.config`): no modules, no initramfs; NVMe, SATA, USB and SD storage, the common wired cards, virtio, WireGuard, dm-verity, dm-crypt, KVM, the IOMMU drivers (Intel and AMD). The first build takes ten minutes or so |
 | root | a read-only squashfs of about 6 MB: kithd as `/sbin/init`, `kith`, curl's CA bundle. No shell, no libc, no package manager |
+| lockdown | the kernel has no kexec (a root workload cannot load an unsigned kernel past verity and the slots) and boots locked down at integrity: no `/dev/mem` write, raw MSR, `ioperm`, unsigned module or hibernation image; `build.sh` refuses a kernel whose `.config` says otherwise |
 | verity | the root's dm-verity hash is on the command line inside the one EFI file the firmware starts (systemd's stub, the kernel, the command line), so a changed root is refused block by block |
 | disk | GPT: `esp` (systemd-boot, `kith-1-a.efi`), `root-a` and `verity-a`, `root-b` and `verity-b` (empty: an update goes there), `state` (ext4), the only partition a running node writes |
 
@@ -160,7 +161,7 @@ would refuse with `gpu-amd-phoenix` or `gpu-nvidia-pascal` and whose modules cov
 KITH_OS_VERSION=1.0.1+all sh os/build.sh --spec os/examples/all.yaml --out target/os-all
 KITH_OS_SPEC=os/examples/all.yaml sh ci/vm.sh --test image   # boot it in QEMU
 sh ci/vm.sh --test modules   # the same image: drivers load at start, on a device added, and a bad signature is refused
-sh ci/vm.sh --test disk      # a disk file made a data disk (a build with the feature disk-test) and mounted; another file left alone, unchanged
+sh ci/vm.sh --test disk      # kith node disk add on a disk file, mounted after a restart and listed, removed; a file with a signature refused, another file left alone
 ```
 
 For a node whose hardware is not known when the image is built, `features: [all]` turns on
@@ -227,6 +228,50 @@ missing file) is one console line, never an end. Not supported: module parameter
 `modprobe.d` (blacklists, options), soft dependencies. Compressed modules (`.ko.xz`,
 `.zst`) are loaded by the kernel itself, from 5.17, if it was built to.
 
+#### Modules on the state partition: `# modules: state`
+
+```sh
+sh ci/vm.sh --test modules-state   # the image loads virtio-input from it; ten tampered disks load nothing
+```
+
+A feature whose first line is `# modules: state` (`os/features/modules-state-test.config` is the
+test's) keeps its modules and the firmware they name out of the root. `build.sh` packs them into
+`kith-modules.img` (squashfs, zstd) with a dm-verity tree (`kith-modules.img.verity`), and the
+raw image's state partition carries both as `os/modules-a.img(.verity)`. The root, which the
+UKI's verity hash covers, pins the tree's root hash, its salt and both sizes in
+`/usr/share/kith/modules`, so the chain is the same as the root's: nothing on the state
+partition is trusted for what it says, only for its bytes, and those are checked against a hash
+the root holds. After the state mounts, kithd takes the slot's image (`kith.slot` on the command
+line), opens it without following a link and with the pinned size, attaches it read-only to
+loop devices, maps dm-verity with the pinned hash, mounts the squashfs at `/run/kith/modules`
+(read-only, nosuid, nodev), points `firmware_class.path` at its `lib/firmware`, and runs the
+loader above over its `lib/modules`. A missing, altered, longer, linked or other build's image
+loads nothing: one console line (`kithd: init: modules: ...`) and the Node's status (`modules`)
+say why, and the node serves as before. The disk and the network come up before the state, so
+`build.sh` refuses a block or network driver as a module in such a spec, at the config and
+again over the modules built, and a `.ko` in the root fails the build. Not here: the update path
+(an update's slot-b image), NVIDIA's modules.
+### Secure Boot: an image signed with your own key
+
+```sh
+mkdir -m 700 ~/kith-sb && openssl req -new -x509 -newkey rsa:3072 -nodes -days 3650 -subj '/CN=my kith db/' -keyout ~/kith-sb/db.key -out ~/kith-sb/db.crt
+sh os/build.sh --secure-boot ~/kith-sb   # needs sbsign and sbverify (sbsigntools)
+```
+
+`--secure-boot KEYDIR` signs systemd-boot (the `BOOTX64.EFI` of both disks) and every kernel
+image (slot a and b, so the update's too, and the installer's) with `KEYDIR/db.key` and
+`KEYDIR/db.crt`, then checks each against the certificate before it goes into an ESP or the
+update (`sh ci/secure-boot-check.sh` does this with a throwaway key, and builds twice to show the same bytes; it needs sbsign, sbverify, mcopy and openssl, and exits 3 without them). The certificate is part of the update's kernel digest, so an update that only signs, or changes the key, is a full one, not a kithd-only one. A firmware that has that certificate as a `db` entry then checks the one file that
+carries the root's hash. Without sbsign the build stops with exit 3 (this machine cannot build
+it), and a directory without both files is refused (exit 2). The key is only read: it is
+never copied into an image, and keep it outside the repo. The signature is not part of what the
+TPM measures into PCR 4 (the Authenticode hash leaves it out), so sealing to PCR 4 is as before.
+
+Not done yet: enrolling the certificate. The installer does not write it into the firmware, so
+until it does you enroll it by hand (your firmware's setup, or `sbctl`/`virt-fw-vars` on the
+variable store); and the netboot image is not signed. Until then an image built with
+`--secure-boot` is the same as one without on a firmware with Secure Boot off.
+
 ### Updating a node: two slots
 
 ```sh
@@ -246,12 +291,35 @@ A node runs from one slot (`root-a` or `root-b`); an update is written into the 
    starts the slot that worked, and kithd says `slot a did not come up in 3 tries: this is slot
    b, which ran before it`. Each failed start in a row waits longer, up to ten minutes.
 
+A slot that hangs without a panic is restarted by the hardware watchdog (the kernel has iTCO,
+SP5100 and QEMU's i6300esb, with no way out once started): kithd opens `/dev/watchdog` in its
+first moments, sets 60 seconds (`kithd: init: watchdog /dev/watchdog: reset after 60 s unless
+petted`) and writes to it every ten seconds from a thread of its own, so slow work such as
+encrypting the state is no hang. The machine is reset when the kernel or kithd's first process
+stops running, and for a slot not yet good the boot loader counts that as a failed try. The
+writes stop, and the reset follows, when kithd's runtime has not run for five minutes, or when
+it has not begun to run an hour after kithd started. A machine with no watchdog says
+`kithd: init: no watchdog` and goes on.
+
 A damaged, cut-short or too-big update is refused, and no kernel image offers the half-written
 slot. The state partition is in no slot: the node is the same node after an update, and after
 going back. An update can also reach one node from a stick: `dd if=kith-os.update of=/dev/sdX`,
 then start the node once with `kith.update=sdX` on its command line. It writes the other slot and
 restarts into it, newer or older; one given while its own slot is not yet good is refused.
-Nothing checks who made it: whoever can change the command line has the machine anyway.
+An image with no release keys (`/etc/kith/release-keys`) checks nothing about who made it:
+whoever can change the command line has the machine anyway. An image that holds keys takes a
+stick's update only with a signature by one of them: before `dd`, append what
+`sh os/update.sh --sign KEYFILE kith-os.update` prints to the file
+(`sh os/update.sh --sign KEYFILE kith-os.update >sig && cat sig >>kith-os.update`). It sits
+right after the last piece, which an older kithd never reads, and what follows it is not read
+either: a stick written with `dd` has the device's old bytes there. The key is checked as a
+release's is: the keys given to kithd, else those a release's handover kept, else the image's,
+so a key a handover retired does not sign a stick; the signature is checked over the very header
+the node then writes from, and the update's version must not be under the node's floor (below).
+An update with none, with another key's, under the floor, or when the key file cannot be read is
+refused with the other slot untouched. A node whose image holds keys and whose state is
+encrypted takes no update from a stick: the handover that may have retired the image's keys is
+in that state, which is not open when the stick is read. Use the cluster's update there.
 
 ### What an update keeps: the format of the store
 
@@ -439,8 +507,9 @@ state, written when the slot is marked good) and takes no release under it, not 
 back and not with `allowDowngrade: true`. So stolen admin credentials cannot walk a cluster back
 to a release with a hole since mended. To go back on purpose, release the older system again
 under a newer version, or remove `os-release-floor` at the node. A floor that cannot be read is
-not "no floor": the node takes no update until the file says a version or is gone. A stick
-ignores the floor.
+not "no floor": the node takes no update until the file says a version or is gone. A stick's
+update is held to the floor too when the image holds release keys; with none, a stick is taken
+newer or older, on the word of whoever is at the machine.
 
 **The order.** The node that leads picks who goes next: nodes that do not vote on the store
 first, `maxUnavailable` at a time; then the voters, one at a time, each only while every other
@@ -463,9 +532,11 @@ nothing for fifteen minutes counts as failed. With `waitForIdleSeats: true` a no
 while its Seats last said `idle` (a Seat that has said nothing, or has no holder, is idle, and so is a
 node with no Seat); one that says `active` or `fullscreen` is passed over and the plan's `reason`
 names the Seat and that it waits. A seat that stays busy lets the node go after `idleWaitSeconds`
-(3600 unless said, 86400 at most), and the `reason` says so. `idleWaitSeconds` counts continuous
-waiting while the plan is picking: a pause, a closed window or a node that drops out (unreachable, off
-the selector, its seat idle for a moment) starts the count again. Unset or false, a Seat is not
+(3600 unless said, 86400 at most), and the `reason` says so. `idleWaitSeconds` counts from the node's first wait
+while the plan is picking, and that includes the time the node waits for its turn (another node going,
+a voter away): a seat that says idle for a moment does not start the count again, but a pause, a closed
+window or a node that drops out (unreachable, off the selector) does. A seat that is busy for the
+first time when the node's turn has come starts its count there. Unset or false, a Seat is not
 looked at. A kithd older than this one, as leader during a mixed-version update, ignores the flag.
 
 With `drain: true` a node picked is drained as `kith node drain` does it: it is cordoned, the
@@ -496,7 +567,16 @@ Write `kith-os-installer.raw` to a USB stick (`dd if=kith-os-installer.raw of=/d
 attach it to a VM as its first disk, and start the machine from it (UEFI). It is kith OS started
 with `kith.install`: it serves nothing, and asks on the screen and the serial line alike. Its
 root and verity tree are labelled `install-root` and `install-verity`, not `root-a`, so it starts
-from the stick on a machine whose disk already has kith OS, and installs over it:
+from the stick on a machine whose disk already has kith OS, and installs over it.
+
+A machine or hypervisor that only takes a CD image (UEFI only, 1 GB of memory) takes
+`kith-installer.iso`, which `sh os/build.sh` writes beside it (needs xorriso): an El Torito entry
+for EFI whose boot file is the in-memory one `kith node netboot` serves (`kith-netboot.efi`, with
+the kernel and the installer in it). It asks at the console as from a stick; a CD holds no
+answers and is no disk to install on, so for an unattended install use the stick, netboot or
+`os/vps.sh`. It is not a USB image (no BIOS boot, no hybrid table); the stick is `kith-os-installer.raw`.
+
+The questions, as the stick asks them:
 
 ```
 This machine's disks:
@@ -611,7 +691,7 @@ kith node netboot --off
 sh ci/vm.sh --test netboot             # the same, in QEMU, on a disk that is a file
 ```
 
-Then set each machine to start from the network (PXE, IPv4) once, or first in its boot order: a
+Then set each machine to start from the network (PXE, or UEFI HTTP boot, IPv4) once, or first in its boot order: a
 machine that has the installer is not answered again and goes on to its disk. **Everything on
 that disk is lost**, and nobody is asked at the machine: name only cards of machines you mean to
 erase. `--disk only` (the default) installs on a machine's one disk and refuses a machine with
@@ -634,11 +714,17 @@ curl --cacert ca.pem --cert cert.pem --key key.pem --data-binary @target/os/kith
     -X PUT 'https://NODE:7443/v1/netboot?macs=52:54:00:12:34:56,52:54:00:12:34:57&minutes=30&disk=only'
 ```
 
-The boot file goes over TFTP, unencrypted and unsigned, with the machine's join token in it.
+The boot file goes over TFTP, or over plain HTTP (TCP port 8069, on the node's card addresses only) to firmware that
+does UEFI HTTP boot, which is faster: such a machine's DHCP question says `HTTPClient`, and the
+node answers it with the URL of its file (`http://NODE:8069/kith-netboot-525400123456.efi`).
+Either way it is unencrypted and unsigned, with the machine's join token in it, and it goes once,
+to a named machine only; any other request gets a 404, and the port is closed when netboot is off.
+A request must arrive within 10 seconds, one address may hold two connections, and a transfer
+slower than 1 MB/s (after 30 seconds) is ended, so a peer cannot hold the port shut.
 Anyone on that network segment who claims a named card's address while netboot is on gets that
 token (it lets one node join, for an hour), and can answer network boots faster than the node:
 use it on a network you trust, for as short as it takes. Machines must start by UEFI on x86-64
-and have 1 GB of memory. UEFI HTTP boot is not answered yet.
+and have 1 GB of memory. HTTPS boot, and HTTP boot over IPv6, are not answered.
 
 ### Installing on a rented machine
 
@@ -671,6 +757,27 @@ and bnx2 cards, none for Xen, Hyper-V, VMware or AWS ENA: there it has no networ
 The script refuses, with nothing done, a machine that starts by BIOS (`ls /sys/firmware/efi`
 tells), one with under 1 GB of memory, one without `kexec` or `cpio`, and a disk that is not
 there. A cloud that takes disk images takes `kith-os.raw` or `kith-os.qcow2`.
+
+A cloud image has no installer to tell the node its name and address. Write them into the
+image before you upload it: `os/config.sh` takes the image and the installer's answers, and writes
+the config the installer would have written for them (the hostname, `ip:`, the join token, release
+keys, `mesh:`), into the image's config partition, in place:
+
+```sh
+umask 077                                 # the copy and the answers hold the join token in plain text
+cp target/os/kith-os.raw node-a.raw
+sh os/config.sh node-a.raw answers.yaml   # nothing else in the image changes; a second call replaces the first
+qemu-img convert -O qcow2 node-a.raw node-a.qcow2
+```
+
+The image and the answers file hold the join token in plain text: keep them to yourself (the
+script makes the image readable by you alone), and delete them once the node is up. A token is good
+once, for an hour ([a cluster](cluster.md#more-than-one-node)): write the config just before you
+launch the node, and do not boot a configured image twice (a second node from it is refused).
+
+`disk:` must be in the answers and is not used. `encrypt: true` (the key is the machine's) and
+`size:` (a disk of that machine) are refused, and so is any answer the installer would refuse.
+Convert to qcow2 after writing, not before.
 
 ### Encrypted state
 
@@ -813,8 +920,36 @@ Not yet: a passphrase and the TPM both asked for, the cluster's key and the TPM 
 a keyboard layout at the console, the disk's secret
 kept in the TPM, a duress code that opens a decoy.
 
+### A second disk for a node's data
+
+A machine with a second disk can keep data on it, encrypted as a whole under a key kept in the
+node's own state (so a node whose state is not encrypted adds none). Run these where kithd runs
+(its own socket, as root): `NODE` is the node that kithd is.
+
+```
+kith node disk list NODE                   # the disks it has, and the ones it left alone
+kith node disk add NODE SERIAL [--wipe] [--quick]
+kith node disk remove NODE ID
+```
+
+- `list` shows each disk by its serial (and its id once it is a data disk). Nothing is taken
+  that has not been added: a stick, a backup disk or the disk the system runs from is left alone.
+- `add` names a disk by its **serial** (as `list` shows it), overwrites it through the
+  encryption (a large disk takes hours; `--quick` discards its blocks instead, which is fast
+  and shows which regions held data) and mounts it. The node mounts it again at every start. It
+  refuses a disk that holds a partition table, a filesystem or any data unless given `--wipe`,
+  and always the disk the system runs from.
+- `remove` takes the disk's id: its header is zeroed and its key forgotten, so what it holds can
+  no longer be read (the disk is not erased). A disk that is not in the machine any more has its
+  entry and key forgotten. One in use is refused.
+- Who may ask: whoever may apply (`add`), delete (`remove`) or get (`list`) a NodeKey. Each add and
+  remove, done or refused, is written to the audit log with who asked and the serial; an add
+  and a remove are written again when they begin, since they take long. Never a key.
+
+The design is in [adr-second-disk.md](../adr-second-disk.md).
+
 ### Not in kith OS yet
 
-A CD image, starting by BIOS, a watchdog for a slot that hangs without stopping, Secure Boot
+A CD image, starting by BIOS, a watchdog for a kithd that hangs while the kernel runs on, Secure Boot
 (the image is not signed), drivers for Wi-Fi and sound, graphics but by a [spec](#a-node-that-needs-more-a-spec), a card plugged in later, IPv6
 addresses from the network, arm64.

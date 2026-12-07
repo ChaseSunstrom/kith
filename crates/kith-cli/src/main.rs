@@ -186,6 +186,11 @@ enum Command {
         #[command(subcommand)]
         command: IdentityCommand,
     },
+    /// The cluster's certificate authority: its public certificate, for a phone or laptop to trust
+    Ca {
+        #[command(subcommand)]
+        command: CaCommand,
+    },
     /// The admin's key: what signs the cluster's writes under `spec.signing: required`
     Admin {
         #[command(subcommand)]
@@ -223,6 +228,11 @@ enum Command {
         #[command(subcommand)]
         command: BackupCommand,
     },
+    /// Images: what a node holds, checked on request
+    Image {
+        #[command(subcommand)]
+        command: ImageCommand,
+    },
     /// Work on a package: a directory of resource templates and default values
     Package {
         #[command(subcommand)]
@@ -232,6 +242,26 @@ enum Command {
     Source {
         #[command(subcommand)]
         command: SourceCommand,
+    },
+    /// Run a command in a running pod (`NAME-N`: replica N of a Workload; `NAME-nN`: copy N of a
+    /// NodeWorkload): its input, output, error output and exit code are kith's, and a terminal at both
+    /// ends gives it one.
+    /// `rsync -e 'kith exec' DIR/ POD:/work/` copies a tree in (the image needs rsync)
+    Exec {
+        pod: String,
+        #[arg(short, long, default_value = DEFAULT_NAMESPACE)]
+        namespace: String,
+        /// Which container [default: the first]
+        #[arg(short, long)]
+        container: Option<String>,
+        /// The command and its arguments, after `--` or as they come (`rsync -e` sends them so)
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            required = true,
+            value_name = "COMMAND"
+        )]
+        argv: Vec<String>,
     },
     /// Dev machines: a Workload that runs as you, its home on a replicated Volume
     Machine {
@@ -331,6 +361,15 @@ enum IdentityCommand {
 }
 
 #[derive(Subcommand)]
+enum CaCommand {
+    /// Write the LAN CA's certificate (public: never a key) to FILE, or print it; run it on the
+    /// node that holds the CA. It vouches only for the cluster's LAN names (`spec.lanDomains`), so
+    /// trust it once on a device and the hosts that say `expose.issuer: cluster` open there
+    /// without a warning, and no other name does
+    Export { file: Option<PathBuf> },
+}
+
+#[derive(Subcommand)]
 enum BlobCommand {
     /// Keep FILE's bytes in the cluster; prints the name they are kept under
     Put {
@@ -381,6 +420,21 @@ enum BackupCommand {
         /// Which one: the `at` of one in the Backup's status [default: the last]
         #[arg(long, value_name = "SECONDS")]
         at: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCommand {
+    /// Check the packages of an image NODE has against OSV (osv.dev), and print the advisories
+    /// that name them. Only an image the node already has is looked at (nothing is pulled), and what
+    /// OSV is sent is the release's ecosystem and each package's name and version: see the
+    /// workloads guide, "Is an image known to be vulnerable"
+    Scan {
+        /// The image, as a unit names it (`docker.io/library/debian:12`)
+        image: String,
+        /// The node that has it
+        #[arg(long)]
+        node: String,
     },
 }
 
@@ -608,6 +662,11 @@ enum NodeCommand {
         #[arg(long)]
         cancel: bool,
     },
+    /// A second disk for NAME's data: add one, take one away, or list what it holds (docs/adr-second-disk.md)
+    Disk {
+        #[command(subcommand)]
+        command: DiskCommand,
+    },
     /// Make a duress code for NAME and show it, once: typed at NAME's waiting console in place of
     /// the recovery key, it erases what that disk opens with and has the cluster forget its key,
     /// and the console answers as it does a wrong key. There is no way back
@@ -623,6 +682,136 @@ enum NodeCommand {
         #[arg(long)]
         off: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum DiskCommand {
+    /// Make the disk of this serial NODE's data disk: it is overwritten, so what is on it is gone, and
+    /// its key is kept in NODE's encrypted state (a node whose state is not encrypted adds none). Run
+    /// where kithd runs (kithd's own socket): NODE is the node that kithd is
+    Add {
+        node: String,
+        /// The disk's serial, as `kith node disk list` or the installer shows it; nothing else names a disk
+        #[arg(long)]
+        serial: String,
+        /// Overwrite a disk that holds a partition table, a filesystem or any data. Never the disk the
+        /// system runs from, a stick or a card reader
+        #[arg(long)]
+        wipe: bool,
+        /// Discard the disk's blocks instead of writing zeros through the encryption: fast on a large
+        /// virtual or flash disk, and not a wipe of what a disk without discard held before
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Take a data disk away from NODE: its header is zeroed, its key forgotten here, and what it holds
+    /// can no more be read (the disk is not erased)
+    Remove {
+        node: String,
+        /// The disk's id, as `kith node disk list` shows it (32 hex digits)
+        id: String,
+    },
+    /// List the disks NODE has, mounted or not, and the ones it left alone
+    List { node: String },
+}
+
+/// A character of Unicode's format category (Cf), or a line or paragraph separator, which a terminal
+/// can use to reorder or hide text (right-to-left overrides, zero-width marks, tag characters).
+fn is_format(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// What `kith image scan` says of the answer: how many packages were looked at, and a row for each
+/// advisory id of each package OSV has any for, with the id's osv.dev link. (Package names and ids
+/// come out of an image: what is not printable is a `?`, whatever a node sent.)
+fn scan_said(said: &serde_json::Value) -> String {
+    let text = |value: &serde_json::Value| -> String {
+        value
+            .as_str()
+            .unwrap_or("?")
+            .chars()
+            .map(|c| if c.is_control() || is_format(c) { '?' } else { c })
+            .collect()
+    };
+    let hits = said["vulnerable"].as_array().cloned().unwrap_or_default();
+    let mut out = format!(
+        "{} on {}: {} packages ({}), {} with advisories in OSV\n",
+        text(&said["image"]),
+        text(&said["node"]),
+        said["packages"].as_u64().unwrap_or(0),
+        text(&said["ecosystem"]),
+        hits.len()
+    );
+    // (A scan that read less than all of it is not a clean one: it says what it left out.)
+    let (skipped, incomplete) = (
+        said["skipped"].as_u64().unwrap_or(0),
+        said["incomplete"].as_u64().unwrap_or(0),
+    );
+    if skipped > 0 {
+        out.push_str(&format!(
+            "note: {skipped} records of the package list were not looked at (not a package name and version)\n"
+        ));
+    }
+    if incomplete > 0 {
+        out.push_str(&format!(
+            "note: {incomplete} package{} had more advisories than were read (OSV gave more pages than a scan follows)\n",
+            if incomplete == 1 { "" } else { "s" }
+        ));
+    }
+    let mut rows = vec![];
+    for hit in &hits {
+        let ids = hit["ids"].as_array().cloned().unwrap_or_default();
+        for (n, id) in ids.iter().enumerate() {
+            let (name, version) = if n == 0 {
+                (text(&hit["name"]), text(&hit["version"]))
+            } else {
+                (String::new(), String::new())
+            };
+            let id = text(id);
+            rows.push((name, version, format!("{id}  https://osv.dev/vulnerability/{id}")));
+        }
+    }
+    if rows.is_empty() {
+        return out;
+    }
+    rows.insert(0, ("PACKAGE".into(), "VERSION".into(), "ADVISORY".into()));
+    let width = |pick: fn(&(String, String, String)) -> &String| {
+        rows.iter().map(|r| pick(r).chars().count()).max().unwrap_or(0)
+    };
+    let (a, b) = (width(|r| &r.0), width(|r| &r.1));
+    for (name, version, id) in &rows {
+        out.push_str(format!("{name:a$}  {version:b$}  {id}").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// What `kith node disk list` says of the answer's `known` and `unknown`.
+fn disks_said(said: &serde_json::Value) -> String {
+    let text = |one: &serde_json::Value, key: &str| one[key].as_str().unwrap_or("").to_string();
+    let mut out = String::new();
+    for (title, none, key) in [
+        ("data disks:", "no data disks", "known"),
+        ("left alone:", "no other disks", "unknown"),
+    ] {
+        let all = said[key].as_array().cloned().unwrap_or_default();
+        if all.is_empty() {
+            out.push_str(&format!("{none}\n"));
+            continue;
+        }
+        out.push_str(&format!("{title}\n"));
+        for one in all {
+            let who = match (one["disk"].as_str(), one["serial"].as_str()) {
+                (Some(disk), _) => disk.to_string(),
+                (None, serial) => format!("serial {}", serial.unwrap_or("?")),
+            };
+            let id = one["id"].as_str().map(|id| format!("  id {id}")).unwrap_or_default();
+            let why = one["why"].as_str().map(|why| format!(": {why}")).unwrap_or_default();
+            out.push_str(&format!("  {who}  {}{why}{id}\n", text(&one, "state")));
+        }
+    }
+    out
 }
 
 #[derive(Args)]
@@ -1330,6 +1519,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         Command::Machine { command } => return machine::run(command, &backend),
+        Command::Exec {
+            pod,
+            namespace,
+            container,
+            argv,
+        } => return machine::shell::exec(&backend()?, &namespace, &pod, container.as_deref(), argv),
         Command::Lint { files } => {
             let n = load(&files)?.len();
             println!("{n} resource{} ok", if n == 1 { "" } else { "s" });
@@ -1470,6 +1665,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("remote apps go through kithd: leave out --store");
             };
+            remote::watch();
             return remote::run(&kithd, &on, via.as_deref(), &argv);
         }
         Command::Logs {
@@ -1562,6 +1758,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 done["volume"].as_str().unwrap_or_default(),
                 done["node"].as_str().unwrap_or_default()
             );
+        }
+        Command::Image {
+            command: ImageCommand::Scan { image, node },
+        } => {
+            let Backend::Daemon(kithd) = backend()? else {
+                return fail("an image is scanned by the node that has it: leave out --store");
+            };
+            let path = format!("/v1/scan/{}?image={}", escape(&node), escape(&image));
+            let said: serde_json::Value = request(&kithd, "GET", &path, b"")?;
+            print!("{}", scan_said(&said));
         }
         Command::Blob { command } => {
             let Backend::Daemon(kithd) = backend()? else {
@@ -1888,6 +2094,48 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             );
         }
         Command::Node {
+            command: NodeCommand::Disk { command },
+        } => {
+            let Backend::Daemon(mut kithd) = backend()? else {
+                return fail("disks are added by kithd: leave out --store");
+            };
+            match command {
+                DiskCommand::Add {
+                    node,
+                    serial,
+                    wipe,
+                    quick,
+                } => {
+                    // (Zeroing a disk through its encryption takes as long as writing the disk.)
+                    kithd.timeout = kithd.timeout.max(std::time::Duration::from_secs(24 * 3600));
+                    let body = serde_json::json!({ "serial": serial, "wipe": wipe, "quick": quick }).to_string();
+                    let said: serde_json::Value =
+                        request(&kithd, "POST", &format!("/v1/disks/{node}"), body.as_bytes())?;
+                    let (id, disk) = (said["id"].as_str().unwrap_or("?"), said["disk"].as_str().unwrap_or("?"));
+                    println!("{node}: {disk} (serial {serial}) is now a data disk, id {id}");
+                    match said["why"].as_str() {
+                        Some(why) => println!("{why}"),
+                        None => println!("it is mounted: the node mounts it at every start"),
+                    }
+                }
+                DiskCommand::Remove { node, id } => {
+                    let said: serde_json::Value = request(&kithd, "DELETE", &format!("/v1/disks/{node}/{id}"), b"")?;
+                    match said["absent"].as_bool() {
+                        Some(true) => println!(
+                            "{node}: disk {id} was not in the machine: it is no longer a data disk, its key is forgotten and nothing could be zeroed"
+                        ),
+                        _ => println!(
+                            "{node}: disk {id} is no longer a data disk: its header is zeroed and its key forgotten"
+                        ),
+                    }
+                }
+                DiskCommand::List { node } => {
+                    let said: serde_json::Value = request(&kithd, "GET", &format!("/v1/disks/{node}"), b"")?;
+                    print!("{}", disks_said(&said));
+                }
+            }
+        }
+        Command::Node {
             command: NodeCommand::Pin { name, untried_tpm, off },
         } => {
             let Backend::Daemon(kithd) = backend()? else {
@@ -1962,6 +2210,33 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 "Identity/{name} can call the API with {out}/{name}.crt and {out}/{name}.key (nodes show {out}/ca.crt, as `kith`)"
             );
             println!("It may do what Roles bound to it allow: nothing, until a RoleBinding names it.");
+        }
+        Command::Ca {
+            command: CaCommand::Export { file },
+        } => {
+            let Backend::Daemon(kithd) = backend()? else {
+                return fail("the CA is kithd's: leave out --store");
+            };
+            let on_the_node = "kith ca export runs on the node that holds the CA (kithd's admin socket serves the certificate, no remote context does)";
+            if matches!(kithd.route, Route::Node { .. }) {
+                return fail(format!("error: {on_the_node}"));
+            }
+            let reply = raw(&kithd, "GET", "/v1/ca/lan", b"").map_err(|e| format!("{e}\n(note: {on_the_node})"))?;
+            let pem = String::from_utf8(reply).map_err(|_| "error: kithd's reply is not text".to_string())?;
+            // (A certificate and nothing else: what is written for the world to trust holds no key.)
+            if pem.contains("PRIVATE KEY") || !pem.contains("BEGIN CERTIFICATE") {
+                return fail("kithd's reply is not a certificate alone (a private key is never exported)");
+            }
+            match file {
+                Some(file) => {
+                    std::fs::write(&file, &pem).map_err(|e| format!("error: writing {}: {e}", file.display()))?;
+                    println!(
+                        "The LAN CA's certificate is in {}: trust it once on each device (it vouches only for the cluster's LAN names)",
+                        file.display()
+                    );
+                }
+                None => print!("{pem}"),
+            }
         }
         Command::Controller {
             command:
@@ -2444,6 +2719,10 @@ fn status_summary(resource: &Resource) -> String {
                 format!("{state} at {}{mesh}{serves}", clean(address))
             }
             (Some(state), _, Some(address)) => format!("{state} at {}", clean(address)),
+            // An encrypted Volume that is not open says why (T-1030).
+            (Some(state), ..) if resource.kind == "Volume" && status["reason"].is_string() => {
+                format!("{state}: {}", clean(status["reason"].as_str().unwrap_or_default()))
+            }
             (Some(state), ..) | (None, _, Some(state)) => clean(state),
             _ => String::new(),
         },
@@ -2806,6 +3085,38 @@ mod peer_tests {
     use clap::Parser;
     use serde_json::json;
 
+    /// As `rsync -e 'kith exec'` calls it: the pod, then the command with its own flags.
+    #[test]
+    fn exec_takes_the_command_as_rsync_sends_it() {
+        let exec = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(super::Command::Exec {
+                pod,
+                namespace,
+                container,
+                argv,
+            }) => Some((pod, namespace, container, argv)),
+            _ => None,
+        };
+        let (pod, namespace, container, argv) = exec(&[
+            "kith",
+            "exec",
+            "w-1",
+            "rsync",
+            "--server",
+            "-logDtpre.iLsfxCIvu",
+            ".",
+            "/work/",
+        ])
+        .unwrap();
+        assert_eq!((pod.as_str(), namespace.as_str(), container), ("w-1", "default", None));
+        assert_eq!(argv, ["rsync", "--server", "-logDtpre.iLsfxCIvu", ".", "/work/"]);
+        let (_, namespace, container, argv) =
+            exec(&["kith", "exec", "-n", "ci", "-c", "py", "w-0", "--", "python3", "-V"]).unwrap();
+        assert_eq!((namespace.as_str(), container.as_deref()), ("ci", Some("py")));
+        assert_eq!(argv, ["python3", "-V"]);
+        assert!(exec(&["kith", "exec", "w-0"]).is_none(), "a command is needed");
+    }
+
     #[test]
     fn peer_add_asks_for_a_name_a_node_and_a_level() {
         let cli = Cli::try_parse_from(["kith", "peer", "add", "phone", "--node", "n1", "--level", "family"]);
@@ -2880,6 +3191,23 @@ mod drain_tests {
             workload(json!({ "ready": 1, "replicas": 1, "containers": [{ "name": "a" }] })),
             "1/1 ready"
         );
+    }
+
+    #[test]
+    fn a_volume_not_open_says_why_in_the_status_column() {
+        use kith_api::Resource;
+        let volume = |status: serde_json::Value| {
+            let volume = json!({
+                "apiVersion": "kith.dev/v1", "kind": "Volume", "metadata": { "name": "data" },
+                "spec": {}, "status": status,
+            });
+            super::status_summary(&serde_json::from_value::<Resource>(volume).unwrap())
+        };
+        assert_eq!(
+            volume(json!({ "state": "pending", "reason": "no seed\u{1b}[2J" })),
+            "pending: no seed[2J"
+        );
+        assert_eq!(volume(json!({ "state": "bound" })), "bound");
     }
 
     #[test]
@@ -3012,5 +3340,66 @@ mod drain_tests {
         assert!(features_spec(&node(json!({ "state": "ready" }))).is_err());
         // A name that is not a feature name is refused, so none can add a feature to the spec.
         assert!(features_spec(&node(json!({ "os": { "wants": ["a, gpu"] } }))).is_err());
+    }
+
+    #[test]
+    fn scan_said_has_a_row_for_each_id_with_its_link_and_prints_nothing_a_node_sent_raw() {
+        let said = json!({
+            "node": "alpha", "image": "debian:12", "ecosystem": "Debian:12", "packages": 90,
+            "vulnerable": [
+                { "name": "openssl", "version": "3.0.11-1", "ids": ["CVE-2023-5678", "DSA-5532-1"] },
+                { "name": "ba\u{1b}sh", "version": "5.2", "ids": ["CVE-1"] },
+            ],
+        });
+        let out = super::scan_said(&said);
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(
+            lines[0],
+            "debian:12 on alpha: 90 packages (Debian:12), 2 with advisories in OSV"
+        );
+        assert!(
+            lines[1].starts_with("PACKAGE") && lines[1].ends_with("ADVISORY"),
+            "{out}"
+        );
+        assert!(
+            lines[2].ends_with("CVE-2023-5678  https://osv.dev/vulnerability/CVE-2023-5678"),
+            "{out}"
+        );
+        // (A package's name and version come once, on its first row.)
+        assert!(
+            lines[3].starts_with(' ') && lines[3].ends_with("https://osv.dev/vulnerability/DSA-5532-1"),
+            "{out}"
+        );
+        assert!(lines[4].starts_with("ba?sh"), "{out}");
+        assert!(!out.contains('\u{1b}'));
+        // Format characters (a right-to-left override, a zero-width space, a byte-order mark) are not printed either.
+        let tricky = super::scan_said(&json!({
+            "node": "a\u{202e}b", "image": "i\u{200b}\u{feff}\u{2066}", "ecosystem": "E", "packages": 1,
+            "vulnerable": [{ "name": "n\u{061c}", "version": "1", "ids": ["CVE-1\u{2069}"] }],
+        }));
+        assert!(
+            !tricky
+                .chars()
+                .any(|c| ['\u{202e}', '\u{200b}', '\u{feff}', '\u{2066}', '\u{2069}', '\u{061c}'].contains(&c)),
+            "{tricky:?}"
+        );
+        // A scan that did not read it all says so, and says what it left out.
+        let partial = super::scan_said(&json!({
+            "node": "a", "image": "i", "ecosystem": "E", "packages": 3, "skipped": 2, "incomplete": 1,
+            "vulnerable": [],
+        }));
+        assert!(
+            partial.contains("2 records") && partial.contains("not looked at"),
+            "{partial}"
+        );
+        assert!(
+            partial.contains("1 package") && partial.contains("more advisories"),
+            "{partial}"
+        );
+        // Nothing found: the header alone.
+        let clean = super::scan_said(
+            &json!({ "node": "a", "image": "i", "ecosystem": "Alpine:v3.19", "packages": 3, "vulnerable": [] }),
+        );
+        assert_eq!(clean, "i on a: 3 packages (Alpine:v3.19), 0 with advisories in OSV\n");
     }
 }

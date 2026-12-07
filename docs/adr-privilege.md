@@ -202,8 +202,8 @@ serves one end with the node's `Direct` (`root_part::serve_split`); `Direct::new
 the other end (a `Socket`, which is a `Root`), so a request that needs no handle crosses it, and
 every check and every count is the root part's, once (a `Book` is shared, so there is no second
 count). The controller's own `Create`, `Start`, `Kill` and the rest of a unit's verbs stay local until
-T-0811 moves the unit's handle to the other process. Nothing is confined yet: no uid or
-capability drop, no `no_new_privs`, no filter, no tied lives (T-0811).
+T-0811 moves the unit's handle to the other process. Confinement is built (see "Built so far
+(confined)") but is not applied to the serving part yet, which is still a thread of the root part's process.
 
 - **Wrappers.** `kith-dm-sys` is the one crate with the unsafe code: `socketpair`, `send_fds`
   and `recv_fds` (`SCM_RIGHTS`; `MSG_NOSIGNAL`; descriptors arrive close-on-exec; a message or a
@@ -235,13 +235,79 @@ capability drop, no `no_new_privs`, no filter, no tied lives (T-0811).
 
 **Not done, said here**: a single worker serializes the requests, and a long one (an unpack) holds the
 rest behind it, up to their deadline (T-0812 measures it before it is changed); a caller waiting for the
-lock has no deadline of its own; `send_fds` and `recv_fds` take up a call a signal cut short
-(`EINTR`) but wait the socket's whole timeout again, rather than what was left of it (kithd takes few
-signals; an absolute deadline is T-0811's, with the worker thread's restart); more than 253 layers cannot be sent in one `Unpack` though the
+lock waits as long as its call may (T-0811: it gives up at its own deadline, and the call is made on the
+calling thread, so an async caller is held for that long at most; `spawn_blocking` at each caller is not
+done); `send_fds` and `recv_fds` take up a call a signal cut short (`EINTR`) until the end of the
+socket's own timeout, counted from the start of the call (the kernel restarts that timeout at each
+signal, so it alone does not bound it); a socket with no timeout is retried as long as the signals
+come, and the caller's own timeouts (`ask`: one deadline for the lock and the wait) are what bound it (T-0811); more than 253 layers cannot be sent in one `Unpack` though the
 limit on layers is 256; a caller that gives up after a `Create` leaves the unit held by the root
-part, to be taken by `Adopt` or deleted; a layer that is a FIFO is refused; the serving thread is
-not started again if the peer ends (the root part is a thread of kithd until T-0811 makes it a
-process, so the two end together).
+part, to be taken by `Adopt` or deleted; a layer that is a FIFO is refused; the root part's thread is
+not started again if it ends: kithd ends with it (T-0811), for the keeper to start both again.
+
+## Built so far (confined)
+
+**What is enforced today: nothing on a live node.** The confinement below is built and held to what
+it says by a probe (`kithd confine-probe`, in a test build, in no release, run by `sh ci/vm.sh --test
+privilege`) and by unit tests; no serving part calls it, because there is no serving process yet (see
+"Not done"). The module is compiled in unit tests and the `confine-probe` build alone. **What stays
+open even when it is applied**: the serving part keeps the node's network namespace, so it reaches the
+host's loopback and every abstract `AF_UNIX` socket of the node (the filter allows `AF_UNIX`, `AF_INET`
+and `AF_INET6` and no other family, but a name in the abstract space is no file of a mount); a
+`CLONE_NEWNET` after the listeners are open closes both, if the part makes no outbound connection,
+and is not done. Nothing beyond what this section lists is claimed closed.
+
+T-0811, `crates/kithd/src/confine.rs` and the wrappers in `kith-dm-sys`. `confine::serving` takes
+the steps in this order, after the listeners and the store are open (a failed step ends it, and the
+part serves nothing): its own mount namespace holding only its state directory (mounted `nosuid`,
+`nodev`, `noexec`: the filter has no `execve` for the part either; the new root is read only) and a
+fresh `/proc` mounted `hidepid=invisible,subset=pid` (the part sees its own process and no other, and
+none of `/proc/sys`, `kcore` and the like; not a bind of the node's `/proc`). A process that holds a
+directory open or an `O_PATH` descriptor is refused before the first step, since after `pivot_root` such a
+descriptor (`fchdir`, then `..` or a relative open) still reaches the node's tree: the part that
+confines holds none, and the check lists them (not closed from here: they are not this code's to close).
+The state directory is a plain absolute path (no `..`, not `/`). Then a user and group that are not 0 and no other group (`setgroups`, `setresgid`,
+`setresuid`, with `PR_SET_KEEPCAPS` so what the next step drops is still held), no capability in
+any set (effective raised from permitted, the bounding set dropped one by one, ambient cleared,
+`capset` to nothing, then read back and refused if anything is left), `no_new_privs`, and last a
+seccomp filter: an allow-list by call number, `EPERM` for the rest, and the process killed on a
+foreign architecture (the x32 ABI, the same architecture with bit 30 of the number set, answers `EPERM`
+like any call not listed; the architecture is a named constant for x86-64 and aarch64 and a compile
+error elsewhere; a thread that cannot take the filter is reported by thread, not as a stale errno).
+Five calls are allowed in part (the arguments decide): `socket` and `socketpair` make `AF_UNIX`,
+`AF_INET` and `AF_INET6` only (no netlink, packet or vsock socket; `socketpair` `AF_UNIX`
+alone), `clone` is refused
+when its flags hold any `CLONE_NEW*` bit (so no namespace is made, though `unshare` and `setns`
+are left out), `clone3` answers `ENOSYS` (its flags are behind a pointer a filter cannot read, and
+the C libraries fall back to `clone`), and `ioctl` and `prctl` pass only the requests and options
+the serving part makes (non-blocking, close-on-exec, bytes waiting, `TCGETS` and `TIOCGWINSZ`; a thread's name,
+`no_new_privs` and dumpable as read or set): not `TIOCSTI`, `TIOCLINUX`, a terminal's settings,
+`PR_SET_MM` or `PR_CAP_AMBIENT`. A request the part meets that is not in the list is refused with
+`EPERM`: the list is read off the code and the VM run, and widened by a line when a run shows one
+(`msync`, `fadvise64`, `signalfd4`, `rt_sigtimedwait`, `epoll_pwait2` and `getcpu` are in it because a
+real serving part, a tokio server over a store file, makes them; `execve` is not, and `fork` and
+`vfork` are on x86_64 (aarch64 has neither syscall), as the allow-list this one is made from has them: a child keeps the filter, the
+empty capability sets and the mount namespace, and it can run no program, so it is no more than a
+thread that is a process).
+`Plan::filter` off leaves the filter out and nothing else (the filter is the
+step most likely to meet a call the list lacks); it is `--no-filter` on the probe, and no kithd
+flag until the serving part is a process. `kithd confine-probe DIR` does the same steps on
+itself and reports its own `/proc` status and mountinfo and what it tried and was refused (setuid,
+a capability, the node's disk, a mount, a process of another user in `/proc`, a call outside the
+filter, a namespace made by `clone` of each kind (each with `CLONE_NEWUSER`, which an unprivileged
+process may make: the `--no-filter` run shows they are made without the filter), `clone3`, `TIOCSTI`,
+a netlink socket, a directory held open when it confines), and `sh ci/vm.sh --test
+privilege` holds the node to it, then kills kithd under a pod.
+
+**Not done, said here** (the first is the reason `--split` stays off): confinement is per thread
+(capabilities, the bounding set, the mount namespace, `no_new_privs`) or per process (ids, the
+filter with `TSYNC`), so it cannot be applied to the serving part while the root part is a thread of
+the same process: it would confine both. The serving part has to be a process of its own, the root
+part the one that keeps the runtime, the `Book` and the units' handles (the controller's `Handle`s
+and `Direct::units` are in process today). Until then the tied lives are the thread model's: the
+root part's thread ends, kithd ends. The families that still need what the filter and the dropped
+capabilities take away (the BPF service table, OS update, encrypted state, share and loop mounts,
+people peers) are not moved.
 
 ## The requests
 
@@ -268,7 +334,7 @@ what it is, never for who asked.
 | People: remove | `PeopleGone` → the device and the table removed | only the names kithd makes (`kwg0`, `kith-people`); what an earlier start left is taken away the same way when `--people` is not given |
 | Pods | `PodNode` (once), `Pod(number)`, `PodGone(number)`, `PodSockets(number, count)` → up to 16 sockets made inside the pod's namespace | the number in range and made by this root part; count at most 16; at most 32 unused sockets a pod and a time after which unused ones are closed |
 | Services | `ServiceTable(entries)` | the root part builds the BPF program itself; every entry inside the cluster's Service range, sent to this node only |
-| Images | `Unpack(image digest, manifest text, layers as file handles)`, `Drop(image digest, before)` | the root part checks the manifest is the image digest (sha256 of its bytes), that the files are exactly the manifest's layers in order, that no file is larger than the size the manifest gives it, and hashes each layer itself as it reads it (under the decompression, and the rest of the file after the tar's end), refusing one that is not the digest the manifest names and publishing nothing (done in process: `root_part::Request::Unpack`, the pulling code still fetching and choosing the digest); the same containment as `unpack_layer` today (nothing outside the image's root, what it refuses today refused). The store is the node's own, `<state>/runtime` from the Book and canonical, never a path the asker names; the image's path is derived from its digest. A Drop refuses an image a container's bundle names whatever `before` says, and a `before` that is no time. This is integrity, not authority: the asker picks the image; a manifest over the request's 256 KiB cannot be unpacked this way |
+| Images | `Unpack(image digest, manifest text, layers as file handles)`, `Drop(image digest, before)`, `Packages(reference)` → the package list of an unpacked image | the root part checks the manifest is the image digest (sha256 of its bytes), that the files are exactly the manifest's layers in order, that no file is larger than the size the manifest gives it, and hashes each layer itself as it reads it (under the decompression, and the rest of the file after the tar's end), refusing one that is not the digest the manifest names and publishing nothing (done in process: `root_part::Request::Unpack`, the pulling code still fetching and choosing the digest); the same containment as `unpack_layer` today (nothing outside the image's root, what it refuses today refused). The store is the node's own, `<state>/runtime` from the Book and canonical, never a path the asker names; the image's path is derived from its digest. A Drop refuses an image a container's bundle names whatever `before` says, and a `before` that is no time. This is integrity, not authority: the asker picks the image; a manifest over the request's 256 KiB cannot be unpacked this way. `Packages` (`kith image scan`) is read-only: the root part resolves the reference to an image it already has unpacked (the same store, never pulling), opens only `etc/os-release` (or `usr/lib/os-release`), `var/lib/dpkg/status` and `lib/apk/db/installed` beneath that image's root, follows a link in it as the image would (its root is `/`, `..` stops there, at most 40 links), opens only a regular file, without waiting on a pipe and without following a link at the last step, reads at most 16 MiB of a list, and answers with names and versions that pass a strict character check, at most about 200 KB of them (the reply's own cap). What the image's own files say is data to it, never a path; the request to OSV is made by the serving part, which holds no more than it did |
 | Units | `Create(unit)`, `Start(id)`, `Kill(id)`, `Delete(id)`, `Tune(id, limits)`, `Plug`/`Unplug(id, device)`, `Exec(id, argv, tty)` → handles, `Usage` → sizes of all units | the image by digest (one it unpacked), mounts by Volume name and sub-path or as file contents, devices by inventory name, the pod by number, the cgroup and log files derived from the id. A VM's disks, kernel, initrd and firmware by Volume name and a path beneath it, or a name in a fixed list in the signed root; its program from that list; its arguments built here from typed fields. Each thing of the list in "What the split does not change" only where the node's own policy allows it, a path on the node for a VM among them |
 | Volumes | `Volume(name, size, key?)`, `VolumeGone(name)`, `Open(volume, path, how, owner)` → a file, `Restore(volume, archive)`, `Share`, `Unshare`, `Remote(volume, node)` | the name's form; every path beneath the volume's root; an owner that is not 0 unless policy allows. Built in process (`root_part::Request`): `Volume(volume)` (what mounts, backs up, replicates from or downloads a Volume: the directory, made if it is not there), `Open(volume)` (what writes into one: an upload, a replica's copy), `Restore(volume)` (a backup restored into one) and `VolumeGone(namespace, name)`; each answers with the directory, derived by `volumes::host_dir_under` from the state directory the Book has and the Volume's `spec.path`, never a path the asker gives. The namespace and the name are in the store's own form (lowercase letters, digits, `-` and `.`, at most 63, a letter or digit at both ends) before any path is made from them; the path has no empty part, `.`, `..` or NUL (for a directory of the node's own too, which is an absolute path and only where policy has `hostPaths`), and a link met on the way is refused. Which of these are opened beneath, and which still name a path, is the paragraph below the table. The files an `Open` or a `Restore` makes take the owner the Volume's directory has (the request has no owner of its own: a caller's owner stays in the serving part, as an unpack's does). `VolumeGone` removes `<state>/volumes/<namespace>/<name>` and nothing else, and never a directory of the node's own. **Not built yet**: `Volume(name, size, key?)` (the encrypted file's make, `encrypted.rs`), `Share`, `Unshare` and `Remote`, which stay as they are |
 | Node | `Update(artifact)`, `Reboot(how)`, `Lock(what the NodeKey says)` → what to write in its status, `Run(via, argv)` | `Update`: the keys kept after a handover (`os-release-keys`) and the floor no release goes below (`os-release-floor`) are files of the state directory today, read before the signed root's own keys (`update.rs`); both move to the root part's side, where the serving part cannot write them, and a handover is taken only signed by a key already held. `Lock`: the whole loop that keeps the lock record (`crypt.rs`, `keep`) runs in the root part, so the state's key and the record's secret never cross; what it is sent is the NodeKey's fields, and a wipe or a new duress key from them is taken only where policy allows (`wipe`). `Run` only where policy allows: built in process (`root_part::Request::Run`, asked by `POST /v1/run` before it starts the program): refused where `run` is off, with no program, no argument list, an argument with a NUL, more than 1024 arguments or more than 64 KiB of them; the serving part still starts the program, as it holds the connection it is joined to. **Not built yet**: `Update`, `Reboot` and `Lock`, which wait on the key and floor files moving (T-0811), pid 1's keeper and the keep loop of `crypt.rs` |

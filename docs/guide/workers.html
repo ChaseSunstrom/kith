@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Test workers on every machine: kith</title>
+<meta name="description" content="A test runner on one machine can hand its work to the other machines of the house: a worker on every node of a kith cluster that takes only the CPU that node leaves, and kith exec to put a tree in...">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='10 4 44 56'%3E%3Cg stroke='%238a8f9c' stroke-width='4' stroke-linecap='round'%3E%3Cpath d='M22 14V50M24 36 42 20M26 38 42 50'/%3E%3C/g%3E%3Ccircle cx='24' cy='37' r='6.5' fill='%235b8cff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../site.css">
+<link rel="stylesheet" href="../docs.css">
+<script src="../docs.js" defer></script>
+</head>
+<body>
+<!-- Made by ci/site_docs.py from docs/guide/workers.md: change the markdown, then run it again. -->
+<header class="bar">
+  <a class="brand" href="../index.html" aria-label="kith: the front page">
+    <svg class="mark" viewBox="12 6 40 52" aria-hidden="true"><line x1="22" y1="14" x2="22" y2="50"/><line x1="24" y1="36" x2="42" y2="20"/><line x1="26" y1="38" x2="42" y2="50"/><circle cx="22" cy="14" r="4"/><circle cx="22" cy="50" r="4"/><circle cx="43" cy="19" r="4.5"/><circle cx="43" cy="50" r="4.5"/><circle class="ring" cx="24" cy="37" r="5.5"/><circle class="hub" cx="24" cy="37" r="5.5"/></svg>
+    <b>kith</b>
+  </a>
+  <nav aria-label="Sections">
+    <a href="../guide/index.html">Guide</a>
+    <a href="../install.html">Install</a>
+    <a class="more" href="../guide/index.html#decisions">Decisions</a>
+    <a class="more" href="../index.html#numbers">Numbers</a>
+  </nav>
+  <a class="button quiet" href="https://github.com/ChaseSunstrom/kith">GitHub</a>
+</header>
+<div class="doc">
+<aside class="side">
+  <form class="find" role="search" hidden>
+    <label for="q">Search the headings</label>
+    <input id="q" type="search" placeholder="Search the headings" autocomplete="off" spellcheck="false">
+  </form>
+  <ol class="found" aria-live="polite" hidden></ol>
+  <details class="rail" open>
+    <summary>The guide</summary>
+    <nav aria-label="The guide's pages"><ol class="stops"><li><a href="index.html">All the pages</a></li><li><a href="os.html">kith OS</a></li><li><a href="cluster.html">A cluster</a></li><li><a href="workloads.html">What kithd does today</a></li><li><a href="storage.html">Storage</a></li><li><a href="hardware.html">Hardware</a></li><li><a href="packages.html">Packages and Sources</a></li><li><a href="access.html">Access</a></li><li><a href="api.html">Resources and the language</a></li><li><a href="kubernetes.html">Coming from Kubernetes, Helm, Proxmox or compose</a></li><li><a href="ui.html">Web UI</a></li><li><a href="development.html">Working on kith</a></li><li><a href="numbers.html">How the numbers beside k3s were taken</a></li><li class=here><a href="workers.html" aria-current="page">Test workers on every machine</a><ol class="inner"><li class="h2"><a href="#machines-that-are-not-kith-os">Machines that are not kith OS</a></li><li class="h2"><a href="#machines-on-networks-that-cannot-open-connections-back">Machines on networks that cannot open connections back</a></li></ol></li></ol><p class="rail-group">Decisions and reviews</p><ol class="stops"><li><a href="../adr-encrypt-in-place.html">Encrypting a node's state in place: the journal and the order of writes</a></li><li><a href="../adr-fido2.html">A FIDO2 key as a way into a node's state</a></li><li><a href="../adr-keyless.html">image signatures made without a kept key (T-0463)</a></li><li><a href="../adr-people.html">People's devices into the home network: peers, levels and where a level holds</a></li><li><a href="../adr-privilege.html">kithd in two parts: what reads the network holds no root</a></li><li><a href="../adr-second-disk.html">A second disk for a node's data, under the state's key</a></li><li><a href="../adr-taken-node.html">A taken control node is not the cluster taken</a></li><li><a href="../adr-unlock.html">The ways into a node's encrypted state, and what each leaves open</a></li><li><a href="../adr-workers.html">A worker keeps no Secret that nothing placed on it names</a></li><li><a href="../security-review-2.html">Security review 2</a></li></ol></nav>
+  </details>
+</aside>
+<div class="page" role="main">
+<article>
+<h1 id="test-workers-on-every-machine">Test workers on every machine</h1>
+<p>A test runner on one machine can hand its work to the other machines of the house: a worker on every node of a kith cluster that takes only the CPU that node leaves, and <code>kith exec</code> to put a tree in and run a command there, from any machine that reaches a node (<code>--server NODE:7443</code>, or a <a href="access.html#contexts-a-name-for-a-cluster">context</a>). <a href="https://github.com/ChaseSunstrom/kith/blob/main/examples/sampo-worker.yaml">examples/sampo-worker.yaml</a> is the worker: a NodeWorkload, so one copy on each node, and one on a node that joins later.</p>
+<p>The sending machine needs the <code>kith</code> that speaks TLS (<a href="access.html#use-kith-from-a-laptop">Use kith from a laptop</a>); the default build says <code>built without the remote feature</code> to <code>--server</code>:</p>
+<pre><code class="language-sh">cargo build --release -p kith-cli --features remote &amp;&amp; install target/release/kith ~/.local/bin/kith
+K="kith --server NODE:7443 --identity DIR"     # DIR: the identity's ca.crt, NAME.crt, NAME.key
+$K exec sampo-worker-n0 -- python3 -c 'import sys; print(sys.version)'
+rsync -a --delete -e "$K exec" tree/ sampo-worker-n0:/work/ID/
+</code></pre>
+<p>A <a href="access.html#contexts-a-name-for-a-cluster">context</a> saves the two flags. The lines below are as a node runs them; elsewhere <code>$K</code> goes where they say <code>kith</code>:</p>
+<pre><code class="language-sh">kith apply -f examples/sampo-worker.yaml
+kith get nodeworkload/sampo-worker -o yaml        # status.nodes: which copy runs on which node
+rsync -a --delete -e 'kith exec' tree/ sampo-worker-n1:/work/   # the tree in (only what changed)
+kith exec sampo-worker-n1 -- sh -c 'cd /work &amp;&amp; python3 -m pytest -q tests/a'
+</code></pre>
+<ul><li><strong><code>kith exec POD COMMAND…</code></strong> runs the command in a running container, on whichever node runs it: kith's input goes to it, its output and error output come back apart, and its exit code is kith's. With a terminal at both ends it gets one. <code>-c</code> names a container, <code>-n</code> a namespace. A pod is <code>NAME-N</code> for replica N of a Workload and <code>NAME-nN</code> for copy N of a NodeWorkload. It takes the <code>exec</code> right on what runs it (on a NodeWorkload, also on <code>Node</code>: its containers run as the node's users); a NodeWorkload's <code>exec</code> unit is a process of the host, which it does not enter.</li><li><strong>Many at once.</strong> A caller has 32 exec sessions open at a node (64 in all), counted at the node it reached and again at the node that runs the pod; one more is refused (<code>429</code>, "end one first"), not queued. A node takes 8 TLS handshakes at a time from one address and hangs up on the rest, which <code>kith</code> tries again for up to its <code>--timeout</code> (30 s). A copy has its node's cores up to <code>resources.cpu</code>, so more commands in it at once than that only wait on each other. A command starts with 1024 open files and may raise that to the node's limit itself: <code>sh -c 'ulimit -n "$(ulimit -Hn)"; …'</code>.</li><li><strong>A tree in.</strong> rsync runs its far end through <code>-e 'kith exec'</code>, so a second copy sends only what changed. <code>tar c . | kith exec POD -- tar x -C /work</code> works too, and needs only tar; a Volume of a node's (<code>kith volume put</code>) is the way for a tree several units share. Nothing removes old trees from <code>/work</code>: the client does, or <code>resources.storage</code> bounds the copy.</li><li><strong>Its Python</strong> is the image's tag: name the exact version of the machine that sends the work (<code>python3 --version</code> there), so a test sees the same interpreter on every node.</li><li><strong>git and rsync</strong> are unpacked from Debian's packages into a scratch of the copy's when it first starts (about 100 MB, once: the scratch outlives a restarted container), and <code>PATH</code>, <code>LD_LIBRARY_PATH</code> and <code>GIT_EXEC_PATH</code> point there. That needs no root it can write: a container's root is read-only, and so is a pod's where a kithd that is not root runs on a kernel that refuses an overlay in a user namespace (linux-hardened does). <code>/work</code> is a scratch too.</li><li><strong>Out of the way.</strong> <code>priority: idle</code> gives each copy <code>cpu.idle</code>, the lowest <code>io.weight</code> and a <code>memory.high</code> at its <code>resources.memory</code> (<a href="workloads.html#idle-work">idle work</a>), so the node's own programs come first; <code>resources.cpu</code> is a hard <code>cpu.max</code> on top, on every node alike.</li></ul>
+<h3 id="machines-that-are-not-kith-os">Machines that are not kith OS <a class="anchor" href="#machines-that-are-not-kith-os" aria-label="Link to this section">#</a></h3>
+<p>kithd runs as a user's systemd service on a distribution that has one (README, "First run"), with the user's own cgroup given to it (<a href="https://github.com/ChaseSunstrom/kith/blob/main/dist/kithd.service">dist/kithd.service</a>):</p>
+<ul><li><p><strong>systemd before 254</strong> (Debian 12 has 252) has no <code>DelegateSubgroup</code>: drop that line, and start kithd through a script that moves itself into a child of the unit's cgroup first, so its containers go beside it inside the unit.</p><pre><code class="language-sh">#!/bin/sh
+g=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+mkdir -p "$g/supervisor" &amp;&amp; echo $$ &gt; "$g/supervisor/cgroup.procs"
+exec "$HOME/.local/bin/kithd" "$@"
+</code></pre></li><li><p><strong>The io weight</strong> needs the <code>io</code> controller in the user's cgroup, and systemd gives a user's manager <code>cpu memory pids</code> only. As root, once: a file <code>/etc/systemd/system/user@.service.d/delegate.conf</code> that says <code>[Service]</code> and <code>Delegate=cpu cpuset io memory pids</code>, then <code>systemctl daemon-reload</code>.</p></li><li><p><strong>Linger</strong> keeps the service up with nobody logged in: <code>loginctl enable-linger USER</code> (as root).</p></li><li><p><strong>An LXC container</strong> (Proxmox's too) needs cgroup v2 with its controllers handed in and user namespaces, which an unprivileged container with <code>nesting=1</code> has (one that runs Docker has them already). Nothing else: a rootless kithd's containers make no device, mount nothing of the host's, and share the container's network.</p></li><li><p><strong>Ports.</strong> A node listens on 7443 for the others (<code>--listen 0.0.0.0:7443</code>; the first node also <code>--advertise ADDRESS:7443</code>). The node's registry takes 127.0.0.1:5000: where something has that port already, <code>--registry-port</code> says another, or 0 for none.</p></li></ul>
+<h3 id="machines-on-networks-that-cannot-open-connections-back">Machines on networks that cannot open connections back <a class="anchor" href="#machines-on-networks-that-cannot-open-connections-back" aria-label="Link to this section">#</a></h3>
+<p>A node is reached at the address its join came from, on the port it serves; the first node at its <code>--advertise</code>. Where a firewall lets one machine open connections to the others but not the other way (a server network beside a desk's), make that machine the first node and give every node <code>127.0.0.1</code> on a port of its own, carried by ssh connections that machine opens:</p>
+<div class="table"><table><thead><tr><th>Node</th><th>Serves on</th><th>Starts with</th></tr></thead><tbody><tr><td>desk (first)</td><td>7444</td><td><code>--listen 0.0.0.0:7444 --advertise 127.0.0.1:7444</code></td></tr><tr><td>a</td><td>7443</td><td><code>--listen 0.0.0.0:7443 --join 127.0.0.1:7444 --token …</code></td></tr><tr><td>b</td><td>7445</td><td><code>--listen 0.0.0.0:7445 --join 127.0.0.1:7444 --token …</code></td></tr></tbody></table></div>
+<pre><code class="language-sh"># on desk, one each, kept up (a systemd user service with Restart=always):
+ssh -N -R 127.0.0.1:7444:127.0.0.1:7444 -L 127.0.0.1:7443:127.0.0.1:7443 -R 127.0.0.1:7445:B:7445 A
+ssh -N -R 127.0.0.1:7444:127.0.0.1:7444 -L 127.0.0.1:7445:127.0.0.1:7445 -R 127.0.0.1:7443:A:7443 B
+</code></pre>
+<p>Each machine then reaches every node at <code>127.0.0.1:PORT</code>: its own directly, the others through desk. The nodes still prove membership to each other with the cluster's certificates; ssh only carries the bytes. <code>kith get node</code> says <code>ready at 127.0.0.1:PORT</code> for each.</p>
+</article>
+<footer class="tail"><nav aria-label="Previous and next pages"><a class="prev" rel="prev" href="numbers.html"><span>Previous</span>How the numbers beside k3s were taken</a><a class="next" rel="next" href="../adr-encrypt-in-place.html"><span>Next</span>Encrypting a node's state in place: the journal and the order of writes</a></nav><p class="fine">This page is <a href="https://github.com/ChaseSunstrom/kith/blob/main/docs/guide/workers.md">docs/guide/workers.md</a>.</p></footer>
+</div>
+</div>
+</body>
+</html>
