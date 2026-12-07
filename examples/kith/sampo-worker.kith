@@ -36,7 +36,8 @@ NodeWorkload {
                     { scratch: "work", path: "/work" },
                 ],
                 readiness: { exec: ["sh", "-c", "command -v rsync && command -v git"] },
-                resources: { cpu: "3", memory: "4Gi" },
+                // A cap: a node with fewer cores lends them all, idle (see examples/sampo-worker.yaml).
+                resources: { cpu: "14", memory: "6Gi" },
             }],
         },
     },

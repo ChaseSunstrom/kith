@@ -288,13 +288,21 @@ fn dial(server: &str, identity: &Path, patience: Option<Duration>) -> io::Result
     let config = client_config(identity)?;
     let name = rustls::pki_types::ServerName::try_from("kith").map_err(io::Error::other)?;
     let handshake = patience.unwrap_or(Duration::from_secs(30));
-    let mut tcp = connect_to(server, handshake)?;
-    tcp.set_read_timeout(Some(handshake))?;
-    tcp.set_write_timeout(Some(handshake))?;
-    let mut conn = rustls::ClientConnection::new(config, name).map_err(io::Error::other)?;
-    while conn.is_handshaking() {
-        conn.complete_io(&mut tcp)?;
-    }
+    // Every try within the one handshake's time, not each a whole one of its own.
+    let deadline = Instant::now() + handshake;
+    let (tcp, conn) = again(handshake, || {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(10));
+        let mut tcp = connect_to(server, left)?;
+        tcp.set_read_timeout(Some(left))?;
+        tcp.set_write_timeout(Some(left))?;
+        let mut conn = rustls::ClientConnection::new(config.clone(), name.clone()).map_err(io::Error::other)?;
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp)?;
+        }
+        Ok((tcp, conn))
+    })?;
     let closer = tcp.try_clone()?;
     // Not waited on: an operation takes what the socket has, and Node::step naps between tries.
     tcp.set_nonblocking(true)?;
@@ -307,6 +315,39 @@ fn dial(server: &str, identity: &Path, patience: Option<Duration>) -> io::Result
         link: Mutex::new(link),
         closer,
     })))
+}
+
+/// `once` (a handshake), again after a nap while the node hangs up on it before TLS is up and
+/// `within` has time left. A node hangs up on the handshakes past one address's share (kithd's
+/// `GUESTS_EACH`, 8), so a burst of commands from one machine (a test runner's execs) gets in
+/// a moment later instead of failing. A refusal of the identity is TLS's, said at once.
+#[cfg(feature = "remote")]
+fn again<T>(within: Duration, mut once: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let start = Instant::now();
+    let mut nap = Duration::from_millis(20);
+    loop {
+        match once() {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ConnectionReset | ConnectionAborted | UnexpectedEof | BrokenPipe
+                ) =>
+            {
+                // Apart, so a burst does not come back all at once (the clock's nanoseconds).
+                let apart = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |t| t.subsec_nanos());
+                let nap_now = nap + nap.mul_f64(f64::from(apart) / 1e9);
+                if start.elapsed() + nap_now >= within {
+                    return Err(e);
+                }
+                std::thread::sleep(nap_now);
+                nap = (nap * 2).min(Duration::from_secs(1));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// The client's TLS settings for `identity`, built once and then reused by every connection to it
@@ -389,4 +430,43 @@ fn identity_files(
         .map_err(io::Error::other)?;
     let key = PrivateKeyDer::from_pem_file(key).map_err(io::Error::other)?;
     Ok((roots, chain, key))
+}
+
+#[cfg(all(test, feature = "remote"))]
+mod tests {
+    use super::*;
+
+    /// A node hangs up on the handshakes past its share from one address (a burst of execs);
+    /// those are tried again, and a TLS refusal is not.
+    #[test]
+    fn a_handshake_the_node_hung_up_on_is_tried_again() {
+        let mut tries = 0;
+        let done = again(Duration::from_secs(5), || {
+            tries += 1;
+            match tries {
+                1 => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+                2 => Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                _ => Ok(tries),
+            }
+        });
+        assert_eq!(done.unwrap(), 3);
+
+        let mut tries = 0;
+        let refused = again(Duration::from_secs(5), || {
+            tries += 1;
+            Err::<(), _>(io::Error::new(io::ErrorKind::InvalidData, "bad certificate"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(tries, 1, "a refusal is said at once");
+
+        let start = Instant::now();
+        let gone = again(Duration::from_millis(300), || {
+            Err::<(), _>(io::Error::from(io::ErrorKind::ConnectionReset))
+        });
+        assert!(gone.is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the tries end with the patience"
+        );
+    }
 }

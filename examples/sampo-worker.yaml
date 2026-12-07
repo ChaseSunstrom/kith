@@ -50,6 +50,10 @@ spec:
           - { scratch: work, path: /work }    # where a tree is put
         readiness:
           exec: [sh, -c, "command -v rsync && command -v git"]
+        # One template for every node: `cpu` is a cap (cpu.max), and a node with fewer cores
+        # than it lends them all, while cpu.idle still puts the node's own work first. Size
+        # `memory` for the smallest node (memory.high, reclaimed first): a test runner's slots
+        # on a copy follow its node's cores less one or two, and their memory fits in this.
         resources:
-          cpu: "3"               # a hard cap on each node: the node's own work keeps the rest
-          memory: 4Gi
+          cpu: "14"
+          memory: 6Gi

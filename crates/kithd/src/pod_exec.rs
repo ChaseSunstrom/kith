@@ -73,9 +73,11 @@ const WINDOW: (u16, u16) = (24, 80);
 const COMMAND_MAX: usize = 32 << 10;
 
 /// The most exec sessions open on this node at once, and the most one caller holds: each is a
-/// process, three pipes and a task, so a loop of `kubectl exec` is refused, not queued.
+/// process, three pipes and a task, so a loop of `kubectl exec` is refused, not queued. A test
+/// runner holds one per test slot on every worker it reaches through this node, and a tree's
+/// stream in beside them (24 slots on three nodes, T-1602): half the node's.
 const SESSIONS_MAX: usize = 64;
-const PER_CALLER: usize = 8;
+const PER_CALLER: usize = SESSIONS_MAX / 2;
 
 /// The sessions open now, by the caller that asked. (ponytail: one per process, as a node has one kithd.)
 static OPEN: std::sync::Mutex<BTreeMap<String, usize>> = std::sync::Mutex::new(BTreeMap::new());
@@ -831,6 +833,9 @@ mod tests {
     /// named 429, and a place given back is free for the next.
     #[test]
     fn sessions_are_capped_per_caller_and_per_node_and_given_back() {
+        // A test runner's sessions on three workers and a tree's stream in beside them (T-1602).
+        let runner: Vec<Slot> = (0..21).map(|_| take("cap-runner").unwrap()).collect();
+        drop(runner);
         let mut held: Vec<Slot> = (0..PER_CALLER).map(|_| take("cap-alice").unwrap()).collect();
         let refused = take("cap-alice").err().expect("a ninth session of one caller");
         assert_eq!((refused.code, refused.reason), (429, "TooManyRequests"));

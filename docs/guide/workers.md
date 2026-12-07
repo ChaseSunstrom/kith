@@ -33,6 +33,13 @@ kith exec sampo-worker-n1 -- sh -c 'cd /work && python3 -m pytest -q tests/a'
   pod is `NAME-N` for replica N of a Workload and `NAME-nN` for copy N of a NodeWorkload. It takes
   the `exec` right on what runs it (on a NodeWorkload, also on `Node`: its containers run as the
   node's users); a NodeWorkload's `exec` unit is a process of the host, which it does not enter.
+- **Many at once.** A caller has 32 exec sessions open at a node (64 in all), counted at the
+  node it reached and again at the node that runs the pod; one more is refused (`429`, "end one
+  first"), not queued. A node takes 8 TLS handshakes at a time from one address and hangs up on
+  the rest, which `kith` tries again for up to its `--timeout` (30 s). A copy has its node's cores up to
+  `resources.cpu`, so more commands in it at once than that only wait on each other. A command
+  starts with 1024 open files and may raise that to the node's limit itself:
+  `sh -c 'ulimit -n "$(ulimit -Hn)"; …'`.
 - **A tree in.** rsync runs its far end through `-e 'kith exec'`, so a second copy sends only
   what changed. `tar c . | kith exec POD -- tar x -C /work` works too, and needs only tar; a
   Volume of a node's (`kith volume put`) is the way for a tree several units share. Nothing
