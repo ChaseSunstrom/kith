@@ -737,10 +737,6 @@ pub fn mount_state(device: &std::path::Path) {
 pub struct Boot {
     name: String,
     asking: Vec<kith_mesh::Card>,
-    /// The link indexes there at boot, the first card (with a command line's address) too.
-    seen: Vec<u32>,
-    /// The card a command line's address was given to, to give it again if it comes back.
-    fixed: Option<Fixed>,
     dns: Option<IpAddr>,
     slot: Option<char>,
     /// kithd's arguments from the node's config partition: ahead of the command line's.
@@ -768,20 +764,20 @@ impl Boot {
     /// Ask for as long as kithd runs (it serves meanwhile). Call inside the runtime.
     pub fn network(self) {
         power_button();
-        let mut asking = std::collections::HashMap::new();
+        heartbeat();
         for card in self.asking {
-            let index = card.index;
-            waiting().push(index);
-            let keep = crate::dhcp::keep(
-                card,
-                self.name.clone(),
-                got(self.dns, false, index),
-                || true,
-                |_| Ok(()),
-            );
-            asking.insert(index, tokio::spawn(keep).abort_handle());
+            // (A name server on the command line is one the network's own may not replace.)
+            let told = self.dns;
+            let got = move |lease: &crate::dhcp::Lease| {
+                let _ = ADDRESS.set(lease.address);
+                crate::clock::learn(&lease.ntp, lease.router);
+                match told {
+                    Some(server) => resolvers(&[server]),
+                    None => resolvers(&lease.dns.iter().copied().map(IpAddr::from).collect::<Vec<_>>()),
+                }
+            };
+            tokio::spawn(crate::dhcp::keep(card, self.name.clone(), got));
         }
-        tokio::spawn(rescan(asking, self.seen, self.fixed, self.name.clone(), self.dns));
         let Some(slot) = self.slot else { return };
         crate::os::ON_SLOT.store(true, std::sync::atomic::Ordering::Relaxed);
         // ponytail: good means kithd started, has its state to use, and is still running a
@@ -800,318 +796,19 @@ impl Boot {
     }
 }
 
-/// What the node has been given by a network or its command line: a way out (default
-/// route), name servers, time servers.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Has {
-    way: bool,
-    dns: bool,
-    ntp: bool,
-}
-
-/// What each card (by link index) gave the node: what the node has is what the cards that
-/// are there gave, so a card unplugged takes its part with it.
-#[derive(Default)]
-struct Held(Vec<(u32, Has)>);
-
-impl Held {
-    /// What the node has.
-    fn all(&self) -> Has {
-        self.0.iter().fold(Has::default(), |all, (_, has)| Has {
-            way: all.way || has.way,
-            dns: all.dns || has.dns,
-            ntp: all.ntp || has.ntp,
-        })
-    }
-
-    /// The card `index` gave `more` as well.
-    fn add(&mut self, index: u32, more: Has) {
-        match self.0.iter_mut().find(|(card, _)| *card == index) {
-            Some((_, has)) => {
-                has.way |= more.way;
-                has.dns |= more.dns;
-                has.ntp |= more.ntp;
-            }
-            None => self.0.push((index, more)),
-        }
-    }
-
-    /// The card `index` is gone, and what it gave.
-    fn forget(&mut self, index: u32) {
-        self.0.retain(|(card, _)| *card != index);
-    }
-}
-
-static HAS: std::sync::Mutex<Held> = std::sync::Mutex::new(Held(Vec::new()));
-
-fn held() -> std::sync::MutexGuard<'static, Held> {
-    HAS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// What a lease may set. Any, from the cards of the boot; from a card that came after it
-/// (a rogue USB card on a wire is one), only what the node has none of: its address and
-/// the on-link route are the card's own, the default route, the name servers and the time
-/// servers are the node's.
-fn may(late: bool, has: Has) -> Has {
-    Has {
-        way: !late || !has.way,
-        dns: !late || !has.dns,
-        ntp: !late || !has.ntp,
-    }
-}
-
-/// What the node has once a lease set what it `may` of what the lease `gave`.
-fn took(has: Has, may: Has, gave: Has) -> Has {
-    Has {
-        way: has.way || (may.way && gave.way),
-        dns: has.dns || (may.dns && gave.dns),
-        ntp: has.ntp || (may.ntp && gave.ntp),
-    }
-}
-
-/// What a lease changes on this node. (A name server on the command line is one the
-/// network's own may not replace.) A card that came `late` changes only what [`may`] allows.
-/// `index` is the card's: what it gave is kept under it, for when it is unplugged.
-fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Lease) + Send + 'static {
-    move |lease| {
-        if !late {
-            waiting().retain(|card| *card != index);
-        }
-        if sets_address(late, ADDRESS.get().is_some(), !waiting().is_empty()) {
-            let _ = ADDRESS.set(lease.address);
-        }
-        let servers: Vec<IpAddr> = match told {
-            Some(server) => vec![server],
-            None => lease.dns.iter().copied().map(IpAddr::from).collect(),
-        };
-        let gave = Has {
-            way: lease.router.is_some(),
-            dns: !servers.is_empty(),
-            ntp: !lease.ntp.is_empty() || lease.router.is_some(),
-        };
-        let mut held = held();
-        let has = held.all();
-        let may = may(late, has);
-        if may.ntp {
-            crate::clock::learn(&lease.ntp, lease.router.filter(|_| may.way));
-        }
-        if may.dns && (gave.dns || !late) {
-            eprintln!("kithd: init: name servers from the lease: {servers:?}");
-            resolvers(&servers);
-        }
-        held.add(index, took(Has::default(), may, gave));
-    }
-}
-
-/// The cards of the boot that ask by DHCP and have no lease yet (or are gone).
-static WAITING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-
-fn waiting() -> std::sync::MutexGuard<'static, Vec<u32>> {
-    WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Whether a lease sets the address the node tells the cluster it has ([`ADDRESS`], once):
-/// any card of the boot does, a card that came after it only when none has yet and no card
-/// of the boot is still asking (its lease, a moment later, is the node's address, not a
-/// rogue card's).
-fn sets_address(late: bool, set: bool, boot_asking: bool) -> bool {
-    !late || (!set && !boot_asking)
-}
-
-/// What the card that the command line gave an address supplies: its gateway is the way out
-/// (and a time server), and `--dns` the name servers.
-fn fixed_gave(gateway: Option<Ipv4Addr>, dns: bool) -> Has {
-    Has {
-        way: gateway.is_some(),
-        dns,
-        ntp: gateway.is_some(),
-    }
-}
-
-/// May a lease of a card that came after the boot set the default route?
-fn way_for_late() -> bool {
-    may(true, held().all()).way
-}
-
-/// A reason to refuse a lease of `address`/`bits` for the late card `own`, or none: the
-/// kernel gives a card a route to its whole network, so a rogue server's `1.2.3.4/1` would
-/// send half of IPv4 out of the card, and a `/25` of the node's own network, the node's
-/// peers. A late card's network is one in a private block (whole), and no other card's
-/// route (`routes`: link, network, prefix length) covers or is covered by it.
-fn refuse(address: Ipv4Addr, bits: u8, routes: &[(u32, Ipv4Addr, u8)], own: u32) -> Option<&'static str> {
-    let mask = |bits: u8| u32::MAX.checked_shl(32 - u32::from(bits.min(32))).unwrap_or(0);
-    let private = [
-        (Ipv4Addr::new(10, 0, 0, 0), 8),
-        (Ipv4Addr::new(172, 16, 0, 0), 12),
-        (Ipv4Addr::new(192, 168, 0, 0), 16),
-        (Ipv4Addr::new(100, 64, 0, 0), 10),
-        (Ipv4Addr::new(169, 254, 0, 0), 16),
-    ];
-    let inside = |(block, block_bits): &(Ipv4Addr, u8)| {
-        bits >= *block_bits && u32::from(address) & mask(*block_bits) == u32::from(*block)
-    };
-    if !private.iter().any(inside) {
-        return Some("its network is not one of a private block, or is wider than the block");
-    }
-    let overlaps = |(link, network, network_bits): &(u32, Ipv4Addr, u8)| {
-        let both = mask(bits.min(*network_bits));
-        *link != own && u32::from(address) & both == u32::from(*network) & both
-    };
-    routes
-        .iter()
-        .any(overlaps)
-        .then_some("its network overlaps a route the node has")
-}
-
-/// What a late card's lease must pass before it is taken ([`refuse`]).
-fn admit_late(index: u32) -> impl Fn(&crate::dhcp::Lease) -> std::io::Result<()> {
-    move |lease| {
-        let routes = kith_mesh::routes4()?;
-        match refuse(lease.address, lease.bits, &routes, index) {
-            Some(why) => Err(std::io::Error::other(format!(
-                "lease {}/{} refused: {why}",
-                lease.address, lease.bits
-            ))),
-            None => Ok(()),
-        }
-    }
-}
-
-/// The command line's address, and the card it was given to.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Fixed {
-    mac: [u8; 6],
-    ip: (Ipv4Addr, u8, Option<Ipv4Addr>),
-}
-
-/// The address a card that came late is to have from the command line, not from a network:
-/// the card that was given it, plugged in again (it has the same MAC, and no other card
-/// of `found` has: a second one with it asks its network like any other).
-fn fixed_for(
-    card: &kith_mesh::Card,
-    found: &[kith_mesh::Card],
-    fixed: Option<Fixed>,
-) -> Option<(Ipv4Addr, u8, Option<Ipv4Addr>)> {
-    let alone = found.iter().filter(|other| other.mac == card.mac).count() == 1;
-    fixed
-        .filter(|fixed| alone && fixed.mac == card.mac)
-        .map(|fixed| fixed.ip)
-}
-
-/// The cards in `found` that came after `seen` (link indexes) and are physical: a USB or
-/// hot-plugged card, one whose driver loaded late. Marking a card seen is the caller's,
-/// once it is up: one that failed is offered again by the next scan.
-fn late(seen: &[u32], found: &[kith_mesh::Card], physical: impl Fn(&kith_mesh::Card) -> bool) -> Vec<kith_mesh::Card> {
-    let new = found.iter().filter(|card| !seen.contains(&card.index));
-    new.filter(|card| physical(card)).cloned().collect()
-}
-
-/// The indexes in `seen` that `found` no longer lists: cards unplugged.
-fn gone(seen: &[u32], found: &[kith_mesh::Card]) -> Vec<u32> {
-    let there = |index: &u32| found.iter().any(|card| card.index == *index);
-    seen.iter().copied().filter(|index| !there(index)).collect()
-}
-
-/// A card with a device behind it, not a veth, bridge or tunnel that kithd makes itself:
-/// those are never asked for an address.
-fn physical(card: &kith_mesh::Card) -> bool {
-    std::path::Path::new("/sys/class/net")
-        .join(&card.name)
-        .join("device")
-        .exists()
-}
-
-/// Every few seconds look for cards that came after boot: bring each up and ask its network
-/// for an address as the others do, and end the asking of one that is unplugged (what it
-/// gave the node is no longer the node's: a card plugged in again may give it anew).
-/// `asking` holds the tasks of the cards of the boot, too.
-//
-// ponytail: a dump of a few links every 5 s, not the kernel's link messages (a netlink
-// multicast socket in kith-mesh): that is for a machine that needs it sooner.
-async fn rescan(
-    mut asking: std::collections::HashMap<u32, tokio::task::AbortHandle>,
-    mut seen: Vec<u32>,
-    fixed: Option<Fixed>,
-    name: String,
-    dns: Option<IpAddr>,
-) {
-    // (Said once each: a card that cannot come up, or a listing that fails, is tried every scan.)
-    let (mut cannot, mut listing) = (std::collections::HashSet::<u32>::new(), false);
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        let found = match tokio::task::spawn_blocking(kith_mesh::cards).await {
-            Ok(Ok((found, _))) => found,
-            other => {
-                if !std::mem::replace(&mut listing, true) {
-                    let why = other.map_or_else(
-                        |e| e.to_string(),
-                        |e| e.err().map(|e| e.to_string()).unwrap_or_default(),
-                    );
-                    eprintln!("kithd: init: listing the network cards again: {why}");
-                }
-                continue;
-            }
-        };
-        listing = false;
-        for index in gone(&seen, &found) {
-            seen.retain(|seen| *seen != index);
-            held().forget(index);
-            waiting().retain(|card| *card != index);
-            if let Some(task) = asking.remove(&index) {
-                task.abort();
-            }
-        }
-        cannot.retain(|index| found.iter().any(|card| card.index == *index));
-        for card in late(&seen, &found, physical) {
-            if let Err(e) = kith_mesh::up(card.index) {
-                if cannot.insert(card.index) {
-                    eprintln!("kithd: init: bringing {} up: {e} (tried every 5 s)", card.name);
-                }
-                continue;
-            }
-            cannot.remove(&card.index);
-            seen.push(card.index);
-            if let Some((address, bits, gateway)) = fixed_for(&card, &found, fixed) {
-                match kith_mesh::address4(card.index, address, bits, gateway) {
-                    Ok(()) => {
-                        // (What it supplies is the node's again: held() was cleared when it went.)
-                        held().add(card.index, fixed_gave(gateway, dns.is_some()));
-                        eprintln!(
-                            "kithd: init: {} came after boot: it has {address}/{bits} from the command line",
-                            card.name
-                        );
-                    }
-                    Err(e) => {
-                        // (Not seen: the next scan gives it again.)
-                        seen.retain(|seen| *seen != card.index);
-                        eprintln!("kithd: init: giving {} {address}/{bits}: {e}", card.name);
-                    }
-                }
-                continue;
-            }
-            eprintln!(
-                "kithd: init: {} came after boot: asking its network for an address",
-                card.name
-            );
-            let (index, admit) = (card.index, admit_late(card.index));
-            let keep = crate::dhcp::keep(card, name.clone(), got(dns, true, index), way_for_late, admit);
-            asking.insert(index, tokio::spawn(keep).abort_handle());
-        }
-    }
-}
-
 /// Links up, and the address the command line gives the first card. The cards returned
 /// are left to ask their networks: all of them, or with such an address all but the first.
-/// And the link indexes seen, for the scan of cards that come later ([`rescan`]).
-fn links(options: &Options) -> (Vec<kith_mesh::Card>, Vec<u32>, Option<Fixed>) {
+//
+// ponytail: the cards there at this moment. One plugged in later, or whose driver loads
+// later, stays down: watch the kernel's link messages when a machine needs that.
+fn links(options: &Options) -> Vec<kith_mesh::Card> {
     let (cards, loopback) = match kith_mesh::cards() {
         Ok(found) => found,
         Err(e) => {
             eprintln!("kithd: init: listing the network cards: {e}");
-            return (Vec::new(), Vec::new(), None);
+            return Vec::new();
         }
     };
-    let seen: Vec<u32> = cards.iter().map(|card| card.index).collect();
     let named = cards.iter().map(|card| (card.index, &*card.name));
     for (index, what) in loopback.iter().map(|lo| (*lo, "lo")).chain(named) {
         if let Err(e) = kith_mesh::up(index) {
@@ -1128,15 +825,10 @@ fn links(options: &Options) -> (Vec<kith_mesh::Card>, Vec<u32>, Option<Fixed>) {
             Err(e) => eprintln!("kithd: init: giving {} {address}/{bits}: {e}", card.name),
         }
         resolvers(&options.dns.into_iter().collect::<Vec<_>>());
-        held().add(card.index, fixed_gave(gateway, options.dns.is_some()));
-        let fixed = Fixed {
-            mac: card.mac,
-            ip: (address, bits, gateway),
-        };
         // (The other cards still ask their networks: a second network is not the first's.)
-        return (cards.into_iter().skip(1).collect(), seen, Some(fixed));
+        return cards.into_iter().skip(1).collect();
     }
-    (cards, seen, None)
+    cards
 }
 
 /// What kithd says goes to every console the kernel has (a screen and a serial line, say),
@@ -1289,11 +981,129 @@ pub fn first_things() {
     consoles();
 }
 
+/// The hardware watchdog (iTCO, SP5100 or QEMU's i6300esb: the kernel has them all).
+const WATCHDOG: &str = "/dev/watchdog";
+/// The machine is reset this long after the last write to it (the drivers' own defaults differ),
+/// and kithd writes every `PET_EVERY`.
+const WATCHDOG_SECS: i32 = 60;
+const PET_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// A kithd that has not served (no beat yet) this long after it started is not petted again: a
+/// first start encrypts a disk and installs, so it is long. (ponytail: a node that waits for its
+/// key longer than this is reset; the serving runtime beats while it waits, so it does not.)
+const BOOT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Once serving has begun, a beat older than this is a runtime that does not run any more.
+const STALE: std::time::Duration = std::time::Duration::from_secs(300);
+/// When kithd started, and the last beat of its runtime in ms after that, plus one (0: none yet).
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Is the watchdog to be petted, `since_start` after kithd began and `since_beat` after the last
+/// beat of its runtime (None: it has not beaten yet)?
+fn alive(since_start: std::time::Duration, since_beat: Option<std::time::Duration>) -> bool {
+    since_beat.map_or(since_start <= BOOT_DEADLINE, |beat| beat <= STALE)
+}
+
+/// Writes to `device` every `every` for as long as `alive` says so; the machine is reset
+/// soon after it stops.
+fn pet(device: &mut impl std::io::Write, every: std::time::Duration, mut alive: impl FnMut() -> bool) {
+    while alive() {
+        // (A refused write is no reason to stop: the reset is what a failed pet is for.)
+        let _ = device.write_all(b"k");
+        std::thread::sleep(every);
+    }
+}
+
+/// Opens the watchdog at `path`, sets its time and pets it from a thread of its own, one that
+/// no work of kithd's starves: a hung kernel, or a first process that no longer runs, resets the
+/// machine, and the loader counts that as a failed start of the slot (os.rs). Whether there is one:
+/// a machine with none is said so and goes on. A kithd started again finds the device open if
+/// the one before it still runs it (or the kernel, which never closes it, lets it be opened).
+/// (Once: `main` arms it before it looks at how often kithd has failed, and `early` asks again.)
+fn watchdog(path: &std::path::Path) -> bool {
+    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARMED.get_or_init(|| arm(path))
+}
+
+/// The beat as stored in `BEAT` at `elapsed` after kithd started: in ms, plus one (0 is none yet).
+fn beat_value(elapsed: std::time::Duration) -> u64 {
+    elapsed.as_millis() as u64 + 1
+}
+
+/// How long ago the beat stored as `beat` was, `elapsed` after kithd started (None: there was none).
+fn since_beat(beat: u64, elapsed: std::time::Duration) -> Option<std::time::Duration> {
+    let at = std::time::Duration::from_millis(beat.checked_sub(1)?);
+    Some(elapsed.saturating_sub(at))
+}
+
+/// Says that kithd runs: the runtime's heartbeat, and the wait of `end`, whose runtime is gone
+/// and which is longer than `STALE` (the pet stops when a beat is older).
+fn beat() {
+    if let Some(started) = STARTED.get() {
+        BEAT.store(beat_value(started.elapsed()), Ordering::Relaxed);
+    }
+}
+
+fn arm(path: &std::path::Path) -> bool {
+    let started = *STARTED.get_or_init(std::time::Instant::now);
+    // (The thread opens the device: one that cannot start has not armed what nothing would then pet,
+    // and a device that was armed would reset the machine in a minute, over and over.)
+    let (told, hears) = std::sync::mpsc::channel();
+    let path = path.to_owned();
+    let spawned = std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
+        let mut device = match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(device) => device,
+            Err(e) => {
+                eprintln!("kithd: init: no watchdog {}: {e}", path.display());
+                let _ = told.send(false);
+                return;
+            }
+        };
+        match kith_dm_sys::watchdog_timeout(&device, WATCHDOG_SECS) {
+            Ok(secs) => eprintln!(
+                "kithd: init: watchdog {}: reset after {secs} s unless petted",
+                path.display()
+            ),
+            Err(e) => eprintln!("kithd: init: watchdog {}: its time is not set: {e}", path.display()),
+        }
+        let _ = told.send(true);
+        pet(&mut device, PET_EVERY, || {
+            let elapsed = started.elapsed();
+            alive(elapsed, since_beat(BEAT.load(Ordering::Relaxed), elapsed))
+        });
+    });
+    match spawned {
+        Ok(_) => hears.recv().unwrap_or(false),
+        Err(e) => {
+            eprintln!("kithd: init: no watchdog: its thread did not start: {e}");
+            false
+        }
+    }
+}
+
+/// The watchdog of the machine, armed (see `watchdog`).
+pub fn arm_watchdog() -> bool {
+    watchdog(std::path::Path::new(WATCHDOG))
+}
+
+/// Beats for as long as the runtime it is spawned on runs (`Boot::network`), which the
+/// watchdog's pet watches: a runtime that stops for good is reset after a while.
+fn heartbeat() {
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(PET_EVERY);
+        loop {
+            tick.tick().await;
+            beat();
+        }
+    });
+}
+
 /// kithd as the machine's first (under the keeper): what it learns of the machine, and, on
 /// the machine's first start of it (`again` false), what it does to it once. Started again
 /// (`again`), it reads the command line and the config as before and changes nothing: the
 /// state is mounted, the TPM measured, the disk grown already.
 pub fn early(again: bool) -> Boot {
+    // (Before anything that can hang: the disk checks and the encryption below.)
+    arm_watchdog();
     // Drivers first (a started-again kithd finds them loaded, and only listens again).
     crate::modules::start();
     // (Before anything is read from the root's disk: see `check_boot_disk`.)
@@ -1387,11 +1197,8 @@ pub fn early(again: bool) -> Boot {
         }
     }
     eprintln!("kithd: init: {name} is up");
-    let (asking, seen, fixed) = links(&options);
     Boot {
-        asking,
-        seen,
-        fixed,
+        asking: links(&options),
         dns: options.dns,
         slot: options.slot.filter(|_| !installing),
         name,
@@ -1489,7 +1296,10 @@ pub fn end(failed: bool) -> ! {
         // the wait, and the machine powers off.
         // ponytail: Ctrl-Alt-Del (SIGINT) restarts at the end of the wait, not at once.
         hear_term();
+        // (The wait is up to 600 s and no runtime beats in it: each second does, so the watchdog,
+        // armed, does not reset the machine before the file systems are let go of below.)
         rest(wait.as_secs(), std::time::Duration::from_secs(1), || {
+            beat();
             POWER_OFF.load(Ordering::Relaxed)
         });
     }
@@ -1529,198 +1339,52 @@ pub fn end(failed: bool) -> ! {
 mod tests {
     use super::*;
 
-    fn card(index: u32, name: &str) -> kith_mesh::Card {
-        kith_mesh::Card {
-            index,
-            name: name.into(),
-            mac: [index as u8; 6],
-        }
-    }
-
-    fn indexes(cards: &[kith_mesh::Card]) -> Vec<u32> {
-        cards.iter().map(|card| card.index).collect()
+    #[test]
+    fn init_pet_writes_to_the_device_every_beat() {
+        let mut device = Vec::new();
+        let mut beats = 0;
+        pet(&mut device, std::time::Duration::ZERO, || {
+            beats += 1;
+            beats <= 3
+        });
+        assert_eq!(device, b"kkk");
     }
 
     #[test]
-    fn init_late_cards_are_the_ones_not_seen_and_physical() {
-        let found = [card(1, "eth0"), card(2, "eth1"), card(3, "veth9"), card(4, "br0")];
-        let physical = |card: &kith_mesh::Card| card.name.starts_with("eth");
-        // eth0 was there at boot, eth1 came later; the veth and the bridge never count.
-        assert_eq!(indexes(&late(&[1, 3], &found, physical)), [2]);
-        assert_eq!(indexes(&late(&[], &found, physical)), [1, 2]);
-        assert!(late(&[1, 2, 3, 4], &found, physical).is_empty());
+    fn init_watchdog_without_a_device_is_not_an_error() {
+        // (Said on the console, and kithd goes on: a VM or a board may have none.)
+        assert!(!watchdog(std::path::Path::new("/nonexistent/watchdog")));
     }
 
     #[test]
-    fn init_late_cards_keep_seen_cards_seen() {
-        let found = [card(1, "eth0"), card(2, "eth1")];
-        let mut seen = vec![1];
-        for _ in 0..3 {
-            for card in late(&seen, &found, |_| true) {
-                seen.push(card.index);
-            }
-        }
-        // (eth1 is asked once, not on each scan; eth0 not at all.)
-        assert_eq!(seen, [1, 2]);
-        assert!(late(&seen, &found, |_| true).is_empty());
-        assert!(gone(&seen, &found).is_empty());
+    fn init_pet_stops_when_the_heartbeat_is_stale() {
+        use std::time::Duration as D;
+        // Booting, and no beat yet: petted until the boot deadline.
+        assert!(alive(D::from_secs(60), None));
+        assert!(!alive(BOOT_DEADLINE + D::from_secs(1), None));
+        // Serving: petted while the beat is fresh, however long ago kithd started.
+        assert!(alive(BOOT_DEADLINE * 2, Some(D::from_secs(10))));
+        assert!(!alive(BOOT_DEADLINE * 2, Some(STALE + D::from_secs(1))));
     }
 
     #[test]
-    fn init_late_cards_retry_and_forget() {
-        let found = [card(1, "eth0"), card(2, "eth1")];
-        // eth1's up failed: it was not marked seen, so the next scan offers it again.
-        assert_eq!(indexes(&late(&[1], &found, |_| true)), [2]);
-        assert_eq!(indexes(&late(&[1], &found, |_| true)), [2]);
-        // eth1 is unplugged: its index is gone from the dump, and eth0's is not.
-        assert_eq!(gone(&[1, 2], &found[..1]), [2]);
-    }
-
-    #[test]
-    fn init_late_card_lease_sets_only_what_the_node_has_none_of() {
-        let all = Has {
-            way: true,
-            dns: true,
-            ntp: true,
-        };
-        let none = Has::default();
-        // The cards of the boot set what they are given, whatever is set.
-        assert_eq!(may(false, all), all);
-        assert_eq!(may(false, none), all);
-        // A node with a way out, name servers and time servers: a late card sets none of them.
-        assert_eq!(may(true, all), none);
-        // A node with none of them: it may.
-        assert_eq!(may(true, none), all);
-        // A node with a way out and no name servers: only the name servers (and the time).
-        let way = Has { way: true, ..none };
-        let only = may(true, way);
+    fn init_since_beat_reads_what_a_beat_stores() {
+        use std::time::Duration as D;
+        // None yet.
+        assert_eq!(since_beat(0, D::from_secs(5)), None);
+        // A beat at the very start is stored as 1, not as none.
+        assert_eq!(beat_value(D::ZERO), 1);
+        assert_eq!(since_beat(beat_value(D::ZERO), D::from_secs(5)), Some(D::from_secs(5)));
+        // A beat at 3 s, read at 10 s: 7 s ago; a clock that reads earlier than the beat says 0.
         assert_eq!(
-            only,
-            Has {
-                way: false,
-                dns: true,
-                ntp: true
-            }
+            since_beat(beat_value(D::from_secs(3)), D::from_secs(10)),
+            Some(D::from_secs(7))
         );
-        // What the node has after: what it had, and what the lease gave of what it may set.
-        assert_eq!(took(way, only, all), all);
-        assert_eq!(took(all, may(true, all), all), all);
-        assert_eq!(took(none, may(true, way), Has { way: true, ..none }), none);
-        assert_eq!(
-            took(none, may(false, none), Has { dns: true, ..none }),
-            Has { dns: true, ..none }
-        );
-    }
-
-    #[test]
-    fn init_a_card_that_went_supplies_no_more_of_what_it_gave() {
-        let way = Has {
-            way: true,
-            ..Has::default()
-        };
-        let dns = Has {
-            dns: true,
-            ..Has::default()
-        };
-        let mut held = Held::default();
-        held.add(2, way);
-        held.add(3, dns);
-        // With a way out from card 2, a late card may not set another.
-        assert!(!may(true, held.all()).way);
-        // Card 2 is unplugged and comes back as card 4 (late): it may be the way out again,
-        // and what card 3 gave is still the node's.
-        held.forget(2);
-        assert_eq!(held.all(), dns);
-        assert!(may(true, held.all()).way);
-        // A card that gave one thing and then another keeps both until it goes.
-        held.add(3, way);
-        assert_eq!(
-            held.all(),
-            Has {
-                way: true,
-                dns: true,
-                ntp: false
-            }
-        );
-        held.forget(3);
-        assert_eq!(held.all(), Has::default());
-    }
-
-    #[test]
-    fn init_a_late_card_may_not_name_the_node_before_a_boot_card_does() {
-        // (late, set already, a boot card still asking)
-        assert!(sets_address(false, true, true));
-        assert!(sets_address(false, false, true));
-        assert!(sets_address(true, false, false));
-        assert!(!sets_address(true, true, false));
-        // The boot card has no lease yet: the late card's is not the node's address.
-        assert!(!sets_address(true, false, true));
-    }
-
-    #[test]
-    fn init_a_replugged_fixed_card_is_the_way_out_again() {
-        let gateway = Some(Ipv4Addr::new(10, 9, 0, 254));
-        let mut held = Held::default();
-        held.add(1, fixed_gave(gateway, false));
-        assert!(!may(true, held.all()).way);
-        // Unplugged, replugged: set again, and a late card may not take the route from it.
-        held.forget(1);
-        assert!(may(true, held.all()).way);
-        held.add(1, fixed_gave(gateway, false));
-        assert!(!may(true, held.all()).way);
-        assert!(!may(true, held.all()).ntp);
-        assert!(may(true, held.all()).dns);
-        // With no gateway it supplies nothing of the way out.
-        assert_eq!(
-            fixed_gave(None, true),
-            Has {
-                way: false,
-                dns: true,
-                ntp: false
-            }
-        );
-    }
-
-    #[test]
-    fn init_late_lease_of_a_network_that_covers_the_nodes_is_refused() {
-        let ip = |a, b, c, d| Ipv4Addr::new(a, b, c, d);
-        // The node: eth0 (index 1) on 10.0.2.0/24.
-        let routes = [(1, ip(10, 0, 2, 0), 24)];
-        let own = 5;
-        // A network of its own in a private block: taken.
-        assert_eq!(refuse(ip(10, 0, 3, 15), 24, &routes, own), None);
-        assert_eq!(refuse(ip(192, 168, 1, 5), 24, &routes, own), None);
-        // Half of IPv4, or a network of a public name server's: not.
-        assert!(refuse(ip(1, 2, 3, 4), 1, &routes, own).is_some());
-        assert!(refuse(ip(8, 8, 8, 8), 24, &routes, own).is_some());
-        // A private address with a mask wider than its block's.
-        assert!(refuse(ip(10, 0, 3, 15), 4, &routes, own).is_some());
-        assert!(refuse(ip(192, 168, 1, 5), 8, &routes, own).is_some());
-        // The node's own network, or a part of it, or one that holds it.
-        assert!(refuse(ip(10, 0, 2, 77), 24, &routes, own).is_some());
-        assert!(refuse(ip(10, 0, 2, 130), 25, &routes, own).is_some());
-        assert!(refuse(ip(10, 1, 2, 3), 8, &routes, own).is_some());
-        // The card's own route (a renewal of the same lease) is not another's.
-        assert_eq!(refuse(ip(10, 0, 3, 15), 24, &[(own, ip(10, 0, 3, 0), 24)], own), None);
-    }
-
-    #[test]
-    fn init_late_card_with_the_static_cards_mac_gets_the_static_config() {
-        let ip = (Ipv4Addr::new(10, 0, 0, 5), 24, Some(Ipv4Addr::new(10, 0, 0, 1)));
-        let fixed = Some(Fixed { mac: [1; 6], ip });
-        let (first, other) = (card(1, "eth0"), card(2, "eth1"));
-        // The first card plugged in again (another index, the same MAC): the command line's address.
-        let back = kith_mesh::Card {
-            index: 7,
-            ..first.clone()
-        };
-        assert_eq!(fixed_for(&back, &[back.clone(), other.clone()], fixed), Some(ip));
-        // Another card, or no address on the command line: its network's.
-        assert_eq!(fixed_for(&other, &[back.clone(), other.clone()], fixed), None);
-        assert_eq!(fixed_for(&back, std::slice::from_ref(&back), None), None);
-        // Two cards with that MAC: neither is given it.
-        let twin = kith_mesh::Card { index: 8, ..first };
-        assert_eq!(fixed_for(&back, &[back.clone(), twin], fixed), None);
+        assert_eq!(since_beat(beat_value(D::from_secs(3)), D::from_secs(2)), Some(D::ZERO));
+        // The wait of `end` beats each second for up to 600 s, and the file systems are let go of
+        // within STALE of its last beat: the pet is alive through all of it.
+        let last = D::from_secs(600);
+        assert!(alive(last * 2, since_beat(beat_value(last), last + D::from_secs(60))));
     }
 
     #[test]

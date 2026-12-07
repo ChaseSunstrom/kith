@@ -14,19 +14,7 @@ As process 1, kithd:
 - names the machine `kith.hostname=NAME` from the kernel command line, else `kith-` and the last
   six digits of its first network card's address;
 - brings every card up and asks for an address (DHCP, renewed). Where there is none, say
-  `kith.ip=10.0.0.5/24,10.0.0.1` (address, gateway) and `kith.dns=9.9.9.9`. A card that comes
-  later (plugged in, or its driver loaded after boot) is found within 5 seconds and asks the
-  same way, but its lease sets only its own address and the route to its own network: the
-  default route, the name servers and the time servers it names are used only if no card that
-  is there gave the node one (a card unplugged takes its part with it, so the same card
-  plugged in again may give it anew), so a card put on another wire cannot take them over.
-  Its network must be one of a private block (10/8, 172.16/12, 192.168/16, 100.64/10,
-  169.254/16) that overlaps no route the node has; a lease of another is refused and said so.
-  The card that had `kith.ip`, plugged in again, gets that address, not a lease. A veth,
-  bridge or tunnel that kithd makes is never asked. (The kernel has PCIe hot-plug, so a card
-  put in a slot of a running machine appears; on Intel the IOMMU is off by default, so a PCIe or
-  ExpressCard device plugged into a running machine can read all its memory there.) IPv6 on a link is the
-  kernel's (router advertisements); there is no DHCPv6;
+  `kith.ip=10.0.0.5/24,10.0.0.1` (address, gateway) and `kith.dns=9.9.9.9`;
 - keeps the time: a machine has no clock battery to trust, so after the network is up kithd asks
   an SNTP server for the time at start and every hour, and sets the clock when it is more than
   two seconds off. The server is the one you name, `kith.ntp=ADDRESS[:PORT]` (the only one asked
@@ -303,6 +291,16 @@ A node runs from one slot (`root-a` or `root-b`); an update is written into the 
    starts the slot that worked, and kithd says `slot a did not come up in 3 tries: this is slot
    b, which ran before it`. Each failed start in a row waits longer, up to ten minutes.
 
+A slot that hangs without a panic is restarted by the hardware watchdog (the kernel has iTCO,
+SP5100 and QEMU's i6300esb, with no way out once started): kithd opens `/dev/watchdog` in its
+first moments, sets 60 seconds (`kithd: init: watchdog /dev/watchdog: reset after 60 s unless
+petted`) and writes to it every ten seconds from a thread of its own, so slow work such as
+encrypting the state is no hang. The machine is reset when the kernel or kithd's first process
+stops running, and for a slot not yet good the boot loader counts that as a failed try. The
+writes stop, and the reset follows, when kithd's runtime has not run for five minutes, or when
+it has not begun to run an hour after kithd started. A machine with no watchdog says
+`kithd: init: no watchdog` and goes on.
+
 A damaged, cut-short or too-big update is refused, and no kernel image offers the half-written
 slot. The state partition is in no slot: the node is the same node after an update, and after
 going back. An update can also reach one node from a stick: `dd if=kith-os.update of=/dev/sdX`,
@@ -360,17 +358,7 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
   number, adds a fixture and keeps the old ones.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.
-- Every `kith_store::Command` is mapped, with no wildcard, to the format that brought it (the
-  test `every_command_has_a_format`): adding, renaming or removing one does not compile until it
-  is placed, and the newest must equal `FORMAT`.
-- The other files of a state carry a format too, and a kithd refuses one newer than it reads, with
-  the same words as the store: the audit log (`"format"` on each entry), the image index (`"format"`
-  in each `refs/` note) and the lock record (its first line, `kith-lock v1`). A file with no number
-  is format 1. The volume key files are format 1: the bare key, with no stamp, so that going back
-  to an older kithd still finds the key; a later format begins `kith-volume-key format N`.
-  Going back is sure only while every file is in a format that release reads: a kithd that
-  refuses a file says which, and the one that wrote it, or a newer, reads it.
-- Not numbered yet: what nodes say to each other. A node that
+- Not numbered yet: what nodes say to each other, and the other files in a state. A node that
   passes a request on (`kith logs` of a replica elsewhere, `kith volume put` and `get`, `kith
   node passphrase`, a restore) now says who asked, and a node told nothing refuses it: mid-update,
   ask the node that has the thing.
@@ -962,5 +950,6 @@ The design is in [adr-second-disk.md](../adr-second-disk.md).
 
 ### Not in kith OS yet
 
-A CD image, starting by BIOS, a watchdog for a slot that hangs without stopping, Secure Boot
-(the image is not signed), drivers for Wi-Fi and sound, graphics but by a [spec](#a-node-that-needs-more-a-spec), arm64.
+A CD image, starting by BIOS, a watchdog for a kithd that hangs while the kernel runs on, Secure Boot
+(the image is not signed), drivers for Wi-Fi and sound, graphics but by a [spec](#a-node-that-needs-more-a-spec), a card plugged in later, IPv6
+addresses from the network, arm64.

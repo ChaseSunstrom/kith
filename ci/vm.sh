@@ -49,8 +49,6 @@
 #   sh ci/vm.sh --test outlive  one node: kithd killed under a pod, an exec unit and Jobs: the machine
 #                               stays up, kithd serves again and takes them back as they ran; ten
 #                               kills in a minute restart the machine
-#   sh ci/vm.sh --test latecard one node: a network card plugged in after the boot comes up and takes a
-#                               DHCP lease within 10 s; the card that asks gets SLAAC and the DHCP name server
 #   sh ci/vm.sh --test handover one node: a kithd-only release taken with no restart (boot id and pod
 #                               process kept, the new version reported); a changed kernel restarts it
 #   sh ci/vm.sh --test nested   one node: a container with kith's defaults, then with each opening in
@@ -242,7 +240,7 @@ has said something of kithd's (a line containing "kithd"), 1 if it did not.
                    --no-filter (and holding a directory open: refused); then kithd
                    killed under a pod: started again, the pod the same process
   --test nested    instead: one node with an image that holds bash, bubblewrap and kithd; a Job in it for
-                   kith's defaults, then six variants: unconfined seccomp, userNamespaces, both, userNamespaces with cgroupDelegation, runAsUser 0;
+                   kith's defaults, then five variants: unconfined seccomp, userNamespaces, both, runAsUser 0;
                    each starts a user namespace, bubblewrap and kithd in agent mode, and
                    says what refused it, the guest kernel's settings and the smallest opening
                    that let it run. It changes no default (KITH_NESTED_OUT: where the rows go)
@@ -255,12 +253,6 @@ has said something of kithd's (a line containing "kithd"), 1 if it did not.
                    unit and a Job; the machine stays up, kithd serves again within
                    2 s and takes each back as it ran; killed ten times in a minute,
                    the machine restarts
-  --test latecard  instead: one node with ci/pod.rs on its disk and a PCIe root port free:
-                   a second user-network card is added through the monitor after the
-                   boot (netdev_add, device_add); kithd brings it up and it takes a
-                   DHCP lease within 10 s. The card that asks at boot has a SLAAC IPv6
-                   address (QEMU's router advertisement, nothing of kithd's) and
-                   /run/resolv.conf lists the DHCP server, kith.ip's empty list gone
   --test handover  instead: one node on the mesh with ci/pod.rs as an image: a release that
                    differs from the running slot in kithd alone is handed over to with no
                    restart (same boot id, same pod process, the new version reported), and
@@ -452,7 +444,7 @@ while [ $# -gt 0 ]; do
     *) echo "vm.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
     esac
 done
-case $test in '' | init | image | update | modules | modules-state | rollout | install | vps | netboot | crypt | tpm | duress | blackout | share | pods | poddns | services | mesh | compose | quota | kube | worker | chaos | home | access | policy | tunnel | outlive | handover | privilege | nested | nofile | latecard | alone | disk | clock | clockleader | encrypt | fido2) ;; *) echo "vm.sh: --test knows: init, image, update, modules, modules-state, clock, clockleader, disk, encrypt, rollout, install, vps, netboot, crypt, tpm, duress, blackout, alone, share, pods, poddns, services, mesh, compose, quota, kube, worker, chaos, home, access, policy, tunnel, outlive, handover, privilege, nested, nofile, latecard, fido2" >&2; exit 2 ;; esac
+case $test in '' | init | image | update | modules | modules-state | rollout | install | vps | netboot | crypt | tpm | duress | blackout | share | pods | poddns | services | mesh | compose | quota | kube | worker | chaos | home | access | policy | tunnel | outlive | handover | privilege | nested | nofile | alone | disk | clock | clockleader | encrypt | fido2) ;; *) echo "vm.sh: --test knows: init, image, update, modules, modules-state, clock, clockleader, disk, encrypt, rollout, install, vps, netboot, crypt, tpm, duress, blackout, alone, share, pods, poddns, services, mesh, compose, quota, kube, worker, chaos, home, access, policy, tunnel, outlive, handover, privilege, nested, nofile, fido2" >&2; exit 2 ;; esac
 # (From here on the TPM test is the encrypted one, with its own end.)
 sealing='' duress=''
 [ "$test" != tpm ] || test=crypt sealing=1
@@ -475,7 +467,8 @@ skip() { echo "skipped: $1"; exit 0; }
 # ends a line with CR LF, the kernel's and the guest's alike, so the newline may follow a CR.)
 said_in() {
     grep -aq "$2" "$1" 2>/dev/null && return 0
-    sed -z -E 's/\[ *[0-9]+\.[0-9]+\] [^ ()]+ \([0-9]+\) used greatest stack depth: [0-9]+ bytes left\r?\n//g' "$1" | grep -aq "$2"
+    # (Any kernel record, not only the stack-depth one: an EXT4-fs mount line split the state's lines too, T-0098.)
+    sed -z -E 's/\[ *[0-9]+\.[0-9]+\] [^\r\n]*\r?\n//g' "$1" | grep -aq "$2"
 }
 
 # --selftest-said: said_in on fixture logs. A kernel stack-depth record can land in the middle of a
@@ -491,7 +484,9 @@ if [ "$selftest" = said ]; then
     printf 'kithd: init: restarting\n' >"$st/other"
     printf 'kithd: init: the state'"'"'s file system grown to 40[    2.926586] kithd (90) used greatest stack depth: 13224 bytes left\n709 MB\n' >"$st/grown"
     printf 'kithd: init: sta[    1.208476] kithd (90) used greatest stack depth: 13224 bytes left\r\nte on /dev/vda7\r\n' >"$st/crlf"
+    printf 'kithd: init: the state partition now ends where its disk does: 4[    2.009341] EXT4-fs (vda7): mounted filesystem with ordered data mode\r\n07 MB\r\n' >"$st/ext4"
     bad=0
+    said_in "$st/ext4" 'does: 407 MB' || { echo "vm.sh: selftest: FAIL: a line split by a file system record does not match" >&2; bad=1; }
     said_in "$st/grown" 'grown to 40709 MB' || { echo "vm.sh: selftest: FAIL: a line split by a record does not match" >&2; bad=1; }
     said_in "$st/crlf" 'kithd: init: state on /dev/vda7' || { echo "vm.sh: selftest: FAIL: a line split by a record on a CR LF console does not match" >&2; bad=1; }
     said_in "$st/split" 'reboot: Restarting system' || { echo "vm.sh: selftest: FAIL: an interleaved line does not match" >&2; bad=1; }

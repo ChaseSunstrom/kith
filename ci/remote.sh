@@ -2,16 +2,18 @@
 # Run the workspace's tests spread over every node of a kith cluster, from a commit that need not
 # be pushed, so this machine does not.
 #
-#   KITH_REMOTE=ADDR[:PORT] KITH_REMOTE_CREDS=DIR sh ci/remote.sh [--fan] [COMMIT [CARGO TEST ARGS]]
+#   KITH_REMOTE=ADDR[:PORT] KITH_REMOTE_CREDS=DIR sh ci/remote.sh [--fan] [COMMIT|--tree [CARGO TEST ARGS]]
 #   KITH_REMOTE=ADDR[:PORT] KITH_REMOTE_CREDS=DIR sh ci/remote.sh --vm TEST[,TEST...] [COMMIT]
 #   sh ci/remote.sh --self-test
 #
 # DIR holds ca.crt, root.crt and root.key: the cluster's CA and a client allowed to apply Volumes
-# and Jobs and to put files into a Volume. COMMIT is HEAD unless named. Only what GitHub lacks is
-# sent: a git bundle of origin/main..COMMIT, put into the node's Volume ci-NODE, which also keeps
+# and Jobs and to put files into a Volume. COMMIT is HEAD unless named; --tree in its place is
+# the working tree as it is (a lane's uncommitted and untracked files too; not ignored ones, nor
+# keys, certificates or .env files). Only what GitHub lacks is sent: a git bundle of origin/main..COMMIT, put into the node's Volume ci-NODE, which also keeps
 # the node's cargo registry and target folder, so a second run is warm. Each node lists the
 # workspace's tests, keeps those whose name hashes to its place among the nodes and runs them
-# (cargo test --no-fail-fast ARGS -- --exact NAMES), as a user who is not root, in a pod.
+# (cargo test --no-fail-fast ARGS -- --exact NAMES), as a user who is not root, in a pod that
+# takes only what the node's own work leaves (priority idle).
 # One merged result is printed, naming the node and test of each failure. Exits 0 when every
 # test passed, else as cargo test did (101), or 2 when a node's Job did not run to its end.
 # With KITH_REMOTE unset, or no node answering, it runs `cargo test ARGS` here instead and exits
@@ -92,7 +94,7 @@ job_json() {
         --arg args "$7" --arg script "$job_script" --arg repo "$repo" --arg part "$part" \
         --arg cap "$cache_mb" --argjson timeout "$timeout" --arg ns "$ns" '[{
   apiVersion: "kith.dev/v1", kind: "Job", metadata: {name: $name, namespace: $ns},
-  spec: {retries: 0, timeoutSeconds: $timeout, template: {pod: true, containers: [{
+  spec: {retries: 0, timeoutSeconds: $timeout, template: {pod: true, priority: "idle", containers: [{
     name: "test", image: "docker.io/library/rust:1.99.1", runAsUser: 1000, userNamespaces: true,
     env: [{name: "RUSTUP_TOOLCHAIN", value: "1.99.1"}, {name: "ARGS", value: $args}, {name: "REPO", value: $repo},
           {name: "COMMIT", value: $commit}, {name: "BASES", value: $bases}, {name: "IDX", value: $idx},
@@ -150,6 +152,22 @@ bundle() {
     git update-ref -d "$ref"
     # (Every commit just outside the range: a shallow clone of each lets the bundle unpack.)
     git rev-list --boundary "origin/main..$1" | sed -n 's/^-//p' | paste -sd' ' -
+}
+
+# tree_commit: a commit of the working tree as it is (changed, staged and untracked files; not
+# the ignored ones, nor a key, certificate or .env file: they would go to the nodes) on HEAD,
+# through a copy of the index: the index and the files are left alone.
+tree_commit() {
+    idx=$(mktemp)
+    if cp "$(git rev-parse --git-path index)" "$idx" &&
+        GIT_INDEX_FILE=$idx git add -A -- . ':!*.key' ':!*.pem' ':!*.p12' ':!.env*' ':!*/.env*' &&
+        tree=$(GIT_INDEX_FILE=$idx git write-tree); then
+        rm -f "$idx"
+        git commit-tree "$tree" -p HEAD -m "ci/remote.sh --tree"
+    else
+        rm -f "$idx"
+        return 1
+    fi
 }
 
 # report DIR N: print each node's log and the merged result of DIR/I.node, I.state and I.log;
@@ -339,4 +357,5 @@ if [ -z "${KITH_REMOTE-}" ]; then
 fi
 commit=${1:-HEAD}
 [ $# -lt 1 ] || shift
+[ "$commit" != --tree ] || commit=$(tree_commit)
 fan "$commit" "$@"
