@@ -337,7 +337,7 @@ fn a_silent_daemon_times_out() {
 #[test]
 fn node_encrypt_asks_its_route_and_shows_the_recovery_key_once() {
     use std::io::{Read, Write};
-    let sb = Sandbox::short("node-encrypt");
+    let sb = Sandbox::new("node-encrypt");
     let socket = sb.0.join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let key = "0123 4567 89ab cdef 0123 4567 89ab cdef";
@@ -422,7 +422,7 @@ fn node_encrypt_asks_its_route_and_shows_the_recovery_key_once() {
 #[test]
 fn node_disk_list_asks_its_route_and_shows_the_disks() {
     use std::io::{Read, Write};
-    let sb = Sandbox::short("node-disk-list");
+    let sb = Sandbox::new("node-disk-list");
     let socket = sb.0.join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
@@ -677,6 +677,21 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         out.contains("volume: dev-kith-dev-work\n            path: /work\n"),
         "{out}"
     );
+    // The first command in the notes reaches the pod the Workload runs (`NAME-0`).
+    assert!(notes.contains("kith exec dev-kith-dev-0 -n "), "{notes}");
+    // An empty node is refused: the Volume would begin nowhere.
+    let (code, _, _) = sandbox.kith(&[
+        "package",
+        "render",
+        package,
+        "--name",
+        "dev",
+        "--set",
+        "node=",
+        "--set",
+        "image=x:1",
+    ]);
+    assert_ne!(code, 0, "a render with an empty node must fail");
     // With no claims named, none is asked for.
     let (code, out, err) = sandbox.kith(&[
         "package",

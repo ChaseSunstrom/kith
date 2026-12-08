@@ -5,34 +5,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-struct Sandbox(PathBuf, bool);
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        if self.1 {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
+struct Sandbox(PathBuf);
 
 impl Sandbox {
     fn new(name: &str) -> Sandbox {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir, false)
-    }
-
-    /// A sandbox under the temp dir, for a path that holds a Unix socket: it must stay under the
-    /// 107 bytes `sun_path` takes, and a lane's CARGO_TARGET_TMPDIR is longer.
-    fn short(name: &str) -> Sandbox {
-        let mut dir = std::env::temp_dir().join(format!("km-{}-{name}", std::process::id()));
-        if dir.join("kithd.sock").as_os_str().len() > 107 {
-            dir = Path::new("/tmp").join(format!("km-{}-{name}", std::process::id()));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir, true)
+        Sandbox(dir)
     }
 
     /// `kith ARGS` with HOME as given [default: the sandbox, which the caller owns].
@@ -426,7 +406,7 @@ fn machine_shell_gives_a_terminal_follows_its_window_and_returns_the_exit_code()
     if caller() == 0 {
         return;
     }
-    let sb = Sandbox::short("machine_shell");
+    let sb = Sandbox::new("machine_shell");
     let (socket, saw, say) = fake_kithd(&sb.0, machine_json(&sb));
     say.send(said(1, b"ready$ ")).unwrap();
     let pty = nix::pty::openpty(None, None).unwrap();
@@ -517,7 +497,7 @@ fn machine_shell_without_a_terminal_runs_the_command_on_pipes() {
     if caller() == 0 {
         return;
     }
-    let sb = Sandbox::short("machine_shell_pipes");
+    let sb = Sandbox::new("machine_shell_pipes");
     let (socket, saw, say) = fake_kithd(&sb.0, machine_json(&sb));
     say.send(said(1, b"out\n")).unwrap();
     say.send(said(2, b"err\n")).unwrap();
@@ -571,7 +551,7 @@ fn machine_shell_root_asks_for_root_and_says_why_it_is_refused() {
     if caller() == 0 {
         return;
     }
-    let sb = Sandbox::short("machine_shell_root");
+    let sb = Sandbox::new("machine_shell_root");
     let (socket, saw, say) = fake_kithd(&sb.0, machine_json(&sb));
     // What kithd says where uid 0 in the container would be the node's root (kith-runtime's own_root).
     let why = "enter machine: --root is refused: the container has no user namespace of its own";
@@ -608,7 +588,7 @@ fn machine_get_error_is_not_absent() {
     if caller() == 0 {
         return;
     }
-    let sb = Sandbox::short("machine_get_error");
+    let sb = Sandbox::new("machine_get_error");
     let socket = sb.0.join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));

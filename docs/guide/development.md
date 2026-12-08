@@ -221,17 +221,24 @@ kith package render packages/kith-dev --name dev --set node=alpha --set image=re
 
 - **/dev/kvm.** A DeviceClaim in the namespace for the node's `/dev/kvm` (the Device and claim
   `ci-kvm-NODE` that [`sh ci/remote.sh --vm`](#testing-on-several-nodes) applies show the shape)
-  goes in `deviceClaims`, and the pod runs on that node, so `sh ci/vm.sh` boots there. The tests
-  that start containers need that node's kernel, not the pod's: run them in a VM
-  ([Virtual machines](hardware.md#virtual-machines)) or with `ci/remote.sh --vm`.
+  goes in `deviceClaims`, and the pod runs on that node, so `sh ci/vm.sh` boots there.
+- **The container tests are not run by the package.** They need that node's kernel, not the
+  pod's, and the package renders no VM Workload: add one beside the pod
+  ([Virtual machines](hardware.md#virtual-machines)), or run `sh ci/remote.sh --vm` from your seat.
 - **The node's loss.** The pod restarts on the copy that synced last, the work as of its last
-  `sync` (5 minutes unless set on the Volume: commit and push what matters). The session itself
-  does not resume: the shell is new, the files are as the Volume had them.
-- **Updating the cluster** is the [OSRelease and UpdatePlan](os.md#rolling-a-release-through-the-cluster) recipe from a
-  shell in the pod, with a plan's `selector` leaving the node the pod runs on for last (a label
-  the other nodes have and it lacks, then a second plan with no `selector`). The plan restarts
-  that node with the pod on it, which moves with a `drain: true`. Not yet: this has been rendered
-  and applied to a store, **not run on a cluster here**.
+  `sync` (5 minutes unless set on the Volume: commit and push what matters). Resuming the session
+  is not done here (a non-goal): the shell is new, the files are as the Volume had them.
+- **What the Volume holds.** Each copy is plain on its node's disk (an encrypted Volume cannot
+  have replicas), so a login token or git credential under HOME is readable on every copy: keep
+  those in a Secret you mount, not in `/work`. Each sync resends the whole Volume, so keep
+  `target/` and the cargo cache off `/work` (the image's own disk, which a restart clears).
+- **Updating the cluster** is the [OSRelease and UpdatePlan](os.md#rolling-a-release-through-the-cluster)
+  recipe, not something the package renders: the pod has neither a kith client nor a credential
+  for the cluster, and the image is yours. Run it from a shell that has both (add them to your
+  image, or run it from your seat), with a plan's `selector` leaving the node the pod runs on for
+  last (a label the other nodes have and it lacks, then a second plan with no `selector`). The plan
+  restarts that node with the pod on it, which moves with a `drain: true`. Not yet: this has been
+  rendered and applied to a store, **not run on a cluster here**.
 
 ### Testing on several nodes
 

@@ -1,5 +1,6 @@
-# The node the Volume begins on. Set it.
-node: ""
+# The node the Volume begins on: a node's name (kith get nodes). Set it: this one is a placeholder
+# that no node has, and an empty one is refused.
+node: your-node
 # Your image: the tools you work with (a shell, git, a toolchain, your agent) are in it. Set it
 # (this one is a placeholder that no registry serves).
 image: registry.example/dev:1
@@ -9,7 +10,9 @@ user: 1000
 mountPath: /work
 # What the pod runs. The image's own entrypoint, if this is empty.
 command: [sleep, infinity]
-# Copies of the Volume in all (this node and others): the work survives its node.
+# Copies of the Volume in all (this node and others): the work survives its node. Each copy is
+# plain (the Volume is not encrypted), and each sync resends the whole Volume: keep the source
+# here and the build output and caches (target/, cargo's registry) off it.
 replicas: 2
 # The DeviceClaims (in this namespace) the pod holds, such as one for /dev/kvm: it must run on
 # the node that has the device.
