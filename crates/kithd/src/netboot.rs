@@ -684,10 +684,10 @@ async fn http(listener: tokio::net::TcpListener, open: Slots) {
     }
 }
 
-/// The longest a machine may take to read a file of `len` bytes: 30 seconds and a megabyte a
-/// second. A transfer slower than that ends.
+/// The longest a machine may take to read a file of `len` bytes: 30 seconds and a quarter megabyte
+/// a second (a 0.25 MB/s link reads the 38 MB file in time). A transfer slower than that ends.
 fn transfer_time(len: usize) -> Duration {
-    Duration::from_secs(30 + len as u64 / 1_000_000)
+    Duration::from_secs(30 + len as u64 / 250_000)
 }
 
 /// `what` for at most `secs`: a peer that stops reading or writing is let go.
@@ -1554,7 +1554,9 @@ mod tests {
         serving.abort();
 
         assert_eq!(transfer_time(0), Duration::from_secs(30));
-        assert_eq!(transfer_time(50_000_000), Duration::from_secs(80));
+        assert_eq!(transfer_time(50_000_000), Duration::from_secs(230));
+        // The 38 MB file on a 0.3 MB/s link takes about 127 seconds: that link is in time.
+        assert!(transfer_time(38_000_000) >= Duration::from_secs(127));
     }
 
     /// Turned off, the HTTP port is closed: nothing answers there, not even a refusal.
