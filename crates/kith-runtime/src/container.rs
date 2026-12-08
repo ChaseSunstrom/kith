@@ -5194,6 +5194,9 @@ mod tests {
     /// image lacks is an error, not a hang.
     #[test]
     fn enter_runs_a_process_in_the_containers_namespaces() {
+        if !delegated_or_skip() {
+            return;
+        }
         use std::io::Read;
         let root = std::env::temp_dir().join(format!("kith-enter-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -5371,6 +5374,9 @@ mod tests {
     /// `reap_orphans`, at the end of the pass whose stop is waiting for this delete) never runs.
     #[test]
     fn delete_does_not_wait_for_an_init_held_by_a_tenants_zombie() {
+        if !delegated_or_skip() {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("kith-enter-del-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let runtime = Runtime::new(root.join("runtime")).unwrap();
@@ -5564,6 +5570,9 @@ mod tests {
     /// container, whether the process started or the program was one the image lacks.
     #[test]
     fn enter_scratch_is_removed_whether_the_tenant_starts_or_not() {
+        if !delegated_or_skip() {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("kith-enter-scratch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -5622,6 +5631,9 @@ mod tests {
     /// next runtime on that directory.
     #[test]
     fn enter_scratch_left_by_a_dead_kithd_is_swept() {
+        if !delegated_or_skip() {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("kith-scratch-swept-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join(format!("{SCRATCH}stale/c"))).unwrap();

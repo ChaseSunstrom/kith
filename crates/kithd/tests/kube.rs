@@ -1927,7 +1927,9 @@ fn access_an_upgrade_that_carries_an_origin_is_refused() {
 /// node (here this node's own certificate), and an Identity is refused (403) at both, for the hop is the cluster's nodes'.
 #[test]
 fn access_one_hop_route_for_a_pod_and_no_identity_uses_it() {
-    let (cluster, _web) = with_team("kube-one-hop");
+    let Some((cluster, _web)) = with_team("kube-one-hop") else {
+        return;
+    };
     for who in ["bob", "carol"] {
         for path in ["/v1/exec-hop", "/v1/pod-hop"] {
             assert_eq!(cluster.reply(who, "POST", path, &[], None), "403", "{who} {path}");
@@ -1957,9 +1959,13 @@ const FORWARD: [&str; 5] = [
 ];
 
 /// A cluster with a Deployment in `team` (its unique name returned), and bob who may get it and carol who may also run
-/// in it.
-fn with_team(test: &str) -> (Cluster, String) {
-    with_team_as(test, false)
+/// in it; `None`, said, without a delegated cgroup, where kithd runs no workloads (a kith Job's pod).
+fn with_team(test: &str) -> Option<(Cluster, String)> {
+    if !kith_runtime::has_delegated_cgroup() {
+        eprintln!("skipped: no delegated cgroup here");
+        return None;
+    }
+    Some(with_team_as(test, false))
 }
 
 fn with_team_as(test: &str, host: bool) -> (Cluster, String) {
@@ -2004,7 +2010,9 @@ fn web_json(web: &str) -> String {
 /// browser's upgrade are refused. Each decision is in the audit log.
 #[test]
 fn access_port_forward_needs_the_run_right_on_the_owning_workload() {
-    let (cluster, web) = with_team("kube-forward-access");
+    let Some((cluster, web)) = with_team("kube-forward-access") else {
+        return;
+    };
     let (web0, web1) = (format!("{web}-0"), format!("{web}-1"));
     let pod = |name: &str| format!("/api/v1/namespaces/team/pods/{name}/portforward");
     // (curl is let wait 2 s: a session that is upgraded stays until its client or its idle time ends it.)
@@ -2072,7 +2080,9 @@ fn access_port_forward_does_not_reach_a_node_workloads_host_unit() {
 /// caller is not counted against her, and a session that ends frees its place.
 #[test]
 fn access_port_forward_sessions_are_bounded_per_caller() {
-    let (cluster, web) = with_team("kube-forward-bound");
+    let Some((cluster, web)) = with_team("kube-forward-bound") else {
+        return;
+    };
     let pod = format!("/api/v1/namespaces/team/pods/{web}-0/portforward");
     // (As many as kithd allows a caller, held open: curl lets go of a 101, openssl keeps the connection while its stdin is.)
     let mut asked = format!("GET {pod} HTTP/1.1\r\nHost: kith\r\n");
@@ -2344,7 +2354,9 @@ fn workflows_kubectl_port_forward_does_not_reach_the_host_through_a_pod_that_is_
 /// every 10 s, and a ping is a frame heard.)
 #[test]
 fn access_port_forward_ends_a_session_that_hears_nothing() {
-    let (cluster, web) = with_team("kube-forward-idle-session");
+    let Some((cluster, web)) = with_team("kube-forward-idle-session") else {
+        return;
+    };
     let pod = format!("/api/v1/namespaces/team/pods/{web}-0/portforward");
     let mut asked = format!("GET {pod} HTTP/1.1\r\nHost: kith\r\n");
     asked.extend(FORWARD.iter().map(|header| format!("{header}\r\n")));

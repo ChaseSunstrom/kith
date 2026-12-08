@@ -5128,6 +5128,8 @@ mod tests {
 
     #[test]
     fn crossings_over_socket_of_n_connections_into_a_pod_are_at_most_n_over_8_and_one() {
+        // (200 connections need kithd's raised limit of open files, not a pod's 1024.)
+        crate::raise_nofile();
         for n in [1, 8, 9, 100, 200] {
             let book = Book::new();
             let root = Direct::with(Fake::default(), &book);

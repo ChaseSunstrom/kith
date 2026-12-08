@@ -65,7 +65,7 @@ fn call(control: &File, command: u8, mut request: Vec<u8>) -> Result<Vec<u8>> {
     // (The kernel reads and writes no more than `data_size` bytes of the buffer, which
     // `request` set to the buffer's length.)
     if let Err(failed) = ioctl(control, number, &mut request) {
-        request.fill(0);
+        wipe(&mut request);
         return Err(failed);
     }
     Ok(request)
@@ -415,22 +415,64 @@ fn control() -> Result<File> {
 pub fn crypt(name: &str, device: &Path, from: u64, sectors: u64, key: &[u8]) -> Result<PathBuf> {
     let device = device.to_str().filter(|path| !path.contains(' '));
     let device = device.ok_or_else(|| Error::other("the device's path cannot be told to the kernel"))?;
-    let mut told = String::with_capacity(2 * key.len() + device.len() + 32);
-    told.push_str("aes-xts-plain64 ");
-    key.iter().for_each(|byte| told.push_str(&format!("{byte:02x}")));
-    told.push_str(&format!(" 0 {device} {from}"));
+    let told = table_text(device, from, key);
     let load = request(name, SECURE, Some((sectors, "crypt", &told)));
     // (The key is in `told` and in the request: neither is left lying in memory.)
-    told.into_bytes().fill(0);
+    wipe(&mut told.into_bytes());
     make(name, load)
+}
+
+/// The table's text: the cipher, the key's hex, then the device and where it starts. Its room
+/// is reserved whole, whatever `from` is: growing would leave the key's hex in freed memory.
+/// The tail is " 0 ", " " and a u64's 20 digits at most.
+fn table_text(device: &str, from: u64, key: &[u8]) -> String {
+    let mut told = String::with_capacity("aes-xts-plain64 ".len() + 2 * key.len() + device.len() + 48);
+    told.push_str("aes-xts-plain64 ");
+    key_hex(&mut told, key);
+    told.push_str(&format!(" 0 {device} {from}"));
+    told
+}
+
+/// Append the lowercase hex of `key` to `told`, straight from a digit table: no String
+/// per byte to be freed with the key's digits in it, and, as long as `told` has the room,
+/// no regrowth.
+fn key_hex(told: &mut String, key: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    told.reserve(2 * key.len());
+    for byte in key {
+        told.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        told.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
+}
+
+/// Write zeros over `bytes` in a way the optimiser cannot drop as a store to memory that is
+/// freed next (`fill` alone may be).
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
+
+/// Open the control device and create the mapping `name`: the control device, and the
+/// kernel's answer for the creation (it carries the device's number).
+fn create(name: &str) -> Result<(File, Vec<u8>)> {
+    let control = control()?;
+    let made = call(&control, CREATE, request(name, 0, None)?)?;
+    Ok((control, made))
 }
 
 /// Make the mapping `name` with the one table `load`, and put it in use. Says where the
 /// opened device is (`/dev/dm-N`). A mapping that fails is removed again.
 fn make(name: &str, load: Result<Vec<u8>>) -> Result<PathBuf> {
-    let control = control()?;
-    let made = call(&control, CREATE, request(name, 0, None)?)?;
-    let loaded = load.and_then(|load| call(&control, LOAD, load).map(|mut said| said.fill(0)));
+    // (A table that holds a key is wiped whichever way this ends, the control or the creation
+    // failing too.)
+    let (control, made) = match create(name) {
+        Ok(created) => created,
+        Err(failed) => {
+            load.into_iter().for_each(|mut load| wipe(&mut load));
+            return Err(failed);
+        }
+    };
+    let loaded = load.and_then(|load| call(&control, LOAD, load).map(|mut said| wipe(&mut said)));
     // (Suspend without its flag is resume: the table loaded becomes the one in use.)
     if let Err(failed) = loaded.and_then(|()| call(&control, SUSPEND, request(name, 0, None)?)) {
         let _ = call(&control, REMOVE, request(name, 0, None)?);
@@ -2899,6 +2941,34 @@ mod tests {
     #[test]
     fn sealing_a_running_test_program_answers() {
         assert!(seal_relro().is_ok());
+    }
+
+    /// The key's hex is written into the buffer the caller sized: no temporary String per
+    /// byte, no regrowth (a regrown buffer leaves a copy of the key in freed memory).
+    #[test]
+    fn key_hex_writes_in_place_without_regrowth() {
+        let mut told = String::with_capacity(8 + 2 * 4);
+        told.push_str("aes-xts-");
+        let at = told.as_ptr();
+        key_hex(&mut told, &[0x00, 0x0f, 0xa5, 0xff]);
+        assert_eq!(told, "aes-xts-000fa5ff");
+        assert_eq!((told.capacity(), told.as_ptr()), (16, at));
+    }
+
+    /// The table's text takes its room whole, the key's 128 digits included: a room that
+    /// left them out would grow, and the key's hex would be left in freed memory.
+    #[test]
+    fn key_hex_table_text_is_reserved_up_front() {
+        let told = table_text("/dev/vda7", 0, &[0xa5; 64]);
+        assert!(told.starts_with("aes-xts-plain64 a5a5") && told.ends_with(" 0 /dev/vda7 0"));
+        assert_eq!(told.capacity(), 16 + 128 + 9 + 48);
+    }
+
+    #[test]
+    fn wipe_zeroes_what_it_is_given() {
+        let mut bytes = b"aes-xts-plain64 000fa5ff 0 /dev/vda7 0".to_vec();
+        wipe(&mut bytes);
+        assert!(bytes.iter().all(|byte| *byte == 0));
     }
 
     #[test]
