@@ -665,7 +665,12 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert_eq!(code, 0, "{notes}");
     let kinds: Vec<&str> = out.lines().filter(|line| line.starts_with("kind: ")).collect();
     assert_eq!(kinds, ["kind: Volume", "kind: Workload"], "{out}");
-    assert!(out.contains("  node: n1\n  path: dev\n  replicas: 3\n"), "{out}");
+    // The Volume's path is named for the release (a Volume's path is in its namespace's
+    // directory: two renders with two names must not share one), and a sync every 30 minutes.
+    assert!(
+        out.contains("  node: n1\n  path: dev-kith-dev-work\n  replicas: 3\n  sync: 30m\n"),
+        "{out}"
+    );
     assert!(out.contains("    pod: true\n"), "{out}");
     assert!(
         out.contains("    deviceClaims:\n      - ci-kvm-n1\n      - seat\n"),

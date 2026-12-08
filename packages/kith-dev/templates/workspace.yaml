@@ -6,8 +6,9 @@ metadata:
   name: {{ name }}-work
 spec:
   node: {{ values.node | tojson }}
-  path: dev
+  path: {{ name }}-work
   replicas: {{ values.replicas }}
+  sync: {{ values.sync | tojson }}
 ---
 # The session: one replica, a pod (run as Kubernetes runs one), restarted if it ends.
 apiVersion: kith.dev/v1

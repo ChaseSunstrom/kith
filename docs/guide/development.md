@@ -214,6 +214,10 @@ node (beside a desktop seat, if it has one): a Volume for the checkout and the h
 and no credential or Secret is made or named here; put yours in a Secret and add it to the pod
 yourself.
 
+Scope cuts against the request: the package renders no VM Workload (the container tests are a
+recipe below), the cluster update is a recipe, not rendered, and the session does not resume
+after its node restarts (a non-goal, not done).
+
 ```sh
 kith package render packages/kith-dev --name dev --set node=alpha --set image=registry.example/me/dev:1 \
     --set user=1000 --set 'deviceClaims=[ci-kvm-alpha]' | kith apply -f -
@@ -226,7 +230,7 @@ kith package render packages/kith-dev --name dev --set node=alpha --set image=re
   pod's, and the package renders no VM Workload: add one beside the pod
   ([Virtual machines](hardware.md#virtual-machines)), or run `sh ci/remote.sh --vm` from your seat.
 - **The node's loss.** The pod restarts on the copy that synced last, the work as of its last
-  `sync` (5 minutes unless set on the Volume: commit and push what matters). Resuming the session
+  `sync` (every `sync`, 30 minutes by default: commit and push what matters). Resuming the session
   is not done here (a non-goal): the shell is new, the files are as the Volume had them.
 - **What the Volume holds.** Each copy is plain on its node's disk (an encrypted Volume cannot
   have replicas), so a login token or git credential under HOME is readable on every copy: keep
