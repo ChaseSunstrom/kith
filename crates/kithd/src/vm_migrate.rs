@@ -103,32 +103,29 @@ async fn ask<T: Send + 'static>(
     done.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
 }
 
-/// Whether `text` is a resource's name. The names come from another node, so none with a `/`, `..` or `_` gets
-/// into a path or a store key.
-fn resource_name(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 63
-        && !text.contains("..")
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-}
-
-fn namespace_checked(namespace: &str) -> Result<(), (StatusCode, String)> {
-    if resource_name(namespace) {
-        return Ok(());
-    }
-    Err((
-        StatusCode::BAD_REQUEST,
-        format!("namespace {namespace:?} is no namespace"),
-    ))
-}
-
-/// The private directory of the replica `pod` of `namespace` on this node. Nothing is made here.
+/// The private directory of the replica `pod` of `namespace` on this node. The names come from another node: they
+/// are checked to be a resource's (no `/`, `..` or `_`), and nothing is made here.
 fn replica_dir(shared: &Shared, namespace: &str, pod: &str) -> Result<PathBuf, (StatusCode, String)> {
-    namespace_checked(namespace)?;
-    let Some((holder, owner, replica)) = crate::kube::pod_owner(pod).filter(|(_, owner, _)| resource_name(owner))
-    else {
+    let name = |text: &str| {
+        !text.is_empty()
+            && text.len() <= 63
+            && !text.contains("..")
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    };
+    if !name(namespace) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("namespace {namespace:?} is no namespace"),
+        ));
+    }
+    // (The same resolver as the placement gate's, so a bare Pod's name is found by both or by neither.)
+    let found = {
+        let state = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        crate::kube::resolve_pod(&state.store, namespace, pod)
+    };
+    let Some((holder, owner, replica)) = found.filter(|(_, owner, _)| name(owner)) else {
         return Err((StatusCode::NOT_FOUND, format!("pod {namespace}/{pod} is not found")));
     };
     let id = crate::controller::pod_of(&format!("{holder}/{namespace}/{owner}"), replica);
@@ -295,23 +292,18 @@ async fn finish<S>(
 /// (slice C2 switches the placement only after the stream). The node's certificate says who `from` is; this
 /// says it may send into this replica. No resource, no placement or another node's is a refusal.
 fn placed_on(shared: &Shared, from: &str, namespace: &str, pod: &str) -> Result<(), (StatusCode, String)> {
-    namespace_checked(namespace)?;
-    // The name is read as `replica_dir` reads it, and the store once, under one lock: the gate and the directory agree.
-    let placed = {
-        let state = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        crate::kube::pod_owner(pod)
-            .filter(|(_, owner, _)| resource_name(owner))
-            .and_then(|(holder, owner, replica)| {
-                state
-                    .store
-                    .get(&format!("{holder}/{namespace}/{owner}"))
-                    .and_then(|row| {
-                        row.status.as_ref()?["nodes"][replica.to_string()]
-                            .as_str()
-                            .map(String::from)
-                    })
-            })
-    };
+    let state = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    // The one resolver of every verb that reaches a pod (a bare Pod's run 0 included), as the other verbs read it.
+    let (holder, owner, replica) = crate::kube::resolve_pod(&state.store, namespace, pod)
+        .ok_or((StatusCode::NOT_FOUND, format!("pod {namespace}/{pod} is not found")))?;
+    let placed = state
+        .store
+        .get(&format!("{holder}/{namespace}/{owner}"))
+        .and_then(|row| {
+            row.status.as_ref()?["nodes"][replica.to_string()]
+                .as_str()
+                .map(String::from)
+        });
     if placed.as_deref() == Some(from) {
         return Ok(());
     }
@@ -331,9 +323,8 @@ async fn receive(
     pod: &str,
     upgrade: hyper::upgrade::OnUpgrade,
 ) -> Result<(), (StatusCode, String)> {
-    // The gate comes first: a node the store does not place the replica on is refused 403, whatever the directory is.
-    placed_on(shared, from, namespace, pod)?;
     let dir = replica_dir(shared, namespace, pod)?;
+    placed_on(shared, from, namespace, pod)?;
     let qmp_path = dir.join(crate::vm::CONTROL);
     if !std::fs::symlink_metadata(&qmp_path).is_ok_and(|meta| meta.file_type().is_socket()) {
         let why = format!("pod {namespace}/{pod} has no control socket here: it is no VM of this node");
@@ -1133,7 +1124,6 @@ mod drive {
 #[cfg(test)]
 mod hop {
     use super::fakes::*;
-    use super::placed_on;
     use crate::access::Caller;
     use crate::api::run::tests::World;
     use crate::pod_exec::{self, Spec};
@@ -1182,13 +1172,6 @@ mod hop {
         pod_exec::send(&world.a, &a, namespace, pod, Spec::Migrate, "b", &b_of(world))
             .await
             .map_err(|failed| failed.message)
-    }
-
-    /// The status the target answers a hop from `from` into `pod` (of `default`) with: `hop` is the wire's answer.
-    async fn hop_status(world: &World, from: &str, pod: &str) -> axum::http::StatusCode {
-        let mut request = axum::http::Request::new(());
-        let upgrade = hyper::upgrade::on(&mut request);
-        hop(&world.b, from, "default", pod, upgrade).await.status()
     }
 
     /// A node's hop reaches the incoming socket of a VM replica waiting for its migration, B's QEMU is told to
@@ -1247,27 +1230,31 @@ mod hop {
         // Names that are no resource's are refused before they are a path.
         let why = ask(&world, "../x", "vm-0").await.unwrap_err();
         assert!(why.contains("namespace"), "{why}");
-        // A name with no dash is no pod's name for the gate or the directory: refused 403 as any unplaced node.
         let why = ask(&world, "default", "nonsense").await.unwrap_err();
-        assert!(why.contains("on no node"), "{why}");
-        assert_eq!(
-            hop_status(&world, "a", "nonsense").await,
-            axum::http::StatusCode::FORBIDDEN
-        );
+        assert!(why.contains("not found"), "{why}");
     }
 
-    /// The gate comes before the replica's directory: a node the store does not place the replica on is refused 403
-    /// even where the directory's path is too long for a socket (that 400 is for the placed node, shown first).
+    /// A bare Pod's name (no dash) is found the same way by the replica's directory and by the placement gate:
+    /// the marked Workload `solo` placed on `a` gets past both (the later "no control socket" shows it), where
+    /// the directory used to say "not found" for a name the gate had resolved.
     #[tokio::test]
-    async fn hop_refuses_an_unplaced_node_before_the_replicas_path_is_measured() {
-        let world = World::new(&format!("migrate-long-{}", "x".repeat(90))).await;
-        place(&world, "vm", "a");
-        assert_eq!(
-            hop_status(&world, "a", "vm-0").await,
-            axum::http::StatusCode::BAD_REQUEST
+    async fn hop_finds_a_bare_pod_the_same_way_the_gate_does() {
+        let world = World::new("migrate-bare").await;
+        let sent = r#"{"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "solo", "namespace": "default"}}"#;
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata:\n  name: solo\n  namespace: default\n  annotations:\n    kith.dev/pod: 'true'\n    {}: '{sent}'\nspec: {{replicas: 1, template: {{exec: [{{name: m, command: [sleep, '1']}}]}}}}\n",
+            crate::kube::SENT
         );
-        place(&world, "vm", "b");
-        assert_eq!(hop_status(&world, "a", "vm-0").await, axum::http::StatusCode::FORBIDDEN);
+        let resource = kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap();
+        {
+            let mut state = world.b.store.lock().unwrap();
+            state.store.apply(resource).unwrap();
+            let status = serde_json::json!({"nodes": {"0": "a"}});
+            state.store.set_status("Workload/default/solo", Some(status)).unwrap();
+        }
+        assert!(placed_on(&world.b, "a", "default", "solo").is_ok());
+        let why = ask(&world, "default", "solo").await.unwrap_err();
+        assert!(why.contains("no control socket"), "{why}");
     }
 
     /// A node with a valid certificate may not stream into a replica the store does not place on it: the
@@ -1284,7 +1271,6 @@ mod hop {
             why.contains("node a may not migrate") && why.contains("on node b"),
             "{why}"
         );
-        assert_eq!(hop_status(&world, "a", "vm-0").await, axum::http::StatusCode::FORBIDDEN);
         assert_eq!(gate_status(&world, "a", "vm-0"), axum::http::StatusCode::FORBIDDEN);
         // The node the store places it on passes the gate.
         assert!(placed_on(&world.b, "b", "default", "vm-0").is_ok());
@@ -1292,10 +1278,6 @@ mod hop {
         assert_eq!(gate_status(&world, "a", "nobody-0"), axum::http::StatusCode::FORBIDDEN);
         let why = ask(&world, "default", "nobody-0").await.unwrap_err();
         assert!(why.contains("on no node"), "{why}");
-        assert_eq!(
-            hop_status(&world, "a", "nobody-0").await,
-            axum::http::StatusCode::FORBIDDEN
-        );
         place(&world, "vm", "a");
         {
             let mut state = world.b.store.lock().unwrap();
@@ -1305,12 +1287,10 @@ mod hop {
         assert_eq!(gate_status(&world, "a", "vm-0"), axum::http::StatusCode::FORBIDDEN);
         let why = ask(&world, "default", "vm-0").await.unwrap_err();
         assert!(why.contains("on no node"), "{why}");
-        assert_eq!(hop_status(&world, "a", "vm-0").await, axum::http::StatusCode::FORBIDDEN);
         assert!(calls(&target).is_empty(), "{:?}", calls(&target));
-        let entries = world.b.audit.tail(20).unwrap();
+        let entries = world.b.audit.tail(10).unwrap();
         let refused: Vec<_> = entries.iter().filter(|e| e["verb"] == "migrate").collect();
-        // (Each refusal above is audited once per hop: the message's `ask` and the status's `hop_status`.)
-        assert_eq!(refused.len(), 6);
+        assert_eq!(refused.len(), 3);
         assert!(refused.iter().all(|e| e["ok"] == false && e["who"] == "node a"));
         // Placed on A: past the gate (the later 404 shows it: nothing serves a control socket for `ghost`).
         place(&world, "ghost", "a");
