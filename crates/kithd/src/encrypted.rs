@@ -5,7 +5,8 @@
 //! It is given a block device (a loop device), opened under aes-xts with a 512-bit key (what
 //! [`crate::crypt`] does for a node's whole state) and mounted where the volume's directory
 //! would be: `volumes/NS/NAME`. Its file system starts as the small ext4 one kith OS carries
-//! ([`SEED`]: a node has no mkfs) and is grown to the file's size where it is mounted.
+//! ([`SEED`]) and is grown to the file's size where it is mounted. A node that is not kith OS has
+//! no seed: its file system is made by the `mkfs.ext4` on its PATH, with mkfs's own sizing.
 //!
 //! The key is made by the volume's node and never written there. Every other node keeps it,
 //! in a file of its own state (`volume-keys/NS/NAME`), and hands it to the volume's node
@@ -16,12 +17,14 @@
 //
 // ponytail: a node with a lock record keeps the key wrapped under that record's secret (the disk's
 // config partition), bound to the volume's node, namespace and name, so a copy of its state alone
-// holds no key; the copies it kept before are wrapped at start, until one is wrapped, and a plain one it finds after
-// that is refused. One with no lock record keeps it as it is. A node that is not kith OS has no seed file: the file system
-// is made by the mkfs.ext4 on its PATH. A cluster of one node has nobody to keep a key and no encrypted
-// volume. What a Backup, an Image or a Share makes of the volume is not encrypted by this.
-// Why a volume is not open is in the Volume's status (`reason`) and its node's log. The file
-// system keeps the seed's journal (4 MiB) and its one inode for 32 KiB however big it grows,
+// holds no key; the copies it kept before are wrapped at start, once: a plain one found after a wrapped
+// one is read as it is, and not wrapped. One with no lock record keeps it as it is. A node that is not
+// kith OS has no seed file: the file system is made by the mkfs.ext4 on its PATH. A cluster of one node
+// has nobody to keep a key and no encrypted volume. What a Backup, an Image or a Share makes of the volume
+// is not encrypted by this.
+// Why a volume is not open is in the Volume's status (`reason`) and its node's log. A file system from the
+// seed keeps the seed's journal (4 MiB) and its one inode for 32 KiB however big it grows; one made by mkfs
+// has mkfs's journal and inode sizing for its size,
 // and a volume is as big as it was made: `size` is read once. A Volume that has been gone
 // from the store for a day (`GONE`, seen by each node on its own, only while it sees a leader,
 // and counted again after a restart) has its key copies erased where they are held (zeros,
@@ -119,10 +122,22 @@ fn asked(store: &Store, namespace: &str, name: &str, node: &str) -> Result<Dir, 
 /// Keep `key` as the volume's. One that is kept already stays: the same is fine, another is
 /// refused.
 fn keep(state: &Path, dir: &Dir, key: &[u8]) -> Result<(), String> {
-    if let Some(why) = bare_refusal(crate::crypt::holder(), crate::crypt::bare_copies_refused()) {
+    keep_held(
+        state,
+        dir,
+        key,
+        crate::crypt::holder(),
+        crate::crypt::bare_copies_refused(),
+    )
+}
+
+/// [`keep`] with the holder's secret and whether its lock record is unread given: the copy is wrapped
+/// under `secret`, or kept bare when there is none and it may be.
+fn keep_held(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>, unread: bool) -> Result<(), String> {
+    if let Some(why) = bare_refusal(secret, unread) {
         return Err(why.into());
     }
-    keep_under(state, dir, key, crate::crypt::holder())
+    keep_under(state, dir, key, secret)
 }
 
 /// Why a key copy may not be kept bare now, if it may not: with no lock secret while this start
@@ -194,24 +209,23 @@ fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Res
     }
 }
 
-/// Whether any wrapped copy (format 2) is kept under `volume-keys` in `state`. (ponytail: someone who
-/// deletes every wrapped copy resets this; a flag in the lock record on the config partition would not be.)
-fn wrapped_kept(state: &Path) -> bool {
-    found(state)
-        .iter()
-        .any(|copy| copy.owner.is_some() && std::fs::read(&copy.path).is_ok_and(|bytes| bytes.starts_with(STAMP)))
+/// Whether a copy is named: not a `.NAME.new` that a put or a seal cut short left (it is no copy).
+fn named(copy: &Found) -> bool {
+    !copy
+        .path
+        .file_name()
+        .is_some_and(|file| file.to_string_lossy().starts_with('.'))
 }
 
 /// Wrap every bare copy under `volume-keys` with `secret`, once: the copies kept before this build
-/// had a lock secret to wrap with. Once any copy is wrapped (format 2) nothing is wrapped any more,
-/// and a bare copy found after that is refused by [`held_under`]: there is no marker to
-/// delete, since a node that has written a wrapped copy has left the time before. A bare copy
+/// had a lock secret to wrap with. Once any named copy is wrapped (format 2) nothing is wrapped any
+/// more, and a bare copy found after that is read as it is (held_under). A bare copy
 /// left by a start cut short is made whole again when the volume's node gives the key (`keep_under`).
 /// Whoever writes the state of a node that has no wrapped copy at all is not stopped by this
 /// (ponytail: a flag in the lock record, on the config partition, would be).
 fn seal_bare(state: &Path, secret: &[u8]) {
     let all = found(state);
-    let wrapped = |copy: &Found| std::fs::read(&copy.path).is_ok_and(|bytes| bytes.starts_with(STAMP));
+    let wrapped = |copy: &Found| named(copy) && std::fs::read(&copy.path).is_ok_and(|bytes| bytes.starts_with(STAMP));
     if all.iter().any(|copy| copy.owner.is_some() && wrapped(copy)) {
         return;
     }
@@ -270,9 +284,7 @@ fn held(state: &Path, dir: &Dir) -> Result<Option<Vec<u8>>, String> {
 
 /// [`held`], a wrapped copy opened with `secret` and the volume it is bound to: refused when there
 /// is none, or it is not the one that wrapped it, or the copy is of another volume (not taken for
-/// no key: a volume's node would make a new one). A bare copy is read with no secret, and with one
-/// only while no wrapped copy is kept anywhere in the state (`wrapped_kept`): once one is, a bare one
-/// is no copy this node wrote, and is refused.
+/// no key: a volume's node would make a new one). A bare copy is read as it is, with or without a secret.
 fn held_under(state: &Path, dir: &Dir, secret: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
     let path = kept(state, dir);
     // (A file that is there and not read is not "keeps none": the volume's node would make a new key.)
@@ -299,10 +311,6 @@ fn held_under(state: &Path, dir: &Dir, secret: Option<&[u8]>) -> Result<Option<V
             .filter(|key| key.len() == KEY)
             .map(Some)
             .ok_or_else(|| "its key copy is not one this node's lock secret wrapped for this volume".to_string());
-    }
-    // (A bare copy once a wrapped one is kept is the downgrade a copy of the state would be: refused.)
-    if file.len() == KEY && secret.is_some() && wrapped_kept(state) {
-        return Err("its key copy is not wrapped, and this node has a lock secret".into());
     }
     // (Neither a bare key nor a stamped copy: damaged, or not ours. The `kith-vkey1` prefix of an
     // earlier draft never shipped, so no reader of it is kept.)
@@ -480,10 +488,10 @@ fn fresh_fs(device: &Path, seed: Option<File>, path: &std::ffi::OsStr) -> Result
                 eprintln!("kithd: mkfs.ext4 said: {}", String::from_utf8_lossy(&out.stderr).trim());
                 Err(format!("mkfs.ext4 failed ({})", out.status))
             }
-            Err(e) => Err(format!(
-                "{SEED} is absent (it comes with kith OS) and mkfs.ext4 is not run: {}",
-                e.kind()
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+                "{SEED} is absent (it comes with kith OS) and mkfs.ext4 is not on PATH"
             )),
+            Err(e) => Err(format!("mkfs.ext4 on PATH could not be run: {}", e.kind())),
         };
     };
     let mut through = File::options().write(true).open(device).map_err(said)?;
@@ -1239,8 +1247,7 @@ mod tests {
     }
 
     /// The copies kept before the node had a lock secret are wrapped at start; once one is wrapped
-    /// a plain one put in the state is not wrapped at any start after, and is refused while a wrapped
-    /// copy is kept (T-1031): there is no marker for whoever writes the state to delete.
+    /// a plain one put in the state is not wrapped at any start after, and is read as it is (T-1031).
     #[test]
     fn encrypted_key_copy_plain_ones_are_wrapped_once() {
         let (dir, secret, key) = (vault(), [5u8; 32], [7u8; KEY]);
@@ -1258,7 +1265,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&stray).unwrap(), [3u8; KEY]);
         // A copy planted after (any file the state's writer deletes along with it: a marker, a log) is
-        // not wrapped, start after start, and is refused while a wrapped copy is kept.
+        // not wrapped, start after start.
         let planted = Dir {
             name: "planted".into(),
             ..dir.clone()
@@ -1267,37 +1274,63 @@ mod tests {
         for _ in 0..2 {
             seal_bare(&state, &secret);
             assert_eq!(std::fs::read(kept(&state, &planted)).unwrap(), [1u8; KEY]);
-            let said = held_under(&state, &planted, Some(&secret)).unwrap_err();
-            assert!(said.contains("not wrapped"), "{said}");
-            // (With no secret it is still read: the copy the state's own reader has.)
-            assert_eq!(
-                held_under(&state, &planted, None).unwrap().as_deref(),
-                Some(&[1u8; KEY][..])
-            );
+            // (Read as it is, with a secret or without: a plain copy is what a node kept before it had one.)
+            for secret in [Some(&secret[..]), None] {
+                assert_eq!(
+                    held_under(&state, &planted, secret).unwrap().as_deref(),
+                    Some(&[1u8; KEY][..])
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&state);
     }
 
-    /// What `put` calls (`keep`) keeps the copy under the holder's secret when this process holds one,
-    /// and plain when it holds none: the holder is the process's, so both are checked against it.
-    /// Keeping is refused bare only while a start could not read its lock record (T-1031).
+    /// A `.NAME.new` a put or a seal cut short left is no copy: a wrapped one there does not stop the
+    /// bare copies being wrapped at the next start, and is not read as a copy (T-1031).
     #[test]
-    fn encrypted_key_copy_is_kept_under_the_holder_and_not_bare_when_its_record_is_unread() {
-        let (dir, key) = (vault(), [4u8; KEY]);
-        let state = state("key-holder");
-        keep(&state, &dir, &key).unwrap();
+    fn encrypted_key_copy_stray_new_is_no_wrapped_copy() {
+        let (dir, secret, key) = (vault(), [5u8; 32], [7u8; KEY]);
+        let state = state("key-stray");
+        keep_under(&state, &dir, &key, None).unwrap();
+        let stray = kept(&state, &dir).with_file_name(".stray.new");
+        std::fs::write(&stray, [b"kith-volume-key format 2\n".as_slice(), &[9u8; 60]].concat()).unwrap();
+        seal_bare(&state, &secret);
         let file = std::fs::read(kept(&state, &dir)).unwrap();
-        match crate::crypt::holder() {
-            Some(secret) => {
-                assert!(file.starts_with(b"kith-volume-key format 2\n"));
-                assert_eq!(
-                    held_under(&state, &dir, Some(secret)).unwrap().as_deref(),
-                    Some(&key[..])
-                );
-            }
-            None => assert_eq!(file, key),
-        }
-        assert_eq!(held(&state, &dir).unwrap().as_deref(), Some(&key[..]));
+        assert!(file.starts_with(b"kith-volume-key format 2\n"));
+        assert_eq!(
+            held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
+            Some(&key[..])
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// The production keep (`keep_held`, what `put` calls with the holder's secret) wraps the copy under
+    /// a secret it is given, keeps it bare with none, and keeps none bare while a start could not read
+    /// its lock record (T-1031). The holder is the process's, so the secret is given here, not read.
+    #[test]
+    fn encrypted_key_copy_is_kept_wrapped_by_the_secret_and_not_bare_when_its_record_is_unread() {
+        let (dir, key, secret) = (vault(), [4u8; KEY], [5u8; 32]);
+        let state = state("key-holder");
+        keep_held(&state, &dir, &key, Some(&secret), false).unwrap();
+        let file = std::fs::read(kept(&state, &dir)).unwrap();
+        assert!(file.starts_with(b"kith-volume-key format 2\n"));
+        assert_eq!(
+            held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
+            Some(&key[..])
+        );
+        let plain = Dir {
+            name: "plain".into(),
+            ..dir.clone()
+        };
+        keep_held(&state, &plain, &key, None, false).unwrap();
+        assert_eq!(std::fs::read(kept(&state, &plain)).unwrap(), key);
+        let unread = Dir {
+            name: "unread".into(),
+            ..dir.clone()
+        };
+        let said = keep_held(&state, &unread, &key, None, true).unwrap_err();
+        assert!(said.contains("not read"), "{said}");
+        assert!(!kept(&state, &unread).exists());
         assert!(bare_refusal(None, true).is_some());
         assert!(bare_refusal(None, false).is_none());
         assert!(
@@ -1354,7 +1387,13 @@ mod tests {
         let empty = state.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         let why = fresh_fs(&device, None, empty.as_os_str()).unwrap_err();
-        assert!(why.contains("mkfs.ext4"), "{why}");
+        assert!(why.contains("mkfs.ext4") && why.contains("not on PATH"), "{why}");
+        // One that is there and cannot be run (not executable) is said so, not as absent (no exec: no ETXTBSY).
+        let unrunnable = state.join("unrunnable");
+        std::fs::create_dir_all(&unrunnable).unwrap();
+        std::fs::write(unrunnable.join("mkfs.ext4"), "not a program").unwrap();
+        let why = fresh_fs(&device, None, unrunnable.as_os_str()).unwrap_err();
+        assert!(why.contains("could not be run") && !why.contains("absent"), "{why}");
         // One that fails says so in short: its words are in the log, not in a status the namespace reads.
         std::fs::write(bin.join("mkfs.ext4"), "#!/bin/sh\necho 'secret path /x' >&2\nexit 3\n").unwrap();
         let mut failed = fresh_fs(&device, None, bin.as_os_str());

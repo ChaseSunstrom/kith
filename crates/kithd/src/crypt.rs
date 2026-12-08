@@ -331,17 +331,32 @@ pub(crate) fn held_record(
     }
 }
 
+/// Fill `buf` from `at` of `file`: past its end the rest is left as it is (zeros: a copy the disk does
+/// not have is no copy), and an I/O error is said.
+fn read_part(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        match file.read_at(&mut buf[got..], at + got as u64) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Set when this start could not read the lock record it would hold: a key copy kept bare then
 /// would be one a copy of the state alone holds, so none is kept by this start (`encrypted.rs`).
-static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BARE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn refuse_bare_copies(why: &str) {
-    UNREAD.store(true, std::sync::atomic::Ordering::Relaxed);
+    BARE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
     eprintln!("kithd: the lock record is not read, so no key copy is kept bare: {why}");
 }
 
 pub(crate) fn bare_copies_refused() -> bool {
-    UNREAD.load(std::sync::atomic::Ordering::Relaxed)
+    BARE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn holder() -> Option<&'static [u8]> {
@@ -616,7 +631,7 @@ impl Record {
     /// not a file system to mount as it lies.
     pub fn read(config: &Path) -> Result<Option<Record>, String> {
         let mut bytes = vec![0; 2 * ROOM];
-        let read = File::open(config).and_then(|config| config.read_exact_at(&mut bytes, AT));
+        let read = File::open(config).and_then(|config| read_part(&config, &mut bytes, AT));
         let (record, copy) = bytes.split_at(ROOM);
         // (The copy, where a write was cut in the record: it was written first.)
         let said = &mut |line: &str| eprintln!("{line}");
@@ -629,7 +644,9 @@ impl Record {
                 return Err(ERASED.into());
             }
             (Ok(()), record) => record,
-            (Err(_), _) => None,
+            // (No config partition is no record; one that is there and is not read is not taken for none.)
+            (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => None,
+            (Err(e), _) => return Err(format!("this node's lock record is not read: {}", e.kind())),
         })
     }
 
@@ -3320,6 +3337,13 @@ mod tests {
             Ok(Some(record.clone())),
             "started again, state mounted"
         );
+        // A partition with no room for the copy: the record is read from its own place, not taken for none.
+        disk.set_len(AT + ROOM as u64).unwrap();
+        assert_eq!(
+            held_record(None, false, Some(&path)),
+            Ok(Some(record.clone())),
+            "the copy is past the end"
+        );
         assert_eq!(
             held_record(None, true, Some(&path)),
             Ok(None),
@@ -4238,6 +4262,8 @@ mod tests {
         assert!(Record::read(Path::new(&path)).is_err());
         disk.write_all_at(&[0; 2 * ROOM], AT).unwrap();
         assert_eq!(Record::read(Path::new(&path)), Ok(None));
+        // A partition that cannot be read is said, not taken for no record.
+        assert!(Record::read(&std::env::temp_dir()).is_err());
         // Erased: a record that was there is zeros, as read back.
         many.write(&disk, AT).unwrap();
         assert!(Record::read(Path::new(&path)).unwrap().is_some());
