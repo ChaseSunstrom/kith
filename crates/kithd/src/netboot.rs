@@ -28,9 +28,9 @@
 // per answer: a minute on a slow network (HTTP is the fast way, but only for firmware that has it).
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, oneshot};
 
@@ -47,6 +47,32 @@ const TFTP_TRANSFERS: usize = 8;
 /// The port this node serves other nodes on: where a machine installed from here joins.
 pub static PORT: OnceLock<u16> = OnceLock::new();
 
+/// When netboot is off again. Both clocks are kept, and it is off once either has come: a clock
+/// stepped back does not extend it (the monotonic one), and a suspend still counts toward the hour
+/// (the wall-clock one).
+#[derive(Clone, Copy, PartialEq)]
+struct Deadline {
+    wall: SystemTime,
+    mono: Instant,
+}
+
+impl Deadline {
+    fn after(hour: Duration) -> Self {
+        Deadline {
+            wall: SystemTime::now() + hour,
+            mono: Instant::now() + hour,
+        }
+    }
+
+    /// The time left by the clock that has less of it; none once it has come.
+    fn left(self) -> Option<Duration> {
+        let wall = self.wall.duration_since(SystemTime::now()).unwrap_or_default();
+        let mono = self.mono.saturating_duration_since(Instant::now());
+        let left = wall.min(mono);
+        (!left.is_zero()).then_some(left)
+    }
+}
+
 struct Active {
     image: Arc<Vec<u8>>,
     /// Where in `image` the answers go.
@@ -60,8 +86,8 @@ struct Active {
     /// with it too. (Not for a node on the Cluster's switch: the machines follow the Cluster.)
     mesh: bool,
     machines: BTreeMap<Mac, Machine>,
-    /// When it is off again: wall-clock time, so that a suspend counts toward the hour.
-    until: SystemTime,
+    /// When it is off again (`Deadline`).
+    until: Deadline,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -593,13 +619,30 @@ const HTTP_CONNECTIONS: usize = 16;
 /// a second.
 const HTTP_PER_PEER: usize = 2;
 
+/// Of all connections, the most that one /24 of peers may hold: one address (or a few on one
+/// segment) cannot take every place. A connection past it is closed, and takes no one's place.
+const HTTP_PER_NET: usize = 4;
+
 /// The connections open: those not yet naming a machine (`pre`), oldest first, each with the sender
-/// that ends it when it is given up; and the named ones, by machine. Shared by every card's listener.
+/// that ends it when it is given up; the named ones, by machine; and all of them by peer /24
+/// (`nets`). Shared by every card's listener.
 #[derive(Default)]
 struct Open {
     next: u64,
     pre: BTreeMap<u64, oneshot::Sender<()>>,
     machines: BTreeMap<Mac, usize>,
+    nets: BTreeMap<[u8; 3], usize>,
+}
+
+/// The /24 a peer is in: the first three bytes of its IPv4 address (one bucket for any other).
+fn net_of(peer: SocketAddr) -> [u8; 3] {
+    match peer {
+        SocketAddr::V4(peer) => {
+            let [a, b, c, _] = peer.ip().octets();
+            [a, b, c]
+        }
+        SocketAddr::V6(_) => [0; 3],
+    }
 }
 
 impl Open {
@@ -627,6 +670,8 @@ struct Slot {
     open: Slots,
     id: u64,
     machine: Option<Mac>,
+    /// The /24 of the peer, whose count (`Open::nets`) this place is in.
+    net: [u8; 3],
 }
 
 impl Slot {
@@ -652,13 +697,18 @@ impl Drop for Slot {
         if let (None, Some(mac)) = (open.pre.remove(&self.id), self.machine) {
             give_back(&mut open.machines, mac);
         }
+        give_back(&mut open.nets, self.net);
     }
 }
 
-/// A place for a new connection, and the receiver that says it was given up. When all are taken,
-/// the oldest pre-auth connection gives its place up; when every one is a named machine's, none.
-fn admit(open: &Slots) -> Option<(Slot, oneshot::Receiver<()>)> {
+/// A place for a new connection from `net`, and the receiver that says it was given up. A /24 at
+/// its `HTTP_PER_NET` takes no more (the connection is refused). When all `HTTP_CONNECTIONS` are
+/// taken, the oldest pre-auth connection gives its place up; when every one is a named machine's, none.
+fn admit(open: &Slots, net: [u8; 3]) -> Option<(Slot, oneshot::Receiver<()>)> {
     let mut counts = open.lock().unwrap_or_else(PoisonError::into_inner);
+    if counts.nets.get(&net).copied().unwrap_or(0) >= HTTP_PER_NET {
+        return None;
+    }
     if counts.total() >= HTTP_CONNECTIONS {
         let (_, given_up) = counts.pre.pop_first()?;
         let _ = given_up.send(());
@@ -667,10 +717,12 @@ fn admit(open: &Slots) -> Option<(Slot, oneshot::Receiver<()>)> {
     let id = counts.next;
     counts.next += 1;
     counts.pre.insert(id, tx);
+    *counts.nets.entry(net).or_default() += 1;
     let slot = Slot {
         open: open.clone(),
         id,
         machine: None,
+        net,
     };
     Some((slot, rx))
 }
@@ -688,13 +740,14 @@ const HTTP_HEAD_SECS: u64 = 10;
 async fn http(listener: tokio::net::TcpListener, open: Slots) {
     let mut connections = tokio::task::JoinSet::new();
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((stream, from)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
         while connections.try_join_next().is_some() {}
-        // (Closed at once, when it is dropped, if every place is a named machine's.)
-        let Some((slot, mut given_up)) = admit(&open) else {
+        // (Closed at once, when it is dropped, if its /24 has its share or every place is a named
+        // machine's.)
+        let Some((slot, mut given_up)) = admit(&open, net_of(from)) else {
             continue;
         };
         connections.spawn(async move {
@@ -910,11 +963,11 @@ pub async fn on(
     for (socket, address) in pxe {
         tasks.push(tokio::spawn(dhcp(socket, Some(address))));
     }
-    let until = SystemTime::now() + Duration::from_secs(minutes * 60);
-    // (Not in `tasks`: it ends its own netboot, and would wait for itself.) It watches the wall clock,
-    // which runs on through a suspend, and goes once this netboot is not the one on.
+    let until = Deadline::after(Duration::from_secs(minutes * 60));
+    // (Not in `tasks`: it ends its own netboot, and would wait for itself.) It watches both clocks
+    // (`Deadline`), and goes once this netboot is not the one on.
     tokio::spawn(async move {
-        while let Some(left) = left(until) {
+        while let Some(left) = until.left() {
             if !is_on(until) {
                 return;
             }
@@ -963,7 +1016,7 @@ pub async fn off_and_wait() {
 
 /// The timer's end: turns netboot off if the one it was set for (`until`) is still the one on, and
 /// only then. Gives the tasks to wait for, or none if that one is not on.
-fn expire(until: SystemTime) -> Option<Vec<tokio::task::JoinHandle<()>>> {
+fn expire(until: Deadline) -> Option<Vec<tokio::task::JoinHandle<()>>> {
     let mut guard = active();
     if guard.as_ref()?.until != until {
         return None;
@@ -972,16 +1025,8 @@ fn expire(until: SystemTime) -> Option<Vec<tokio::task::JoinHandle<()>>> {
 }
 
 /// Whether netboot is on, and is the one that `until` was set for.
-fn is_on(until: SystemTime) -> bool {
+fn is_on(until: Deadline) -> bool {
     active().as_ref().is_some_and(|active| active.until == until)
-}
-
-/// The time left until `until`, if it has not come.
-fn left(until: SystemTime) -> Option<Duration> {
-    until
-        .duration_since(SystemTime::now())
-        .ok()
-        .filter(|left| !left.is_zero())
 }
 
 /// Whether it is on, for how long, and which machines have had the file.
@@ -990,7 +1035,7 @@ pub fn status() -> serde_json::Value {
         None => serde_json::json!({ "on": false }),
         Some(active) => serde_json::json!({
             "on": true,
-            "secondsLeft": left(active.until).unwrap_or_default().as_secs(),
+            "secondsLeft": active.until.left().unwrap_or_default().as_secs(),
             "disk": active.disk,
             "encrypt": active.encrypt,
             "machines": active.machines.iter().map(|(mac, machine)| serde_json::json!({
@@ -1277,7 +1322,7 @@ mod tests {
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
+            until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![],
         });
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1373,7 +1418,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(true))]),
-            until: SystemTime::now() + Duration::from_secs(60),
+            until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![serving],
         });
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1502,7 +1547,7 @@ mod tests {
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
+            until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
 
@@ -1613,32 +1658,76 @@ mod tests {
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
             machines: machines.into_iter().collect(),
-            until: SystemTime::now() + Duration::from_secs(60),
+            until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
         server
     }
 
-    /// Connections that have named no machine take every place, all from one address (no place is
-    /// kept by address): a machine's GET is still served, and the oldest of them is the one given up.
+    /// A connection from `from` (127/8 is all this machine's loopback), to `server`.
+    async fn connect_from(server: SocketAddr, from: [u8; 4]) -> tokio::net::TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from((Ipv4Addr::from(from), 0))).unwrap();
+        socket.connect(server).await.unwrap()
+    }
+
+    /// Pre-auth connections from every /24 take all the places (each /24 its share): a machine's GET
+    /// from a /24 with none is served, and the oldest pre-auth connection is the one given up.
     #[tokio::test]
     async fn netboot_pre_auth_connections_do_not_stop_a_valid_get() {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let _serial = SERIAL.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = on_for_http(listener, vec![(CARD, machine(false))]);
         let mut flood = Vec::new();
-        for _ in 0..HTTP_CONNECTIONS {
-            flood.push(tokio::net::TcpStream::connect(server).await.unwrap());
+        for net in 0..(HTTP_CONNECTIONS / HTTP_PER_NET) as u8 {
+            for _ in 0..HTTP_PER_NET {
+                flood.push(connect_from(server, [127, 0, net, 1]).await);
+            }
         }
-        let (head, body) = get(server, "GET", &format!("/{}", file(&CARD, SECRET))).await;
-        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
-        assert_eq!(body.len(), 8000);
+        let mut stream = connect_from(server, [127, 0, 9, 1]).await;
+        stream
+            .write_all(format!("GET /{} HTTP/1.1\r\n\r\n", file(&CARD, SECRET)).as_bytes())
+            .await
+            .unwrap();
+        let mut heard = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut heard)).await;
+        assert!(matches!(read, Ok(Ok(_))), "{read:?}");
+        assert!(heard.starts_with(b"HTTP/1.1 200 "), "{heard:?}");
         let given_up = tokio::time::timeout(Duration::from_secs(5), flood[0].read_to_end(&mut Vec::new())).await;
         assert!(
             matches!(given_up, Ok(Ok(0))),
             "the oldest was not given up: {given_up:?}"
         );
+        for task in off() {
+            let _ = task.await;
+        }
+    }
+
+    /// One /24 cannot take every HTTP place: its connection past `HTTP_PER_NET` is closed, while a
+    /// machine's GET from another /24 is served.
+    #[tokio::test]
+    async fn netboot_a_net_cannot_take_every_http_place() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _serial = SERIAL.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = on_for_http(listener, vec![(CARD, machine(false))]);
+        let mut flood = Vec::new();
+        for _ in 0..=HTTP_PER_NET {
+            flood.push(connect_from(server, [127, 0, 0, 1]).await);
+        }
+        let mut closed = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), flood[HTTP_PER_NET].read_to_end(&mut closed)).await;
+        assert!(matches!(read, Ok(Ok(0))) && closed.is_empty(), "{read:?}");
+        let mut stream = connect_from(server, [127, 0, 1, 1]).await;
+        stream
+            .write_all(format!("GET /{} HTTP/1.1\r\n\r\n", file(&CARD, SECRET)).as_bytes())
+            .await
+            .unwrap();
+        let mut heard = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut heard)).await;
+        assert!(matches!(read, Ok(Ok(_))), "{read:?}");
+        assert!(heard.starts_with(b"HTTP/1.1 200 "), "{heard:?}");
         for task in off() {
             let _ = task.await;
         }
@@ -1683,16 +1772,20 @@ mod tests {
         let _serial = SERIAL.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = on_for_http(listener, vec![(CARD, machine(false))]);
-        let mut valid = tokio::net::TcpStream::connect(server).await.unwrap();
+        let mut valid = connect_from(server, [127, 0, 9, 1]).await;
         valid
             .write_all(format!("GET /{} HTTP/1.1\r\n\r\n", file(&CARD, SECRET)).as_bytes())
             .await
             .unwrap();
-        // (The first byte of its answer says it is named: it is the oldest connection here.)
+        // (The first byte of its answer says it is named: its place is the machine's.)
         let mut heard = vec![valid.read_u8().await.unwrap()];
+        // (Pre-auth connections from each /24 up to its share, enough to take every place: the oldest
+        // pre-auth one is given up for the last, and the named one is not.)
         let mut flood = Vec::new();
-        for _ in 0..HTTP_CONNECTIONS + 2 {
-            flood.push(tokio::net::TcpStream::connect(server).await.unwrap());
+        for net in 0..(HTTP_CONNECTIONS / HTTP_PER_NET) as u8 {
+            for _ in 0..HTTP_PER_NET {
+                flood.push(connect_from(server, [127, 0, net, 1]).await);
+            }
         }
         let read = tokio::time::timeout(Duration::from_secs(10), valid.read_to_end(&mut heard)).await;
         assert!(matches!(read, Ok(Ok(_))), "{read:?}");
@@ -1756,7 +1849,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
+            until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
         assert!(tokio::net::TcpStream::connect(server).await.is_ok());
@@ -1798,7 +1891,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::new(),
-            until: SystemTime::now() + Duration::from_secs(60),
+            until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![holder],
         });
         off_and_wait().await;
@@ -1832,11 +1925,11 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::new(),
-            until: SystemTime::now() + Duration::from_secs(MINUTES * 30),
+            until: Deadline::after(Duration::from_secs(MINUTES * 30)),
             tasks: vec![],
         });
         assert!((1790..=1800).contains(&status()["secondsLeft"].as_u64().unwrap()));
-        active().as_mut().unwrap().until = SystemTime::now();
+        active().as_mut().unwrap().until = Deadline::after(Duration::ZERO);
         assert_eq!(status()["secondsLeft"], 0);
         assert!(off().is_empty());
         assert_eq!(status()["on"], false);
@@ -1860,7 +1953,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(MINUTES * 30),
+            until: Deadline::after(Duration::from_secs(MINUTES * 30)),
             tasks: vec![],
         });
         assert!(
@@ -1907,7 +2000,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
+            until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![],
         });
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1956,7 +2049,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
+            until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![],
         });
         let slots = Arc::new(Semaphore::new(0));
@@ -1990,16 +2083,16 @@ mod tests {
         let holder = tokio::spawn({
             let open = open.clone();
             async move {
-                let (mut slot, _) = admit(&open).expect("a place");
+                let (mut slot, _) = admit(&open, [10, 0, 0]).expect("a place");
                 assert!(slot.name(CARD), "a machine with no place");
-                let _pre_auth = admit(&open).expect("a place");
+                let _pre_auth = admit(&open, [10, 0, 0]).expect("a place");
                 panic!("a connection that fails");
             }
         });
         assert!(holder.await.unwrap_err().is_panic());
         let counts = open.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(
-            counts.pre.is_empty() && counts.machines.is_empty(),
+            counts.pre.is_empty() && counts.machines.is_empty() && counts.nets.is_empty(),
             "the places of a panicked connection are not given back"
         );
     }
@@ -2009,7 +2102,7 @@ mod tests {
     #[tokio::test]
     async fn netboot_the_timer_ends_only_its_own_netboot() {
         let _serial = SERIAL.lock().await;
-        let until = SystemTime::now() + Duration::from_secs(60);
+        let until = Deadline::after(Duration::from_secs(60));
         *active() = Some(Active {
             image: Arc::new(Vec::new()),
             at: 0,
@@ -2021,7 +2114,7 @@ mod tests {
             until,
             tasks: vec![],
         });
-        assert!(expire(until + Duration::from_secs(1)).is_none());
+        assert!(expire(Deadline::after(Duration::from_secs(61))).is_none());
         assert_eq!(status()["on"], true);
         assert!(expire(until).is_some());
         assert_eq!(status()["on"], false);
