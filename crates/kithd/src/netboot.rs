@@ -18,9 +18,11 @@
 //!
 //! Each machine's file is named with a secret of its own (16 random bytes, made when netboot
 //! is turned on), so the MAC alone does not name it: a host on that network cannot fetch it by
-//! guessing or scanning. It is not hidden from one that listens: the answers carry the name, so
-//! whoever can listen on that network during the hour reads the secret and the token, and could
-//! join one node in the machine's place. It is good once.
+//! scanning TFTP or HTTP. It is not hidden from the network: the proxy answer carries the name,
+//! and PXE has no way to prove who asks, so a host that sends a question with the machine's MAC
+//! is answered with the name, as one that listens is. Whoever gets it reads the token and could
+//! join one node in the machine's place. It is good once. (The answer to a question with a MAC
+//! that is not named is none.) Open: T-1637's follow-up (ANDON.md).
 //
 // ponytail: the file (38 MB) is held in memory while this is on, and TFTP sends one block
 // per answer: a minute on a slow network (HTTP is the fast way, but only for firmware that has it).
@@ -28,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 
@@ -58,7 +60,8 @@ struct Active {
     /// with it too. (Not for a node on the Cluster's switch: the machines follow the Cluster.)
     mesh: bool,
     machines: BTreeMap<Mac, Machine>,
-    until: Instant,
+    /// When it is off again: wall-clock time, so that a suspend counts toward the hour.
+    until: SystemTime,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -587,8 +590,10 @@ const HTTP_CONNECTIONS: usize = 16;
 /// Of those, the most that one address may hold: a machine needs one, and firmware may keep a second.
 const HTTP_PER_PEER: usize = 2;
 
-/// Of those, the most that one /24 may hold: the hosts of one subnet cannot take every place.
-const HTTP_PER_NET: usize = 8;
+/// Of those, the most that one /24 may hold: a quarter, so two subnets full of attackers leave
+/// the places of a third to its hosts. (A machine's own subnet is not known here: a /24 cap is no
+/// reservation, and four subnets full still refuse it. Open: ANDON.md.)
+const HTTP_PER_NET: usize = 4;
 
 /// The connections open, all of them and by address and by /24. Shared by every card's listener.
 #[derive(Default)]
@@ -808,6 +813,11 @@ pub async fn on(
         return Err(format!("`{disk}` is not a disk's name, or `only`"));
     }
     let releases = releases()?;
+    // (Refused before anything is stopped: a netboot that is on stays on for a refused request.)
+    let cards = cards();
+    if cards.is_empty() {
+        return Err("netboot found no card with an IPv4 address to serve HTTP on".into());
+    }
     // (Waited for: until a task is gone its socket holds the port.)
     for task in off() {
         let _ = task.await;
@@ -823,8 +833,9 @@ pub async fn on(
         bound(69).map_err(failed("port 69 (TFTP)"))?,
         bound(4011).map_err(failed("port 4011"))?,
     );
-    // HTTP is on the cards' own addresses, the ones the answers name in the URL, not on every one.
-    let cards = cards();
+    // HTTP is on each card's own address: the URL the answers give names the address the machine
+    // reaches this node by, which is one of them. Every card with an IPv4 address gets one; which
+    // cards are the PXE network's is not known here (not bound narrower: T-1637's follow-up).
     let mut webs = Vec::new();
     for (_, address) in &cards {
         let web = std::net::TcpListener::bind((*address, HTTP_PORT))
@@ -835,8 +846,12 @@ pub async fn on(
             .map_err(failed("port 8069 (HTTP)"))?;
         webs.push(web);
     }
-    if webs.is_empty() {
-        return Err("netboot found no card with an IPv4 address to serve HTTP on".into());
+    // (The PXE sockets are opened before anything is spawned: one that fails refuses netboot, rather
+    // than leaving it on for the cards that did answer.)
+    let mut pxe = Vec::new();
+    for (card, address) in &cards {
+        let socket = crate::dhcp::socket(card, 67).map_err(|e| format!("netboot cannot answer PXE on {card}: {e}"))?;
+        pxe.push((socket, *address));
     }
     let mut held = BTreeMap::new();
     for mac in machines {
@@ -857,20 +872,28 @@ pub async fn on(
     tasks.extend(webs.into_iter().map(|web| tokio::spawn(http(web, open.clone()))));
     // ponytail: the addresses are those the cards have now; one that changes while netboot is on
     // is not followed (a machine on it is told a URL that does not answer). Turn netboot on again.
-    for (card, address) in cards {
-        match crate::dhcp::socket(&card, 67) {
-            Ok(socket) => tasks.push(tokio::spawn(dhcp(socket, Some(address)))),
-            Err(e) => eprintln!("kithd: netboot: not answering on {card}: {e}"),
-        }
+    for (socket, address) in pxe {
+        tasks.push(tokio::spawn(dhcp(socket, Some(address))));
     }
-    let until = Instant::now() + Duration::from_secs(minutes * 60);
-    tasks.push(tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
-        // (Its own netboot only: one turned on since is not this timer's to end.)
-        if expire(until).is_some() {
+    let until = SystemTime::now() + Duration::from_secs(minutes * 60);
+    // (Not in `tasks`: it ends its own netboot, and would wait for itself.) It watches the wall clock,
+    // which runs on through a suspend, and goes once this netboot is not the one on.
+    tokio::spawn(async move {
+        while let Some(left) = left(until) {
+            if !is_on(until) {
+                return;
+            }
+            tokio::time::sleep(left.min(Duration::from_secs(5))).await;
+        }
+        // (Its own netboot only: one turned on since is not this timer's to end. Its tasks are waited
+        // for, as off() waits: their sockets are closed when it returns.)
+        if let Some(tasks) = expire(until) {
+            for task in tasks {
+                let _ = task.await;
+            }
             eprintln!("kithd: netboot: off again, {minutes} minutes after it was turned on");
         }
-    }));
+    });
     *active() = Some(Active {
         image: Arc::new(image),
         at,
@@ -897,12 +920,25 @@ pub fn off() -> Vec<tokio::task::JoinHandle<()>> {
 
 /// The timer's end: turns netboot off if the one it was set for (`until`) is still the one on, and
 /// only then. Gives the tasks to wait for, or none if that one is not on.
-fn expire(until: Instant) -> Option<Vec<tokio::task::JoinHandle<()>>> {
+fn expire(until: SystemTime) -> Option<Vec<tokio::task::JoinHandle<()>>> {
     let mut guard = active();
     if guard.as_ref()?.until != until {
         return None;
     }
     guard.take().map(Active::stop)
+}
+
+/// Whether netboot is on, and is the one that `until` was set for.
+fn is_on(until: SystemTime) -> bool {
+    active().as_ref().is_some_and(|active| active.until == until)
+}
+
+/// The time left until `until`, if it has not come.
+fn left(until: SystemTime) -> Option<Duration> {
+    until
+        .duration_since(SystemTime::now())
+        .ok()
+        .filter(|left| !left.is_zero())
 }
 
 /// Whether it is on, for how long, and which machines have had the file.
@@ -911,7 +947,7 @@ pub fn status() -> serde_json::Value {
         None => serde_json::json!({ "on": false }),
         Some(active) => serde_json::json!({
             "on": true,
-            "secondsLeft": active.until.saturating_duration_since(Instant::now()).as_secs(),
+            "secondsLeft": left(active.until).unwrap_or_default().as_secs(),
             "disk": active.disk,
             "encrypt": active.encrypt,
             "machines": active.machines.iter().map(|(mac, machine)| serde_json::json!({
@@ -1198,7 +1234,7 @@ mod tests {
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
-            until: Instant::now() + Duration::from_secs(60),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![],
         });
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1294,7 +1330,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(true))]),
-            until: Instant::now() + Duration::from_secs(60),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![serving],
         });
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1423,7 +1459,7 @@ mod tests {
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
-            until: Instant::now() + Duration::from_secs(60),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
 
@@ -1506,7 +1542,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
-        let began = Instant::now();
+        let began = std::time::Instant::now();
         let mut heard = Vec::new();
         let read = tokio::time::timeout(Duration::from_secs(15), reader.read_to_end(&mut heard));
         let _ = read.await.expect("the server lets a slow head go");
@@ -1573,7 +1609,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: Instant::now() + Duration::from_secs(60),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
         assert!(tokio::net::TcpStream::connect(server).await.is_ok());
@@ -1606,11 +1642,11 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::new(),
-            until: Instant::now() + Duration::from_secs(MINUTES * 30),
+            until: SystemTime::now() + Duration::from_secs(MINUTES * 30),
             tasks: vec![],
         });
         assert!((1790..=1800).contains(&status()["secondsLeft"].as_u64().unwrap()));
-        active().as_mut().unwrap().until = Instant::now();
+        active().as_mut().unwrap().until = SystemTime::now();
         assert_eq!(status()["secondsLeft"], 0);
         assert!(off().is_empty());
         assert_eq!(status()["on"], false);
@@ -1635,7 +1671,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: Instant::now() + Duration::from_secs(60),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![],
         });
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1684,7 +1720,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: Instant::now() + Duration::from_secs(60),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![],
         });
         let slots = Arc::new(Semaphore::new(0));
@@ -1711,40 +1747,45 @@ mod tests {
         }
     }
 
-    /// One /24 holds eight HTTP connections at most, so five hosts of it with two each cannot take
-    /// every place: the two that are past the eighth are closed at once, and a host of another /24
-    /// is still served.
-    #[tokio::test]
-    async fn netboot_http_caps_one_slash_24_at_eight_connections() {
-        use tokio::io::AsyncReadExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = listener.local_addr().unwrap();
-        let serving = tokio::spawn(http(listener, Default::default()));
-        // (All of 127/8 is this machine: each host below is an address of 127.0.0.0/24.)
+    /// One /24 holds four HTTP connections at most: five hosts of it with one each take four and the
+    /// fifth is refused. Production `admit` is called with addresses, so no socket is bound (and
+    /// no loopback alias is needed, as macOS and a busy CI have none).
+    #[test]
+    fn netboot_http_caps_one_slash_24_at_four_connections() {
+        let open = Slots::default();
+        let from = |host: u8, net: u8| SocketAddrV4::new(Ipv4Addr::new(10, 0, net, host), 4000);
+        let held: Vec<_> = (2..=5).map(|host| admit(&open, from(host, 0))).collect();
+        assert!(
+            held.iter().all(Option::is_some),
+            "a /24 refused a place before four were held"
+        );
+        assert!(
+            admit(&open, from(6, 0)).is_none(),
+            "a /24 held more than four connections"
+        );
+    }
+
+    /// The per-/24 cap keeps a place for a third subnet: two subnets, each with two addresses of two
+    /// connections, fill sixteen places at most with the cap at four per /24 (eight of sixteen),
+    /// and a host of a third /24 is served.
+    #[test]
+    fn netboot_http_keeps_a_place_for_a_third_slash_24() {
+        let open = Slots::default();
+        let from = |host: u8, net: u8| SocketAddrV4::new(Ipv4Addr::new(10, 0, net, host), 4000);
         let mut held = Vec::new();
-        let mut refused = 0;
-        for host in 2..=6u8 {
-            for _ in 0..2 {
-                let socket = tokio::net::TcpSocket::new_v4().unwrap();
-                socket.bind(SocketAddr::from(([127, 0, 0, host], 0))).unwrap();
-                let mut stream = socket.connect(server).await.unwrap();
-                let mut byte = [0; 1];
-                match tokio::time::timeout(Duration::from_millis(200), stream.read(&mut byte)).await {
-                    Ok(Ok(0)) => refused += 1,
-                    _ => held.push(stream),
+        for net in [0, 1] {
+            for host in [2, 3] {
+                for _ in 0..2 {
+                    held.push(admit(&open, from(host, net)));
                 }
             }
         }
-        assert_eq!(refused, 2, "a /24 held more than eight connections");
-
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(SocketAddr::from(([127, 1, 0, 2], 0))).unwrap();
-        let mut stream = socket.connect(server).await.unwrap();
-        let mut byte = [0; 1];
-        let other = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut byte)).await;
-        assert!(other.is_err(), "a host of another /24 is refused: {other:?}");
-        drop(held);
-        serving.abort();
+        assert!(
+            held.iter().all(Option::is_some),
+            "an attacker's two /24s were refused a place"
+        );
+        assert!(admit(&open, from(4, 0)).is_none() && admit(&open, from(4, 1)).is_none());
+        assert!(admit(&open, from(2, 2)).is_some(), "a host of a third /24 is refused");
     }
 
     /// A connection that panics gives its place back: its peer may have two again.
@@ -1772,7 +1813,7 @@ mod tests {
     #[tokio::test]
     async fn netboot_the_timer_ends_only_its_own_netboot() {
         let _serial = SERIAL.lock().await;
-        let until = Instant::now() + Duration::from_secs(60);
+        let until = SystemTime::now() + Duration::from_secs(60);
         *active() = Some(Active {
             image: Arc::new(Vec::new()),
             at: 0,
