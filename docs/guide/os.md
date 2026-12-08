@@ -721,9 +721,11 @@ SECRET is 32 hex digits, random to each machine and made when netboot is turned 
 with the MAC alone, or with a guessed secret, gets a 404, so a host on the network cannot fetch it
 by scanning. Either way it is unencrypted and unsigned, with the machine's join token in it, and it goes once,
 to a named machine only; any other request gets a 404, and the port is closed when netboot is off.
-A request must arrive within 10 seconds. The port takes 16 connections at once: a connection that has not
-yet named a machine's secret gives its place to a new one when all 16 are taken, so a host that floods the port
-cannot shut a machine out; once a request names a secret, its connection keeps its place, and a machine holds two.
+A request must arrive within 10 seconds. The port takes 16 connections at once. A connection that has not
+yet named a machine's secret gives its place to a new one when all 16 are taken: the oldest such connection
+of the address holding the most of them, so a host that floods the port cannot shut a machine out. An address
+holds two such connections at most, and a third is closed. Once a request names a secret, its connection keeps
+its place, and a machine holds two.
 A piece of a download not taken within 10 seconds of the one before ends it, and no download runs past an hour.
 A TFTP request for a machine's file from another address does not end the transfer in progress.
 Anyone on that network segment who claims a named card's address while netboot is on gets that

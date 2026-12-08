@@ -649,12 +649,12 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
 - **Netboot (`PUT /v1/netboot`) is on for an hour at most, for a named machine's file.** Each
   file is named with a random per-machine secret, so the MAC alone does not fetch it (HTTP and
   TFTP alike), and one peer's TFTP request does not end another's transfer; HTTP holds at most
-  four connections per /24 (sixteen in all, two per named machine) and TFTP eight transfers. Not
-  defended: the proxy-DHCP answer that carries the secret goes to whoever asks with a machine's
-  MAC (broadcast, or unicast to the asker on port 4011), so any host on the segment that can ask
-  reads it and can fetch the file and its join token; a host on another /24 that opens the sixteen
-  pre-auth places can still push the oldest one out; and the HTTP and TFTP ports are on every
-  card's address, not only the PXE network's. Open: ANDON.md.
+  sixteen connections in all, two per named machine and two per address before naming, and TFTP
+  eight transfers. Not defended: the proxy-DHCP answer that carries the secret is broadcast, so
+  any host on the segment that hears the machine's question reads it and can fetch the file and
+  its join token; a host that opens pre-auth places from sixteen addresses can still push a
+  machine's pre-auth place out; and the HTTP and TFTP ports are on every card's address, not only
+  the PXE network's. Open: ANDON.md.
 
 - **Whoever may apply a Workload, a NodeWorkload or a Job runs code on the cluster's
   nodes.** A container is kept small by default (see "A container" above), and its
