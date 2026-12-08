@@ -120,7 +120,12 @@ fn replica_dir(shared: &Shared, namespace: &str, pod: &str) -> Result<PathBuf, (
             format!("namespace {namespace:?} is no namespace"),
         ));
     }
-    let Some((holder, owner, replica)) = crate::kube::pod_owner(pod).filter(|(_, owner, _)| name(owner)) else {
+    // (The same resolver as the placement gate's, so a bare Pod's name is found by both or by neither.)
+    let found = {
+        let state = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        crate::kube::resolve_pod(&state.store, namespace, pod)
+    };
+    let Some((holder, owner, replica)) = found.filter(|(_, owner, _)| name(owner)) else {
         return Err((StatusCode::NOT_FOUND, format!("pod {namespace}/{pod} is not found")));
     };
     let id = crate::controller::pod_of(&format!("{holder}/{namespace}/{owner}"), replica);
@@ -1227,6 +1232,29 @@ mod hop {
         assert!(why.contains("namespace"), "{why}");
         let why = ask(&world, "default", "nonsense").await.unwrap_err();
         assert!(why.contains("not found"), "{why}");
+    }
+
+    /// A bare Pod's name (no dash) is found the same way by the replica's directory and by the placement gate:
+    /// the marked Workload `solo` placed on `a` gets past both (the later "no control socket" shows it), where
+    /// the directory used to say "not found" for a name the gate had resolved.
+    #[tokio::test]
+    async fn hop_finds_a_bare_pod_the_same_way_the_gate_does() {
+        let world = World::new("migrate-bare").await;
+        let sent = r#"{"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "solo", "namespace": "default"}}"#;
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata:\n  name: solo\n  namespace: default\n  annotations:\n    kith.dev/pod: 'true'\n    {}: '{sent}'\nspec: {{replicas: 1, template: {{exec: [{{name: m, command: [sleep, '1']}}]}}}}\n",
+            crate::kube::SENT
+        );
+        let resource = kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap();
+        {
+            let mut state = world.b.store.lock().unwrap();
+            state.store.apply(resource).unwrap();
+            let status = serde_json::json!({"nodes": {"0": "a"}});
+            state.store.set_status("Workload/default/solo", Some(status)).unwrap();
+        }
+        assert!(placed_on(&world.b, "a", "default", "solo").is_ok());
+        let why = ask(&world, "default", "solo").await.unwrap_err();
+        assert!(why.contains("no control socket"), "{why}");
     }
 
     /// A node with a valid certificate may not stream into a replica the store does not place on it: the
