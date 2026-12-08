@@ -710,7 +710,8 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert!(out.contains("        runAsUser: 1000\n"), "{out}");
     assert!(out.contains("  replicas: 1\n  sync: 6h\n"), "{out}");
     assert!(!out.contains("encrypted"), "{out}");
-    assert!(out.contains("    deviceClaims:\n      - ci-kvm-your-node\n"), "{out}");
+    // The default claim follows the node named: node=n1 asks for ci-kvm-n1, not the placeholder.
+    assert!(out.contains("    deviceClaims:\n      - ci-kvm-n1\n"), "{out}");
     // An encrypted Volume (one copy, all of `size` taken from the start): the Volume says so,
     // and so do the notes.
     let (code, out, notes) = sandbox.kith(&[
@@ -781,6 +782,25 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     ]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("        runAsUser: 1000\n"), "{out}");
+    // The session is never root: user 0 is refused by the schema's minimum, and so is one past
+    // the last uid. Both are the package's own promise (values.yaml: never root).
+    for user in ["user=0", "user=65536"] {
+        let (code, _, err) = sandbox.kith(&[
+            "package",
+            "render",
+            package,
+            "--name",
+            "dev",
+            "--set",
+            "node=n1",
+            "--set",
+            "image=x:1",
+            "--set",
+            user,
+        ]);
+        assert_ne!(code, 0, "{user} must fail the render: {err}");
+        assert!(err.contains("user"), "{err}");
+    }
     // A relative mount path is refused at render, not when the pod starts.
     let (code, _, _) = sandbox.kith(&[
         "package",

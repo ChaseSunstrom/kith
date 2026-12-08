@@ -29,8 +29,9 @@ spec:
   replicas: 1
   template:
     pod: true
-    {%- if values.deviceClaims %}
-    deviceClaims: {{ values.deviceClaims | tojson }}
+    {%- set claims = values.deviceClaims if values.deviceClaims is defined else ["ci-kvm-" ~ values.node] %}
+    {%- if claims %}
+    deviceClaims: {{ claims | tojson }}
     {%- endif %}
     containers:
       - name: dev

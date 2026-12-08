@@ -233,8 +233,8 @@ kith package render packages/kith-dev --name dev --set node=alpha --set image=re
 
 The release name and `-kith-dev` (the full name, `dev-kith-dev` here) is at most 58 characters.
 
-- **/dev/kvm.** The default names the claim `ci-kvm-your-node`: set it to `ci-kvm-NODE` for the
-  node (as above). Apply the Device and the DeviceClaim `ci-kvm-NODE` yourself, in the namespace,
+- **/dev/kvm.** Unset, the claim is `ci-kvm-NODE` for the node you name (as above). Apply the
+  Device and the DeviceClaim `ci-kvm-NODE` yourself, in the namespace,
   as [`sh ci/remote.sh --vm`](#testing-on-several-nodes) does. The pod runs on that node, so
   `sh ci/vm.sh` boots there. `deviceClaims=[]` names none.
 - **The container tests are not run by the package or from the pod.** They start containers, so

@@ -31,10 +31,9 @@ replicas: 1
 # Each sync resends the whole Volume, so it is long: the work after the last sync is lost with
 # the node, so commit and push what matters.
 sync: 6h
-# The DeviceClaims (in this namespace) the pod holds: by default the node's /dev/kvm claim
-# ci-kvm-NODE, as ci/remote.sh applies it (set the placeholder to ci-kvm-<your node>; the Device and
-# the claim must exist in the namespace). The pod runs on the node that has the device. [] for none.
-deviceClaims: [ci-kvm-your-node]
+# The DeviceClaims (in this namespace) the pod holds. Left unset, it is the node's /dev/kvm claim
+# ci-kvm-NODE, as ci/remote.sh applies it (the Device and the claim must exist in the namespace).
+# The pod runs on the node that has the device. Set a list to name your own; [] for none.
 # What the session is promised on its node: the pod holds 2 CPUs and 4Gi of memory, and may write
 # 50Gi outside the Volume (its writable root and scratch, where the build output, cargo's registry
 # and rustup's toolchains are): past that the pod is replaced.
