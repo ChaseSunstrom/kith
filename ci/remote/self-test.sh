@@ -297,6 +297,7 @@ EOF
     ) >"$t/vm/7.log" 2>&1 && die "--vm: a CAP_MB that is not digits was accepted"
     grep -q '^SUMMARY exit=2 test=alone .*why=CAP_MB$' "$t/vm/7.log" || die "--vm: a bad CAP_MB is not exit 2 with its reason: $(cat "$t/vm/7.log")"
     # a gcc that leaves half a file and fails: the shim is not there to be taken for built next time
+    # shellcheck disable=SC2016 # (the stub's)
     printf '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho half >"$2"\nexit 1\n' >"$t/bin/gcc" && chmod +x "$t/bin/gcc"
     mkdir "$t/vg"
     # shellcheck disable=SC2030,SC2031 # (the PATH is the subshell's: the node's)

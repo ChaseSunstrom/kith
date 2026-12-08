@@ -196,6 +196,10 @@ fn keep_with(
     let parent = path.parent().unwrap_or(state);
     let mut made = std::fs::DirBuilder::new();
     made.recursive(true).mode(0o700).create(parent).map_err(failed)?;
+    // Zeros are an erase cut short (forget writes them, then unlinks): no key, so it goes.
+    if std::fs::read(&path).is_ok_and(|held| held.iter().all(|&b| b == 0)) {
+        std::fs::remove_file(&path).map_err(failed)?;
+    }
     // Whole under another name first, then given its name only if nothing has it: a key is
     // there entirely or not at all, and never in place of another.
     let new = temp(parent, &dir.name);
@@ -314,6 +318,11 @@ fn held_under(state: &Path, dir: &Dir, secret: Option<&[u8]>) -> Result<Option<S
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("its key copy is not read: {}", e.kind())),
     };
+    // Zeros are an erase cut short (forget writes them, then unlinks): no key, not served, and a key
+    // sent again takes its place (keep_with removes them).
+    if file.len() == KEY && file.iter().all(|&b| b == 0) {
+        return Ok(None);
+    }
     if let Some(rest) = file.strip_prefix(STAMP) {
         let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
         let format = std::str::from_utf8(&rest[..digits])
@@ -1566,6 +1575,15 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         let file = state.join("volume-keys/a/default/vault");
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        // An erase cut short (zeros written, the file not yet gone) keeps no key: it is not
+        // served, and a key sent again takes its place.
+        std::fs::write(&file, [0u8; KEY]).unwrap();
+        assert_eq!(held(&state, &dir).unwrap(), None);
+        keep(&state, &dir, &other).unwrap();
+        assert_eq!(
+            held(&state, &dir).unwrap().as_deref().map(Vec::as_slice),
+            Some(&other[..])
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 
