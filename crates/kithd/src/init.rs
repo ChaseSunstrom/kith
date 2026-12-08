@@ -377,8 +377,13 @@ fn disk(partition: &std::path::Path) -> Option<std::ffi::OsString> {
 
 /// The device of the partition named `label`. Where the root is a verity device, only
 /// a partition of the disk the root is on will do: a stick with a partition named `state`
-/// must not become the node's store, nor one named `root-b` its next system.
+/// must not become the node's store, nor one named `root-b` its next system. A test finds
+/// none, as on a development machine, even where it runs on a kith OS node (a Job's pod sees
+/// the node's `/sys`): no test writes the node's own disk.
 pub(crate) fn labelled(label: &str) -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     let slaves = std::path::Path::new(ROOT_SLAVES);
     let verity = slaves.parent().is_some_and(std::path::Path::exists);
     let ours = root_slave(slaves).and_then(|under| disk(&under));
