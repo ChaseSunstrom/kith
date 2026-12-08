@@ -1215,6 +1215,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
     }
 
+    /// A bare copy of the same key that cannot be wrapped (its staging write fails) stays bare and is
+    /// not given back as kept: the put is an error, and the bare copy is still there (T-1031).
+    #[test]
+    fn encrypted_key_copy_bare_upgrade_that_fails_is_an_error() {
+        let (dir, secret) = (vault(), [5u8; 32]);
+        let state = state("key-upgrade-fails");
+        let file = kept(&state, &dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, [1u8; KEY]).unwrap();
+        // (A directory where the staging file goes: the stage fails, as a full disk would.)
+        std::fs::create_dir(file.with_file_name(".vault.new")).unwrap();
+        assert!(keep_under(&state, &dir, &[1u8; KEY], Some(&secret)).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), [1u8; KEY]);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
     /// A key copy that is there and is neither a bare key nor a wrapped one (cut short, damaged, an
     /// earlier draft's) is refused, with or without a secret: not "keeps none" (T-1031).
     #[test]
@@ -1266,8 +1282,7 @@ mod tests {
     }
 
     /// The copies kept before the node had a lock secret are wrapped at start; once one is wrapped
-    /// a plain one put in the state is not wrapped at any start after, and is refused while a wrapped
-    /// copy is kept (T-1031): there is no marker for whoever writes the state to delete.
+    /// a plain one put in the state is not wrapped at any start after, and is still read (T-1031).
     #[test]
     fn encrypted_key_copy_plain_ones_are_wrapped_once() {
         let (dir, secret, key) = (vault(), [5u8; 32], [7u8; KEY]);
@@ -1285,7 +1300,8 @@ mod tests {
         );
         assert_eq!(std::fs::read(&stray).unwrap(), [3u8; KEY]);
         // A copy planted after (any file the state's writer deletes along with it: a marker, a log) is
-        // not wrapped, start after start, and is refused while a wrapped copy is kept.
+        // not wrapped, start after start, and is still read while a wrapped copy is kept (the brief: a
+        // plain file already there is read as before).
         let planted = Dir {
             name: "planted".into(),
             ..dir.clone()
@@ -1294,8 +1310,10 @@ mod tests {
         for _ in 0..2 {
             seal_bare(&state, &secret);
             assert_eq!(std::fs::read(kept(&state, &planted)).unwrap(), [1u8; KEY]);
-            let said = held_under(&state, &planted, Some(&secret)).unwrap_err();
-            assert!(said.contains("not wrapped"), "{said}");
+            assert_eq!(
+                held_under(&state, &planted, Some(&secret)).unwrap().as_deref(),
+                Some(&[1u8; KEY][..])
+            );
             // (With no secret it is still read: the copy the state's own reader has.)
             assert_eq!(
                 held_under(&state, &planted, None).unwrap().as_deref(),
@@ -1391,7 +1409,7 @@ mod tests {
         // ETXTBSY, which is no fault of the code under test. Tried again, a few times.)
         let mut made = fresh_fs(&device, None, bin.as_os_str());
         for _ in 0..40 {
-            if !made.as_ref().is_err_and(|why| why.contains("ExecutableFileBusy")) {
+            if !made.as_ref().is_err_and(|why| why.contains("executable file busy")) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1418,7 +1436,7 @@ mod tests {
         std::fs::write(bin.join("mkfs.ext4"), "#!/bin/sh\necho 'secret path /x' >&2\nexit 3\n").unwrap();
         let mut failed = fresh_fs(&device, None, bin.as_os_str());
         for _ in 0..40 {
-            if !failed.as_ref().is_err_and(|why| why.contains("ExecutableFileBusy")) {
+            if !failed.as_ref().is_err_and(|why| why.contains("executable file busy")) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
