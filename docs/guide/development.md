@@ -230,9 +230,31 @@ kith package render packages/kith-dev --name dev --set node=alpha --set image=re
   Device and the DeviceClaim `ci-kvm-NODE` yourself, in the namespace, as
   [`sh ci/remote.sh --vm`](#testing-on-several-nodes) does, then name the claim in `deviceClaims`
   (as above). The pod runs on that node, so `sh ci/vm.sh` boots there.
-- **The container tests are not run by the package.** They need that node's kernel, not the
-  pod's, and the package renders no VM Workload: add one beside the pod
-  ([Virtual machines](hardware.md#virtual-machines)), or run `sh ci/remote.sh --vm` from your seat.
+- **The container tests are not run by the package.** They start containers, so they need a
+  kernel and a kithd of their own, not the pod's. The recipe is a VM Workload beside the pod: the
+  same `ci-kvm-NODE` claim for `/dev/kvm`, and a disk in the workspace's Volume (a kith OS image
+  you build with `os/build.sh`; the machine boots it from its firmware, and runs where the Volume
+  is). The machine is one replica; see [Virtual machines](hardware.md#virtual-machines) for the
+  fields.
+
+  ```yaml
+  apiVersion: kith.dev/v1
+  kind: Workload
+  metadata: { name: dev-vm }
+  spec:
+    replicas: 1
+    template:
+      deviceClaims: [ci-kvm-alpha]    # the claim the pod names, for /dev/kvm
+      vms:
+        - name: kith
+          firmware: /usr/share/edk2/x64/OVMF.4m.fd
+          disks: [{ volume: dev-work, file: kith-os.img, size: 40Gi }]
+          cpus: 4
+          memory: 8Gi
+          resources: { cpu: 4, memory: 9Gi }
+  ```
+
+  Not run on a cluster here. Or run `sh ci/remote.sh --vm` from your seat.
 - **The node's loss.** With `replicas` of 2 or more, the pod restarts on the copy that synced
   last, the work as of its last `sync` (every `sync`, 30 minutes by default: commit and push what
   matters). With the default of 1 the Volume has one copy, and its node's loss loses the work. The
