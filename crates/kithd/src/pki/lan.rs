@@ -22,7 +22,11 @@ const LEAF_LIFE: Duration = Duration::from_secs(90 * 86_400);
 /// kept is the first one made, and what a leaf needs of its issuer is the name and the key.
 fn root_params() -> CertificateParams {
     let mut params = CertificateParams::default();
-    params.distinguished_name.push(DnType::CommonName, "kith LAN CA");
+    // Not the name of `Ca::lan`'s root (`expose.issuer: cluster`): a device that trusts both
+    // must tell them apart, and each is trusted for its own names only.
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "kith LAN root for .kith.local");
     // No CA below it: a leaf only.
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::DigitalSignature];
@@ -131,6 +135,47 @@ impl Lan {
     }
 }
 
+impl Ca {
+    /// The LAN root (`.kith.local`), kept beside the CA key as `lan.key` and `lan.crt`: read back
+    /// by a restart, so the root every client trusts does not change under it. Made on first use;
+    /// a key with no certificate, or the reverse, is an error (a new key made over one would end
+    /// the root every client trusts). Without a directory it lives as long as this `Ca` does.
+    pub fn lan_root(&self) -> Fallible<Arc<Lan>> {
+        let mut held = self.root.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(root) = held.as_ref() {
+            return Ok(root.clone());
+        }
+        let read = |file: &str| -> Fallible<Option<String>> {
+            let Some(dir) = &self.dir else { return Ok(None) };
+            match std::fs::read_to_string(dir.join(file)) {
+                Ok(text) => Ok(Some(text)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("reading {file}: {e}")),
+            }
+        };
+        let root = match (read("lan.key")?, read("lan.crt")?) {
+            (Some(key), Some(cert)) => Lan::read(&key, cert)?,
+            (None, None) => {
+                let made = Lan::create()?;
+                if let Some(dir) = &self.dir {
+                    // (The key first: a certificate with no key beside it is the one that is refused.)
+                    write_private(&dir.join("lan.key"), &made.key_pem())?;
+                    write_private(&dir.join("lan.crt"), &made.cert)?;
+                }
+                made
+            }
+            _ => {
+                return Err(
+                    "the LAN root's key and certificate are not both there: remove the one left to make a root".into(),
+                );
+            }
+        };
+        let root = Arc::new(root);
+        *held = Some(root.clone());
+        Ok(root)
+    }
+}
+
 /// A client that trusts `root` and nothing else, with the name checked as a browser does (a test's).
 #[cfg(test)]
 pub fn trusting(root: &str) -> ClientConfig {
@@ -234,39 +279,28 @@ mod tests {
     }
 
     #[test]
-    fn the_lan_root_is_kept_with_the_ca_key_and_made_for_a_directory_that_has_none() {
+    fn the_lan_root_is_kept_beside_the_ca_key_and_read_back_by_a_restart() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kithd-lan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let ca = Ca::create().unwrap();
-        let (cert, key) = ca.issue("alpha").unwrap();
-        let me = Identity {
-            name: "alpha".into(),
-            ca: ca.cert.clone(),
-            cert,
-            key,
-        };
-        save(&dir, &me, Some(&ca)).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = Ca::create().unwrap().keep_in(&dir);
+        let first = ca.lan_root().unwrap();
         let mode = std::fs::metadata(dir.join("lan.key")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        let loaded = load(&dir).unwrap().unwrap().1.unwrap();
-        // The same root, and its reloaded key still signs for it.
-        assert_eq!(loaded.lan.cert, ca.lan.cert);
-        let (leaf, _) = loaded.lan.issue("web").unwrap();
-        assert!(verified(&ca.lan.cert, &leaf, "web.kith.local"));
-
-        // A node from before the LAN CA: its first load makes one and the second finds it.
-        std::fs::remove_file(dir.join("lan.key")).unwrap();
+        // A restart (a Ca over the same directory) has the same root, and its key still signs for it.
+        let restarted = Ca::create().unwrap().keep_in(&dir);
+        let second = restarted.lan_root().unwrap();
+        assert_eq!(first.cert, second.cert);
+        let (leaf, _) = second.issue("web").unwrap();
+        assert!(verified(&first.cert, &leaf, "web.kith.local"));
+        // Not the cluster's root, which vouches for no .kith.local name.
+        assert!(!verified(&ca.cert, &leaf, "web.kith.local"));
+        // A key with no certificate beside it is refused, and the key is not made again over.
         std::fs::remove_file(dir.join("lan.crt")).unwrap();
-        let first = load(&dir).unwrap().unwrap().1.unwrap();
-        let second = load(&dir).unwrap().unwrap().1.unwrap();
-        assert_eq!(first.lan.cert, second.lan.cert);
-        assert_ne!(first.lan.cert, ca.lan.cert);
-        let mode = std::fs::metadata(dir.join("lan.key")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        // A node that holds no CA key has no LAN root either.
-        std::fs::remove_file(dir.join("ca.key")).unwrap();
-        assert!(load(&dir).unwrap().unwrap().1.is_none());
+        let partial = Ca::create().unwrap().keep_in(&dir);
+        assert!(partial.lan_root().is_err());
+        assert!(dir.join("lan.key").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

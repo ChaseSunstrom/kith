@@ -371,6 +371,8 @@ fn lan_hosts(
             proxy: false,
             routes: Vec::new(),
             headers: Vec::new(),
+            // (Its certificate is the LAN CA's, made by `keep_lan`, not the cluster's for `issuer: cluster`.)
+            cluster: false,
         };
         hosts.insert(host, exposed);
     }
@@ -1118,11 +1120,11 @@ async fn put(shared: &Shared, key: &str, data: Value) -> Result<(), String> {
     shared.submit_node(command).await.map(drop).map_err(|e| e.to_string())
 }
 
-/// On the node that holds the CA (`lan`): the LAN root's certificate kept in [`LAN_CA`] while any
+/// On the node that holds the CA (`ca`): the LAN root's certificate kept in [`LAN_CA`] while any
 /// Service has a LAN name, and a certificate made for each LAN host that has none good (the
 /// ingress nodes serve it from its Secret as any other: `look`). A host is tried once in half a
 /// minute (`tried`): one the store refuses is not made again at every change of it.
-async fn keep_lan(shared: &Shared, lan: &crate::pki::lan::Lan, prefix: Ipv6Addr, tried: &mut BTreeMap<String, u64>) {
+async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried: &mut BTreeMap<String, u64>) {
     let (named, kept, due) = {
         let state = shared.store.lock().expect("nothing panics holding the store");
         let hosts = exposed(&state.store, prefix).0;
@@ -1142,9 +1144,20 @@ async fn keep_lan(shared: &Shared, lan: &crate::pki::lan::Lan, prefix: Ipv6Addr,
         let kept = secret(&state.store, LAN_CA).get("ca.crt").cloned();
         (!hosts.is_empty(), kept, due)
     };
+    // (The root is made only once a Service has a LAN name: a CA node with none makes no key.)
+    if !named {
+        return;
+    }
+    let lan = match ca.lan_root() {
+        Ok(lan) => lan,
+        Err(e) => {
+            eprintln!("kithd: ingress: no LAN CA: {e}");
+            return;
+        }
+    };
     let lately =
         |tried: &BTreeMap<String, u64>, what: &str| tried.get(what).is_some_and(|at| now().saturating_sub(*at) < 30);
-    if named && kept.as_deref() != Some(lan.cert.as_str()) && !lately(tried, LAN_CA) {
+    if kept.as_deref() != Some(lan.cert.as_str()) && !lately(tried, LAN_CA) {
         tried.insert(LAN_CA.to_string(), now());
         if let Err(e) = put(shared, LAN_CA, json!({ "ca.crt": lan.cert })).await {
             eprintln!("kithd: ingress: keeping the LAN CA's certificate: {e}");
@@ -1387,6 +1400,7 @@ pub async fn run(
     let mut generation = shared.generation.subscribe();
     let mut tried = BTreeMap::new();
     let mut issued = BTreeMap::new();
+    let mut lan_tried = BTreeMap::new();
     // (The term whose first order followed a linearizable read: a new leader's store may lag the old leader's.)
     let mut read_term: Option<u64> = None;
     // (Since when orders wait on a worker; the hosts last ordered without waiting on one.)
@@ -1419,6 +1433,7 @@ pub async fn run(
             for (host, of) in &own {
                 issue_cluster(&shared, ca, host, of, CLUSTER_LIFE, now(), &mut issued).await;
             }
+            keep_lan(&shared, ca, prefix, &mut lan_tried).await;
         }
         if worker && acme.is_some() && !said {
             said = true;
@@ -3201,6 +3216,55 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
             json!({ "view": true, "serves": { "ingress": true }, "thumbprint": "print" }),
         );
         assert!(unanswered(&store, "print").is_empty());
+    }
+
+    /// On the node that holds the CA, `keep_lan` keeps the LAN root (in `LAN_CA`, the one a client
+    /// is given) and makes a certificate for each LAN host, once: a second pass makes nothing again.
+    #[tokio::test]
+    async fn keep_lan_keeps_the_lan_root_and_makes_a_certificate_for_each_lan_host() {
+        use crate::cluster::{Cluster, pinned_peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of("keep-lan", control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web, namespace: shop }\n\
+                      spec: { selector: { app: web }, ports: [{ port: 80 }], lan: {} }\n---\n";
+        let resources = Resource::from_source(source).unwrap().into_iter().map(Result::unwrap);
+        let apply = kith_store::Command::Apply {
+            resources: resources.collect(),
+            at: now(),
+        };
+        shared.submit(apply).await.unwrap();
+
+        let prefix = kith_mesh::prefix(b"ca");
+        let held = shared.cluster.as_ref().unwrap().ca.as_ref().unwrap();
+        let mut tried = BTreeMap::new();
+        keep_lan(&shared, held, prefix, &mut tried).await;
+        let root = held.lan_root().unwrap();
+        let (kept, made) = {
+            let state = shared.store.lock().unwrap();
+            (
+                secret(&state.store, LAN_CA),
+                secret(&state.store, "Secret/shop/tls-web.kith.local"),
+            )
+        };
+        assert_eq!(kept.get("ca.crt"), Some(&root.cert));
+        assert_ne!(root.cert, held.cert);
+        assert!(crate::pki::certified(&made["tls.crt"], &made["tls.key"], "web.kith.local").is_ok());
+        assert!(fresh(&made["tls.crt"], &made["tls.key"], "web.kith.local", now()));
+
+        keep_lan(&shared, held, prefix, &mut tried).await;
+        let again = {
+            let state = shared.store.lock().unwrap();
+            secret(&state.store, "Secret/shop/tls-web.kith.local")
+        };
+        assert_eq!(again, made);
     }
 
     /// A host that says `issuer: cluster` gets its certificate from the cluster CA, by the node

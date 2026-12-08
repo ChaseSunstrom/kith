@@ -165,6 +165,8 @@ pub struct Ca {
     /// Where the LAN CA's files go (`keep_in`).
     dir: Option<std::path::PathBuf>,
     lan: Mutex<Option<Arc<LanCa>>>,
+    /// The LAN root for `.kith.local` (`lan_root`), kept once read or made.
+    root: Mutex<Option<Arc<lan::Lan>>>,
 }
 
 /// The certificate authority for names only a LAN knows (`issuer: cluster`): a key of its own,
@@ -253,6 +255,7 @@ impl Ca {
             cert,
             dir: None,
             lan: Mutex::new(None),
+            root: Mutex::new(None),
         })
     }
 
@@ -496,6 +499,7 @@ pub fn load(dir: &Path) -> Fallible<Option<(Identity, Option<Ca>)>> {
             cert: identity.ca.clone(),
             dir: Some(dir.to_path_buf()),
             lan: Mutex::new(None),
+            root: Mutex::new(None),
         }),
         false => None,
     };

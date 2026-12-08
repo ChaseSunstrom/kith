@@ -207,11 +207,13 @@ fn reply<'a>(
     if heard.to != GROUP || heard.from.port() != port {
         return None;
     }
-    let link = links.iter().find(|link| link.index == heard.index)?;
-    let (mask, ours) = (u32::from(link.mask), u32::from(link.addr));
-    if u32::from(*heard.from.ip()) & mask != ours & mask {
-        return None;
-    }
+    // (An interface with two IPv4 subnets is two links with one index: the one whose subnet the
+    // source is on answers, with its own address.)
+    let source = u32::from(*heard.from.ip());
+    let link = links.iter().find(|link| {
+        let (mask, ours) = (u32::from(link.mask), u32::from(link.addr));
+        link.index == heard.index && source & mask == ours & mask
+    })?;
     let out = answer(&heard.packet, names, link.addr)?;
     limit.allow(now, *heard.from.ip()).then_some((out, link))
 }
@@ -451,6 +453,34 @@ mod tests {
                 (name, addr, ttl, word(next + 2))
             })
             .collect()
+    }
+
+    /// An interface with a second IPv4 subnet is two links with one index: a query from either
+    /// subnet is answered, with the address of the subnet it came from, and one from neither is not.
+    #[test]
+    fn mdns_answers_from_each_subnet_of_one_interface_with_that_subnets_address() {
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let links = [
+            Link {
+                index: 2,
+                addr: Ipv4Addr::new(10, 9, 0, 1),
+                mask,
+            },
+            Link {
+                index: 2,
+                addr: Ipv4Addr::new(10, 9, 5, 1),
+                mask,
+            },
+        ];
+        let set = names(&[WEB]);
+        for (from, ours) in [("10.9.0.7:5353", [10, 9, 0, 1]), ("10.9.5.7:5353", [10, 9, 5, 1])] {
+            let ask = heard(query(&[("Web.Kith.Local", 1, 1)]), from, GROUP, 2);
+            let (out, link) = reply(&ask, PORT, &links, &set, &mut fresh(), Instant::now()).unwrap();
+            assert_eq!(link.addr, Ipv4Addr::from(ours));
+            assert_eq!(records(&out), [(WEB.to_string(), Ipv4Addr::from(ours), 120, 0x8001)]);
+        }
+        let off = heard(query(&[("Web.Kith.Local", 1, 1)]), "10.9.7.7:5353", GROUP, 2);
+        assert!(reply(&off, PORT, &links, &set, &mut fresh(), Instant::now()).is_none());
     }
 
     #[test]
