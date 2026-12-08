@@ -765,12 +765,17 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert_ne!(code, 0, "a relative mountPath must fail the render");
     // Scratch is off the Volume: a scratch path equal to or under the mount path (a trailing
     // slash or not) would put the build output on it, so it is refused; a path that
-    // only starts with the same letters is not under it.
+    // only starts with the same letters is not under it. A path with . or .. or empty segments
+    // is refused too: it can resolve under the mount path while its text does not show it.
     for (mount, scratch) in [
         ("/work", "/work"),
         ("/work", "/work/tmp"),
         ("/work/", "/work/tmp"),
         ("/work", "/work/"),
+        ("/work", "/workspace/../work/tmp"),
+        ("/work", "/./work/tmp"),
+        ("/work", "/work//tmp"),
+        ("/work", "//work/tmp"),
     ] {
         let (code, _, err) = render_dev(
             &sandbox,

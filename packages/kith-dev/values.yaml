@@ -2,8 +2,9 @@
 # that no node has, and an empty one is refused. A name that is a number is a number to --set:
 # quote it for YAML, --set 'node="2"'.
 node: your-node
-# Your image: the tools you work with (a shell, git, a toolchain, your agent) are in it. Set it
-# (this one is a placeholder that no registry serves).
+# Your image: the tools you work with (a shell, git, a toolchain, your agent) are in it. The package
+# ships no image, so the tools come only from yours: set it (this one is a placeholder that no
+# registry serves, and a pod from it has none of those tools).
 image: registry.example/dev:1
 # The user the session runs as (a number from 1 to 65535: never root).
 user: 1000

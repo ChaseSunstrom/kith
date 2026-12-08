@@ -1,8 +1,11 @@
 {%- if (name | length) > 58 %}{{ required(none, "the full name (the release name and -kith-dev, unless the release name has kith-dev in it) is at most 58 characters: its Volume is FULLNAME-work, and a name is at most 63") }}{%- endif %}
 {%- if values.mountPath[:1] != "/" %}{{ required(none, "mountPath is an absolute path: the pod refuses a relative one") }}{%- endif %}
 {%- if values.scratch[:1] != "/" %}{{ required(none, "scratch is an absolute path: the pod refuses a relative one") }}{%- endif %}
-{%- set under = values.mountPath if values.mountPath[-1:] == "/" else values.mountPath ~ "/" %}
-{%- if (values.scratch ~ "/")[:(under | length)] == under %}{{ required(none, "scratch is off the Volume: set it to a path that is not mountPath or under it (the build output would be on the Volume, and each sync would resend it)") }}{%- endif %}
+{%- set mp = values.mountPath.rstrip("/") %}
+{%- set sc = values.scratch.rstrip("/") %}
+{%- for segs in [mp.split("/")[1:], sc.split("/")[1:]] %}{%- if "" in segs or "." in segs or ".." in segs %}{{ required(none, "mountPath and scratch are plain absolute paths: no empty, . or .. segment (the render compares them as written, so a path that resolves under mountPath must not pass)") }}{%- endif %}{%- endfor %}
+{%- set under = mp ~ "/" %}
+{%- if (sc ~ "/")[:(under | length)] == under %}{{ required(none, "scratch is off the Volume: set it to a path that is not mountPath or under it (the build output would be on the Volume, and each sync would resend it)") }}{%- endif %}
 {%- if values.encrypted and values.replicas > 1 %}{{ required(none, "an encrypted Volume cannot have replicas: set encrypted=false to keep copies on other nodes (each copy is then plain on its disk), or replicas=1") }}{%- endif %}
 # The checkout and the home{% if values.encrypted %}, encrypted on the node's disk (the key is held by the other nodes){% endif %}{% if values.replicas > 1 %}, kept on {{ values.replicas }} nodes: when its
 # node is lost the Volume, and the pod with it, move to the copy that synced last{% endif %}.
@@ -48,8 +51,8 @@ spec:
         # (a restart clears them).
         env:
           - { name: HOME, value: {{ values.mountPath | tojson }} }
-          - { name: CARGO_HOME, value: {{ (values.scratch ~ "/cargo") | tojson }} }
-          - { name: RUSTUP_HOME, value: {{ (values.scratch ~ "/rustup") | tojson }} }
-          - { name: CARGO_TARGET_DIR, value: {{ (values.scratch ~ "/target") | tojson }} }
+          - { name: CARGO_HOME, value: {{ (sc ~ "/cargo") | tojson }} }
+          - { name: RUSTUP_HOME, value: {{ (sc ~ "/rustup") | tojson }} }
+          - { name: CARGO_TARGET_DIR, value: {{ (sc ~ "/target") | tojson }} }
         volumeMounts:
           - { volume: {{ name }}-work, path: {{ values.mountPath | tojson }} }
