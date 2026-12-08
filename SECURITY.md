@@ -650,7 +650,9 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   file is named with a random per-machine secret, so the MAC alone does not fetch it (HTTP and
   TFTP alike), and one peer's TFTP request does not end another's transfer; HTTP holds at most
   sixteen connections in all, two per named machine and two per address before naming, and TFTP
-  eight transfers. Not defended: the proxy-DHCP answer that carries the secret is broadcast, so
+  eight transfers. Port 4011, where firmware asks again by unicast, answers only a peer on one of
+  the node's own networks, so a routed host that knows a MAC does not get its secret. Not
+  defended: the proxy-DHCP answer that carries the secret is broadcast, so
   any host on the segment that hears the machine's question reads it and can fetch the file and
   its join token; a host that opens pre-auth places from sixteen addresses can still push a
   machine's pre-auth place out; and the HTTP and TFTP ports are on every card's address, not only

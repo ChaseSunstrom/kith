@@ -566,8 +566,14 @@ async fn dhcp(socket: UdpSocket, us: Option<Ipv4Addr>) {
         };
         let (us, to) = match (us, peer) {
             (Some(us), _) => (us, SocketAddr::from((Ipv4Addr::BROADCAST, 68))),
-            // Asked at this node's own address: which one is what a socket to there would use.
+            // Asked at this node's own address: which one is what a socket to there would use. Only
+            // a peer on one of this node's own networks is answered: the answer names the machine's
+            // secret, and a routed host that knows a MAC is not to learn it.
             (None, peer) => {
+                let SocketAddr::V4(v4) = peer else { continue };
+                if !on_link(*v4.ip(), &networks()) {
+                    continue;
+                }
                 let Ok(probe) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
                     continue;
                 };
@@ -835,6 +841,24 @@ fn cards() -> Vec<(String, Ipv4Addr)> {
     .collect()
 }
 
+/// This machine's IPv4 networks (address and mask). The loopback's is one: no packet from off the
+/// machine arrives from it.
+fn networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let all = nix::ifaddrs::getifaddrs().into_iter().flatten();
+    all.filter_map(|card| Some((card.address?.as_sockaddr_in()?.ip(), card.netmask?.as_sockaddr_in()?.ip())))
+        .collect()
+}
+
+/// Whether `peer` is on one of `networks` (a machine asking at port 4011 is on the PXE segment). A
+/// network with no mask (a /0 route-all card) counts as none.
+fn on_link(peer: Ipv4Addr, networks: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
+    let peer = u32::from(peer);
+    networks.iter().any(|&(address, mask)| {
+        let mask = u32::from(mask);
+        mask != 0 && u32::from(address) & mask == peer & mask
+    })
+}
+
 /// Turn it on: `image` is the network boot file, `machines` the cards' addresses with a
 /// join token each. Says what is on, as `status` does.
 ///
@@ -1064,6 +1088,23 @@ mod tests {
         packet.extend(arch.to_be_bytes());
         packet.extend([97, 3, 0, 7, 7, 255]);
         packet
+    }
+
+    #[test]
+    fn netboot_port_4011_answers_only_a_peer_on_this_nodes_networks() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let nets = [
+            (ip("10.0.5.1"), ip("255.255.255.0")),
+            (ip("100.64.0.7"), ip("255.255.255.255")),
+        ];
+        assert!(on_link(ip("10.0.5.200"), &nets));
+        assert!(on_link(ip("100.64.0.7"), &nets));
+        assert!(!on_link(ip("10.0.6.200"), &nets), "a routed host is not answered");
+        assert!(!on_link(ip("100.64.0.8"), &nets), "a /32 card is its own address only");
+        assert!(
+            !on_link(ip("8.8.8.8"), &[(ip("10.0.0.1"), ip("0.0.0.0"))]),
+            "no mask is no network"
+        );
     }
 
     #[test]
