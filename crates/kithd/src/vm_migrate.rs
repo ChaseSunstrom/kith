@@ -287,9 +287,10 @@ async fn finish<S>(
 /// (slice C2 switches the placement only after the stream). The node's certificate says who `from` is; this
 /// says it may send into this replica. No resource, no placement or another node's is a refusal.
 fn placed_on(shared: &Shared, from: &str, namespace: &str, pod: &str) -> Result<(), (StatusCode, String)> {
-    let (holder, owner, replica) =
-        crate::kube::pod_owner(pod).ok_or((StatusCode::NOT_FOUND, format!("pod {namespace}/{pod} is not found")))?;
     let state = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    // The one resolver of every verb that reaches a pod (a bare Pod's run 0 included), as the other verbs read it.
+    let (holder, owner, replica) = crate::kube::resolve_pod(&state.store, namespace, pod)
+        .ok_or((StatusCode::NOT_FOUND, format!("pod {namespace}/{pod} is not found")))?;
     let placed = state
         .store
         .get(&format!("{holder}/{namespace}/{owner}"))
@@ -1151,6 +1152,11 @@ mod hop {
             .unwrap();
     }
 
+    /// The placement gate's status for a hop from `from` into `pod`, as `receive` answers it before any socket is touched.
+    fn gate_status(world: &World, from: &str, pod: &str) -> axum::http::StatusCode {
+        placed_on(&world.b, from, "default", pod).unwrap_err().0
+    }
+
     fn b_of(world: &World) -> Upstream {
         let state = world.a.store.lock().unwrap();
         Upstream::of(state.store.get("Node/b").unwrap()).unwrap()
@@ -1230,14 +1236,18 @@ mod hop {
         let world = World::new("migrate-placement").await;
         let target = machine(false, "inmigrate");
         serve(&replica(&world.b, "vm"), target.clone(), Role::Target { expect: 0 });
-        // Placed on another node (not A, the sender): refused, and QEMU is not asked anything.
+        // Placed on another node (not A, the sender): refused 403, and QEMU is not asked anything.
         place(&world, "vm", "b");
         let why = ask(&world, "default", "vm-0").await.unwrap_err();
         assert!(
             why.contains("node a may not migrate") && why.contains("on node b"),
             "{why}"
         );
+        assert_eq!(gate_status(&world, "a", "vm-0"), axum::http::StatusCode::FORBIDDEN);
+        // The node the store places it on passes the gate.
+        assert!(placed_on(&world.b, "b", "default", "vm-0").is_ok());
         // Not placed at all (no resource), and a resource without a placement of that replica.
+        assert_eq!(gate_status(&world, "a", "nobody-0"), axum::http::StatusCode::FORBIDDEN);
         let why = ask(&world, "default", "nobody-0").await.unwrap_err();
         assert!(why.contains("on no node"), "{why}");
         place(&world, "vm", "a");
@@ -1246,6 +1256,7 @@ mod hop {
             let status = serde_json::json!({"nodes": {"1": "a"}});
             state.store.set_status("Workload/default/vm", Some(status)).unwrap();
         }
+        assert_eq!(gate_status(&world, "a", "vm-0"), axum::http::StatusCode::FORBIDDEN);
         let why = ask(&world, "default", "vm-0").await.unwrap_err();
         assert!(why.contains("on no node"), "{why}");
         assert!(calls(&target).is_empty(), "{:?}", calls(&target));
