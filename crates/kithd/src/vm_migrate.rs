@@ -7,10 +7,6 @@
 //! round: the source's binds a socket in the replica's private directory for QEMU to connect to, the
 //! target's connects to the socket QEMU listens at.
 //!
-//! The target takes a stream only from the node the store places the replica on now (the source: the
-//! placement is switched after the stream), so another node with a valid certificate is refused 403 and
-//! cannot overwrite a replica waiting in `inmigrate`.
-//!
 //! ponytail: nothing calls `migrate_out` yet (slice C2 picks the node and switches the placement after
 //! it), and it takes the pod's name to be the same on both nodes (a replica's name is its owner's).
 //!
@@ -120,12 +116,7 @@ fn replica_dir(shared: &Shared, namespace: &str, pod: &str) -> Result<PathBuf, (
             format!("namespace {namespace:?} is no namespace"),
         ));
     }
-    // (The same resolver as the placement gate's, so a bare Pod's name is found by both or by neither.)
-    let found = {
-        let state = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        crate::kube::resolve_pod(&state.store, namespace, pod)
-    };
-    let Some((holder, owner, replica)) = found.filter(|(_, owner, _)| name(owner)) else {
+    let Some((holder, owner, replica)) = crate::kube::pod_owner(pod).filter(|(_, owner, _)| name(owner)) else {
         return Err((StatusCode::NOT_FOUND, format!("pod {namespace}/{pod} is not found")));
     };
     let id = crate::controller::pod_of(&format!("{holder}/{namespace}/{owner}"), replica);
@@ -288,44 +279,15 @@ async fn finish<S>(
     quit(&qmp_path, &why).await;
 }
 
-/// Refuses (403) a migration from any node but the one the store places the pod's replica on now: the source
-/// (slice C2 switches the placement only after the stream). The node's certificate says who `from` is; this
-/// says it may send into this replica. No resource, no placement or another node's is a refusal.
-fn placed_on(shared: &Shared, from: &str, namespace: &str, pod: &str) -> Result<(), (StatusCode, String)> {
-    let state = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-    // The one resolver of every verb that reaches a pod (a bare Pod's run 0 included), as the other verbs read it.
-    let (holder, owner, replica) = crate::kube::resolve_pod(&state.store, namespace, pod)
-        .ok_or((StatusCode::NOT_FOUND, format!("pod {namespace}/{pod} is not found")))?;
-    let placed = state
-        .store
-        .get(&format!("{holder}/{namespace}/{owner}"))
-        .and_then(|row| {
-            row.status.as_ref()?["nodes"][replica.to_string()]
-                .as_str()
-                .map(String::from)
-        });
-    if placed.as_deref() == Some(from) {
-        return Ok(());
-    }
-    let at = placed.map_or("on no node".to_string(), |node| format!("on node {node}"));
-    Err((
-        StatusCode::FORBIDDEN,
-        format!("node {from} may not migrate into pod {namespace}/{pod}: the store places it {at}"),
-    ))
-}
-
 /// The far end of the hop, on the target: the gate's checks, QEMU told to listen, and a task that carries the
 /// stream (the hop is answered `101` first) and quits QEMU if the migration does not complete.
 async fn receive(
     shared: &Arc<Shared>,
-    from: &str,
     namespace: &str,
     pod: &str,
     upgrade: hyper::upgrade::OnUpgrade,
 ) -> Result<(), (StatusCode, String)> {
-    let dir = replica_dir(shared, namespace, pod)?;
-    placed_on(shared, from, namespace, pod)?;
-    let qmp_path = dir.join(crate::vm::CONTROL);
+    let qmp_path = replica_dir(shared, namespace, pod)?.join(crate::vm::CONTROL);
     if !std::fs::symlink_metadata(&qmp_path).is_ok_and(|meta| meta.file_type().is_socket()) {
         let why = format!("pod {namespace}/{pod} has no control socket here: it is no VM of this node");
         return Err((StatusCode::NOT_FOUND, why));
@@ -360,7 +322,7 @@ pub(crate) async fn hop(
     pod: &str,
     upgrade: hyper::upgrade::OnUpgrade,
 ) -> Response {
-    let done = receive(shared, from, namespace, pod, upgrade).await;
+    let done = receive(shared, namespace, pod, upgrade).await;
     let outcome = done.as_ref().map(|_| ()).map_err(|(_, why)| why.clone());
     shared.audit.record(
         &Caller::Node(from.to_string()),
@@ -1142,26 +1104,6 @@ mod hop {
         dir
     }
 
-    /// B's store has Workload `owner` of `default` with its replica 0 placed on `node`.
-    fn place(world: &World, owner: &str, node: &str) {
-        let text = format!(
-            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{name: {owner}, namespace: default}}\nspec: {{template: {{containers: [{{name: c, image: i}}]}}}}\n"
-        );
-        let resource = kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap();
-        let mut state = world.b.store.lock().unwrap();
-        state.store.apply(resource).unwrap();
-        let status = serde_json::json!({"nodes": {"0": node}});
-        state
-            .store
-            .set_status(&format!("Workload/default/{owner}"), Some(status))
-            .unwrap();
-    }
-
-    /// The placement gate's status for a hop from `from` into `pod`, as `receive` answers it before any socket is touched.
-    fn gate_status(world: &World, from: &str, pod: &str) -> axum::http::StatusCode {
-        placed_on(&world.b, from, "default", pod).unwrap_err().0
-    }
-
     fn b_of(world: &World) -> Upstream {
         let state = world.a.store.lock().unwrap();
         Upstream::of(state.store.get("Node/b").unwrap()).unwrap()
@@ -1179,7 +1121,6 @@ mod hop {
     #[tokio::test]
     async fn hop_carries_a_migration_stream_to_a_vm_replicas_incoming_socket() {
         let world = World::new("migrate-hop").await;
-        place(&world, "vm", "a");
         let data = payload(2 << 20);
         let b = machine(false, "inmigrate");
         serve(&replica(&world.b, "vm"), b.clone(), Role::Target { expect: data.len() });
@@ -1212,9 +1153,7 @@ mod hop {
             .await
             .unwrap();
         assert_eq!(reply.status(), 403);
-        // A pod placed on A with no control socket here: not a VM of this node.
-        place(&world, "web", "a");
-        place(&world, "run", "a");
+        // A pod with no control socket here: not a VM of this node.
         let why = ask(&world, "default", "web-0").await.unwrap_err();
         assert!(why.contains("no control socket"), "{why}");
         // A machine that is running, not waiting for a migration: nothing is asked of it.
@@ -1234,74 +1173,9 @@ mod hop {
         assert!(why.contains("not found"), "{why}");
     }
 
-    /// A bare Pod's name (no dash) is found the same way by the replica's directory and by the placement gate:
-    /// the marked Workload `solo` placed on `a` gets past both (the later "no control socket" shows it), where
-    /// the directory used to say "not found" for a name the gate had resolved.
-    #[tokio::test]
-    async fn hop_finds_a_bare_pod_the_same_way_the_gate_does() {
-        let world = World::new("migrate-bare").await;
-        let sent = r#"{"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "solo", "namespace": "default"}}"#;
-        let text = format!(
-            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata:\n  name: solo\n  namespace: default\n  annotations:\n    kith.dev/pod: 'true'\n    {}: '{sent}'\nspec: {{replicas: 1, template: {{exec: [{{name: m, command: [sleep, '1']}}]}}}}\n",
-            crate::kube::SENT
-        );
-        let resource = kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap();
-        {
-            let mut state = world.b.store.lock().unwrap();
-            state.store.apply(resource).unwrap();
-            let status = serde_json::json!({"nodes": {"0": "a"}});
-            state.store.set_status("Workload/default/solo", Some(status)).unwrap();
-        }
-        assert!(placed_on(&world.b, "a", "default", "solo").is_ok());
-        let why = ask(&world, "default", "solo").await.unwrap_err();
-        assert!(why.contains("no control socket"), "{why}");
-    }
-
-    /// A node with a valid certificate may not stream into a replica the store does not place on it: the
-    /// refusal (403, audited) comes before the control socket is looked at or QEMU is asked anything.
-    #[tokio::test]
-    async fn hop_refuses_a_node_the_store_does_not_place_the_replica_on() {
-        let world = World::new("migrate-placement").await;
-        let target = machine(false, "inmigrate");
-        serve(&replica(&world.b, "vm"), target.clone(), Role::Target { expect: 0 });
-        // Placed on another node (not A, the sender): refused 403, and QEMU is not asked anything.
-        place(&world, "vm", "b");
-        let why = ask(&world, "default", "vm-0").await.unwrap_err();
-        assert!(
-            why.contains("node a may not migrate") && why.contains("on node b"),
-            "{why}"
-        );
-        assert_eq!(gate_status(&world, "a", "vm-0"), axum::http::StatusCode::FORBIDDEN);
-        // The node the store places it on passes the gate.
-        assert!(placed_on(&world.b, "b", "default", "vm-0").is_ok());
-        // Not placed at all (no resource), and a resource without a placement of that replica.
-        assert_eq!(gate_status(&world, "a", "nobody-0"), axum::http::StatusCode::FORBIDDEN);
-        let why = ask(&world, "default", "nobody-0").await.unwrap_err();
-        assert!(why.contains("on no node"), "{why}");
-        place(&world, "vm", "a");
-        {
-            let mut state = world.b.store.lock().unwrap();
-            let status = serde_json::json!({"nodes": {"1": "a"}});
-            state.store.set_status("Workload/default/vm", Some(status)).unwrap();
-        }
-        assert_eq!(gate_status(&world, "a", "vm-0"), axum::http::StatusCode::FORBIDDEN);
-        let why = ask(&world, "default", "vm-0").await.unwrap_err();
-        assert!(why.contains("on no node"), "{why}");
-        assert!(calls(&target).is_empty(), "{:?}", calls(&target));
-        let entries = world.b.audit.tail(10).unwrap();
-        let refused: Vec<_> = entries.iter().filter(|e| e["verb"] == "migrate").collect();
-        assert_eq!(refused.len(), 3);
-        assert!(refused.iter().all(|e| e["ok"] == false && e["who"] == "node a"));
-        // Placed on A: past the gate (the later 404 shows it: nothing serves a control socket for `ghost`).
-        place(&world, "ghost", "a");
-        let why = ask(&world, "default", "ghost-0").await.unwrap_err();
-        assert!(why.contains("no control socket"), "{why}");
-    }
-
     #[tokio::test]
     async fn hop_refuses_a_second_migration_into_a_replica_that_has_one() {
         let world = World::new("migrate-busy").await;
-        place(&world, "vm", "a");
         serve(
             &replica(&world.b, "vm"),
             machine(false, "inmigrate"),
