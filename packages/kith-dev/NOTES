@@ -1,4 +1,4 @@
-{{ name }} is a workspace: the Volume {{ name }}-work ({{ values.replicas }} copies) is mounted at {{ values.mountPath }} (also HOME) in the pod {{ name }}-0, which runs {{ values.image }} as user {{ values.user }}{% if values.deviceClaims %} and holds the claims {{ values.deviceClaims | join(", ") }}{% endif %}.
+{{ name }} is a workspace: the Volume {{ name }}-work ({% if values.encrypted %}encrypted, {{ values.size }}{% else %}{{ values.replicas }} cop{{ "y" if values.replicas == 1 else "ies" }}, plain on each node's disk{% endif %}) is mounted at {{ values.mountPath }} (also HOME) in the pod {{ name }}-0, which runs {{ values.image }} as user {{ values.user }}, holding {{ values.reserve.cpu }} CPU and {{ values.reserve.memory }}{% if values.deviceClaims %} and the claims {{ values.deviceClaims | join(", ") }}{% endif %}.
 Open a shell in it, then clone the repository into {{ values.mountPath }}:
   kith exec {{ name }}-0 -n {{ release.namespace }} -- sh
-The Volume is not encrypted and each copy is on another node's disk: keep tokens and build output off it (see docs/guide/development.md).
+Build output and cargo's registry are under {{ values.scratch }}, off the Volume (a restart clears them). Keep tokens in a Secret, not under {{ values.mountPath }} (see docs/guide/development.md).

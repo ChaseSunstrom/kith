@@ -208,18 +208,20 @@ MB with it (`python3 ci/budgets.py`; budget 9.00 MB).
 ### Developing from inside the cluster
 
 [`packages/kith-dev`](../../packages/kith-dev) is a workspace to work on kith in, on a kith OS
-node (beside a desktop seat, if it has one): a Volume for the checkout and the home, on `node` and
-`replicas - 1` more (one by default: no copy leaves the node unless you set `replicas`), and one
-long-lived pod that mounts it at `mountPath` (also `HOME`), as the `user` you name. The image is
+node (beside a desktop seat, if it has one): a Volume for the checkout and the home, on `node`
+(encrypted by default; see below), and one long-lived pod that mounts it at `mountPath` (also
+`HOME`), as the `user` you name, holding 2 CPUs and 4Gi of memory on its node (`reserve`). The image is
 yours (your agent, the Rust toolchain, git, `sh`): kith ships none, and no credential or Secret is
 made or named here; put yours in a Secret and add it to the pod yourself.
 
-Not rendered by the package, and not built here:
+**Not there yet** (captured as T-1624; the package does none of it):
 
-- the VM Workload for the container tests (a recipe below);
-- the cluster update, an OSRelease and an UpdatePlan (a recipe below);
-- the session's resume after its node restarts: it is not built. The pod restarts with the
-  Volume's files as of the last `sync`, in a new shell.
+- the session resuming after its node restarts: the pod restarts with the Volume's files as of
+  the last `sync`, in a new shell;
+- the container tests inside a kith VM Workload: run them with `sh ci/remote.sh --vm` or
+  `sh ci/vm.sh` (below), not from the pod's own kernel;
+- an OSRelease and an UpdatePlan from the pod: the pod has no kith client and no credential for
+  the cluster, so [update the cluster](os.md#rolling-a-release-through-the-cluster) from your seat.
 
 ```sh
 kith package render packages/kith-dev --name dev --set node=alpha --set image=registry.example/me/dev:1 \
@@ -230,46 +232,23 @@ kith package render packages/kith-dev --name dev --set node=alpha --set image=re
   Device and the DeviceClaim `ci-kvm-NODE` yourself, in the namespace, as
   [`sh ci/remote.sh --vm`](#testing-on-several-nodes) does, then name the claim in `deviceClaims`
   (as above). The pod runs on that node, so `sh ci/vm.sh` boots there.
-- **The container tests are not run by the package.** They start containers, so they need a
-  kernel and a kithd of their own, not the pod's. The recipe is a VM Workload beside the pod: the
-  same `ci-kvm-NODE` claim for `/dev/kvm`, and a disk in the workspace's Volume (a kith OS image
-  you build with `os/build.sh`; the machine boots it from its firmware, and runs where the Volume
-  is). The machine is one replica; see [Virtual machines](hardware.md#virtual-machines) for the
-  fields.
-
-  ```yaml
-  apiVersion: kith.dev/v1
-  kind: Workload
-  metadata: { name: dev-vm }
-  spec:
-    replicas: 1
-    template:
-      deviceClaims: [ci-kvm-alpha]    # the claim the pod names, for /dev/kvm
-      vms:
-        - name: kith
-          firmware: /usr/share/edk2/x64/OVMF.4m.fd
-          disks: [{ volume: dev-work, file: kith-os.img, size: 40Gi }]
-          cpus: 4
-          memory: 8Gi
-          resources: { cpu: 4, memory: 9Gi }
-  ```
-
-  Not run on a cluster here. Or run `sh ci/remote.sh --vm` from your seat.
-- **The node's loss.** With `replicas` of 2 or more, the pod restarts on the copy that synced
-  last, the work as of its last `sync` (every `sync`, 30 minutes by default: commit and push what
-  matters). With the default of 1 the Volume has one copy, and its node's loss loses the work. The
-  session does not resume: the shell is new.
-- **What the Volume holds.** Each copy is plain on its node's disk (an encrypted Volume cannot
-  have replicas), so a login token or git credential under HOME is readable on every copy the
-  Volume has: keep those in a Secret you mount, not in `/work`. Each sync resends the whole Volume,
-  so keep `target/` and the cargo cache off `/work` (the image's own disk, which a restart clears).
-- **Updating the cluster** is the [OSRelease and UpdatePlan](os.md#rolling-a-release-through-the-cluster)
-  recipe, not something the package renders: the pod has neither a kith client nor a credential
-  for the cluster, and the image is yours. Run it from a shell that has both (add them to your
-  image, or run it from your seat), with a plan's `selector` leaving the node the pod runs on for
-  last (a label the other nodes have and it lacks, then a second plan with no `selector`). The plan
-  restarts that node with the pod on it, which moves with a `drain: true`. Not yet: this has been
-  rendered and applied to a store, **not run on a cluster here**.
+- **The container tests are not run by the package or from the pod.** They start containers, so
+  they need a kernel and a kithd of their own. Run `sh ci/remote.sh --vm` from your seat, or
+  `sh ci/vm.sh` in the pod on the node that has `/dev/kvm`.
+- **What the Volume holds, and what it costs.** It is **encrypted by default** (`encrypted: true`,
+  `size: 20Gi`, all of it taken from the start): the home holds a login token or a git credential,
+  and the disk of its node has the file and no key. That needs kith OS and a cluster of two nodes
+  or more, and an encrypted Volume [has no copies](storage.md#encrypted-volumes). To keep copies
+  (`--set encrypted=false --set replicas=2`) each is plain on its node's disk, so a token under
+  HOME is readable on every one: keep those in a Secret you mount, not in `/work`. Each sync
+  resends the whole Volume, so `sync` is long (`6h`) and **`target/` and the cargo registry are
+  off it**: the pod sets `CARGO_TARGET_DIR` and `CARGO_HOME` to `scratch` (`/var/tmp`, the
+  container's own disk, which a restart clears).
+- **The node's loss.** With copies, the pod restarts on the one that synced last, the work as of
+  its last `sync` (commit and push what matters). With the default of one the Volume has one copy,
+  and its node's loss loses the work. The session does not resume: the shell is new.
+- **Updating the cluster** is not done by the package: see the list above. With a plan's
+  `selector`, leave the node the pod runs on for last. Not run on a cluster here.
 
 ### Testing on several nodes
 

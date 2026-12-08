@@ -1,7 +1,9 @@
 {%- if (name | length) > 58 %}{{ required(none, "the release name is at most 58 characters: its Volume is NAME-work, and a name is at most 63") }}{%- endif %}
 {%- if values.mountPath[:1] != "/" %}{{ required(none, "mountPath is an absolute path: the pod refuses a relative one") }}{%- endif %}
-# The checkout and the home, kept on {{ values.replicas }} node{{ "s" if values.replicas > 1 }}: with
-# more than one, when its node is lost the Volume, and the pod with it, move to the copy that synced last.
+{%- if values.scratch[:1] != "/" %}{{ required(none, "scratch is an absolute path: the pod refuses a relative one") }}{%- endif %}
+{%- if values.encrypted and values.replicas > 1 %}{{ required(none, "an encrypted Volume cannot have replicas: set encrypted=false to keep copies on other nodes (each copy is then plain on its disk), or replicas=1") }}{%- endif %}
+# The checkout and the home{% if values.encrypted %}, encrypted on the node's disk (the key is held by the other nodes){% endif %}{% if values.replicas > 1 %}, kept on {{ values.replicas }} nodes: when its
+# node is lost the Volume, and the pod with it, move to the copy that synced last{% endif %}.
 apiVersion: kith.dev/v1
 kind: Volume
 metadata:
@@ -11,6 +13,10 @@ spec:
   path: {{ name }}-work
   replicas: {{ values.replicas }}
   sync: {{ values.sync | tojson }}
+  {%- if values.encrypted %}
+  encrypted: true
+  size: {{ values.size | tojson }}
+  {%- endif %}
 ---
 # The session: one replica, a pod (run as Kubernetes runs one), restarted if it ends.
 apiVersion: kith.dev/v1
@@ -34,7 +40,11 @@ spec:
         {%- endif %}
         runAsUser: {{ values.user | int }}
         resources: {{ values.reserve | tojson }}
+        # HOME is the Volume; the build output and cargo's registry are on the container's own
+        # disk, so a sync never carries gigabytes (a restart clears them).
         env:
           - { name: HOME, value: {{ values.mountPath | tojson }} }
+          - { name: CARGO_HOME, value: {{ (values.scratch ~ "/cargo") | tojson }} }
+          - { name: CARGO_TARGET_DIR, value: {{ (values.scratch ~ "/target") | tojson }} }
         volumeMounts:
           - { volume: {{ name }}-work, path: {{ values.mountPath | tojson }} }

@@ -2,6 +2,8 @@
 //! against a local store, and bad YAML produces errors that point at the right
 //! file and line.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -34,14 +36,7 @@ impl Sandbox {
     /// A sandbox under the temp dir, not CARGO_TARGET_TMPDIR (a merge train's is long): a path
     /// that is to hold a Unix socket must stay under the 107 bytes `sun_path` takes.
     fn short(name: &str) -> Sandbox {
-        let mut dir = std::env::temp_dir().join(format!("kr-{}-{name}", std::process::id()));
-        // (A long temp dir, a train's scratch, is passed over for /tmp, as kithd's run dir does.)
-        if dir.join("kithd.sock").as_os_str().len() > 107 {
-            dir = Path::new("/tmp").join(format!("kr-{}-{name}", std::process::id()));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir, true)
+        Sandbox(common::short_dir("kr", name), true)
     }
 
     fn write(&self, file: &str, content: &str) {
@@ -337,7 +332,7 @@ fn a_silent_daemon_times_out() {
 #[test]
 fn node_encrypt_asks_its_route_and_shows_the_recovery_key_once() {
     use std::io::{Read, Write};
-    let sb = Sandbox::new("node-encrypt");
+    let sb = Sandbox::short("node-encrypt");
     let socket = sb.0.join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let key = "0123 4567 89ab cdef 0123 4567 89ab cdef";
@@ -422,7 +417,7 @@ fn node_encrypt_asks_its_route_and_shows_the_recovery_key_once() {
 #[test]
 fn node_disk_list_asks_its_route_and_shows_the_disks() {
     use std::io::{Read, Write};
-    let sb = Sandbox::new("node-disk-list");
+    let sb = Sandbox::short("node-disk-list");
     let socket = sb.0.join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
@@ -659,16 +654,28 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/kith-dev");
     let (code, out, err) = sandbox.kith(&["package", "lint", package]);
     assert_eq!((code, out.as_str()), (0, "kith-dev 0.1.0 ok\n"), "{err}");
-    let mine = "node: n1\nimage: registry.example/dev:1\nuser: 1234\ndeviceClaims: [ci-kvm-n1, seat]\nreplicas: 3\n";
+    let mine = "node: n1\nimage: registry.example/dev:1\nuser: 1234\ndeviceClaims: [ci-kvm-n1, seat]\nreplicas: 3\nencrypted: false\n";
     sandbox.write("mine.yaml", mine);
     let (code, out, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "mine.yaml"]);
     assert_eq!(code, 0, "{notes}");
     let kinds: Vec<&str> = out.lines().filter(|line| line.starts_with("kind: ")).collect();
     assert_eq!(kinds, ["kind: Volume", "kind: Workload"], "{out}");
     // The Volume's path is named for the release (a Volume's path is in its namespace's
-    // directory: two renders with two names must not share one), and a sync every 30 minutes.
+    // directory: two renders with two names must not share one), and a sync every 6 hours
+    // (each sync resends the whole Volume), not encrypted (an encrypted one has no copies).
     assert!(
-        out.contains("  node: n1\n  path: dev-kith-dev-work\n  replicas: 3\n  sync: 30m\n"),
+        out.contains("  node: n1\n  path: dev-kith-dev-work\n  replicas: 3\n  sync: 6h\n"),
+        "{out}"
+    );
+    assert!(!out.contains("encrypted"), "{out}");
+    // The build output and cargo's registry are off the Volume.
+    assert!(
+        out.contains("- name: CARGO_HOME\n            value: /var/tmp/cargo\n          - name: CARGO_TARGET_DIR\n            value: /var/tmp/target\n"),
+        "{out}"
+    );
+    // The pod's reservation is the guide's 2 CPUs and 4Gi.
+    assert!(
+        out.contains("resources:\n          cpu: \"2\"\n          memory: 4Gi\n"),
         "{out}"
     );
     assert!(out.contains("    pod: true\n"), "{out}");
@@ -682,8 +689,18 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         out.contains("volume: dev-kith-dev-work\n            path: /work\n"),
         "{out}"
     );
-    // The first command in the notes reaches the pod the Workload runs (`NAME-0`).
-    assert!(notes.contains("kith exec dev-kith-dev-0 -n "), "{notes}");
+    // The notes name the pod the Workload runs (`NAME-0`, not the Workload's own name), the
+    // reservation and the claims, and say what is on the Volume.
+    assert!(
+        notes.contains("in the pod dev-kith-dev-0, which runs registry.example/dev:1 as user 1234, holding 2 CPU and 4Gi and the claims ci-kvm-n1, seat."),
+        "{notes}"
+    );
+    assert!(notes.contains("(3 copies, plain on each node's disk)"), "{notes}");
+    assert!(
+        notes.contains("\n  kith exec dev-kith-dev-0 -n default -- sh\n"),
+        "{notes}"
+    );
+    assert!(notes.contains("under /var/tmp, off the Volume"), "{notes}");
     // An empty node is refused: the Volume would begin nowhere.
     let (code, _, _) = sandbox.kith(&[
         "package",
@@ -711,11 +728,28 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     ]);
     assert_eq!(code, 0, "{err}");
     assert!(!out.contains("deviceClaims"), "{out}");
-    // One copy by default: a copy on another node is plain, so it is the caller's to ask for.
+    // The home is encrypted by default, with one copy (an encrypted Volume has no others).
     assert!(
-        out.contains("        runAsUser: 1000\n") && out.contains("replicas: 1\n"),
+        out.contains("        runAsUser: 1000\n")
+            && out.contains("  size: 20Gi\n  replicas: 1\n  sync: 6h\n  encrypted: true\n"),
         "{out}"
     );
+    // And the caller who wants copies must say the Volume is plain: encrypted with copies is refused.
+    let (code, _, err) = sandbox.kith(&[
+        "package",
+        "render",
+        package,
+        "--name",
+        "dev",
+        "--set",
+        "node=n1",
+        "--set",
+        "image=x:1",
+        "--set",
+        "replicas=2",
+    ]);
+    assert_ne!(code, 0, "an encrypted Volume with copies must fail the render");
+    assert!(err.contains("encrypted Volume cannot have replicas"), "{err}");
     // A whole-number float is the integer it is: a u32 field takes no `1000.0`.
     let (code, out, err) = sandbox.kith(&[
         "package",
