@@ -1,4 +1,4 @@
-use crate::{Command, Done, Log, Machine, TypeConfig, node_id, reported, run};
+use crate::{Command, Done, Log, Machine, TypeConfig, came_in, node_id, reported, run};
 use kith_api::store::{Error, Store};
 use openraft::StorageError;
 use openraft::testing::{StoreBuilder, Suite};
@@ -1622,28 +1622,6 @@ fn forgotten_key_refused_write_is_in_no_log_entry() {
     });
 }
 
-/// The format a node must read to read `command`: the one that brought its variant. A kithd
-/// that does not know a variant reads its entry as a reading error (serde_json), so the leader
-/// sends one only once every member reads that format (the marks, raft.rs). No wildcard: a
-/// variant added, renamed or removed stops this compiling until it is placed here, and the
-/// test below then holds FORMAT to the newest of them (T-0219).
-fn came_in(command: &Command) -> u32 {
-    match command {
-        Command::Apply { .. }
-        | Command::Delete { .. }
-        | Command::Rollback { .. }
-        | Command::Status { .. }
-        | Command::Patch { .. }
-        | Command::Report { .. }
-        | Command::Import { .. } => 1,
-        Command::Mark => 2,
-        Command::MarkSigned => 3,
-        // (A signed entry runs only once the store keeps nonces: format 3. What it carries came in when it did.)
-        Command::Signed { command, .. } => 3.max(came_in(command)),
-        Command::MarkChecked => 4,
-    }
-}
-
 /// A number for each variant, 0 up with no gap: the test below holds its samples to every one, so
 /// a variant added and mapped but not sampled is caught (no wildcard here either).
 fn slot(command: &Command) -> usize {
@@ -1667,8 +1645,12 @@ fn slot(command: &Command) -> usize {
 /// `fixtures/format-N`, or this fails (an old node would read the variant as an error).
 #[test]
 fn every_command_has_a_format() {
+    // Raise this with each variant added: `samples` and `pinned` are typed by it, so a sample or
+    // a pin missing after the raise is a compile error, and the set check below fails a sample
+    // whose slot is not one of 0..VARIANTS.
+    const VARIANTS: usize = 11;
     let one = || vec![("Config/default/a".to_string(), None)];
-    let samples = [
+    let samples: [Command; VARIANTS] = [
         Command::Apply {
             resources: vec![],
             at: 1,
@@ -1694,7 +1676,7 @@ fn every_command_has_a_format() {
         Command::MarkChecked,
     ];
     let slots: std::collections::BTreeSet<usize> = samples.iter().map(slot).collect();
-    let all = (0..=slots.last().copied().unwrap()).collect();
+    let all: std::collections::BTreeSet<usize> = (0..VARIANTS).collect();
     assert_eq!(slots, all, "a Command variant has no sample (or `slot` skips a number)");
     let newest = samples.iter().map(came_in).max().unwrap();
     assert_eq!(
@@ -1704,8 +1686,7 @@ fn every_command_has_a_format() {
     );
     // The format each sample came in, written out by hand in the order of `samples`: every
     // variant is held to its own number, not only the marks (a change to `came_in` alone fails).
-    let pinned = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4];
-    assert_eq!(samples.len(), pinned.len(), "a sample has no pinned format");
+    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4];
     for (sample, format) in samples.iter().zip(pinned) {
         assert_eq!(came_in(sample), format, "{sample:?} came in at another format");
     }

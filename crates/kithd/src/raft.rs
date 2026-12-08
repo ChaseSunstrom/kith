@@ -1319,13 +1319,16 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
         not_reading(&heard, &members, metrics.id, Instant::now(), wanted)
     };
     if waiting.is_empty() {
-        let (command, what) = match wanted {
-            2 => (Command::Mark, "when each resource was first made"),
-            3 => (Command::MarkSigned, "the nonces of signed entries"),
-            _ => (
-                Command::MarkChecked,
-                "signed requests as signed entries, every node checking them",
-            ),
+        // The mark that brings `wanted` is the one the store's own mapping says (`came_in`), so
+        // the test that holds that mapping to FORMAT holds this too.
+        let command = [Command::Mark, Command::MarkSigned, Command::MarkChecked]
+            .into_iter()
+            .find(|mark| kith_store::came_in(mark) == wanted)
+            .unwrap_or(Command::MarkChecked);
+        let what = match wanted {
+            2 => "when each resource was first made",
+            3 => "the nonces of signed entries",
+            _ => "signed requests as signed entries, every node checking them",
         };
         let marked = shared.submit(command).await;
         marked.map_err(|e| format!("moving the store to format {wanted}: {e}"))?;

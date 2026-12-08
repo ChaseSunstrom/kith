@@ -198,6 +198,28 @@ pub enum Command {
     MarkChecked,
 }
 
+/// The format a node must read to read `command`: the one that brought its variant. A kithd
+/// that does not know a variant reads its entry as a reading error (serde_json), so the leader
+/// sends one only once every member reads that format (kithd's `mark`, which reads this). No
+/// wildcard: a variant added, renamed or removed stops this compiling until it is placed here,
+/// and the test in `tests.rs` holds FORMAT to the newest of them (T-0219).
+pub fn came_in(command: &Command) -> u32 {
+    match command {
+        Command::Apply { .. }
+        | Command::Delete { .. }
+        | Command::Rollback { .. }
+        | Command::Status { .. }
+        | Command::Patch { .. }
+        | Command::Report { .. }
+        | Command::Import { .. } => 1,
+        Command::Mark => 2,
+        Command::MarkSigned => 3,
+        // (A signed entry runs only once the store keeps nonces: format 3. What it carries came in when it did.)
+        Command::Signed { command, .. } => 3.max(came_in(command)),
+        Command::MarkChecked => 4,
+    }
+}
+
 /// What a command that worked gives back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Done {

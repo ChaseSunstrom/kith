@@ -656,7 +656,10 @@ impl ImageStore {
     /// format said, not taken for no note; one with no `format` is format 1 (T-0219).
     /// (The same words as `kith_store::refuse_newer_json`; this crate does not depend on the store.)
     fn refuse_newer_note(&self, reference: &Reference) -> Result<()> {
-        let file = self.ref_file(reference)?;
+        // A reference with no file name has no note (`ref_file` says so where a pull uses it).
+        let Ok(file) = self.ref_file(reference) else {
+            return Ok(());
+        };
         let saved = fs::read(&file)
             .ok()
             .and_then(|saved| serde_json::from_slice(&saved).ok());
@@ -1502,6 +1505,18 @@ mod tests {
         fs::write(&file, note(INDEX_FORMAT + 1).to_string()).unwrap();
         let said = store.unused(&keep, SystemTime::UNIX_EPOCH).unwrap_err().to_string();
         assert!(said.contains(&format!("format {}", INDEX_FORMAT + 1)), "{said}");
+    }
+
+    /// A reference too long for a note's file name has no note to refuse: a pull is not stopped by
+    /// the check before it, and `here` says none (T-0219).
+    #[test]
+    fn state_file_format_long_reference_has_no_note_to_refuse() {
+        let (dir, _) = sandbox("long-reference");
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let long = format!("docker.io/library/{}", "x".repeat(250));
+        let reference: Reference = long.parse().unwrap();
+        assert!(store.refuse_newer_note(&reference).is_ok());
+        assert!(store.here(&long).is_none());
     }
 
     /// Removing an image keeps a note of a format past INDEX_FORMAT: its newer kithd reads it (T-0219).
