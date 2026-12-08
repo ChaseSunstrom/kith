@@ -375,6 +375,11 @@ Only the newest version is fixed. There are no security releases of older ones.
   the host's own ports. The `exec` right on a NodeWorkload opens nothing:
   a NodeWorkload's pod runs on the host, not in a container, so `exec`, `cp` and `port-forward`
   into it are refused (501), and `kith run` is the way onto its node.
+- **A VM's live migration is taken only from the node the store places the replica on.** The
+  migration stream arrives over `/v1/pod-hop` from a node (a person is refused); the target
+  reads its own store's placement of that replica and refuses (403, audited) any other sending
+  node, and a pod with no placement, before it looks at the VM's control socket, so a node with
+  a valid certificate cannot overwrite a replica waiting for its migration.
 - **The web UI's Terminal tab is `kubectl exec` over a WebSocket, `GET /v1/exec/NAMESPACE/POD`,
   and asks the same.** The `exec` right on the owning Workload or Job (and on `Node` for a
   NodeWorkload) is asked before anything of the request is read, again on the replica's node
