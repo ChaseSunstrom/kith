@@ -16,23 +16,17 @@
 //!
 //! Only machines that start by UEFI on x86-64 are answered: kith OS starts no other way.
 //!
-//! Each machine's file is named with a secret of its own (16 random bytes, made when netboot
-//! is turned on), so the MAC alone does not name it: a host on that network cannot fetch it by
-//! scanning TFTP or HTTP. It is not hidden from the network: the proxy answer carries the name,
-//! and PXE has no way to prove who asks, so a host that sends a question with the machine's MAC
-//! is answered with the name, as one that listens is. Whoever gets it reads the token and could
-//! join one node in the machine's place. It is good once. (The answer to a question with a MAC
-//! that is not named is none.) Open: T-1637's follow-up (ANDON.md).
+//! Neither hides anything: whoever can listen on that network during the hour reads the
+//! token, and could join one node in the machine's place. It is good once.
 //
 // ponytail: the file (38 MB) is held in memory while this is on, and TFTP sends one block
 // per answer: a minute on a slow network (HTTP is the fast way, but only for firmware that has it).
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::{Semaphore, oneshot};
 
 pub type Mac = [u8; 6];
 
@@ -41,8 +35,6 @@ const MARKER: &[u8] = b"#kith-netboot-answers#";
 const ROOM: usize = 4096;
 /// A join token's life (pki.rs): netboot is not on for longer.
 const MINUTES: u64 = 60;
-/// Live TFTP transfers at once: a machine has one, and a few more may be asked for.
-const TFTP_TRANSFERS: usize = 8;
 
 /// The port this node serves other nodes on: where a machine installed from here joins.
 pub static PORT: OnceLock<u16> = OnceLock::new();
@@ -60,29 +52,22 @@ struct Active {
     /// with it too. (Not for a node on the Cluster's switch: the machines follow the Cluster.)
     mesh: bool,
     machines: BTreeMap<Mac, Machine>,
-    /// When it is off again: wall-clock time, so that a suspend counts toward the hour.
-    until: SystemTime,
+    until: Instant,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 struct Machine {
     token: String,
-    /// The secret its file is named with (`file`): the MAC alone does not name it.
-    secret: String,
     /// It has the whole file: it is not answered again.
     served: bool,
-    /// The file on its way to it, and the peer it goes to: one at a time, and none once netboot
-    /// is off.
-    transfer: Option<(SocketAddr, tokio::task::JoinHandle<()>)>,
+    /// The file on its way to it: one at a time, and none once netboot is off.
+    transfer: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Active {
     /// Stop listening and sending. The tasks, for one who waits until their sockets are closed.
     fn stop(self) -> Vec<tokio::task::JoinHandle<()>> {
-        let transfers = self
-            .machines
-            .into_values()
-            .filter_map(|machine| machine.transfer.map(|(_, task)| task));
+        let transfers = self.machines.into_values().filter_map(|machine| machine.transfer);
         let tasks: Vec<_> = self.tasks.into_iter().chain(transfers).collect();
         tasks.iter().for_each(|task| task.abort());
         tasks
@@ -111,38 +96,20 @@ fn written(mac: &Mac) -> String {
     mac.map(|byte| format!("{byte:02x}")).join(":")
 }
 
-/// The file a machine is told to fetch: its name says whose it is, as TFTP does not, and its
-/// secret (32 hex digits, `secret()`) says the one who asks has been told it.
-fn file(mac: &Mac, secret: &str) -> String {
-    format!(
-        "kith-netboot-{}-{secret}.efi",
-        mac.map(|byte| format!("{byte:02x}")).concat()
-    )
+/// The file a machine is told to fetch: its name says whose it is, as TFTP does not.
+fn file(mac: &Mac) -> String {
+    format!("kith-netboot-{}.efi", mac.map(|byte| format!("{byte:02x}")).concat())
 }
 
-/// The machine and the secret that a file's name says (`file`); none for any other name.
-fn of(file: &str) -> Option<(Mac, &str)> {
-    let name = file
+fn of(file: &str) -> Option<Mac> {
+    let hex = file
         .trim_start_matches(['/', '\\'])
         .strip_prefix("kith-netboot-")?
         .strip_suffix(".efi")?;
-    let (hex, secret) = name.split_once('-')?;
-    let mac = (hex.len() == 12 && hex.is_ascii()).then(|| {
+    (hex.len() == 12 && hex.is_ascii()).then(|| {
         let pairs: Vec<&str> = (0..6).map(|i| &hex[i * 2..i * 2 + 2]).collect();
         mac(&pairs.join(":"))
-    })??;
-    let secret_ok = secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_hexdigit());
-    secret_ok.then_some((mac, secret))
-}
-
-/// A new secret for a machine's file: 16 random bytes, as hex.
-fn secret() -> String {
-    crate::pki::hex(&crate::crypt::random::<16>())
-}
-
-/// Whether `a` and `b` are the same, without stopping at the first byte that differs.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |bad, (x, y)| bad | (x ^ y)) == 0
+    })?
 }
 
 /// What a machine's firmware asked the network (a DHCP DISCOVER or REQUEST from a PXE client).
@@ -203,7 +170,7 @@ pub fn asks(packet: &[u8]) -> Option<Asks> {
 
 /// The answer: no address (the network's server gives that), but where the file is (`us`)
 /// and what it is called.
-pub fn answer(asked: &Asks, us: Ipv4Addr, secret: &str) -> Vec<u8> {
+pub fn answer(asked: &Asks, us: Ipv4Addr) -> Vec<u8> {
     let mut packet = vec![0; 240];
     packet[..4].copy_from_slice(&[2, 1, 6, 0]);
     packet[4..8].copy_from_slice(&asked.xid);
@@ -212,11 +179,11 @@ pub fn answer(asked: &Asks, us: Ipv4Addr, secret: &str) -> Vec<u8> {
     packet[12..16].copy_from_slice(&asked.ciaddr);
     packet[20..24].copy_from_slice(&us.octets());
     packet[28..34].copy_from_slice(&asked.mac);
-    // (A URL is at most 90 bytes here: it fits the 128 of the file field.)
+    // (A URL is at most 58 bytes here: it fits the 128 of the file field.)
     let name = if asked.http {
-        format!("http://{us}:{HTTP_PORT}/{}", file(&asked.mac, secret))
+        format!("http://{us}:{HTTP_PORT}/{}", file(&asked.mac))
     } else {
-        file(&asked.mac, secret)
+        file(&asked.mac)
     };
     packet[108..108 + name.len()].copy_from_slice(name.as_bytes());
     packet[236..240].copy_from_slice(&[99, 130, 83, 99]);
@@ -413,15 +380,10 @@ struct Wanted {
     token: String,
 }
 
-/// The machine's, if it is named, has not had the file, and `secret` is its secret: for any other,
-/// no such file.
-fn wanted(mac: Mac, secret: &str) -> Option<Wanted> {
+fn wanted(mac: Mac) -> Option<Wanted> {
     let active = active();
     let active = active.as_ref()?;
-    let machine = active
-        .machines
-        .get(&mac)
-        .filter(|machine| !machine.served && same(&machine.secret, secret))?;
+    let machine = active.machines.get(&mac).filter(|machine| !machine.served)?;
     Some(Wanted {
         mac,
         image: active.image.clone(),
@@ -461,44 +423,8 @@ fn served(mac: &Mac) {
     );
 }
 
-/// The secret of a machine not yet served, for the answer to its question (`dhcp`).
-fn secret_of(mac: &Mac) -> Option<String> {
-    let guard = active();
-    let machine = guard.as_ref()?.machines.get(mac).filter(|machine| !machine.served)?;
-    Some(machine.secret.clone())
-}
-
-/// Whether `mac`'s file may be sent to `peer` now: no transfer of it is live, or the live one goes
-/// to `peer`. Another peer's request is no one's to end.
-fn may_send(mac: &Mac, peer: SocketAddr) -> bool {
-    let guard = active();
-    let transfer = guard
-        .as_ref()
-        .and_then(|active| active.machines.get(mac))
-        .and_then(|machine| machine.transfer.as_ref());
-    match transfer {
-        Some((to, task)) => *to == peer || task.is_finished(),
-        None => true,
-    }
-}
-
-/// Keep `task`, a transfer of `mac`'s file to `peer`, as its live one. The one before it, to the
-/// same machine, is aborted: one at a time to a machine, as firmware that asks again has given up on
-/// what it asked before. With netboot off (or no such machine) the transfer ends at once.
-fn start_transfer(mac: Mac, peer: SocketAddr, task: tokio::task::JoinHandle<()>) {
-    let mut guard = active();
-    let Some(machine) = guard.as_mut().and_then(|active| active.machines.get_mut(&mac)) else {
-        task.abort();
-        return;
-    };
-    if let Some((_, before)) = machine.transfer.replace((peer, task)) {
-        before.abort();
-    }
-}
-
-/// Answer read requests on `socket` (port 69) for as long as netboot is on, with at most
-/// `TFTP_TRANSFERS` transfers live at once (`slots`): a request past them is let go, and asked again.
-async fn tftp(socket: UdpSocket, slots: Arc<Semaphore>) {
+/// Answer read requests on `socket` (port 69) for as long as netboot is on.
+async fn tftp(socket: UdpSocket) {
     let mut packet = [0; 1024];
     loop {
         let Ok((len, peer)) = socket.recv_from(&mut packet).await else {
@@ -507,17 +433,9 @@ async fn tftp(socket: UdpSocket, slots: Arc<Semaphore>) {
         let Some((name, options)) = request(&packet[..len]) else {
             continue;
         };
-        let wanted = of(&name).and_then(|(mac, secret)| wanted(mac, secret));
-        if wanted.as_ref().is_some_and(|wanted| !may_send(&wanted.mac, peer)) {
-            continue;
-        }
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            continue;
-        };
+        let wanted = of(&name).and_then(wanted);
         let named = wanted.as_ref().map(|wanted| wanted.mac);
         let transfer = tokio::spawn(async move {
-            // (The place is held until the transfer ends, however it ends.)
-            let _slot = slot;
             // Each transfer from a port of its own, as TFTP has it.
             let Ok(transfer) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
                 return;
@@ -543,9 +461,11 @@ async fn tftp(socket: UdpSocket, slots: Arc<Semaphore>) {
                 Err(why) => eprintln!("kithd: netboot: sending to {} ended: {why}", written(&wanted.mac)),
             }
         });
-        // (A request that names no machine is answered and done: no transfer is kept for it.)
-        if let Some(mac) = named {
-            start_transfer(mac, peer, transfer);
+        // One at a time to a machine: firmware that asks again has given up on what it asked
+        // before, and whoever asks in its name over and over gets one answer, not many.
+        let machine = named.and_then(|mac| active().as_mut()?.machines.get_mut(&mac)?.transfer.replace(transfer));
+        if let Some(before) = machine {
+            before.abort();
         }
     }
 }
@@ -561,19 +481,17 @@ async fn dhcp(socket: UdpSocket, us: Option<Ipv4Addr>) {
         let Some(asked) = asks(&packet[..len]) else {
             continue;
         };
-        let Some(secret) = secret_of(&asked.mac) else {
+        let wanted = active()
+            .as_ref()
+            .and_then(|active| active.machines.get(&asked.mac))
+            .is_some_and(|machine| !machine.served);
+        if !wanted {
             continue;
-        };
+        }
         let (us, to) = match (us, peer) {
             (Some(us), _) => (us, SocketAddr::from((Ipv4Addr::BROADCAST, 68))),
-            // Asked at this node's own address: which one is what a socket to there would use. Only
-            // a peer on one of this node's own networks is answered: the answer names the machine's
-            // secret, and a routed host that knows a MAC is not to learn it.
+            // Asked at this node's own address: which one is what a socket to there would use.
             (None, peer) => {
-                let SocketAddr::V4(v4) = peer else { continue };
-                if !on_link(*v4.ip(), &networks()) {
-                    continue;
-                }
                 let Ok(probe) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
                     continue;
                 };
@@ -583,183 +501,65 @@ async fn dhcp(socket: UdpSocket, us: Option<Ipv4Addr>) {
                 }
             }
         };
-        let _ = socket.send_to(&answer(&asked, us, &secret), to).await;
+        let _ = socket.send_to(&answer(&asked, us), to).await;
     }
 }
 
 /// The port the boot file is served on over HTTP, for firmware that boots from a URL.
 const HTTP_PORT: u16 = 8069;
 
-/// Connections served at once: the file is a few dozen MB, and one machine needs one. A connection
-/// that has not named its machine (pre-auth) gives its place up to a new one when all are taken: the
-/// oldest of the source address holding the most pre-auth connections, so one address's flood cannot
-/// shut out another's. One that has named its machine keeps its place.
+/// Connections served at once: the file is a few dozen MB, and one machine needs one.
 const HTTP_CONNECTIONS: usize = 16;
 
-/// Of the named ones, the most that one machine may hold: a machine needs one, and firmware may keep
-/// a second.
+/// Of those, the most that one address may hold: a machine needs one, and firmware may keep a second.
 const HTTP_PER_PEER: usize = 2;
-
-/// Pre-auth connections from one source address at once: a third is closed at once.
-const HTTP_PRE_PER_ADDRESS: usize = 2;
-
-/// The connections open: those not yet naming a machine (`pre`), oldest first, each with its source
-/// address and the sender that ends it when it is given up; and the named ones, by machine. Shared by
-/// every card's listener.
-#[derive(Default)]
-struct Open {
-    next: u64,
-    pre: BTreeMap<u64, (IpAddr, oneshot::Sender<()>)>,
-    machines: BTreeMap<Mac, usize>,
-}
-
-impl Open {
-    fn total(&self) -> usize {
-        self.pre.len() + self.machines.values().sum::<usize>()
-    }
-}
-
-type Slots = Arc<Mutex<Open>>;
-
-/// One from `key`'s count, and the key forgotten when none is left.
-fn give_back<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K) {
-    if let Some(count) = counts.get_mut(&key) {
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(&key);
-        }
-    }
-}
-
-/// A place for a connection, given back when it is dropped: also when its task panics. Until it
-/// names its machine (`name`) it is pre-auth, and can be given up; after, it holds one of that
-/// machine's places.
-struct Slot {
-    open: Slots,
-    id: u64,
-    machine: Option<Mac>,
-}
-
-impl Slot {
-    /// Names `mac` for this connection: its place is that machine's, if it has one of its two left
-    /// and this place was not given up. False otherwise.
-    fn name(&mut self, mac: Mac) -> bool {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        let full = open.machines.get(&mac).copied().unwrap_or(0) >= HTTP_PER_PEER;
-        if full || !open.pre.contains_key(&self.id) {
-            return false;
-        }
-        open.pre.remove(&self.id);
-        *open.machines.entry(mac).or_default() += 1;
-        self.machine = Some(mac);
-        true
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        // (Only a named one holds a machine's place: a pre-auth one, or one given up, held none.)
-        if let (None, Some(mac)) = (open.pre.remove(&self.id), self.machine) {
-            give_back(&mut open.machines, mac);
-        }
-    }
-}
-
-/// A place for a new connection from `from`, and the receiver that says it was given up. A third
-/// pre-auth connection from one address is refused. When all are taken, the oldest pre-auth
-/// connection of the address holding the most pre-auth connections gives its place up (ties go to
-/// the oldest); when every one is a named machine's, none, and the connection is refused.
-fn admit(open: &Slots, from: IpAddr) -> Option<(Slot, oneshot::Receiver<()>)> {
-    let mut counts = open.lock().unwrap_or_else(PoisonError::into_inner);
-    if counts.pre.values().filter(|(ip, _)| *ip == from).count() >= HTTP_PRE_PER_ADDRESS {
-        return None;
-    }
-    if counts.total() >= HTTP_CONNECTIONS {
-        let mut per_address = BTreeMap::<IpAddr, usize>::new();
-        for (ip, _) in counts.pre.values() {
-            *per_address.entry(*ip).or_default() += 1;
-        }
-        let most = per_address.values().copied().max().unwrap_or(0);
-        let victim = counts
-            .pre
-            .iter()
-            .find(|(_, (ip, _))| per_address[ip] == most)
-            .map(|(id, _)| *id)?;
-        let (_, given_up) = counts.pre.remove(&victim)?;
-        let _ = given_up.send(());
-    }
-    let (tx, rx) = oneshot::channel();
-    let id = counts.next;
-    counts.next += 1;
-    counts.pre.insert(id, (from, tx));
-    let slot = Slot {
-        open: open.clone(),
-        id,
-        machine: None,
-    };
-    Some((slot, rx))
-}
 
 /// The whole of the request's head must arrive in this long, however it is cut up.
 const HTTP_HEAD_SECS: u64 = 10;
 
 /// Serve the boot file to the machines named, over HTTP, on `listener` for as long as netboot is
-/// on. Each connection is a task of this one, so they all end with it, and holds a place of `open`
-/// until it ends.
+/// on. Each connection is a task of this one, so they all end with it.
 ///
 // ponytail: a hand-read GET and HEAD of one path, no Range (firmware that sends one gets the
 // whole file, as HTTP/1.1 allows), no keep-alive; a second GET of one machine's file may run
-// beside the first, as a second TFTP read could not.
-async fn http(listener: tokio::net::TcpListener, open: Slots) {
+// beside the first, as a second TFTP read could not. The limits (16 connections, 2 of them from
+// one address) are those of one listener: one task per card address, so a host with several
+// cards allows that much on each.
+async fn http(listener: tokio::net::TcpListener) {
     let mut connections = tokio::task::JoinSet::new();
+    // (The peers of the connections that are open: a task gives its peer back when it ends.)
+    let mut open: BTreeMap<std::net::IpAddr, usize> = BTreeMap::new();
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        while connections.try_join_next().is_some() {}
-        // (Closed at once, when it is dropped, if its address has two pre-auth places or every place
-        // is a named machine's.)
-        let Some((slot, mut given_up)) = admit(&open, peer.ip()) else {
-            continue;
-        };
-        connections.spawn(async move {
-            tokio::select! {
-                Ok(()) = &mut given_up => {}
-                _ = http_connection(stream, slot) => {}
+        while let Some(done) = connections.try_join_next() {
+            if let Ok(ip) = done
+                && let Some(count) = open.get_mut(&ip)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    open.remove(&ip);
+                }
             }
-        });
+        }
+        let ip = peer.ip();
+        // (Closed at once, when it is dropped: one peer cannot hold every place.)
+        if connections.len() < HTTP_CONNECTIONS && open.get(&ip).copied().unwrap_or(0) < HTTP_PER_PEER {
+            *open.entry(ip).or_default() += 1;
+            connections.spawn(async move {
+                let _ = http_connection(stream).await;
+                ip
+            });
+        }
     }
 }
 
-/// Each piece of a download (HTTP) must be taken within this long of the one before, or it ends.
-const HTTP_STALL: Duration = Duration::from_secs(10);
-/// No download outlives the netboot it is part of (an hour at most).
-const HTTP_CAP: Duration = Duration::from_secs(MINUTES * 60);
-
-/// `read(from, len)` of a file of `len` bytes to `out`, in pieces. Each piece must be taken within
-/// `stall` of the one before and all of it within `cap`: a slow link that keeps going is not cut off.
-async fn paced<W: tokio::io::AsyncWrite + Unpin>(
-    out: &mut W,
-    len: usize,
-    read: impl Fn(usize, usize) -> Vec<u8>,
-    stall: Duration,
-    cap: Duration,
-) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let slow = || std::io::Error::other("the machine is too slow");
-    let send = async {
-        for from in (0..len).step_by(64 << 10) {
-            for piece in read(from, 64 << 10).chunks(8 << 10) {
-                tokio::time::timeout(stall, out.write_all(piece))
-                    .await
-                    .map_err(|_| slow())??;
-            }
-        }
-        Ok(())
-    };
-    tokio::time::timeout(cap, send).await.map_err(|_| slow())?
+/// The longest a machine may take to read a file of `len` bytes: 30 seconds and a megabyte a
+/// second. A transfer slower than that ends.
+fn transfer_time(len: usize) -> Duration {
+    Duration::from_secs(30 + len as u64 / 1_000_000)
 }
 
 /// `what` for at most `secs`: a peer that stops reading or writing is let go.
@@ -769,7 +569,7 @@ async fn within<T>(secs: u64, what: impl std::future::Future<Output = std::io::R
         .map_err(|_| std::io::Error::other("the machine is too slow"))?
 }
 
-async fn http_connection(mut stream: tokio::net::TcpStream, mut slot: Slot) -> std::io::Result<()> {
+async fn http_connection(mut stream: tokio::net::TcpStream) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let head = |status: &str, len: usize| {
         format!(
@@ -799,20 +599,26 @@ async fn http_connection(mut stream: tokio::net::TcpStream, mut slot: Slot) -> s
     let found = matches!(method, "GET" | "HEAD")
         .then(|| of(path))
         .flatten()
-        .and_then(|(mac, secret)| wanted(mac, secret))
+        .and_then(wanted)
         .and_then(|wanted| Some((wanted.answers(us)?, wanted)));
     let Some((answers, wanted)) = found else {
         return within(10, stream.write_all(head("404 Not Found", 0).as_bytes())).await;
     };
-    // (Its place is its machine's from here: a machine holds two at most, and a third is closed.)
-    if !slot.name(wanted.mac) {
-        return Ok(());
-    }
     let len = wanted.image.len();
     within(10, stream.write_all(head("200 OK", len).as_bytes())).await?;
     if method == "GET" {
-        let piece = |from, len| read(&wanted.image, wanted.at, &answers, from, len);
-        paced(&mut stream, len, piece, HTTP_STALL, HTTP_CAP).await?;
+        let send = async {
+            for from in (0..len).step_by(64 << 10) {
+                stream
+                    .write_all(&read(&wanted.image, wanted.at, &answers, from, 64 << 10))
+                    .await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let limit = transfer_time(len);
+        tokio::time::timeout(limit, send)
+            .await
+            .map_err(|_| std::io::Error::other("the machine is too slow"))??;
     }
     stream.shutdown().await?;
     if method == "GET" {
@@ -841,24 +647,6 @@ fn cards() -> Vec<(String, Ipv4Addr)> {
     .collect()
 }
 
-/// This machine's IPv4 networks (address and mask). The loopback's is one: no packet from off the
-/// machine arrives from it.
-fn networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
-    let all = nix::ifaddrs::getifaddrs().into_iter().flatten();
-    all.filter_map(|card| Some((card.address?.as_sockaddr_in()?.ip(), card.netmask?.as_sockaddr_in()?.ip())))
-        .collect()
-}
-
-/// Whether `peer` is on one of `networks` (a machine asking at port 4011 is on the PXE segment). A
-/// network with no mask (a /0 route-all card) counts as none.
-fn on_link(peer: Ipv4Addr, networks: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
-    let peer = u32::from(peer);
-    networks.iter().any(|&(address, mask)| {
-        let mask = u32::from(mask);
-        mask != 0 && u32::from(address) & mask == peer & mask
-    })
-}
-
 /// Turn it on: `image` is the network boot file, `machines` the cards' addresses with a
 /// join token each. Says what is on, as `status` does.
 ///
@@ -878,10 +666,6 @@ pub async fn on(
     }
     let at = image.windows(MARKER.len()).position(|window| window == MARKER);
     let at = at.expect("counted above");
-    // (The answers are written where the file keeps room for them: a file with less is refused.)
-    if image.len() < at + ROOM {
-        return Err("that is not kith's network boot file (os/build.sh makes kith-netboot.efi)".into());
-    }
     if machines.is_empty() || !(1..=MINUTES).contains(&minutes) || PORT.get().is_none() {
         return Err(format!(
             "netboot needs a node that serves others (--listen), a machine's card address, and 1 to {MINUTES} minutes"
@@ -892,11 +676,6 @@ pub async fn on(
         return Err(format!("`{disk}` is not a disk's name, or `only`"));
     }
     let releases = releases()?;
-    // (Refused before anything is stopped: a netboot that is on stays on for a refused request.)
-    let cards = cards();
-    if cards.is_empty() {
-        return Err("netboot found no card with an IPv4 address to serve HTTP on".into());
-    }
     // (Waited for: until a task is gone its socket holds the port.)
     for task in off() {
         let _ = task.await;
@@ -907,15 +686,13 @@ pub async fn on(
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket)
     };
-    // (Past off() above: a socket that fails from here on leaves netboot off, the ports being the
-    // one that was on; what is refused before off() leaves it on.)
+    // (All before any is served: what fails here has started nothing to stop.)
     let (files, asked) = (
         bound(69).map_err(failed("port 69 (TFTP)"))?,
         bound(4011).map_err(failed("port 4011"))?,
     );
-    // HTTP is on each card's own address: the URL the answers give names the address the machine
-    // reaches this node by, which is one of them. Every card with an IPv4 address gets one; which
-    // cards are the PXE network's is not known here (not bound narrower: T-1637's follow-up).
+    // HTTP is on the cards' own addresses, the ones the answers name in the URL, not on every one.
+    let cards = cards();
     let mut webs = Vec::new();
     for (_, address) in &cards {
         let web = std::net::TcpListener::bind((*address, HTTP_PORT))
@@ -926,54 +703,40 @@ pub async fn on(
             .map_err(failed("port 8069 (HTTP)"))?;
         webs.push(web);
     }
-    // (The PXE sockets are opened before anything is spawned: one that fails refuses netboot, rather
-    // than leaving it on for the cards that did answer.)
-    let mut pxe = Vec::new();
-    for (card, address) in &cards {
-        let socket = crate::dhcp::socket(card, 67).map_err(|e| format!("netboot cannot answer PXE on {card}: {e}"))?;
-        pxe.push((socket, *address));
+    if webs.is_empty() {
+        return Err("netboot found no card with an IPv4 address to serve HTTP on".into());
     }
     let mut held = BTreeMap::new();
     for mac in machines {
-        let (token, secret) = (token()?, secret());
+        let (token, served, transfer) = (token()?, false, None);
         held.insert(
             mac,
             Machine {
                 token,
-                secret,
-                served: false,
-                transfer: None,
+                served,
+                transfer,
             },
         );
     }
-    let slots = Arc::new(Semaphore::new(TFTP_TRANSFERS));
-    let open: Slots = Default::default();
-    let mut tasks = vec![tokio::spawn(tftp(files, slots)), tokio::spawn(dhcp(asked, None))];
-    tasks.extend(webs.into_iter().map(|web| tokio::spawn(http(web, open.clone()))));
+    let mut tasks = vec![tokio::spawn(tftp(files)), tokio::spawn(dhcp(asked, None))];
+    tasks.extend(webs.into_iter().map(|web| tokio::spawn(http(web))));
     // ponytail: the addresses are those the cards have now; one that changes while netboot is on
     // is not followed (a machine on it is told a URL that does not answer). Turn netboot on again.
-    for (socket, address) in pxe {
-        tasks.push(tokio::spawn(dhcp(socket, Some(address))));
+    for (card, address) in cards {
+        match crate::dhcp::socket(&card, 67) {
+            Ok(socket) => tasks.push(tokio::spawn(dhcp(socket, Some(address)))),
+            Err(e) => eprintln!("kithd: netboot: not answering on {card}: {e}"),
+        }
     }
-    let until = SystemTime::now() + Duration::from_secs(minutes * 60);
-    // (Not in `tasks`: it ends its own netboot, and would wait for itself.) It watches the wall clock,
-    // which runs on through a suspend, and goes once this netboot is not the one on.
-    tokio::spawn(async move {
-        while let Some(left) = left(until) {
-            if !is_on(until) {
-                return;
-            }
-            tokio::time::sleep(left.min(Duration::from_secs(5))).await;
+    tasks.push(tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
+        eprintln!("kithd: netboot: off again, {minutes} minutes after it was turned on");
+        // (Not `off`: that would stop this task before it had let go of the rest.)
+        if let Some(mut active) = active().take() {
+            active.tasks.pop();
+            active.stop();
         }
-        // (Its own netboot only: one turned on since is not this timer's to end. Its tasks are waited
-        // for, as off() waits: their sockets are closed when it returns.)
-        if let Some(tasks) = expire(until) {
-            for task in tasks {
-                let _ = task.await;
-            }
-            eprintln!("kithd: netboot: off again, {minutes} minutes after it was turned on");
-        }
-    });
+    }));
     *active() = Some(Active {
         image: Arc::new(image),
         at,
@@ -982,7 +745,7 @@ pub async fn on(
         releases,
         mesh,
         machines: held,
-        until,
+        until: Instant::now() + Duration::from_secs(minutes * 60),
         tasks,
     });
     eprintln!("kithd: netboot: on for {minutes} minutes");
@@ -998,44 +761,13 @@ pub fn off() -> Vec<tokio::task::JoinHandle<()>> {
     active.stop()
 }
 
-/// `off`, and the wait until its tasks have let their sockets go: what `DELETE /v1/netboot` answers
-/// after.
-pub async fn off_and_wait() {
-    for task in off() {
-        let _ = task.await;
-    }
-}
-
-/// The timer's end: turns netboot off if the one it was set for (`until`) is still the one on, and
-/// only then. Gives the tasks to wait for, or none if that one is not on.
-fn expire(until: SystemTime) -> Option<Vec<tokio::task::JoinHandle<()>>> {
-    let mut guard = active();
-    if guard.as_ref()?.until != until {
-        return None;
-    }
-    guard.take().map(Active::stop)
-}
-
-/// Whether netboot is on, and is the one that `until` was set for.
-fn is_on(until: SystemTime) -> bool {
-    active().as_ref().is_some_and(|active| active.until == until)
-}
-
-/// The time left until `until`, if it has not come.
-fn left(until: SystemTime) -> Option<Duration> {
-    until
-        .duration_since(SystemTime::now())
-        .ok()
-        .filter(|left| !left.is_zero())
-}
-
 /// Whether it is on, for how long, and which machines have had the file.
 pub fn status() -> serde_json::Value {
     match active().as_ref() {
         None => serde_json::json!({ "on": false }),
         Some(active) => serde_json::json!({
             "on": true,
-            "secondsLeft": left(active.until).unwrap_or_default().as_secs(),
+            "secondsLeft": active.until.saturating_duration_since(Instant::now()).as_secs(),
             "disk": active.disk,
             "encrypt": active.encrypt,
             "machines": active.machines.iter().map(|(mac, machine)| serde_json::json!({
@@ -1053,16 +785,13 @@ mod tests {
     const CARD: Mac = [0x52, 0x54, 0, 0xaa, 0xbb, 0xcc];
     /// A machine asked for in small blocks.
     const SMALL: Mac = [0x52, 0x54, 0, 0xaa, 0xbb, 0xcd];
-    /// CARD's secret, and one that is not it (made up).
-    const SECRET: &str = "0123456789abcdef0123456789abcdef"; // (made up) pragma: allowlist secret
-    const GUESS: &str = "fedcba9876543210fedcba9876543210"; // (made up) pragma: allowlist secret
     /// The tests that turn netboot on share its one state: one at a time.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn machine(served: bool) -> Machine {
+        // (made up) pragma: allowlist secret
         Machine {
-            token: "kith1.ab.cd".into(), // (made up) pragma: allowlist secret
-            secret: SECRET.into(),
+            token: "kith1.ab.cd".into(),
             served,
             transfer: None,
         }
@@ -1091,23 +820,6 @@ mod tests {
     }
 
     #[test]
-    fn netboot_port_4011_answers_only_a_peer_on_this_nodes_networks() {
-        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
-        let nets = [
-            (ip("10.0.5.1"), ip("255.255.255.0")),
-            (ip("100.64.0.7"), ip("255.255.255.255")),
-        ];
-        assert!(on_link(ip("10.0.5.200"), &nets));
-        assert!(on_link(ip("100.64.0.7"), &nets));
-        assert!(!on_link(ip("10.0.6.200"), &nets), "a routed host is not answered");
-        assert!(!on_link(ip("100.64.0.8"), &nets), "a /32 card is its own address only");
-        assert!(
-            !on_link(ip("8.8.8.8"), &[(ip("10.0.0.1"), ip("0.0.0.0"))]),
-            "no mask is no network"
-        );
-    }
-
-    #[test]
     fn netboot_answers_uefi_pxe_and_nothing_else() {
         let asked = asks(&discover(b"PXEClient:Arch:00007:UNDI:003016", 7, 1)).unwrap();
         assert_eq!(
@@ -1128,17 +840,17 @@ mod tests {
 
         // The answer gives no address, says where the file is and whose it is.
         let us = Ipv4Addr::new(10, 0, 2, 15);
-        let offer = answer(&asked, us, SECRET);
+        let offer = answer(&asked, us);
         assert_eq!(offer[..4], [2, 1, 6, 0]);
         assert_eq!(offer[4..8], [1, 2, 3, 4]);
         assert_eq!((&offer[16..20], &offer[20..24]), (&[0; 4][..], &us.octets()[..]));
         assert_eq!(offer[28..34], CARD);
-        assert!(offer[108..].starts_with(format!("kith-netboot-525400aabbcc-{SECRET}.efi\0").as_bytes()));
+        assert!(offer[108..].starts_with(b"kith-netboot-525400aabbcc.efi\0"));
         let options = &offer[240..];
         assert!(options.starts_with(&[53, 1, 2, 54, 4, 10, 0, 2, 15, 60, 9]));
         assert!(options.ends_with(&[97, 3, 0, 7, 7, 43, 4, 6, 1, 8, 255, 255]));
         // To a REQUEST (as on port 4011), an ACK.
-        let ack = answer(&asks(&discover(b"PXEClient", 9, 3)).unwrap(), us, SECRET);
+        let ack = answer(&asks(&discover(b"PXEClient", 9, 3)).unwrap(), us);
         assert_eq!(ack[240..243], [53, 1, 5]);
     }
 
@@ -1155,18 +867,14 @@ mod tests {
         ] {
             assert_eq!(mac(bad), None, "{bad}");
         }
-        let named = format!("kith-netboot-525400aabbcc-{SECRET}.efi");
-        assert_eq!(file(&CARD, SECRET), named);
-        assert_eq!(of(&named), Some((CARD, SECRET)));
-        assert_eq!(of(&format!("/{named}")), Some((CARD, SECRET)));
-        // The MAC alone names no file, and neither does a secret of the wrong length.
+        assert_eq!(file(&CARD), "kith-netboot-525400aabbcc.efi");
+        assert_eq!(of("kith-netboot-525400aabbcc.efi"), Some(CARD));
+        assert_eq!(of("/kith-netboot-525400aabbcc.efi"), Some(CARD));
         for other in [
             "kith-netboot.efi",
-            "kith-netboot-525400aabbcc.efi",
-            "kith-netboot-525400aabbcc-0123.efi",
-            "kith-netboot-525400aabbcc-0123456789abcdef0123456789abcdef.efi.sig",
+            "kith-netboot-525400aabbcc.efi.sig",
             "../etc/passwd",
-            "kith-netboot-5254é0aabbc-0123456789abcdef0123456789abcdef.efi",
+            "kith-netboot-5254é0aabbc.efi",
         ] {
             assert_eq!(of(other), None, "{other}");
         }
@@ -1338,26 +1046,34 @@ mod tests {
             encrypt: false,
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
-            machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
+            machines: [CARD, SMALL]
+                .map(|card| {
+                    let token = "kith1.ab.cd".to_string(); // (made up) pragma: allowlist secret
+                    let (served, transfer) = (false, None);
+                    (
+                        card,
+                        Machine {
+                            token,
+                            served,
+                            transfer,
+                        },
+                    )
+                })
+                .into(),
+            until: Instant::now() + Duration::from_secs(60),
             tasks: vec![],
         });
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server = socket.local_addr().unwrap();
-        let serving = tokio::spawn(tftp(socket, Arc::new(Semaphore::new(TFTP_TRANSFERS))));
+        let serving = tokio::spawn(tftp(socket));
 
-        // Another machine's file, and any other file, are not here; nor is a machine's file that
-        // names no secret, or names a guessed one.
+        // Another machine's file, and any other file, are not here.
         let other = fetch(server, "kith-netboot-525400000001.efi", 512, 0).await;
         assert_eq!(other.unwrap_err(), "no such file here");
         assert!(fetch(server, "/etc/passwd", 512, 0).await.is_err());
-        for refused in ["kith-netboot-525400aabbcc.efi".to_string(), file(&CARD, GUESS)] {
-            let heard = fetch(server, &refused, 512, 0).await;
-            assert_eq!(heard.unwrap_err(), "no such file here", "{refused}");
-        }
         assert_eq!(status()["machines"][0]["served"], false);
 
-        let whole = fetch(server, &file(&CARD, SECRET), 1428, 97).await.unwrap();
+        let whole = fetch(server, &file(&CARD), 1428, 97).await.unwrap();
         assert_eq!(whole.len(), image.len());
         assert_eq!(whole[..1000], image[..1000]);
         let held = format!(
@@ -1377,11 +1093,11 @@ mod tests {
 
         // It has the file: nobody is given that file, and its token, a second time.
         assert_eq!(
-            fetch(server, &file(&CARD, SECRET), 1428, 0).await.unwrap_err(),
+            fetch(server, &file(&CARD), 1428, 0).await.unwrap_err(),
             "no such file here"
         );
 
-        let round = fetch(server, &file(&SMALL, SECRET), 8, 0).await.unwrap();
+        let round = fetch(server, &file(&SMALL), 8, 0).await.unwrap();
         assert_eq!(round.len(), image.len());
         assert_eq!(round[round.len() - 100..], image[image.len() - 100..]);
         serving.abort();
@@ -1400,9 +1116,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        // A boot file with its marker at its very end has no room for the answers.
-        let no_room = [vec![0; 64], MARKER.to_vec()].concat();
-        assert!(on(no_room, vec![CARD], 5, "only", false, false, none).await.is_err());
         if on(image.clone(), vec![CARD], 5, "only", true, false, token)
             .await
             .is_ok()
@@ -1435,7 +1148,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(true))]),
-            until: SystemTime::now() + Duration::from_secs(60),
+            until: Instant::now() + Duration::from_secs(60),
             tasks: vec![serving],
         });
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1462,7 +1175,7 @@ mod tests {
         assert_eq!(offer[16..20], [0; 4]);
         assert_eq!(offer[20..24], [127, 0, 0, 1]);
         assert_eq!(offer[28..34], CARD);
-        assert!(offer[108..].starts_with(format!("kith-netboot-525400aabbcc-{SECRET}.efi\0").as_bytes()));
+        assert!(offer[108..].starts_with(b"kith-netboot-525400aabbcc.efi\0"));
         assert_eq!(offer[240..243], [53, 1, 2]);
 
         // Once it has the file, its firmware's questions are not answered again.
@@ -1505,10 +1218,10 @@ mod tests {
     #[test]
     fn netboot_answers_http_boot_clients_with_a_url() {
         let us = Ipv4Addr::new(10, 0, 2, 15);
-        let url = format!("http://10.0.2.15:{HTTP_PORT}/kith-netboot-525400aabbcc-{SECRET}.efi");
+        let url = format!("http://10.0.2.15:{HTTP_PORT}/kith-netboot-525400aabbcc.efi");
         for (class, kind) in [(&b"HTTPClient:Arch:00016:UNDI:003001"[..], 1), (b"HTTPClient", 3)] {
             let asked = asks(&discover(class, 16, kind)).expect("an HTTP boot question is answered");
-            let reply = answer(&asked, us, SECRET);
+            let reply = answer(&asked, us);
             assert_eq!(reply[..4], [2, 1, 6, 0]);
             assert_eq!(reply[4..8], [1, 2, 3, 4]);
             assert_eq!(reply[16..20], [0; 4]);
@@ -1527,8 +1240,8 @@ mod tests {
         assert_eq!(asks(&discover(b"PXEClient", 16, 1)), None);
         assert_eq!(asks(&discover(b"HTTPClient", 0, 1)), None);
         // PXE is as it was: a TFTP name and no option 67.
-        let pxe = answer(&asks(&discover(b"PXEClient", 7, 1)).unwrap(), us, SECRET);
-        assert!(pxe[108..].starts_with(format!("kith-netboot-525400aabbcc-{SECRET}.efi\0").as_bytes()));
+        let pxe = answer(&asks(&discover(b"PXEClient", 7, 1)).unwrap(), us);
+        assert!(pxe[108..].starts_with(b"kith-netboot-525400aabbcc.efi\0"));
         assert_eq!((option(&pxe, 60), option(&pxe, 67)), (Some(&b"PXEClient"[..]), None));
     }
 
@@ -1564,17 +1277,13 @@ mod tests {
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
-            tasks: vec![tokio::spawn(http(listener, Default::default()))],
+            until: Instant::now() + Duration::from_secs(60),
+            tasks: vec![tokio::spawn(http(listener))],
         });
 
-        // Another machine's file, any other file and any other way to ask are not here; nor is a
-        // machine's file with no secret in its name, or with a guessed one.
-        let guessed = format!("/{}", file(&CARD, GUESS));
+        // Another machine's file, any other file and any other way to ask are not here.
         for (method, path) in [
             ("GET", "/kith-netboot-525400000001.efi"),
-            ("GET", "/kith-netboot-525400aabbcc.efi"),
-            ("GET", guessed.as_str()),
             ("GET", "/etc/passwd"),
             ("GET", "/"),
             ("GET", "/../kith-netboot-525400aabbcc.efi.sig"),
@@ -1587,7 +1296,7 @@ mod tests {
         assert_eq!(status()["machines"][0]["served"], false);
 
         // Firmware asks for the length first: HEAD says it and sends no body, and is no download.
-        let name = format!("/{}", file(&CARD, SECRET));
+        let name = format!("/{}", file(&CARD));
         let (head, body) = get(server, "HEAD", &name).await;
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
         assert!(head.contains(&format!("Content-Length: {}\r\n", image.len())), "{head}");
@@ -1620,7 +1329,7 @@ mod tests {
             assert!(get(server, method, &name).await.0.starts_with("HTTP/1.1 404 "));
         }
         // The other machine is still served, and by TFTP's rules: its own answers.
-        let (head, whole) = get(server, "GET", &format!("/{}", file(&SMALL, SECRET))).await;
+        let (head, whole) = get(server, "GET", &format!("/{}", file(&SMALL))).await;
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
         assert_eq!(whole[whole.len() - 100..], image[image.len() - 100..]);
 
@@ -1637,7 +1346,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = listener.local_addr().unwrap();
-        let serving = tokio::spawn(http(listener, Default::default()));
+        let serving = tokio::spawn(http(listener));
         let (mut reader, mut writer) = tokio::net::TcpStream::connect(server).await.unwrap().into_split();
         let dribble = tokio::spawn(async move {
             for _ in 0..20 {
@@ -1647,7 +1356,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
-        let began = std::time::Instant::now();
+        let began = Instant::now();
         let mut heard = Vec::new();
         let read = tokio::time::timeout(Duration::from_secs(15), reader.read_to_end(&mut heard));
         let _ = read.await.expect("the server lets a slow head go");
@@ -1660,197 +1369,42 @@ mod tests {
         serving.abort();
     }
 
-    /// Netboot on for the HTTP tests, with `machines` and a small file (a whole download fits a
-    /// socket's buffer). The address `http` serves on is returned; the test ends it with `off()`.
-    fn on_for_http(listener: tokio::net::TcpListener, machines: Vec<(Mac, Machine)>) -> SocketAddr {
-        let mut image = vec![7u8; 8000];
-        image[1000..1000 + MARKER.len()].copy_from_slice(MARKER);
-        let _ = PORT.set(7443);
+    /// One address holds two connections at most: a third is closed at once, and the places
+    /// are free again when they end. Others are as they were, and a time is set by the file.
+    #[tokio::test]
+    async fn netboot_http_refuses_a_third_connection_from_one_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = listener.local_addr().unwrap();
-        *active() = Some(Active {
-            image: Arc::new(image),
-            at: 1000,
-            disk: "only".into(),
-            encrypt: false,
-            releases: (vec!["c".repeat(64)], true),
-            mesh: false,
-            machines: machines.into_iter().collect(),
-            until: SystemTime::now() + Duration::from_secs(60),
-            tasks: vec![tokio::spawn(http(listener, Default::default()))],
-        });
-        server
-    }
-
-    /// A client to `server` from `from`, a loopback address of its own (all of 127/8 is this host).
-    async fn connect_from(server: SocketAddr, from: &str) -> tokio::net::TcpStream {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(format!("{from}:0").parse().unwrap()).unwrap();
-        socket.connect(server).await.unwrap()
-    }
-
-    /// Pre-auth connections that name no machine take every place, two from each of eight addresses:
-    /// a machine's GET from another address is still served, and the oldest of them, the first of
-    /// the first address, is the one given up.
-    #[tokio::test]
-    async fn netboot_pre_auth_connections_do_not_stop_a_valid_get() {
-        use tokio::io::AsyncReadExt;
-        let _serial = SERIAL.lock().await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = on_for_http(listener, vec![(CARD, machine(false))]);
-        let mut flood = Vec::new();
-        for host in 2..2 + HTTP_CONNECTIONS / HTTP_PRE_PER_ADDRESS {
-            for _ in 0..HTTP_PRE_PER_ADDRESS {
-                flood.push(connect_from(server, &format!("127.0.0.{host}")).await);
-            }
-        }
-        let (head, body) = get(server, "GET", &format!("/{}", file(&CARD, SECRET))).await;
-        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
-        assert_eq!(body.len(), 8000);
-        let given_up = tokio::time::timeout(Duration::from_secs(5), flood[0].read_to_end(&mut Vec::new())).await;
-        assert!(
-            matches!(given_up, Ok(Ok(0))),
-            "the oldest was not given up: {given_up:?}"
-        );
-        for task in off() {
-            let _ = task.await;
-        }
-    }
-
-    /// A machine holds two places at most: a third connection that names it is closed, and the two
-    /// it holds keep theirs.
-    #[tokio::test]
-    async fn netboot_http_refuses_a_machines_third_connection() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _serial = SERIAL.lock().await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = on_for_http(listener, vec![(CARD, machine(false))]);
-        let ask = format!("GET /{} HTTP/1.1\r\n\r\n", file(&CARD, SECRET));
-        let mut held = Vec::new();
-        for _ in 0..2 {
-            let mut stream = tokio::net::TcpStream::connect(server).await.unwrap();
-            stream.write_all(ask.as_bytes()).await.unwrap();
-            // (The first byte of its answer says it is named: the place is the machine's.)
-            assert_eq!(stream.read_u8().await.unwrap(), b'H');
-            held.push(stream);
-        }
+        let serving = tokio::spawn(http(listener));
+        let first = tokio::net::TcpStream::connect(server).await.unwrap();
+        let mut second = tokio::net::TcpStream::connect(server).await.unwrap();
         let mut third = tokio::net::TcpStream::connect(server).await.unwrap();
-        third.write_all(ask.as_bytes()).await.unwrap();
         let mut heard = Vec::new();
-        let closed = tokio::time::timeout(Duration::from_secs(5), third.read_to_end(&mut heard)).await;
-        assert!(matches!(closed, Ok(Ok(0))) && heard.is_empty(), "{closed:?}");
-        let mut first = held.remove(0);
-        let mut whole = vec![b'H'];
-        first.read_to_end(&mut whole).await.unwrap();
-        assert!(whole.starts_with(b"HTTP/1.1 200 "), "{whole:?}");
-        for task in off() {
-            let _ = task.await;
-        }
-    }
-
-    /// A connection that has named its machine is never given up: the places taken from the others
-    /// are the oldest of the address holding the most pre-auth ones, and the named one is served in full.
-    #[tokio::test]
-    async fn netboot_a_named_connection_is_never_evicted() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _serial = SERIAL.lock().await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = on_for_http(listener, vec![(CARD, machine(false))]);
-        let mut valid = tokio::net::TcpStream::connect(server).await.unwrap();
-        valid
-            .write_all(format!("GET /{} HTTP/1.1\r\n\r\n", file(&CARD, SECRET)).as_bytes())
-            .await
-            .unwrap();
-        // (The first byte of its answer says it is named: it is the oldest connection here.)
-        let mut heard = vec![valid.read_u8().await.unwrap()];
-        // (Sixteen more, two from each of eight addresses: the named one is the seventeenth place.)
-        let mut flood = Vec::new();
-        for host in 2..2 + HTTP_CONNECTIONS / HTTP_PRE_PER_ADDRESS {
-            for _ in 0..HTTP_PRE_PER_ADDRESS {
-                flood.push(connect_from(server, &format!("127.0.0.{host}")).await);
-            }
-        }
-        let read = tokio::time::timeout(Duration::from_secs(10), valid.read_to_end(&mut heard)).await;
-        assert!(matches!(read, Ok(Ok(_))), "{read:?}");
-        let end = heard.windows(4).position(|w| w == b"\r\n\r\n").expect("a head") + 4;
-        assert!(heard.starts_with(b"HTTP/1.1 200 "), "{heard:?}");
-        assert_eq!(heard.len() - end, 8000, "the named connection was cut short");
-        let given_up = tokio::time::timeout(Duration::from_secs(5), flood[0].read_to_end(&mut Vec::new())).await;
-        assert!(matches!(given_up, Ok(Ok(0))), "{given_up:?}");
-        for task in off() {
-            let _ = task.await;
-        }
-    }
-
-    /// One address's flood never gives up another address's single pre-auth connection: the flood's
-    /// own oldest is the one given up, since its address holds the most.
-    #[test]
-    fn netboot_a_flood_from_one_address_never_evicts_anothers_single_pre_auth() {
-        let open = Slots::default();
-        let lone_ip: IpAddr = Ipv4Addr::new(127, 0, 0, 9).into();
-        let flood_ip: IpAddr = Ipv4Addr::new(127, 0, 0, 2).into();
-        let (_lone, mut lone_given) = admit(&open, lone_ip).expect("a place");
-        let mut held = vec![admit(&open, flood_ip).expect("a place")];
-        let (_second, _) = admit(&open, flood_ip).expect("a place");
-        assert!(admit(&open, flood_ip).is_none(), "a third from one address");
-        for host in 10..23u8 {
-            held.push(admit(&open, Ipv4Addr::new(127, 0, 0, host).into()).expect("a place"));
-        }
-        // Sixteen are open: a stranger takes the place the flood's oldest gives up.
-        let (_stranger, _) = admit(&open, Ipv4Addr::new(127, 0, 0, 100).into()).expect("a place");
-        assert!(held[0].1.try_recv().is_ok(), "the flood's oldest was not given up");
-        assert!(
-            matches!(lone_given.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
-            "another address's single pre-auth connection was given up"
-        );
-    }
-
-    /// A third pre-auth connection from one address is refused at once, and the two it holds keep
-    /// their places; another address still gets one.
-    #[test]
-    fn netboot_a_third_pre_auth_connection_from_one_address_is_refused() {
-        let open = Slots::default();
-        let ip: IpAddr = Ipv4Addr::new(127, 0, 0, 2).into();
-        let mut held = vec![admit(&open, ip).expect("a place"), admit(&open, ip).expect("a place")];
-        assert!(admit(&open, ip).is_none(), "a third from one address was let in");
-        held.push(admit(&open, Ipv4Addr::new(127, 0, 0, 3).into()).expect("a place"));
-        let pre = open.lock().unwrap_or_else(PoisonError::into_inner).pre.len();
-        assert_eq!(pre, 3, "the refused one took a place");
-    }
-
-    /// A 40 KiB file read a kilobyte a second takes 40 seconds, past the old whole-transfer budget
-    /// (30 seconds): each 8 KiB piece is taken in 8 seconds, within the stall limit, so it is not cut off.
-    #[tokio::test(start_paused = true)]
-    async fn netboot_a_slow_steady_transfer_is_not_cut_off() {
-        use tokio::io::AsyncReadExt;
-        let image: Vec<u8> = (0..40 << 10).map(|i| i as u8).collect();
-        let (mut out, mut reader) = tokio::io::duplex(1024);
-        let machine = tokio::spawn(async move {
+        let closed = tokio::time::timeout(Duration::from_secs(2), third.read_to_end(&mut heard)).await;
+        assert!(matches!(closed, Ok(Ok(0))), "{closed:?}");
+        // (The two that are open are waiting for their request, not closed.)
+        let waiting = tokio::time::timeout(Duration::from_millis(300), second.read_u8()).await;
+        assert!(waiting.is_err(), "{waiting:?}");
+        // A place that is let go is given to the next one.
+        drop(first);
+        let mut served = None;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut next = tokio::net::TcpStream::connect(server).await.unwrap();
+            next.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
             let mut heard = Vec::new();
-            let mut piece = [0; 1024];
-            while heard.len() < 40 << 10 {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let len = reader.read(&mut piece).await.unwrap();
-                heard.extend_from_slice(&piece[..len]);
+            let _ = next.read_to_end(&mut heard).await;
+            if heard.starts_with(b"HTTP/1.1 404 ") {
+                served = Some(heard);
+                break;
             }
-            heard
-        });
-        let started = tokio::time::Instant::now();
-        let read = |from: usize, len: usize| image[from..(from + len).min(image.len())].to_vec();
-        paced(&mut out, image.len(), read, HTTP_STALL, HTTP_CAP).await.unwrap();
-        assert!(started.elapsed() > Duration::from_secs(30));
-        assert_eq!(machine.await.unwrap(), image);
-    }
+        }
+        assert!(served.is_some(), "a freed place is not given again");
+        serving.abort();
 
-    /// A machine that takes nothing for longer than the stall limit ends the transfer.
-    #[tokio::test(start_paused = true)]
-    async fn netboot_a_stalled_transfer_is_cut_off() {
-        let image = vec![7u8; 16 << 10];
-        let (mut out, _reader) = tokio::io::duplex(1024);
-        let read = |from: usize, len: usize| image[from..(from + len).min(image.len())].to_vec();
-        let err = paced(&mut out, image.len(), read, HTTP_STALL, HTTP_CAP)
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "the machine is too slow");
+        assert_eq!(transfer_time(0), Duration::from_secs(30));
+        assert_eq!(transfer_time(50_000_000), Duration::from_secs(80));
     }
 
     /// Turned off, the HTTP port is closed: nothing answers there, not even a refusal.
@@ -1867,57 +1421,14 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
-            tasks: vec![tokio::spawn(http(listener, Default::default()))],
+            until: Instant::now() + Duration::from_secs(60),
+            tasks: vec![tokio::spawn(http(listener))],
         });
         assert!(tokio::net::TcpStream::connect(server).await.is_ok());
         for task in off() {
             assert!(task.await.unwrap_err().is_cancelled());
         }
         assert!(tokio::net::TcpStream::connect(server).await.is_err());
-    }
-
-    /// Sets its flag when dropped: a task holding one is done only once it has let go of it.
-    struct Gone(Arc<std::sync::atomic::AtomicBool>);
-
-    impl Drop for Gone {
-        fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    /// Turning netboot off by DELETE answers only once its tasks are done: a task still holding its
-    /// socket when the answer goes out would let the next PUT find it bound.
-    #[tokio::test]
-    async fn netboot_off_and_wait_returns_once_the_tasks_are_done() {
-        let _serial = SERIAL.lock().await;
-        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let holder = tokio::spawn({
-            let gone = gone.clone();
-            async move {
-                let _gone = Gone(gone);
-                std::future::pending::<()>().await;
-            }
-        });
-        // (Yield so the task holds its guard before it is aborted.)
-        tokio::task::yield_now().await;
-        *active() = Some(Active {
-            image: Arc::new(vec![0; 64]),
-            at: 0,
-            disk: "only".into(),
-            encrypt: false,
-            releases: Default::default(),
-            mesh: false,
-            machines: BTreeMap::new(),
-            until: SystemTime::now() + Duration::from_secs(60),
-            tasks: vec![holder],
-        });
-        off_and_wait().await;
-        assert!(
-            gone.load(std::sync::atomic::Ordering::SeqCst),
-            "the answer went out before the task let go"
-        );
-        assert_eq!(status()["on"], false);
     }
 
     /// Netboot is on for an hour at most, and says how much of that is left: what is out of
@@ -1943,211 +1454,13 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::new(),
-            until: SystemTime::now() + Duration::from_secs(MINUTES * 30),
+            until: Instant::now() + Duration::from_secs(MINUTES * 30),
             tasks: vec![],
         });
         assert!((1790..=1800).contains(&status()["secondsLeft"].as_u64().unwrap()));
-        active().as_mut().unwrap().until = SystemTime::now();
+        active().as_mut().unwrap().until = Instant::now();
         assert_eq!(status()["secondsLeft"], 0);
         assert!(off().is_empty());
         assert_eq!(status()["on"], false);
-    }
-
-    /// A refusal found before anything is stopped leaves a netboot that is on, on: its machines,
-    /// its timer, and no token is made for it.
-    #[tokio::test]
-    async fn netboot_a_refusal_leaves_a_running_netboot_on() {
-        let _serial = SERIAL.lock().await;
-        let _ = PORT.set(7443);
-        let mut image = vec![0; 64];
-        image.extend(MARKER);
-        image.extend(vec![0; ROOM]);
-        let none = || -> Result<String, String> { panic!("a token for a refusal") };
-        *active() = Some(Active {
-            image: Arc::new(image.clone()),
-            at: 64,
-            disk: "only".into(),
-            encrypt: false,
-            releases: Default::default(),
-            mesh: false,
-            machines: BTreeMap::from([(CARD, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(MINUTES * 30),
-            tasks: vec![],
-        });
-        assert!(
-            on(image.clone(), vec![CARD], 0, "only", false, false, none)
-                .await
-                .is_err()
-        );
-        assert!(
-            on(image.clone(), vec![CARD], 5, "../x", false, false, none)
-                .await
-                .is_err()
-        );
-        assert!(
-            on(vec![0; 64], vec![CARD], 5, "only", false, false, none)
-                .await
-                .is_err()
-        );
-        assert_eq!(status()["on"], true);
-        assert!(
-            active()
-                .as_ref()
-                .is_some_and(|active| active.machines.contains_key(&CARD))
-        );
-        assert!(off().is_empty());
-        assert_eq!(status()["on"], false);
-    }
-
-    /// A read request for `name` with no options, as firmware sends it.
-    fn request_for(name: &str) -> Vec<u8> {
-        [&[0, 1][..], name.as_bytes(), b"\0octet\0"].concat()
-    }
-
-    /// While one peer's transfer of a machine's file is live, another peer's read request for that
-    /// file gets no answer, and the first transfer goes on to the next block as it was.
-    #[tokio::test]
-    async fn netboot_tftp_ignores_another_peers_request_for_a_live_transfer() {
-        let _serial = SERIAL.lock().await;
-        let _ = PORT.set(7443);
-        *active() = Some(Active {
-            image: Arc::new(vec![3; 200_000]),
-            at: 0,
-            disk: "only".into(),
-            encrypt: false,
-            releases: Default::default(),
-            mesh: false,
-            machines: BTreeMap::from([(CARD, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
-            tasks: vec![],
-        });
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server = socket.local_addr().unwrap();
-        let serving = tokio::spawn(tftp(socket, Arc::new(Semaphore::new(TFTP_TRANSFERS))));
-        let name = file(&CARD, SECRET);
-
-        // The first peer's transfer reads block 1, then waits for its acknowledgement.
-        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        first.send_to(&request_for(&name), server).await.unwrap();
-        let mut packet = [0; 1500];
-        let heard = tokio::time::timeout(Duration::from_secs(5), first.recv_from(&mut packet)).await;
-        let (_, from) = heard.expect("no first block").unwrap();
-        assert_eq!(packet[..4], [0, 3, 0, 1]);
-
-        // Another peer asks for the same file: it is not answered, and the first is not aborted.
-        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        other.send_to(&request_for(&name), server).await.unwrap();
-        let heard = tokio::time::timeout(Duration::from_millis(500), other.recv_from(&mut packet)).await;
-        assert!(
-            heard.is_err(),
-            "answered another peer while a transfer is live: {heard:?}"
-        );
-
-        first.send_to(&[0, 4, 0, 1], from).await.unwrap();
-        let heard = tokio::time::timeout(Duration::from_secs(5), first.recv_from(&mut packet)).await;
-        heard.expect("the first transfer ended").unwrap();
-        assert_eq!(packet[..4], [0, 3, 0, 2]);
-        serving.abort();
-        for task in off() {
-            let _ = task.await;
-        }
-    }
-
-    /// Live TFTP transfers are capped: with no slot free a read request is not answered (firmware
-    /// asks again), and once a slot is free the same request is answered.
-    #[tokio::test]
-    async fn netboot_tftp_caps_its_live_transfers() {
-        let _serial = SERIAL.lock().await;
-        let _ = PORT.set(7443);
-        *active() = Some(Active {
-            image: Arc::new(vec![7; 4096]),
-            at: 0,
-            disk: "only".into(),
-            encrypt: false,
-            releases: Default::default(),
-            mesh: false,
-            machines: BTreeMap::from([(CARD, machine(false))]),
-            until: SystemTime::now() + Duration::from_secs(60),
-            tasks: vec![],
-        });
-        let slots = Arc::new(Semaphore::new(0));
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server = socket.local_addr().unwrap();
-        let serving = tokio::spawn(tftp(socket, slots.clone()));
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let name = file(&CARD, SECRET);
-        let mut packet = [0; 600];
-
-        client.send_to(&request_for(&name), server).await.unwrap();
-        let heard = tokio::time::timeout(Duration::from_millis(300), client.recv_from(&mut packet)).await;
-        assert!(heard.is_err(), "answered with no slot free: {heard:?}");
-        assert!(active().as_ref().unwrap().machines[&CARD].transfer.is_none());
-
-        slots.add_permits(1);
-        client.send_to(&request_for(&name), server).await.unwrap();
-        let heard = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut packet)).await;
-        heard.expect("no answer with a slot free").unwrap();
-        assert_eq!(packet[..4], [0, 3, 0, 1]);
-        serving.abort();
-        for task in off() {
-            let _ = task.await;
-        }
-    }
-
-    /// A connection that panics gives its place back, pre-auth or named: its machine may have two again.
-    #[tokio::test]
-    async fn netboot_http_gives_back_the_place_of_a_connection_that_panics() {
-        let open = Slots::default();
-        let holder = tokio::spawn({
-            let open = open.clone();
-            async move {
-                let loopback = Ipv4Addr::LOCALHOST.into();
-                let (mut slot, _) = admit(&open, loopback).expect("a place");
-                assert!(slot.name(CARD), "a machine with no place");
-                let _pre_auth = admit(&open, loopback).expect("a place");
-                panic!("a connection that fails");
-            }
-        });
-        assert!(holder.await.unwrap_err().is_panic());
-        let counts = open.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(
-            counts.pre.is_empty() && counts.machines.is_empty(),
-            "the places of a panicked connection are not given back"
-        );
-    }
-
-    /// The timer ends the netboot it was set for and no other: one that was turned on after it
-    /// is left on.
-    #[tokio::test]
-    async fn netboot_the_timer_ends_only_its_own_netboot() {
-        let _serial = SERIAL.lock().await;
-        let until = SystemTime::now() + Duration::from_secs(60);
-        *active() = Some(Active {
-            image: Arc::new(Vec::new()),
-            at: 0,
-            disk: "only".into(),
-            encrypt: false,
-            releases: Default::default(),
-            mesh: false,
-            machines: BTreeMap::new(),
-            until,
-            tasks: vec![],
-        });
-        assert!(expire(until + Duration::from_secs(1)).is_none());
-        assert_eq!(status()["on"], true);
-        assert!(expire(until).is_some());
-        assert_eq!(status()["on"], false);
-    }
-
-    /// Each machine's secret is 32 hex digits and is not the same twice: it names the file.
-    #[test]
-    fn netboot_secrets_are_random_hex() {
-        let (first, second) = (secret(), secret());
-        assert!(
-            first.len() == 32 && first.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "{first}"
-        );
-        assert_ne!(first, second);
-        assert!(of(&file(&CARD, &first)).is_some());
     }
 }
