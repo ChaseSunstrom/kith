@@ -122,6 +122,10 @@ fn keep(state: &Path, dir: &Dir, key: &[u8]) -> Result<(), String> {
     let parent = path.parent().unwrap_or(state);
     let mut made = std::fs::DirBuilder::new();
     made.recursive(true).mode(0o700).create(parent).map_err(failed)?;
+    // Zeros are an erase cut short (forget writes them, then unlinks): no key, so it goes.
+    if std::fs::read(&path).is_ok_and(|held| held.iter().all(|&b| b == 0)) {
+        std::fs::remove_file(&path).map_err(failed)?;
+    }
     // Whole under another name first, then given its name only if nothing has it: a key is
     // there entirely or not at all, and never in place of another.
     let new = parent.join(format!(".{}.new", dir.name));
@@ -144,10 +148,10 @@ fn keep(state: &Path, dir: &Dir, key: &[u8]) -> Result<(), String> {
     }
 }
 
-/// The key this node keeps for the volume.
+/// The key this node keeps for the volume (zeros are an erase cut short, no key).
 fn held(state: &Path, dir: &Dir) -> Option<Vec<u8>> {
     let key = std::fs::read(kept(state, dir)).ok();
-    key.filter(|key| key.len() == KEY)
+    key.filter(|key| key.len() == KEY && key.iter().any(|&b| b != 0))
 }
 
 /// The node at the other end and the volume it names, if it may have that volume's key.
@@ -993,6 +997,12 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         let file = state.join("volume-keys/a/default/vault");
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        // An erase cut short (zeros written, the file not yet gone) keeps no key: it is not
+        // served, and a key sent again takes its place.
+        std::fs::write(&file, [0u8; KEY]).unwrap();
+        assert_eq!(held(&state, &dir), None);
+        keep(&state, &dir, &other).unwrap();
+        assert_eq!(held(&state, &dir).as_deref(), Some(&other[..]));
         let _ = std::fs::remove_dir_all(&state);
     }
 
