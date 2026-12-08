@@ -1816,6 +1816,8 @@ mod tests {
     /// runs from a view or keeps the log.
     #[tokio::test]
     async fn worker_bound_holds_a_worker_to_its_size_and_rate_and_no_one_else() {
+        // (Its many connections need kithd's raised limit of open files, not a pod's 1024.)
+        crate::raise_nofile();
         use crate::cluster::pinned_peer::{at, node, shared_with};
         use crate::cluster::{Cluster, listen, node_router};
         let ca = pki::Ca::create().unwrap();

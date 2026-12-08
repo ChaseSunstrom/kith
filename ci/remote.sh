@@ -58,7 +58,6 @@ NF { h = 0; n = length($0); for (i = 1; i <= n; i++) h = (h * 31 + o[substr($0, 
 # shellcheck disable=SC2016 # (expanded by the Job's shell, on the node)
 job_script='cache=${CACHE:-/cache} work=${WORK:-/work}
 mkdir -p "$cache" "$work" && exec 9>"$cache/lock" && flock 9 || exit 1
-ulimit -n "$(ulimit -Hn)" 2>/dev/null || true # (a pod starts at 1024; a test may hold more, as here)
 cd "$cache" && mkdir -p cargo in src
 warm=cold; [ ! -d target ] || warm=warm
 find in -type f -mtime +1 -delete
