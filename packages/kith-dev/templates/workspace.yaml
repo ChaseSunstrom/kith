@@ -9,7 +9,7 @@ spec:
   path: dev
   replicas: {{ values.replicas }}
 ---
-# The session: one replica, a pod (a root of its own to write), restarted if it ends.
+# The session: one replica, a pod (run as Kubernetes runs one), restarted if it ends.
 apiVersion: kith.dev/v1
 kind: Workload
 metadata:

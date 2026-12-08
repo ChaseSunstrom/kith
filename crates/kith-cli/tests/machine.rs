@@ -5,14 +5,22 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-struct Sandbox(PathBuf);
+struct Sandbox(PathBuf, bool);
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if self.1 {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
 
 impl Sandbox {
     fn new(name: &str) -> Sandbox {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir)
+        Sandbox(dir, false)
     }
 
     /// A sandbox under the temp dir, for a path that holds a Unix socket: it must stay under the
@@ -24,7 +32,7 @@ impl Sandbox {
         }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir)
+        Sandbox(dir, true)
     }
 
     /// `kith ARGS` with HOME as given [default: the sandbox, which the caller owns].
