@@ -1,0 +1,45 @@
+# The node the Volume begins on: a node's name (kith get nodes). Set it: this one is a placeholder
+# that no node has, and an empty one is refused. A name that is a number is a number to --set:
+# quote it for YAML, --set 'node="2"'.
+node: your-node
+# Your image: the tools you work with (a shell, git, a toolchain, your agent) are in it. The package
+# ships no image, so the tools come only from yours: set it (this one is a placeholder that no
+# registry serves, and a pod from it has none of those tools).
+image: registry.example/dev:1
+# The user the session runs as (a number from 1 to 65535: never root).
+user: 1000
+# Where the Volume is mounted. It is also HOME: the checkout and the home survive in one place.
+mountPath: /work
+# Where the build output, cargo's registry and rustup's toolchains go (CARGO_TARGET_DIR, CARGO_HOME
+# and RUSTUP_HOME, under it): on the container's own disk, not the Volume, so no sync carries them.
+# A restart clears them, and a toolchain the image keeps elsewhere is not found by rustup: install
+# one in the pod (rustup toolchain install stable). Not mountPath or under it: the render refuses it.
+scratch: /var/tmp
+# What the pod runs. The image's own entrypoint, if this is empty.
+command: [sleep, infinity]
+# The Volume is encrypted on its node's disk, the key held by the other nodes (so the cluster has
+# 2 nodes or more, and runs kith OS), and then it has no copies on other nodes. By default it is
+# not encrypted and has one copy, plain on its node's disk, so no login token under HOME is spread
+# to other disks. On kith OS with 2 or more nodes set this true for an encrypted copy (replicas 1);
+# or set replicas 2 or more knowingly: each copy is plain on its node's disk.
+encrypted: false
+# What an encrypted Volume has all of from the start (8Mi at least). Ignored when not encrypted.
+size: 20Gi
+# Copies of the Volume in all (this node and others). One by default: the work is lost with its
+# node, so commit and push. 2 or more keep it on other nodes' disks, plain (a token under HOME is
+# readable there). An encrypted Volume has no copies: with encrypted true, this must be 1.
+replicas: 1
+# How often the copies are brought up to date (a number and s, m, h or d), when there are any.
+# Each sync resends the whole Volume, so it is long: the work after the last sync is lost with
+# the node, so commit and push what matters.
+sync: 6h
+# The DeviceClaims (in this namespace) the pod holds. Left unset, it is the node's /dev/kvm claim
+# ci-kvm-NODE, as ci/remote.sh applies it (the Device and the claim must exist in the namespace).
+# The pod runs on the node that has the device. Set a list to name your own; [] for none.
+# What the session is promised on its node: the pod holds 2 CPUs and 4Gi of memory, and may write
+# 50Gi outside the Volume (its writable root and scratch, where the build output, cargo's registry
+# and rustup's toolchains are): past that the pod is replaced.
+reserve:
+  cpu: "2"
+  memory: 4Gi
+  storage: 50Gi
