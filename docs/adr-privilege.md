@@ -693,7 +693,11 @@ the seven conditions bind whoever builds this.
 | Low: handles leaking into the serving part | Everything above 2 closed before `exec`, and a test lists what is open |
 
 Not checked by the review, to be read as each family moves: `services.rs` and `pods.rs`
-beyond the calls named here, `backups.rs` and `volumes.rs` in detail, `netboot.rs`,
+beyond the calls named here, `backups.rs` and `volumes.rs` in detail,
 `ingress.rs`, `acme.rs`, who may call the unix socket and the registry door on
 127.0.0.1, what of `/sys` and `/proc` the serving part's namespace should show, and the
 NFS export code.
+
+`netboot.rs` was re-reviewed under T-1637: each machine's file is named by a random secret
+(not the MAC alone), a TFTP request from another peer does not end a live transfer, the HTTP
+connections are capped per peer, per /24 and in total, and the TFTP transfers are capped too.

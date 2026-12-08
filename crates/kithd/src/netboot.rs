@@ -689,10 +689,33 @@ async fn http(listener: tokio::net::TcpListener, open: Slots) {
     }
 }
 
-/// The longest a machine may take to read a file of `len` bytes: 30 seconds and a quarter megabyte
-/// a second (a 0.25 MB/s link reads the 38 MB file in time). A transfer slower than that ends.
-fn transfer_time(len: usize) -> Duration {
-    Duration::from_secs(30 + len as u64 / 250_000)
+/// Each piece of a download (HTTP) must be taken within this long of the one before, or it ends.
+const HTTP_STALL: Duration = Duration::from_secs(10);
+/// No download outlives the netboot it is part of (an hour at most).
+const HTTP_CAP: Duration = Duration::from_secs(MINUTES * 60);
+
+/// `read(from, len)` of a file of `len` bytes to `out`, in pieces. Each piece must be taken within
+/// `stall` of the one before and all of it within `cap`: a slow link that keeps going is not cut off.
+async fn paced<W: tokio::io::AsyncWrite + Unpin>(
+    out: &mut W,
+    len: usize,
+    read: impl Fn(usize, usize) -> Vec<u8>,
+    stall: Duration,
+    cap: Duration,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let slow = || std::io::Error::other("the machine is too slow");
+    let send = async {
+        for from in (0..len).step_by(64 << 10) {
+            for piece in read(from, 64 << 10).chunks(8 << 10) {
+                tokio::time::timeout(stall, out.write_all(piece))
+                    .await
+                    .map_err(|_| slow())??;
+            }
+        }
+        Ok(())
+    };
+    tokio::time::timeout(cap, send).await.map_err(|_| slow())?
 }
 
 /// `what` for at most `secs`: a peer that stops reading or writing is let go.
@@ -740,18 +763,8 @@ async fn http_connection(mut stream: tokio::net::TcpStream) -> std::io::Result<(
     let len = wanted.image.len();
     within(10, stream.write_all(head("200 OK", len).as_bytes())).await?;
     if method == "GET" {
-        let send = async {
-            for from in (0..len).step_by(64 << 10) {
-                stream
-                    .write_all(&read(&wanted.image, wanted.at, &answers, from, 64 << 10))
-                    .await?;
-            }
-            Ok::<(), std::io::Error>(())
-        };
-        let limit = transfer_time(len);
-        tokio::time::timeout(limit, send)
-            .await
-            .map_err(|_| std::io::Error::other("the machine is too slow"))??;
+        let piece = |from, len| read(&wanted.image, wanted.at, &answers, from, len);
+        paced(&mut stream, len, piece, HTTP_STALL, HTTP_CAP).await?;
     }
     stream.shutdown().await?;
     if method == "GET" {
@@ -1597,11 +1610,42 @@ mod tests {
         }
         assert!(served.is_some(), "a freed place is not given again");
         serving.abort();
+    }
 
-        assert_eq!(transfer_time(0), Duration::from_secs(30));
-        assert_eq!(transfer_time(50_000_000), Duration::from_secs(230));
-        // The 38 MB file on a 0.3 MB/s link takes about 127 seconds: that link is in time.
-        assert!(transfer_time(38_000_000) >= Duration::from_secs(127));
+    /// A 40 KiB file read a kilobyte a second takes 40 seconds, past the old whole-transfer budget
+    /// (30 seconds): each 8 KiB piece is taken in 8 seconds, within the stall limit, so it is not cut off.
+    #[tokio::test(start_paused = true)]
+    async fn netboot_a_slow_steady_transfer_is_not_cut_off() {
+        use tokio::io::AsyncReadExt;
+        let image: Vec<u8> = (0..40 << 10).map(|i| i as u8).collect();
+        let (mut out, mut reader) = tokio::io::duplex(1024);
+        let machine = tokio::spawn(async move {
+            let mut heard = Vec::new();
+            let mut piece = [0; 1024];
+            while heard.len() < 40 << 10 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let len = reader.read(&mut piece).await.unwrap();
+                heard.extend_from_slice(&piece[..len]);
+            }
+            heard
+        });
+        let started = tokio::time::Instant::now();
+        let read = |from: usize, len: usize| image[from..(from + len).min(image.len())].to_vec();
+        paced(&mut out, image.len(), read, HTTP_STALL, HTTP_CAP).await.unwrap();
+        assert!(started.elapsed() > Duration::from_secs(30));
+        assert_eq!(machine.await.unwrap(), image);
+    }
+
+    /// A machine that takes nothing for longer than the stall limit ends the transfer.
+    #[tokio::test(start_paused = true)]
+    async fn netboot_a_stalled_transfer_is_cut_off() {
+        let image = vec![7u8; 16 << 10];
+        let (mut out, _reader) = tokio::io::duplex(1024);
+        let read = |from: usize, len: usize| image[from..(from + len).min(image.len())].to_vec();
+        let err = paced(&mut out, image.len(), read, HTTP_STALL, HTTP_CAP)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "the machine is too slow");
     }
 
     /// Turned off, the HTTP port is closed: nothing answers there, not even a refusal.

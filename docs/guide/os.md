@@ -722,7 +722,7 @@ with the MAC alone, or with a guessed secret, gets a 404, so a host on the netwo
 by scanning. Either way it is unencrypted and unsigned, with the machine's join token in it, and it goes once,
 to a named machine only; any other request gets a 404, and the port is closed when netboot is off.
 A request must arrive within 10 seconds, one address may hold two connections, one /24 four, and
-the port 16; a transfer slower than 1 MB/s (after 30 seconds) is ended, so a peer cannot hold the port shut.
+the port 16; a piece of a download not taken within 10 seconds of the one before ends it, and no download runs past an hour, so a peer cannot hold the port shut.
 A TFTP request for a machine's file from another address does not end the transfer in progress.
 Anyone on that network segment who claims a named card's address while netboot is on gets that
 token (it lets one node join, for an hour), and can answer network boots faster than the node:
