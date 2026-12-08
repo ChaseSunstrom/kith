@@ -450,6 +450,9 @@ async fn plain(State(web): State<Arc<Web>>, headers: HeaderMap, uri: Uri) -> Res
 /// Connections that came in here and are a Service's: port 443 or 80 of a Service's own
 /// address on the mesh. (Listening on a port of every address, as this does, leaves no
 /// room for another listener on that port of one address.) The Service proxy takes them.
+/// Unbounded, and bounded in effect: its receiver (services.rs `run`) drains at once, spawning
+/// a task per connection, and serve() takes a Limits place or hangs up, so no connection
+/// waits queued here longer than the accept that sent it.
 pub type Strays = mpsc::UnboundedSender<TcpStream>;
 
 /// How many connections are held at a time, in all and by each source.
