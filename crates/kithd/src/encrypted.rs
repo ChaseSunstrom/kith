@@ -18,7 +18,7 @@
 // ponytail: a node with a lock record keeps the key wrapped under that record's secret (the disk's
 // config partition), bound to the volume's node, namespace and name, so a copy of its state alone
 // holds no key; the copies it kept before are wrapped at start, once: a plain one found after a wrapped
-// one is read as it is, and not wrapped. One with no lock record keeps it as it is. A node that is not
+// one is refused, not read. One with no lock record keeps it as it is. A node that is not
 // kith OS has no seed file: the file system is made by the mkfs.ext4 on its PATH. A cluster of one node
 // has nobody to keep a key and no encrypted volume. What a Backup, an Image or a Share makes of the volume
 // is not encrypted by this.
@@ -217,18 +217,31 @@ fn named(copy: &Found) -> bool {
         .is_some_and(|file| file.to_string_lossy().starts_with('.'))
 }
 
+/// Whether any named wrapped copy (format 2) is kept under `volume-keys` in `state`. (ponytail: someone who
+/// deletes every wrapped copy resets this; a flag in the lock record on the config partition would not be.)
+fn wrapped_kept(state: &Path) -> bool {
+    found(state)
+        .iter()
+        .any(|copy| copy.owner.is_some() && wrapped_copy(copy))
+}
+
+/// Whether a named copy is wrapped (format 2): a `.NAME.new` a put or a seal cut short left is no copy.
+fn wrapped_copy(copy: &Found) -> bool {
+    named(copy) && std::fs::read(&copy.path).is_ok_and(|bytes| bytes.starts_with(STAMP))
+}
+
 /// Wrap every bare copy under `volume-keys` with `secret`, once: the copies kept before this build
-/// had a lock secret to wrap with. Once any named copy is wrapped (format 2) nothing is wrapped any
-/// more, and a bare copy found after that is read as it is (held_under). A bare copy
+/// had a lock secret to wrap with. Once any named copy is wrapped (format 2) nothing is wrapped any more,
+/// and a bare copy found after that is refused by [`held_under`]: there is no marker to
+/// delete, since a node that has written a wrapped copy has left the time before. A bare copy
 /// left by a start cut short is made whole again when the volume's node gives the key (`keep_under`).
 /// Whoever writes the state of a node that has no wrapped copy at all is not stopped by this
 /// (ponytail: a flag in the lock record, on the config partition, would be).
 fn seal_bare(state: &Path, secret: &[u8]) {
-    let all = found(state);
-    let wrapped = |copy: &Found| named(copy) && std::fs::read(&copy.path).is_ok_and(|bytes| bytes.starts_with(STAMP));
-    if all.iter().any(|copy| copy.owner.is_some() && wrapped(copy)) {
+    if wrapped_kept(state) {
         return;
     }
+    let all = found(state);
     for copy in all.into_iter().filter(|copy| copy.owner.is_some()) {
         let (Some(node), Some(parent), Some(file)) = (&copy.owner, copy.path.parent(), copy.path.file_name()) else {
             continue;
@@ -284,7 +297,9 @@ fn held(state: &Path, dir: &Dir) -> Result<Option<Vec<u8>>, String> {
 
 /// [`held`], a wrapped copy opened with `secret` and the volume it is bound to: refused when there
 /// is none, or it is not the one that wrapped it, or the copy is of another volume (not taken for
-/// no key: a volume's node would make a new one). A bare copy is read as it is, with or without a secret.
+/// no key: a volume's node would make a new one). A bare copy is read with no secret, and with one
+/// only while no wrapped copy is kept anywhere in the state (`wrapped_kept`): once one is, a bare one
+/// is no copy this node wrote, and is refused.
 fn held_under(state: &Path, dir: &Dir, secret: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
     let path = kept(state, dir);
     // (A file that is there and not read is not "keeps none": the volume's node would make a new key.)
@@ -311,6 +326,10 @@ fn held_under(state: &Path, dir: &Dir, secret: Option<&[u8]>) -> Result<Option<V
             .filter(|key| key.len() == KEY)
             .map(Some)
             .ok_or_else(|| "its key copy is not one this node's lock secret wrapped for this volume".to_string());
+    }
+    // (A bare copy once a wrapped one is kept is the downgrade a copy of the state would be: refused.)
+    if file.len() == KEY && secret.is_some() && wrapped_kept(state) {
+        return Err("its key copy is not wrapped, and this node has a lock secret".into());
     }
     // (Neither a bare key nor a stamped copy: damaged, or not ours. The `kith-vkey1` prefix of an
     // earlier draft never shipped, so no reader of it is kept.)
@@ -1247,7 +1266,8 @@ mod tests {
     }
 
     /// The copies kept before the node had a lock secret are wrapped at start; once one is wrapped
-    /// a plain one put in the state is not wrapped at any start after, and is read as it is (T-1031).
+    /// a plain one put in the state is not wrapped at any start after, and is refused while a wrapped
+    /// copy is kept (T-1031): there is no marker for whoever writes the state to delete.
     #[test]
     fn encrypted_key_copy_plain_ones_are_wrapped_once() {
         let (dir, secret, key) = (vault(), [5u8; 32], [7u8; KEY]);
@@ -1265,7 +1285,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&stray).unwrap(), [3u8; KEY]);
         // A copy planted after (any file the state's writer deletes along with it: a marker, a log) is
-        // not wrapped, start after start.
+        // not wrapped, start after start, and is refused while a wrapped copy is kept.
         let planted = Dir {
             name: "planted".into(),
             ..dir.clone()
@@ -1274,13 +1294,13 @@ mod tests {
         for _ in 0..2 {
             seal_bare(&state, &secret);
             assert_eq!(std::fs::read(kept(&state, &planted)).unwrap(), [1u8; KEY]);
-            // (Read as it is, with a secret or without: a plain copy is what a node kept before it had one.)
-            for secret in [Some(&secret[..]), None] {
-                assert_eq!(
-                    held_under(&state, &planted, secret).unwrap().as_deref(),
-                    Some(&[1u8; KEY][..])
-                );
-            }
+            let said = held_under(&state, &planted, Some(&secret)).unwrap_err();
+            assert!(said.contains("not wrapped"), "{said}");
+            // (With no secret it is still read: the copy the state's own reader has.)
+            assert_eq!(
+                held_under(&state, &planted, None).unwrap().as_deref(),
+                Some(&[1u8; KEY][..])
+            );
         }
         let _ = std::fs::remove_dir_all(&state);
     }
