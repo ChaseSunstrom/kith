@@ -209,7 +209,7 @@ MB with it (`python3 ci/budgets.py`; budget 9.00 MB).
 
 [`packages/kith-dev`](../../packages/kith-dev) is a workspace to work on kith in, on a kith OS
 node (beside a desktop seat, if it has one): a Volume for the checkout and the home, on `node`
-(encrypted by default; see below), and one long-lived pod that mounts it at `mountPath` (also
+(two copies, plain on each node's disk, by default; see below), and one long-lived pod that mounts it at `mountPath` (also
 `HOME`), as the `user` you name, holding 2 CPUs and 4Gi of memory on its node (`reserve`). The image is
 yours (your agent, the Rust toolchain, git, `sh`): kith ships none, and no credential or Secret is
 made or named here; put yours in a Secret and add it to the pod yourself.
@@ -228,25 +228,26 @@ kith package render packages/kith-dev --name dev --set node=alpha --set image=re
     --set user=1000 --set 'deviceClaims=[ci-kvm-alpha]' | kith apply -f -
 ```
 
-- **/dev/kvm.** The default grants none: `deviceClaims` is empty. To have `/dev/kvm`, apply the
-  Device and the DeviceClaim `ci-kvm-NODE` yourself, in the namespace, as
-  [`sh ci/remote.sh --vm`](#testing-on-several-nodes) does, then name the claim in `deviceClaims`
-  (as above). The pod runs on that node, so `sh ci/vm.sh` boots there.
+- **/dev/kvm.** The default names the claim `ci-kvm-your-node`: set it to `ci-kvm-NODE` for the
+  node (as above). Apply the Device and the DeviceClaim `ci-kvm-NODE` yourself, in the namespace,
+  as [`sh ci/remote.sh --vm`](#testing-on-several-nodes) does. The pod runs on that node, so
+  `sh ci/vm.sh` boots there. `deviceClaims=[]` names none.
 - **The container tests are not run by the package or from the pod.** They start containers, so
   they need a kernel and a kithd of their own. Run `sh ci/remote.sh --vm` from your seat, or
   `sh ci/vm.sh` in the pod on the node that has `/dev/kvm`.
-- **What the Volume holds, and what it costs.** It is **encrypted by default** (`encrypted: true`,
-  `size: 20Gi`, all of it taken from the start): the home holds a login token or a git credential,
-  and the disk of its node has the file and no key. That needs kith OS and a cluster of two nodes
-  or more, and an encrypted Volume [has no copies](storage.md#encrypted-volumes). To keep copies
-  (`--set encrypted=false --set replicas=2`) each is plain on its node's disk, so a token under
-  HOME is readable on every one: keep those in a Secret you mount, not in `/work`. Each sync
+- **What the Volume holds, and what it costs.** It has **two copies by default** (`replicas: 2`,
+  `encrypted: false`), each plain on its node's disk, so a token under HOME is readable on every
+  one: keep those in a Secret you mount, not in `/work`. For one encrypted copy instead (the home
+  holds a login token, and the disk of its node has the file and no key) set
+  `--set encrypted=true --set replicas=1`, which needs kith OS and a cluster of two nodes or more,
+  and an encrypted Volume [has no copies](storage.md#encrypted-volumes); it is then `size: 20Gi`,
+  all of it taken from the start. Each sync
   resends the whole Volume, so `sync` is long (`6h`) and **`target/` and the cargo registry are
   off it**: the pod sets `CARGO_TARGET_DIR` and `CARGO_HOME` to `scratch` (`/var/tmp`, the
   container's own disk, which a restart clears).
 - **The node's loss.** With copies, the pod restarts on the one that synced last, the work as of
-  its last `sync` (commit and push what matters). With the default of one the Volume has one copy,
-  and its node's loss loses the work. The session does not resume: the shell is new.
+  its last `sync` (commit and push what matters). With one encrypted copy (`replicas: 1`) its
+  node's loss loses the work. The session does not resume: the shell is new.
 - **Updating the cluster** is not done by the package: see the list above. With a plan's
   `selector`, leave the node the pod runs on for last. Not run on a cluster here.
 

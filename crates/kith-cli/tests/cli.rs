@@ -714,7 +714,8 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         "image=x:1",
     ]);
     assert_ne!(code, 0, "a render with an empty node must fail");
-    // With no claims named, none is asked for.
+    // By default the Volume is replicated (2 copies, plain on each node's disk) and the pod
+    // asks for the node's /dev/kvm claim, ci-kvm-NODE, as ci/remote.sh names it.
     let (code, out, err) = sandbox.kith(&[
         "package",
         "render",
@@ -727,14 +728,16 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         "image=x:1",
     ]);
     assert_eq!(code, 0, "{err}");
+    assert!(out.contains("        runAsUser: 1000\n"), "{out}");
+    assert!(out.contains("  replicas: 2\n  sync: 6h\n"), "{out}");
+    assert!(!out.contains("encrypted"), "{out}");
+    assert!(out.contains("    deviceClaims:\n      - ci-kvm-your-node\n"), "{out}");
+    // No claims is said with an empty list.
+    sandbox.write("none.yaml", "node: n1\nimage: x:1\ndeviceClaims: []\n");
+    let (code, out, err) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "none.yaml"]);
+    assert_eq!(code, 0, "{err}");
     assert!(!out.contains("deviceClaims"), "{out}");
-    // The home is encrypted by default, with one copy (an encrypted Volume has no others).
-    assert!(
-        out.contains("        runAsUser: 1000\n")
-            && out.contains("  size: 20Gi\n  replicas: 1\n  sync: 6h\n  encrypted: true\n"),
-        "{out}"
-    );
-    // And the caller who wants copies must say the Volume is plain: encrypted with copies is refused.
+    // An encrypted Volume has no copies: encrypted with copies is refused.
     let (code, _, err) = sandbox.kith(&[
         "package",
         "render",
@@ -745,6 +748,8 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         "node=n1",
         "--set",
         "image=x:1",
+        "--set",
+        "encrypted=true",
         "--set",
         "replicas=2",
     ]);

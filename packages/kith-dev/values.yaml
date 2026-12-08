@@ -14,21 +14,23 @@ scratch: /var/tmp
 # What the pod runs. The image's own entrypoint, if this is empty.
 command: [sleep, infinity]
 # The Volume is encrypted on its node's disk, the key held by the other nodes (so the cluster has
-# 2 nodes or more, and runs kith OS), and then it has no copies on other nodes: set this false to
-# have replicas, each plain on its node's disk (a token under HOME is readable there).
-encrypted: true
+# 2 nodes or more, and runs kith OS), and then it has no copies on other nodes. By default it is
+# not encrypted, so it has copies, each plain on its node's disk (a token under HOME is readable
+# there): set this true for one encrypted copy instead, with replicas 1.
+encrypted: false
 # What an encrypted Volume has all of from the start (8Mi at least). Ignored when not encrypted.
 size: 20Gi
-# Copies of the Volume in all (this node and others). One by default: an encrypted Volume has no
-# copies. With encrypted false, 2 or more keeps the work when its node is lost.
-replicas: 1
+# Copies of the Volume in all (this node and others). Two by default, so the work survives the loss
+# of its node. An encrypted Volume has no copies: with encrypted true, this must be 1.
+replicas: 2
 # How often the copies are brought up to date (a number and s, m, h or d), when there are any.
 # Each sync resends the whole Volume, so it is long: the work after the last sync is lost with
 # the node, so commit and push what matters.
 sync: 6h
-# The DeviceClaims (in this namespace) the pod holds, such as one for /dev/kvm: it must run on
-# the node that has the device.
-deviceClaims: []
+# The DeviceClaims (in this namespace) the pod holds: by default the node's /dev/kvm claim
+# ci-kvm-NODE, as ci/remote.sh applies it (set the placeholder to ci-kvm-<your node>; the Device and
+# the claim must exist in the namespace). The pod runs on the node that has the device. [] for none.
+deviceClaims: [ci-kvm-your-node]
 # What the session is promised on its node: the pod holds 2 CPUs and 4Gi of memory.
 reserve:
   cpu: "2"

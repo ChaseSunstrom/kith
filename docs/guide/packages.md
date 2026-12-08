@@ -155,9 +155,10 @@ kith apply -f - <<< '{"apiVersion": "kith.dev/v1", "kind": "Secret", "metadata":
 kith package render packages/selkies --name desk | kith apply -f -
 ```
 
-A workspace to develop in: [`packages/kith-dev`](../../packages/kith-dev) renders a Volume (encrypted
-by default; copied to more nodes, plain, when you set `encrypted=false` and `replicas`) and one pod
-that mounts it, as the `user` you name, holding 2 CPUs and 4Gi, with the DeviceClaims you list (for `/dev/kvm`, say). The image is yours and no credential is in it
+A workspace to develop in: [`packages/kith-dev`](../../packages/kith-dev) renders a Volume (two
+plain copies by default, on `replicas` nodes; one encrypted copy when you set `encrypted=true`) and
+one pod that mounts it, as the `user` you name, holding 2 CPUs and 4Gi, with the DeviceClaims you
+list (`/dev/kvm` by default). The image is yours and no credential is in it
 ([Developing from inside the cluster](development.md#developing-from-inside-the-cluster)).
 
 ## Sources (GitOps)
