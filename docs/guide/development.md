@@ -21,7 +21,7 @@
 | `crates/kithd` | The daemon: API server, store replica, scheduler, mesh, DNS and Workload controller |
 | `sdk/kith-controller` | The SDK for controllers and admission hooks in WebAssembly, with an example (its own workspace: it builds for wasm32) |
 | `os/` | kith OS: what builds its image (`build.sh`), an update (`update.sh`) and the installer for a rented machine (`vps.sh`), and the kernel's configuration |
-| `packages/` | Packages that come with kith: `web`, `nas`, `kith-build`, `kith-dev`, `kith-panel`, and the desktops (`gnome`, `hyprland`, `kiosk`) |
+| `packages/` | Packages that come with kith: `web`, `nas`, `kith-build`, `kith-panel`, and the desktops (`gnome`, `hyprland`, `kiosk`) |
 | `examples/` | Resources to apply as they are; `examples/session/` is a set of files (a Containerfile, a script, a manifest), and `-f examples/` does not read it |
 | `ci/` | The budgets, the benchmark, the VM tests (`vm.sh`), and what measures and photographs the website (`site_numbers.py`, `site_shots.py`) |
 | `dist/` | A systemd user unit for agent mode |
@@ -204,72 +204,6 @@ MB with it (`python3 ci/budgets.py`; budget 9.00 MB).
 | **Toolchain** | The order is of the one compiler `rust-toolchain.toml` names (rustup installs it): Rust 1.100.0 gave a tenth of these functions other names, and kithd built with it held 5.96 MB, measured right after the build. After naming another, run `python3 ci/order.py` again. With no lld, kithd is linked in the compiler's order with a warning and holds 10.50 MB again (the check then fails, saying there is no lld). |
 | **As init** | As the first process of kith OS, kithd does more before it serves (mounts, the state partition, DHCP), none of it in the order file, which is traced from a kithd that is not first and needs no root. What a node does in its first minute is traced: `ci/order.py` asks the traced kithd, on 127.0.0.1, for a TLS request on the node listener, a join token, an apply of a small Workload, a DNS answer and a write through Raft. It says on its console what it holds when told to stop (`kithd: init: told to stop: 10248 kB resident, 8996 kB of it files`), and the VM tests print it: `sh ci/vm.sh --test image`, from the image's own root after one TLS request, 9.3 MB, 8.0 of them files (three runs: 9564, 8924 and 9432 kB; 10.2 to 10.7 MB before the first minute was traced); `sh ci/vm.sh --test init`, from a memory disk and told to stop as soon as it serves, 6.4 MB, 5.4 of them files. No budget holds the VM's number (no VM runs in CI); the 9.00 MB budget is of the build machine's. |
 | **Tried, not kept** | Telling the kernel the code is read at random (`MADV_RANDOM`) changed nothing (10.3 to 10.6 MB): the pages it maps around a fault are not read-ahead. Mapping one page a fault where it maps 64 kB (a setting of the whole node, which kith OS leaves) gave 7.7 MB, 5.4 of them code, so most of what kithd holds is code it ran, a page here and there, not the pages around it. Not tried: dropping the pages once it serves, which lowers the number until each is used again. These pages are the kernel's copy of a file, taken back when memory is short; what would lower them is that code linked together too, which the order file does not do yet. |
-
-### Developing from inside the cluster
-
-[`packages/kith-dev`](../../packages/kith-dev) is a workspace to work on kith in, on a kith OS
-node (beside a desktop seat, if it has one): a Volume for the checkout and the home, on `node`
-(one plain copy on that node by default; see below), and one long-lived pod that mounts it at `mountPath` (also
-`HOME`), as the `user` you name, holding 2 CPUs and 4Gi of memory on its node and bound to 50Gi of writes outside the Volume (`reserve`). The image is
-yours (your agent, the Rust toolchain, git, `sh`): kith ships none, and no credential or Secret is
-made or named here; put yours in a Secret and add it to the pod yourself.
-
-**Not there yet** (captured as T-1624; the package does none of it):
-
-- the session resuming after its node restarts: the pod restarts with the Volume's files as of
-  the last `sync`, in a new shell;
-- the container tests inside a kith VM Workload: run them with `sh ci/remote.sh --vm` or
-  `sh ci/vm.sh` (below), not from the pod's own kernel;
-- an OSRelease and an UpdatePlan from the pod: the pod has no kith client and no credential for
-  the cluster, so [update the cluster](os.md#rolling-a-release-through-the-cluster) from your seat.
-
-Render, then apply, as two steps: a refused render (an empty node, a name too long) stops the
-line, where a pipe into `kith apply` would not.
-
-```sh
-kith package render packages/kith-dev --name dev --set node=alpha --set image=registry.example/me/dev:1 \
-    --set user=1000 --set 'deviceClaims=[ci-kvm-alpha]' > dev.yaml && kith apply -f dev.yaml
-```
-
-The release name and `-kith-dev` (the full name, `dev-kith-dev` here) is at most 58 characters.
-`--set` reads a value as YAML, so a node whose name is a number (`2`) is a number to it and the
-render refuses it: quote it for YAML, `--set 'node="2"'`. `scratch` is not `mountPath` or under
-it (the render refuses it): it is the part kept off the Volume.
-
-To take it away, delete the Workload **and** the Volume (`kith delete workload/dev-kith-dev` and
-`kith delete volume/dev-kith-dev-work`, in its namespace): the Workload alone leaves the Volume, and with `replicas` 2 or more its copies keep syncing to other
-nodes every `sync`, with the home's files, any login token among them.
-
-- **/dev/kvm.** Unset, the claim is `ci-kvm-NODE` for the node you name (as above). Apply the
-  Device and the DeviceClaim `ci-kvm-NODE` yourself, in the pod's namespace, as
-  [`sh ci/remote.sh --vm`](#testing-on-several-nodes) does for namespace `ci`: that script grants
-  its Device to `ci` alone (the Device's `kith.dev/namespaces` label), so for a pod in another
-  namespace (`default`, say) the label must name that one too
-  ([who may claim what](hardware.md#claiming-hardware)). The pod runs on that node, so
-  `sh ci/vm.sh` boots there. `deviceClaims=[]` names none.
-- **The container tests are not run by the package or from the pod.** They start containers, so
-  they need a kernel and a kithd of their own. Run `sh ci/remote.sh --vm` from your seat, or
-  `sh ci/vm.sh` in the pod on the node that has `/dev/kvm`.
-- **What the Volume holds, and what it costs.** It has **one plain copy by default**
-  (`replicas: 1`, `encrypted: false`) on its node's disk, so no login token under HOME is spread
-  to other disks. For an encrypted copy (the home holds a login token, and the disk of its node
-  has the file and no key) set `--set encrypted=true` on kith OS with two nodes or more: an
-  encrypted Volume [has no copies](storage.md#encrypted-volumes), so `replicas` stays 1, and it is
-  `size: 20Gi`, all of it taken from the start. For copies on other nodes set `replicas` to 2 or
-  more **knowingly**: each copy is plain on its node's disk, so a token under HOME is readable on
-  every one (keep tokens in a Secret you mount, not in `/work`). A cluster of one node has no node
-  for a second copy: the Volume then runs with the one. Each sync resends the whole Volume, so
-  `sync` is long (`6h`) and **`target/`, the cargo registry and rustup's toolchains are off it**:
-  the pod sets `CARGO_TARGET_DIR`, `CARGO_HOME` and `RUSTUP_HOME` to `scratch` (`/var/tmp`, the
-  container's own disk, which a restart clears). A toolchain the image keeps elsewhere is not
-  found there: install one in the pod. The Workload has a bound for that disk, `reserve.storage`
-  (`50Gi`: its writable root and scratch together; past it the pod is replaced), so a build cannot
-  fill the node's.
-- **The node's loss.** With copies (`replicas` 2 or more), the pod restarts on the one that synced
-  last, the work as of its last `sync` (commit and push what matters). With one copy, plain or
-  encrypted, its node's loss loses the work. The session does not resume: the shell is new.
-- **Updating the cluster** is not done by the package: see the list above. With a plan's
-  `selector`, leave the node the pod runs on for last. Not run on a cluster here.
 
 ### Testing on several nodes
 
