@@ -232,10 +232,20 @@ kith package render packages/kith-dev --name dev --set node=alpha --set image=re
 ```
 
 The release name and `-kith-dev` (the full name, `dev-kith-dev` here) is at most 58 characters.
+`--set` reads a value as YAML, so a node whose name is a number (`2`) is a number to it and the
+render refuses it: quote it for YAML, `--set 'node="2"'`. `scratch` is not `mountPath` or under
+it (the render refuses it): it is the part kept off the Volume.
+
+To take it away, delete the Workload **and** the Volume (`kith delete workload/dev-kith-dev` and
+`kith delete volume/dev-kith-dev-work`, in its namespace): the Workload alone leaves the Volume, and with `replicas` 2 or more its copies keep syncing to other
+nodes every `sync`, with the home's files, any login token among them.
 
 - **/dev/kvm.** Unset, the claim is `ci-kvm-NODE` for the node you name (as above). Apply the
-  Device and the DeviceClaim `ci-kvm-NODE` yourself, in the namespace,
-  as [`sh ci/remote.sh --vm`](#testing-on-several-nodes) does. The pod runs on that node, so
+  Device and the DeviceClaim `ci-kvm-NODE` yourself, in the pod's namespace, as
+  [`sh ci/remote.sh --vm`](#testing-on-several-nodes) does for namespace `ci`: that script grants
+  its Device to `ci` alone (the Device's `kith.dev/namespaces` label), so for a pod in another
+  namespace (`default`, say) the label must name that one too
+  ([who may claim what](hardware.md#claiming-hardware)). The pod runs on that node, so
   `sh ci/vm.sh` boots there. `deviceClaims=[]` names none.
 - **The container tests are not run by the package or from the pod.** They start containers, so
   they need a kernel and a kithd of their own. Run `sh ci/remote.sh --vm` from your seat, or

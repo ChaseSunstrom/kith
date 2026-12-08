@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 /// A fresh empty directory short enough to hold a Unix socket (`kithd.sock` under it stays under
 /// the 107 bytes `sun_path` takes): under the temp dir, or /tmp when that is long (a lane's or a
-/// merge train's is), as kithd's run dir does. The caller removes it.
-pub fn short_dir(tag: &str, name: &str) -> PathBuf {
-    let leaf = format!("{tag}-{}-{name}", std::process::id());
+/// merge train's is), as kithd's run dir does. Only `Sandbox::short` calls it, and removes it.
+fn short_dir(name: &str) -> PathBuf {
+    let leaf = format!("kt-{}-{name}", std::process::id());
     let mut dir = std::env::temp_dir().join(&leaf);
     if dir.join("kithd.sock").as_os_str().len() > 107 {
         dir = Path::new("/tmp").join(&leaf);
@@ -18,7 +18,7 @@ pub fn short_dir(tag: &str, name: &str) -> PathBuf {
 
 /// A scratch directory for one test. The second field says it is a short one made for a socket,
 /// removed when dropped. Each test file adds its own `kith` runner in an `impl Sandbox`.
-pub struct Sandbox(pub PathBuf, pub bool);
+pub struct Sandbox(PathBuf, bool);
 
 impl Sandbox {
     pub fn new(name: &str) -> Sandbox {
@@ -31,7 +31,12 @@ impl Sandbox {
     /// A sandbox under the temp dir, not CARGO_TARGET_TMPDIR (a merge train's is long): a path
     /// that is to hold a Unix socket must stay under the 107 bytes `sun_path` takes.
     pub fn short(name: &str) -> Sandbox {
-        Sandbox(short_dir("kt", name), true)
+        Sandbox(short_dir(name), true)
+    }
+
+    /// The directory (the fields stay private: `Drop` removes a short one).
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 }
 

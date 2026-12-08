@@ -1,5 +1,6 @@
 # The node the Volume begins on: a node's name (kith get nodes). Set it: this one is a placeholder
-# that no node has, and an empty one is refused.
+# that no node has, and an empty one is refused. A name that is a number is a number to --set:
+# quote it for YAML, --set 'node="2"'.
 node: your-node
 # Your image: the tools you work with (a shell, git, a toolchain, your agent) are in it. Set it
 # (this one is a placeholder that no registry serves).
@@ -11,7 +12,7 @@ mountPath: /work
 # Where the build output, cargo's registry and rustup's toolchains go (CARGO_TARGET_DIR, CARGO_HOME
 # and RUSTUP_HOME, under it): on the container's own disk, not the Volume, so no sync carries them.
 # A restart clears them, and a toolchain the image keeps elsewhere is not found by rustup: install
-# one in the pod (rustup toolchain install stable).
+# one in the pod (rustup toolchain install stable). Not mountPath or under it: the render refuses it.
 scratch: /var/tmp
 # What the pod runs. The image's own entrypoint, if this is empty.
 command: [sleep, infinity]
