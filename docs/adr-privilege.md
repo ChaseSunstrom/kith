@@ -700,4 +700,4 @@ NFS export code.
 
 `netboot.rs` was re-reviewed under T-1637: each machine's file is named by a random secret
 (not the MAC alone), a TFTP request from another peer does not end a live transfer, the HTTP
-connections are capped per peer, per /24 and in total, and the TFTP transfers are capped too.
+connections are capped at 16 in total, with a machine's named connections capped at two each; a connection that has not named a machine is evicted, oldest first, when the 16 are full, so a host on the machines' subnet cannot lock them out; and the TFTP transfers are capped too.

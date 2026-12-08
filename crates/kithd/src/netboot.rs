@@ -28,11 +28,11 @@
 // per answer: a minute on a slow network (HTTP is the fast way, but only for firmware that has it).
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::net::UdpSocket;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 pub type Mac = [u8; 6];
 
@@ -584,32 +584,31 @@ async fn dhcp(socket: UdpSocket, us: Option<Ipv4Addr>) {
 /// The port the boot file is served on over HTTP, for firmware that boots from a URL.
 const HTTP_PORT: u16 = 8069;
 
-/// Connections served at once: the file is a few dozen MB, and one machine needs one.
+/// Connections served at once: the file is a few dozen MB, and one machine needs one. A connection
+/// that has not named its machine (pre-auth) gives its place up to a new one when all are taken, so
+/// a flood of them cannot shut a machine out; one that has named it keeps its place.
 const HTTP_CONNECTIONS: usize = 16;
 
-/// Of those, the most that one address may hold: a machine needs one, and firmware may keep a second.
+/// Of the named ones, the most that one machine may hold: a machine needs one, and firmware may keep
+/// a second.
 const HTTP_PER_PEER: usize = 2;
 
-/// Of those, the most that one /24 may hold: a quarter, so two subnets full of attackers leave
-/// the places of a third to its hosts. (A machine's own subnet is not known here: a /24 cap is no
-/// reservation, and four subnets full still refuse it. Open: ANDON.md.)
-const HTTP_PER_NET: usize = 4;
-
-/// The connections open, all of them and by address and by /24. Shared by every card's listener.
+/// The connections open: those not yet naming a machine (`pre`), oldest first, each with the sender
+/// that ends it when it is given up; and the named ones, by machine. Shared by every card's listener.
 #[derive(Default)]
 struct Open {
-    total: usize,
-    peers: BTreeMap<Ipv4Addr, usize>,
-    nets: BTreeMap<[u8; 3], usize>,
+    next: u64,
+    pre: BTreeMap<u64, oneshot::Sender<()>>,
+    machines: BTreeMap<Mac, usize>,
+}
+
+impl Open {
+    fn total(&self) -> usize {
+        self.pre.len() + self.machines.values().sum::<usize>()
+    }
 }
 
 type Slots = Arc<Mutex<Open>>;
-
-/// The /24 an address is in.
-fn net(ip: Ipv4Addr) -> [u8; 3] {
-    let [a, b, c, _] = ip.octets();
-    [a, b, c]
-}
 
 /// One from `key`'s count, and the key forgotten when none is left.
 fn give_back<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K) {
@@ -621,40 +620,59 @@ fn give_back<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K) {
     }
 }
 
-/// A place for a connection, given back when it is dropped: also when its task panics.
+/// A place for a connection, given back when it is dropped: also when its task panics. Until it
+/// names its machine (`name`) it is pre-auth, and can be given up; after, it holds one of that
+/// machine's places.
 struct Slot {
     open: Slots,
-    peer: Ipv4Addr,
+    id: u64,
+    machine: Option<Mac>,
+}
+
+impl Slot {
+    /// Names `mac` for this connection: its place is that machine's, if it has one of its two left
+    /// and this place was not given up. False otherwise.
+    fn name(&mut self, mac: Mac) -> bool {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let full = open.machines.get(&mac).copied().unwrap_or(0) >= HTTP_PER_PEER;
+        if full || !open.pre.contains_key(&self.id) {
+            return false;
+        }
+        open.pre.remove(&self.id);
+        *open.machines.entry(mac).or_default() += 1;
+        self.machine = Some(mac);
+        true
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        open.total -= 1;
-        give_back(&mut open.peers, self.peer);
-        give_back(&mut open.nets, net(self.peer));
+        // (Only a named one holds a machine's place: a pre-auth one, or one given up, held none.)
+        if let (None, Some(mac)) = (open.pre.remove(&self.id), self.machine) {
+            give_back(&mut open.machines, mac);
+        }
     }
 }
 
-/// A place for a connection from `peer`, if there is one: none while the most are open, or the most
-/// from its address, or from its /24.
-fn admit(open: &Slots, peer: SocketAddrV4) -> Option<Slot> {
-    let ip = *peer.ip();
+/// A place for a new connection, and the receiver that says it was given up. When all are taken,
+/// the oldest pre-auth connection gives its place up; when every one is a named machine's, none.
+fn admit(open: &Slots) -> Option<(Slot, oneshot::Receiver<()>)> {
     let mut counts = open.lock().unwrap_or_else(PoisonError::into_inner);
-    let taken = |n: Option<&usize>| n.copied().unwrap_or(0);
-    let full = counts.total >= HTTP_CONNECTIONS
-        || taken(counts.peers.get(&ip)) >= HTTP_PER_PEER
-        || taken(counts.nets.get(&net(ip))) >= HTTP_PER_NET;
-    if full {
-        return None;
+    if counts.total() >= HTTP_CONNECTIONS {
+        let (_, given_up) = counts.pre.pop_first()?;
+        let _ = given_up.send(());
     }
-    counts.total += 1;
-    *counts.peers.entry(ip).or_default() += 1;
-    *counts.nets.entry(net(ip)).or_default() += 1;
-    Some(Slot {
+    let (tx, rx) = oneshot::channel();
+    let id = counts.next;
+    counts.next += 1;
+    counts.pre.insert(id, tx);
+    let slot = Slot {
         open: open.clone(),
-        peer: ip,
-    })
+        id,
+        machine: None,
+    };
+    Some((slot, rx))
 }
 
 /// The whole of the request's head must arrive in this long, however it is cut up.
@@ -670,21 +688,20 @@ const HTTP_HEAD_SECS: u64 = 10;
 async fn http(listener: tokio::net::TcpListener, open: Slots) {
     let mut connections = tokio::task::JoinSet::new();
     loop {
-        let Ok((stream, peer)) = listener.accept().await else {
+        let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
         while connections.try_join_next().is_some() {}
-        let SocketAddr::V4(peer) = peer else {
-            continue;
-        };
-        // (Closed at once, when it is dropped: one peer or subnet cannot hold every place.)
-        let Some(slot) = admit(&open, peer) else {
+        // (Closed at once, when it is dropped, if every place is a named machine's.)
+        let Some((slot, mut given_up)) = admit(&open) else {
             continue;
         };
         connections.spawn(async move {
-            let _slot = slot;
-            let _ = http_connection(stream).await;
+            tokio::select! {
+                Ok(()) = &mut given_up => {}
+                _ = http_connection(stream, slot) => {}
+            }
         });
     }
 }
@@ -725,7 +742,7 @@ async fn within<T>(secs: u64, what: impl std::future::Future<Output = std::io::R
         .map_err(|_| std::io::Error::other("the machine is too slow"))?
 }
 
-async fn http_connection(mut stream: tokio::net::TcpStream) -> std::io::Result<()> {
+async fn http_connection(mut stream: tokio::net::TcpStream, mut slot: Slot) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let head = |status: &str, len: usize| {
         format!(
@@ -760,6 +777,10 @@ async fn http_connection(mut stream: tokio::net::TcpStream) -> std::io::Result<(
     let Some((answers, wanted)) = found else {
         return within(10, stream.write_all(head("404 Not Found", 0).as_bytes())).await;
     };
+    // (Its place is its machine's from here: a machine holds two at most, and a third is closed.)
+    if !slot.name(wanted.mac) {
+        return Ok(());
+    }
     let len = wanted.image.len();
     within(10, stream.write_all(head("200 OK", len).as_bytes())).await?;
     if method == "GET" {
@@ -1577,39 +1598,112 @@ mod tests {
         serving.abort();
     }
 
-    /// One address holds two connections at most: a third is closed at once, and the places
-    /// are free again when they end. Others are as they were, and a time is set by the file.
-    #[tokio::test]
-    async fn netboot_http_refuses_a_third_connection_from_one_address() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    /// Netboot on for the HTTP tests, with `machines` and a small file (a whole download fits a
+    /// socket's buffer). The address `http` serves on is returned; the test ends it with `off()`.
+    fn on_for_http(listener: tokio::net::TcpListener, machines: Vec<(Mac, Machine)>) -> SocketAddr {
+        let mut image = vec![7u8; 8000];
+        image[1000..1000 + MARKER.len()].copy_from_slice(MARKER);
+        let _ = PORT.set(7443);
         let server = listener.local_addr().unwrap();
-        let serving = tokio::spawn(http(listener, Default::default()));
-        let first = tokio::net::TcpStream::connect(server).await.unwrap();
-        let mut second = tokio::net::TcpStream::connect(server).await.unwrap();
-        let mut third = tokio::net::TcpStream::connect(server).await.unwrap();
-        let mut heard = Vec::new();
-        let closed = tokio::time::timeout(Duration::from_secs(2), third.read_to_end(&mut heard)).await;
-        assert!(matches!(closed, Ok(Ok(0))), "{closed:?}");
-        // (The two that are open are waiting for their request, not closed.)
-        let waiting = tokio::time::timeout(Duration::from_millis(300), second.read_u8()).await;
-        assert!(waiting.is_err(), "{waiting:?}");
-        // A place that is let go is given to the next one.
-        drop(first);
-        let mut served = None;
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut next = tokio::net::TcpStream::connect(server).await.unwrap();
-            next.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
-            let mut heard = Vec::new();
-            let _ = next.read_to_end(&mut heard).await;
-            if heard.starts_with(b"HTTP/1.1 404 ") {
-                served = Some(heard);
-                break;
-            }
+        *active() = Some(Active {
+            image: Arc::new(image),
+            at: 1000,
+            disk: "only".into(),
+            encrypt: false,
+            releases: (vec!["c".repeat(64)], true),
+            mesh: false,
+            machines: machines.into_iter().collect(),
+            until: SystemTime::now() + Duration::from_secs(60),
+            tasks: vec![tokio::spawn(http(listener, Default::default()))],
+        });
+        server
+    }
+
+    /// Connections that have named no machine take every place, all from one address (no place is
+    /// kept by address): a machine's GET is still served, and the oldest of them is the one given up.
+    #[tokio::test]
+    async fn netboot_pre_auth_connections_do_not_stop_a_valid_get() {
+        use tokio::io::AsyncReadExt;
+        let _serial = SERIAL.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = on_for_http(listener, vec![(CARD, machine(false))]);
+        let mut flood = Vec::new();
+        for _ in 0..HTTP_CONNECTIONS {
+            flood.push(tokio::net::TcpStream::connect(server).await.unwrap());
         }
-        assert!(served.is_some(), "a freed place is not given again");
-        serving.abort();
+        let (head, body) = get(server, "GET", &format!("/{}", file(&CARD, SECRET))).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert_eq!(body.len(), 8000);
+        let given_up = tokio::time::timeout(Duration::from_secs(5), flood[0].read_to_end(&mut Vec::new())).await;
+        assert!(
+            matches!(given_up, Ok(Ok(0))),
+            "the oldest was not given up: {given_up:?}"
+        );
+        for task in off() {
+            let _ = task.await;
+        }
+    }
+
+    /// A machine holds two places at most: a third connection that names it is closed, and the two
+    /// it holds keep theirs.
+    #[tokio::test]
+    async fn netboot_http_refuses_a_machines_third_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _serial = SERIAL.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = on_for_http(listener, vec![(CARD, machine(false))]);
+        let ask = format!("GET /{} HTTP/1.1\r\n\r\n", file(&CARD, SECRET));
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut stream = tokio::net::TcpStream::connect(server).await.unwrap();
+            stream.write_all(ask.as_bytes()).await.unwrap();
+            // (The first byte of its answer says it is named: the place is the machine's.)
+            assert_eq!(stream.read_u8().await.unwrap(), b'H');
+            held.push(stream);
+        }
+        let mut third = tokio::net::TcpStream::connect(server).await.unwrap();
+        third.write_all(ask.as_bytes()).await.unwrap();
+        let mut heard = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(5), third.read_to_end(&mut heard)).await;
+        assert!(matches!(closed, Ok(Ok(0))) && heard.is_empty(), "{closed:?}");
+        let mut first = held.remove(0);
+        let mut whole = vec![b'H'];
+        first.read_to_end(&mut whole).await.unwrap();
+        assert!(whole.starts_with(b"HTTP/1.1 200 "), "{whole:?}");
+        for task in off() {
+            let _ = task.await;
+        }
+    }
+
+    /// A connection that has named its machine is never given up: the places taken from the others
+    /// are the oldest that have named none, and the named one is served in full.
+    #[tokio::test]
+    async fn netboot_a_named_connection_is_never_evicted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _serial = SERIAL.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = on_for_http(listener, vec![(CARD, machine(false))]);
+        let mut valid = tokio::net::TcpStream::connect(server).await.unwrap();
+        valid
+            .write_all(format!("GET /{} HTTP/1.1\r\n\r\n", file(&CARD, SECRET)).as_bytes())
+            .await
+            .unwrap();
+        // (The first byte of its answer says it is named: it is the oldest connection here.)
+        let mut heard = vec![valid.read_u8().await.unwrap()];
+        let mut flood = Vec::new();
+        for _ in 0..HTTP_CONNECTIONS + 2 {
+            flood.push(tokio::net::TcpStream::connect(server).await.unwrap());
+        }
+        let read = tokio::time::timeout(Duration::from_secs(10), valid.read_to_end(&mut heard)).await;
+        assert!(matches!(read, Ok(Ok(_))), "{read:?}");
+        let end = heard.windows(4).position(|w| w == b"\r\n\r\n").expect("a head") + 4;
+        assert!(heard.starts_with(b"HTTP/1.1 200 "), "{heard:?}");
+        assert_eq!(heard.len() - end, 8000, "the named connection was cut short");
+        let given_up = tokio::time::timeout(Duration::from_secs(5), flood[0].read_to_end(&mut Vec::new())).await;
+        assert!(matches!(given_up, Ok(Ok(0))), "{given_up:?}");
+        for task in off() {
+            let _ = task.await;
+        }
     }
 
     /// A 40 KiB file read a kilobyte a second takes 40 seconds, past the old whole-transfer budget
@@ -1889,64 +1983,24 @@ mod tests {
         }
     }
 
-    /// One /24 holds four HTTP connections at most: five hosts of it with one each take four and the
-    /// fifth is refused. Production `admit` is called with addresses, so no socket is bound (and
-    /// no loopback alias is needed, as macOS and a busy CI have none).
-    #[test]
-    fn netboot_http_caps_one_slash_24_at_four_connections() {
-        let open = Slots::default();
-        let from = |host: u8, net: u8| SocketAddrV4::new(Ipv4Addr::new(10, 0, net, host), 4000);
-        let held: Vec<_> = (2..=5).map(|host| admit(&open, from(host, 0))).collect();
-        assert!(
-            held.iter().all(Option::is_some),
-            "a /24 refused a place before four were held"
-        );
-        assert!(
-            admit(&open, from(6, 0)).is_none(),
-            "a /24 held more than four connections"
-        );
-    }
-
-    /// The per-/24 cap keeps a place for a third subnet: two subnets, each with two addresses of two
-    /// connections, fill sixteen places at most with the cap at four per /24 (eight of sixteen),
-    /// and a host of a third /24 is served.
-    #[test]
-    fn netboot_http_keeps_a_place_for_a_third_slash_24() {
-        let open = Slots::default();
-        let from = |host: u8, net: u8| SocketAddrV4::new(Ipv4Addr::new(10, 0, net, host), 4000);
-        let mut held = Vec::new();
-        for net in [0, 1] {
-            for host in [2, 3] {
-                for _ in 0..2 {
-                    held.push(admit(&open, from(host, net)));
-                }
-            }
-        }
-        assert!(
-            held.iter().all(Option::is_some),
-            "an attacker's two /24s were refused a place"
-        );
-        assert!(admit(&open, from(4, 0)).is_none() && admit(&open, from(4, 1)).is_none());
-        assert!(admit(&open, from(2, 2)).is_some(), "a host of a third /24 is refused");
-    }
-
-    /// A connection that panics gives its place back: its peer may have two again.
+    /// A connection that panics gives its place back, pre-auth or named: its machine may have two again.
     #[tokio::test]
     async fn netboot_http_gives_back_the_place_of_a_connection_that_panics() {
         let open = Slots::default();
-        let peer = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 4000);
         let holder = tokio::spawn({
             let open = open.clone();
             async move {
-                let _slot = admit(&open, peer).expect("a place");
+                let (mut slot, _) = admit(&open).expect("a place");
+                assert!(slot.name(CARD), "a machine with no place");
+                let _pre_auth = admit(&open).expect("a place");
                 panic!("a connection that fails");
             }
         });
         assert!(holder.await.unwrap_err().is_panic());
-        let (first, second) = (admit(&open, peer), admit(&open, peer));
+        let counts = open.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(
-            first.is_some() && second.is_some(),
-            "the place of a panicked connection is not given back"
+            counts.pre.is_empty() && counts.machines.is_empty(),
+            "the places of a panicked connection are not given back"
         );
     }
 
