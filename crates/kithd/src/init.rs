@@ -1148,11 +1148,17 @@ pub fn early(again: bool) -> Boot {
         }
     });
     // (The secret the key copies are wrapped under, also when started again over a mounted state, where `sealed` is None.)
-    let held = crate::crypt::held_record(
+    let held = match crate::crypt::held_record(
         sealed.as_ref().map(|(record, _)| record),
         installing,
         config_device.as_deref(),
-    );
+    ) {
+        Ok(held) => held,
+        Err(why) => {
+            crate::crypt::refuse_bare_copies(&why);
+            None
+        }
+    };
     // What the config says is obeyed below and measured by no firmware: it goes into the
     // TPM before the TPM is asked for the state's key (tpm.rs).
     if let (Some(told), Some(_), false) = (&told, &sealed, again) {

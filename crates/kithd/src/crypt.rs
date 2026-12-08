@@ -316,9 +316,32 @@ pub(crate) fn hold(record: &Record) {
 /// The record whose secret this kithd [`hold`]s: the one this start opens the state with, else the
 /// config partition's own, read and nothing more (no pass, no stop on a record that is not read). A
 /// kithd started again over a mounted state opens nothing, and still keeps wrapped copies.
-pub(crate) fn held_record(opened: Option<&Record>, installing: bool, config: Option<&Path>) -> Option<Record> {
-    let config = config.filter(|_| !installing);
-    opened.cloned().or_else(|| Record::read(config?).ok().flatten())
+/// (A record that is not read is said, not taken for none: see [`refuse_bare_copies`].)
+pub(crate) fn held_record(
+    opened: Option<&Record>,
+    installing: bool,
+    config: Option<&Path>,
+) -> Result<Option<Record>, String> {
+    if let Some(record) = opened {
+        return Ok(Some(record.clone()));
+    }
+    match config.filter(|_| !installing) {
+        Some(config) => Record::read(config),
+        None => Ok(None),
+    }
+}
+
+/// Set when this start could not read the lock record it would hold: a key copy kept bare then
+/// would be one a copy of the state alone holds, so none is kept by this start (`encrypted.rs`).
+static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn refuse_bare_copies(why: &str) {
+    UNREAD.store(true, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("kithd: the lock record is not read, so no key copy is kept bare: {why}");
+}
+
+pub(crate) fn bare_copies_refused() -> bool {
+    UNREAD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn holder() -> Option<&'static [u8]> {
@@ -3283,7 +3306,7 @@ mod tests {
         std::fs::write(&path, vec![0; AT as usize + ROOM]).unwrap();
         assert_eq!(
             held_record(None, false, Some(&path)),
-            None,
+            Ok(None),
             "no record on the partition"
         );
         let record = Record {
@@ -3294,19 +3317,36 @@ mod tests {
         record.write(&disk, AT).unwrap();
         assert_eq!(
             held_record(None, false, Some(&path)),
-            Some(record.clone()),
+            Ok(Some(record.clone())),
             "started again, state mounted"
         );
-        assert_eq!(held_record(None, true, Some(&path)), None, "the installer holds none");
-        assert_eq!(held_record(None, false, None), None, "no config partition");
+        assert_eq!(
+            held_record(None, true, Some(&path)),
+            Ok(None),
+            "the installer holds none"
+        );
+        assert_eq!(held_record(None, false, None), Ok(None), "no config partition");
         let other = Record {
             secret: vec![8; 32],
             ..Record::default()
         };
         assert_eq!(
             held_record(Some(&other), false, Some(&path)),
-            Some(other),
+            Ok(Some(other)),
             "the opened record first"
+        );
+        // A record that is damaged on both copies is said, not taken for none (no bare copy is kept then).
+        disk.write_all_at(b"kith-lock v1\nsum: 00\nsecret: 07", AT).unwrap();
+        disk.write_all_at(b"kith-lock v1\nsum: 00\nsecret: 07", AT + ROOM as u64)
+            .unwrap();
+        assert!(
+            held_record(None, false, Some(&path)).is_err(),
+            "a damaged record is not none"
+        );
+        assert_eq!(
+            held_record(None, true, Some(&path)),
+            Ok(None),
+            "the installer reads none"
         );
         let _ = std::fs::remove_file(&path);
 
