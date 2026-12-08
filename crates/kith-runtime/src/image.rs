@@ -547,11 +547,13 @@ impl ImageStore {
         // (Only for what it answers: a note of an image not here is asked again all the same.)
         for entry in fs::read_dir(self.root.join("refs")).into_iter().flatten().flatten() {
             // (A note is a file the store wrote; nothing else is read. One of a newer format is
-            // dropped like the rest: the index is a cache, and the pull that finds none asks again.)
+            // none of this kithd's to drop: it is refused where it is read, as the newer kithd's.)
             let note = (entry.file_type().is_ok_and(|kind| kind.is_file())).then(|| fs::read(entry.path()).ok());
             let note = note.flatten();
             let note: Option<serde_json::Value> = note.and_then(|note| serde_json::from_slice(&note).ok());
-            if note.as_ref().and_then(|note| sha256_hex(note["digest"].as_str()?).ok()) == Some(hex) {
+            if note.as_ref().and_then(|note| sha256_hex(note["digest"].as_str()?).ok()) == Some(hex)
+                && refuse_newer_json(&entry.path(), note.as_ref()).is_ok()
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -1500,6 +1502,26 @@ mod tests {
         fs::write(&file, note(INDEX_FORMAT + 1).to_string()).unwrap();
         let said = store.unused(&keep, SystemTime::UNIX_EPOCH).unwrap_err().to_string();
         assert!(said.contains(&format!("format {}", INDEX_FORMAT + 1)), "{said}");
+    }
+
+    /// Removing an image keeps a note of a format past INDEX_FORMAT: its newer kithd reads it (T-0219).
+    #[test]
+    fn state_file_format_newer_note_survives_a_removal() {
+        let (dir, _) = sandbox("newer-note-removal");
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let reference: Reference = "busybox".parse().unwrap();
+        let hex = "a".repeat(64);
+        fs::create_dir_all(dir.join("store/images").join(&hex)).unwrap();
+        fs::write(dir.join("store/images").join(&hex).join("config.json"), "{}").unwrap();
+        let file = store.ref_file(&reference).unwrap();
+        let note = serde_json::json!({ "format": INDEX_FORMAT + 1, "digest": format!("sha256:{hex}") });
+        fs::write(&file, note.to_string()).unwrap();
+        let removed = store.remove_image(&format!("sha256:{hex}"), SystemTime::now()).unwrap();
+        assert!(
+            removed.is_some(),
+            "the image was not removed, so the note was not reached"
+        );
+        assert!(file.exists(), "a newer note was dropped");
     }
 
     #[test]

@@ -1702,6 +1702,13 @@ fn every_command_has_a_format() {
         crate::FORMAT,
         "a variant came in at a format other than FORMAT: raise FORMAT"
     );
+    // The format each sample came in, written out by hand in the order of `samples`: every
+    // variant is held to its own number, not only the marks (a change to `came_in` alone fails).
+    let pinned = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4];
+    assert_eq!(samples.len(), pinned.len(), "a sample has no pinned format");
+    for (sample, format) in samples.iter().zip(pinned) {
+        assert_eq!(came_in(sample), format, "{sample:?} came in at another format");
+    }
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("fixtures/format-{}", crate::FORMAT));
     assert!(
         fixture.join("log.redb").exists(),
