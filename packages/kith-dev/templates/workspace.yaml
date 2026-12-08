@@ -1,9 +1,9 @@
 {%- if (name | length) > 58 %}{{ required(none, "the full name (the release name and -kith-dev, unless the release name has kith-dev in it) is at most 58 characters: its Volume is FULLNAME-work, and a name is at most 63") }}{%- endif %}
 {%- if values.mountPath[:1] != "/" %}{{ required(none, "mountPath is an absolute path: the pod refuses a relative one") }}{%- endif %}
 {%- if values.scratch[:1] != "/" %}{{ required(none, "scratch is an absolute path: the pod refuses a relative one") }}{%- endif %}
-{%- set mp = values.mountPath.rstrip("/") %}
-{%- set sc = values.scratch.rstrip("/") %}
-{%- for segs in [mp.split("/")[1:], sc.split("/")[1:]] %}{%- if "" in segs or "." in segs or ".." in segs %}{{ required(none, "mountPath and scratch are plain absolute paths: no empty, . or .. segment (the render compares them as written, so a path that resolves under mountPath must not pass)") }}{%- endif %}{%- endfor %}
+{%- set mp = "/" ~ (values.mountPath | trim("/")) %}
+{%- set sc = "/" ~ (values.scratch | trim("/")) %}
+{%- for p in [values.mountPath ~ "/", values.scratch ~ "/"] %}{%- if "//" in p[:-1] or "/./" in p or "/../" in p %}{{ required(none, "mountPath and scratch are plain absolute paths: no empty, . or .. segment (the render compares them as written, so a path that resolves under mountPath must not pass)") }}{%- endif %}{%- endfor %}
 {%- set under = mp ~ "/" %}
 {%- if (sc ~ "/")[:(under | length)] == under %}{{ required(none, "scratch is off the Volume: set it to a path that is not mountPath or under it (the build output would be on the Volume, and each sync would resend it)") }}{%- endif %}
 {%- if values.encrypted and values.replicas > 1 %}{{ required(none, "an encrypted Volume cannot have replicas: set encrypted=false to keep copies on other nodes (each copy is then plain on its disk), or replicas=1") }}{%- endif %}

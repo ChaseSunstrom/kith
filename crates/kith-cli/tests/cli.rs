@@ -7,6 +7,8 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use common::Sandbox;
+
 /// Make `path` an executable holding `text`, without this process ever opening it for
 /// writing: while it does, another test thread that forks keeps a copy of the descriptor
 /// until its exec, and running the file meanwhile fails with ETXTBSY. The text goes to a
@@ -21,8 +23,6 @@ fn write_executable(path: &Path, text: &str) {
     assert!(copied.success(), "cp of {}: {copied}", path.display());
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
-
-use common::Sandbox;
 
 impl Sandbox {
     fn write(&self, file: &str, content: &str) {
