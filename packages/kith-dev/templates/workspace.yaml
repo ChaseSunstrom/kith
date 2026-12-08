@@ -1,5 +1,7 @@
-# The checkout and the home, kept on {{ values.replicas }} nodes: when its node is lost the
-# Volume, and the pod with it, move to the copy that synced last.
+{%- if (name | length) > 58 %}{{ required(none, "the release name is at most 58 characters: its Volume is NAME-work, and a name is at most 63") }}{%- endif %}
+{%- if values.mountPath[:1] != "/" %}{{ required(none, "mountPath is an absolute path: the pod refuses a relative one") }}{%- endif %}
+# The checkout and the home, kept on {{ values.replicas }} node{{ "s" if values.replicas > 1 }}: with
+# more than one, when its node is lost the Volume, and the pod with it, move to the copy that synced last.
 apiVersion: kith.dev/v1
 kind: Volume
 metadata:
@@ -30,7 +32,7 @@ spec:
         {%- if values.command %}
         command: {{ values.command | tojson }}
         {%- endif %}
-        runAsUser: {{ values.user }}
+        runAsUser: {{ values.user | int }}
         resources: {{ values.reserve | tojson }}
         env:
           - { name: HOME, value: {{ values.mountPath | tojson }} }

@@ -10,10 +10,11 @@ user: 1000
 mountPath: /work
 # What the pod runs. The image's own entrypoint, if this is empty.
 command: [sleep, infinity]
-# Copies of the Volume in all (this node and others): the work survives its node. Each copy is
-# plain (the Volume is not encrypted), and each sync resends the whole Volume: keep the source
-# here and the build output and caches (target/, cargo's registry) off it.
-replicas: 2
+# Copies of the Volume in all (this node and others). One by default: a copy on another node is
+# plain (the Volume is not encrypted), so the home and any token under it would be on that disk.
+# Set 2 or more to keep the work when its node is lost, and each sync resends the whole Volume:
+# keep the build output and caches (target/, cargo's registry) off it.
+replicas: 1
 # How often the copies are brought up to date (a number and s, m, h or d): the work after the
 # last sync is lost with the node. Each sync resends the whole Volume, even when nothing changed,
 # so this is not 5m: an idle workspace would otherwise rewrite its copies every 5 minutes.

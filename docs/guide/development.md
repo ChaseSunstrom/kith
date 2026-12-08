@@ -208,34 +208,39 @@ MB with it (`python3 ci/budgets.py`; budget 9.00 MB).
 ### Developing from inside the cluster
 
 [`packages/kith-dev`](../../packages/kith-dev) is a workspace to work on kith in, on a kith OS
-node (beside a desktop seat, if it has one): a Volume for the checkout and the home, kept on
-`replicas` nodes, and one long-lived pod that mounts it at `mountPath` (also `HOME`), as the
-`user` you name. The image is yours (your agent, the Rust toolchain, git, `sh`): kith ships none,
-and no credential or Secret is made or named here; put yours in a Secret and add it to the pod
-yourself.
+node (beside a desktop seat, if it has one): a Volume for the checkout and the home, on `node` and
+`replicas - 1` more (one by default: no copy leaves the node unless you set `replicas`), and one
+long-lived pod that mounts it at `mountPath` (also `HOME`), as the `user` you name. The image is
+yours (your agent, the Rust toolchain, git, `sh`): kith ships none, and no credential or Secret is
+made or named here; put yours in a Secret and add it to the pod yourself.
 
-Scope cuts against the request: the package renders no VM Workload (the container tests are a
-recipe below), the cluster update is a recipe, not rendered, and the session does not resume
-after its node restarts (a non-goal, not done).
+Not rendered by the package, and not built here:
+
+- the VM Workload for the container tests (a recipe below);
+- the cluster update, an OSRelease and an UpdatePlan (a recipe below);
+- the session's resume after its node restarts: it is not built. The pod restarts with the
+  Volume's files as of the last `sync`, in a new shell.
 
 ```sh
 kith package render packages/kith-dev --name dev --set node=alpha --set image=registry.example/me/dev:1 \
     --set user=1000 --set 'deviceClaims=[ci-kvm-alpha]' | kith apply -f -
 ```
 
-- **/dev/kvm.** A DeviceClaim in the namespace for the node's `/dev/kvm` (the Device and claim
-  `ci-kvm-NODE` that [`sh ci/remote.sh --vm`](#testing-on-several-nodes) applies show the shape)
-  goes in `deviceClaims`, and the pod runs on that node, so `sh ci/vm.sh` boots there.
+- **/dev/kvm.** The default grants none: `deviceClaims` is empty. To have `/dev/kvm`, apply the
+  Device and the DeviceClaim `ci-kvm-NODE` yourself, in the namespace, as
+  [`sh ci/remote.sh --vm`](#testing-on-several-nodes) does, then name the claim in `deviceClaims`
+  (as above). The pod runs on that node, so `sh ci/vm.sh` boots there.
 - **The container tests are not run by the package.** They need that node's kernel, not the
   pod's, and the package renders no VM Workload: add one beside the pod
   ([Virtual machines](hardware.md#virtual-machines)), or run `sh ci/remote.sh --vm` from your seat.
-- **The node's loss.** The pod restarts on the copy that synced last, the work as of its last
-  `sync` (every `sync`, 30 minutes by default: commit and push what matters). Resuming the session
-  is not done here (a non-goal): the shell is new, the files are as the Volume had them.
+- **The node's loss.** With `replicas` of 2 or more, the pod restarts on the copy that synced
+  last, the work as of its last `sync` (every `sync`, 30 minutes by default: commit and push what
+  matters). With the default of 1 the Volume has one copy, and its node's loss loses the work. The
+  session does not resume: the shell is new.
 - **What the Volume holds.** Each copy is plain on its node's disk (an encrypted Volume cannot
-  have replicas), so a login token or git credential under HOME is readable on every copy: keep
-  those in a Secret you mount, not in `/work`. Each sync resends the whole Volume, so keep
-  `target/` and the cargo cache off `/work` (the image's own disk, which a restart clears).
+  have replicas), so a login token or git credential under HOME is readable on every copy the
+  Volume has: keep those in a Secret you mount, not in `/work`. Each sync resends the whole Volume,
+  so keep `target/` and the cargo cache off `/work` (the image's own disk, which a restart clears).
 - **Updating the cluster** is the [OSRelease and UpdatePlan](os.md#rolling-a-release-through-the-cluster)
   recipe, not something the package renders: the pod has neither a kith client nor a credential
   for the cluster, and the image is yours. Run it from a shell that has both (add them to your

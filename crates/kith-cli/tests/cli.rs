@@ -711,9 +711,59 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     ]);
     assert_eq!(code, 0, "{err}");
     assert!(!out.contains("deviceClaims"), "{out}");
+    // One copy by default: a copy on another node is plain, so it is the caller's to ask for.
     assert!(
-        out.contains("        runAsUser: 1000\n") && out.contains("replicas: 2\n"),
+        out.contains("        runAsUser: 1000\n") && out.contains("replicas: 1\n"),
         "{out}"
+    );
+    // A whole-number float is the integer it is: a u32 field takes no `1000.0`.
+    let (code, out, err) = sandbox.kith(&[
+        "package",
+        "render",
+        package,
+        "--name",
+        "dev",
+        "--set",
+        "node=n1",
+        "--set",
+        "image=x:1",
+        "--set",
+        "user=1000.0",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("        runAsUser: 1000\n"), "{out}");
+    // A relative mount path is refused at render, not when the pod starts.
+    let (code, _, _) = sandbox.kith(&[
+        "package",
+        "render",
+        package,
+        "--name",
+        "dev",
+        "--set",
+        "node=n1",
+        "--set",
+        "image=x:1",
+        "--set",
+        "mountPath=work",
+    ]);
+    assert_ne!(code, 0, "a relative mountPath must fail the render");
+    // A release name whose Volume (NAME-work) would be over 63 characters is refused at render:
+    // a 50-character name is 59 with the package's, and its Volume 64.
+    let long = "a".repeat(50);
+    let (code, _, _) = sandbox.kith(&[
+        "package",
+        "render",
+        package,
+        "--name",
+        &long,
+        "--set",
+        "node=n1",
+        "--set",
+        "image=x:1",
+    ]);
+    assert_ne!(
+        code, 0,
+        "a release name whose Volume is over 63 characters must fail the render"
     );
     // What it renders is what `kith apply` takes.
     sandbox.write("rendered.yaml", &out);
