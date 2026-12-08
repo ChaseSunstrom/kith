@@ -828,7 +828,8 @@ pub async fn on(
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket)
     };
-    // (All before any is served: what fails here has started nothing to stop.)
+    // (Past off() above: a socket that fails from here on leaves netboot off, the ports being the
+    // one that was on; what is refused before off() leaves it on.)
     let (files, asked) = (
         bound(69).map_err(failed("port 69 (TFTP)"))?,
         bound(4011).map_err(failed("port 4011"))?,
@@ -916,6 +917,14 @@ pub fn off() -> Vec<tokio::task::JoinHandle<()>> {
     };
     eprintln!("kithd: netboot: off");
     active.stop()
+}
+
+/// `off`, and the wait until its tasks have let their sockets go: what `DELETE /v1/netboot` answers
+/// after.
+pub async fn off_and_wait() {
+    for task in off() {
+        let _ = task.await;
+    }
 }
 
 /// The timer's end: turns netboot off if the one it was set for (`until`) is still the one on, and
@@ -1619,6 +1628,49 @@ mod tests {
         assert!(tokio::net::TcpStream::connect(server).await.is_err());
     }
 
+    /// Sets its flag when dropped: a task holding one is done only once it has let go of it.
+    struct Gone(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Turning netboot off by DELETE answers only once its tasks are done: a task still holding its
+    /// socket when the answer goes out would let the next PUT find it bound.
+    #[tokio::test]
+    async fn netboot_off_and_wait_returns_once_the_tasks_are_done() {
+        let _serial = SERIAL.lock().await;
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = tokio::spawn({
+            let gone = gone.clone();
+            async move {
+                let _gone = Gone(gone);
+                std::future::pending::<()>().await;
+            }
+        });
+        // (Yield so the task holds its guard before it is aborted.)
+        tokio::task::yield_now().await;
+        *active() = Some(Active {
+            image: Arc::new(vec![0; 64]),
+            at: 0,
+            disk: "only".into(),
+            encrypt: false,
+            releases: Default::default(),
+            mesh: false,
+            machines: BTreeMap::new(),
+            until: SystemTime::now() + Duration::from_secs(60),
+            tasks: vec![holder],
+        });
+        off_and_wait().await;
+        assert!(
+            gone.load(std::sync::atomic::Ordering::SeqCst),
+            "the answer went out before the task let go"
+        );
+        assert_eq!(status()["on"], false);
+    }
+
     /// Netboot is on for an hour at most, and says how much of that is left: what is out of
     /// bounds is refused before anything is bound or any token is made.
     #[tokio::test]
@@ -1648,6 +1700,52 @@ mod tests {
         assert!((1790..=1800).contains(&status()["secondsLeft"].as_u64().unwrap()));
         active().as_mut().unwrap().until = SystemTime::now();
         assert_eq!(status()["secondsLeft"], 0);
+        assert!(off().is_empty());
+        assert_eq!(status()["on"], false);
+    }
+
+    /// A refusal found before anything is stopped leaves a netboot that is on, on: its machines,
+    /// its timer, and no token is made for it.
+    #[tokio::test]
+    async fn netboot_a_refusal_leaves_a_running_netboot_on() {
+        let _serial = SERIAL.lock().await;
+        let _ = PORT.set(7443);
+        let mut image = vec![0; 64];
+        image.extend(MARKER);
+        image.extend(vec![0; ROOM]);
+        let none = || -> Result<String, String> { panic!("a token for a refusal") };
+        *active() = Some(Active {
+            image: Arc::new(image.clone()),
+            at: 64,
+            disk: "only".into(),
+            encrypt: false,
+            releases: Default::default(),
+            mesh: false,
+            machines: BTreeMap::from([(CARD, machine(false))]),
+            until: SystemTime::now() + Duration::from_secs(MINUTES * 30),
+            tasks: vec![],
+        });
+        assert!(
+            on(image.clone(), vec![CARD], 0, "only", false, false, none)
+                .await
+                .is_err()
+        );
+        assert!(
+            on(image.clone(), vec![CARD], 5, "../x", false, false, none)
+                .await
+                .is_err()
+        );
+        assert!(
+            on(vec![0; 64], vec![CARD], 5, "only", false, false, none)
+                .await
+                .is_err()
+        );
+        assert_eq!(status()["on"], true);
+        assert!(
+            active()
+                .as_ref()
+                .is_some_and(|active| active.machines.contains_key(&CARD))
+        );
         assert!(off().is_empty());
         assert_eq!(status()["on"], false);
     }

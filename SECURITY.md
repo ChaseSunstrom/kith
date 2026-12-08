@@ -646,6 +646,14 @@ done as root.
 
 These are how kith is today. Each is a decision or a gap that is known; plan around it.
 
+- **Netboot (`PUT /v1/netboot`) is on for an hour at most, for a named machine's file.** Each
+  file is named with a random per-machine secret, so the MAC alone does not fetch it (HTTP and
+  TFTP alike), and one peer's TFTP request does not end another's transfer; HTTP holds at most
+  four connections per /24 and TFTP eight transfers. Not defended: the proxy-DHCP answer that
+  carries the secret is broadcast, so any host on the segment that hears the machine's question
+  reads it and can fetch the file and its join token; and the HTTP and TFTP ports are on every
+  card's address, not only the PXE network's. Open: ANDON.md.
+
 - **Whoever may apply a Workload, a NodeWorkload or a Job runs code on the cluster's
   nodes.** A container is kept small by default (see "A container" above), and its
   template is where each of those defaults is taken off: `runAsUser: 0`, `seccomp: {
