@@ -7,6 +7,10 @@
 //! round: the source's binds a socket in the replica's private directory for QEMU to connect to, the
 //! target's connects to the socket QEMU listens at.
 //!
+//! The target takes a stream only from the node the store places the replica on now (the source: the
+//! placement is switched after the stream), so another node with a valid certificate is refused 403 and
+//! cannot overwrite a replica waiting in `inmigrate`.
+//!
 //! ponytail: nothing calls `migrate_out` yet (slice C2 picks the node and switches the placement after
 //! it), and it takes the pod's name to be the same on both nodes (a replica's name is its owner's).
 //!
@@ -99,24 +103,32 @@ async fn ask<T: Send + 'static>(
     done.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
 }
 
-/// The private directory of the replica `pod` of `namespace` on this node. The names come from another node: they
-/// are checked to be a resource's (no `/`, `..` or `_`), and nothing is made here.
-fn replica_dir(shared: &Shared, namespace: &str, pod: &str) -> Result<PathBuf, (StatusCode, String)> {
-    let name = |text: &str| {
-        !text.is_empty()
-            && text.len() <= 63
-            && !text.contains("..")
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    };
-    if !name(namespace) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("namespace {namespace:?} is no namespace"),
-        ));
+/// Whether `text` is a resource's name. The names come from another node, so none with a `/`, `..` or `_` gets
+/// into a path or a store key.
+fn resource_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 63
+        && !text.contains("..")
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+fn namespace_checked(namespace: &str) -> Result<(), (StatusCode, String)> {
+    if resource_name(namespace) {
+        return Ok(());
     }
-    let Some((holder, owner, replica)) = crate::kube::pod_owner(pod).filter(|(_, owner, _)| name(owner)) else {
+    Err((
+        StatusCode::BAD_REQUEST,
+        format!("namespace {namespace:?} is no namespace"),
+    ))
+}
+
+/// The private directory of the replica `pod` of `namespace` on this node. Nothing is made here.
+fn replica_dir(shared: &Shared, namespace: &str, pod: &str) -> Result<PathBuf, (StatusCode, String)> {
+    namespace_checked(namespace)?;
+    let Some((holder, owner, replica)) = crate::kube::pod_owner(pod).filter(|(_, owner, _)| resource_name(owner))
+    else {
         return Err((StatusCode::NOT_FOUND, format!("pod {namespace}/{pod} is not found")));
     };
     let id = crate::controller::pod_of(&format!("{holder}/{namespace}/{owner}"), replica);
@@ -279,15 +291,50 @@ async fn finish<S>(
     quit(&qmp_path, &why).await;
 }
 
+/// Refuses (403) a migration from any node but the one the store places the pod's replica on now: the source
+/// (slice C2 switches the placement only after the stream). The node's certificate says who `from` is; this
+/// says it may send into this replica. No resource, no placement or another node's is a refusal.
+fn placed_on(shared: &Shared, from: &str, namespace: &str, pod: &str) -> Result<(), (StatusCode, String)> {
+    namespace_checked(namespace)?;
+    // The name is read as `replica_dir` reads it, and the store once, under one lock: the gate and the directory agree.
+    let placed = {
+        let state = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        crate::kube::pod_owner(pod)
+            .filter(|(_, owner, _)| resource_name(owner))
+            .and_then(|(holder, owner, replica)| {
+                state
+                    .store
+                    .get(&format!("{holder}/{namespace}/{owner}"))
+                    .and_then(|row| {
+                        row.status.as_ref()?["nodes"][replica.to_string()]
+                            .as_str()
+                            .map(String::from)
+                    })
+            })
+    };
+    if placed.as_deref() == Some(from) {
+        return Ok(());
+    }
+    let at = placed.map_or("on no node".to_string(), |node| format!("on node {node}"));
+    Err((
+        StatusCode::FORBIDDEN,
+        format!("node {from} may not migrate into pod {namespace}/{pod}: the store places it {at}"),
+    ))
+}
+
 /// The far end of the hop, on the target: the gate's checks, QEMU told to listen, and a task that carries the
 /// stream (the hop is answered `101` first) and quits QEMU if the migration does not complete.
 async fn receive(
     shared: &Arc<Shared>,
+    from: &str,
     namespace: &str,
     pod: &str,
     upgrade: hyper::upgrade::OnUpgrade,
 ) -> Result<(), (StatusCode, String)> {
-    let qmp_path = replica_dir(shared, namespace, pod)?.join(crate::vm::CONTROL);
+    // The gate comes first: a node the store does not place the replica on is refused 403, whatever the directory is.
+    placed_on(shared, from, namespace, pod)?;
+    let dir = replica_dir(shared, namespace, pod)?;
+    let qmp_path = dir.join(crate::vm::CONTROL);
     if !std::fs::symlink_metadata(&qmp_path).is_ok_and(|meta| meta.file_type().is_socket()) {
         let why = format!("pod {namespace}/{pod} has no control socket here: it is no VM of this node");
         return Err((StatusCode::NOT_FOUND, why));
@@ -322,7 +369,7 @@ pub(crate) async fn hop(
     pod: &str,
     upgrade: hyper::upgrade::OnUpgrade,
 ) -> Response {
-    let done = receive(shared, namespace, pod, upgrade).await;
+    let done = receive(shared, from, namespace, pod, upgrade).await;
     let outcome = done.as_ref().map(|_| ()).map_err(|(_, why)| why.clone());
     shared.audit.record(
         &Caller::Node(from.to_string()),
@@ -1086,6 +1133,7 @@ mod drive {
 #[cfg(test)]
 mod hop {
     use super::fakes::*;
+    use super::{hop, placed_on};
     use crate::access::Caller;
     use crate::api::run::tests::World;
     use crate::pod_exec::{self, Spec};
@@ -1104,6 +1152,26 @@ mod hop {
         dir
     }
 
+    /// B's store has Workload `owner` of `default` with its replica 0 placed on `node`.
+    fn place(world: &World, owner: &str, node: &str) {
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{name: {owner}, namespace: default}}\nspec: {{template: {{containers: [{{name: c, image: i}}]}}}}\n"
+        );
+        let resource = kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap();
+        let mut state = world.b.store.lock().unwrap();
+        state.store.apply(resource).unwrap();
+        let status = serde_json::json!({"nodes": {"0": node}});
+        state
+            .store
+            .set_status(&format!("Workload/default/{owner}"), Some(status))
+            .unwrap();
+    }
+
+    /// The placement gate's status for a hop from `from` into `pod`, as `receive` answers it before any socket is touched.
+    fn gate_status(world: &World, from: &str, pod: &str) -> axum::http::StatusCode {
+        placed_on(&world.b, from, "default", pod).unwrap_err().0
+    }
+
     fn b_of(world: &World) -> Upstream {
         let state = world.a.store.lock().unwrap();
         Upstream::of(state.store.get("Node/b").unwrap()).unwrap()
@@ -1116,11 +1184,19 @@ mod hop {
             .map_err(|failed| failed.message)
     }
 
+    /// The status the target answers a hop from `from` into `pod` (of `default`) with: `hop` is the wire's answer.
+    async fn hop_status(world: &World, from: &str, pod: &str) -> axum::http::StatusCode {
+        let mut request = axum::http::Request::new(());
+        let upgrade = hyper::upgrade::on(&mut request);
+        hop(&world.b, from, "default", pod, upgrade).await.status()
+    }
+
     /// A node's hop reaches the incoming socket of a VM replica waiting for its migration, B's QEMU is told to
     /// listen, and the stream written at A's end arrives there as it was written.
     #[tokio::test]
     async fn hop_carries_a_migration_stream_to_a_vm_replicas_incoming_socket() {
         let world = World::new("migrate-hop").await;
+        place(&world, "vm", "a");
         let data = payload(2 << 20);
         let b = machine(false, "inmigrate");
         serve(&replica(&world.b, "vm"), b.clone(), Role::Target { expect: data.len() });
@@ -1153,7 +1229,9 @@ mod hop {
             .await
             .unwrap();
         assert_eq!(reply.status(), 403);
-        // A pod with no control socket here: not a VM of this node.
+        // A pod placed on A with no control socket here: not a VM of this node.
+        place(&world, "web", "a");
+        place(&world, "run", "a");
         let why = ask(&world, "default", "web-0").await.unwrap_err();
         assert!(why.contains("no control socket"), "{why}");
         // A machine that is running, not waiting for a migration: nothing is asked of it.
@@ -1169,13 +1247,81 @@ mod hop {
         // Names that are no resource's are refused before they are a path.
         let why = ask(&world, "../x", "vm-0").await.unwrap_err();
         assert!(why.contains("namespace"), "{why}");
+        // A name with no dash is no pod's name for the gate or the directory: refused 403 as any unplaced node.
         let why = ask(&world, "default", "nonsense").await.unwrap_err();
-        assert!(why.contains("not found"), "{why}");
+        assert!(why.contains("on no node"), "{why}");
+        assert_eq!(
+            hop_status(&world, "a", "nonsense").await,
+            axum::http::StatusCode::FORBIDDEN
+        );
+    }
+
+    /// The gate comes before the replica's directory: a node the store does not place the replica on is refused 403
+    /// even where the directory's path is too long for a socket (that 400 is for the placed node, shown first).
+    #[tokio::test]
+    async fn hop_refuses_an_unplaced_node_before_the_replicas_path_is_measured() {
+        let world = World::new(&format!("migrate-long-{}", "x".repeat(90))).await;
+        place(&world, "vm", "a");
+        assert_eq!(
+            hop_status(&world, "a", "vm-0").await,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        place(&world, "vm", "b");
+        assert_eq!(hop_status(&world, "a", "vm-0").await, axum::http::StatusCode::FORBIDDEN);
+    }
+
+    /// A node with a valid certificate may not stream into a replica the store does not place on it: the
+    /// refusal (403, audited) comes before the control socket is looked at or QEMU is asked anything.
+    #[tokio::test]
+    async fn hop_refuses_a_node_the_store_does_not_place_the_replica_on() {
+        let world = World::new("migrate-placement").await;
+        let target = machine(false, "inmigrate");
+        serve(&replica(&world.b, "vm"), target.clone(), Role::Target { expect: 0 });
+        // Placed on another node (not A, the sender): refused 403, and QEMU is not asked anything.
+        place(&world, "vm", "b");
+        let why = ask(&world, "default", "vm-0").await.unwrap_err();
+        assert!(
+            why.contains("node a may not migrate") && why.contains("on node b"),
+            "{why}"
+        );
+        assert_eq!(hop_status(&world, "a", "vm-0").await, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(gate_status(&world, "a", "vm-0"), axum::http::StatusCode::FORBIDDEN);
+        // The node the store places it on passes the gate.
+        assert!(placed_on(&world.b, "b", "default", "vm-0").is_ok());
+        // Not placed at all (no resource), and a resource without a placement of that replica.
+        assert_eq!(gate_status(&world, "a", "nobody-0"), axum::http::StatusCode::FORBIDDEN);
+        let why = ask(&world, "default", "nobody-0").await.unwrap_err();
+        assert!(why.contains("on no node"), "{why}");
+        assert_eq!(
+            hop_status(&world, "a", "nobody-0").await,
+            axum::http::StatusCode::FORBIDDEN
+        );
+        place(&world, "vm", "a");
+        {
+            let mut state = world.b.store.lock().unwrap();
+            let status = serde_json::json!({"nodes": {"1": "a"}});
+            state.store.set_status("Workload/default/vm", Some(status)).unwrap();
+        }
+        assert_eq!(gate_status(&world, "a", "vm-0"), axum::http::StatusCode::FORBIDDEN);
+        let why = ask(&world, "default", "vm-0").await.unwrap_err();
+        assert!(why.contains("on no node"), "{why}");
+        assert_eq!(hop_status(&world, "a", "vm-0").await, axum::http::StatusCode::FORBIDDEN);
+        assert!(calls(&target).is_empty(), "{:?}", calls(&target));
+        let entries = world.b.audit.tail(20).unwrap();
+        let refused: Vec<_> = entries.iter().filter(|e| e["verb"] == "migrate").collect();
+        // (Each refusal above is audited once per hop: the message's `ask` and the status's `hop_status`.)
+        assert_eq!(refused.len(), 6);
+        assert!(refused.iter().all(|e| e["ok"] == false && e["who"] == "node a"));
+        // Placed on A: past the gate (the later 404 shows it: nothing serves a control socket for `ghost`).
+        place(&world, "ghost", "a");
+        let why = ask(&world, "default", "ghost-0").await.unwrap_err();
+        assert!(why.contains("no control socket"), "{why}");
     }
 
     #[tokio::test]
     async fn hop_refuses_a_second_migration_into_a_replica_that_has_one() {
         let world = World::new("migrate-busy").await;
+        place(&world, "vm", "a");
         serve(
             &replica(&world.b, "vm"),
             machine(false, "inmigrate"),
