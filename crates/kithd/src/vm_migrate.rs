@@ -1133,7 +1133,7 @@ mod drive {
 #[cfg(test)]
 mod hop {
     use super::fakes::*;
-    use super::placed_on;
+    use super::{hop, placed_on};
     use crate::access::Caller;
     use crate::api::run::tests::World;
     use crate::pod_exec::{self, Spec};
