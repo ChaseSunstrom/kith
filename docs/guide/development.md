@@ -209,8 +209,8 @@ MB with it (`python3 ci/budgets.py`; budget 9.00 MB).
 
 [`packages/kith-dev`](../../packages/kith-dev) is a workspace to work on kith in, on a kith OS
 node (beside a desktop seat, if it has one): a Volume for the checkout and the home, on `node`
-(two copies, plain on each node's disk, by default; see below), and one long-lived pod that mounts it at `mountPath` (also
-`HOME`), as the `user` you name, holding 2 CPUs and 4Gi of memory on its node (`reserve`). The image is
+(one plain copy on that node by default; see below), and one long-lived pod that mounts it at `mountPath` (also
+`HOME`), as the `user` you name, holding 2 CPUs and 4Gi of memory on its node and bound to 50Gi of writes outside the Volume (`reserve`). The image is
 yours (your agent, the Rust toolchain, git, `sh`): kith ships none, and no credential or Secret is
 made or named here; put yours in a Secret and add it to the pod yourself.
 
@@ -223,10 +223,15 @@ made or named here; put yours in a Secret and add it to the pod yourself.
 - an OSRelease and an UpdatePlan from the pod: the pod has no kith client and no credential for
   the cluster, so [update the cluster](os.md#rolling-a-release-through-the-cluster) from your seat.
 
+Render, then apply, as two steps: a refused render (an empty node, a name too long) stops the
+line, where a pipe into `kith apply` would not.
+
 ```sh
 kith package render packages/kith-dev --name dev --set node=alpha --set image=registry.example/me/dev:1 \
-    --set user=1000 --set 'deviceClaims=[ci-kvm-alpha]' | kith apply -f -
+    --set user=1000 --set 'deviceClaims=[ci-kvm-alpha]' > dev.yaml && kith apply -f dev.yaml
 ```
+
+The release name and `-kith-dev` (the full name, `dev-kith-dev` here) is at most 58 characters.
 
 - **/dev/kvm.** The default names the claim `ci-kvm-your-node`: set it to `ci-kvm-NODE` for the
   node (as above). Apply the Device and the DeviceClaim `ci-kvm-NODE` yourself, in the namespace,
@@ -235,19 +240,24 @@ kith package render packages/kith-dev --name dev --set node=alpha --set image=re
 - **The container tests are not run by the package or from the pod.** They start containers, so
   they need a kernel and a kithd of their own. Run `sh ci/remote.sh --vm` from your seat, or
   `sh ci/vm.sh` in the pod on the node that has `/dev/kvm`.
-- **What the Volume holds, and what it costs.** It has **two copies by default** (`replicas: 2`,
-  `encrypted: false`), each plain on its node's disk, so a token under HOME is readable on every
-  one: keep those in a Secret you mount, not in `/work`. For one encrypted copy instead (the home
-  holds a login token, and the disk of its node has the file and no key) set
-  `--set encrypted=true --set replicas=1`, which needs kith OS and a cluster of two nodes or more,
-  and an encrypted Volume [has no copies](storage.md#encrypted-volumes); it is then `size: 20Gi`,
-  all of it taken from the start. Each sync
-  resends the whole Volume, so `sync` is long (`6h`) and **`target/` and the cargo registry are
-  off it**: the pod sets `CARGO_TARGET_DIR` and `CARGO_HOME` to `scratch` (`/var/tmp`, the
-  container's own disk, which a restart clears).
-- **The node's loss.** With copies, the pod restarts on the one that synced last, the work as of
-  its last `sync` (commit and push what matters). With one encrypted copy (`replicas: 1`) its
-  node's loss loses the work. The session does not resume: the shell is new.
+- **What the Volume holds, and what it costs.** It has **one plain copy by default**
+  (`replicas: 1`, `encrypted: false`) on its node's disk, so no login token under HOME is spread
+  to other disks. For an encrypted copy (the home holds a login token, and the disk of its node
+  has the file and no key) set `--set encrypted=true` on kith OS with two nodes or more: an
+  encrypted Volume [has no copies](storage.md#encrypted-volumes), so `replicas` stays 1, and it is
+  `size: 20Gi`, all of it taken from the start. For copies on other nodes set `replicas` to 2 or
+  more **knowingly**: each copy is plain on its node's disk, so a token under HOME is readable on
+  every one (keep tokens in a Secret you mount, not in `/work`). A cluster of one node has no node
+  for a second copy: the Volume then runs with the one. Each sync resends the whole Volume, so
+  `sync` is long (`6h`) and **`target/`, the cargo registry and rustup's toolchains are off it**:
+  the pod sets `CARGO_TARGET_DIR`, `CARGO_HOME` and `RUSTUP_HOME` to `scratch` (`/var/tmp`, the
+  container's own disk, which a restart clears). A toolchain the image keeps elsewhere is not
+  found there: install one in the pod. The Workload has a bound for that disk, `reserve.storage`
+  (`50Gi`: its writable root and scratch together; past it the pod is replaced), so a build cannot
+  fill the node's.
+- **The node's loss.** With copies (`replicas` 2 or more), the pod restarts on the one that synced
+  last, the work as of its last `sync` (commit and push what matters). With one copy, plain or
+  encrypted, its node's loss loses the work. The session does not resume: the shell is new.
 - **Updating the cluster** is not done by the package: see the list above. With a plan's
   `selector`, leave the node the pod runs on for last. Not run on a cluster here.
 

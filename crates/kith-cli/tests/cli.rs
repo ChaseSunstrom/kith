@@ -22,23 +22,9 @@ fn write_executable(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// The second field says the directory is a short one made for a socket, removed when dropped.
-struct Sandbox(PathBuf, bool);
+use common::Sandbox;
 
 impl Sandbox {
-    fn new(name: &str) -> Sandbox {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir, false)
-    }
-
-    /// A sandbox under the temp dir, not CARGO_TARGET_TMPDIR (a merge train's is long): a path
-    /// that is to hold a Unix socket must stay under the 107 bytes `sun_path` takes.
-    fn short(name: &str) -> Sandbox {
-        Sandbox(common::short_dir("kr", name), true)
-    }
-
     fn write(&self, file: &str, content: &str) {
         std::fs::write(self.0.join(file), content).unwrap();
     }
@@ -53,14 +39,6 @@ impl Sandbox {
             .unwrap();
         let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
         (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        if self.1 {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 }
 
@@ -670,12 +648,13 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert!(!out.contains("encrypted"), "{out}");
     // The build output and cargo's registry are off the Volume.
     assert!(
-        out.contains("- name: CARGO_HOME\n            value: /var/tmp/cargo\n          - name: CARGO_TARGET_DIR\n            value: /var/tmp/target\n"),
+        out.contains("- name: CARGO_HOME\n            value: /var/tmp/cargo\n          - name: RUSTUP_HOME\n            value: /var/tmp/rustup\n          - name: CARGO_TARGET_DIR\n            value: /var/tmp/target\n"),
         "{out}"
     );
-    // The pod's reservation is the guide's 2 CPUs and 4Gi.
+    // The pod's reservation is the guide's 2 CPUs and 4Gi, and what it may write outside the
+    // Volume (where those are) is bound.
     assert!(
-        out.contains("resources:\n          cpu: \"2\"\n          memory: 4Gi\n"),
+        out.contains("resources:\n          cpu: \"2\"\n          memory: 4Gi\n          storage: 50Gi\n"),
         "{out}"
     );
     assert!(out.contains("    pod: true\n"), "{out}");
@@ -692,7 +671,7 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     // The notes name the pod the Workload runs (`NAME-0`, not the Workload's own name), the
     // reservation and the claims, and say what is on the Volume.
     assert!(
-        notes.contains("in the pod dev-kith-dev-0, which runs registry.example/dev:1 as user 1234, holding 2 CPU and 4Gi and the claims ci-kvm-n1, seat."),
+        notes.contains("in the pod dev-kith-dev-0, which runs \"registry.example/dev:1\" as user 1234, holding \"2\" CPU and \"4Gi\", and may write \"50Gi\" outside the Volume and the claims [\"ci-kvm-n1\", \"seat\"]."),
         "{notes}"
     );
     assert!(notes.contains("(3 copies, plain on each node's disk)"), "{notes}");
@@ -700,7 +679,7 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         notes.contains("\n  kith exec dev-kith-dev-0 -n default -- sh\n"),
         "{notes}"
     );
-    assert!(notes.contains("under /var/tmp, off the Volume"), "{notes}");
+    assert!(notes.contains("are under \"/var/tmp\", off the Volume"), "{notes}");
     // An empty node is refused: the Volume would begin nowhere.
     let (code, _, _) = sandbox.kith(&[
         "package",
@@ -714,7 +693,7 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         "image=x:1",
     ]);
     assert_ne!(code, 0, "a render with an empty node must fail");
-    // By default the Volume is replicated (2 copies, plain on each node's disk) and the pod
+    // By default the Volume is one plain copy (no token is spread to other disks) and the pod
     // asks for the node's /dev/kvm claim, ci-kvm-NODE, as ci/remote.sh names it.
     let (code, out, err) = sandbox.kith(&[
         "package",
@@ -729,9 +708,40 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     ]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("        runAsUser: 1000\n"), "{out}");
-    assert!(out.contains("  replicas: 2\n  sync: 6h\n"), "{out}");
+    assert!(out.contains("  replicas: 1\n  sync: 6h\n"), "{out}");
     assert!(!out.contains("encrypted"), "{out}");
     assert!(out.contains("    deviceClaims:\n      - ci-kvm-your-node\n"), "{out}");
+    // An encrypted Volume (one copy, all of `size` taken from the start): the Volume says so,
+    // and so do the notes.
+    let (code, out, notes) = sandbox.kith(&[
+        "package",
+        "render",
+        package,
+        "--name",
+        "dev",
+        "--set",
+        "node=n1",
+        "--set",
+        "image=x:1",
+        "--set",
+        "encrypted=true",
+    ]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(
+        out.contains("  size: 20Gi\n  replicas: 1\n  sync: 6h\n  encrypted: true\n"),
+        "{out}"
+    );
+    assert!(
+        notes.contains("Volume dev-kith-dev-work (encrypted, \"20Gi\") is mounted"),
+        "{notes}"
+    );
+    // A value with control bytes reaches neither the notes nor the manifests as them.
+    sandbox.write("bell.yaml", "node: n1\nimage: \"x\\x07\\x1b[2J:1\"\n");
+    let (code, out, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "bell.yaml"]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(!notes.contains('\x07') && !notes.contains('\x1b'), "{notes:?}");
+    assert!(notes.contains("x\\u0007\\u001b[2J:1"), "{notes}");
+    assert!(!out.contains('\x07') && !out.contains('\x1b'), "{out:?}");
     // No claims is said with an empty list.
     sandbox.write("none.yaml", "node: n1\nimage: x:1\ndeviceClaims: []\n");
     let (code, out, err) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "none.yaml"]);
@@ -789,7 +799,7 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     // A release name whose Volume (NAME-work) would be over 63 characters is refused at render:
     // a 50-character name is 59 with the package's, and its Volume 64.
     let long = "a".repeat(50);
-    let (code, _, _) = sandbox.kith(&[
+    let (code, _, err) = sandbox.kith(&[
         "package",
         "render",
         package,
@@ -804,6 +814,21 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         code, 0,
         "a release name whose Volume is over 63 characters must fail the render"
     );
+    assert!(err.contains("the full name (the release name and -kith-dev"), "{err}");
+    // One shorter is 58 with the package's, and its Volume 63: it renders.
+    let fits = "a".repeat(49);
+    let (code, out, err) = sandbox.kith(&[
+        "package",
+        "render",
+        package,
+        "--name",
+        &fits,
+        "--set",
+        "node=n1",
+        "--set",
+        "image=x:1",
+    ]);
+    assert_eq!(code, 0, "{err}");
     // What it renders is what `kith apply` takes.
     sandbox.write("rendered.yaml", &out);
     let (code, _, err) = sandbox.kith(&["apply", "-f", "rendered.yaml"]);

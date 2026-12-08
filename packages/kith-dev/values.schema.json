@@ -17,7 +17,11 @@
     "reserve": {
       "type": "object",
       "additionalProperties": false,
-      "properties": { "cpu": { "type": "string" }, "memory": { "type": "string" } }
+      "properties": {
+        "cpu": { "type": "string" },
+        "memory": { "type": "string" },
+        "storage": { "type": "string" }
+      }
     }
   }
 }

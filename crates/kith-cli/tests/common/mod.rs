@@ -15,3 +15,30 @@ pub fn short_dir(tag: &str, name: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+/// A scratch directory for one test. The second field says it is a short one made for a socket,
+/// removed when dropped. Each test file adds its own `kith` runner in an `impl Sandbox`.
+pub struct Sandbox(pub PathBuf, pub bool);
+
+impl Sandbox {
+    pub fn new(name: &str) -> Sandbox {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Sandbox(dir, false)
+    }
+
+    /// A sandbox under the temp dir, not CARGO_TARGET_TMPDIR (a merge train's is long): a path
+    /// that is to hold a Unix socket must stay under the 107 bytes `sun_path` takes.
+    pub fn short(name: &str) -> Sandbox {
+        Sandbox(short_dir("kt", name), true)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if self.1 {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}

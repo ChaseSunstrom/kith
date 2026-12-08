@@ -7,22 +7,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The second field says the directory is a short one made for a socket, removed when dropped.
-struct Sandbox(PathBuf, bool);
+use common::Sandbox;
 
 impl Sandbox {
-    fn new(name: &str) -> Sandbox {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir, false)
-    }
-
-    /// A sandbox for a path that holds a Unix socket: a lane's CARGO_TARGET_TMPDIR is too long.
-    fn short(name: &str) -> Sandbox {
-        Sandbox(common::short_dir("km", name), true)
-    }
-
     /// `kith ARGS` with HOME as given [default: the sandbox, which the caller owns].
     fn kith_at(&self, home: &Path, args: &[&str]) -> (i32, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_kith"))
@@ -52,14 +39,6 @@ impl Sandbox {
         let (code, out, err) = self.kith(&["get", key, "-o", "json"]);
         assert_eq!(code, 0, "{err}");
         serde_json::from_str(&out).unwrap()
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        if self.1 {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 }
 

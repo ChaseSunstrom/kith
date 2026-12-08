@@ -1,4 +1,4 @@
-{%- if (name | length) > 58 %}{{ required(none, "the release name is at most 58 characters: its Volume is NAME-work, and a name is at most 63") }}{%- endif %}
+{%- if (name | length) > 58 %}{{ required(none, "the full name (the release name and -kith-dev, unless the release name has kith-dev in it) is at most 58 characters: its Volume is FULLNAME-work, and a name is at most 63") }}{%- endif %}
 {%- if values.mountPath[:1] != "/" %}{{ required(none, "mountPath is an absolute path: the pod refuses a relative one") }}{%- endif %}
 {%- if values.scratch[:1] != "/" %}{{ required(none, "scratch is an absolute path: the pod refuses a relative one") }}{%- endif %}
 {%- if values.encrypted and values.replicas > 1 %}{{ required(none, "an encrypted Volume cannot have replicas: set encrypted=false to keep copies on other nodes (each copy is then plain on its disk), or replicas=1") }}{%- endif %}
@@ -40,11 +40,13 @@ spec:
         {%- endif %}
         runAsUser: {{ values.user | int }}
         resources: {{ values.reserve | tojson }}
-        # HOME is the Volume; the build output and cargo's registry are on the container's own
-        # disk, so a sync never carries gigabytes (a restart clears them).
+        # HOME is the Volume; the build output, cargo's registry and rustup's toolchains are on the
+        # container's own disk (bounded by reserve.storage), so a sync never carries gigabytes
+        # (a restart clears them).
         env:
           - { name: HOME, value: {{ values.mountPath | tojson }} }
           - { name: CARGO_HOME, value: {{ (values.scratch ~ "/cargo") | tojson }} }
+          - { name: RUSTUP_HOME, value: {{ (values.scratch ~ "/rustup") | tojson }} }
           - { name: CARGO_TARGET_DIR, value: {{ (values.scratch ~ "/target") | tojson }} }
         volumeMounts:
           - { volume: {{ name }}-work, path: {{ values.mountPath | tojson }} }
