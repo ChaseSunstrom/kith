@@ -12,6 +12,8 @@
 # (The free-space refusal is a unit test, crates/kithd/src/os.rs: a VM's state is too roomy to
 # run out of room in a test of its own.)
     [ "$time" -gt 240 ] || time=240
+    # (The one driver kept as a module, virtio-input, is wanted by a keyboard: as in modules-state.sh.)
+    rng='-device virtio-keyboard-pci'
     # The release: the same spec at another version, so that its update carries the module image
     # its own kernel was built with.
     KITH_OS_VERSION=0.0.0-modules sh "$root/os/build.sh" --spec "$root/os/examples/modules-state-test.yaml" --out "$work/next" >&2
@@ -27,7 +29,7 @@
         "$work/next/root.verity" "$work/next/kith-a.efi" "$work/next/kith-b.efi" >"$work/broken.update"
     # (A disk is whole sectors; kithd reads as much as the header says.)
     truncate -s %1M "$work/good.update" "$work/damaged.update" "$work/broken.update"
-    given() { boot -drive "file=$work/$1.update,format=raw,if=virtio,readonly=on"; }
+    given() { boot $rng -drive "file=$work/$1.update,format=raw,if=virtio,readonly=on"; }
     slot() { [ "$(grep -ac "Kernel command line:.*kith.slot=$1" "$work/log")" = "$2" ] || fail "expected $2 start(s) of slot $1"; }
 
     # The state's module files, read from the disk after a VM has ended (debugfs, as
@@ -45,7 +47,7 @@
 
     # --- the node as the image starts it: slot a, its module loaded from its own image on state.
     more=$serve
-    boot
+    boot $rng
     up
     heard 'kithd: init: module virtio_input loaded'
     ! said 'kithd: init: modules: ' || fail "kithd refused the image as built: $(grep -a 'kithd: init: modules: ' "$work/log")"
@@ -83,7 +85,7 @@
 
     # --- the node on slot b: the module loaded from os/modules-b.img, the slot marked good.
     more=$serve
-    boot
+    boot $rng
     up
     slot b 1
     heard 'kithd: init: module virtio_input loaded'
@@ -93,19 +95,24 @@
     restart
 
     # --- a release that cannot start: its module image goes to slot a's name, slot b keeps its own.
+    # (The build is reproducible: the release's module image is byte for byte the one slot a had.
+    # So slot a's is taken off the disk first, with the VM off: what is there after is the update's.)
+    debugfs -w -R 'rm /os/modules-a.img' "$work/disk.raw?offset=$stateoff" >"$work/fs.out" 2>&1
+    fs 'ls /os'
+    ! grep -q 'modules-a.img ' "$work/fs.out" || fail "slot a's module image could not be taken off the disk for the test"
     more="kith.update=vdb $serve"
     given broken
     wait "$vm" || fail "the VM did not end within ${time} s of starting"
     said 'kith OS 0.0.0-broken from vdb is in the other slot' || fail "the broken release was not written"
     keep a
-    ! cmp -s "$work/a.img" "$work/a0.img" || fail "the broken release did not write its module image under slot a"
+    cmp -s "$work/a.img" "$work/next/kith-modules.img" || fail "os/modules-a.img on state is not the broken release's module image"
     keep b
     cmp -s "$work/b.img" "$work/b1.img" || fail "the running slot's module image was changed by the broken release"
     cmp -s "$work/b.verity" "$work/b1.verity" || fail "the running slot's module tree was changed by the broken release"
 
     # --- slot a does not come up: three tries, then slot b again, with the image it had.
     more=$serve once=''
-    boot
+    boot $rng
     heard 'kithd: init: slot a did not come up in 3 tries: this is slot b'
     slot a 3
     slot b 1
