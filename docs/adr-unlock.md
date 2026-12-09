@@ -741,8 +741,8 @@ All against swtpm, in VMs on disk files. None on a real TPM, a real FIDO2 key or
   the recovery key opens it. (Waiting out I is left to the unit test, at I = 40 s, and to the
   owner's checklist.)
 - Update (criterion 4): two releases built with different versions, signed by a test release
-  key. The node takes the second with its peers off. It restarts and opens by `tpm-next:` with
-  no node asked, and `tpm:` holds the new seal once the slot is good. Then a third release,
+  key. The node takes the second from the cluster, then restarts with its peers off and opens by
+  `tpm-next:` with no node asked, and `tpm:` holds the new seal once the slot is good. Then a third release,
   with QEMU's `-no-reboot` so the restart after writing it powers the VM off. The test flips one
   byte of `tpm-next:` in the disk file, then starts the VM with the peers still off. The new
   slot fails three times, the old one starts, and the state opens with nothing typed.
@@ -759,11 +759,12 @@ All against swtpm, in VMs on disk files. None on a real TPM, a real FIDO2 key or
   undamaged `tpm-next:` opens its slot, is the control. Not run end to end: the 300 second wait
   and the restart it ends with (the trials are killed first), and the 300 second retry of a
   seal-again that began before its slot was good.
-- An unsigned update from a stick: no `tpm-next:`, and the trial wait leads back (as built:
-  the stick's slot is tried three times, the old slot starts, the disk reads `tpm` only). A
-  stick update cannot seal ahead at all: init takes it before the state is opened, when kithd
-  holds no key to seal, so the leg reads what is observable (no `tpm-next:` on the disk, the
-  stick's slot never opened by its TPM) and the signed leg is its control.
+- An unsigned update from a stick: no `tpm-next:`. As built: the machine's image holds release
+  keys and its state is not yet open when init reads the stick, so the stick is refused (a
+  handover in the closed state could have retired the image's keys); nothing is written, the
+  disk reads `tpm` only, and the machine goes on from its slot with the TPM opening its state.
+  A stick update never seals ahead: init reads it before the state is opened, when kithd holds
+  no key to seal with.
 - Every VM test ends by opening the disk with its recovery key.
 
 ## On hardware: the owner's checklist
