@@ -245,6 +245,12 @@ What bounds a peer is on the node that ends its tunnel, in the kernel's own tabl
 - Its address is its own: WireGuard drops a packet whose source is another's.
 - **A level narrowed, or a peer deleted, holds within 5 seconds**, a connection it has open
   included: no rule lets a reply through on the strength of the connection alone.
+- **A node cut off from the cluster serves no phone.** When it has not had a quorum acknowledge
+  it (as the leader), or it has not heard its leader and a majority of the nodes (as a follower),
+  for 10 seconds, its phones' peers come off the device until it hears again, so a phone deleted
+  on the rest of the cluster is cut there too. The levels stay in place; a node in a healthy
+  cluster is unaffected. What is left: the 10 seconds themselves, and a follower that reaches a
+  majority which cannot reach its leader stays current.
 - Past the node, a peer is that node: a host or a NetworkPolicy sees the node's address.
 - A peer holds 8 of the Service proxy's places and 2 of 16 API handshakes; keys kithd makes are
   rationed to 5 a minute.

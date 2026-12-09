@@ -158,11 +158,28 @@ each matching an exit pod's link or a tunnel's own address, so none meets a peer
 wakes at once on every store change (as `exits.rs`'s `run`, on the generation) and every 10 s
 besides, which only puts back what was undone by hand. Every
 packet, both ways, is checked against the level as it is now; connection state only tells a
-reply from a request, never lets one through alone. Flushed: the connections carrying the
+reply from a request, never lets one through alone.
+
+Flushed: the connections carrying the
 peer's mark (`0x6b79` and 16 bits of the peer), by `exit.rs`'s `forget` with the mark as an
 argument, which ends the masquerade's state too. A removed peer is first taken off the
 device (`RemoveMe`), then its rules, then the flush. kithd's Service proxy holds such a
 connection, passing nothing, until its idle time (an hour, `services.rs`, `IDLE`).
+
+**A node cut off from the cluster serves no device peers (T-1671).** A node's store is current
+while, as the leader, a quorum acknowledged it within 10 s; or, as a follower, it took an accepted
+append from the leader it follows (`Success` or a log `Conflict`, not an error or a higher term)
+within 10 s and a majority of the voters, itself counted, was heard within 10 s (`raft.rs`,
+`current`). A voter is heard when the members' ping (`members.rs`, every 2 s) or news of it
+relayed by another node is within that window. A single node is its own quorum. While the store
+is not current, `levels::wanted_now` asks for no peers and no internet rules; the levels and the
+table stay, so the peers go off the device and the default drop holds. So a peer removed on the
+other nodes is cut on a cut-off node within about 10 s of the cut, not held indefinitely; the
+5 seconds above hold while the store is current. What is left: the 10 s window itself (a cut-off
+node serves its peers until it passes); a voter counts as heard on its ping, not on its store
+being current; and asymmetric reachability, where a follower reaches a majority that cannot reach
+its leader, keeps the leader's appends and so stays current. A node that has voted for a new
+candidate reports no leader, so it is not current until that leader's append commits.
 
 **Peers are kept from the mesh** (no level chain accepts out by `kith0`; the node's mesh
 address is input, where only Service addresses are taken), **from each other** (none
@@ -304,7 +321,7 @@ is "anyone who reaches a node's port" (SECURITY.md).
 
 | Threat | What holds | What does not |
 |---|---|---|
-| A stolen unlocked phone | What its level reaches, no more; deleting the peer holds within 5 seconds, open connections too | Until deleted it is the peer: the app asks no unlock to turn on, and kith has no expiry |
+| A stolen unlocked phone | What its level reaches, no more; deleting the peer holds within 5 seconds, open connections too (within about 10 on a node cut off from its cluster, T-1671) | Until deleted it is the peer: the app asks no unlock to turn on, and kith has no expiry |
 | A guest screenshots or re-shares the QR | The copy reaches only the guest's level, and one delete ends both; two devices on one key take turns (the last handshake wins), which shows in the handshake age | kith cannot tell a copy from the phone; a photo in a cloud backup is a copy |
 | A peer sets another's address | WireGuard drops it (allowed addresses per key); the table jumps by source after that; a people source in by any other link is dropped in `pre` | Nothing known |
 | A peer floods | It reaches only its level; the Service proxy holds each peer to 8 of 4096 places by its own address (`services.rs`, `People`, built in slice E2b), and the API's handshakes have 16 slots for the people, 2 to a peer, apart from the mesh's 64 | No rate in the table: a peer can fill the uplink |
