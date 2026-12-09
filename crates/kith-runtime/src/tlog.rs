@@ -2,6 +2,10 @@
 //! root, and a C2SP signed-note checkpoint (tlog-checkpoint) read only when the named Ed25519
 //! key signed it. Together they say a leaf is in the log the key vouches for.
 
+// ponytail: nothing calls this yet; T-0669 slice 2 adds the rule field with the log's
+// checkpoint key and calls it from the Rekor v2 path in keyless.rs.
+#![cfg_attr(not(test), allow(dead_code))]
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::digest::{Context, SHA256};
@@ -84,16 +88,16 @@ pub(crate) fn checkpoint(note: &str, origin: &str, name: &str, key: &Hash) -> Op
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    pub(crate) fn leaves(n: usize) -> Vec<Vec<u8>> {
+    fn leaves(n: usize) -> Vec<Vec<u8>> {
         (0..n).map(|i| format!("leaf {i}").into_bytes()).collect()
     }
 
     /// The tree's root, RFC 9162 section 2.1.1: split at the largest power of two below n.
-    pub(crate) fn root(d: &[Vec<u8>]) -> Hash {
+    fn root(d: &[Vec<u8>]) -> Hash {
         match d.len() {
             0 => sha256(&[]),
             1 => leaf_hash(&d[0]),
@@ -105,7 +109,7 @@ pub(crate) mod tests {
     }
 
     /// The audit path of leaf `m`, RFC 9162 section 2.1.3.1.
-    pub(crate) fn path(m: usize, d: &[Vec<u8>]) -> Vec<Hash> {
+    fn path(m: usize, d: &[Vec<u8>]) -> Vec<Hash> {
         if d.len() <= 1 {
             return vec![];
         }
@@ -173,7 +177,7 @@ pub(crate) mod tests {
         format!("{text}\n\n{who} {}\n", STANDARD.encode(body))
     }
 
-    pub(crate) fn note(seed: u8, name: &str, text: &str) -> (String, Hash) {
+    fn note(seed: u8, name: &str, text: &str) -> (String, Hash) {
         let pair = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
         let key: Hash = pair.public_key().as_ref().try_into().unwrap();
         let id = sha256(&[name.as_bytes(), b"\n\x01", &key]);

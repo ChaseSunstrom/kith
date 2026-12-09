@@ -1791,39 +1791,6 @@ fn an_identity_may_name_its_timestamp_authority() {
     }
 }
 
-/// An identity's optional `tlog` (the transparency log's Ed25519 key, its origin and its name):
-/// read when given, its key shape-checked, and left out of what is stored when it is not.
-#[test]
-fn an_identity_may_name_a_transparency_log() {
-    let cluster = |tlog: &str| {
-        let text = format!(
-            "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec:\n  images:\n  - prefix: ghcr.io\n    signedBy:\n    - issuer: https://issuer.example\n      subject: someone@example.test\n      authority: [\"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\\n\"]\n      log: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE{}==\n{tlog}",
-            "A".repeat(86)
-        );
-        Resource::from_source(&text)
-            .and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>())
-            .map_err(|e| e.msg)
-    };
-    let stored = |docs: Vec<Resource>| serde_json::to_string(&docs[0]).unwrap();
-    assert!(!stored(cluster("").unwrap()).contains("tlog"));
-    let ed25519 = format!("MCowBQYDK2VwAyEA{}", "A".repeat(44));
-    let given = cluster(&format!(
-        "      tlog: {{ key: {ed25519}, origin: rekor.example/v2, name: rekor.example }}\n"
-    ))
-    .unwrap();
-    assert!(stored(given).contains("\"tlog\":{\"key\":\"MCowBQYDK2VwAyEA"));
-    for tlog in [
-        format!(
-            "{{ key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE{}==, origin: rekor.example/v2, name: rekor.example }}",
-            "A".repeat(86)
-        ),
-        format!("{{ key: {ed25519}, origin: \"\", name: rekor.example }}"),
-    ] {
-        let said = cluster(&format!("      tlog: {tlog}\n")).err().unwrap_or_default();
-        assert!(said.contains("tlog") && said.contains("Ed25519"), "{tlog}: {said}");
-    }
-}
-
 /// The Cluster's rules for whose signatures images are taken by: a prefix that is a registry
 /// or a registry and a path, keys of the shape a template's are, and no more than 32 rules.
 #[test]
