@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, oneshot};
 
@@ -47,33 +47,6 @@ const TFTP_TRANSFERS: usize = 8;
 /// The port this node serves other nodes on: where a machine installed from here joins.
 pub static PORT: OnceLock<u16> = OnceLock::new();
 
-/// When netboot is off again. Both clocks are kept, and it is off once either has come. The
-/// monotonic clock stops a wall clock stepped back from extending it; the wall clock keeps a suspend
-/// counting toward it, since the monotonic clock stops during a suspend. A wall clock stepped
-/// forward ends it early.
-#[derive(Clone, Copy, PartialEq)]
-struct Deadline {
-    wall: SystemTime,
-    mono: Instant,
-}
-
-impl Deadline {
-    fn after(span: Duration) -> Self {
-        Deadline {
-            wall: SystemTime::now() + span,
-            mono: Instant::now() + span,
-        }
-    }
-
-    /// The time left by the clock that has less of it; none once it has come.
-    fn left(self) -> Option<Duration> {
-        let wall = self.wall.duration_since(SystemTime::now()).unwrap_or_default();
-        let mono = self.mono.saturating_duration_since(Instant::now());
-        let left = wall.min(mono);
-        (!left.is_zero()).then_some(left)
-    }
-}
-
 struct Active {
     image: Arc<Vec<u8>>,
     /// Where in `image` the answers go.
@@ -87,8 +60,8 @@ struct Active {
     /// with it too. (Not for a node on the Cluster's switch: the machines follow the Cluster.)
     mesh: bool,
     machines: BTreeMap<Mac, Machine>,
-    /// When it is off again (`Deadline`).
-    until: Deadline,
+    /// When it is off again: wall-clock time, so that a suspend counts toward the hour.
+    until: SystemTime,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -987,9 +960,25 @@ pub async fn on(
     for (socket, address) in pxe {
         tasks.push(tokio::spawn(dhcp(socket, Some(address))));
     }
-    let until = Deadline::after(Duration::from_secs(minutes * 60));
-    // (Not in `tasks`: it ends its own netboot, and would wait for itself.)
-    tokio::spawn(watch(until, minutes));
+    let until = SystemTime::now() + Duration::from_secs(minutes * 60);
+    // (Not in `tasks`: it ends its own netboot, and would wait for itself.) It watches the wall clock,
+    // which runs on through a suspend, and goes once this netboot is not the one on.
+    tokio::spawn(async move {
+        while let Some(left) = left(until) {
+            if !is_on(until) {
+                return;
+            }
+            tokio::time::sleep(left.min(Duration::from_secs(5))).await;
+        }
+        // (Its own netboot only: one turned on since is not this timer's to end. Its tasks are waited
+        // for, as off() waits: their sockets are closed when it returns.)
+        if let Some(tasks) = expire(until) {
+            for task in tasks {
+                let _ = task.await;
+            }
+            eprintln!("kithd: netboot: off again, {minutes} minutes after it was turned on");
+        }
+    });
     *active() = Some(Active {
         image: Arc::new(image),
         at,
@@ -1024,7 +1013,7 @@ pub async fn off_and_wait() {
 
 /// The timer's end: turns netboot off if the one it was set for (`until`) is still the one on, and
 /// only then. Gives the tasks to wait for, or none if that one is not on.
-fn expire(until: Deadline) -> Option<Vec<tokio::task::JoinHandle<()>>> {
+fn expire(until: SystemTime) -> Option<Vec<tokio::task::JoinHandle<()>>> {
     let mut guard = active();
     if guard.as_ref()?.until != until {
         return None;
@@ -1032,28 +1021,17 @@ fn expire(until: Deadline) -> Option<Vec<tokio::task::JoinHandle<()>>> {
     guard.take().map(Active::stop)
 }
 
-/// The timer for one netboot: sleeps until either clock (`Deadline`) has come, and ends it then. It
-/// goes early once this netboot is not the one on. Its own netboot only: one turned on since is not
-/// this timer's to end. Its tasks are waited for, as off() waits: their sockets are closed when it
-/// returns.
-async fn watch(until: Deadline, minutes: u64) {
-    while let Some(left) = until.left() {
-        if !is_on(until) {
-            return;
-        }
-        tokio::time::sleep(left.min(Duration::from_secs(5))).await;
-    }
-    if let Some(tasks) = expire(until) {
-        for task in tasks {
-            let _ = task.await;
-        }
-        eprintln!("kithd: netboot: off again, its {minutes}-minute time is up by one of its clocks");
-    }
+/// Whether netboot is on, and is the one that `until` was set for.
+fn is_on(until: SystemTime) -> bool {
+    active().as_ref().is_some_and(|active| active.until == until)
 }
 
-/// Whether netboot is on, and is the one that `until` was set for.
-fn is_on(until: Deadline) -> bool {
-    active().as_ref().is_some_and(|active| active.until == until)
+/// The time left until `until`, if it has not come.
+fn left(until: SystemTime) -> Option<Duration> {
+    until
+        .duration_since(SystemTime::now())
+        .ok()
+        .filter(|left| !left.is_zero())
 }
 
 /// Whether it is on, for how long, and which machines have had the file.
@@ -1062,7 +1040,7 @@ pub fn status() -> serde_json::Value {
         None => serde_json::json!({ "on": false }),
         Some(active) => serde_json::json!({
             "on": true,
-            "secondsLeft": active.until.left().unwrap_or_default().as_secs(),
+            "secondsLeft": left(active.until).unwrap_or_default().as_secs(),
             "disk": active.disk,
             "encrypt": active.encrypt,
             "machines": active.machines.iter().map(|(mac, machine)| serde_json::json!({
@@ -1366,7 +1344,7 @@ mod tests {
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
-            until: Deadline::after(Duration::from_secs(60)),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![],
         });
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1462,7 +1440,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(true))]),
-            until: Deadline::after(Duration::from_secs(60)),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![serving],
         });
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1591,7 +1569,7 @@ mod tests {
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
-            until: Deadline::after(Duration::from_secs(60)),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
 
@@ -1702,7 +1680,7 @@ mod tests {
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
             machines: machines.into_iter().collect(),
-            until: Deadline::after(Duration::from_secs(60)),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
         server
@@ -1894,7 +1872,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: Deadline::after(Duration::from_secs(60)),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
         assert!(tokio::net::TcpStream::connect(server).await.is_ok());
@@ -1936,7 +1914,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::new(),
-            until: Deadline::after(Duration::from_secs(60)),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![holder],
         });
         off_and_wait().await;
@@ -1945,68 +1923,6 @@ mod tests {
             "the answer went out before the task let go"
         );
         assert_eq!(status()["on"], false);
-    }
-
-    /// Each clock ends netboot on its own: a wall clock stepped back an hour does not keep it on past
-    /// its monotonic minutes, and a monotonic clock that runs ahead of a stopped wall clock is off
-    /// once the wall clock has come.
-    #[test]
-    fn deadline_is_off_once_either_clock_has_come() {
-        let wall_far = SystemTime::now() + Duration::from_secs(3600);
-        let behind = Deadline {
-            wall: wall_far,
-            mono: Instant::now() + Duration::from_secs(60),
-        };
-        let left = behind.left().unwrap();
-        assert!(
-            left <= Duration::from_secs(60) && left > Duration::from_secs(50),
-            "{left:?}"
-        );
-        let mono_out = Deadline {
-            wall: wall_far,
-            mono: Instant::now(),
-        };
-        assert!(mono_out.left().is_none());
-        let wall_out = Deadline {
-            wall: SystemTime::now(),
-            mono: Instant::now() + Duration::from_secs(3600),
-        };
-        assert!(wall_out.left().is_none());
-    }
-
-    /// The timer's end, driven: with the monotonic minutes run out and the wall clock stepped back an
-    /// hour, the watch turns netboot off; and with the wall clock come and the monotonic one behind,
-    /// it does the same.
-    #[tokio::test]
-    async fn timer_turns_netboot_off_when_either_clock_has_come() {
-        let _serial = SERIAL.lock().await;
-        let deadlines = [
-            Deadline {
-                wall: SystemTime::now() + Duration::from_secs(3600),
-                mono: Instant::now(),
-            },
-            Deadline {
-                wall: SystemTime::now(),
-                mono: Instant::now() + Duration::from_secs(3600),
-            },
-        ];
-        for until in deadlines {
-            *active() = Some(Active {
-                image: Arc::new(vec![0; 64]),
-                at: 0,
-                disk: "only".into(),
-                encrypt: false,
-                releases: Default::default(),
-                mesh: false,
-                machines: BTreeMap::new(),
-                until,
-                tasks: vec![],
-            });
-            tokio::time::timeout(Duration::from_secs(10), watch(until, 60))
-                .await
-                .expect("the watch did not end netboot");
-            assert_eq!(status()["on"], false);
-        }
     }
 
     /// Netboot is on for an hour at most, and says how much of that is left: what is out of
@@ -2032,11 +1948,11 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::new(),
-            until: Deadline::after(Duration::from_secs(MINUTES * 30)),
+            until: SystemTime::now() + Duration::from_secs(MINUTES * 30),
             tasks: vec![],
         });
         assert!((1790..=1800).contains(&status()["secondsLeft"].as_u64().unwrap()));
-        active().as_mut().unwrap().until = Deadline::after(Duration::ZERO);
+        active().as_mut().unwrap().until = SystemTime::now();
         assert_eq!(status()["secondsLeft"], 0);
         assert!(off().is_empty());
         assert_eq!(status()["on"], false);
@@ -2060,7 +1976,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: Deadline::after(Duration::from_secs(MINUTES * 30)),
+            until: SystemTime::now() + Duration::from_secs(MINUTES * 30),
             tasks: vec![],
         });
         assert!(
@@ -2107,7 +2023,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: Deadline::after(Duration::from_secs(60)),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![],
         });
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2156,7 +2072,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::from([(CARD, machine(false))]),
-            until: Deadline::after(Duration::from_secs(60)),
+            until: SystemTime::now() + Duration::from_secs(60),
             tasks: vec![],
         });
         let slots = Arc::new(Semaphore::new(0));
@@ -2210,7 +2126,7 @@ mod tests {
     #[tokio::test]
     async fn netboot_the_timer_ends_only_its_own_netboot() {
         let _serial = SERIAL.lock().await;
-        let until = Deadline::after(Duration::from_secs(60));
+        let until = SystemTime::now() + Duration::from_secs(60);
         *active() = Some(Active {
             image: Arc::new(Vec::new()),
             at: 0,
@@ -2222,7 +2138,7 @@ mod tests {
             until,
             tasks: vec![],
         });
-        assert!(expire(Deadline::after(Duration::from_secs(61))).is_none());
+        assert!(expire(until + Duration::from_secs(1)).is_none());
         assert_eq!(status()["on"], true);
         assert!(expire(until).is_some());
         assert_eq!(status()["on"], false);
