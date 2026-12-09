@@ -361,6 +361,15 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> (V
 
 fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
     let (nodes, _, made) = decide(store, seen, grace, None);
+    // Ready: heard from, has said what it has, and not lost past the grace. A replica keeps its
+    // node only while that node is Ready and not cordoned (a drain or an update cordon).
+    let ready = |name: &str| nodes.iter().any(|node| node.name == name && node.lost_for.is_none());
+    let pinnable = |name: &str| {
+        ready(name)
+            && store
+                .get(&format!("Node/{name}"))
+                .is_some_and(|node| !crate::vm_migrate::cordoned(&node.spec))
+    };
     let guarded = guarded(store);
     let of = |key: &str, by_id: &BTreeMap<String, String>| {
         let mine = by_id.iter().filter_map(|(id, value)| {
@@ -389,9 +398,11 @@ fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
             }
         } else if wants(resource).is_some() {
             // A replica with a migration record stays on its node until the switch, which moves it.
-            let (bound, open) = crate::vm_migrate::switch(status, of(&key, &made.bind));
-            // (A record whose spec changed, whose VM can no longer move, or that ran past its cap fails here.)
-            let open = crate::vm_migrate::recheck(store, &key, &resource.spec, open, crate::vm_migrate::now_secs());
+            let replicas = resource.spec["replicas"].as_u64().unwrap_or(1);
+            let (bound, open) = crate::vm_migrate::switch(status, of(&key, &made.bind), replicas, &pinnable);
+            // (A record whose spec changed, whose VM can no longer move, whose `to` is not Ready, or that ran past its cap fails here.)
+            let open =
+                crate::vm_migrate::recheck(store, &key, &resource.spec, open, &ready, crate::vm_migrate::now_secs());
             want.push(("nodes", bound));
             want.push(("unschedulable", of(&key, &made.unschedulable)));
             // Something to show when no node says anything (none yet, or none any more).
@@ -1968,6 +1979,90 @@ spec:
         kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
         let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
         assert_eq!(status["nodes"], json!({ "0": "b", "1": "a" }), "{status}");
+        assert_eq!(status["migrations"], json!({}), "{status}");
+    }
+
+    /// CLUSTER with the VM Workload `web` (two replicas) in place of the exec one, and node a's spec `a`.
+    fn vm_web(a: &str) -> Store {
+        let cluster = CLUSTER.replace(
+            "metadata: { name: a }\nspec: {}",
+            &format!("metadata: {{ name: a }}\nspec: {a}"),
+        );
+        let vm = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: web }
+spec:
+  replicas: 2
+  template:
+    vms: [{ name: machine, memory: 1Gi, disks: [{ path: /srv/os.img, readOnly: true }] }]
+";
+        let mut store = Store::default();
+        for resource in Resource::from_source(&format!("{cluster}---{vm}")).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        store
+    }
+
+    /// `web`'s replicas 0 and 1 on a, with `record` as replica `replica`'s migration record (its spec as the store has it).
+    fn migrating(store: &mut Store, replica: &str, mut record: Value) {
+        record["spec"] = store.get("Workload/default/web").unwrap().spec.clone();
+        let migrations = json!({ replica: record });
+        store
+            .set_status(
+                "Workload/default/web",
+                Some(json!({ "nodes": { "0": "a", "1": "a" }, "migrations": migrations })),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn migrate_switch_does_not_pin_a_replica_whose_source_is_not_ready() {
+        let mut store = vm_web("{}");
+        migrating(
+            &mut store,
+            "0",
+            json!({ "to": "b", "phase": "streaming", "at": crate::vm_migrate::now_secs() }),
+        );
+        // a has been lost past the grace: it is not Ready, so its replica is not kept on it.
+        let there = |node: &str| match node {
+            "a" => (Some((1.0, 8e9)), Some(Duration::from_secs(301))),
+            _ => (Some((4.0, 8e9)), None),
+        };
+        let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+        kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+        let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
+        assert_ne!(status["nodes"]["0"], json!("a"), "{status}");
+    }
+
+    #[test]
+    fn migrate_switch_does_not_pin_a_replica_whose_source_is_draining() {
+        let drain = kith_sched::DRAIN;
+        let mut store = vm_web(&format!("{{ taints: [{{ key: {drain}, effect: noExecute }}] }}"));
+        migrating(
+            &mut store,
+            "0",
+            json!({ "to": "b", "phase": "streaming", "at": crate::vm_migrate::now_secs() }),
+        );
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+        kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+        let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
+        assert_ne!(status["nodes"]["0"], json!("a"), "{status}");
+    }
+
+    #[test]
+    fn migrate_switch_drops_a_record_for_a_replica_the_spec_no_longer_has() {
+        let mut store = vm_web("{}");
+        migrating(
+            &mut store,
+            "2",
+            json!({ "to": "b", "phase": "streaming", "at": crate::vm_migrate::now_secs() }),
+        );
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+        kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+        let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
         assert_eq!(status["migrations"], json!({}), "{status}");
     }
 }

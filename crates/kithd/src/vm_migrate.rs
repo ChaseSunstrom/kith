@@ -624,10 +624,17 @@ pub(crate) fn refusal(
     placement(store, key, replica, to, Some(ready))
 }
 
+/// Whether a Node's spec cordons it: `unschedulable`, or the drain's or an OS update's cordon record.
+pub(crate) fn cordoned(spec: &Value) -> bool {
+    spec["unschedulable"] == true
+        || crate::sched::has_record(spec, kith_sched::DRAIN)
+        || crate::sched::has_record(spec, crate::sched::UPDATE_CORDON)
+}
+
 /// Whether replica `replica` of the Workload at `key` sits where a migration to node `to` can start: a QEMU VM
 /// that is running, with no passed-through device and no writable or replicated disk, and a `to` that is another
-/// node, not cordoned or tainted, and Ready when `ready` is given (`recheck` leaves that out: a node that
-/// flickers NotReady does not fail a stream).
+/// node, not cordoned or tainted, and Ready when `ready` is given (the scheduler's view: a node that flickers
+/// for less than the grace is still Ready, so a stream is not failed by a flicker).
 fn placement(
     store: &kith_api::store::Store,
     key: &str,
@@ -652,8 +659,7 @@ fn placement(
     let Some(node) = store.get(&format!("Node/{to}")) else {
         return refuse(format!("node {to} is not known"));
     };
-    let cordon = |key: &str| crate::sched::has_record(&node.spec, key);
-    if node.spec["unschedulable"] == true || cordon(kith_sched::DRAIN) || cordon(crate::sched::UPDATE_CORDON) {
+    if cordoned(&node.spec) {
         return refuse(format!("node {to} is cordoned"));
     }
     if node.spec["taints"].as_array().is_some_and(|taints| !taints.is_empty()) {
@@ -693,21 +699,31 @@ fn placement(
 }
 
 /// The placement of a Workload's replicas once its records are taken into account: a replica with a
-/// record stays on the node its status names, and one whose record is `completed` moves to the
-/// record's node. Returns the nodes and the records still open (what `RECORDS` then holds).
-pub(crate) fn switch(status: &Value, mut bound: Value) -> (Value, Value) {
+/// record stays on the node its status names while `pinnable` says that node may keep it (Ready and not
+/// cordoned), and one whose record is `completed` moves to the record's node. A record for a replica the
+/// spec no longer has (at or past `replicas`) is dropped. Returns the nodes and the records still open
+/// (what `RECORDS` then holds).
+pub(crate) fn switch(
+    status: &Value,
+    mut bound: Value,
+    replicas: u64,
+    pinnable: &dyn Fn(&str) -> bool,
+) -> (Value, Value) {
     let Some(records) = status[RECORDS].as_object() else {
         return (bound, Value::Object(serde_json::Map::new()));
     };
     let mut open = serde_json::Map::new();
     for (replica, record) in records {
+        if !replica.parse::<u64>().is_ok_and(|number| number < replicas) {
+            continue;
+        }
         if record["phase"] == "completed" {
             if let Some(to) = record["to"].as_str() {
                 bound[replica] = to.into();
             }
         } else {
             open.insert(replica.clone(), record.clone());
-            if let Some(now) = status["nodes"][replica].as_str() {
+            if let Some(now) = status["nodes"][replica].as_str().filter(|now| pinnable(now)) {
                 bound[replica] = now.into();
             }
         }
@@ -716,9 +732,17 @@ pub(crate) fn switch(status: &Value, mut bound: Value) -> (Value, Value) {
 }
 
 /// The open records of the Workload at `key`, checked again (the scheduler runs this every pass): a record fails,
-/// with its reason, when the Workload's spec changed since the ask, when its replica can no longer move
-/// (`placement`), or when it ran past the cap. A failed record stays, with its reason, until a new ask replaces it.
-pub(crate) fn recheck(store: &kith_api::store::Store, key: &str, spec: &Value, open: Value, now: u64) -> Value {
+/// with its reason, when the Workload's spec changed since the ask, when its replica can no longer move, when
+/// its `to` node is not Ready (`ready`: lost past the grace, or not known), or when it ran past the cap. A failed
+/// record stays, with its reason, until a new ask replaces it.
+pub(crate) fn recheck(
+    store: &kith_api::store::Store,
+    key: &str,
+    spec: &Value,
+    open: Value,
+    ready: &dyn Fn(&str) -> bool,
+    now: u64,
+) -> Value {
     let mut records = match open {
         Value::Object(records) => records,
         other => return other,
@@ -733,7 +757,7 @@ pub(crate) fn recheck(store: &kith_api::store::Store, key: &str, spec: &Value, o
         let to = record["to"].as_str().unwrap_or_default().to_string();
         let why = if record["spec"] != *spec {
             "the Workload's spec changed".to_string()
-        } else if let Err(e) = placement(store, key, number, &to, None) {
+        } else if let Err(e) = placement(store, key, number, &to, Some(ready)) {
             e.to_string()
         } else if record["at"]
             .as_u64()
@@ -1669,7 +1693,7 @@ spec:
         let store = store(NODES, VM);
         let spec = store.get("Workload/default/vm").unwrap().spec.clone();
         let open = json!({ "0": { "to": "b", "phase": "asked", "at": 1, "spec": {} } });
-        let open = recheck(&store, "Workload/default/vm", &spec, open, 1);
+        let open = recheck(&store, "Workload/default/vm", &spec, open, &|_| true, 1);
         assert_eq!(open["0"]["phase"], "failed", "{open}");
         assert!(open["0"]["reason"].as_str().unwrap().contains("spec changed"), "{open}");
     }
@@ -1679,7 +1703,7 @@ spec:
         let store = store(NODES, &VM.replace("readOnly: true", "readOnly: false"));
         let spec = store.get("Workload/default/vm").unwrap().spec.clone();
         let open = json!({ "0": { "to": "b", "phase": "streaming", "at": 1, "spec": spec } });
-        let open = recheck(&store, "Workload/default/vm", &spec, open, 1);
+        let open = recheck(&store, "Workload/default/vm", &spec, open, &|_| true, 1);
         assert!(
             open["0"]["reason"].as_str().unwrap().contains("writable local disk"),
             "{open}"
@@ -1692,9 +1716,28 @@ spec:
         let spec = store.get("Workload/default/vm").unwrap().spec.clone();
         let cap = super::Pace::LIVE.cap.as_secs();
         let record = |at: u64| json!({ "0": { "to": "b", "phase": "asked", "at": at, "spec": spec } });
-        let late = recheck(&store, "Workload/default/vm", &spec, record(0), cap + 1);
+        let late = recheck(&store, "Workload/default/vm", &spec, record(0), &|_| true, cap + 1);
         assert_eq!(late["0"]["phase"], "failed", "{late}");
-        let young = recheck(&store, "Workload/default/vm", &spec, record(0), cap);
+        let young = recheck(&store, "Workload/default/vm", &spec, record(0), &|_| true, cap);
         assert_eq!(young["0"]["phase"], "asked", "{young}");
+    }
+
+    #[test]
+    fn migrate_refused_a_record_whose_to_is_not_ready_or_gone_fails() {
+        let store = store(NODES, VM);
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let record = |to: &str| json!({ "0": { "to": to, "phase": "streaming", "at": 1, "spec": spec } });
+        let lost = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            record("b"),
+            &|node| node != "b",
+            1,
+        );
+        assert_eq!(lost["0"]["phase"], "failed", "{lost}");
+        assert!(lost["0"]["reason"].as_str().unwrap().contains("not Ready"), "{lost}");
+        let gone = recheck(&store, "Workload/default/vm", &spec, record("c"), &|_| true, 1);
+        assert!(gone["0"]["reason"].as_str().unwrap().contains("not known"), "{gone}");
     }
 }
