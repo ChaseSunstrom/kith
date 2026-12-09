@@ -869,15 +869,14 @@ async fn members_only(
             let mut answer = next.run(request).await;
             if raft {
                 // (The store is locked only on trial: off it the answer is this build's format.)
-                let trial = crate::os::on_trial();
-                let current = if trial {
-                    kith_store::format_of(&shared.store.lock().expect("nothing panics holding the store").store)
-                } else {
-                    kith_store::FORMAT
+                let store = || {
+                    let state = shared.store.lock().expect("nothing panics holding the store");
+                    kith_store::format_of(&state.store)
                 };
+                let trial = crate::os::on_trial();
                 answer
                     .headers_mut()
-                    .insert(crate::raft::READS, crate::raft::reads(current, trial).into());
+                    .insert(crate::raft::READS, crate::raft::reads(store, trial).into());
             }
             return answer;
         }
@@ -2526,6 +2525,44 @@ pub(crate) mod pinned_peer {
         assert!(said["error"].as_str().unwrap().contains("signed entry"), "{said}");
         let said = send(kith_store::Command::Mark).await.ok().expect("a leader appends");
         assert_eq!(said["applied"], true, "{said}");
+    }
+
+    /// A Raft answer to a member on trial carries the store's format it reads, as READS; off trial
+    /// it carries this build's (the store's no-lock path is in raft's reads_header test).
+    #[tokio::test]
+    async fn reads_header_on_trial_over_the_wire() {
+        let ca = pki::Ca::create().unwrap();
+        let (alpha, d) = (node(&ca, "alpha"), node(&ca, "d"));
+        let print_d = pki::print_of(&d.cert).unwrap();
+        let nodes = [
+            at("alpha", "127.0.0.1:1", None),
+            at("d", "127.0.0.1:1", Some(print_d.clone())),
+        ];
+        let shared = shared_with("reads-header-wire", alpha.clone(), &nodes).await;
+        let format = kith_store::format_of(&shared.store.lock().unwrap().store);
+        let address = serving(shared, &alpha).await;
+        let url = format!("https://{address}/v1/raft/vote");
+        let client = client_for(&d.ca, Some(pki::Live::new(&d).unwrap()), None).unwrap();
+        let read_header = || async {
+            let answer = client.post(&url).json(&serde_json::json!({})).send().await.unwrap();
+            answer
+                .headers()
+                .get(crate::raft::READS)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        let held = crate::os::test_slot::hold();
+        held.set(true, false);
+        assert_eq!(
+            read_header().await,
+            Some(format.to_string()),
+            "on trial: the store's format"
+        );
+        held.set(true, true);
+        assert_eq!(
+            read_header().await,
+            Some(kith_store::FORMAT.to_string()),
+            "good: this build's"
+        );
     }
 
     /// `/v1/raft/stands` says yes, no or not yet of a name and key, to a node of this cluster only.
