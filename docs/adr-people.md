@@ -160,20 +160,26 @@ besides, which only puts back what was undone by hand. Every
 packet, both ways, is checked against the level as it is now; connection state only tells a
 reply from a request, never lets one through alone.
 
-**A node cut off from the cluster serves no device peers (T-1671).** Its store is current while,
-as the leader, a quorum acknowledged it within 10 s, or, as a follower, it took an append from
-its leader within 10 s (`raft.rs`, `current`); a single node is its own quorum. While the store is
-not current, `levels::wanted_now` asks for no peers and no internet rules, and the levels and the
-table stay, so the peers go off the device and the default drop holds. A peer removed on the other
-nodes is therefore cut on a cut-off node within about 10 s of the cut, not held indefinitely. The
-5 seconds above are what holds while the store is current. The check is on the node's own
-contact with its leader; a leader that cannot reach a quorum keeps no ack, and a follower's
-contact is an append from whoever it takes as leader, so a partial partition that leaves one
-follower reaching a stale leader is not caught (the residual, below). Flushed: the connections carrying the
+Flushed: the connections carrying the
 peer's mark (`0x6b79` and 16 bits of the peer), by `exit.rs`'s `forget` with the mark as an
 argument, which ends the masquerade's state too. A removed peer is first taken off the
 device (`RemoveMe`), then its rules, then the flush. kithd's Service proxy holds such a
 connection, passing nothing, until its idle time (an hour, `services.rs`, `IDLE`).
+
+**A node cut off from the cluster serves no device peers (T-1671).** A node's store is current
+while, as the leader, a quorum acknowledged it within 10 s; or, as a follower, it took an accepted
+append from the leader it follows (`Success` or a log `Conflict`, not an error or a higher term)
+within 10 s and a majority of the voters, itself counted, was heard within 10 s (`raft.rs`,
+`current`). A voter is heard when the members' ping (`members.rs`, every 2 s) or news of it
+relayed by another node is within that window. A single node is its own quorum. While the store
+is not current, `levels::wanted_now` asks for no peers and no internet rules; the levels and the
+table stay, so the peers go off the device and the default drop holds. So a peer removed on the
+other nodes is cut on a cut-off node within about 10 s of the cut, not held indefinitely; the
+5 seconds above hold while the store is current. What is left: the 10 s window itself (a cut-off
+node serves its peers until it passes); a voter counts as heard on its ping, not on its store
+being current; and asymmetric reachability, where a follower reaches a majority that cannot reach
+its leader, keeps the leader's appends and so stays current. A node that has voted for a new
+candidate reports no leader, so it is not current until that leader's append commits.
 
 **Peers are kept from the mesh** (no level chain accepts out by `kith0`; the node's mesh
 address is input, where only Service addresses are taken), **from each other** (none
