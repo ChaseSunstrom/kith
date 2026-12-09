@@ -434,7 +434,7 @@ fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
         // A Job that is over keeps the node that ran it.
         let mut want = Vec::new();
         if resource.kind == "NodeWorkload" {
-            if let Some(bound) = every_node(resource, &nodes, grace, control_only(&guarded, resource)) {
+            if let Some(bound) = every_node(resource, nodes, grace, control_only(&guarded, resource)) {
                 want.push(("replicas", Value::from(bound.len())));
                 want.push(("nodes", Value::Object(bound)));
             }
