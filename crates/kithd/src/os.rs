@@ -315,22 +315,25 @@ pub fn on_trial() -> bool {
     ON_SLOT.load(std::sync::atomic::Ordering::Relaxed) && !GOOD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// [`settle`] with the ESP mounted, tried again every `every` for as long as the ESP cannot be
-/// (a failed mount leaves the slot on trial, so a leader never moves the store's format). What
-/// each try says is printed; one that reads the ESP is the last. A failure is said when it is new
-/// (the first, or another reason than the last), not at every try.
+/// [`settle`] with the ESP mounted, tried again every `every` until the slot is good (GOOD): an
+/// ESP that does not mount, or one where the boot file could not be renamed, leaves the slot on
+/// trial, so a leader never moves the store's format. What a try says is printed when it differs
+/// from the last try's, not at every try.
 // ponytail: retries forever, at a fixed pace.
 pub fn settle_until_good(every: std::time::Duration, mut attempt: impl FnMut() -> Result<Vec<String>, String>) {
     let mut last = None;
     loop {
-        match attempt() {
-            Ok(said) => return said.iter().for_each(|line| eprintln!("kithd: init: {line}")),
-            Err(e) if last.as_ref() != Some(&e) => {
-                eprintln!("kithd: init: the slot is not marked good yet, trying again every {every:?}: {e}");
-                last = Some(e);
+        let got = attempt();
+        if last.as_ref() != Some(&got) {
+            match &got {
+                Ok(said) => said.iter().for_each(|line| eprintln!("kithd: init: {line}")),
+                Err(e) => eprintln!("kithd: init: the slot is not marked good yet, trying again every {every:?}: {e}"),
             }
-            Err(_) => {}
         }
+        if got.is_ok() && GOOD.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        last = Some(got);
         std::thread::sleep(every);
     }
 }
@@ -1106,6 +1109,20 @@ mod tests {
         });
         assert_eq!(tries, 3);
         assert!(good('b', &places.esp) && GOOD.load(std::sync::atomic::Ordering::Relaxed));
+        // An ESP that mounts but where the boot file is not renamed (here: none to rename yet) is
+        // no good slot either: tried again until it is.
+        held.set(true, false);
+        let renamed = self::places("settle-rename");
+        let mut tries = 0;
+        settle_until_good(std::time::Duration::ZERO, || {
+            tries += 1;
+            if tries == 2 {
+                std::fs::write(renamed.esp.join("kith-2-b+2-1.efi"), "b").unwrap();
+            }
+            Ok(settle('b', &renamed.esp))
+        });
+        assert_eq!(tries, 2);
+        assert!(good('b', &renamed.esp) && GOOD.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
