@@ -646,7 +646,9 @@ done as root.
 
 These are how kith is today. Each is a decision or a gap that is known; plan around it.
 
-- **Netboot (`PUT /v1/netboot`) is on for an hour at most, for a named machine's file.** Each
+- **Netboot (`PUT /v1/netboot`) is on for an hour at most, for a named machine's file.** It is
+  off once either the monotonic clock or the wall clock says so, so a wall clock stepped back
+  does not keep it on (a suspend still counts toward the hour). Each
   file is named with a random per-machine secret, so the MAC alone does not fetch it (HTTP and
   TFTP alike), and one peer's TFTP request does not end another's transfer; HTTP holds at most
   sixteen connections in all, two per named machine and two per address before naming, and TFTP
