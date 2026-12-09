@@ -698,7 +698,9 @@ machine that has the installer is not answered again and goes on to its disk. **
 that disk is lost**, and nobody is asked at the machine: name only cards of machines you mean to
 erase. `--disk only` (the default) installs on a machine's one disk and refuses a machine with
 several; `--disk nvme0n1` names it. Netboot turns itself off after `--minutes` (30; at most 60),
-when the node restarts, or with `--off`.
+when the node restarts, or with `--off`. It ends by whichever clock runs out first, the wall clock or
+the monotonic one: a wall clock stepped back does not extend it, a wall clock stepped forward ends it
+early, and a suspend still counts toward it.
 
 The machine is installed with this node's release keys (as the node holds them when netboot is
 turned on) and `--lan-releases`, if the node has them: it takes kith OS releases from the same

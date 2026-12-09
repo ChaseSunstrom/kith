@@ -109,7 +109,7 @@ volume_json() {
 }
 
 # --vm: what the VM tests need that the image lacks; apt puts it into a copy of the image's root.
-pkgs='qemu-system-x86 qemu-utils ovmf socat openssl curl python3 cpio zstd xz-utils flex bison bc libelf-dev libssl-dev mtools dosfstools fdisk e2fsprogs squashfs-tools cryptsetup-bin systemd-repart systemd-boot-efi musl-tools swtpm bubblewrap kmod xxd iproute2 wireguard-tools'
+pkgs='qemu-system-x86 qemu-utils ovmf socat openssl curl python3 cpio zstd xz-utils flex bison bc libelf-dev libssl-dev mtools dosfstools fdisk e2fsprogs squashfs-tools cryptsetup-bin systemd-repart systemd-boot-efi musl-tools swtpm bubblewrap kmod xxd iproute2 wireguard-tools xorriso'
 
 # What a node runs for one VM test, as its Job's command (ci/remote/vm-job.sh says what it takes).
 here=$(dirname "$0")
@@ -349,13 +349,18 @@ case "${1-}" in
     ;;
 esac
 [ "${1-}" != --fan ] || shift
+# The COMMIT is optional: a first word that is an option (cargo's, as in `-p kithd --bin kithd netboot`)
+# means HEAD and the words are cargo's ARGS. Without KITH_REMOTE the COMMIT is dropped, not run.
+commit=HEAD
+case "${1-}" in
+'') [ $# -eq 0 ] || shift ;;
+--tree) shift; [ -z "${KITH_REMOTE-}" ] || commit=$(tree_commit) ;;
+-*) ;;
+*) commit=$1; shift ;;
+esac
 if [ -z "${KITH_REMOTE-}" ]; then
-    [ $# -lt 1 ] || shift
     echo "remote.sh: KITH_REMOTE is not set: cargo test here, on the working tree" >&2
     [ $# -gt 0 ] || set -- --workspace
     exec cargo test "$@"
 fi
-commit=${1:-HEAD}
-[ $# -lt 1 ] || shift
-[ "$commit" != --tree ] || commit=$(tree_commit)
 fan "$commit" "$@"
