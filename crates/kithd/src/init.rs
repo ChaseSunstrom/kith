@@ -791,11 +791,13 @@ impl Boot {
         // (T-0073).
         tokio::spawn(async move {
             state_then(&STATE_OPEN, GOOD).await;
-            let said = tokio::task::spawn_blocking(move || crate::os::esp(|esp| crate::os::settle(slot, esp)));
-            match said.await {
-                Ok(Ok(said)) => said.iter().for_each(|line| eprintln!("kithd: init: {line}")),
-                Ok(Err(e)) => eprintln!("kithd: init: slot {slot} is not marked good: {e}"),
-                Err(e) => eprintln!("kithd: init: slot {slot} is not marked good: {e}"),
+            // (An ESP that does not mount is tried again: the slot stays on trial until one reads it.)
+            let settled = tokio::task::spawn_blocking(move || {
+                let every = std::time::Duration::from_secs(10);
+                crate::os::settle_until_good(every, || crate::os::esp(|esp| crate::os::settle(slot, esp)))
+            });
+            if let Err(e) = settled.await {
+                eprintln!("kithd: init: slot {slot} is not marked good: {e}");
             }
         });
     }

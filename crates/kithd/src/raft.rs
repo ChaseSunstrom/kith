@@ -1232,9 +1232,10 @@ fn nodes_of(store: &kith_api::store::Store) -> BTreeMap<NodeId, BasicNode> {
 /// The header a node answers Raft's calls with: the newest store format its kithd reads.
 pub(crate) const READS: &str = "x-kith-store";
 /// What a node says it reads: this build's format, but on trial (its slot not yet good, so it may
-/// fall back to a kithd that reads less) only the store's `current` one (T-0222).
-pub(crate) fn reads(current: u32, on_trial: bool) -> u32 {
-    if on_trial { current } else { kith_store::FORMAT }
+/// fall back to a kithd that reads less) only the store's `current` one (T-0222). `current` is
+/// asked for only on trial: off it no store lock is taken.
+pub(crate) fn reads(current: impl FnOnce() -> u32, on_trial: bool) -> u32 {
+    if on_trial { current() } else { kith_store::FORMAT }
 }
 /// What each member last answered with ([`READS`]; 1 where it said nothing, as a kithd from
 /// before does), and when: heard by the links, so only the member itself can say it.
@@ -2423,27 +2424,40 @@ mod tests {
 
     /// A leader whose own slot is still on trial does not move the store's format: if the slot
     /// fails before it is marked good the node falls back to a slot that may not read it (T-0222).
-    /// Once the slot is good, it does.
+    /// Once the slot is good, it does. Through tend_format, which reads os::ON_SLOT and GOOD.
     #[tokio::test]
     async fn format_waits_for_a_good_slot() {
         let (shared, _ca) = leading("format-good-slot", &[]).await;
         let format = |shared: &Shared| kith_store::format_of(&shared.store.lock().unwrap().store);
         let before = format(&shared);
-        let mut said = Vec::new();
-        mark(&shared, &mut said, true).await.unwrap();
-        assert_eq!(format(&shared), before, "{said:?}");
-        mark(&shared, &mut said, false).await.unwrap();
+        let slot = crate::os::test_slot::hold();
+        slot.set(true, false);
+        tend_format_once(&shared).await;
+        assert_eq!(format(&shared), before, "a slot on trial holds the format");
+        slot.set(true, true);
+        tend_format_once(&shared).await;
         assert_eq!(format(&shared), before + 1);
     }
 
+    /// One pass of tend_format's loop: its stop is already sent, so it returns after one look.
+    async fn tend_format_once(shared: &Arc<Shared>) {
+        let (stop, stopping) = watch::channel(false);
+        stop.send(true).unwrap();
+        tend_format(shared.clone(), stopping).await;
+    }
+
     /// A node on trial answers Raft's calls that it reads only the store's current format, so no
-    /// leader counts it as reading the next; a good one says what this build reads.
+    /// leader counts it as reading the next; a good one says what this build reads. Off trial the
+    /// store is not asked at all (the closure would panic).
     #[test]
-    fn reads_only_the_current_format_on_trial() {
-        assert_eq!(reads(2, true), 2);
-        assert_eq!(reads(2, false), kith_store::FORMAT);
+    fn reads_header_takes_no_store_off_trial() {
+        assert_eq!(reads(|| 2, true), 2);
+        assert_eq!(
+            reads(|| panic!("the store is read off trial"), false),
+            kith_store::FORMAT
+        );
         let now = Instant::now();
-        let heard = BTreeMap::from([(2, (reads(2, true), now))]);
+        let heard = BTreeMap::from([(2, (reads(|| 2, true), now))]);
         let members = BTreeSet::from([1, 2]);
         assert_eq!(not_reading(&heard, &members, 1, now, 3), BTreeSet::from([2]));
     }
