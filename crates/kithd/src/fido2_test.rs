@@ -978,6 +978,20 @@ fn hidraws() -> std::collections::BTreeSet<String> {
 /// runs) and the client's device on the hidraw node that appeared for it.
 #[cfg(feature = "fido2-test")]
 fn plug(seed: u8, touch: bool) -> Result<hidraw::Hidraw, String> {
+    let node = plug_node(seed, touch)?;
+    let path = format!("/dev/{node}");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("opening {path}: {e}"))?;
+    Ok(hidraw::Hidraw::new(file))
+}
+
+/// A stand-in with `seed` made on `/dev/uhid` (on a thread of its own, for as long as the machine
+/// runs): the name of the hidraw node that appeared for it.
+#[cfg(feature = "fido2-test")]
+fn plug_node(seed: u8, touch: bool) -> Result<String, String> {
     use std::time::{Duration, Instant};
     let before = hidraws();
     std::thread::spawn(move || {
@@ -1001,14 +1015,8 @@ fn plug(seed: u8, touch: bool) -> Result<hidraw::Hidraw, String> {
     let until = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(node) = hidraws().difference(&before).next() {
-            let path = format!("/dev/{node}");
-            eprintln!("kithd: fido2-test: key {seed} is {path}");
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(|e| format!("opening {path}: {e}"))?;
-            return Ok(hidraw::Hidraw::new(file));
+            eprintln!("kithd: fido2-test: key {seed} is /dev/{node}");
+            return Ok(node.clone());
         }
         if Instant::now() > until {
             return Err(format!(
@@ -1070,5 +1078,12 @@ fn vm_run() -> Result<(), String> {
     }
     // ... and given (a new INIT drops the request that still waits).
     enrol(3, &mut dev, long, true)?;
-    Ok(())
+    // Two keys at a node (T-0976): seeds 4 and 5 are enrolled, 6 never is, and 4 is plugged in a
+    // second time (the same key twice). Each is touched at once.
+    let mut nodes = Vec::new();
+    for seed in [4, 5, 6, 4] {
+        nodes.push(plug_node(seed, false)?);
+    }
+    let nodes: [String; 4] = nodes.try_into().map_err(|_| "four stand-ins".to_string())?;
+    crate::crypt::vm_keys(&nodes, std::path::Path::new("/run/fido2-keys.disk"))
 }
