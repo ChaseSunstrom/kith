@@ -214,7 +214,8 @@ spec:
 - Not yet: someone with the volume's node's disk *and* another node's disk can open it, unless
   that node's state is [encrypted too](os.md#encrypted-state). A Backup or an Image of it is not
   encrypted. It cannot be `shared`, have `replicas`, or be in `kith-system`; it is not resized;
-  it needs kith OS. Tested in VMs (`sh ci/vm.sh --test share`).
+  its file system is made by the `mkfs.ext4` on the node's PATH when the node is not kith OS (kith OS
+  brings a seed file system instead). Tested in VMs (`sh ci/vm.sh --test share`).
 
 ### Blobs
 

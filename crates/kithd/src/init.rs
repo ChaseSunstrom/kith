@@ -1105,6 +1105,19 @@ fn heartbeat() {
     });
 }
 
+/// The lock record a kithd started by hand (no keeper, so no [`early`]) holds: read from the config
+/// partition as `early` reads it, and refused for bare key copies when it is not read.
+pub(crate) fn held_by_hand() -> Option<crate::crypt::Record> {
+    let config = labelled("config");
+    match crate::crypt::held_record(None, false, config.as_deref()) {
+        Ok(held) => held,
+        Err(why) => {
+            crate::crypt::refuse_bare_copies(&why);
+            None
+        }
+    }
+}
+
 /// kithd as the machine's first (under the keeper): what it learns of the machine, and, on
 /// the machine's first start of it (`again` false), what it does to it once. Started again
 /// (`again`), it reads the command line and the config as before and changes nothing: the

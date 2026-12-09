@@ -375,12 +375,8 @@ pub(crate) fn wrap_bound(secret: &[u8], bound: &[u8], key: &[u8]) -> Vec<u8> {
     [&nonce[..], &sealed].concat()
 }
 
-pub(crate) fn unwrap_bound(secret: &[u8], bound: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
-    let (nonce, sealed) = wrapped.split_at_checked(NONCE)?;
-    let mut sealed = zeroize::Zeroizing::new(sealed.to_vec());
-    let nonce = aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
-    let key = sealing_for(secret, b"volume-key").open_in_place(nonce, aead::Aad::from(bound), &mut sealed);
-    key.ok().map(|key| key.to_vec())
+pub(crate) fn unwrap_bound(secret: &[u8], bound: &[u8], wrapped: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    unwrap_with(sealing_for(secret, b"volume-key"), bound, wrapped)
 }
 
 fn unwrap(secret: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
@@ -390,11 +386,17 @@ fn unwrap(secret: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
 /// The key `wrapped` holds, if `secret` opens it: kept in what wipes itself, as is the copy
 /// it was opened in.
 fn unwrap_kept(secret: &[u8], wrapped: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    unwrap_with(sealing(secret), b"", wrapped)
+}
+
+/// Open `wrapped` (a nonce, then the sealed key) with `key` and `bound` as its AAD; the key opened
+/// is kept in what wipes itself.
+fn unwrap_with(key: aead::LessSafeKey, bound: &[u8], wrapped: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     let (nonce, sealed) = wrapped.split_at_checked(NONCE)?;
     let mut sealed = zeroize::Zeroizing::new(sealed.to_vec());
     let nonce = aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
-    let key = sealing(secret).open_in_place(nonce, aead::Aad::empty(), &mut sealed);
-    key.ok().map(|key| zeroize::Zeroizing::new(key.to_vec()))
+    let opened = key.open_in_place(nonce, aead::Aad::from(bound), &mut sealed);
+    opened.ok().map(|opened| zeroize::Zeroizing::new(opened.to_vec()))
 }
 
 fn drawn(passphrase: &str, salt: &[u8], (memory, passes): (u32, u32)) -> Option<[u8; 32]> {
@@ -3376,10 +3378,13 @@ mod tests {
 
         let (key, bound) = ([5u8; 64], b"bound".as_slice());
         let wrapped = wrap_bound(&record.secret, bound, &key);
-        assert_eq!(unwrap_bound(&record.secret, bound, &wrapped), Some(key.to_vec()));
+        assert_eq!(
+            unwrap_bound(&record.secret, bound, &wrapped).as_deref(),
+            Some(&key.to_vec())
+        );
         assert_eq!(unwrap(&record.secret, &wrapped), None, "a copy is not a NodeKey's wrap");
         assert_eq!(
-            unwrap_bound(&record.secret, b"", &wrap(&record.secret, &key)),
+            unwrap_bound(&record.secret, b"", &wrap(&record.secret, &key)).as_deref(),
             None,
             "a NodeKey's wrap is not a copy"
         );

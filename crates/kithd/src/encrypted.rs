@@ -147,10 +147,10 @@ fn bare_refusal(secret: Option<&[u8]>, unread: bool) -> Option<&'static str> {
 }
 
 /// What a wrapped copy is bound to (its AAD): the node the volume is on, its namespace and name.
-fn bound(dir: &Dir) -> Vec<u8> {
+fn bound(node: &str, namespace: &str, name: &str) -> Vec<u8> {
     // (Each field after its length: a name with a `|` in it cannot be read as another split.)
     let mut bound = b"kith-vkey".to_vec();
-    for field in [&dir.node, &dir.namespace, &dir.name] {
+    for field in [node, namespace, name] {
         bound.extend((field.len() as u64).to_le_bytes());
         bound.extend(field.as_bytes());
     }
@@ -159,6 +159,11 @@ fn bound(dir: &Dir) -> Vec<u8> {
 
 /// The first line of a wrapped copy (format 2); then the wrapped key.
 const STAMP: &[u8] = b"kith-volume-key format ";
+
+/// A wrapped copy as it is kept: the stamp line (with [`KEY_FORMAT`]), then the wrapped key.
+fn stamped(wrapped: &[u8]) -> Vec<u8> {
+    [STAMP, format!("{KEY_FORMAT}\n").as_bytes(), wrapped].concat()
+}
 
 /// A file written whole at `new` (never there before), on the disk when this returns.
 fn stage(new: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -178,10 +183,13 @@ fn stage(new: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Result<(), String> {
     let path = kept(state, dir);
     let stored = match secret {
-        Some(secret) => {
-            let wrapped = crate::crypt::wrap_bound(secret, &bound(dir), key);
-            [format!("kith-volume-key format {KEY_FORMAT}\n").as_bytes(), &wrapped].concat()
-        }
+        Some(secret) => stamped(&crate::crypt::wrap_bound(
+            secret,
+            &bound(&dir.node, &dir.namespace, &dir.name),
+            key,
+        )),
+        // (A bare key that begins with the stamp would be read as a wrapped copy: not kept.)
+        None if key.starts_with(STAMP) => return Err("a key that begins like a wrapped copy is not kept bare".into()),
         None => key.to_vec(),
     };
     let failed = |e: std::io::Error| format!("keeping the key: {e}");
@@ -256,19 +264,13 @@ fn seal_bare(state: &Path, secret: &[u8]) {
         if file.to_string_lossy().starts_with('.') || bare.len() != KEY || bare.iter().all(|&b| b == 0) {
             continue;
         }
-        let dir = Dir {
-            namespace: copy.namespace.clone(),
-            name: copy.name.clone(),
-            node: node.clone(),
-            path: String::new(),
-            encrypted: true,
-        };
-        let stored = [
-            format!("kith-volume-key format {KEY_FORMAT}\n").as_bytes(),
-            &crate::crypt::wrap_bound(secret, &bound(&dir), &bare),
-        ]
-        .concat();
-        let new = parent.join(format!(".{}.new", copy.name));
+        let stored = stamped(&crate::crypt::wrap_bound(
+            secret,
+            &bound(node, &copy.namespace, &copy.name),
+            &bare,
+        ));
+        // (Its own temporary name: a put of the same copy stages under `.NAME.new` at the same time.)
+        let new = parent.join(format!(".{}.seal.new", copy.name));
         let done = stage(&new, &stored).and_then(|()| std::fs::rename(&new, &copy.path));
         match done {
             Ok(()) => eprintln!(
@@ -290,7 +292,7 @@ fn seal_bare(state: &Path, secret: &[u8]) {
 /// which a node with no lock record still writes: a stamp ahead of it would make a kithd of a release
 /// before it find no key where there is one. Format 2 is a copy wrapped under the holder's lock
 /// secret (`kith-volume-key format 2\n`, then the wrapped key). A kithd of the release before this
-/// one reads only bare keys, so it finds a format 2 copy as keeping none (see ANDON.md). A later
+/// one reads only bare keys, so it finds a format 2 copy as keeping none (not gated: a mixed upgrade only). A later
 /// format is refused.
 const KEY_FORMAT: u32 = 2;
 
@@ -315,21 +317,28 @@ fn held_under(state: &Path, dir: &Dir, secret: Option<&[u8]>) -> Result<Option<V
     };
     if let Some(rest) = file.strip_prefix(STAMP) {
         let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        let format = std::str::from_utf8(&rest[..digits])
+        // (No digits: a damaged stamp, not a format newer than any this build has.)
+        if digits == 0 {
+            return Err("its key copy is neither a key nor a wrapped one".into());
+        }
+        // (Digits too many for a u32 are a format newer than any this build reads.)
+        let format: u32 = std::str::from_utf8(&rest[..digits])
             .ok()
             .and_then(|n| n.parse().ok())
             .unwrap_or(u32::MAX);
         if format > KEY_FORMAT {
-            let file = path.display();
+            let shown = path.display();
             return Err(format!(
-                "{file} is in format {format} and this kithd reads up to format {KEY_FORMAT}: start the kithd that wrote it, or a newer one"
+                "{shown} is in format {format} and this kithd reads up to format {KEY_FORMAT}: start the kithd that wrote it, or a newer one"
             ));
         }
         let wrapped = rest[digits..].strip_prefix(b"\n").unwrap_or_default();
-        let opened = secret.and_then(|secret| crate::crypt::unwrap_bound(secret, &bound(dir), wrapped));
+        let opened = secret.and_then(|secret| {
+            crate::crypt::unwrap_bound(secret, &bound(&dir.node, &dir.namespace, &dir.name), wrapped)
+        });
         return opened
             .filter(|key| key.len() == KEY)
-            .map(Some)
+            .map(|key| Some(key.to_vec()))
             .ok_or_else(|| "its key copy is not one this node's lock secret wrapped for this volume".to_string());
     }
     // (Zeros are an erase cut short, no key: forget writes them, then unlinks. Not served, and a key sent again takes its place.)
@@ -502,9 +511,15 @@ fn map(path: &Path, name: &str, key: &[u8]) -> Result<PathBuf, String> {
 fn fresh_fs(device: &Path, seed: Option<File>, path: &std::ffi::OsStr) -> Result<(), String> {
     let said = |e: std::io::Error| format!("making it: {e}");
     let Some(mut seed) = seed else {
+        let Some(mkfs) = find_mkfs(path) else {
+            return Err(format!(
+                "{SEED} is absent (it comes with kith OS) and mkfs.ext4 is not on PATH"
+            ));
+        };
         // ponytail: sized by mkfs to the whole device; discard is off (a dm-crypt over a file has none to give).
-        let made = std::process::Command::new("mkfs.ext4")
-            .env("PATH", path)
+        // (-F: no question on the null stdin; -q: its output is captured, not the log's.)
+        let made = std::process::Command::new(mkfs)
+            .env_clear()
             .args(["-q", "-F", "-E", "nodiscard"])
             .arg(device)
             .stdin(std::process::Stdio::null())
@@ -516,9 +531,6 @@ fn fresh_fs(device: &Path, seed: Option<File>, path: &std::ffi::OsStr) -> Result
                 eprintln!("kithd: mkfs.ext4 said: {}", String::from_utf8_lossy(&out.stderr).trim());
                 Err(format!("mkfs.ext4 failed ({})", out.status))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
-                "{SEED} is absent (it comes with kith OS) and mkfs.ext4 is not on PATH"
-            )),
             Err(e) => Err(format!("mkfs.ext4 on PATH could not be run: {}", e.kind())),
         };
     };
@@ -527,11 +539,19 @@ fn fresh_fs(device: &Path, seed: Option<File>, path: &std::ffi::OsStr) -> Result
     through.sync_all().map_err(said)
 }
 
-/// Where mkfs.ext4 is looked for: kithd's own PATH, or a usual one when it has none or an empty one
-/// (an empty PATH is searched as the working directory).
+/// The mkfs.ext4 in the first absolute directory of `path` that has one. A relative or empty element
+/// is skipped: run by name, a search of it would look in kithd's working directory.
+fn find_mkfs(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("mkfs.ext4"))
+        .find(|file| file.is_file())
+}
+
+/// Where mkfs.ext4 is looked for: kithd's own PATH, or a usual one when it has none (PID 1 may have
+/// no PATH at all). An empty PATH has no directory, so no mkfs.ext4 is found in it.
 fn mkfs_path(var: Option<std::ffi::OsString>) -> std::ffi::OsString {
-    var.filter(|path| !path.is_empty())
-        .unwrap_or_else(|| "/usr/sbin:/sbin:/usr/bin:/bin".into())
+    var.unwrap_or_else(|| "/usr/sbin:/sbin:/usr/bin:/bin".into())
 }
 
 /// Make the volume's file: `size` bytes, and the seed file system written through `key`.
@@ -1168,7 +1188,7 @@ mod tests {
             !file.windows(KEY).any(|part| part == key),
             "the key is in the file in the clear"
         );
-        // (A kithd of the release before this one reads a wrapped copy as keeping none: see ANDON.md.)
+        // (A kithd of the release before this one reads a wrapped copy as keeping none: a mixed upgrade only.)
         assert!(file.starts_with(b"kith-volume-key format 2\n"));
         assert_eq!(
             held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
@@ -1196,8 +1216,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
     }
 
-    /// A plain 64-byte copy a node with a lock secret finds is read while no wrapped copy is kept (the
-    /// brief: a plain file already there is still read); a put of another key does not replace it, a put of the
+    /// A plain 64-byte copy a node with a lock secret finds is read while no wrapped copy is kept (a
+    /// plain file already there is still read); a put of another key does not replace it, a put of the
     /// same key wraps it in place (T-1031).
     #[test]
     fn encrypted_key_copy_plain_is_read_under_a_secret() {
@@ -1406,14 +1426,16 @@ mod tests {
     fn encrypted_key_copy_answer_to_a_peer() {
         assert_eq!(held_answer(Ok(None)).status(), StatusCode::NO_CONTENT);
         assert_eq!(held_answer(Ok(Some(vec![1; KEY]))).status(), StatusCode::OK);
-        assert_eq!(
-            held_answer(Err("its key copy is not read: Permission denied".into())).status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-        assert_eq!(
-            held_answer(Err("x is in format 3 and this kithd reads up to format 2".into())).status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
+        // A copy this kithd cannot read (a format newer than it reads) is an error answer, from the real reader.
+        let dir = vault();
+        let state = state("key-answer");
+        let file = kept(&state, &dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"kith-volume-key format 3\nxxxx").unwrap();
+        let said = held_under(&state, &dir, None).unwrap_err();
+        assert!(said.contains("format 3"), "{said}");
+        assert_eq!(held_answer(Err(said)).status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// With no seed file (a node that is not kith OS) the file system is made by the mkfs.ext4 found
@@ -1427,17 +1449,7 @@ mod tests {
         let fake = bin.join("mkfs.ext4");
         std::fs::write(&fake, "#!/bin/sh\nfor last; do :; done\necho \"made $*\" > \"$last\"\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // (Another test's fork may hold the script's write end for an instant: exec then says
-        // ETXTBSY, which is no fault of the code under test. Tried again, a few times.)
-        let mut made = fresh_fs(&device, None, bin.as_os_str());
-        for _ in 0..40 {
-            if !made.as_ref().is_err_and(|why| why.contains("executable file busy")) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            made = fresh_fs(&device, None, bin.as_os_str());
-        }
-        made.unwrap();
+        fresh_fs_untaken(&device, bin.as_os_str()).unwrap();
         let said = std::fs::read_to_string(&device).unwrap();
         assert!(
             said.starts_with("made ") && said.trim_end().ends_with(device.to_str().unwrap()),
@@ -1456,15 +1468,7 @@ mod tests {
         assert!(why.contains("could not be run") && !why.contains("absent"), "{why}");
         // One that fails says so in short: its words are in the log, not in a status the namespace reads.
         std::fs::write(bin.join("mkfs.ext4"), "#!/bin/sh\necho 'secret path /x' >&2\nexit 3\n").unwrap();
-        let mut failed = fresh_fs(&device, None, bin.as_os_str());
-        for _ in 0..40 {
-            if !failed.as_ref().is_err_and(|why| why.contains("executable file busy")) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            failed = fresh_fs(&device, None, bin.as_os_str());
-        }
-        let why = failed.unwrap_err();
+        let why = fresh_fs_untaken(&device, bin.as_os_str()).unwrap_err();
         assert!(
             why.contains("mkfs.ext4 failed") && !why.contains("secret path"),
             "{why}"
@@ -1476,21 +1480,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
     }
 
-    /// An empty PATH is none (searched, it is the working directory); the binding of a copy keeps
-    /// its fields apart, so a `|` in a name is no other split (T-1031).
+    /// `fresh_fs` with no seed, run again while the script is still being written by another test's fork:
+    /// exec then says ETXTBSY, which is no fault of the code under test, so it is tried again a few times.
+    fn fresh_fs_untaken(device: &Path, path: &std::ffi::OsStr) -> Result<(), String> {
+        let mut made = fresh_fs(device, None, path);
+        for _ in 0..40 {
+            if !made.as_ref().is_err_and(|why| why.contains("executable file busy")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            made = fresh_fs(device, None, path);
+        }
+        made
+    }
+
+    /// An unset PATH is the usual one, and an empty one stays empty (no directory, so no mkfs.ext4 in it);
+    /// the binding of a copy keeps its fields apart, so a `|` in a name is no other split (T-1031).
     #[test]
-    fn encrypted_fresh_fs_empty_path_is_unset_and_the_binding_splits_no_field() {
-        assert_eq!(mkfs_path(Some("".into())), mkfs_path(None));
+    fn encrypted_fresh_fs_unset_path_is_the_usual_one_and_the_binding_splits_no_field() {
+        assert_eq!(
+            mkfs_path(None),
+            std::ffi::OsString::from("/usr/sbin:/sbin:/usr/bin:/bin")
+        );
+        assert_eq!(mkfs_path(Some("".into())), std::ffi::OsString::from(""));
         assert_eq!(mkfs_path(Some("/x/bin".into())), std::ffi::OsString::from("/x/bin"));
-        let dir = |node: &str, namespace: &str, name: &str| Dir {
-            namespace: namespace.into(),
-            name: name.into(),
-            node: node.into(),
-            path: String::new(),
-            encrypted: true,
-        };
-        assert_ne!(bound(&dir("a|b", "c", "d")), bound(&dir("a", "b|c", "d")));
-        assert_ne!(bound(&dir("a", "b", "c|d")), bound(&dir("a", "b|c", "d")));
+        assert_ne!(bound("a|b", "c", "d"), bound("a", "b|c", "d"));
+        assert_ne!(bound("a", "b", "c|d"), bound("a", "b|c", "d"));
     }
 
     fn state(name: &str) -> PathBuf {
