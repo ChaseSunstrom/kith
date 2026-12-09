@@ -732,7 +732,13 @@ assemble() { # DIR
     rest_sum=$(tar -C "$r" --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
         --exclude=./sbin/init --exclude=./etc/os-release -cf - . | sha256sum | cut -d ' ' -f 1)
     # What a node of an older version is given to become this one (os/update.sh).
-    sh "$root/os/update.sh" "$version" "$hash" "$w/root.squashfs" "$w/root.verity" "$w/kith-a.efi" "$w/kith-b.efi" "$kithd_sum" "$kernel_sum" "$rest_sum" >"$w/kith-os.update"
+    # (With modules on state, the update carries their image and tree too: the node writes them to
+    # its state partition under the other slot, os/update.sh --modules.)
+    if [ -n "$mstate" ]; then
+        sh "$root/os/update.sh" --modules "$w/kith-modules.img" "$w/kith-modules.img.verity" "$version" "$hash" "$w/root.squashfs" "$w/root.verity" "$w/kith-a.efi" "$w/kith-b.efi" "$kithd_sum" "$kernel_sum" "$rest_sum" >"$w/kith-os.update"
+    else
+        sh "$root/os/update.sh" "$version" "$hash" "$w/root.squashfs" "$w/root.verity" "$w/kith-a.efi" "$w/kith-b.efi" "$kithd_sum" "$kernel_sum" "$rest_sum" >"$w/kith-os.update"
+    fi
 
     # The ESP, made here and not by repart: FAT16 at 64 MB, where repart insists on 260.
     # The installer's is the same with its own kernel image.
