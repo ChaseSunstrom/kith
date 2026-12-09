@@ -184,7 +184,7 @@ pub struct Places {
     pub esp: PathBuf,
     /// A test's own directory, held so it is removed with the Places it serves; `None` where
     /// the places are the real disk's.
-    guard: Option<crate::scratch::Scratch>,
+    _guard: Option<crate::scratch::Scratch>,
 }
 
 /// Write an update into slot `into` (the one this node does not run from) and hand the
@@ -514,7 +514,7 @@ pub fn into_slot(
             root,
             verity,
             esp: esp.into(),
-            guard: None,
+            _guard: None,
         };
         let mut block = Vec::new();
         let version = install(from, running, into, &places, |header| {
@@ -708,7 +708,7 @@ mod tests {
             root,
             verity,
             esp,
-            guard: Some(dir),
+            _guard: Some(dir),
         }
     }
 
@@ -745,7 +745,7 @@ mod tests {
 
     #[test]
     fn os_writes_an_update_into_the_other_slot_with_three_tries() {
-        let (places, _guard) = places("writes");
+        let places = places("writes");
         std::fs::write(places.esp.join("kith-0-b+0-3.efi"), "a b that failed").unwrap();
         let update = packed(&PIECES, HASH);
         let wrote = install(&mut update.as_slice(), "kith.slot=a", 'b', &places, |_| Ok(())).unwrap();
@@ -1022,7 +1022,8 @@ mod tests {
         let (secret, public) = kith_packages::artifact::keygen().unwrap();
         let update = packed(&PIECES, HASH);
         let stick = stick(&update, Some(&sign(&secret, &update)));
-        let floor = places("stick-floor").root.with_file_name("floor");
+        let held = places("stick-floor");
+        let floor = held.root.with_file_name("floor");
         std::fs::write(&floor, "10.0\n").unwrap();
         let keys = [public];
         let mut from = std::io::Cursor::new(&stick);

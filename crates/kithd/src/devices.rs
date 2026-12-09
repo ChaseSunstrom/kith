@@ -636,14 +636,10 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>, dmem:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// A fresh directory for a made-up `/sys` (never the real one).
-    fn tree(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("kith-devices-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    fn tree(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(&format!("kith-devices-{name}"))
     }
 
     fn put(root: &Path, file: &str, text: &str) {

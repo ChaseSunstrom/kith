@@ -1983,6 +1983,7 @@ pub fn stream_socket(v6: bool) -> std::io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use std::path::Path;
 
     fn ask(address: &str, port: u16, proto: Proto) -> Request {
@@ -2431,7 +2432,7 @@ mod tests {
 
     #[test]
     fn a_pod_asked_for_with_a_name_a_file_would_read_as_more_is_refused() {
-        let (book, _) = book("pod-names");
+        let (book, _dir) = book("pod-names");
         let root = Direct::with(Fake::default(), &book);
         let long = "a".repeat(300);
         for (id, namespace, hostname) in [
@@ -2483,7 +2484,7 @@ mod tests {
 
     #[test]
     fn sockets_are_asked_for_in_a_pod_by_a_name_and_a_count_the_root_part_takes() {
-        let (book, _) = book("sockets");
+        let (book, _dir) = book("sockets");
         let root = Direct::with(Fake::default(), &book);
         for (pod, count) in [("w_a_b_0", 0), ("w_a_b_0", 17), ("w_a_b_0", 255), ("../w", 1), ("", 1)] {
             let why = root
@@ -2595,7 +2596,7 @@ mod tests {
         let (_, state) = book("mount-kinds");
         let (_, memory) = book("mount-kinds-memory");
         let g = Ground {
-            memory: Some(memory.clone()),
+            memory: Some(memory.to_path_buf()),
             ..ground(&state, "no-host-paths")
         };
         let (s, m) = (
@@ -2656,8 +2657,8 @@ mod tests {
         let keys = s("pki/ca.key");
         std::fs::write(&keys, "x").unwrap();
         let theirs = [
-            state.clone(),
-            memory.clone(),
+            state.to_path_buf(),
+            memory.to_path_buf(),
             s("pki"),
             keys,
             s("volumes"),
@@ -3085,7 +3086,7 @@ mod tests {
 
     #[test]
     fn a_unit_this_part_did_not_make_is_refused() {
-        let (book, _) = book("unmade");
+        let (book, _dir) = book("unmade");
         book.claim([PathBuf::from(INPUT)]);
         let root = Direct::with(Fake::default(), &book).under(policy(""));
         let (mut held, device, unknown) = (String::from("handle"), Path::new(INPUT), "w_a_b_0_c");
@@ -3154,7 +3155,7 @@ mod tests {
 
     #[test]
     fn a_handle_is_the_unit_it_is_asked_of_by() {
-        let (book, _) = book("bound");
+        let (book, _dir) = book("bound");
         book.claim([PathBuf::from(INPUT)]);
         let root = Direct::with(Fake::default(), &book).under(policy(""));
         let (mut a, b) = (made_one(&root, "w_a_b_0_c"), made_one(&root, "w_a_b_1_c"));
@@ -3177,7 +3178,7 @@ mod tests {
 
     #[test]
     fn exec_and_adopted_units_are_made_here() {
-        let (book, _) = book("exec");
+        let (book, _dir) = book("exec");
         let root = Direct::with(Fake::default(), &book).under(policy(""));
         // An exec unit is made through the root part: it is asked of afterwards, as a created one is.
         let mut made = root.exec("w_a_b_0_c", &plain(), null(), null()).unwrap();
@@ -3230,7 +3231,7 @@ mod tests {
 
     #[test]
     fn a_device_nobody_claimed_is_not_plugged() {
-        let (book, _) = book("plug");
+        let (book, _dir) = book("plug");
         book.claim([
             PathBuf::from(INPUT),
             PathBuf::from("/dev/dri/renderD128"),
@@ -3264,7 +3265,7 @@ mod tests {
     /// The idle class's memory.high is bounded as a guarantee is, before the root part writes it (T-1118).
     #[test]
     fn idle_class_memory_high_out_of_range_is_refused() {
-        let (book, _) = book("tune-idle");
+        let (book, _dir) = book("tune-idle");
         let root = Direct::with(Fake::default(), &book).under(policy(""));
         let made = made_one(&root, "w_a_b_0_c");
         let idle = |bytes| root.tune(&made, "w_a_b_0_c", None, None, Some(Idle { memory_high: bytes }));
@@ -3275,7 +3276,7 @@ mod tests {
 
     #[test]
     fn limits_out_of_range_are_refused() {
-        let (book, _) = book("tune");
+        let (book, _dir) = book("tune");
         let root = Direct::with(Fake::default(), &book).under(policy(""));
         let made = made_one(&root, "w_a_b_0_c");
         let tune = |guaranteed, cpu| root.tune(&made, "w_a_b_0_c", guaranteed, cpu, None);
@@ -3318,7 +3319,7 @@ mod tests {
         // A path to the cgroup or the log is not the asker's to give.
         assert!(decode(br#"{"Kill":{"id":"w_a_b_0_c","cgroup":"/sys/fs/cgroup"}}"#).is_err());
         // Asked as a request, a unit's verb has no handle to act on: it says so.
-        let (book, _) = book("wire-units");
+        let (book, _dir) = book("wire-units");
         let root = Direct::with(Fake::default(), &book);
         book.made("w_a_b_0_c".into()).unwrap();
         let why = root.request(Request::Kill { id: "w_a_b_0_c".into() }).unwrap_err();
@@ -3935,7 +3936,7 @@ mod tests {
     }
 
     /// A root part whose images are in `state/runtime`, as kithd's are.
-    fn imaged(name: &str) -> (Book, PathBuf, kith_runtime::ImageStore) {
+    fn imaged(name: &str) -> (Book, Scratch, kith_runtime::ImageStore) {
         let (book, state) = book(name);
         let store = kith_runtime::ImageStore::new(state.join("runtime")).unwrap();
         (book, state, store)
@@ -4016,7 +4017,7 @@ mod tests {
         assert!(why.contains("not the node's own"), "{why}");
         assert!(!state.join("runtime").exists());
         // `state/runtime` a link to another store: that is not the node's.
-        let (_, other, _) = imaged("unpack-elsewhere");
+        let (_, other, _store) = imaged("unpack-elsewhere");
         std::os::unix::fs::symlink(other.join("runtime"), state.join("runtime")).unwrap();
         let why = root.request_with(ask, vec![held(&state, &bytes)]).unwrap_err();
         assert!(why.contains("not the node's own"), "{why}");
@@ -4210,7 +4211,7 @@ mod tests {
 
     #[test]
     fn a_drop_before_the_end_of_time_is_refused_and_does_not_panic() {
-        let (book, _, _) = imaged("drop-forever");
+        let (book, _dir, _store) = imaged("drop-forever");
         let root = Direct::with(Nobody, &book);
         let image = sha(b"the manifest");
         for before in [u64::MAX, u64::MAX - 1] {
@@ -4255,7 +4256,7 @@ mod tests {
     #[test]
     fn crossings_of_a_start_through_the_root_part_are_three_with_no_unpack_or_drop() {
         // (That a cached image is not unpacked is the pull's: `cached_image_is_asked_for_again_after_it_is_deleted`.)
-        let (book, state, _) = imaged("unpack-cached");
+        let (book, state, _store) = imaged("unpack-cached");
         let root = Direct::with(Fake::default(), &book).under(policy("no-host-paths"));
         let pods = Mutex::new(Pods::default());
         pods.lock().unwrap().pretend("w_a_b_0", &state);
@@ -4286,8 +4287,7 @@ mod tests {
     #[test]
     fn a_volume_outside_the_volume_root_is_refused_whatever_the_caller_says() {
         let (book, state) = book("volume-outside");
-        let outside = std::env::temp_dir().join(format!("kith-root-part-outside-{}", std::process::id()));
-        std::fs::create_dir_all(&outside).unwrap();
+        let outside = Scratch::new("kith-root-part-outside");
         let root = Direct::with(Nobody, &book).under(policy("hardened"));
         let refused = [
             // A path that climbs, repeats a slash or starts from here.
@@ -4353,9 +4353,8 @@ mod tests {
 
     #[test]
     fn a_node_path_that_climbs_is_refused_even_where_the_policy_has_host_paths() {
-        let (book, _) = book("volume-climb");
-        let outside = std::env::temp_dir().join(format!("kith-root-part-climb-{}", std::process::id()));
-        std::fs::create_dir_all(&outside).unwrap();
+        let (book, _dir) = book("volume-climb");
+        let outside = Scratch::new("kith-root-part-climb");
         let root = Direct::with(Nobody, &book).under(policy("hardened,host-paths"));
         let at = outside.to_str().unwrap();
         for path in [
@@ -4406,7 +4405,7 @@ mod tests {
 
     #[test]
     fn run_is_refused_where_the_policy_has_it_off() {
-        let (book, _) = book("run");
+        let (book, _dir) = book("run");
         let run = |words: &str, via: &str, argv: &[&str]| {
             Direct::with(Nobody, &book).under(policy(words)).request(Request::Run {
                 via: via.into(),
@@ -4464,8 +4463,7 @@ mod tests {
 
     #[test]
     fn what_asks_of_the_volumes_gets_the_directory_a_request_would() {
-        let state = std::env::temp_dir().join(format!("kith-root-part-wrappers-{}", std::process::id()));
-        std::fs::create_dir_all(&state).unwrap();
+        let state = Scratch::new("kith-root-part-wrappers");
         let dir = Dir {
             namespace: "shop".into(),
             name: "data".into(),
@@ -4680,7 +4678,7 @@ mod tests {
 
     #[test]
     fn root_part_socket_holds_a_unit_by_its_id() {
-        let (book, _) = book("socket-units");
+        let (book, _dir) = book("socket-units");
         book.claim([PathBuf::from(INPUT)]);
         let root = Direct::with(Fake::default(), &book).under(policy(""));
         over_socket(&root, &Limits::default(), |socket| {
@@ -4743,7 +4741,7 @@ mod tests {
 
     #[test]
     fn root_part_socket_takes_back_what_a_run_before_left_and_makes_an_exec() {
-        let (book, _) = book("socket-adopt");
+        let (book, _dir) = book("socket-adopt");
         let root = Direct::with(Fake::default(), &book).under(policy(""));
         root.hands.adopting(["w_a_b_5_c"]);
         over_socket(&root, &Limits::default(), |socket| {
@@ -4850,7 +4848,7 @@ mod tests {
 
     #[test]
     fn root_part_socket_closes_a_peer_that_sends_what_is_no_request_at_the_limit() {
-        let (book, _) = book("socket-bad");
+        let (book, _dir) = book("socket-bad");
         let root = Direct::with(Nobody, &book);
         let limits = Limits {
             bad: 3,
@@ -4952,7 +4950,7 @@ mod tests {
 
     #[test]
     fn root_part_socket_a_peer_that_reads_no_reply_is_closed_at_the_reply_deadline() {
-        let (book, _) = book("socket-deaf");
+        let (book, _dir) = book("socket-deaf");
         let root = Direct::with(Nobody, &book);
         let limits = Limits {
             reply: Duration::from_millis(50),
@@ -4993,7 +4991,7 @@ mod tests {
 
     #[test]
     fn root_part_socket_a_call_waits_no_longer_than_its_deadline_for_one_in_flight() {
-        let (book, _) = book("socket-stuck");
+        let (book, _dir) = book("socket-stuck");
         let root = Direct::with(Nobody, &book);
         over_socket(&root, &Limits::default(), |mut socket| {
             socket.deadline = Duration::from_millis(100);
@@ -5011,7 +5009,7 @@ mod tests {
 
     #[test]
     fn root_part_socket_a_lock_taken_near_the_deadline_sends_nothing() {
-        let (book, _) = book("socket-late");
+        let (book, _dir) = book("socket-late");
         let root = Direct::with(Nobody, &book);
         over_socket(&root, &Limits::default(), |mut socket| {
             socket.deadline = Duration::from_millis(600);
@@ -5040,7 +5038,7 @@ mod tests {
 
     #[test]
     fn root_part_socket_refuses_a_request_over_the_limit_before_sending_it() {
-        let (book, _) = book("socket-long");
+        let (book, _dir) = book("socket-long");
         let root = Direct::with(Nobody, &book);
         over_socket(&root, &Limits::default(), |socket| {
             let peers: Vec<_> = (0..3000).map(|i| peer(i as u8, vec![])).collect();
@@ -5150,7 +5148,7 @@ mod tests {
 
     #[test]
     fn crossings_over_socket_of_a_direct_are_counted_once_at_the_root_part() {
-        let (book, _) = book("socket-via");
+        let (book, _dir) = book("socket-via");
         let root = Direct::with(Nobody, &book);
         let front = Book::new();
         over_socket(&root, &Limits::default(), |socket| {
