@@ -5,7 +5,7 @@
 //    (the Rust test `ui_forms` writes that file from the real schemas and runs this).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { at, blank, diffLines, entriesCheck, health, keyOf, lamps, prune, resolve, resourceOf, shape, summary, written } from './forms.js';
+import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, prune, resolve, resourceOf, scanPane, shape, summary, written } from './forms.js';
 import { installPart } from './install.js';
 import { MOST, draw as drawCode, qr } from './qr.js';
 import { PANELS, RANGES, busiest, dashPart, format, hues, line, rangeOf, scale, tiles, times } from './dash.js';
@@ -581,6 +581,27 @@ const pulling = { status: { ready: 0, replicas: 1, containers: [{ message: 'pend
 assert.equal(summary(pulling), '0/1 ready: pulling 3 of 7 layers, 12 of 40 MB');
 assert.equal(summary({ status: { ready: 0, replicas: 1, containers: [{ pull: { layers: 0, layersTotal: 1, bytes: 0, bytesTotal: 4500 } }] } }), '0/1 ready: pulling 0 of 1 layers, 0.0 of 4.5 KB');
 assert.equal(summary({ status: { ready: 0, replicas: 1, containers: [{ message: 'stopped', pull: {} }] } }), '0/1 ready: stopped');
+
+// The image scan of a container (the Logs panel's Scan button): each package's OSV ids, from GET /v1/scan/NODE.
+{
+  const asked = [];
+  const api = async (method, what) => {
+    asked.push([method, what]);
+    return { node: 'a', image: 'img:1', ecosystem: 'Debian:12', packages: 2, skipped: 0, incomplete: false, vulnerable: [{ name: 'openssl', version: '3.0.11-1', ids: ['DSA-5532-1', 'CVE-2023-5678'] }] };
+  };
+  const plain = (tag, props = {}, ...children) => ({ tag, props, children: children.flat(3).filter((child) => child != null && child !== false), replaceChildren(...kids) { this.children = kids; } });
+  const workload = { kind: 'Workload', metadata: { name: 'web', namespace: 'shop' }, spec: { template: { containers: [{ name: 'run', image: 'img:1' }, { name: 'side', image: 'side:2' }] } } };
+  assert.equal(imageOf(workload, 'side'), 'side:2');
+  assert.equal(imageOf(workload, ''), 'img:1');
+  const pane = scanPane({ h: plain, api, node: () => 'a', image: () => 'img:1' });
+  const [button, out] = pane.children;
+  assert.equal(button.tag, 'button');
+  assert.equal(button.children[0], 'Scan');
+  await button.props.onclick();
+  assert.deepEqual(asked, [['GET', 'scan/a?image=img%3A1']]);
+  const shown = JSON.stringify(out.children);
+  assert.ok(shown.includes('openssl') && shown.includes('3.0.11-1') && shown.includes('DSA-5532-1 CVE-2023-5678'), shown);
+}
 
 // A diff, line by line.
 const diff = '--- a (live)\n+++ a (desired)\n@@ -1,2 +1,2 @@\n spec:\n-  map: dust\n+  map: ice\n';
