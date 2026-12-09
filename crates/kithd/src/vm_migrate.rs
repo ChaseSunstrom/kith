@@ -11,8 +11,8 @@
 //! placement is switched after the stream), so another node with a valid certificate is refused 403 and
 //! cannot overwrite a replica waiting in `inmigrate`.
 //!
-//! ponytail: nothing calls `migrate_out` yet (slice C2 picks the node and switches the placement after
-//! it), and it takes the pod's name to be the same on both nodes (a replica's name is its owner's).
+//! The source's driver (`drive_out`) is started by the controller for a replica whose record says `listening`.
+//! ponytail: it takes the pod's name to be the same on both nodes (a replica's name is its owner's).
 //!
 //! The target's QEMU starts paused (`-S`, `vm::control`) and stays so after the stream completes: slice C2
 //! starts it (`cont`) only after `migrate_out` returned `Ok`, and must quit it whenever `migrate_out` fails
@@ -555,36 +555,117 @@ async fn resume(qmp_path: &Path, was: bool, why: String) -> String {
 
 /// Move the VM replica `pod` of `namespace` from this node to `node` (`there`): the target's gate is asked over the
 /// hop, then the migration is driven here. The bytes sent when it completed, or why it did not (the machine here
-/// is running as before).
-#[allow(dead_code)] // (slice C2 calls it)
-pub(crate) async fn migrate_out(
+/// is running as before). It says its phase as it goes, through `say`: `streaming` once the target let the hop
+/// through, `completed` once QMP did, `failed` with why otherwise. Not when another migration of this machine is
+/// already going: that one says its own.
+pub(crate) async fn migrate_out<F, Fut>(
     shared: &Arc<Shared>,
     namespace: &str,
     pod: &str,
     node: &str,
     there: &Upstream,
-) -> Result<u64, String> {
+    mut say: F,
+) -> Result<u64, String>
+where
+    F: FnMut(&'static str, Option<String>) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let dir = replica_dir(shared, namespace, pod).map_err(|(_, why)| why)?;
     let qmp_path = dir.join(crate::vm::CONTROL);
     let Some(busy) = Busy::take(&qmp_path) else {
         return Err("a migration of this machine is already going".into());
     };
-    let Some(cluster) = &shared.cluster else {
-        return Err("this kithd is not part of a cluster".into());
-    };
-    let me = Caller::Node(cluster.me.name.clone());
-    let far = pod_exec::send(shared, &me, namespace, pod, Spec::Migrate, node, there)
+    let sent = async {
+        let Some(cluster) = &shared.cluster else {
+            return Err("this kithd is not part of a cluster".into());
+        };
+        let me = Caller::Node(cluster.me.name.clone());
+        let far = pod_exec::send(shared, &me, namespace, pod, Spec::Migrate, node, there)
+            .await
+            .map_err(|failed| failed.message)?;
+        say("streaming", None).await;
+        near(
+            &qmp_path,
+            &dir.join(OUT),
+            far,
+            Pace::LIVE,
+            shared.stop.subscribe(),
+            busy,
+        )
         .await
-        .map_err(|failed| failed.message)?;
-    near(
-        &qmp_path,
-        &dir.join(OUT),
-        far,
-        Pace::LIVE,
-        shared.stop.subscribe(),
-        busy,
-    )
-    .await
+    }
+    .await;
+    match &sent {
+        Ok(_) => say("completed", None).await,
+        Err(why) => say("failed", Some(why.clone())).await,
+    }
+    sent
+}
+
+/// The driver the controller starts for a replica this node holds whose record says `listening` (T-1270): it
+/// streams the replica to the node the record names, and says its phases in the record. A driver that finds
+/// another already going is refused by `migrate_out`'s busy guard, and says nothing.
+pub(crate) async fn drive_out(shared: Arc<Shared>, key: String, replica: u32) {
+    let (namespace, pod, to, there) = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        let Some(live) = state.store.get(&key) else { return };
+        let Some(to) = live
+            .status
+            .as_ref()
+            .and_then(|status| status[RECORDS][replica.to_string()]["to"].as_str())
+        else {
+            return;
+        };
+        let Some(there) = state.store.get(&format!("Node/{to}")).and_then(Upstream::of) else {
+            return;
+        };
+        let namespace = live.metadata.namespace.clone().unwrap_or_default();
+        (
+            namespace,
+            format!("{}-{replica}", live.metadata.name),
+            to.to_string(),
+            there,
+        )
+    };
+    let say = |phase: &'static str, why: Option<String>| {
+        let (shared, key) = (shared.clone(), key.clone());
+        async move { say_phase(&shared, &key, replica, phase, why).await }
+    };
+    if let Err(why) = migrate_out(&shared, &namespace, &pod, &to, &there, say).await {
+        eprintln!("kithd: migrating {key} replica {replica} to {to}: {why}");
+    }
+}
+
+/// Says a replica's record in `phase` (with `why` once failed): this node's own write, which `worker::patch`
+/// takes only from the node that holds the replica, one phase after another. A record that is gone says nothing.
+async fn say_phase(shared: &Arc<Shared>, key: &str, replica: u32, phase: &'static str, why: Option<String>) {
+    // (A patch replaces the whole `migrations` map, so every replica's record is written back as it is, this one said.)
+    let stored = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        let status = state.store.get(key).and_then(|live| live.status.as_ref());
+        status.and_then(|status| status[RECORDS].as_object().cloned())
+    };
+    let Some(mut records) = stored else { return };
+    let Some(Value::Object(record)) = records.get(&replica.to_string()).cloned() else {
+        return;
+    };
+    records.insert(replica.to_string(), Value::Object(said(&record, phase, why)));
+    let fields = serde_json::Map::from_iter([(RECORDS.to_string(), Value::Object(records))]);
+    let statuses = vec![(key.to_string(), fields)];
+    if let Err(e) = shared.submit_node(kith_store::Command::Patch { statuses }).await {
+        eprintln!("kithd: migrating {key} replica {replica}: saying {phase}: {e}");
+    }
+}
+
+/// The record `record` in `phase`: `reason` is `why`, and there is one only once failed.
+fn said(record: &serde_json::Map<String, Value>, phase: &str, why: Option<String>) -> serde_json::Map<String, Value> {
+    let mut out = record.clone();
+    out.insert("phase".into(), phase.into());
+    out.remove("reason");
+    if let Some(why) = why {
+        out.insert("reason".into(), why.into());
+    }
+    out
 }
 
 /// The field of a Workload's status that holds the migrations asked for: replica number to `{to, phase, at,
@@ -1365,11 +1446,12 @@ mod drive {
 #[cfg(test)]
 mod hop {
     use super::fakes::*;
-    use super::{hop, placed_on};
+    use super::{hop, migrate_out, placed_on, said};
     use crate::access::Caller;
     use crate::api::run::tests::World;
     use crate::pod_exec::{self, Spec};
     use crate::view::Upstream;
+    use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
 
     /// The private directory of replica 0 of Workload `owner` in `default` on `shared`'s node.
@@ -1445,6 +1527,88 @@ mod hop {
             .expect("audited");
         assert_eq!(entry["who"], "node a");
         assert_eq!(entry["ok"], true);
+    }
+
+    /// A record with its phase said: `to`, `at` and `spec` kept, `reason` only once failed.
+    #[test]
+    fn migrate_says_a_phase_with_its_reason_only_once_failed() {
+        use serde_json::{Value, json};
+        let Value::Object(record) = json!({ "to": "b", "phase": "listening", "at": 7, "spec": 2, "reason": "old" })
+        else {
+            panic!("an object")
+        };
+        let streaming = Value::Object(said(&record, "streaming", None));
+        assert_eq!(
+            streaming,
+            json!({ "to": "b", "phase": "streaming", "at": 7, "spec": 2 })
+        );
+        let failed = Value::Object(said(&record, "failed", Some("boom".into())));
+        assert_eq!(
+            failed,
+            json!({ "to": "b", "phase": "failed", "at": 7, "spec": 2, "reason": "boom" })
+        );
+    }
+
+    /// The source's end says its phases as the migration goes: `streaming` once B's hop is let through and
+    /// `completed` only after QMP says so, and the bytes arrive at B. A migration that dies says `failed` with why.
+    #[tokio::test]
+    async fn migrate_out_says_streaming_then_completed_and_failed_with_why() {
+        let world = World::new("migrate-out-says").await;
+        place(&world, "vm", "a");
+        let data = payload(2 << 20);
+        let b = machine(false, "inmigrate");
+        serve(&replica(&world.b, "vm"), b.clone(), Role::Target { expect: data.len() });
+        let a = machine(true, "running");
+        serve(
+            &replica(&world.a, "vm"),
+            a.clone(),
+            Role::Source {
+                payload: data.clone(),
+                end: End::Complete,
+            },
+        );
+        let said = Mutex::new(Vec::new());
+        let say = |phase: &'static str, why: Option<String>| {
+            said.lock().unwrap().push((phase, why));
+            std::future::ready(())
+        };
+        let sent = migrate_out(&world.a, "default", "vm-0", "b", &b_of(&world), say).await;
+        assert_eq!(sent, Ok(data.len() as u64));
+        assert_eq!(
+            said.lock().unwrap().clone(),
+            vec![("streaming", None), ("completed", None)]
+        );
+        until("B has the stream", || b.lock().unwrap().migration == "completed").await;
+        assert!(b.lock().unwrap().received == data, "B got other bytes");
+
+        let world = World::new("migrate-out-dies").await;
+        place(&world, "vm", "a");
+        serve(
+            &replica(&world.b, "vm"),
+            machine(false, "inmigrate"),
+            Role::Target { expect: data.len() },
+        );
+        serve(
+            &replica(&world.a, "vm"),
+            machine(true, "running"),
+            Role::Source {
+                payload: data.clone(),
+                end: End::Die,
+            },
+        );
+        let said = Mutex::new(Vec::new());
+        let say = |phase: &'static str, why: Option<String>| {
+            said.lock().unwrap().push((phase, why));
+            std::future::ready(())
+        };
+        let sent = migrate_out(&world.a, "default", "vm-0", "b", &b_of(&world), say).await;
+        assert!(sent.as_ref().is_err_and(|why| why.contains("boom")), "{sent:?}");
+        let said = said.lock().unwrap().clone();
+        assert_eq!(said.first(), Some(&("streaming", None)), "{said:?}");
+        assert!(
+            matches!(said.last(), Some(("failed", Some(why))) if why.contains("boom")),
+            "{said:?}"
+        );
     }
 
     #[tokio::test]

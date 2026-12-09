@@ -1760,6 +1760,18 @@ impl Controller {
                     }
                     continue;
                 }
+                // A migration this node is the source of (T-1270): its record says `listening`, and the
+                // driver streams the replica to the node it names. Asked again each pass: a driver already
+                // going refuses the ask, and says nothing.
+                let leaving = me.is_some_and(|me| {
+                    resource.status.as_ref().is_some_and(|status| {
+                        let record = &status[crate::vm_migrate::RECORDS][replica.to_string()];
+                        here(replica) && record["phase"] == "listening" && record["to"] != *me
+                    })
+                });
+                if leaving {
+                    tokio::spawn(crate::vm_migrate::drive_out(shared.clone(), key.clone(), replica));
+                }
                 // Which generation of the replica is wanted: the second where a rolling update has
                 // started it beside the old (see `gens`); one found running as it, by a kithd that
                 // was started again, is the one it was.

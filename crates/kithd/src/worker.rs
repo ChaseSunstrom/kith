@@ -443,6 +443,61 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
         }
         // Why its encrypted Volume is not open ([`crate::encrypted`]): the node it is on says it,
         // as text of up to 1 KiB or null, and nothing beside it in that write.
+        "Workload" if fields.contains_key(crate::vm_migrate::RECORDS) => {
+            // A replica's migration record, said by the node that holds the replica: its phase moves
+            // on (streaming, completed, or failed with why), `to`, `at` and `spec` stay as they were,
+            // one replica at a time, and no record is dropped.
+            only(key, fields, &[crate::vm_migrate::RECORDS])?;
+            let status = live.status.as_ref();
+            let empty = Map::new();
+            let was = status
+                .and_then(|status| status[crate::vm_migrate::RECORDS].as_object())
+                .unwrap_or(&empty);
+            let Some(now) = fields[crate::vm_migrate::RECORDS].as_object() else {
+                return Err(refused(key, "`migrations` is a record for each replica"));
+            };
+            if was.keys().any(|replica| !now.contains_key(replica)) {
+                return Err(refused(key, "a node does not drop a migration record"));
+            }
+            let mut changed = now
+                .iter()
+                .filter(|(replica, record)| was.get(replica.as_str()) != Some(*record));
+            let Some((replica, record)) = changed.next() else {
+                return Ok(());
+            };
+            if changed.next().is_some() {
+                return Err(refused(key, "a node says one replica's migration at a time"));
+            }
+            let held = status.is_some_and(|status| status["nodes"][replica.as_str()].as_str() == Some(node));
+            let Some(stored) = was.get(replica.as_str()) else {
+                return Err(refused(key, "there is no migration of this replica to say"));
+            };
+            let moves = matches!(
+                (stored["phase"].as_str(), record["phase"].as_str()),
+                (Some("listening"), Some("streaming" | "failed")) | (Some("streaming"), Some("completed" | "failed"))
+            );
+            let same = ["to", "at", "spec"]
+                .iter()
+                .all(|field| record[*field] == stored[*field]);
+            // (Text a terminal shows: `kith get` prints it, so no control character.)
+            let text = |why: &Value| {
+                why.as_str()
+                    .is_some_and(|why| why.len() <= 1024 && !why.chars().any(char::is_control))
+            };
+            let reason = match (record["phase"].as_str(), record.get("reason")) {
+                (Some("failed"), Some(why)) => text(why) && record.as_object().is_some_and(|r| r.len() == 5),
+                (Some("failed"), None) => false,
+                (_, None) => record.as_object().is_some_and(|r| r.len() == 4),
+                _ => false,
+            };
+            match held && moves && same && reason {
+                true => Ok(()),
+                false => Err(refused(
+                    key,
+                    "a replica's migration is said by the node that holds it, phase by phase",
+                )),
+            }
+        }
         "Volume" if fields.contains_key("reason") => {
             let mine = crate::volumes::encrypted(store, node)
                 .iter()
@@ -1899,6 +1954,108 @@ spec: { volume: there, every: 1d }
                 Command::Delete {
                     key: format!("Blob/default/{OWN}")
                 }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_node_says_its_replicas_migrate_phase_and_nothing_else() {
+        let mut store = store();
+        let web = "Workload/default/web";
+        let record = |phase: &str| json!({ "to": "a", "phase": phase, "at": 1000, "spec": 1 });
+        // Replica 0 is w's, moving to a; replica 1 is a's, moving to w.
+        let moving = json!({ "nodes": { "0": "w", "1": "a" }, "replicas": 2, "migrations": {
+            "0": record("listening"),
+            "1": { "to": "w", "phase": "listening", "at": 1000, "spec": 1 },
+        } });
+        let base = moving["migrations"].as_object().unwrap().clone();
+        store.set_status(web, Some(moving)).unwrap();
+        // A node's write is the whole `migrations` map (a patch replaces the field): its changes laid over `base`.
+        let says = |node: &str, changes: Value| {
+            let mut whole = base.clone();
+            whole.extend(changes.as_object().unwrap().clone());
+            try_as(&store, node, patch_of(web, json!({ "migrations": whole })))
+        };
+        // The holder moves its replica's phase on, one replica at a time, with `to`, `at` and `spec` as they were.
+        assert!(says("w", json!({ "0": record("streaming") })).is_ok());
+        assert!(
+            says("a", json!({ "1": record("streaming") })).is_err(),
+            "the replica's `to` is w"
+        );
+        assert!(
+            says(
+                "a",
+                json!({ "1": { "to": "w", "phase": "streaming", "at": 1000, "spec": 1 } })
+            )
+            .is_ok()
+        );
+        assert!(
+            says("w", json!({ "0": record("completed") })).is_err(),
+            "completed comes after streaming"
+        );
+        assert!(
+            says(
+                "w",
+                json!({ "0": { "to": "w", "phase": "streaming", "at": 1000, "spec": 1 } })
+            )
+            .is_err()
+        );
+        assert!(
+            says(
+                "w",
+                json!({ "0": { "to": "a", "phase": "streaming", "at": 9, "spec": 1 } })
+            )
+            .is_err()
+        );
+        assert!(says("w", json!({ "0": { "to": "a", "phase": "streaming", "at": 1000 } })).is_err());
+        assert!(says("w", json!({ "0": record("streaming"), "1": record("streaming") })).is_err());
+        assert!(
+            try_as(
+                &store,
+                "w",
+                patch_of(web, json!({ "migrations": { "0": record("streaming") } }))
+            )
+            .is_err(),
+            "a node does not drop a record"
+        );
+        assert!(
+            says("w", json!({ "2": record("streaming") })).is_err(),
+            "no node holds replica 2"
+        );
+        assert!(
+            says("a", json!({ "0": record("failed") })).is_err(),
+            "replica 0 is w's to say"
+        );
+        // A failure says why, in at most 1 KiB of plain text, and no other phase carries a reason.
+        let failed =
+            |why: Value| json!({ "0": { "to": "a", "phase": "failed", "at": 1000, "spec": 1, "reason": why } });
+        assert!(says("w", failed(json!("boom"))).is_ok());
+        assert!(
+            says(
+                "w",
+                json!({ "0": { "to": "a", "phase": "failed", "at": 1000, "spec": 1 } })
+            )
+            .is_err()
+        );
+        assert!(says("w", failed(json!("x".repeat(1025)))).is_err());
+        assert!(says("w", failed(json!("a\nb"))).is_err());
+        assert!(
+            says(
+                "w",
+                json!({ "0": { "to": "a", "phase": "streaming", "at": 1000, "spec": 1, "reason": "no" } })
+            )
+            .is_err()
+        );
+        // Its status is written alone: other fields of the Workload are not a node's to write here.
+        assert!(
+            try_as(
+                &store,
+                "w",
+                patch_of(
+                    web,
+                    json!({ "migrations": { "0": record("streaming") }, "replicas": 3 })
+                )
             )
             .is_err()
         );
