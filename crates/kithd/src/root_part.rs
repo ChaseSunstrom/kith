@@ -2278,6 +2278,16 @@ mod tests {
         (book, dir)
     }
 
+    /// The book's state directory is the guard's: dropping it removes the directory from TMPDIR.
+    #[test]
+    fn scratch_guard_book_state_dir_is_removed_with_the_test() {
+        let (_book, dir) = book("guard");
+        let path = dir.to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists(), "{path:?} was left behind");
+    }
+
     fn policy(words: &str) -> Policy {
         words.parse().unwrap()
     }

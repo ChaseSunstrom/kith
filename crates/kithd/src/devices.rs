@@ -642,6 +642,16 @@ mod tests {
         crate::scratch::Scratch::new(&format!("kith-devices-{name}"))
     }
 
+    /// The fake `/sys` is the guard's: dropping it removes the directory from TMPDIR.
+    #[test]
+    fn scratch_guard_tree_is_removed_with_the_test() {
+        let dir = tree("guard");
+        let path = dir.to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists(), "{path:?} was left behind");
+    }
+
     fn put(root: &Path, file: &str, text: &str) {
         let path = root.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

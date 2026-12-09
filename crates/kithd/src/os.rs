@@ -182,8 +182,9 @@ pub struct Places {
     pub root: PathBuf,
     pub verity: PathBuf,
     pub esp: PathBuf,
-    /// A test's own directory, held so it is removed with the Places it serves; `None` where
-    /// the places are the real disk's.
+    /// A test's own directory, held so it is removed with the Places it serves. Test-only: the
+    /// production places are the real disk's and hold no directory.
+    #[cfg(test)]
     _guard: Option<crate::scratch::Scratch>,
 }
 
@@ -514,6 +515,7 @@ pub fn into_slot(
             root,
             verity,
             esp: esp.into(),
+            #[cfg(test)]
             _guard: None,
         };
         let mut block = Vec::new();
@@ -646,9 +648,7 @@ mod tests {
     /// header kept, is no.
     #[test]
     fn seals_again_the_signed_header_is_kept_per_slot_and_bound_to_its_image() {
-        let dir = std::env::temp_dir().join(format!("kithd-os-signed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kithd-os-signed");
         let running = b"the kernel image that runs".to_vec();
         let all = packed(
             &[("root", b""), ("verity", b""), ("a", b""), ("b", &running)],
@@ -667,7 +667,16 @@ mod tests {
         assert!(piece_of(&block, 'b', b"another image").is_err());
         assert!(piece_of(&block, 'a', &running).is_err());
         assert_eq!((other('a'), other('b')), ('b', 'a'));
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The places' directory is the guard's: dropping the places removes it from TMPDIR.
+    #[test]
+    fn scratch_guard_places_leave_no_dir_behind() {
+        let places = places("guard");
+        let dir = places.esp.parent().unwrap().to_path_buf();
+        assert!(dir.is_dir());
+        drop(places);
+        assert!(!dir.exists(), "{dir:?} was left behind");
     }
 
     /// An update as os/update.sh packs it.
