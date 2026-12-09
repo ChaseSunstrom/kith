@@ -2338,6 +2338,57 @@ mod tests {
         assert!(mem.get("Volume/docker/my--data").unwrap().is_none());
     }
 
+    /// A store with no node (kith docker serve without --node): the Volume names no node.
+    struct NoNode(MemStore);
+
+    impl Store for NoNode {
+        fn get(&self, key: &str) -> Result<Option<Value>, String> {
+            self.0.get(key)
+        }
+        fn list(&self, kind: &str, namespace: &str) -> Result<Vec<Value>, String> {
+            self.0.list(kind, namespace)
+        }
+        fn apply(&self, doc: Value) -> Result<(), String> {
+            self.0.apply(doc)
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.0.delete(key)
+        }
+        fn node(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_volume_create_needs_no_node_flag() {
+        let mem = MemStore::default();
+        let c = Containers::new(Box::new(NoNode(mem.clone())));
+        let (status, made) = call(&c, "POST", "/volumes/create", r#"{"Name":"data"}"#);
+        assert_eq!(status, 201, "{made}");
+        let doc = mem.get("Volume/docker/data").unwrap().expect("the kith Volume");
+        assert!(doc["spec"]["node"].is_null(), "{doc}");
+        assert_eq!(call(&c, "GET", "/volumes/data", "").0, 200);
+    }
+
+    #[test]
+    fn a_network_create_leaves_a_foreign_configmap_alone() {
+        let (mem, c) = fixture();
+        let foreign = json!({
+            "apiVersion": "kith.dev/v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "front", "namespace": "docker"},
+            "spec": {"data": {"keep": "me"}}
+        });
+        mem.apply(foreign).unwrap();
+        assert_eq!(call(&c, "POST", "/networks/create", r#"{"Name":"front"}"#).0, 409);
+        let doc = mem.get("ConfigMap/docker/front").unwrap().expect("the ConfigMap");
+        assert_eq!(doc["spec"]["data"]["keep"], json!("me"), "{doc}");
+        assert!(
+            doc["metadata"]["labels"].get("kith.dev/docker-network").is_none(),
+            "{doc}"
+        );
+    }
+
     #[test]
     fn networks_are_records_over_the_one_network() {
         let (_, c) = fixture();

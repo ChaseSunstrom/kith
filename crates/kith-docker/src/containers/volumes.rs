@@ -1,5 +1,6 @@
 //! Docker's named volumes as kith Volumes (T-1269): a Volume in namespace `docker`, labelled
-//! `kith.dev/docker` with the Docker name, on the node `kith docker serve --node` names. A bind
+//! `kith.dev/docker` with the Docker name, on the node `kith docker serve --node` names (none when
+//! it names none). A bind
 //! `NAME:PATH` in a create is a volumeMount of that Volume; a host path or an anonymous volume is
 //! refused. `rm` of a volume a container mounts answers 409.
 
@@ -66,21 +67,14 @@ impl Containers {
             return Ok(None);
         }
         self.volume_free(docker)?;
-        let Some(node) = self.store.node() else {
-            return Err(message(
-                400,
-                format!("kith: volume {docker} needs a node: start kith docker serve with --node NAME"),
-            ));
-        };
         let kith = kith_name(docker);
         check_name(&kith)?;
-        let doc = resource(
-            "Volume",
-            &kith,
-            json!({LABEL: docker}),
-            annotations(&[]),
-            json!({"node": node, "path": format!("/var/lib/kith/docker/{kith}")}),
-        );
+        // The node is named when `kith docker serve --node` gave one; without it the Volume names none.
+        let mut spec = json!({"path": format!("/var/lib/kith/docker/{kith}")});
+        if let Some(node) = self.store.node() {
+            spec["node"] = json!(node);
+        }
+        let doc = resource("Volume", &kith, json!({LABEL: docker}), annotations(&[]), spec);
         self.put(doc).map_err(|e| message(400, e))?;
         Ok(Some(key("Volume", &kith)))
     }

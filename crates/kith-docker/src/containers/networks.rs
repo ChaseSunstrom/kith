@@ -103,7 +103,8 @@ impl Containers {
             }
         }
         let _held = self.lock();
-        if name == BRIDGE || self.network_record(name)?.is_some() {
+        // Any doc at the key is taken, not only a record: a foreign ConfigMap is never overwritten.
+        if name == BRIDGE || self.get(&key("ConfigMap", &kith_name(name)))?.is_some() {
             return Err(message(409, format!("network with name {name} already exists")));
         }
         self.put(record(name)).map_err(|e| message(400, e))?;
