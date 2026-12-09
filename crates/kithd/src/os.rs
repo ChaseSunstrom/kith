@@ -263,9 +263,14 @@ pub fn install(
         .iter()
         .filter(|piece| piece.name.starts_with("modules"))
         .fold(0, |sum, piece| sum.saturating_add(piece.size));
-    if modules > 0 {
+    // (The other slot's files: its image and tree, and what a write cut short left of them.)
+    let theirs: Vec<PathBuf> = modules_files(&places.state, into)
+        .into_iter()
+        .flat_map(|file| [PathBuf::from(format!("{}.new", file.display())), file])
+        .collect();
+    if header.pieces.iter().any(|piece| piece.name.starts_with("modules")) {
         let free = free_bytes(&places.state)?;
-        let kept: u64 = modules_files(&places.state, into)
+        let kept: u64 = theirs
             .iter()
             .filter_map(|file| std::fs::symlink_metadata(file).ok())
             .map(|meta| meta.len())
@@ -281,11 +286,11 @@ pub fn install(
     }
     // What the other slot had in modules goes with its root: a root that names no image
     // finds none, rather than the last update's.
-    for file in modules_files(&places.state, into) {
-        if let Err(e) = std::fs::remove_file(&file) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("removing {}: {e}", file.display()));
-            }
+    for file in &theirs {
+        if let Err(e) = std::fs::remove_file(file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("removing {}: {e}", file.display()));
         }
     }
     let new = places.esp.join("kith.new");
@@ -980,6 +985,8 @@ mod tests {
         let places = places("modules");
         std::fs::write(places.state.join("os/modules-a.img"), b"running").unwrap();
         std::fs::write(places.state.join("os/modules-b.img"), b"an old b").unwrap();
+        // (What a write cut short left: taken away with the old image.)
+        std::fs::write(places.state.join("os/modules-b.img.verity.new"), b"cut short").unwrap();
         let update = packed(&with_modules(), HASH);
         install(&mut update.as_slice(), "kith.slot=a", 'b', &places, |_| Ok(())).unwrap();
         // Renamed into place after its sha256 was checked: no temporary name is left.
