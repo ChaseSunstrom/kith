@@ -289,6 +289,9 @@ enum DockerCommand {
         /// The socket to make, readable by you alone [default: docker.sock beside kithd's socket]
         #[arg(long, value_name = "PATH")]
         listen: Option<PathBuf>,
+        /// The node a volume made by `docker volume create` (or a `-v NAME:PATH`) is kept on
+        #[arg(long, value_name = "NAME")]
+        node: Option<String>,
     },
 }
 
@@ -1499,7 +1502,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Import { command } => return import::run(command),
         #[cfg(feature = "docker")]
         Command::Docker {
-            command: DockerCommand::Serve { listen },
+            command: DockerCommand::Serve { listen, node },
         } => {
             let path = match listen.or_else(|| kith_api::default_socket().map(|s| s.with_file_name("docker.sock"))) {
                 Some(path) => path,
@@ -1508,7 +1511,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             // (The backend first: one that cannot be reached makes no socket.)
             let backend = backend()?;
             sign_before_serving(&backend)?;
-            let store = docker_store::DockerStore(backend);
+            let store = docker_store::DockerStore(backend, node);
             let listener = kith_docker::listen(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             eprintln!(
                 "kith: the Docker API is on {}: DOCKER_HOST=unix://{} docker version",

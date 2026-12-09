@@ -7,9 +7,14 @@ use kith_api::Resource;
 use kith_docker::{LogChunk, LogFrom, Session, Store};
 use serde_json::Value;
 
-pub struct DockerStore(pub Backend);
+/// The backend, and the node a Docker volume is kept on (`kith docker serve --node`).
+pub struct DockerStore(pub Backend, pub Option<String>);
 
 impl Store for DockerStore {
+    fn node(&self) -> Option<String> {
+        self.1.clone()
+    }
+
     fn get(&self, key: &str) -> Result<Option<Value>, String> {
         // One read of the one key; "not found" (local or kithd's refusal) is no resource, not a failure.
         match self.0.get(key) {
