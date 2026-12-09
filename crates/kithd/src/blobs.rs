@@ -439,18 +439,25 @@ fn file_reply(path: &Path) -> std::io::Result<Response> {
     Ok(([(header::CONTENT_LENGTH, size)], Body::from_stream(chunks(file))).into_response())
 }
 
-/// A file a piece at a time.
-// ponytail: read on the async thread 64 KiB at a time, as the logs are.
+/// A file a piece at a time, each read on the blocking pool: a slow disk or a pipe holds a
+/// blocking thread, never the async one.
 pub fn chunks(file: std::fs::File) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static {
-    futures_util::stream::unfold(file, |mut file| async move {
-        let mut chunk = vec![0; 64 << 10];
-        match file.read(&mut chunk) {
-            Ok(0) => None,
-            Ok(n) => {
+    futures_util::stream::unfold(Some(file), |file| async move {
+        let mut file = file?;
+        let read = tokio::task::spawn_blocking(move || {
+            let mut chunk = vec![0; 64 << 10];
+            let read = file.read(&mut chunk).map(|n| {
                 chunk.truncate(n);
-                Some((Ok(chunk), file))
-            }
-            Err(e) => Some((Err(e), file)),
+                chunk
+            });
+            (file, read)
+        });
+        match read.await {
+            Ok((_, Ok(chunk))) if chunk.is_empty() => None,
+            Ok((file, Ok(chunk))) => Some((Ok(chunk), Some(file))),
+            Ok((file, Err(e))) => Some((Err(e), Some(file))),
+            // (The read's task panicked: the file went with it.)
+            Err(e) => Some((Err(std::io::Error::other(e)), None)),
         }
     })
 }
@@ -662,6 +669,57 @@ mod tests {
         let mut incoming = Incoming::new(dir).unwrap();
         incoming.write(bytes).unwrap();
         incoming.keep(expected)
+    }
+
+    #[test]
+    fn chunks_does_not_hold_the_async_thread() {
+        // A pipe no one writes to: a read of it waits. On a runtime of one thread, another task
+        // must still run while chunks waits on it.
+        let dir = temp("chunks-fifo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pipe = dir.join("pipe");
+        // (`mkfifo` the program: no unsafe here.)
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // (Read and write: the open does not wait for a writer, and this end keeps it one.)
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&pipe).unwrap();
+        let (done, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                tokio::spawn(async move { Box::pin(chunks(file)).next().await });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = done.send(());
+            });
+        });
+        let ran = heard.recv_timeout(Duration::from_secs(10));
+        // (Let the waiting read end, whichever way it went.)
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pipe)
+            .and_then(|mut w| w.write_all(b"x"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran.is_ok(), "a waiting read held the runtime's only thread");
+    }
+
+    #[tokio::test]
+    async fn chunks_gives_a_file_whole() {
+        let dir = temp("chunks-whole");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes: Vec<u8> = (0..200 << 10).map(|i: u32| (i % 251) as u8).collect();
+        std::fs::write(dir.join("file"), &bytes).unwrap();
+        let file = std::fs::File::open(dir.join("file")).unwrap();
+        let read: Vec<u8> = chunks(file).map(|chunk| chunk.unwrap()).concat().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read, bytes);
     }
 
     #[tokio::test]
