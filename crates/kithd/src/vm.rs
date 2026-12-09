@@ -334,14 +334,12 @@ pub fn command(vm: &VmUnit, pci: &[String], guard: Option<Guard>) -> Vec<String>
 }
 
 /// The name of a machine's control socket in its replica's private runtime directory.
-#[allow(dead_code)] // (slice C of T-1135 starts the machine with it)
 pub const CONTROL: &str = "qmp.sock";
 
 /// Gives QEMU's command `line` its control socket at `socket` (QMP, for [`crate::qmp`]; the
 /// directory is the replica's alone, mode 0700, and the client makes the socket 0600) and, if
 /// `incoming`, an incoming mode that waits to be told where from. Another hypervisor's is left as
 /// it is. A `socket` that is not UTF-8, or has an `=` in it, is refused: it goes into an option.
-#[allow(dead_code)]
 pub fn control(line: &mut Vec<String>, socket: &Path, incoming: bool) -> Result<(), String> {
     if !line.first().is_some_and(|binary| binary.starts_with("qemu-system-")) {
         return Ok(());

@@ -26,6 +26,7 @@ use crate::view::Upstream;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use hyper_util::rt::TokioIo;
+use serde_json::Value;
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::FileTypeExt;
@@ -101,6 +102,27 @@ async fn ask<T: Send + 'static>(
     let path = path.to_path_buf();
     let done = tokio::task::spawn_blocking(move || call(&mut Qmp::connect(&path, CALL, CALL * 3)?));
     done.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+}
+
+/// The private directory (mode 0700) where the replica `replica` of the Workload `owner` (its store key) keeps
+/// its control socket and its incoming socket on this node. `state` is the state directory; made here, at the
+/// start of the unit that needs it.
+pub(crate) fn incoming_dir(state: &Path, owner: &str, replica: u32) -> Result<PathBuf, String> {
+    let dir = state
+        .join(crate::files::REPLICAS)
+        .join(crate::controller::pod_of(owner, replica));
+    if dir.as_os_str().len() + 1 + OUT.len().max(INCOMING.len()) > PATH_MAX {
+        return Err(format!(
+            "the state directory's path is too long for a socket in {}",
+            dir.display()
+        ));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for dir in [dir.parent().unwrap_or(&dir), &dir] {
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(dir)
 }
 
 /// Whether `text` is a resource's name. The names come from another node, so none with a `/`, `..` or `_` gets
@@ -563,6 +585,103 @@ pub(crate) async fn migrate_out(
         busy,
     )
     .await
+}
+
+/// The field of a Workload's status that holds the migrations asked for: replica number to `{to, phase}`.
+/// The API writes a record (`refusal` is checked first), and the scheduler's `switch` moves the replica
+/// and clears the record once its phase is `completed`.
+pub(crate) const RECORDS: &str = "migrations";
+
+/// Whether replica `replica` of the Workload at `key` may be migrated to node `to` now: `Ok`, or why not.
+/// `ready` says whether a node is Ready (heard from, has said what it has, and not lost).
+pub(crate) fn refusal(
+    store: &kith_api::store::Store,
+    key: &str,
+    replica: u32,
+    to: &str,
+    ready: &dyn Fn(&str) -> bool,
+) -> Result<(), kith_api::store::Error> {
+    use kith_api::kinds::{Hypervisor, Template};
+    use kith_api::store::Error;
+    let refuse = |why: String| Err(Error::Invalid(format!("{key} replica {replica}: {why}")));
+    if !key.starts_with("Workload/") {
+        return refuse("only a Workload's replica is migrated".into());
+    }
+    let resource = store.get(key).ok_or_else(|| Error::NotFound(key.to_string()))?;
+    let status = resource.status.as_ref().unwrap_or(&Value::Null);
+    if !status[RECORDS][replica.to_string()].is_null() {
+        return Err(Error::Conflict(format!("{key} replica {replica} is already migrating")));
+    }
+    let Some(from) = status["nodes"][replica.to_string()].as_str() else {
+        return refuse("it is not running".into());
+    };
+    if from == to {
+        return refuse(format!("it already runs on {to}"));
+    }
+    let Some(node) = store.get(&format!("Node/{to}")) else {
+        return refuse(format!("node {to} is not known"));
+    };
+    let cordon = |key: &str| crate::sched::has_record(&node.spec, key);
+    if node.spec["unschedulable"] == true || cordon(kith_sched::DRAIN) || cordon(crate::sched::UPDATE_CORDON) {
+        return refuse(format!("node {to} is cordoned"));
+    }
+    if node.spec["taints"].as_array().is_some_and(|taints| !taints.is_empty()) {
+        return refuse(format!("node {to} is tainted"));
+    }
+    if !ready(to) {
+        return refuse(format!("node {to} is not Ready"));
+    }
+    let template: Template =
+        serde_json::from_value(resource.spec["template"].clone()).map_err(|e| Error::Invalid(format!("{key}: {e}")))?;
+    if template.vms.is_empty() {
+        return refuse("it is not a VM".into());
+    }
+    if template
+        .vms
+        .iter()
+        .any(|vm| !matches!(vm.hypervisor, None | Some(Hypervisor::Qemu)))
+    {
+        return refuse("it is not QEMU".into());
+    }
+    if !template.device_claims.is_empty() {
+        return refuse("it holds a passed-through device".into());
+    }
+    // (Until slice C3, a disk that is not a read-only image is not moved: a Volume's copies and a writable one.)
+    for disk in template.vms.iter().flat_map(|vm| &vm.disks) {
+        if let Some(volume) = &disk.volume {
+            return refuse(format!(
+                "its disk on the Volume {volume} is replicated: not moved until slice C3"
+            ));
+        }
+        if disk.read_only != Some(true) {
+            let path = disk.path.as_deref().unwrap_or_default();
+            return refuse(format!("its disk {path} is a writable local disk"));
+        }
+    }
+    Ok(())
+}
+
+/// The placement of a Workload's replicas once its records are taken into account: a replica with a
+/// record stays on the node its status names, and one whose record is `completed` moves to the
+/// record's node. Returns the nodes and the records still open (what `RECORDS` then holds).
+pub(crate) fn switch(status: &Value, mut bound: Value) -> (Value, Value) {
+    let Some(records) = status[RECORDS].as_object() else {
+        return (bound, Value::Object(serde_json::Map::new()));
+    };
+    let mut open = serde_json::Map::new();
+    for (replica, record) in records {
+        if record["phase"] == "completed" {
+            if let Some(to) = record["to"].as_str() {
+                bound[replica] = to.into();
+            }
+        } else {
+            open.insert(replica.clone(), record.clone());
+            if let Some(now) = status["nodes"][replica].as_str() {
+                bound[replica] = now.into();
+            }
+        }
+    }
+    (bound, Value::Object(open))
 }
 
 #[cfg(test)]
@@ -1330,5 +1449,141 @@ mod hop {
         let _first = ask(&world, "default", "vm-0").await.expect("the first is let through");
         let why = ask(&world, "default", "vm-0").await.unwrap_err();
         assert!(why.contains("already"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod asking {
+    use super::*;
+    use kith_api::Resource;
+    use kith_api::store::{Error, Store};
+    use serde_json::json;
+
+    const NODES: &str = "
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: a }
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: b }
+spec: {}
+---
+";
+
+    const VM: &str = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: vm }
+spec:
+  template:
+    vms: [{ name: machine, memory: 1Gi, disks: [{ path: /srv/os.img, readOnly: true }] }]
+";
+
+    /// The store with `nodes` and the Workload `vm` (YAML documents), its replica 0 on node a.
+    fn store(nodes: &str, vm: &str) -> Store {
+        let mut store = Store::default();
+        for resource in Resource::from_source(&format!("{nodes}{vm}")).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        store
+            .set_status("Workload/default/vm", Some(json!({ "nodes": { "0": "a" } })))
+            .unwrap();
+        store
+    }
+
+    /// The refusal of moving replica 0 of `vm` to `to`, every node Ready, or why it is refused.
+    fn refused(store: &Store, to: &str) -> String {
+        match refusal(store, "Workload/default/vm", 0, to, &|_| true) {
+            Ok(()) => panic!("{to} is not refused"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn migrate_refused_takes_a_qemu_vm_with_no_writable_local_disk_to_a_ready_node() {
+        let store = store(NODES, VM);
+        assert!(refusal(&store, "Workload/default/vm", 0, "b", &|_| true).is_ok());
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_vm_that_is_not_qemu_is_refused() {
+        let vm = VM.replace("name: machine,", "name: machine, hypervisor: cloudHypervisor,");
+        assert!(refused(&store(NODES, &vm), "b").contains("not QEMU"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_passed_through_device_is_refused() {
+        let vm = VM.replace("  template:", "  template:\n    deviceClaims: [gpu]");
+        assert!(refused(&store(NODES, &vm), "b").contains("passed-through device"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_replicated_volume_disk_is_refused() {
+        let vm = VM.replace(
+            "disks: [{ path: /srv/os.img, readOnly: true }]",
+            "disks: [{ volume: data, size: 1Gi }]",
+        );
+        assert!(refused(&store(NODES, &vm), "b").contains("Volume"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_writable_local_disk_is_refused() {
+        let vm = VM.replace("readOnly: true", "readOnly: false");
+        assert!(refused(&store(NODES, &vm), "b").contains("writable local disk"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_replica_not_running_is_refused() {
+        let mut store = store(NODES, VM);
+        store
+            .set_status("Workload/default/vm", Some(json!({ "nodes": {} })))
+            .unwrap();
+        assert!(refused(&store, "b").contains("not running"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_the_same_node_is_refused() {
+        assert!(refused(&store(NODES, VM), "a").contains("already runs"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_cordoned_or_tainted_destination_is_refused() {
+        let cordoned = NODES.replace(
+            "metadata: { name: b }\nspec: {}",
+            "metadata: { name: b }\nspec: { unschedulable: true }",
+        );
+        assert!(refused(&store(&cordoned, VM), "b").contains("cordoned"));
+        let tainted = NODES.replace(
+            "metadata: { name: b }\nspec: {}",
+            "metadata: { name: b }\nspec: { taints: [{ key: kith.dev/other, effect: noSchedule }] }",
+        );
+        assert!(refused(&store(&tainted, VM), "b").contains("tainted"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_destination_that_is_not_ready_is_refused() {
+        let store = store(NODES, VM);
+        let why = refusal(&store, "Workload/default/vm", 0, "b", &|node| node != "b").unwrap_err();
+        assert!(why.to_string().contains("not Ready"), "{why}");
+    }
+
+    #[test]
+    fn migrate_refused_says_why_an_unknown_destination_is_refused() {
+        assert!(refused(&store(NODES, VM), "c").contains("not known"));
+    }
+
+    #[test]
+    fn migrate_refused_a_second_migration_of_a_replica_is_a_conflict() {
+        let mut store = store(NODES, VM);
+        store
+            .set_status(
+                "Workload/default/vm",
+                Some(json!({ "nodes": { "0": "a" }, "migrations": { "0": { "to": "b", "phase": "asked" } } })),
+            )
+            .unwrap();
+        let why = refusal(&store, "Workload/default/vm", 0, "b", &|_| true).unwrap_err();
+        assert!(matches!(why, Error::Conflict(_)), "{why}");
     }
 }

@@ -388,11 +388,14 @@ fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
                 want.push(("nodes", Value::Object(bound)));
             }
         } else if wants(resource).is_some() {
-            want.push(("nodes", of(&key, &made.bind)));
+            // A replica with a migration record stays on its node until the switch, which moves it.
+            let (bound, open) = crate::vm_migrate::switch(status, of(&key, &made.bind));
+            want.push(("nodes", bound));
             want.push(("unschedulable", of(&key, &made.unschedulable)));
             // Something to show when no node says anything (none yet, or none any more).
             if resource.kind == "Workload" {
                 want.push(("replicas", Value::from(resource.spec["replicas"].as_u64().unwrap_or(1))));
+                want.push((crate::vm_migrate::RECORDS, open));
             }
         }
         for (field, value) in want {
@@ -1902,5 +1905,47 @@ spec: { template: { containers: [{ name: run, image: img, volumeMounts: [{ volum
             writes.iter().all(|(_, fields)| !fields.contains_key("primary")),
             "{writes:?}"
         );
+    }
+
+    /// A Workload (`web`, two replicas of one CPU each) whose status says `status`.
+    fn web_with(status: Value) -> Store {
+        let mut store = Store::default();
+        for resource in Resource::from_source(CLUSTER).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        store.set_status("Workload/default/web", Some(status)).unwrap();
+        store
+    }
+
+    #[test]
+    fn migrate_switch_keeps_a_replica_on_its_source_while_its_record_lives() {
+        // a has one CPU for the two replicas: the scheduler would move one to b, the record keeps it on a.
+        let mut store = web_with(json!({
+            "nodes": { "0": "a", "1": "a" },
+            "migrations": { "0": { "to": "b", "phase": "streaming" } }
+        }));
+        let there = |node: &str| match node {
+            "a" => (Some((1.0, 8e9)), None),
+            _ => (Some((4.0, 8e9)), None),
+        };
+        let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+        kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+        let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
+        assert_eq!(status["nodes"]["0"], json!("a"), "{status}");
+        assert_eq!(status["migrations"]["0"]["phase"], json!("streaming"), "{status}");
+    }
+
+    #[test]
+    fn migrate_switch_moves_a_completed_replica_to_its_destination_and_clears_the_record() {
+        let mut store = web_with(json!({
+            "nodes": { "0": "a", "1": "a" },
+            "migrations": { "0": { "to": "b", "phase": "completed" } }
+        }));
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+        kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+        let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
+        assert_eq!(status["nodes"], json!({ "0": "b", "1": "a" }), "{status}");
+        assert_eq!(status["migrations"], json!({}), "{status}");
     }
 }

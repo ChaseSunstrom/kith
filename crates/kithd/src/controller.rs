@@ -136,6 +136,10 @@ struct Slot {
     tuned: Option<(Option<u64>, Option<u64>)>,
     /// Its template says `priority: idle` (T-1118): its cgroup is told so once it runs.
     idle: bool,
+    /// A VM replica that a migration to this node is streaming into (T-1270): started paused with its
+    /// incoming flags, and told where from by its control socket. Not in its mark: the switch that makes
+    /// it the replica's own leaves the unit it started as running.
+    incoming: bool,
     handle: Option<Handle>,
     state: &'static str,
     restarts: u32,
@@ -1623,6 +1627,19 @@ impl Controller {
                 let bound = |status: &Value| status["nodes"][replica.to_string()] == *me.unwrap_or_default();
                 allowed && (me.is_none() || resource.status.as_ref().is_some_and(bound))
             };
+            // A replica this node is streaming a migration into (T-1270): its record names this node,
+            // it is not this node's yet, and the record has not failed. It starts paused, with its incoming flags.
+            let incoming = |replica: u32| {
+                let record = resource
+                    .status
+                    .as_ref()
+                    .map(|status| &status[crate::vm_migrate::RECORDS][replica.to_string()]);
+                allowed
+                    && resource.kind == "Workload"
+                    && !here(replica)
+                    && record
+                        .is_some_and(|record| me.is_some_and(|me| record["to"] == *me) && record["phase"] != "failed")
+            };
             if (resource.kind == "Job" && !here(0)) || held_alone(&resource.kind, alone) {
                 // Bound here again later, or back from alone, it starts over, like after a restart.
                 self.jobs.remove(&key);
@@ -1669,7 +1686,10 @@ impl Controller {
                     (runs, not_before, RestartPolicy::Never)
                 }
                 _ => (
-                    numbers.into_iter().filter(|replica| here(*replica)).collect(),
+                    numbers
+                        .into_iter()
+                        .filter(|replica| here(*replica) || incoming(*replica))
+                        .collect(),
                     Instant::now(),
                     template.restart_policy.clone().unwrap_or(RestartPolicy::Always),
                 ),
@@ -1829,6 +1849,7 @@ impl Controller {
                             accounted: false,
                             tuned: None,
                             idle: template.priority == Some(kith_api::kinds::Priority::Idle),
+                            incoming: incoming(replica),
                             handle: None,
                             state: "pending",
                             restarts: 0,
@@ -3804,6 +3825,12 @@ async fn start(
         }
         Run::Exec(e) => {
             unit.command = e.command.clone();
+            // (T-1270: a VM that a migration streams in starts paused, and is told where from by its control
+            // socket. The flags are added here, not in the command the mark is made of.)
+            if slot.incoming {
+                let dir = crate::vm_migrate::incoming_dir(state, &slot.owner, slot.replica)?;
+                crate::vm::control(&mut unit.command, &dir.join(crate::vm::CONTROL), true)?;
+            }
             // (Through the root part, which takes it for made here: Kill and Delete name it.)
             root.exec(id, &unit, log("out")?, log("err")?)
         }
@@ -4408,6 +4435,18 @@ mod tests {
         assert!(slots["b"].start_at.is_none(), "the replica beside it is not touched");
     }
 
+    /// T-1270: the incoming flags are not in a unit's mark, so the switch that makes a streamed-in replica
+    /// the replica's own leaves the unit running as it was started, and a kithd that starts again keeps it.
+    #[test]
+    fn migrate_adopt_the_incoming_flags_are_not_in_the_mark() {
+        let mut slot = slot_of("Workload/default/vm", &[], "machine");
+        let own = mark(&slot);
+        slot.incoming = true;
+        assert_eq!(mark(&slot), own);
+        slot.incoming = false;
+        assert_eq!(mark(&slot), own);
+    }
+
     /// A slot of `owner`, with the device nodes `devices`, that runs the container `name`.
     fn slot_of(owner: &str, devices: &[&str], name: &str) -> Slot {
         let container: Container = serde_json::from_value(json!({ "name": name, "image": "img" })).unwrap();
@@ -4438,6 +4477,7 @@ mod tests {
             accounted: false,
             tuned: None,
             idle: false,
+            incoming: false,
             handle: None,
             state: "pending",
             restarts: 0,
