@@ -1315,8 +1315,8 @@ mod tests {
     /// An awk that fails is a build that stops, not one without its links.
     #[test]
     fn built_in_firmware_stops_when_awk_fails() {
-        let fake = std::env::temp_dir().join(format!("kithd-fake-awk-{}", std::process::id()));
-        std::fs::create_dir_all(&fake).unwrap();
+        // The guard holds the directory for the test's scope and removes it when the test ends.
+        let fake = crate::scratch::Scratch::new("kithd-fake-awk");
         std::fs::write(fake.join("awk"), "#!/bin/sh\nexit 2\n").unwrap();
         let mut mode = std::fs::metadata(fake.join("awk")).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
