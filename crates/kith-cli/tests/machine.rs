@@ -1,26 +1,21 @@
 //! `kith machine` (T-1209): a dev machine is an ordinary Workload of one replica and a
 //! replicated Volume, made by the CLI. Run against a local store file.
 
+mod common;
+
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-struct Sandbox(PathBuf);
+use common::Sandbox;
 
 impl Sandbox {
-    fn new(name: &str) -> Sandbox {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir)
-    }
-
     /// `kith ARGS` with HOME as given [default: the sandbox, which the caller owns].
     fn kith_at(&self, home: &Path, args: &[&str]) -> (i32, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_kith"))
             .args(args)
-            .current_dir(&self.0)
-            .env("KITH_STORE", self.0.join("store.json"))
+            .current_dir(self.path())
+            .env("KITH_STORE", self.path().join("store.json"))
             .env("HOME", home)
             .env("USER", "ada")
             .output()
@@ -30,12 +25,12 @@ impl Sandbox {
     }
 
     fn kith(&self, args: &[&str]) -> (i32, String, String) {
-        self.kith_at(&self.0, args)
+        self.kith_at(self.path(), args)
     }
 
     /// `kith apply` of a resource of the user's own, not a machine's.
     fn apply(&self, yaml: &str) {
-        std::fs::write(self.0.join("own.yaml"), yaml).unwrap();
+        std::fs::write(self.path().join("own.yaml"), yaml).unwrap();
         let (code, _, err) = self.kith(&["apply", "-f", "own.yaml"]);
         assert_eq!(code, 0, "{err}");
     }
@@ -381,11 +376,11 @@ fn kith_shell(sb: &Sandbox, socket: &Path, args: &[&str], stdio: [Stdio; 3]) -> 
     let [stdin, stdout, stderr] = stdio;
     Command::new(env!("CARGO_BIN_EXE_kith"))
         .args(args)
-        .current_dir(&sb.0)
+        .current_dir(sb.path())
         .env("KITH_SOCKET", socket)
         .env_remove("KITH_STORE")
         .env_remove("KITH_SERVER")
-        .env("HOME", &sb.0)
+        .env("HOME", sb.path())
         .env("USER", "ada")
         .stdin(stdin)
         .stdout(stdout)
@@ -406,8 +401,8 @@ fn machine_shell_gives_a_terminal_follows_its_window_and_returns_the_exit_code()
     if caller() == 0 {
         return;
     }
-    let sb = Sandbox::new("machine_shell");
-    let (socket, saw, say) = fake_kithd(&sb.0, machine_json(&sb));
+    let sb = Sandbox::short("machine_shell");
+    let (socket, saw, say) = fake_kithd(sb.path(), machine_json(&sb));
     say.send(said(1, b"ready$ ")).unwrap();
     let pty = nix::pty::openpty(None, None).unwrap();
     let mut master = File::from(pty.master);
@@ -497,8 +492,8 @@ fn machine_shell_without_a_terminal_runs_the_command_on_pipes() {
     if caller() == 0 {
         return;
     }
-    let sb = Sandbox::new("machine_shell_pipes");
-    let (socket, saw, say) = fake_kithd(&sb.0, machine_json(&sb));
+    let sb = Sandbox::short("machine_shell_pipes");
+    let (socket, saw, say) = fake_kithd(sb.path(), machine_json(&sb));
     say.send(said(1, b"out\n")).unwrap();
     say.send(said(2, b"err\n")).unwrap();
     // A machine that is not one is refused before anything is opened.
@@ -551,8 +546,8 @@ fn machine_shell_root_asks_for_root_and_says_why_it_is_refused() {
     if caller() == 0 {
         return;
     }
-    let sb = Sandbox::new("machine_shell_root");
-    let (socket, saw, say) = fake_kithd(&sb.0, machine_json(&sb));
+    let sb = Sandbox::short("machine_shell_root");
+    let (socket, saw, say) = fake_kithd(sb.path(), machine_json(&sb));
     // What kithd says where uid 0 in the container would be the node's root (kith-runtime's own_root).
     let why = "enter machine: --root is refused: the container has no user namespace of its own";
     let refusal = serde_json::json!({"kind": "Status", "status": "Failure", "reason": "InternalError", "code": 500, "message": why});
@@ -588,8 +583,8 @@ fn machine_get_error_is_not_absent() {
     if caller() == 0 {
         return;
     }
-    let sb = Sandbox::new("machine_get_error");
-    let socket = sb.0.join("kithd.sock");
+    let sb = Sandbox::short("machine_get_error");
+    let socket = sb.path().join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let log = seen.clone();
@@ -622,7 +617,7 @@ fn machine_get_error_is_not_absent() {
             .args(args)
             .env_remove("KITH_STORE")
             .env("KITH_SOCKET", &socket)
-            .env("HOME", &sb.0)
+            .env("HOME", sb.path())
             .env("USER", "ada")
             .output()
             .unwrap();
