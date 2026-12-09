@@ -751,6 +751,9 @@ pub struct Boot {
     /// The node's state is encrypted and not mounted yet (see crypt.rs): its lock record,
     /// and the config partition that holds it.
     pub sealed: Option<(crate::crypt::Record, std::path::PathBuf)>,
+    /// The lock record whose secret wraps the key copies this node keeps: `sealed`'s, or, started
+    /// again over a mounted state (`sealed` is None then), the config partition's.
+    pub held: Option<crate::crypt::Record>,
 }
 
 /// Told once this node has its state to use: at once where it is not encrypted, and where
@@ -1135,7 +1138,10 @@ pub fn early(again: bool) -> Boot {
     }
     // (An encrypted state waits for its key, and that for the network: see `main`.)
     // (Started again: an encrypted state was opened by the kithd before, and is mounted.)
-    let sealed = labelled("config").filter(|_| opens_sealed(installing, again, mounted(STATE)));
+    let config_device = labelled("config");
+    let sealed = config_device
+        .clone()
+        .filter(|_| opens_sealed(installing, again, mounted(STATE)));
     let sealed = sealed.and_then(|device| match crate::crypt::Record::read(&device) {
         Ok(record) => Some((record?, device)),
         Err(e) => {
@@ -1146,6 +1152,18 @@ pub fn early(again: bool) -> Boot {
             end(!erased)
         }
     });
+    // (The secret the key copies are wrapped under, also when started again over a mounted state, where `sealed` is None.)
+    let held = match crate::crypt::held_record(
+        sealed.as_ref().map(|(record, _)| record),
+        installing,
+        config_device.as_deref(),
+    ) {
+        Ok(held) => held,
+        Err(why) => {
+            crate::crypt::refuse_bare_copies(&why);
+            None
+        }
+    };
     // What the config says is obeyed below and measured by no firmware: it goes into the
     // TPM before the TPM is asked for the state's key (tpm.rs).
     if let (Some(told), Some(_), false) = (&told, &sealed, again) {
@@ -1210,6 +1228,7 @@ pub fn early(again: bool) -> Boot {
         args,
         install: options.install,
         sealed,
+        held,
     }
 }
 
