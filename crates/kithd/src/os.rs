@@ -182,6 +182,9 @@ pub struct Places {
     pub root: PathBuf,
     pub verity: PathBuf,
     pub esp: PathBuf,
+    /// A test's own directory, held so it is removed with the Places it serves; `None` where
+    /// the places are the real disk's.
+    guard: Option<crate::scratch::Scratch>,
 }
 
 /// Write an update into slot `into` (the one this node does not run from) and hand the
@@ -511,6 +514,7 @@ pub fn into_slot(
             root,
             verity,
             esp: esp.into(),
+            guard: None,
         };
         let mut block = Vec::new();
         let version = install(from, running, into, &places, |header| {
@@ -689,18 +693,22 @@ mod tests {
 
     /// A slot's places as files: partitions of 64 bytes, and an ESP with slot a in it.
     fn places(test: &str) -> Places {
-        let dir = std::env::temp_dir().join(format!("kith-os-{}-{test}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new(&format!("kith-os-{test}"));
         let esp = dir.join("esp");
         std::fs::create_dir_all(&esp).unwrap();
         for partition in ["root", "verity"] {
             std::fs::write(dir.join(partition), [0; 64]).unwrap();
         }
         std::fs::write(esp.join("kith-1-a.efi"), "old a").unwrap();
+        let root = dir.join("root");
+        let verity = dir.join("verity");
+        // The guard travels with the places: a test holding them keeps the directory, and one
+        // that drops them leaves nothing behind in TMPDIR.
         Places {
-            root: dir.join("root"),
-            verity: dir.join("verity"),
+            root,
+            verity,
             esp,
+            guard: Some(dir),
         }
     }
 
@@ -737,7 +745,7 @@ mod tests {
 
     #[test]
     fn os_writes_an_update_into_the_other_slot_with_three_tries() {
-        let places = places("writes");
+        let (places, _guard) = places("writes");
         std::fs::write(places.esp.join("kith-0-b+0-3.efi"), "a b that failed").unwrap();
         let update = packed(&PIECES, HASH);
         let wrote = install(&mut update.as_slice(), "kith.slot=a", 'b', &places, |_| Ok(())).unwrap();
