@@ -444,7 +444,57 @@ while [ $# -gt 0 ]; do
     *) echo "vm.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
     esac
 done
-case $test in '' | init | image | update | modules | modules-state | rollout | install | vps | netboot | crypt | tpm | duress | blackout | share | pods | poddns | services | mesh | compose | quota | kube | worker | chaos | home | access | policy | tunnel | outlive | handover | privilege | nested | nofile | alone | disk | clock | clockleader | encrypt | fido2) ;; *) echo "vm.sh: --test knows: init, image, update, modules, modules-state, clock, clockleader, disk, encrypt, rollout, install, vps, netboot, crypt, tpm, duress, blackout, alone, share, pods, poddns, services, mesh, compose, quota, kube, worker, chaos, home, access, policy, tunnel, outlive, handover, privilege, nested, nofile, fido2" >&2; exit 2 ;; esac
+# (The tests vm.sh knows, one name per line, so a lane that adds one does not
+# collide with another's; a blank line is the nameless test, which runs everything.)
+vm_test_known='
+init
+    image
+    update
+    modules
+    modules-state
+    rollout
+    install
+    vps
+    netboot
+    crypt
+    tpm
+    duress
+    blackout
+    share
+    pods
+    poddns
+    services
+    mesh
+    compose
+    quota
+    kube
+    worker
+    chaos
+    home
+    access
+    policy
+    tunnel
+    outlive
+    handover
+    privilege
+    nested
+    nofile
+    alone
+    disk
+    clock
+    clockleader
+    encrypt
+    fido2'
+vm_test_in_list() {
+    for vm_name in $vm_test_known; do
+        [ "$vm_name" = "$1" ] && return 0
+    done
+    return 1
+}
+if [ -n "$test" ] && ! vm_test_in_list "$test"; then
+    echo "vm.sh: --test knows one name per line, listed in vm_test_known above" >&2
+    exit 2
+fi
 # (From here on the TPM test is the encrypted one, with its own end.)
 sealing='' duress=''
 [ "$test" != tpm ] || test=crypt sealing=1
