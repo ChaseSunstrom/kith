@@ -349,13 +349,18 @@ case "${1-}" in
     ;;
 esac
 [ "${1-}" != --fan ] || shift
+# The COMMIT is optional: a first word that is an option (cargo's, as in `-p kithd --bin kithd netboot`)
+# means HEAD and the words are cargo's ARGS. Without KITH_REMOTE the COMMIT is dropped, not run.
+commit=HEAD
+case "${1-}" in
+'') [ $# -eq 0 ] || shift ;;
+--tree) shift; [ -z "${KITH_REMOTE-}" ] || commit=$(tree_commit) ;;
+-*) ;;
+*) commit=$1; shift ;;
+esac
 if [ -z "${KITH_REMOTE-}" ]; then
-    [ $# -lt 1 ] || shift
     echo "remote.sh: KITH_REMOTE is not set: cargo test here, on the working tree" >&2
     [ $# -gt 0 ] || set -- --workspace
     exec cargo test "$@"
 fi
-commit=${1:-HEAD}
-[ $# -lt 1 ] || shift
-[ "$commit" != --tree ] || commit=$(tree_commit)
 fan "$commit" "$@"
