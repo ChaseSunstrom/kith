@@ -4,7 +4,7 @@
 //
 // What is shown is other people's text (names, messages, logs): it goes into the page as
 // text nodes only, and the page's policy allows no script or style but its own files.
-import { at, blank, diffLines, entriesCheck, health, keyOf, lamps, resourceOf, shape, summary, written } from './forms.js';
+import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, resourceOf, scanPane, shape, summary, written } from './forms.js';
 import { installPart } from './install.js';
 import { dashPart } from './dash.js';
 import { PROTOCOL, shellPart, socketUrl } from './shell.js';
@@ -654,7 +654,15 @@ function logsPane() {
     }
   }
   follow();
-  return h('div', { class: 'logs-box' }, h('div', { class: 'tools' }, unit, replica), out);
+  // The Scan of this container's image runs on the node the pick names (a replica's node is not in its status).
+  const nodes = [...new Set(state.resources.filter((resource) => resource.kind === 'Node').map((resource) => resource.metadata.name))];
+  const nodePick = h('label', { class: 'dim' }, 'node ', h('select', {}, nodes.map((name) => h('option', {}, name))));
+  const scan = nodes.length && scanPane({
+    h, api,
+    node: () => nodePick.querySelector('select').value,
+    image: () => imageOf(live(key) ?? {}, unit.querySelector('select').value),
+  });
+  return h('div', { class: 'logs-box' }, h('div', { class: 'tools' }, unit, replica, scan ? nodePick : null, scan || null), out);
 }
 
 const TABS = [
