@@ -49,6 +49,8 @@
 #   sh ci/vm.sh --test outlive  one node: kithd killed under a pod, an exec unit and Jobs: the machine
 #                               stays up, kithd serves again and takes them back as they ran; ten
 #                               kills in a minute restart the machine
+#   sh ci/vm.sh --test latecard one node: a network card plugged in after the boot comes up and takes a
+#                               DHCP lease within 10 s; the card that asks gets SLAAC and the DHCP name server
 #   sh ci/vm.sh --test handover one node: a kithd-only release taken with no restart (boot id and pod
 #                               process kept, the new version reported); a changed kernel restarts it
 #   sh ci/vm.sh --test nested   one node: a container with kith's defaults, then with each opening in
@@ -98,8 +100,7 @@ usage: sh ci/vm.sh [--kernel FILE] [--initrd FILE] [--disk IMAGE] [--append ARGS
 Boots a kernel in QEMU (KVM), prints the serial console, and exits 0 once the guest
 has said something of kithd's (a line containing "kithd"), 1 if it did not.
 
-  --kernel FILE    any kernel image (default: the host's /boot/vmlinuz-*; with none readable
-                   there, the image's own, built here, only if KITH_VM_BUILD_KERNEL=1)
+  --kernel FILE    any kernel image (default: the host's /boot/vmlinuz-*)
   --initrd FILE    any initramfs, plain or compressed cpio
                    (default: one made here, whose /init is the static kithd)
   --disk IMAGE     any raw disk image, attached as a virtio disk (/dev/vda); the VM
@@ -253,6 +254,12 @@ has said something of kithd's (a line containing "kithd"), 1 if it did not.
                    unit and a Job; the machine stays up, kithd serves again within
                    2 s and takes each back as it ran; killed ten times in a minute,
                    the machine restarts
+  --test latecard  instead: one node with ci/pod.rs on its disk and a PCIe root port free:
+                   a second user-network card is added through the monitor after the
+                   boot (netdev_add, device_add); kithd brings it up and it takes a
+                   DHCP lease within 10 s. The card that asks at boot has a SLAAC IPv6
+                   address (QEMU's router advertisement, nothing of kithd's) and
+                   /run/resolv.conf lists the DHCP server, kith.ip's empty list gone
   --test handover  instead: one node on the mesh with ci/pod.rs as an image: a release that
                    differs from the running slot in kithd alone is handed over to with no
                    restart (same boot id, same pod process, the new version reported), and
@@ -479,6 +486,7 @@ vm_test_known='
     privilege
     nested
     nofile
+    latecard
     alone
     disk
     clock
@@ -722,14 +730,12 @@ if [ -z "$kernel" ]; then
     for k in "/boot/vmlinuz-$(uname -r)" "/lib/modules/$(uname -r)/vmlinuz" /boot/vmlinuz-* /boot/vmlinuz; do
         [ -r "$k" ] && { kernel=$k; break; }
     done
-    # (A machine with no kernel of its own, as a cluster Job's is, starts the image's: built here if need be, but only
-    # where the Job says so with KITH_VM_BUILD_KERNEL=1; a plain run would compile a kernel for minutes.)
-    if [ -z "$kernel" ] && [ -n "${KITH_VM_BUILD_KERNEL:-}" ]; then
+    # (A machine with no kernel of its own, as a cluster Job's is, starts the image's: built here if need be.)
+    if [ -z "$kernel" ]; then
         [ -r "$root/target/os/vmlinuz" ] || sh "$root/os/build.sh" --out "$root/target/os" >&2 || { [ $? -ne 3 ] || skip "no readable kernel in /boot (pass --kernel), and this machine cannot build the image's"; exit 1; }
         kernel=$root/target/os/vmlinuz
     fi
 fi
-[ -n "$kernel" ] || skip "no readable kernel in /boot (pass --kernel, or set KITH_VM_BUILD_KERNEL=1 to build the image's)"
 [ -r "$kernel" ] || skip "kernel $kernel is not readable"
 
 if [ -z "$initrd" ]; then

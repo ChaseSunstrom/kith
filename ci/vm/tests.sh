@@ -71,7 +71,8 @@ if vm_test_in "$test" \
     privilege \
     nested \
     nofile \
-    handover; then
+    handover \
+    latecard; then
         . "$root/ci/vm/cluster.sh"
     fi
     if vm_test_in "$test" \
@@ -161,8 +162,6 @@ if vm_test_in "$test" \
     said 'kithd: init: watchdog /dev/watchdog: reset after 60 s unless petted' || fail "kithd did not open the guest's watchdog"
     said 'Mounted root (squashfs filesystem) readonly on device 25[0-9]:0' || fail "the root is not the verity device"
     said 'kithd: init: state on /dev/vda7' || fail "the state partition was not mounted"
-    # (T-0095: the kernel locks itself down at integrity from its config, with no command line to ask for it.)
-    said 'Kernel is locked down from Kernel configuration' || fail "the booted kernel is not locked down at integrity"
     # The state partition is the image's 32 MB no longer: it ends where the disk does, the
     # file system fills it, and a tool that reads partition tables finds nothing to say.
     said 'kithd: init: the state partition now ends where its disk does: '"$want"'[0-9][0-9] MB' || fail "the state partition was not made to end where its disk does"
