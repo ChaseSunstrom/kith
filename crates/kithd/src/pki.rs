@@ -334,14 +334,7 @@ impl Ca {
         }
         // A file that is not there is none; one that is there and cannot be read is an error (a new
         // key made over it would end the CA every device trusts).
-        let read = |file: &str| -> Fallible<Option<String>> {
-            let Some(dir) = &self.dir else { return Ok(None) };
-            match std::fs::read_to_string(dir.join(file)) {
-                Ok(text) => Ok(Some(text)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(format!("reading {file}: {e}")),
-            }
-        };
+        let read = |file: &str| read_optional(self.dir.as_deref(), file);
         let key_pem = match held.as_ref() {
             Some(lan) => Some(lan.key.serialize_pem()),
             None => read("lan-ca.key")?,
@@ -440,6 +433,17 @@ impl Ca {
         let issuer = Issuer::new(ca_params(), &self.key);
         let cert = tls("signing the certificate", params.signed_by(&key, &issuer))?;
         Ok((cert.pem(), key))
+    }
+}
+
+/// The text of `file` in `dir`: none with no directory or no such file; an error when the file is
+/// there and cannot be read (a new key made over it would end the CA every device trusts).
+fn read_optional(dir: Option<&Path>, file: &str) -> Fallible<Option<String>> {
+    let Some(dir) = dir else { return Ok(None) };
+    match std::fs::read_to_string(dir.join(file)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("reading {file}: {e}")),
     }
 }
 

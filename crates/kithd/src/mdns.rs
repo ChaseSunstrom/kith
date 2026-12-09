@@ -85,7 +85,8 @@ fn name_at(packet: &[u8], mut at: usize) -> Option<(String, usize)> {
             len if len > 63 => return None,
             len => {
                 let label = std::str::from_utf8(packet.get(at + 1..at + 1 + len)?).ok()?;
-                if name.len() + len + 1 > 255 {
+                // (A dot inside a label is no separator: `web.kith` then `local` is not `web.kith.local`.)
+                if label.contains('.') || name.len() + len + 1 > 255 {
                     return None;
                 }
                 if !name.is_empty() {
@@ -135,15 +136,22 @@ fn response<'a>(names: impl Iterator<Item = &'a String>, ours: Ipv4Addr) -> Vec<
         if name.split('.').any(|label| label.is_empty() || label.len() > 63) {
             continue;
         }
+        let mut record = Vec::new();
         for label in name.split('.') {
-            out.push(label.len() as u8);
-            out.extend_from_slice(label.as_bytes());
+            record.push(label.len() as u8);
+            record.extend_from_slice(label.as_bytes());
         }
-        out.push(0);
-        out.extend_from_slice(&[0, 1, 0x80, 1]);
-        out.extend_from_slice(&TTL.to_be_bytes());
-        out.extend_from_slice(&[0, 4]);
-        out.extend_from_slice(&ours.octets());
+        record.push(0);
+        record.extend_from_slice(&[0, 1, 0x80, 1]);
+        record.extend_from_slice(&TTL.to_be_bytes());
+        record.extend_from_slice(&[0, 4]);
+        record.extend_from_slice(&ours.octets());
+        // (Whole records within one frame: the names past it are not announced, and their queries
+        // still get them.)
+        if out.len() + record.len() > MAX_PACKET {
+            break;
+        }
+        out.extend_from_slice(&record);
         count += 1;
     }
     out[6..8].copy_from_slice(&count.to_be_bytes());
@@ -359,7 +367,7 @@ pub async fn run(shared: Arc<Shared>, only: Vec<String>, stopping: watch::Receiv
         .and_then(|fd| UdpSocket::from_std(fd.into()).map_err(|e| nix::Error::from_raw(e.raw_os_error().unwrap_or(0))));
     let socket = match opened {
         Ok(socket) => socket,
-        Err(e) => return eprintln!("kithd: mdns: opening UDP {PORT}: {e}"),
+        Err(e) => return eprintln!("kithd: mdns: opening UDP {PORT}, so mDNS is off on this node: {e}"),
     };
     match only.is_empty() {
         true => eprintln!("kithd: mdns: answering for NAME{LAN_SUFFIX} on UDP {PORT}, on every LAN interface"),
@@ -661,6 +669,9 @@ mod tests {
     fn mdns_answers_only_on_the_interfaces_it_is_told_to() {
         assert!(links(&["no-such-interface0".to_string()]).is_empty());
         let all = links(&[]);
+        if all.is_empty() {
+            return no_multicast("no LAN interface");
+        }
         for link in &all {
             let name = nix::net::if_::if_indextoname(link.index as u32)
                 .unwrap()
@@ -683,6 +694,30 @@ mod tests {
         let out = answer(&query(&ask), &all, Ipv4Addr::new(10, 9, 0, 1)).unwrap();
         assert_eq!(records(&out).len(), QUESTIONS);
         assert!(out.len() < 1472, "{}", out.len());
+    }
+
+    /// An unsolicited announcement of more names than a frame holds is cut at whole records, not sent over it.
+    #[test]
+    fn mdns_an_announcement_of_many_names_is_cut_at_a_frame() {
+        let label = "a".repeat(63);
+        let all: BTreeSet<String> = (0..40).map(|n| format!("{n:02}{}{LAN_SUFFIX}", &label[2..])).collect();
+        let out = response(all.iter(), Ipv4Addr::new(10, 9, 0, 1));
+        assert!(out.len() <= MAX_PACKET, "{}", out.len());
+        let sent = records(&out).len();
+        assert!(sent > 0 && sent < all.len(), "{sent}");
+    }
+
+    /// A question whose label holds a dot is no name: `web.kith` then `local` is not `web.kith.local`.
+    #[test]
+    fn mdns_refuses_a_label_with_a_dot_in_it() {
+        let set = names(&[WEB]);
+        let mut packet = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        packet.push(8);
+        packet.extend_from_slice(b"web.kith");
+        packet.push(5);
+        packet.extend_from_slice(b"local");
+        packet.extend_from_slice(&[0, 0, 1, 0, 1]);
+        assert!(answer(&packet, &set, Ipv4Addr::new(10, 9, 0, 1)).is_none());
     }
 
     /// The real thing on a loopback: a query to the group is answered, one for another name is

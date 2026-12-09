@@ -9,12 +9,11 @@
 //! impersonate `example.com` to it.
 
 use super::*;
+use kith_api::kinds::LAN_SUFFIX;
 #[cfg(test)]
 use rcgen::SanType;
 use rcgen::{CidrSubnet, GeneralSubtree, NameConstraints};
 
-/// Every LAN name ends in this, after one label.
-pub const SUFFIX: &str = kith_api::kinds::LAN_SUFFIX;
 /// How long a leaf lasts: it is made again in its last third (`ingress::fresh`).
 const LEAF_LIFE: Duration = Duration::from_secs(90 * 86_400);
 
@@ -37,7 +36,7 @@ fn root_params() -> CertificateParams {
     // (rcgen has no URI subtree: a URI is no name a TLS client matches a server against.)
     params.name_constraints = Some(NameConstraints {
         permitted_subtrees: vec![
-            GeneralSubtree::DnsName(SUFFIX.into()),
+            GeneralSubtree::DnsName(LAN_SUFFIX.into()),
             GeneralSubtree::Rfc822Name("kith-lan.invalid".into()),
         ],
         excluded_subtrees: vec![
@@ -103,7 +102,7 @@ impl Lan {
         if ends > self.until {
             return Err("the LAN CA's certificate ends before a new leaf would: make a new LAN root".into());
         }
-        self.sign(vec![format!("{label}{SUFFIX}")])
+        self.sign(vec![format!("{label}{LAN_SUFFIX}")])
     }
 
     /// Whatever `names`, which the root's constraint is for a verifier to refuse (a test's).
@@ -145,22 +144,19 @@ impl Ca {
         if let Some(root) = held.as_ref() {
             return Ok(root.clone());
         }
-        let read = |file: &str| -> Fallible<Option<String>> {
-            let Some(dir) = &self.dir else { return Ok(None) };
-            match std::fs::read_to_string(dir.join(file)) {
-                Ok(text) => Ok(Some(text)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(format!("reading {file}: {e}")),
-            }
-        };
+        let read = |file: &str| read_optional(self.dir.as_deref(), file);
         let root = match (read("lan.key")?, read("lan.crt")?) {
             (Some(key), Some(cert)) => Lan::read(&key, cert)?,
             (None, None) => {
                 let made = Lan::create()?;
                 if let Some(dir) = &self.dir {
-                    // (The key first: a certificate with no key beside it is the one that is refused.)
-                    write_private(&dir.join("lan.key"), &made.key_pem())?;
-                    write_private(&dir.join("lan.crt"), &made.cert)?;
+                    // (The key first: a certificate with no key beside it is the one that is refused.
+                    // Each whole, so a crash mid-write leaves no half of either.)
+                    let put = |file: &str, text: &str| {
+                        write_whole(&dir.join(file), text.as_bytes()).map_err(|e| format!("writing {file}: {e}"))
+                    };
+                    put("lan.key", &made.key_pem())?;
+                    put("lan.crt", &made.cert)?;
                 }
                 made
             }

@@ -264,18 +264,7 @@ fn exposed_in(store: &Store, prefix: Ipv6Addr, view: bool) -> (BTreeMap<String, 
             refused.insert(key, message);
             continue;
         }
-        let kept_for = match kept.get(namespace) {
-            Some(own) if own.keeps(&host) => None,
-            Some(own) => Some(format!(
-                "the namespace {namespace} exposes only its Namespace's hosts ({}), and {host} is not one",
-                own.hosts.join(", ").to_ascii_lowercase()
-            )),
-            None => kept
-                .iter()
-                .find(|(_, other)| other.keeps(&host))
-                .map(|(other, _)| format!("the host {host} is kept for the namespace {other} (its Namespace's hosts)")),
-        };
-        if let Some(message) = kept_for {
+        if let Some(message) = namespace_refusal(&kept, namespace, &host) {
             refused.insert(key, message);
             continue;
         }
@@ -323,8 +312,24 @@ fn exposed_in(store: &Store, prefix: Ipv6Addr, view: bool) -> (BTreeMap<String, 
             },
         );
     }
-    lan_hosts(&services, prefix, &mut hosts, &mut refused);
+    lan_hosts(&services, prefix, &kept, &mut hosts, &mut refused);
     (hosts, refused)
+}
+
+/// Why `host` may not be exposed by `namespace`, for the hosts its Namespace keeps (`kept`, the
+/// Namespaces with a host list): one the namespace keeps is its own; one another keeps is refused.
+fn namespace_refusal(kept: &BTreeMap<&str, NamespaceSpec>, namespace: &str, host: &str) -> Option<String> {
+    match kept.get(namespace) {
+        Some(own) if own.keeps(host) => None,
+        Some(own) => Some(format!(
+            "the namespace {namespace} exposes only its Namespace's hosts ({}), and {host} is not one",
+            own.hosts.join(", ").to_ascii_lowercase()
+        )),
+        None => kept
+            .iter()
+            .find(|(_, other)| other.keeps(host))
+            .map(|(other, _)| format!("the host {host} is kept for the namespace {other} (its Namespace's hosts)")),
+    }
 }
 
 /// The LAN names (T-1213) of the Services that opted in (`spec.lan`), added to `hosts`: each is
@@ -335,6 +340,7 @@ fn exposed_in(store: &Store, prefix: Ipv6Addr, view: bool) -> (BTreeMap<String, 
 fn lan_hosts(
     services: &[&Resource],
     prefix: Ipv6Addr,
+    kept: &BTreeMap<&str, NamespaceSpec>,
     hosts: &mut BTreeMap<String, Exposed>,
     refused: &mut BTreeMap<String, String>,
 ) {
@@ -342,27 +348,31 @@ fn lan_hosts(
         let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
             continue;
         };
-        let port = spec.ports.iter().find(|port| port.protocol != Some(Protocol::Udp));
-        let (Some(name), Some(port)) = (spec.lan_name(&service.metadata.name), port) else {
+        let Some(name) = spec.lan_name(&service.metadata.name) else {
             continue;
         };
         let key = service.key();
+        let port = spec.ports.iter().find(|port| port.protocol != Some(Protocol::Udp));
         let host = format!("{name}{LAN_SUFFIX}");
+        let namespace = key.split('/').nth(1).unwrap_or_default().to_string();
         let why = if crate::services::headless(service) {
             Some("a headless Service has no address to answer on the LAN with".to_string())
+        } else if port.is_none() {
+            // (Refused, not skipped: the Apply took its name, so the status must say why it is not on the LAN.)
+            Some("a LAN name needs a TCP port: a Service with only UDP ports has none to show".to_string())
         } else if !kith_api::kinds::lan_label(&name) {
             Some(format!("`{name}` is not a LAN name (one DNS label): give `lan.name`"))
         } else if hosts.contains_key(&host) {
             // (Not whose: a namespace learns nothing of another's by it.)
             Some(format!("the LAN name {host} is already taken"))
         } else {
-            None
+            namespace_refusal(kept, &namespace, &host)
         };
         if let Some(why) = why {
             refused.entry(key).or_insert(why);
             continue;
         }
-        let namespace = key.split('/').nth(1).unwrap_or_default().to_string();
+        let Some(port) = port else { continue };
         let address = kith_mesh::service_address(prefix, &namespace, &service.metadata.name);
         let exposed = Exposed {
             namespace,
@@ -1125,7 +1135,7 @@ async fn put(shared: &Shared, key: &str, data: Value) -> Result<(), String> {
 /// ingress nodes serve it from its Secret as any other: `look`). A host is tried once in half a
 /// minute (`tried`): one the store refuses is not made again at every change of it.
 async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried: &mut BTreeMap<String, u64>) {
-    let (named, kept, due) = {
+    let (named, kept, held) = {
         let state = shared.store.lock().expect("nothing panics holding the store");
         let hosts = exposed(&state.store, prefix).0;
         let hosts: Vec<(&String, &Exposed)> = hosts.iter().filter(|(host, _)| host.ends_with(LAN_SUFFIX)).collect();
@@ -1136,13 +1146,17 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
                 .zip(held.get("tls.key"))
                 .is_some_and(|(chain, key)| fresh(chain, key, host, at))
         };
-        let due: Vec<(String, String)> = hosts
+        // (Each with whether its certificate is held and fresh: whether the root below makes it again.)
+        let held: Vec<(String, String, bool)> = hosts
             .iter()
-            .map(|(host, of)| (host.to_string(), tls_secret(host, of)))
-            .filter(|(host, key)| !good(key, host))
+            .map(|(host, of)| {
+                let key = tls_secret(host, of);
+                let fine = good(&key, host);
+                (host.to_string(), key, fine)
+            })
             .collect();
         let kept = secret(&state.store, LAN_CA).get("ca.crt").cloned();
-        (!hosts.is_empty(), kept, due)
+        (!hosts.is_empty(), kept, held)
     };
     // (The root is made only once a Service has a LAN name: a CA node with none makes no key.)
     if !named {
@@ -1157,12 +1171,21 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
     };
     let lately =
         |tried: &BTreeMap<String, u64>, what: &str| tried.get(what).is_some_and(|at| now().saturating_sub(*at) < 30);
-    if kept.as_deref() != Some(lan.cert.as_str()) && !lately(tried, LAN_CA) {
+    // A root made again (its `lan.key` and `lan.crt` removed, T-1213) signs none of the leaves
+    // held: each is made again under it, fresh or not, or a client that trusts the new root would
+    // be told a certificate it does not verify under.
+    let rotated = kept.as_deref() != Some(lan.cert.as_str());
+    if rotated && !lately(tried, LAN_CA) {
         tried.insert(LAN_CA.to_string(), now());
         if let Err(e) = put(shared, LAN_CA, json!({ "ca.crt": lan.cert })).await {
             eprintln!("kithd: ingress: keeping the LAN CA's certificate: {e}");
         }
     }
+    let due: Vec<(String, String)> = held
+        .into_iter()
+        .filter(|(_, _, fine)| rotated || !fine)
+        .map(|(host, key, _)| (host, key))
+        .collect();
     for (host, key) in due {
         if lately(tried, &host) {
             continue;
@@ -1933,7 +1956,9 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         let (at, serving, web) = open_443_with(Limits::new(8, 8)).await;
         // Nothing made yet: no order for an authority (a LAN name is the LAN CA's), and no certificate.
         let (wanting, account, naming) = look(&store, prefix, &web, false);
-        assert!((wanting.is_empty(), account.is_none(), naming.is_empty()) == (true, true, true));
+        assert!(wanting.is_empty(), "no order for a LAN name");
+        assert!(account.is_none(), "no ACME account for a LAN name");
+        assert!(naming.is_empty(), "no name to say for a LAN name");
         let connect = |config: rustls::ClientConfig, name: &'static str| async move {
             let tcp = TcpStream::connect(at).await.unwrap();
             let name = rustls::pki_types::ServerName::try_from(name).unwrap();
@@ -3265,6 +3290,20 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
             secret(&state.store, "Secret/shop/tls-web.kith.local")
         };
         assert_eq!(again, made);
+
+        // A root other than the one held (as after its files were removed and made again) is kept
+        // in its place, and the leaf made under the old one is made again, though it is fresh.
+        put(&shared, LAN_CA, json!({ "ca.crt": "an older LAN root" }))
+            .await
+            .unwrap();
+        tried.clear();
+        keep_lan(&shared, held, prefix, &mut tried).await;
+        let remade = {
+            let state = shared.store.lock().unwrap();
+            secret(&state.store, "Secret/shop/tls-web.kith.local")
+        };
+        assert_ne!(remade, made);
+        assert!(crate::pki::certified(&remade["tls.crt"], &remade["tls.key"], "web.kith.local").is_ok());
     }
 
     /// A host that says `issuer: cluster` gets its certificate from the cluster CA, by the node
