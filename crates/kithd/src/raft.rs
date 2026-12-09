@@ -243,13 +243,30 @@ async fn append(
     State(shared): State<Arc<Shared>>,
     Json(rpc): Json<AppendEntriesRequest<TypeConfig>>,
 ) -> Answer<AppendEntriesResponse<NodeId>> {
+    let from = rpc.vote.leader_id().voted_for();
     let answer = shared.raft.append_entries(rpc).await;
-    if !matches!(answer, Ok(AppendEntriesResponse::HigherVote(_))) {
+    let leader = shared.raft.metrics().borrow().current_leader;
+    if accepts(&answer, from, leader) {
         *LEADER_HEARD
             .lock()
             .expect("nothing panics holding the leader's contact") = Some(Instant::now());
     }
     Json(answer)
+}
+
+/// Is an append from `from` one this node takes from its leader now (`leader`)? Accepted (`Success`)
+/// or refused for its log only (`Conflict`, still the leader talking); not an error, nor a higher
+/// term's vote, and not one from a node that is not the leader this node follows.
+pub(crate) fn accepts(
+    answer: &Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>,
+    from: Option<NodeId>,
+    leader: Option<NodeId>,
+) -> bool {
+    matches!(
+        answer,
+        Ok(AppendEntriesResponse::Success | AppendEntriesResponse::Conflict)
+    ) && from.is_some()
+        && from == leader
 }
 
 /// How long a store may go without a sign from the cluster and still be taken as current: the
@@ -261,14 +278,16 @@ pub const CURRENT: Duration = Duration::from_secs(10);
 static LEADER_HEARD: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Is this node's store current? A single node is its own quorum. A leader is current while a
-/// quorum acknowledged it within `CURRENT`; a follower while it took an append from its leader
-/// within it. No leader known: not current.
+/// quorum acknowledged it within `CURRENT`. A follower is current while it took an append from its
+/// leader within `CURRENT` and a majority of the voters (itself counted) was heard within it
+/// (`majority`): a minority cut off with a stale leader is not. No leader known: not current.
 pub(crate) fn current_by(
     solo: bool,
     me: NodeId,
     leader: Option<NodeId>,
     quorum_ack_ms: Option<u64>,
     leader_heard: Option<Instant>,
+    majority: bool,
     now: Instant,
 ) -> bool {
     if solo {
@@ -276,25 +295,53 @@ pub(crate) fn current_by(
     }
     match leader {
         Some(leader) if leader == me => quorum_ack_ms.is_some_and(|ms| ms <= CURRENT.as_millis() as u64),
-        Some(_) => leader_heard.is_some_and(|at| now.saturating_duration_since(at) <= CURRENT),
+        Some(_) => majority && leader_heard.is_some_and(|at| now.saturating_duration_since(at) <= CURRENT),
         None => false,
     }
 }
 
-/// `current_by` for this node, from its raft metrics and the last append it took.
+/// The name of the Node that is voter `id`, if exactly one Node carries it.
+fn voter_name(shared: &Shared, id: NodeId) -> Option<String> {
+    match voter(shared, id) {
+        Found::One(name, _) => Some(name),
+        Found::No | Found::Many => None,
+    }
+}
+
+/// Is a majority of `voters` in `heard` (the voters heard within `CURRENT`, this node among them)?
+pub(crate) fn majority_of(voters: usize, heard: usize) -> bool {
+    heard > voters / 2
+}
+
+/// `current_by` for this node, from its raft metrics, the last append it took, and what the
+/// members have heard within the window (`members.rs`: every node pings every node each 2 s, and
+/// news relayed is as old as the first hearing).
 pub fn current(shared: &Shared) -> bool {
     let metrics = shared.raft.metrics().borrow().clone();
-    let solo = metrics.membership_config.membership().voter_ids().collect::<Vec<_>>() == [metrics.id];
+    let voters: Vec<NodeId> = metrics.membership_config.membership().voter_ids().collect();
+    let solo = voters == [metrics.id];
     let heard = *LEADER_HEARD
         .lock()
         .expect("nothing panics holding the leader's contact");
+    let now = Instant::now();
+    let reached = voters
+        .iter()
+        .filter(|&&voter| {
+            voter == metrics.id
+                || match voter_name(shared, voter) {
+                    Some(name) => shared.members.lost_for(&name, now).is_some_and(|gone| gone <= CURRENT),
+                    None => false,
+                }
+        })
+        .count();
     current_by(
         solo,
         metrics.id,
         metrics.current_leader,
         metrics.millis_since_quorum_ack,
         heard,
-        Instant::now(),
+        majority_of(voters.len(), reached),
+        now,
     )
 }
 

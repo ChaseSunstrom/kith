@@ -1043,49 +1043,58 @@ pub(crate) mod tests {
 
     #[test]
     fn people_freshness() {
+        use crate::raft::{CURRENT, accepts, current_by, majority_of};
+        use kith_store::openraft::raft::AppendEntriesResponse;
         let now = Instant::now();
-        let window = crate::raft::CURRENT;
+        let window = CURRENT.as_millis() as u64;
         // A single node is its own quorum: current with no signal at all.
-        assert!(crate::raft::current_by(true, 1, Some(1), None, None, now));
-        // A leader: a quorum acknowledged it within the window.
-        assert!(crate::raft::current_by(false, 1, Some(1), Some(0), None, now));
-        assert!(crate::raft::current_by(
-            false,
-            1,
-            Some(1),
-            Some(window.as_millis() as u64),
-            None,
-            now
+        assert!(current_by(true, 1, Some(1), None, None, false, now));
+        // A leader: a quorum acknowledged it within the window, and no more.
+        assert!(current_by(false, 1, Some(1), Some(0), None, false, now));
+        assert!(current_by(false, 1, Some(1), Some(window), None, false, now));
+        assert!(!current_by(false, 1, Some(1), Some(window + 1), None, true, now));
+        assert!(!current_by(false, 1, Some(1), None, None, true, now));
+        // A follower: its leader's append within the window, and a majority heard within it.
+        let heard = |secs: u64| Some(now - Duration::from_secs(secs));
+        assert!(
+            current_by(false, 1, Some(2), None, heard(9), true, now),
+            "leader and majority"
+        );
+        assert!(
+            !current_by(false, 1, Some(2), None, heard(9), false, now),
+            "a minority with its leader"
+        );
+        assert!(
+            !current_by(false, 1, Some(2), None, heard(11), true, now),
+            "the leader's append is old"
+        );
+        assert!(
+            !current_by(false, 1, Some(2), None, None, true, now),
+            "no append from the leader"
+        );
+        assert!(
+            !current_by(false, 1, None, Some(0), heard(0), true, now),
+            "no leader known"
+        );
+        // A majority of 3 is 2 (this node counted); of 4, 3; of 5, 3.
+        assert!(majority_of(3, 2) && !majority_of(3, 1));
+        assert!(majority_of(4, 3) && !majority_of(4, 2));
+        assert!(majority_of(5, 3) && !majority_of(5, 2));
+        // Only an append this node takes from the leader it follows refreshes its contact: a
+        // success or a log conflict from that leader. Not an error, a higher term, or another node.
+        let ok = Ok(AppendEntriesResponse::Success);
+        let conflict = Ok(AppendEntriesResponse::Conflict);
+        assert!(accepts(&ok, Some(2), Some(2)));
+        assert!(accepts(&conflict, Some(2), Some(2)));
+        assert!(!accepts(&ok, Some(3), Some(2)), "from a node that is not the leader");
+        assert!(!accepts(&ok, None, Some(2)), "from no one named");
+        assert!(!accepts(&ok, Some(2), None), "no leader known");
+        let higher = Ok(AppendEntriesResponse::HigherVote(kith_store::openraft::Vote::new(9, 3)));
+        assert!(!accepts(&higher, Some(3), Some(3)));
+        let failed = Err(kith_store::openraft::error::RaftError::Fatal(
+            kith_store::openraft::error::Fatal::Stopped,
         ));
-        assert!(!crate::raft::current_by(
-            false,
-            1,
-            Some(1),
-            Some(window.as_millis() as u64 + 1),
-            None,
-            now
-        ));
-        assert!(!crate::raft::current_by(false, 1, Some(1), None, None, now));
-        // A follower: its leader's append within the window.
-        assert!(crate::raft::current_by(
-            false,
-            1,
-            Some(2),
-            None,
-            Some(now - Duration::from_secs(9)),
-            now
-        ));
-        assert!(!crate::raft::current_by(
-            false,
-            1,
-            Some(2),
-            None,
-            Some(now - Duration::from_secs(11)),
-            now
-        ));
-        assert!(!crate::raft::current_by(false, 1, Some(2), None, None, now));
-        // No leader known: not current.
-        assert!(!crate::raft::current_by(false, 1, None, Some(0), Some(now), now));
+        assert!(!accepts(&failed, Some(2), Some(2)));
     }
 
     #[test]
