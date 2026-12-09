@@ -9,14 +9,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Keep it in the test's scope: a task that outlives it writes into a directory that is gone.
 pub struct Scratch(PathBuf);
 
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
 impl Scratch {
     pub fn new(prefix: &str) -> Scratch {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
+        // create_dir, not create_dir_all, and no remove first: a name another local user took (a
+        // symlink in a shared temp dir) fails with AlreadyExists, never followed, and the next
+        // number is tried. ponytail: a counter, not a random suffix; 100 tries bound the walk.
+        for _ in 0..100 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Scratch(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot make {dir:?}: {e}"),
+            }
+        }
+        panic!("no free {prefix} name in the temp dir");
     }
 }
 
@@ -66,6 +75,19 @@ mod tests {
         assert!(result.is_err());
         let dir = seen.lock().unwrap().take().unwrap();
         assert!(!dir.exists(), "{dir:?} was left behind");
+    }
+
+    #[test]
+    fn scratch_guard_skips_a_name_already_taken_in_the_temp_dir() {
+        // The name the next guard would take, held by a file (a planted symlink would do the same).
+        let n = super::NEXT.load(std::sync::atomic::Ordering::Relaxed);
+        let taken = std::env::temp_dir().join(format!("kithd-scratch-taken-{}-{n}", std::process::id()));
+        std::fs::write(&taken, b"x").unwrap();
+        let guard = Scratch::new("kithd-scratch-taken");
+        assert_ne!(guard.to_path_buf(), taken);
+        assert!(guard.is_dir());
+        assert!(taken.is_file(), "the taken name was replaced");
+        std::fs::remove_file(&taken).unwrap();
     }
 
     #[test]

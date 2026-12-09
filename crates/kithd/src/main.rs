@@ -1926,6 +1926,16 @@ spec: {}
         scratch::Scratch::new(&format!("kithd-imported-{name}"))
     }
 
+    /// The imported test's directory is the guard's: dropping it removes the directory from TMPDIR.
+    #[test]
+    fn scratch_guard_imported_dir_is_removed_with_the_test() {
+        let dir = scratch("guard");
+        let path = dir.to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists(), "{path:?} was left behind");
+    }
+
     /// What the kept file holds is the store as it was, less every NodeKey and its history.
     fn assert_kept_without_node_keys(kept: &std::path::Path, wrapped: &str) {
         let text = std::fs::read_to_string(kept).unwrap();
