@@ -2268,13 +2268,12 @@ mod tests {
         }
     }
 
-    /// A state directory of its own, and a book that has it.
-    fn book(name: &str) -> (Book, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("kith-root-part-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
+    /// A state directory of its own, and a book that has it. The directory is a guard: held in
+    /// the test's scope, it is removed when the test ends, panicked or not.
+    fn book(name: &str) -> (Book, Scratch) {
+        let dir = Scratch::new(&format!("kith-root-part-{name}"));
         let book = Book::new();
-        book.set_state(dir.clone());
+        book.set_state(dir.to_path_buf());
         (book, dir)
     }
 
