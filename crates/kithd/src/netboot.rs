@@ -987,24 +987,8 @@ pub async fn on(
         tasks.push(tokio::spawn(dhcp(socket, Some(address))));
     }
     let until = Deadline::after(Duration::from_secs(minutes * 60));
-    // (Not in `tasks`: it ends its own netboot, and would wait for itself.) It watches both clocks
-    // (`Deadline`), and goes once this netboot is not the one on.
-    tokio::spawn(async move {
-        while let Some(left) = until.left() {
-            if !is_on(until) {
-                return;
-            }
-            tokio::time::sleep(left.min(Duration::from_secs(5))).await;
-        }
-        // (Its own netboot only: one turned on since is not this timer's to end. Its tasks are waited
-        // for, as off() waits: their sockets are closed when it returns.)
-        if let Some(tasks) = expire(until) {
-            for task in tasks {
-                let _ = task.await;
-            }
-            eprintln!("kithd: netboot: off again, {minutes} minutes after it was turned on");
-        }
-    });
+    // (Not in `tasks`: it ends its own netboot, and would wait for itself.)
+    tokio::spawn(watch(until, minutes));
     *active() = Some(Active {
         image: Arc::new(image),
         at,
@@ -1045,6 +1029,25 @@ fn expire(until: Deadline) -> Option<Vec<tokio::task::JoinHandle<()>>> {
         return None;
     }
     guard.take().map(Active::stop)
+}
+
+/// The timer for one netboot: sleeps until either clock (`Deadline`) has come, and ends it then. It
+/// goes early once this netboot is not the one on. Its own netboot only: one turned on since is not
+/// this timer's to end. Its tasks are waited for, as off() waits: their sockets are closed when it
+/// returns.
+async fn watch(until: Deadline, minutes: u64) {
+    while let Some(left) = until.left() {
+        if !is_on(until) {
+            return;
+        }
+        tokio::time::sleep(left.min(Duration::from_secs(5))).await;
+    }
+    if let Some(tasks) = expire(until) {
+        for task in tasks {
+            let _ = task.await;
+        }
+        eprintln!("kithd: netboot: off again, {minutes} minutes after it was turned on");
+    }
 }
 
 /// Whether netboot is on, and is the one that `until` was set for.
@@ -1968,6 +1971,41 @@ mod tests {
             mono: Instant::now() + Duration::from_secs(3600),
         };
         assert!(wall_out.left().is_none());
+    }
+
+    /// The timer's end, driven: with the monotonic minutes run out and the wall clock stepped back an
+    /// hour, the watch turns netboot off; and with the wall clock come and the monotonic one behind,
+    /// it does the same.
+    #[tokio::test]
+    async fn timer_turns_netboot_off_when_either_clock_has_come() {
+        let _serial = SERIAL.lock().await;
+        let deadlines = [
+            Deadline {
+                wall: SystemTime::now() + Duration::from_secs(3600),
+                mono: Instant::now(),
+            },
+            Deadline {
+                wall: SystemTime::now(),
+                mono: Instant::now() + Duration::from_secs(3600),
+            },
+        ];
+        for until in deadlines {
+            *active() = Some(Active {
+                image: Arc::new(vec![0; 64]),
+                at: 0,
+                disk: "only".into(),
+                encrypt: false,
+                releases: Default::default(),
+                mesh: false,
+                machines: BTreeMap::new(),
+                until,
+                tasks: vec![],
+            });
+            tokio::time::timeout(Duration::from_secs(10), watch(until, 60))
+                .await
+                .expect("the watch did not end netboot");
+            assert_eq!(status()["on"], false);
+        }
     }
 
     /// Netboot is on for an hour at most, and says how much of that is left: what is out of
