@@ -941,9 +941,8 @@ impl Keys {
 
     /// What a stick's update (`kith.update=`, taken by init) must show: the keys one of which
     /// signed it, in the order a release is taken (`mine`: given, then kept by a handover, then
-    /// the image's), and the floor it must clear. With the state open the floor holds on any
-    /// node and the keys are all the node's own, a handover's too; with it closed a keyless
-    /// image asks nothing (whoever can change the command line has the machine). `state_open`: the state is
+    /// the image's), and the floor it must clear. With no key in the image, nothing is asked
+    /// (whoever can change the command line has the machine). `state_open`: the state is
     /// mounted; if it is not (encrypted and not yet opened) a handover in it cannot be seen,
     /// and the image's keys may be retired there: a node that holds keys takes no stick then.
     pub(crate) fn for_stick(&self, state_open: bool) -> Result<crate::os::Vouch, String> {
@@ -956,15 +955,11 @@ impl Keys {
             floor: None,
         };
         match (image.is_empty(), state_open) {
-            // (Closed, a handover's keys and the floor cannot be read: whoever has the command
-            // line has the machine.)
-            (true, false) => Ok(nothing),
+            (true, _) => Ok(nothing),
             (false, false) => Err("this system holds release keys, and the state, where a release may have handed over \
                                    others, is not open yet: an update from a stick is not taken until it is (use the cluster's)"
                 .into()),
-            // Open: the keys are the node's own (given, kept by a handover, the image's), and the
-            // floor holds whether or not any key does.
-            (_, true) => Ok(crate::os::Vouch { keys: self.mine()?.0, floor: Some(self.floor.clone()) }),
+            (false, true) => Ok(crate::os::Vouch { keys: self.mine()?.0, floor: Some(self.floor.clone()) }),
         }
     }
 
@@ -1927,51 +1922,13 @@ mod tests {
         // A state that is not open may hold a handover: nothing is taken from a stick then.
         let why = keys(&plain, false).unwrap_err();
         assert!(why.contains("not open yet"), "{why}");
-        // An image with no key asks nothing while the state is closed; open, the keys a
-        // handover kept are still asked for. One that cannot be read is no key.
+        // An image with no key asks nothing, open or not; and one that cannot be read is no key.
         std::fs::write(&image, "# none\n").unwrap();
         assert_eq!(keys(&plain, false), Ok(Vec::new()));
-        assert_eq!(keys(&Keys::new(Vec::new(), &dir), true), Ok(vec!["cc33".into()]));
+        assert_eq!(keys(&Keys::new(Vec::new(), &dir), true), Ok(Vec::new()));
         std::fs::remove_file(&image).unwrap();
         std::fs::create_dir(&image).unwrap();
         assert!(keys(&plain, true).is_err());
-    }
-
-    /// A node whose image has no key, with its state open, still holds a stick to the floor:
-    /// nothing is asked of its signature, and a version under the floor is refused.
-    #[test]
-    fn a_keyless_node_with_its_state_open_holds_a_stick_to_the_floor() {
-        let dir = scratch("stick-keyless-floor");
-        let image = dir.join("image-keys");
-        std::fs::write(&image, "# none\n").unwrap();
-        let keyless = Keys {
-            image: Some(image),
-            ..Keys::new(Vec::new(), &dir)
-        };
-        let vouch = keyless.for_stick(true).unwrap();
-        assert!(vouch.keys.is_empty());
-        assert_eq!(vouch.floor, Some(keyless.floor.clone()));
-        crate::pki::write_whole(&keyless.floor, b"10.0\n").unwrap();
-        let vouch = keyless.for_stick(true).unwrap();
-        let under = crate::update::kithd_made::block("9.0", None);
-        let at = crate::update::kithd_made::block("10.0", None);
-        assert!(vouch.vouches("")(&under).unwrap_err().contains("older than 10.0"));
-        assert!(vouch.vouches("")(&at).is_ok());
-    }
-
-    /// A node whose image has no key but which holds keys a handover kept asks a stick for a
-    /// signature by one of them, as one with a key in its image does.
-    #[test]
-    fn a_keyless_image_with_kept_keys_asks_a_stick_for_their_signature() {
-        let dir = scratch("stick-kept-keys");
-        let image = dir.join("image-keys");
-        std::fs::write(&image, "# none\n").unwrap();
-        let plain = Keys {
-            image: Some(image),
-            ..Keys::new(Vec::new(), &dir)
-        };
-        crate::pki::write_whole(&plain.kept, b"cc33\n").unwrap();
-        assert_eq!(plain.for_stick(true).unwrap().keys, vec!["cc33".to_string()]);
     }
 
     #[test]

@@ -427,13 +427,15 @@ pub fn stick_trailer(from: &mut (impl Read + Seek)) -> Result<String, String> {
 
 impl Vouch {
     /// For [`install`]: the header it parses (the very bytes, not a second reading of the
-    /// stick) is signed by one of the keys (when there are any), with `signature` from
-    /// [`stick_trailer`], and is not of a version under the floor (when one is set).
+    /// stick) is signed by one of the keys, with `signature` from [`stick_trailer`], and is
+    /// not of a version under the floor.
     pub fn vouches<'a>(&'a self, signature: &'a str) -> impl FnOnce(&[u8]) -> Result<(), String> + 'a {
         move |block| {
-            // (No key: nothing is asked of a signature; the floor, if one is set, still holds.)
+            if self.keys.is_empty() {
+                return Ok(());
+            }
             let by = |key: &String| signed(Some(signature), Some(key))(block).is_ok();
-            if !self.keys.is_empty() && !self.keys.iter().any(by) {
+            if !self.keys.iter().any(by) {
                 return Err("the update's signature is by none of this node's release keys".into());
             }
             match &self.floor {
@@ -447,10 +449,8 @@ impl Vouch {
 /// `kith.update=DEVICE`: the update on that disk (a stick, a second disk) goes into the
 /// slot this node does not run from. When the node holds release keys (`vouch`, see
 /// `update::Keys::for_stick`) the stick must carry a signature by one of them
-/// ([`stick_trailer`]); with none, nobody vouches for it but whoever plugged it in. With the
-/// state open its version must clear the floor either way: an honest older stick does not walk
-/// a node back under a release it ran well. A `vouch` that is an error (keys or a floor that
-/// cannot be read) refuses.
+/// ([`stick_trailer`]) and a version over the floor; with none, nobody vouches for it but
+/// whoever plugged it in. A `vouch` that is an error (keys that cannot be read) refuses.
 pub fn update(device: &str, slot: char, running: &str, vouch: Result<Vouch, String>) -> Result<Option<String>, String> {
     let vouch = vouch?;
     let device = Path::new("/dev").join(device);

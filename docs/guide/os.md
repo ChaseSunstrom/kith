@@ -307,9 +307,7 @@ going back. An update can also reach one node from a stick: `dd if=kith-os.updat
 then start the node once with `kith.update=sdX` on its command line. It writes the other slot and
 restarts into it, newer or older; one given while its own slot is not yet good is refused.
 An image with no release keys (`/etc/kith/release-keys`) checks nothing about who made it:
-whoever can change the command line has the machine anyway; its update must still not be under
-the node's floor (below) once the state is open, and a node that holds keys a release handed
-over asks for their signature as if its image held them. An image that holds keys takes a
+whoever can change the command line has the machine anyway. An image that holds keys takes a
 stick's update only with a signature by one of them: before `dd`, append what
 `sh os/update.sh --sign KEYFILE kith-os.update` prints to the file
 (`sh os/update.sh --sign KEYFILE kith-os.update >sig && cat sig >>kith-os.update`). It sits
