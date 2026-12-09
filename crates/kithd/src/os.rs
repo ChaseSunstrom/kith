@@ -182,6 +182,10 @@ pub struct Places {
     pub root: PathBuf,
     pub verity: PathBuf,
     pub esp: PathBuf,
+    /// A test's own directory, held so it is removed with the Places it serves. Test-only: the
+    /// production places are the real disk's and hold no directory.
+    #[cfg(test)]
+    _guard: Option<crate::scratch::Scratch>,
 }
 
 /// Write an update into slot `into` (the one this node does not run from) and hand the
@@ -511,6 +515,8 @@ pub fn into_slot(
             root,
             verity,
             esp: esp.into(),
+            #[cfg(test)]
+            _guard: None,
         };
         let mut block = Vec::new();
         let version = install(from, running, into, &places, |header| {
@@ -642,9 +648,7 @@ mod tests {
     /// header kept, is no.
     #[test]
     fn seals_again_the_signed_header_is_kept_per_slot_and_bound_to_its_image() {
-        let dir = std::env::temp_dir().join(format!("kithd-os-signed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kithd-os-signed");
         let running = b"the kernel image that runs".to_vec();
         let all = packed(
             &[("root", b""), ("verity", b""), ("a", b""), ("b", &running)],
@@ -663,7 +667,16 @@ mod tests {
         assert!(piece_of(&block, 'b', b"another image").is_err());
         assert!(piece_of(&block, 'a', &running).is_err());
         assert_eq!((other('a'), other('b')), ('b', 'a'));
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The places' directory is the guard's: dropping the places removes it from TMPDIR.
+    #[test]
+    fn scratch_guard_places_leave_no_dir_behind() {
+        let places = places("guard");
+        let dir = places.esp.parent().unwrap().to_path_buf();
+        assert!(dir.is_dir());
+        drop(places);
+        assert!(!dir.exists(), "{dir:?} was left behind");
     }
 
     /// An update as os/update.sh packs it.
@@ -689,18 +702,22 @@ mod tests {
 
     /// A slot's places as files: partitions of 64 bytes, and an ESP with slot a in it.
     fn places(test: &str) -> Places {
-        let dir = std::env::temp_dir().join(format!("kith-os-{}-{test}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new(&format!("kith-os-{test}"));
         let esp = dir.join("esp");
         std::fs::create_dir_all(&esp).unwrap();
         for partition in ["root", "verity"] {
             std::fs::write(dir.join(partition), [0; 64]).unwrap();
         }
         std::fs::write(esp.join("kith-1-a.efi"), "old a").unwrap();
+        let root = dir.join("root");
+        let verity = dir.join("verity");
+        // The guard travels with the places: a test holding them keeps the directory, and one
+        // that drops them leaves nothing behind in TMPDIR.
         Places {
-            root: dir.join("root"),
-            verity: dir.join("verity"),
+            root,
+            verity,
             esp,
+            _guard: Some(dir),
         }
     }
 
@@ -1014,7 +1031,8 @@ mod tests {
         let (secret, public) = kith_packages::artifact::keygen().unwrap();
         let update = packed(&PIECES, HASH);
         let stick = stick(&update, Some(&sign(&secret, &update)));
-        let floor = places("stick-floor").root.with_file_name("floor");
+        let held = places("stick-floor");
+        let floor = held.root.with_file_name("floor");
         std::fs::write(&floor, "10.0\n").unwrap();
         let keys = [public];
         let mut from = std::io::Cursor::new(&stick);
@@ -1297,8 +1315,8 @@ mod tests {
     /// An awk that fails is a build that stops, not one without its links.
     #[test]
     fn built_in_firmware_stops_when_awk_fails() {
-        let fake = std::env::temp_dir().join(format!("kithd-fake-awk-{}", std::process::id()));
-        std::fs::create_dir_all(&fake).unwrap();
+        // The guard holds the directory for the test's scope and removes it when the test ends.
+        let fake = crate::scratch::Scratch::new("kithd-fake-awk");
         std::fs::write(fake.join("awk"), "#!/bin/sh\nexit 2\n").unwrap();
         let mut mode = std::fs::metadata(fake.join("awk")).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);

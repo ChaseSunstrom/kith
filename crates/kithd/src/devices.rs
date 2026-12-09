@@ -636,14 +636,20 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>, dmem:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// A fresh directory for a made-up `/sys` (never the real one).
-    fn tree(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("kith-devices-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    fn tree(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(&format!("kith-devices-{name}"))
+    }
+
+    /// The fake `/sys` is the guard's: dropping it removes the directory from TMPDIR.
+    #[test]
+    fn scratch_guard_tree_is_removed_with_the_test() {
+        let dir = tree("guard");
+        let path = dir.to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists(), "{path:?} was left behind");
     }
 
     fn put(root: &Path, file: &str, text: &str) {

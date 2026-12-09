@@ -1922,11 +1922,8 @@ spec: {}
         old.to_string()
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kithd-imported-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> scratch::Scratch {
+        scratch::Scratch::new(&format!("kithd-imported-{name}"))
     }
 
     /// What the kept file holds is the store as it was, less every NodeKey and its history.
