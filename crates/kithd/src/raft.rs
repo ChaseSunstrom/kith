@@ -243,7 +243,59 @@ async fn append(
     State(shared): State<Arc<Shared>>,
     Json(rpc): Json<AppendEntriesRequest<TypeConfig>>,
 ) -> Answer<AppendEntriesResponse<NodeId>> {
-    Json(shared.raft.append_entries(rpc).await)
+    let answer = shared.raft.append_entries(rpc).await;
+    if !matches!(answer, Ok(AppendEntriesResponse::HigherVote(_))) {
+        *LEADER_HEARD
+            .lock()
+            .expect("nothing panics holding the leader's contact") = Some(Instant::now());
+    }
+    Json(answer)
+}
+
+/// How long a store may go without a sign from the cluster and still be taken as current: the
+/// ADR's 5 s, and a margin (levels.rs looks again every second while the people's device is up).
+pub const CURRENT: Duration = Duration::from_secs(10);
+
+/// When this node last took an append from a leader (entries or a heartbeat, not one from an
+/// older term): what a follower's freshness is read from (`current`).
+static LEADER_HEARD: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Is this node's store current? A single node is its own quorum. A leader is current while a
+/// quorum acknowledged it within `CURRENT`; a follower while it took an append from its leader
+/// within it. No leader known: not current.
+pub(crate) fn current_by(
+    solo: bool,
+    me: NodeId,
+    leader: Option<NodeId>,
+    quorum_ack_ms: Option<u64>,
+    leader_heard: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if solo {
+        return true;
+    }
+    match leader {
+        Some(leader) if leader == me => quorum_ack_ms.is_some_and(|ms| ms <= CURRENT.as_millis() as u64),
+        Some(_) => leader_heard.is_some_and(|at| now.saturating_duration_since(at) <= CURRENT),
+        None => false,
+    }
+}
+
+/// `current_by` for this node, from its raft metrics and the last append it took.
+pub fn current(shared: &Shared) -> bool {
+    let metrics = shared.raft.metrics().borrow().clone();
+    let solo = metrics.membership_config.membership().voter_ids().collect::<Vec<_>>() == [metrics.id];
+    let heard = *LEADER_HEARD
+        .lock()
+        .expect("nothing panics holding the leader's contact");
+    current_by(
+        solo,
+        metrics.id,
+        metrics.current_leader,
+        metrics.millis_since_quorum_ack,
+        heard,
+        Instant::now(),
+    )
 }
 
 async fn vote(State(shared): State<Arc<Shared>>, Json(rpc): Json<VoteRequest<NodeId>>) -> Answer<VoteResponse<NodeId>> {

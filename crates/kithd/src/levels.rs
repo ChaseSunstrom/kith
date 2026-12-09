@@ -374,6 +374,29 @@ pub fn wanted(
     out
 }
 
+/// `wanted`, but with no device peers while the store is not `current` (T-1671: a node cut off
+/// from the cluster may hold a peer the others removed). The levels and their table stay; the
+/// peers and their internet rules go.
+pub fn wanted_now(
+    current: bool,
+    store: &Store,
+    prefixes: (Ipv6Addr, Ipv6Addr),
+    node: &str,
+    config: &Config,
+    links: Vec<(IpAddr, u8)>,
+    exits: &Held,
+) -> Wanted {
+    let mut asked = wanted(store, prefixes, node, config, links, exits);
+    if !current {
+        asked.people.clear();
+        asked.internet.clear();
+        asked
+            .notes
+            .push("the store is not current: no people's peers until it hears its leader again".into());
+    }
+    asked
+}
+
 /// The node's own IPv4 networks, but not the people's device's: what a level's `-out` never reaches.
 pub fn own_links() -> Vec<(IpAddr, u8)> {
     let Ok(all) = nix::ifaddrs::getifaddrs() else {
@@ -649,9 +672,10 @@ pub async fn run(shared: Arc<Shared>, config: Option<Config>, mut stopping: watc
             let links = own_links();
             // (The exits before the store: neither lock is held with the other.)
             let held = shared.exits.lock().expect("nothing panics holding the exits").held();
+            let current = crate::raft::current(&shared);
             let (asked, said) = {
                 let state = shared.store.lock().expect("nothing panics holding the store");
-                let asked = wanted(&state.store, prefixes, &cluster.me.name, &config, links, &held);
+                let asked = wanted_now(current, &state.store, prefixes, &cluster.me.name, &config, links, &held);
                 let said = state.store.get(&node).map(|own| {
                     own.status
                         .as_ref()
@@ -689,7 +713,9 @@ pub async fn run(shared: Arc<Shared>, config: Option<Config>, mut stopping: watc
                 last = Some((asked, Instant::now()));
             }
         }
-        let wait = if up { EVERY } else { Duration::from_secs(1) };
+        // (Looked at each second while up, so that a store going stale is seen within the window; a
+        // pass is still made only on a change or every EVERY.)
+        let wait = Duration::from_secs(1);
         tokio::select! {
             _ = generation.changed() => {}
             () = tokio::time::sleep(wait) => {}
@@ -984,6 +1010,82 @@ pub(crate) mod tests {
         // With no --people-networks, a level's networks are all left out: Services only.
         let none = wanted(&store, (mesh, people64), "n1", &config(&[]), vec![], &Held::new());
         assert!(none.levels.iter().all(|(_, level)| level.networks.is_empty()));
+    }
+
+    /// T-1671: a node whose store is not current asks for no device peers (the levels stay), and
+    /// asks for them again once it is; a single node is always current (see `raft::current_by`).
+    #[test]
+    fn people_stale_store_has_no_peers() {
+        let (mesh, people64) = ids();
+        let mut store = Store::default();
+        apply(&mut store, &level_yaml("family", "{ dns: '192.0.2.53' }"));
+        apply(&mut store, &peer_yaml("phone-1", "n1", "family", 1));
+        settle(&mut store);
+        let ask = |current: bool| {
+            wanted_now(
+                current,
+                &store,
+                (mesh, people64),
+                "n1",
+                &config(&[]),
+                Vec::new(),
+                &Held::new(),
+            )
+        };
+        let fresh = ask(true);
+        assert_eq!(fresh.people.len(), 1);
+        let stale = ask(false);
+        assert!(stale.people.is_empty() && stale.internet.is_empty());
+        assert_eq!(stale.levels.len(), fresh.levels.len(), "the table and the levels stay");
+        assert!(stale.notes.iter().any(|note| note.contains("not current")));
+        assert_eq!(ask(true).people.len(), 1, "current again: its peers again");
+    }
+
+    #[test]
+    fn people_freshness() {
+        let now = Instant::now();
+        let window = crate::raft::CURRENT;
+        // A single node is its own quorum: current with no signal at all.
+        assert!(crate::raft::current_by(true, 1, Some(1), None, None, now));
+        // A leader: a quorum acknowledged it within the window.
+        assert!(crate::raft::current_by(false, 1, Some(1), Some(0), None, now));
+        assert!(crate::raft::current_by(
+            false,
+            1,
+            Some(1),
+            Some(window.as_millis() as u64),
+            None,
+            now
+        ));
+        assert!(!crate::raft::current_by(
+            false,
+            1,
+            Some(1),
+            Some(window.as_millis() as u64 + 1),
+            None,
+            now
+        ));
+        assert!(!crate::raft::current_by(false, 1, Some(1), None, None, now));
+        // A follower: its leader's append within the window.
+        assert!(crate::raft::current_by(
+            false,
+            1,
+            Some(2),
+            None,
+            Some(now - Duration::from_secs(9)),
+            now
+        ));
+        assert!(!crate::raft::current_by(
+            false,
+            1,
+            Some(2),
+            None,
+            Some(now - Duration::from_secs(11)),
+            now
+        ));
+        assert!(!crate::raft::current_by(false, 1, Some(2), None, None, now));
+        // No leader known: not current.
+        assert!(!crate::raft::current_by(false, 1, None, Some(0), Some(now), now));
     }
 
     #[test]
