@@ -2967,7 +2967,10 @@ impl NamespaceSpec {
 /// Why a certificate authority would not issue for `host` (a name that passes
 /// `dns_name`), if it would not: an IP address (a last label of digits only, which no
 /// top-level domain is), a label that starts or ends with `-`, or a `_` anywhere.
+/// Case does not count: `*.KITH.LOCAL` is `*.kith.local` (every caller routes through here).
 pub fn expose_host_refused(host: &str) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    let host = host.as_str();
     let numeric = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit());
     let dashed = |label: &str| label.starts_with('-') || label.ends_with('-');
     let why = if host.rsplit('.').next().is_some_and(numeric) {

@@ -910,6 +910,8 @@ fn expose_host_is_one_a_certificate_authority_issues_for() {
         "shop-.example.org",
         "shop.-a.org",
         "my_shop.example.org",
+        "web.kith.local",
+        "kith.local",
     ] {
         let spec =
             format!("selector: {{ app: web }}\n  ports: [{{ port: 80 }}]\n  expose: {{ host: '{bad}', via: edge }}");
@@ -919,6 +921,24 @@ fn expose_host_is_one_a_certificate_authority_issues_for() {
     }
     assert_eq!(crate::kinds::expose_host_refused("shop.example.org"), None);
     assert_eq!(crate::kinds::expose_host_refused("a-b.c1.org"), None);
+    // Case does not change the answer: a name under kith.local is refused in any case.
+    assert!(crate::kinds::expose_host_refused("WEB.KITH.LOCAL").is_some());
+    assert!(crate::kinds::expose_host_refused("Kith.Local").is_some());
+    assert_eq!(crate::kinds::expose_host_refused("Shop.Example.ORG"), None);
+}
+
+#[test]
+fn namespace_hosts_refuse_kith_local_in_any_case() {
+    for bad in ["*.kith.local", "*.KITH.LOCAL", "web.Kith.Local", "kith.local"] {
+        let yaml = format!(
+            "apiVersion: kith.dev/v1\nkind: Namespace\nmetadata: {{ name: shop }}\nspec: {{ hosts: ['{bad}'] }}\n"
+        );
+        let said = Resource::from_source(&yaml).unwrap().remove(0).unwrap_err().msg;
+        assert!(
+            said.contains("hosts") && said.to_ascii_lowercase().contains(&bad.to_ascii_lowercase()),
+            "{bad}: {said}"
+        );
+    }
 }
 
 #[test]

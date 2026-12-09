@@ -23,6 +23,9 @@ fn root_params() -> CertificateParams {
     let mut params = CertificateParams::default();
     // Not the name of `Ca::lan`'s root (`expose.issuer: cluster`): a device that trusts both
     // must tell them apart, and each is trusted for its own names only.
+    // (Not `Ca::lan`'s root either, with `.kith.local` added to its constraints: `kith ca export`
+    // hands that root to clients for the LAN domains, and widening it would widen what they
+    // already trust. The brief's choice 1: one more root, for this one zone.)
     params
         .distinguished_name
         .push(DnType::CommonName, "kith LAN root for .kith.local");
