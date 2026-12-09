@@ -2,8 +2,12 @@
 //! against a local store, and bad YAML produces errors that point at the right
 //! file and line.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use common::Sandbox;
 
 /// Make `path` an executable holding `text`, without this process ever opening it for
 /// writing: while it does, another test thread that forks keeps a copy of the descriptor
@@ -20,52 +24,21 @@ fn write_executable(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// The second field says the directory is a short one made for a socket, removed when dropped.
-struct Sandbox(PathBuf, bool);
-
 impl Sandbox {
-    fn new(name: &str) -> Sandbox {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir, false)
-    }
-
-    /// A sandbox under the temp dir, not CARGO_TARGET_TMPDIR (a merge train's is long): a path
-    /// that is to hold a Unix socket must stay under the 107 bytes `sun_path` takes.
-    fn short(name: &str) -> Sandbox {
-        let mut dir = std::env::temp_dir().join(format!("kr-{}-{name}", std::process::id()));
-        // (A long temp dir, a train's scratch, is passed over for /tmp, as kithd's run dir does.)
-        if dir.join("kithd.sock").as_os_str().len() > 107 {
-            dir = Path::new("/tmp").join(format!("kr-{}-{name}", std::process::id()));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir, true)
-    }
-
     fn write(&self, file: &str, content: &str) {
-        std::fs::write(self.0.join(file), content).unwrap();
+        std::fs::write(self.path().join(file), content).unwrap();
     }
 
     /// Run `kith` in the sandbox; returns (exit code, stdout, stderr).
     fn kith(&self, args: &[&str]) -> (i32, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_kith"))
             .args(args)
-            .current_dir(&self.0)
-            .env("KITH_STORE", self.0.join("store/store.json"))
+            .current_dir(self.path())
+            .env("KITH_STORE", self.path().join("store/store.json"))
             .output()
             .unwrap();
         let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
         (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        if self.1 {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 }
 
@@ -277,13 +250,13 @@ fn bad_yaml_points_at_file_and_line() {
     assert!(err.starts_with("error: missing.yaml: "), "{err}");
 
     // A store that is not a store is reported, never overwritten.
-    std::fs::create_dir_all(sb.0.join("store")).unwrap(); // nothing so far created it
+    std::fs::create_dir_all(sb.path().join("store")).unwrap(); // nothing so far created it
     sb.write("store/store.json", "not json");
     let (code, _, err) = sb.kith(&["apply", "-f", "good.yaml"]);
     assert_eq!(code, 2);
     assert!(err.contains("is not a kith store"), "{err}");
     assert_eq!(
-        std::fs::read_to_string(sb.0.join("store/store.json")).unwrap(),
+        std::fs::read_to_string(sb.path().join("store/store.json")).unwrap(),
         "not json"
     );
 }
@@ -311,7 +284,7 @@ fn examples_and_schemas() {
 #[test]
 fn a_silent_daemon_times_out() {
     let sb = Sandbox::short("silent");
-    let socket = sb.0.join("kithd.sock");
+    let socket = sb.path().join("kithd.sock");
     // Accepts connections (the kernel does) and never answers.
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let began = std::time::Instant::now();
@@ -337,8 +310,8 @@ fn a_silent_daemon_times_out() {
 #[test]
 fn node_encrypt_asks_its_route_and_shows_the_recovery_key_once() {
     use std::io::{Read, Write};
-    let sb = Sandbox::new("node-encrypt");
-    let socket = sb.0.join("kithd.sock");
+    let sb = Sandbox::short("node-encrypt");
+    let socket = sb.path().join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let key = "0123 4567 89ab cdef 0123 4567 89ab cdef";
     let server = std::thread::spawn(move || {
@@ -422,8 +395,8 @@ fn node_encrypt_asks_its_route_and_shows_the_recovery_key_once() {
 #[test]
 fn node_disk_list_asks_its_route_and_shows_the_disks() {
     use std::io::{Read, Write};
-    let sb = Sandbox::new("node-disk-list");
-    let socket = sb.0.join("kithd.sock");
+    let sb = Sandbox::short("node-disk-list");
+    let socket = sb.path().join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
         let mut seen = Vec::new();
@@ -492,7 +465,7 @@ fn kith_run(
     hold: bool,
 ) -> (std::process::Child, std::sync::mpsc::Receiver<()>, PathBuf) {
     use std::io::{Read, Write};
-    let socket = sb.0.join("kithd.sock");
+    let socket = sb.path().join("kithd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let (up, tunnel) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -529,7 +502,7 @@ fn kith_run(
             return;
         }
     });
-    let carrier = sb.0.join("carrier");
+    let carrier = sb.path().join("carrier");
     let script = format!(
         "#!/usr/bin/env python3\nimport os, socket, sys, time\nargs = sys.argv[1:]\nif args[0] == \"--secctx\":\n    args = args[2:]\nopen(sys.argv[0] + \".pid\", \"w\").write(str(os.getpid()))\ns = socket.socket(socket.AF_UNIX)\ns.bind(args[1])\ns.listen(1)\ns.accept()\n{after}\n"
     );
@@ -547,7 +520,7 @@ fn kith_run(
 }
 
 fn run_dirs(sb: &Sandbox) -> usize {
-    let names = std::fs::read_dir(&sb.0).unwrap().map(|e| e.unwrap().file_name());
+    let names = std::fs::read_dir(sb.path()).unwrap().map(|e| e.unwrap().file_name());
     names
         .filter(|name| name.to_string_lossy().starts_with("kith-run-"))
         .count()
@@ -557,7 +530,7 @@ fn run_dirs(sb: &Sandbox) -> usize {
 #[test]
 fn kith_run_returns_the_status_the_carrier_ends_with() {
     let sb = Sandbox::short("run-status");
-    let (mut kith, _, _) = kith_run(&sb, &sb.0, "sys.exit(7)", false);
+    let (mut kith, _, _) = kith_run(&sb, sb.path(), "sys.exit(7)", false);
     assert_eq!(kith.wait().unwrap().code(), Some(7));
     assert_eq!(run_dirs(&sb), 0, "the run's directory stays");
 }
@@ -567,7 +540,7 @@ fn kith_run_returns_the_status_the_carrier_ends_with() {
 #[test]
 fn kith_run_ends_with_128_and_the_signal_for_a_carrier_a_signal_ended() {
     let sb = Sandbox::short("run-signalled");
-    let (mut kith, _, _) = kith_run(&sb, &sb.0, "os.kill(os.getpid(), 9)", false);
+    let (mut kith, _, _) = kith_run(&sb, sb.path(), "os.kill(os.getpid(), 9)", false);
     assert_eq!(kith.wait().unwrap().code(), Some(137));
     assert_eq!(run_dirs(&sb), 0, "the run's directory stays");
 }
@@ -577,7 +550,7 @@ fn kith_run_ends_with_128_and_the_signal_for_a_carrier_a_signal_ended() {
 #[test]
 fn kith_run_keeps_its_socket_short_whatever_the_temp_dir() {
     let sb = Sandbox::short("run-long");
-    let long = sb.0.join("a".repeat(60)).join("b".repeat(60));
+    let long = sb.path().join("a".repeat(60)).join("b".repeat(60));
     std::fs::create_dir_all(&long).unwrap();
     let (mut kith, _, _) = kith_run(&sb, &long, "sys.exit(7)", false);
     assert_eq!(
@@ -597,7 +570,7 @@ fn kith_run_keeps_its_socket_short_whatever_the_temp_dir() {
 #[test]
 fn kith_run_cleans_up_and_exits_130_on_an_interrupt() {
     let sb = Sandbox::short("run-interrupt");
-    let (mut kith, tunnel, carrier) = kith_run(&sb, &sb.0, "time.sleep(300)", true);
+    let (mut kith, tunnel, carrier) = kith_run(&sb, sb.path(), "time.sleep(300)", true);
     tunnel.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
     assert_eq!(run_dirs(&sb), 1, "the run's directory is not there while it runs");
     let pid = std::fs::read_to_string(format!("{}.pid", carrier.display())).unwrap();
@@ -651,6 +624,193 @@ fn the_kith_build_package_renders_a_volume_a_job_and_an_image() {
     assert!(notes.contains(&format!("localhost:5000/default/{name}:v2")), "{notes}");
 }
 
+/// `kith package render` of kith-dev as release `name`, with a node and an image, and then each
+/// of `sets` as a `--set` (a later one overrides an earlier).
+fn render_dev(sb: &Sandbox, package: &str, name: &str, sets: &[&str]) -> (i32, String, String) {
+    let mut args = vec![
+        "package",
+        "render",
+        package,
+        "--name",
+        name,
+        "--set",
+        "node=n1",
+        "--set",
+        "image=x:1",
+    ];
+    for set in sets {
+        args.extend(["--set", set]);
+    }
+    sb.kith(&args)
+}
+
+/// The kith-dev package: a replicated Volume for the checkout and the home, and one pod
+/// Workload that mounts it as the user the caller names, with the claims the caller names.
+#[test]
+fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
+    let sandbox = Sandbox::new("kith-dev");
+    let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/kith-dev");
+    let (code, out, err) = sandbox.kith(&["package", "lint", package]);
+    assert_eq!((code, out.as_str()), (0, "kith-dev 0.1.0 ok\n"), "{err}");
+    let mine = "node: n1\nimage: registry.example/dev:1\nuser: 1234\ndeviceClaims: [ci-kvm-n1, seat]\nreplicas: 3\nencrypted: false\n";
+    sandbox.write("mine.yaml", mine);
+    let (code, out, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "mine.yaml"]);
+    assert_eq!(code, 0, "{notes}");
+    let kinds: Vec<&str> = out.lines().filter(|line| line.starts_with("kind: ")).collect();
+    assert_eq!(kinds, ["kind: Volume", "kind: Workload"], "{out}");
+    // The Volume's path is named for the release (a Volume's path is in its namespace's
+    // directory: two renders with two names must not share one), and a sync every 6 hours
+    // (each sync resends the whole Volume), not encrypted (an encrypted one has no copies).
+    assert!(
+        out.contains("  node: n1\n  path: dev-kith-dev-work\n  replicas: 3\n  sync: 6h\n"),
+        "{out}"
+    );
+    assert!(!out.contains("encrypted"), "{out}");
+    // The build output and cargo's registry are off the Volume.
+    assert!(
+        out.contains("- name: CARGO_HOME\n            value: /var/tmp/cargo\n          - name: RUSTUP_HOME\n            value: /var/tmp/rustup\n          - name: CARGO_TARGET_DIR\n            value: /var/tmp/target\n"),
+        "{out}"
+    );
+    // The pod's reservation is the guide's 2 CPUs and 4Gi, and what it may write outside the
+    // Volume (where those are) is bound.
+    assert!(
+        out.contains("resources:\n          cpu: \"2\"\n          memory: 4Gi\n          storage: 50Gi\n"),
+        "{out}"
+    );
+    assert!(out.contains("    pod: true\n"), "{out}");
+    assert!(
+        out.contains("    deviceClaims:\n      - ci-kvm-n1\n      - seat\n"),
+        "{out}"
+    );
+    assert!(out.contains("        runAsUser: 1234\n"), "{out}");
+    assert!(out.contains("image: registry.example/dev:1"), "{out}");
+    assert!(
+        out.contains("volume: dev-kith-dev-work\n            path: /work\n"),
+        "{out}"
+    );
+    // The notes name the pod the Workload runs (`NAME-0`, not the Workload's own name), the
+    // reservation and the claims, and say what is on the Volume.
+    assert!(
+        notes.contains("in the pod dev-kith-dev-0, which runs \"registry.example/dev:1\" as user 1234, holding \"2\" CPU and \"4Gi\", and may write \"50Gi\" outside the Volume and the claims [\"ci-kvm-n1\", \"seat\"]."),
+        "{notes}"
+    );
+    assert!(notes.contains("(3 copies, plain on each node's disk)"), "{notes}");
+    assert!(
+        notes.contains("\n  kith exec dev-kith-dev-0 -n default -- sh\n"),
+        "{notes}"
+    );
+    assert!(notes.contains("are under \"/var/tmp\", off the Volume"), "{notes}");
+    // An empty node is refused: the Volume would begin nowhere.
+    let (code, _, _) = render_dev(&sandbox, package, "dev", &["node="]);
+    assert_ne!(code, 0, "a render with an empty node must fail");
+    // By default the Volume is one plain copy (no token is spread to other disks) and the pod
+    // asks for the node's /dev/kvm claim, ci-kvm-NODE, as ci/remote.sh names it.
+    let (code, out, err) = render_dev(&sandbox, package, "dev", &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("        runAsUser: 1000\n"), "{out}");
+    assert!(out.contains("  replicas: 1\n  sync: 6h\n"), "{out}");
+    assert!(!out.contains("encrypted"), "{out}");
+    // The default claim follows the node named: node=n1 asks for ci-kvm-n1, not the placeholder.
+    assert!(out.contains("    deviceClaims:\n      - ci-kvm-n1\n"), "{out}");
+    // A node name that reads as a number is a number to --set, which the schema refuses (a node
+    // is text): quoted for YAML it is the text it is.
+    let (code, _, err) = render_dev(&sandbox, package, "dev", &["node=2"]);
+    assert_ne!(code, 0, "an unquoted numeric node is a number, not a string");
+    assert!(err.contains("node"), "{err}");
+    let (code, out, err) = render_dev(&sandbox, package, "dev", &["node=\"2\""]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("  node: \"2\"\n"), "{out}");
+    assert!(out.contains("      - ci-kvm-2\n"), "{out}");
+    // An encrypted Volume (one copy, all of `size` taken from the start): the Volume says so,
+    // and so do the notes.
+    let (code, out, notes) = render_dev(&sandbox, package, "dev", &["encrypted=true"]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(
+        out.contains("  size: 20Gi\n  replicas: 1\n  sync: 6h\n  encrypted: true\n"),
+        "{out}"
+    );
+    assert!(
+        notes.contains("Volume dev-kith-dev-work (encrypted, \"20Gi\") is mounted"),
+        "{notes}"
+    );
+    // A value with control bytes reaches neither the notes nor the manifests as them.
+    sandbox.write("bell.yaml", "node: n1\nimage: \"x\\x07\\x1b[2J:1\"\n");
+    let (code, out, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "bell.yaml"]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(!notes.contains('\x07') && !notes.contains('\x1b'), "{notes:?}");
+    assert!(notes.contains("x\\u0007\\u001b[2J:1"), "{notes}");
+    assert!(!out.contains('\x07') && !out.contains('\x1b'), "{out:?}");
+    // No claims is said with an empty list.
+    sandbox.write("none.yaml", "node: n1\nimage: x:1\ndeviceClaims: []\n");
+    let (code, out, err) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "none.yaml"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("deviceClaims"), "{out}");
+    // An encrypted Volume has no copies: encrypted with copies is refused.
+    let (code, _, err) = render_dev(&sandbox, package, "dev", &["encrypted=true", "replicas=2"]);
+    assert_ne!(code, 0, "an encrypted Volume with copies must fail the render");
+    assert!(err.contains("encrypted Volume cannot have replicas"), "{err}");
+    // A whole-number float is the integer it is: a u32 field takes no `1000.0`.
+    let (code, out, err) = render_dev(&sandbox, package, "dev", &["user=1000.0"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("        runAsUser: 1000\n"), "{out}");
+    // The session is never root: user 0 is refused by the schema's minimum, and so is one past
+    // the last uid. Both are the package's own promise (values.yaml: never root).
+    for user in ["user=0", "user=65536"] {
+        let (code, _, err) = render_dev(&sandbox, package, "dev", &[user]);
+        assert_ne!(code, 0, "{user} must fail the render: {err}");
+        assert!(err.contains("user"), "{err}");
+    }
+    // A relative mount path is refused at render, not when the pod starts.
+    let (code, _, _) = render_dev(&sandbox, package, "dev", &["mountPath=work"]);
+    assert_ne!(code, 0, "a relative mountPath must fail the render");
+    // Scratch is off the Volume: a scratch path equal to or under the mount path (a trailing
+    // slash or not) would put the build output on it, so it is refused; a path that
+    // only starts with the same letters is not under it. A path with . or .. or empty segments
+    // is refused too: it can resolve under the mount path while its text does not show it.
+    for (mount, scratch) in [
+        ("/work", "/work"),
+        ("/work", "/work/tmp"),
+        ("/work/", "/work/tmp"),
+        ("/work", "/work/"),
+        ("/work", "/workspace/../work/tmp"),
+        ("/work", "/./work/tmp"),
+        ("/work", "/work//tmp"),
+        ("/work", "//work/tmp"),
+    ] {
+        let (code, _, err) = render_dev(
+            &sandbox,
+            package,
+            "dev",
+            &[&format!("mountPath={mount}"), &format!("scratch={scratch}")],
+        );
+        assert_ne!(
+            code, 0,
+            "scratch {scratch} under mountPath {mount} must fail the render"
+        );
+        assert!(err.contains("scratch"), "{err}");
+    }
+    let (code, out, err) = render_dev(&sandbox, package, "dev", &["mountPath=/work", "scratch=/workspace/tmp"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("            value: /workspace/tmp/target\n"), "{out}");
+    // A release name whose Volume (NAME-work) would be over 63 characters is refused at render:
+    // a 50-character name is 59 with the package's, and its Volume 64.
+    let long = "a".repeat(50);
+    let (code, _, err) = render_dev(&sandbox, package, &long, &[]);
+    assert_ne!(
+        code, 0,
+        "a release name whose Volume is over 63 characters must fail the render"
+    );
+    assert!(err.contains("the full name (the release name and -kith-dev"), "{err}");
+    // One shorter is 58 with the package's, and its Volume 63: it renders.
+    let fits = "a".repeat(49);
+    let (code, out, err) = render_dev(&sandbox, package, &fits, &[]);
+    assert_eq!(code, 0, "{err}");
+    // What it renders is what `kith apply` takes.
+    sandbox.write("rendered.yaml", &out);
+    let (code, _, err) = sandbox.kith(&["apply", "-f", "rendered.yaml"]);
+    assert_eq!(code, 0, "{err}");
+}
+
 #[test]
 fn the_nas_package_renders_a_share_and_its_smb_server() {
     let sandbox = Sandbox::new("nas");
@@ -700,8 +860,8 @@ fn the_nas_package_renders_a_share_and_its_smb_server() {
     // What the container runs, with stand-ins for Samba's two programs and a directory
     // here for /run/samba: each user is given its own password, and the server its share.
     let script = std::fs::read_to_string(format!("{nas}/templates/_serve.sh")).unwrap();
-    let run = sandbox.0.join("run");
-    let bin = sandbox.0.join("bin");
+    let run = sandbox.path().join("run");
+    let bin = sandbox.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let stand_in = |name: &str, does: &str| {
         write_executable(&bin.join(name), &format!("#!/bin/sh\n{does}\n"));
@@ -842,7 +1002,7 @@ fn package_kith_version_warns_when_this_kith_does_not_fit() {
     let sandbox = Sandbox::new("package-kith-version");
     for (asked, warned) in [(">=99", true), (">=0.1", false)] {
         let dir = format!("pkg{warned}");
-        std::fs::create_dir_all(sandbox.0.join(&dir).join("templates")).unwrap();
+        std::fs::create_dir_all(sandbox.path().join(&dir).join("templates")).unwrap();
         sandbox.write(
             &format!("{dir}/package.yaml"),
             &format!("name: late\nversion: 1.0.0\nkithVersion: '{asked}'\n"),
@@ -851,7 +1011,7 @@ fn package_kith_version_warns_when_this_kith_does_not_fit() {
             &format!("{dir}/templates/map.yaml"),
             "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: late }\nspec: { data: { a: b } }\n",
         );
-        let path = sandbox.0.join(&dir);
+        let path = sandbox.path().join(&dir);
         let path = path.to_str().unwrap();
         for args in [["package", "render", path], ["package", "push", path]] {
             let (code, _, err) = sandbox.kith(&args);
@@ -933,7 +1093,7 @@ fn import_k8s_output_applies_and_the_report_gives_the_exit_code() {
 fn kith_with_path(sb: &Sandbox, path: &Path, args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_kith"))
         .args(args)
-        .current_dir(&sb.0)
+        .current_dir(sb.path())
         .env("PATH", path)
         .output()
         .unwrap();
@@ -945,12 +1105,12 @@ fn kith_with_path(sb: &Sandbox, path: &Path, args: &[&str]) -> (i32, String, Str
 fn import_helm_runs_helm_template_and_translates() {
     let sb = Sandbox::new("import-helm");
     // A stand-in `helm`: it records its arguments and prints a rendered chart.
-    let bin = sb.0.join("bin");
+    let bin = sb.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     sb.write("rendered.yaml", K8S);
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args.txt'\nexec /bin/cat '{0}/rendered.yaml'\n",
-        sb.0.display()
+        sb.path().display()
     );
     write_executable(&bin.join("helm"), &script);
 
@@ -963,7 +1123,7 @@ fn import_helm_runs_helm_template_and_translates() {
     );
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("kind: Workload") && out.contains("kind: Secret"), "{out}");
-    let args = std::fs::read_to_string(sb.0.join("args.txt")).unwrap();
+    let args = std::fs::read_to_string(sb.path().join("args.txt")).unwrap();
     assert_eq!(args, "template\nshop\n./shop\n--namespace\nstore\n-f\nv.yaml\n");
 
     // A chart that looks like a flag is not handed to helm.
@@ -974,7 +1134,7 @@ fn import_helm_runs_helm_template_and_translates() {
 #[test]
 fn import_helm_without_helm_says_what_to_do() {
     let sb = Sandbox::new("import-no-helm");
-    let empty = sb.0.join("empty");
+    let empty = sb.path().join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     let (code, out, err) = kith_with_path(&sb, &empty, &["import", "helm", "./shop"]);
     assert_eq!(code, 2);
@@ -1049,14 +1209,14 @@ spec:
 fn context_verbs_and_the_order_of_what_names_the_server() {
     let sb = Sandbox::new("contexts");
     for dir in ["alice", "bob"] {
-        std::fs::create_dir(sb.0.join(dir)).unwrap();
+        std::fs::create_dir(sb.path().join(dir)).unwrap();
     }
     let kith = |env: &[(&str, &str)], args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kith"));
         command
             .args(args)
-            .current_dir(&sb.0)
-            .env("HOME", sb.0.join("home"))
+            .current_dir(sb.path())
+            .env("HOME", sb.path().join("home"))
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("KITH_STORE")
             .env_remove("KITH_SERVER")
@@ -1068,7 +1228,7 @@ fn context_verbs_and_the_order_of_what_names_the_server() {
         let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
         (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
     };
-    let file = sb.0.join("home/.config/kith/contexts.yaml");
+    let file = sb.path().join("home/.config/kith/contexts.yaml");
     let (code, _, err) = kith(
         &[],
         &[
@@ -1118,7 +1278,7 @@ fn context_verbs_and_the_order_of_what_names_the_server() {
     let (_, _, err) = kith(&[], &["--context", "lab", "--identity", "bob", "get"]);
     assert!(err.contains("lab.test:7443") && err.contains("bob"), "{err}");
     // A store, or a socket, named as well: the file's current context is not what is meant.
-    let store = sb.0.join("store/store.json").display().to_string();
+    let store = sb.path().join("store/store.json").display().to_string();
     let (code, _, err) = kith(&[], &["--store", &store, "get"]);
     assert_eq!(code, 0, "{err}");
     let (_, _, err) = kith(&[], &["--socket", "none.sock", "get"]);
@@ -1130,7 +1290,7 @@ fn context_verbs_and_the_order_of_what_names_the_server() {
         code == 2 && err.contains("no context") && err.contains("contexts.yaml"),
         "{err}"
     );
-    std::fs::remove_dir(sb.0.join("alice")).unwrap();
+    std::fs::remove_dir(sb.path().join("alice")).unwrap();
     let (code, _, err) = kith(&[], &["get"]);
     assert!(
         code == 2 && err.contains("identity directory") && err.contains("contexts.yaml"),
@@ -1189,7 +1349,7 @@ fn fake_kithd(
     use std::io::{Read, Write};
     // A unix socket path is cut at about 100 bytes, and a lane's target dir is longer: bind in
     // the short temp dir, named by the sandbox.
-    let name = sb.0.file_name().unwrap().to_string_lossy().to_string();
+    let name = sb.path().file_name().unwrap().to_string_lossy().to_string();
     let socket = std::env::temp_dir().join(format!("kfk-{}-{name}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -1266,7 +1426,7 @@ fn ca_export_writes_the_lan_ca_certificate_only() {
     let pem = "-----BEGIN CERTIFICATE-----\nMIIBcluster\n-----END CERTIFICATE-----\n";
     let sb = Sandbox::new("ca-export");
     let (socket, seen) = fake_kithd(&sb, move |_, _, _| pem.to_string());
-    let file = sb.0.join("kith-ca.crt");
+    let file = sb.path().join("kith-ca.crt");
     let (code, _, said) = kith_at(&socket, &["ca", "export", file.to_str().unwrap()]);
     assert_eq!(code, 0, "{said}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), pem);
@@ -1279,7 +1439,7 @@ fn ca_export_writes_the_lan_ca_certificate_only() {
     let leaky = format!("{pem}-----BEGIN PRIVATE KEY-----\nMIIsecret\n-----END PRIVATE KEY-----\n");
     let sb = Sandbox::new("ca-export-leak");
     let (socket, _) = fake_kithd(&sb, move |_, _, _| leaky.clone());
-    let other = sb.0.join("never.crt");
+    let other = sb.path().join("never.crt");
     let (code, out, said) = kith_at(&socket, &["ca", "export", other.to_str().unwrap()]);
     assert!(
         code != 0 && !out.contains("secret") && !said.contains("secret"),

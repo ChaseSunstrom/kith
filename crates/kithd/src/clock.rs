@@ -538,7 +538,9 @@ async fn ask(
     // (Only the leader corroborates a server: the servers of a network all come from one lease,
     // and a rogue DHCP server names as many as it likes. The operator's server is its own word,
     // and says nothing of a leader's time when it did not answer.)
+    // (A leader the members outvoted is no witness: it was demoted for saying the same.)
     let agrees = from_leader.is_none()
+        && demoted.is_none()
         && leader
             .iter()
             .any(|said| (said.sample.offset_us - sample.offset_us).abs() <= AGREE_US);
@@ -1429,6 +1431,42 @@ mod tests {
             said["error"].as_str().unwrap().contains("3 of 4 voters that answered"),
             "{said}"
         );
+    }
+
+    #[tokio::test]
+    async fn clock_a_demoted_leader_does_not_corroborate_a_networks_server_hours_off() {
+        // A network's server says eight hours, and so does the unmarked leader the members
+        // outvote: the leader is no one's witness then, and the server alone moves no set clock
+        // by hours.
+        let server = fake(EIGHT_HOURS, |_| {}).await;
+        let set_to = std::cell::Cell::new(None);
+        let record = |us: i64| {
+            set_to.set(Some(us));
+            Ok(())
+        };
+        let heard = Heard {
+            leader: Ok(Said {
+                sample: Sample {
+                    offset_us: EIGHT_HOURS,
+                    delay_us: 1_000,
+                },
+                vouched: false,
+            }),
+            others: vec![0],
+        };
+        let said = super::ask(
+            &[server],
+            SOON,
+            async { heard },
+            record,
+            |_| Ok(()),
+            true,
+            false,
+            &mut 0,
+            &mut false,
+        )
+        .await;
+        assert_eq!(set_to.get(), None, "{said}");
     }
 
     #[tokio::test]

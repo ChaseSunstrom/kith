@@ -155,6 +155,13 @@ kith apply -f - <<< '{"apiVersion": "kith.dev/v1", "kind": "Secret", "metadata":
 kith package render packages/selkies --name desk | kith apply -f -
 ```
 
+A workspace to develop in: [`packages/kith-dev`](../../packages/kith-dev) renders a Volume (one
+plain copy on its node by default; one encrypted copy when you set `encrypted=true` on kith OS
+with two nodes or more; `replicas` 2 or more for plain copies on other nodes, knowingly) and
+one pod that mounts it, as the `user` you name, holding 2 CPUs and 4Gi, with the DeviceClaims you
+list (`/dev/kvm` by default). The image is yours and no credential is in it
+([Developing from inside the cluster](development.md#developing-from-inside-the-cluster)).
+
 ## Sources (GitOps)
 
 A `Source` keeps what is in a git repository (or an OCI artifact) applied:

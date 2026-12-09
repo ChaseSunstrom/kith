@@ -718,11 +718,18 @@ curl --cacert ca.pem --cert cert.pem --key key.pem --data-binary @target/os/kith
 
 The boot file goes over TFTP, or over plain HTTP (TCP port 8069, on the node's card addresses only) to firmware that
 does UEFI HTTP boot, which is faster: such a machine's DHCP question says `HTTPClient`, and the
-node answers it with the URL of its file (`http://NODE:8069/kith-netboot-525400123456.efi`).
-Either way it is unencrypted and unsigned, with the machine's join token in it, and it goes once,
+node answers it with the URL of its file (`http://NODE:8069/kith-netboot-525400123456-SECRET.efi`).
+SECRET is 32 hex digits, random to each machine and made when netboot is turned on: a file named
+with the MAC alone, or with a guessed secret, gets a 404, so a host on the network cannot fetch it
+by scanning. Either way it is unencrypted and unsigned, with the machine's join token in it, and it goes once,
 to a named machine only; any other request gets a 404, and the port is closed when netboot is off.
-A request must arrive within 10 seconds, one address may hold two connections, and a transfer
-slower than 1 MB/s (after 30 seconds) is ended, so a peer cannot hold the port shut.
+A request must arrive within 10 seconds. The port takes 16 connections at once. A connection that has not
+yet named a machine's secret gives its place to a new one when all 16 are taken: the oldest such connection
+of the address holding the most of them, so a host that floods the port cannot shut a machine out. An address
+holds two such connections at most, and a third is closed. Once a request names a secret, its connection keeps
+its place, and a machine holds two.
+A piece of a download not taken within 10 seconds of the one before ends it, and no download runs past an hour.
+A TFTP request for a machine's file from another address does not end the transfer in progress.
 Anyone on that network segment who claims a named card's address while netboot is on gets that
 token (it lets one node join, for an hour), and can answer network boots faster than the node:
 use it on a network you trust, for as short as it takes. Machines must start by UEFI on x86-64
