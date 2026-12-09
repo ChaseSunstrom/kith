@@ -250,9 +250,10 @@ fn seal_bare(state: &Path, secret: &[u8]) {
         let (Some(node), Some(parent), Some(file)) = (&copy.owner, copy.path.parent(), copy.path.file_name()) else {
             continue;
         };
-        // (A temporary file of a put that did not end is `.name.new`; one already wrapped is not KEY long.)
+        // (A temporary file of a put that did not end is `.name.new`; one already wrapped is not KEY long.
+        // Zeros are an erase cut short: no key, never wrapped.)
         let Ok(bare) = std::fs::read(&copy.path) else { continue };
-        if file.to_string_lossy().starts_with('.') || bare.len() != KEY {
+        if file.to_string_lossy().starts_with('.') || bare.len() != KEY || bare.iter().all(|&b| b == 0) {
             continue;
         }
         let dir = Dir {
@@ -1326,6 +1327,21 @@ mod tests {
                 Some(&[1u8; KEY][..])
             );
         }
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A zeroed copy of key length (an erase cut short) is no key: a seal at a start does not wrap it, so
+    /// it stays zeros and reads as none (T-1031).
+    #[test]
+    fn encrypted_key_copy_erased_zeros_are_not_wrapped() {
+        let (dir, secret) = (vault(), [5u8; 32]);
+        let state = state("key-zeros");
+        let file = kept(&state, &dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, [0u8; KEY]).unwrap();
+        seal_bare(&state, &secret);
+        assert_eq!(std::fs::read(&file).unwrap(), [0u8; KEY]);
+        assert_eq!(held_under(&state, &dir, Some(&secret)).unwrap(), None);
         let _ = std::fs::remove_dir_all(&state);
     }
 
