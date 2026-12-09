@@ -376,18 +376,37 @@ pub async fn run(shared: Arc<Shared>, only: Vec<String>, stopping: watch::Receiv
             only.join(", ")
         ),
     }
-    let (mut seen, mut last, mut held) = (u64::MAX, None::<Instant>, Arc::new(BTreeSet::new()));
+    let mut kept = Names::default();
     let names = move || {
-        let (now, generation) = (Instant::now(), *shared.generation.borrow());
-        if seen != generation && last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1)) {
+        kept.get(Instant::now(), *shared.generation.borrow(), || {
             let state = shared.store.lock().expect("nothing panics holding the store");
             let hosts = crate::ingress::exposed(&state.store, prefix).0;
-            held = Arc::new(hosts.into_keys().filter(|host| host.ends_with(LAN_SUFFIX)).collect());
-            (seen, last) = (generation, Some(now));
-        }
-        held.clone()
+            hosts.into_keys().filter(|host| host.ends_with(LAN_SUFFIX)).collect()
+        })
     };
     serve(socket, PORT, move || links(&only), names, stopping).await;
+}
+
+/// The LAN names answered for, read from the store when it has changed since the last read, and
+/// at most once a second: a store that changes at every query is not read at every query.
+#[derive(Default)]
+struct Names {
+    seen: Option<u64>,
+    last: Option<Instant>,
+    held: Arc<BTreeSet<String>>,
+}
+
+impl Names {
+    fn get(&mut self, now: Instant, generation: u64, read: impl FnOnce() -> BTreeSet<String>) -> Arc<BTreeSet<String>> {
+        let due = self
+            .last
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1));
+        if self.seen != Some(generation) && due {
+            self.held = Arc::new(read());
+            (self.seen, self.last) = (Some(generation), Some(now));
+        }
+        self.held.clone()
+    }
 }
 
 #[cfg(test)]
@@ -705,6 +724,39 @@ mod tests {
         assert!(out.len() <= MAX_PACKET, "{}", out.len());
         let sent = records(&out).len();
         assert!(sent > 0 && sent < all.len(), "{sent}");
+    }
+
+    /// The names are read when the store's generation moved, and at most once a second: a change
+    /// is seen at the first query a second after the last read, and not at each query before it.
+    #[test]
+    fn the_names_are_read_when_the_store_moves_and_at_most_once_a_second() {
+        let t0 = Instant::now();
+        let mut kept = Names::default();
+        let mut reads = 0;
+        let first = kept.get(t0, 1, || {
+            reads += 1;
+            names(&[WEB])
+        });
+        assert_eq!((reads, first.len()), (1, 1));
+        // The same generation: not read again, however late.
+        kept.get(t0 + Duration::from_secs(5), 1, || {
+            reads += 1;
+            names(&[])
+        });
+        assert_eq!(reads, 1);
+        // A new generation within a second of the last read: the old names still, not read.
+        let early = kept.get(t0 + Duration::from_millis(500), 2, || {
+            reads += 1;
+            names(&[])
+        });
+        assert_eq!((reads, early.contains(WEB)), (1, true));
+        // A second on, it is read, and the names are the store's now.
+        let later = kept.get(t0 + Duration::from_millis(1500), 2, || {
+            reads += 1;
+            names(&["shop.kith.local"])
+        });
+        assert_eq!(reads, 2);
+        assert!(later.contains("shop.kith.local") && !later.contains(WEB));
     }
 
     /// A question whose label holds a dot is no name: `web.kith` then `local` is not `web.kith.local`.

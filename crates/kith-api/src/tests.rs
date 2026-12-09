@@ -852,6 +852,15 @@ fn a_service_lan_name_is_one_dns_label() {
     }
     let said = read("web", "headless: true, lan: {}").unwrap_err();
     assert!(said.contains("headless") && said.contains("lan"), "{said}");
+    // The name is served over https: a Service with only a udp port has nothing to serve it.
+    let udp = format!(
+        "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: dns }}\nspec: {{ selector: {{ app: dns }}, ports: [{{ port: 53, protocol: udp }}], lan: {{}} }}\n"
+    );
+    let said = Resource::from_source(&udp)
+        .and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>())
+        .map_err(|e| e.msg)
+        .unwrap_err();
+    assert!(said.contains("lan") && said.contains("TCP"), "{said}");
 }
 
 /// `scaleToZero` is two durations, on a Service that has an address and only TCP ports: the rest

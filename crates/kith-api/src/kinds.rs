@@ -2797,6 +2797,10 @@ impl Spec for ServiceSpec {
         if self.headless == Some(true) && self.lan.is_some() {
             return Err("lan: a headless Service has no address to answer with: its name answers its replicas".into());
         }
+        // (The LAN name is served over https at 443: a Service with no TCP port has nothing to serve it.)
+        if self.lan.is_some() && self.ports.iter().all(|p| p.protocol == Some(Protocol::Udp)) {
+            return Err("lan: needs a TCP port: the name is served over https, and a udp port serves none".into());
+        }
         // (A headless one has no address for a host to go to: refused, not left unserved.)
         if self.headless == Some(true) && self.expose.is_some() {
             return Err(

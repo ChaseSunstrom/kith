@@ -172,6 +172,25 @@ impl Ca {
     }
 }
 
+/// Whether a client that trusts `root` alone accepts `chain`'s leaf for `name` now: the check a
+/// held LAN certificate must pass before it is kept, under the root that is held now.
+pub fn verified_under(root: &str, chain: &str, name: &str) -> bool {
+    let (Ok(roots), Ok(leaf), Ok(name)) = (
+        roots(root),
+        certs(chain).map(|chain| chain.into_iter().next()),
+        ServerName::try_from(name.to_string()),
+    ) else {
+        return false;
+    };
+    let Some(leaf) = leaf else { return false };
+    let Ok(verifier) = WebPkiServerVerifier::builder_with_provider(roots, provider()).build() else {
+        return false;
+    };
+    verifier
+        .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
+        .is_ok()
+}
+
 /// A client that trusts `root` and nothing else, with the name checked as a browser does (a test's).
 #[cfg(test)]
 pub fn trusting(root: &str) -> ClientConfig {
@@ -187,26 +206,15 @@ pub fn trusting(root: &str) -> ClientConfig {
 mod tests {
     use super::*;
 
-    /// What a client that trusts `root` says to `leaf` offered for `name`.
-    fn verified(root: &str, leaf: &str, name: &str) -> bool {
-        let verifier = WebPkiServerVerifier::builder_with_provider(roots(root).unwrap(), provider());
-        let name = ServerName::try_from(name.to_string()).unwrap();
-        let leaf = certs(leaf).unwrap().remove(0);
-        let verifier = verifier.build().unwrap();
-        verifier
-            .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
-            .is_ok()
-    }
-
     #[test]
     fn a_leaf_for_a_lan_name_verifies_under_the_lan_root() {
         let lan = Lan::create().unwrap();
         let (leaf, key) = lan.issue("web").unwrap();
-        assert!(verified(&lan.cert, &leaf, "web.kith.local"));
+        assert!(verified_under(&lan.cert, &leaf, "web.kith.local"));
         // Its own name only, and a root the cluster's CA is not.
-        assert!(!verified(&lan.cert, &leaf, "other.kith.local"));
-        assert!(!verified(&Ca::create().unwrap().cert, &leaf, "web.kith.local"));
-        assert!(!verified(&Lan::create().unwrap().cert, &leaf, "web.kith.local"));
+        assert!(!verified_under(&lan.cert, &leaf, "other.kith.local"));
+        assert!(!verified_under(&Ca::create().unwrap().cert, &leaf, "web.kith.local"));
+        assert!(!verified_under(&Lan::create().unwrap().cert, &leaf, "web.kith.local"));
         // As an ingress shows it: for the host, with its key.
         certified(&leaf, &key, "web.kith.local").unwrap();
     }
@@ -222,29 +230,32 @@ mod tests {
             "web.kith.localx",
         ] {
             let (leaf, _) = lan.sign(vec![name.into()]).unwrap();
-            assert!(!verified(&lan.cert, &leaf, name), "{name}");
+            assert!(!verified_under(&lan.cert, &leaf, name), "{name}");
         }
         // An address is no name under .kith.local: the root vouches for none, whichever way it
         // is offered (a name constraint on DNS names alone leaves IP SANs free, RFC 5280).
         for ip in ["192.168.1.10", "10.0.0.1", "127.0.0.1", "fd00::1", "2001:db8::1"] {
             let addr: std::net::IpAddr = ip.parse().unwrap();
             let (leaf, _) = lan.sign_sans(vec![SanType::IpAddress(addr)]).unwrap();
-            assert!(!verified(&lan.cert, &leaf, ip), "{ip}");
+            assert!(!verified_under(&lan.cert, &leaf, ip), "{ip}");
             // Nor does an address beside a good name pass for the leaf as a whole.
             let both = vec![
                 SanType::DnsName("web.kith.local".try_into().unwrap()),
                 SanType::IpAddress(addr),
             ];
             let (leaf, _) = lan.sign_sans(both).unwrap();
-            assert!(!verified(&lan.cert, &leaf, "web.kith.local"), "{ip} beside a name");
+            assert!(
+                !verified_under(&lan.cert, &leaf, "web.kith.local"),
+                "{ip} beside a name"
+            );
         }
         // E-mail and URI SANs are not tested here: webpki (rustls' verifier) takes no server
         // name from them and ignores them, so it cannot refuse a leaf for one; the root permits
         // only a reserved e-mail domain, which a verifier that does check them (OpenSSL) enforces.
         // One name in range does not carry another along.
         let (both, _) = lan.sign(vec!["web.kith.local".into(), "example.com".into()]).unwrap();
-        assert!(!verified(&lan.cert, &both, "web.kith.local"));
-        assert!(!verified(&lan.cert, &both, "example.com"));
+        assert!(!verified_under(&lan.cert, &both, "web.kith.local"));
+        assert!(!verified_under(&lan.cert, &both, "example.com"));
         // The constraint is the suffix; that a LAN name is one label is `issue`'s.
         for label in ["", "A", "a.b", "web.kith.local", "-x", "example.com"] {
             assert!(lan.issue(label).is_err(), "{label}");
@@ -289,9 +300,9 @@ mod tests {
         let second = restarted.lan_root().unwrap();
         assert_eq!(first.cert, second.cert);
         let (leaf, _) = second.issue("web").unwrap();
-        assert!(verified(&first.cert, &leaf, "web.kith.local"));
+        assert!(verified_under(&first.cert, &leaf, "web.kith.local"));
         // Not the cluster's root, which vouches for no .kith.local name.
-        assert!(!verified(&ca.cert, &leaf, "web.kith.local"));
+        assert!(!verified_under(&ca.cert, &leaf, "web.kith.local"));
         // A key with no certificate beside it is refused, and the key is not made again over.
         std::fs::remove_file(dir.join("lan.crt")).unwrap();
         let partial = Ca::create().unwrap().keep_in(&dir);

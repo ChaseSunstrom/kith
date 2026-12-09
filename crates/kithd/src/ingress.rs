@@ -1143,19 +1143,19 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
         let hosts = exposed(&state.store, prefix).0;
         let hosts: Vec<(&String, &Exposed)> = hosts.iter().filter(|(host, _)| host.ends_with(LAN_SUFFIX)).collect();
         let at = now();
-        let good = |key: &str, host: &str| {
-            let held = secret(&state.store, key);
-            held.get("tls.crt")
-                .zip(held.get("tls.key"))
-                .is_some_and(|(chain, key)| fresh(chain, key, host, at))
-        };
-        // (Each with whether its certificate is held and fresh: whether the root below makes it again.)
-        let held: Vec<(String, String, bool)> = hosts
+        // (Each with its held chain when it is fresh by its time: the root below checks it is still
+        // under the root held now, and makes it again when not.)
+        let held: Vec<(String, String, Option<String>)> = hosts
             .iter()
             .map(|(host, of)| {
                 let key = tls_secret(host, of);
-                let fine = good(&key, host);
-                (host.to_string(), key, fine)
+                let held = secret(&state.store, &key);
+                let chain = held
+                    .get("tls.crt")
+                    .zip(held.get("tls.key"))
+                    .filter(|(chain, key)| fresh(chain, key, host, at))
+                    .map(|(chain, _)| chain.clone());
+                (host.to_string(), key, chain)
             })
             .collect();
         let kept = secret(&state.store, LAN_CA).get("ca.crt").cloned();
@@ -1186,7 +1186,12 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
     }
     let due: Vec<(String, String)> = held
         .into_iter()
-        .filter(|(_, _, fine)| rotated || !fine)
+        .filter(|(host, _, chain)| {
+            let under = chain
+                .as_deref()
+                .is_some_and(|chain| crate::pki::lan::verified_under(&lan.cert, chain, host));
+            rotated || !under
+        })
         .map(|(host, key, _)| (host, key))
         .collect();
     for (host, key) in due {
@@ -3307,6 +3312,30 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         };
         assert_ne!(remade, made);
         assert!(crate::pki::certified(&remade["tls.crt"], &remade["tls.key"], "web.kith.local").is_ok());
+
+        // A certificate fresh by its time but made under another root (the held root is the same)
+        // is made again under the held one: fresh is not enough, it must verify under the root kept.
+        let (other, other_key) = crate::pki::lan::Lan::create().unwrap().issue("web").unwrap();
+        put(
+            &shared,
+            "Secret/shop/tls-web.kith.local",
+            json!({ "tls.crt": other, "tls.key": other_key }),
+        )
+        .await
+        .unwrap();
+        put(&shared, LAN_CA, json!({ "ca.crt": root.cert })).await.unwrap();
+        tried.clear();
+        keep_lan(&shared, held, prefix, &mut tried).await;
+        let under = {
+            let state = shared.store.lock().unwrap();
+            secret(&state.store, "Secret/shop/tls-web.kith.local")
+        };
+        assert_ne!(under["tls.crt"], other);
+        assert!(crate::pki::lan::verified_under(
+            &root.cert,
+            &under["tls.crt"],
+            "web.kith.local"
+        ));
     }
 
     /// A host that says `issuer: cluster` gets its certificate from the cluster CA, by the node
