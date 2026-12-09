@@ -158,7 +158,18 @@ each matching an exit pod's link or a tunnel's own address, so none meets a peer
 wakes at once on every store change (as `exits.rs`'s `run`, on the generation) and every 10 s
 besides, which only puts back what was undone by hand. Every
 packet, both ways, is checked against the level as it is now; connection state only tells a
-reply from a request, never lets one through alone. Flushed: the connections carrying the
+reply from a request, never lets one through alone.
+
+**A node cut off from the cluster serves no device peers (T-1671).** Its store is current while,
+as the leader, a quorum acknowledged it within 10 s, or, as a follower, it took an append from
+its leader within 10 s (`raft.rs`, `current`); a single node is its own quorum. While the store is
+not current, `levels::wanted_now` asks for no peers and no internet rules, and the levels and the
+table stay, so the peers go off the device and the default drop holds. A peer removed on the other
+nodes is therefore cut on a cut-off node within about 10 s of the cut, not held indefinitely. The
+5 seconds above are what holds while the store is current. The check is on the node's own
+contact with its leader; a leader that cannot reach a quorum keeps no ack, and a follower's
+contact is an append from whoever it takes as leader, so a partial partition that leaves one
+follower reaching a stale leader is not caught (the residual, below). Flushed: the connections carrying the
 peer's mark (`0x6b79` and 16 bits of the peer), by `exit.rs`'s `forget` with the mark as an
 argument, which ends the masquerade's state too. A removed peer is first taken off the
 device (`RemoveMe`), then its rules, then the flush. kithd's Service proxy holds such a
@@ -304,7 +315,7 @@ is "anyone who reaches a node's port" (SECURITY.md).
 
 | Threat | What holds | What does not |
 |---|---|---|
-| A stolen unlocked phone | What its level reaches, no more; deleting the peer holds within 5 seconds, open connections too | Until deleted it is the peer: the app asks no unlock to turn on, and kith has no expiry |
+| A stolen unlocked phone | What its level reaches, no more; deleting the peer holds within 5 seconds, open connections too (within about 10 on a node cut off from its cluster, T-1671) | Until deleted it is the peer: the app asks no unlock to turn on, and kith has no expiry |
 | A guest screenshots or re-shares the QR | The copy reaches only the guest's level, and one delete ends both; two devices on one key take turns (the last handshake wins), which shows in the handshake age | kith cannot tell a copy from the phone; a photo in a cloud backup is a copy |
 | A peer sets another's address | WireGuard drops it (allowed addresses per key); the table jumps by source after that; a people source in by any other link is dropped in `pre` | Nothing known |
 | A peer floods | It reaches only its level; the Service proxy holds each peer to 8 of 4096 places by its own address (`services.rs`, `People`, built in slice E2b), and the API's handshakes have 16 slots for the people, 2 to a peer, apart from the mesh's 64 | No rate in the table: a peer can fill the uplink |

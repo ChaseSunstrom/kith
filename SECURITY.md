@@ -332,7 +332,9 @@ Only the newest version is fixed. There are no security releases of older ones.
   table, `inet kith-people`, written whole in one batch and judged on every packet both
   ways, with no accept on a connection's state alone: a level narrowed or a peer deleted is
   cut within 5 seconds (every store change wakes it at once; a rule undone by hand is put
-  back within 10), the connections open included, which are flushed by the peer's mark. A peer's allowed addresses on the device
+  back within 10), the connections open included, which are flushed by the peer's mark. A node
+  cut off from its cluster (no quorum ack as leader, no append from its leader, for 10 s) serves
+  no device peers until it hears again, so a peer removed elsewhere is cut there too (T-1671). A peer's allowed addresses on the device
   are its own /32 and /128, so WireGuard drops a packet sent as another's, and a people
   address that comes in by another link is dropped before any rule. A peer cannot reach the
   mesh, another peer, or the node's own ports (kithd's API only with `api`, its `--dns`,
