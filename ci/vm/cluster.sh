@@ -14,7 +14,9 @@
         if [ "$test" = pods ]; then
             command -v socat >/dev/null 2>&1 || skip "no socat to plug a keyboard in with"
         fi
-        if [ "$test" = pods ] || [ "$test" = policy ]; then
+        if vm_test_in "$test" \
+            pods \
+            policy; then
             bwrap=$(command -v bwrap) || skip "no bwrap (bubblewrap) to start a sandbox inside a container with"
         fi
         if [ "$test" = nested ]; then
@@ -22,7 +24,9 @@
                 command -v "$tool" >/dev/null 2>&1 || skip "no $tool for the second runtime inside a container"
             done
         fi
-        if [ "$test" = tunnel ] || [ "$test" = access ]; then
+        if vm_test_in "$test" \
+            tunnel \
+            access; then
             # (The provider's, and access's phones': this machine's ip and wg, run there; and keys made by wg here.)
             for tool in ip wg cpio ldd socat; do
                 command -v "$tool" >/dev/null 2>&1 || skip "no $tool for the WireGuard provider"
@@ -47,12 +51,29 @@
         [ "$test" != home ] || { more='--mesh --ingress' others='2 3 4' nodes=four four=',[^,? ]+'; }
         # (access: the nodes run the image tests.sh built with the forge feature; privilege: with the
         # confine-probe feature.)
-        { [ "$test" != access ] && [ "$test" != privilege ]; } || base=$osdir
-      if [ "$test" = share ] || [ "$test" = pods ] || [ "$test" = poddns ] || [ "$test" = services ] || [ "$test" = mesh ] || [ "$test" = compose ] || [ "$test" = quota ] || [ "$test" = kube ] || [ "$test" = worker ] || [ "$test" = policy ] || [ "$test" = tunnel ] || [ "$test" = outlive ] || [ "$test" = privilege ] || [ "$test" = nested ] || [ "$test" = nofile ] || [ "$test" = handover ] || [ "$test" = access ]; then
+        { vm_test_not_in "$test" access privilege; } || base=$osdir
+      if vm_test_in "$test" \
+          share \
+          pods \
+          poddns \
+          services \
+          mesh \
+          compose \
+          quota \
+          kube \
+          worker \
+          policy \
+          tunnel \
+          outlive \
+          privilege \
+          nested \
+          nofile \
+          handover \
+          access; then
         others=2 more=--mesh project=''
         # (access: three nodes on the mesh, pod's image in each; people on the first, below.)
         [ "$test" != access ] || others='2 3'
-        [ "$test" != services ] && [ "$test" != compose ] && [ "$test" != outlive ] && [ "$test" != privilege ] && [ "$test" != nested ] && [ "$test" != nofile ] && [ "$test" != handover ] || others=''
+        vm_test_not_in "$test" services compose outlive privilege nested nofile handover || others=''
         # (quota: a state disk with project quotas, as os/build.sh makes it; the others' have none,
         # as a node's state from before had none: kithd counts what their pods write.)
         [ "$test" != quota ] || others='' project='-I 256 -O quota,project'
@@ -124,7 +145,7 @@
                     chmod 755 "$image/rootfs/bin/tar"
                 fi
                 # (outlive: pod on the node's own disk as well, for its exec units.)
-                { [ "$test" != outlive ] && [ "$test" != privilege ]; } || { mkdir -p "$work/seed/tools" && cp "$work/pod" "$work/seed/tools/pod"; }
+                { vm_test_not_in "$test" outlive privilege; } || { mkdir -p "$work/seed/tools" && cp "$work/pod" "$work/seed/tools/pod"; }
                 printf '{"digest":"sha256:%s","entrypoint":[],"cmd":[],"env":[],"user":null}' "$digest" >"$work/seed/runtime/refs/kith.test%2fpod:1"
                 printf '{"digest":"sha256:%s","entrypoint":[],"cmd":[],"env":[],"user":"1000"}' "$digest" >"$work/seed/runtime/refs/kith.test%2fpod:user"
                 for tag in serve again; do
@@ -177,7 +198,7 @@
                     printf '{"digest":"sha256:%s","entrypoint":[],"cmd":[],"env":[],"user":"1000"}' "$digest" >"$work/seed/runtime/refs/kith.test%2fnested:1"
                     touch -d '+1 day' "$work"/seed/runtime/images/*/config.json "$inner"/images/*/config.json
                 fi
-                if [ "$test" = pods ] || [ "$test" = policy ]; then
+                if vm_test_in "$test" pods policy; then
                     # And bubblewrap as this machine has it, with what it is linked to, beside
                     # pod, for a user who is not root: a sandbox started inside a container.
                     digest=$(printf sandbox | sha256sum | cut -d ' ' -f 1)
@@ -219,13 +240,21 @@
             # (Room for an image that is pulled: the state grows to the disk's end at the first start.)
             # (quota: room for what its pods write. pods: room above its reserve, which its
             # full pod crosses on purpose.)
+            # (One test name per line, so a lane that adds a test does not collide here:
+            # every one of these wants the big disk, so they run the same line.)
             case $test${KITH_E2E:-} in
-                pods1 | kube1 | quota* | nested* | nofile1) truncate -s 2G "$1" ;;
+                pods1) truncate -s 2G "$1" ;;
+                kube1) truncate -s 2G "$1" ;;
+                quota*) truncate -s 2G "$1" ;;
+                nested*) truncate -s 2G "$1" ;;
+                nofile1) truncate -s 2G "$1" ;;
                 pods) truncate -s 512M "$1" ;;
             esac
         }
       fi
-      if [ "$test" = rollout ] || [ "$test" = handover ]; then
+      if vm_test_in "$test" \
+          rollout \
+          handover; then
         # The nodes run an image built with the release key: the first release they take
         # is one it signed, whoever applies one. (They fetch from this machine, on the
         # network QEMU gives them: their own, so --lan-releases.)

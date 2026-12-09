@@ -35,10 +35,53 @@
     # folder of its own, so the plain image stays plain.)
     [ "$test" != privilege ] || { KITHD_FEATURES=confine-probe osdir=$root/target/os-probe; export KITHD_FEATURES; }
     sh "$root/os/build.sh" --check ${KITH_OS_SPEC:+--spec "$root/$KITH_OS_SPEC"} --out "$osdir" >&2 || { [ $? -ne 3 ] || skip "this machine cannot build the image"; exit 1; }
-    if [ "$test" = rollout ] || [ "$test" = share ] || [ "$test" = pods ] || [ "$test" = poddns ] || [ "$test" = services ] || [ "$test" = mesh ] || [ "$test" = compose ] || [ "$test" = quota ] || [ "$test" = kube ] || [ "$test" = worker ] || [ "$test" = chaos ] || [ "$test" = clockleader ] || [ "$test" = home ] || [ "$test" = access ] || [ "$test" = policy ] || [ "$test" = tunnel ] || [ "$test" = outlive ] || [ "$test" = privilege ] || [ "$test" = nested ] || [ "$test" = nofile ] || [ "$test" = handover ]; then
+# (Membership check on one name per line, so a lane that adds a test does not
+# collide with another's: the test name first, then the names this runs.)
+vm_test_in() {
+    vm_want=$1
+    shift
+    for vm_name in "$@"; do
+        [ "$vm_name" = "$vm_want" ] && return 0
+    done
+    return 1
+}
+# (The negation of vm_test_in, one name per line at each call site in cluster.sh.)
+vm_test_not_in() {
+    vm_test_in "$@" && return 1
+    return 0
+}
+if vm_test_in "$test" \
+    rollout \
+    share \
+    pods \
+    poddns \
+    services \
+    mesh \
+    compose \
+    quota \
+    kube \
+    worker \
+    chaos \
+    clockleader \
+    home \
+    access \
+    policy \
+    tunnel \
+    outlive \
+    privilege \
+    nested \
+    nofile \
+    handover; then
         . "$root/ci/vm/cluster.sh"
     fi
-    if [ "$test" = install ] || [ "$test" = vps ] || [ "$test" = netboot ] || [ "$test" = crypt ] || [ "$test" = blackout ] || [ "$test" = alone ] || [ "$test" = disk ]; then
+    if vm_test_in "$test" \
+        install \
+        vps \
+        netboot \
+        crypt \
+        blackout \
+        alone \
+        disk; then
         . "$root/ci/vm/machines.sh"
     fi
     # A copy: the node writes its state to the disk, and this test damages its root.
