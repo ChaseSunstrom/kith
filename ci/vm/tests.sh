@@ -154,8 +154,11 @@ if vm_test_in "$test" \
     want=$(sfdisk -l -o Start,Name "$work/disk.raw" 2>/dev/null | awk '$2 == "state" { print int((40959 - $1 / 2048) / 100) }')
     [ -n "$want" ] || fail "no state partition in the image's table"
     began=$(date +%s%N)
-    # (T-0098: a guest with QEMU's i6300esb watchdog, which kithd opens and sets to 60 s.)
-    boot -device i6300esb
+    # (T-0098: a guest with QEMU's i6300esb watchdog, which kithd opens and sets to 60 s. On
+    # every start of this disk: the firmware keeps its boot entry, the disk's PCI address, in
+    # the ESP's NvVars, and a start without the card puts the disk at another address.)
+    wd='-device i6300esb'
+    boot $wd
     up
     took=$((($(date +%s%N) - began) / 1000000))
     said 'kithd: init: watchdog /dev/watchdog: reset after 60 s unless petted' || fail "kithd did not open the guest's watchdog"
@@ -176,7 +179,7 @@ if vm_test_in "$test" \
     case $table in *mismatch* | *corrupt* | *'not on the end'* | *rror*) fail "the partition table kith OS wrote is not right: $table" ;; esac
     [ "$(sfdisk -l -o Name,Sectors "$work/disk.raw" | awk '$1 == "state" { print int($2 / 2048 / 100) }')" = "$want" ] || fail "the table does not say the state partition is longer: $table"
 
-    boot
+    boot $wd
     up
     said 'kithd: init: state on /dev/vda7' || fail "the state partition was not mounted the second time"
     ! said 'now ends where its disk does' || fail "the state partition was changed again at the second start"
@@ -189,7 +192,7 @@ if vm_test_in "$test" \
     # One block of the root changed: the kernel must refuse it, and kithd never run.
     start=$(sfdisk -l -o Start,Name "$work/disk.raw" | awk '$2 == "root-a" { print $1 }')
     dd if=/dev/urandom of="$work/disk.raw" bs=512 seek="$start" count=8 conv=notrunc status=none
-    boot
+    boot $wd
     wait "$vm" || true
     cat "$work/log.first"
     ! said 'kithd: ' || fail "kithd ran from a root that was tampered with"
