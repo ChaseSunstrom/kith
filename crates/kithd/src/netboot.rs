@@ -47,9 +47,10 @@ const TFTP_TRANSFERS: usize = 8;
 /// The port this node serves other nodes on: where a machine installed from here joins.
 pub static PORT: OnceLock<u16> = OnceLock::new();
 
-/// When netboot is off again. Both clocks are kept, and it is off once either has come: a clock
-/// stepped back does not extend it (the monotonic one), and a suspend still counts toward the hour
-/// (the wall-clock one).
+/// When netboot is off again. Both clocks are kept, and it is off once either has come. The
+/// monotonic clock stops a wall clock stepped back from extending it; the wall clock keeps a suspend
+/// counting toward it, since the monotonic clock stops during a suspend. A wall clock stepped
+/// forward ends it early.
 #[derive(Clone, Copy, PartialEq)]
 struct Deadline {
     wall: SystemTime,
@@ -57,10 +58,10 @@ struct Deadline {
 }
 
 impl Deadline {
-    fn after(hour: Duration) -> Self {
+    fn after(span: Duration) -> Self {
         Deadline {
-            wall: SystemTime::now() + hour,
-            mono: Instant::now() + hour,
+            wall: SystemTime::now() + span,
+            mono: Instant::now() + span,
         }
     }
 
@@ -1046,7 +1047,7 @@ async fn watch(until: Deadline, minutes: u64) {
         for task in tasks {
             let _ = task.await;
         }
-        eprintln!("kithd: netboot: off again, {minutes} minutes after it was turned on");
+        eprintln!("kithd: netboot: off again, its {minutes}-minute time is up by one of its clocks");
     }
 }
 
