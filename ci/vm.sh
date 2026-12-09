@@ -447,7 +447,7 @@ done
 # (The tests vm.sh knows, one name per line, so a lane that adds one does not
 # collide with another's; a blank line is the nameless test, which runs everything.)
 vm_test_known='
-init
+    init
     image
     update
     modules
@@ -484,7 +484,8 @@ init
     clock
     clockleader
     encrypt
-    fido2'
+    fido2
+'
 vm_test_in_list() {
     for vm_name in $vm_test_known; do
         [ "$vm_name" = "$1" ] && return 0
@@ -492,7 +493,7 @@ vm_test_in_list() {
     return 1
 }
 if [ -n "$test" ] && ! vm_test_in_list "$test"; then
-    echo "vm.sh: --test knows one name per line, listed in vm_test_known above" >&2
+    echo "vm.sh: --test knows:$(printf '%s' "$vm_test_known" | tr -s ' \n' ' ')" >&2
     exit 2
 fi
 # (From here on the TPM test is the encrypted one, with its own end.)
