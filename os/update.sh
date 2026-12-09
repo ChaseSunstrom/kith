@@ -3,12 +3,7 @@
 # (crates/kithd/src/os.rs): a header of 4096 bytes (a line of JSON, padded with spaces)
 # and then the pieces it names, in order. Written to standard output.
 #
-#   sh os/update.sh [--modules IMAGE TREE] VERSION ROOTHASH ROOT VERITY UKI-A UKI-B [KITHD KERNEL REST] >kith-os.update
-#
-# --modules gives a feature's module image and its verity tree (os/build.sh's kith-modules.img
-# and the tree beside it). They are two more pieces after the four, named `modules` and
-# `modules-verity` in the header; the node writes them to its state partition, not to a slot
-# (crates/kithd/src/os.rs, `install`).
+#   sh os/update.sh VERSION ROOTHASH ROOT VERITY UKI-A UKI-B [KITHD KERNEL REST] >kith-os.update
 #
 # The three digests at the end (64 hex digits each: kithd, what the boot file is but for
 # the root's hash, and the root but for kithd and its os-release; os/build.sh makes them)
@@ -72,25 +67,12 @@ if [ "${1:-}" = --check ]; then
     [ "$(stat -c %s "$work/with")" -eq $((4096 + 12)) ] || { echo "update.sh: --check: the update is not a header and its four pieces" >&2; exit 1; }
     grep -q "\"kithd\":{\"sha256\":\"$one\",\"kernel\":\"$two\",\"rest\":\"$three\"}" "$work/header" || { echo "update.sh: --check: the header does not hold the kithd digests" >&2; exit 1; }
     ! head -c 4096 "$work/without" | grep -q kithd || { echo "update.sh: --check: a header made without the digests holds them" >&2; exit 1; }
-    # (A feature's module image: two more pieces after the four, named in the header.)
-    printf 'mods' >"$work/image"
-    printf 'tree' >"$work/tree"
-    sh "$0" --modules "$work/image" "$work/tree" 0.0.0-check "$one" "$work/root" "$work/verity" "$work/a" "$work/b" "$one" "$two" "$three" >"$work/mods"
-    [ "$(stat -c %s "$work/mods")" -eq $((4096 + 12 + 8)) ] || { echo "update.sh: --check: the module image is not two more pieces" >&2; exit 1; }
-    head -c 4096 "$work/mods" | tr -d ' \n' | grep -q '"name":"modules","size":4,"sha256":"' || { echo "update.sh: --check: the header does not name the module image" >&2; exit 1; }
-    ! sh "$0" --modules "$work/image" 0.0.0-check "$one" "$work/root" "$work/verity" "$work/a" "$work/b" >/dev/null 2>&1 || { echo "update.sh: --check: --modules without its tree is taken" >&2; exit 1; }
     # (The same refusals, for what is not a digest.)
     ! sh "$0" 0.0.0-check "$one" "$work/root" "$work/verity" "$work/a" "$work/b" "$one" "$two" xyz >/dev/null 2>&1 || { echo "update.sh: --check: a digest that is not 64 hex digits is taken" >&2; exit 1; }
     echo "update.sh: --check: the header is $(head -c 4096 "$work/with" | tr -d ' \n' | wc -c) bytes of 4096, with the kithd digests"
     exit 0
 fi
-modules_image='' modules_tree=''
-if [ "${1:-}" = --modules ]; then
-    [ $# -ge 3 ] && [ -f "$2" ] && [ -f "$3" ] || { echo "update.sh: --modules takes the module image and its tree, two files" >&2; exit 2; }
-    modules_image=$2 modules_tree=$3
-    shift 3
-fi
-{ [ $# -eq 6 ] || [ $# -eq 9 ]; } || { echo "usage: sh os/update.sh [--modules IMAGE TREE] VERSION ROOTHASH ROOT VERITY UKI-A UKI-B [KITHD KERNEL REST] >FILE, or --sign KEYFILE UPDATE, or --check" >&2; exit 2; }
+{ [ $# -eq 6 ] || [ $# -eq 9 ]; } || { echo "usage: sh os/update.sh VERSION ROOTHASH ROOT VERITY UKI-A UKI-B [KITHD KERNEL REST] >FILE, or --sign KEYFILE UPDATE, or --check" >&2; exit 2; }
 version=$1 hash=$2
 # (Both go into JSON as they are.)
 case $version$hash in '' | *[!0-9A-Za-z.+-]*) echo "update.sh: a version is letters, digits, dots, + and -" >&2; exit 2 ;; esac
@@ -104,15 +86,8 @@ if [ $# -eq 7 ]; then
     kithd=$(printf ',"kithd":{"sha256":"%s","kernel":"%s","rest":"%s"}' "$5" "$6" "$7")
 fi
 piece() { printf '{"name":"%s","size":%s,"sha256":"%s"}' "$1" "$(stat -c %s "$2")" "$(sha256sum "$2" | cut -d ' ' -f 1)"; }
-modules=
-if [ -n "$modules_image" ]; then
-    modules=$(printf ',%s,%s' "$(piece modules "$modules_image")" "$(piece modules-verity "$modules_tree")")
-fi
-header=$(printf '{"format":1,"version":"%s","hash":"%s","pieces":[%s,%s,%s,%s%s]%s}' "$version" "$hash" \
-    "$(piece root "$1")" "$(piece verity "$2")" "$(piece a "$3")" "$(piece b "$4")" "$modules" "$kithd")
+header=$(printf '{"format":1,"version":"%s","hash":"%s","pieces":[%s,%s,%s,%s]%s}' "$version" "$hash" \
+    "$(piece root "$1")" "$(piece verity "$2")" "$(piece a "$3")" "$(piece b "$4")" "$kithd")
 [ ${#header} -lt 4096 ] || { echo "update.sh: the header is over 4096 bytes" >&2; exit 1; }
 printf '%-4095s\n' "$header"
 cat "$1" "$2" "$3" "$4"
-if [ -n "$modules_image" ]; then
-    cat "$modules_image" "$modules_tree"
-fi

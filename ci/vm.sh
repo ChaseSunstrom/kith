@@ -80,8 +80,6 @@
 #                               says it must be, another seed another secret, a withheld touch timing out
 #   sh ci/vm.sh --test modules-state   a driver kept in a dm-verity image on the state partition is
 #                               loaded at start; a changed, swapped, longer, shorter or absent image loads nothing
-#   sh ci/vm.sh --test modules-state-update   an update carries its release's module image: written to
-#                               state under the other slot, the running slot's untouched; a damaged one refused
 #   sh ci/vm.sh --test policy   two nodes whose policy turns off exec units, VM paths and /v1/run: kithd
 #                               cut its bounding set, and a pod that is root, a container with no filter
 #                               and a sandbox inside a container still run
@@ -454,7 +452,6 @@ vm_test_known='
     update
     modules
     modules-state
-    modules-state-update
     rollout
     install
     vps
