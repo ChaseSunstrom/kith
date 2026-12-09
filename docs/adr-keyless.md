@@ -47,11 +47,6 @@ signedBy:
   (it must be there and be the authority's; the time the certificate is held to is still the
   log's promise). A signature kept under the tag has no timestamp, so under a rule with `tsa`
   it is refused.
-- `tlog` is optional: the log's Ed25519 public key (PEM), the origin its checkpoints are of,
-  and the name a checkpoint's signature line is by. It is hashed into the identity's id after a
-  mark of its own, so a rule without it keeps its id. With it, `keyless::verify` checks a Rekor v2
-  entry (no promise) is in that log before the timestamp is read; a rule without it takes such an
-  entry as before.
 - Nothing is built in and nothing is fetched (no TUF). A wrong root or key refuses every
   signature. It never widens what runs.
 - A template's identities narrow a rule's in the same way its keys do. An identity is the
@@ -166,7 +161,7 @@ the hash covering all four fields, the way a key is remembered by its id.
 
 ## What is not checked, and why
 
-- **The log's inclusion proof and checkpoint, under a Rekor v1 promise.** These are signed by the same log key as
+- **The log's inclusion proof and checkpoint.** These are signed by the same log key as
   the promise. With no witness and no monitor to compare against, a proof against that
   key's own checkpoint proves nothing more offline than its promise. If a witness is ever
   named, this is where it goes.
@@ -181,7 +176,7 @@ the hash covering all four fields, the way a key is remembered by its id.
   earliest genTime as the signing time when, for every token, the TSA's signature over the
   signed attributes, their messageDigest, the SHA-256 imprint of the signature, and a chain
   to one of the TSA roots given (EKU timeStamping, valid at genTime) all hold; the signer's
-  certificate must then be valid at that time. The inclusion proof is read only under a rule with `tlog` (below): it must reach a checkpoint that the rule's key signed for its origin, and the entry it proves must be this signature (`keyless::logged`). The rule field that carries the TSA root is
+  certificate must then be valid at that time. The log's inclusion proof is not read. The rule field that carries the TSA root is
   the identity's `tsa`: `keyless::verify` is what calls `timestamp`, per identity, and
   forgets what it found before the next identity is asked. The token is read as DER only, of
   at most 16 KiB, nested at most 10 deep (not counting what a certificate or an attribute's

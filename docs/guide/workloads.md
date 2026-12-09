@@ -271,11 +271,6 @@ spec:
   (a time from a timestamp authority, no promise) is refused unless the identity also gives
   `tsa: [ "-----BEGIN CERTIFICATE-----\n…" ]`, the authority's root (1 to 4), whose RFC 3161
   timestamp then times it; with `tsa`, every signature of that identity needs the timestamp.
-  A rule may also give `tlog: { key: "-----BEGIN PUBLIC KEY-----\n…", origin: "rekor.example/v2", name: "rekor.example" }`:
-  the log's Ed25519 key, the first line of its checkpoints, and the name a checkpoint's signature
-  is by. Then a Rekor v2 entry is taken only if its inclusion proof reaches the root of a
-  checkpoint that key signed for that origin, and the entry it proves is this signature; another
-  key, origin or root is refused, naming which. An identity with no `tlog` takes its entries as before.
   What this proves and what it
   does not: [SECURITY.md](../../SECURITY.md#what-is-not-defended) and
   [docs/adr-keyless.md](../../docs/adr-keyless.md).
@@ -311,7 +306,7 @@ spec:
   `vms` unit is for.
 - **Not yet.** No AppArmor or SELinux profile. On kith OS, no user namespace for a container on
   the node's network, one given devices or one with a volume of another node. A call the kernel
-  gains later is let through until it is named in the filter. A Rekor v2 entry is checked in a log only under an identity that names it (`tlog`); without one it is taken on its timestamp (an identity's `tsa`) alone. An
+  gains later is let through until it is named in the filter. A log of Rekor v2 is not read: its signatures are taken only by a timestamp (an identity's `tsa`). An
   `exec` unit is none of this: it is a process of the host.
 
 ### A replica as a pod

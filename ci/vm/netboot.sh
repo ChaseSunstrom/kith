@@ -445,32 +445,24 @@ with open(sys.argv[1], "r+b") as disk:
                     [ "$(says "$work/beta.disk")" = 'sealed held tpm tpm-parent' ] || fail "the disk of the machine that took its update, read from outside: $(says "$work/beta.disk")"
                     ondisk a good
                     recovered rec1
-                    # An update from a stick is taken on the word of whoever holds it (no release
-                    # signed it), and never sealed for. By design it cannot be: init takes it before
-                    # the state is opened, so kithd holds no key to seal ahead with (and its boot
-                    # carries a command line of its own, which the TPM refuses anyway). So this
-                    # checks what is observable, and the signed leg above is its control (the same
-                    # kind of update, sealed ahead, opens its slot by tpm-next): the disk says no
-                    # tpm-next after it, and the slot it wrote is tried three times and asks the
-                    # cluster each time, never opened by its TPM, before the old slot starts again.
+                    # An update from a stick, unsigned, on this machine: its image holds release keys
+                    # and its state is sealed and not yet open when init reads the stick, so a release's
+                    # handover in that state cannot be seen, and the stick is refused (update.rs
+                    # for_stick). Nothing is written and nothing is sealed for it: the disk says no
+                    # tpm-next after it, and the machine goes on from its slot. (Its TPM does not open
+                    # the state this start: the stick's kith.update= is a command line beside the boot
+                    # file's, which the seal refuses; the recovery key ends the leg, as every leg ends.)
                     # It is the third release here, which no key signed so far.
                     cp "$work/www/r3.update" "$work/stick.update"
                     truncate -s %1M "$work/stick.update"
                     own stick away -drive "file=$work/stick.update,format=raw,if=virtio,readonly=on" -smbios 'type=11,value=io.systemd.stub.kernel-cmdline-extra=kith.update=vdb'
-                    hears stick 'kithd: init: kith OS 9.3.0 from vdb is in the other slot'
-                    restarts 'the update from a stick'
-                    # (From here the record says "seen": the recovery key was typed at the console.)
-                    [ "$(says "$work/beta.disk")" = 'sealed held tpm tpm-parent seen' ] || fail "the disk of the machine that took an update from a stick, read from outside: $(says "$work/beta.disk")"
-                    ondisk b 3
-                    trial stick1 2
-                    trial stick2 1
-                    trial stick3 0
-                    ! grep -aqF 'TPM gave the key' "$work/stick1.log" "$work/stick2.log" "$work/stick3.log" || fail "the slot an update from a stick wrote was opened by the TPM: something was sealed for it"
-                    own stick4 away
-                    hears stick4 'slot b did not come up in 3 tries: this is slot a'
-                    hears stick4 'TPM gave the key of its state: no node was asked'
-                    opens stick4
+                    hears stick 'an update from a stick is not taken until it is'
+                    hears stick 'the TPM does not give the key: this is not the system it was sealed for'
+                    ! grep -aqF 'from vdb is in the other slot' "$work/stick.log" || fail "an unsigned stick was written to the other slot of a machine that holds release keys"
                     off
+                    # (From here the record says "seen": the recovery key was typed at the console.)
+                    [ "$(says "$work/beta.disk")" = 'sealed held tpm tpm-parent seen' ] || fail "the disk of the machine that refused an update from a stick, read from outside: $(says "$work/beta.disk")"
+                    ondisk a good
                     recovered rec2
                     # The third release, signed, with its tpm-next: damaged by a byte of the file on
                     # the disk: the slot it was sealed for fails three times (the TPM refuses the
