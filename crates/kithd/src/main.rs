@@ -1416,12 +1416,15 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         };
         let ingress = async {
             // (A control node with --acme alone orders for the workers that serve ingress.)
-            // (And the node that holds the CA: it makes the certificates of the LAN names, T-1213.)
+            // (The node that holds the CA and serves no ingress still makes the certificates of the LAN
+            // names, T-1213: its own loop, `keep_lan_only`.)
             let holds_ca = shared.cluster.as_ref().is_some_and(|cluster| cluster.ca.is_some());
             let ingress = async {
-                if args.ingress || args.acme.is_some() || holds_ca {
+                if args.ingress || args.acme.is_some() {
                     let strays = args.ingress.then_some(strays);
                     ingress::run(shared.clone(), args.acme.clone(), strays, stopping.clone()).await;
+                } else if holds_ca {
+                    ingress::keep_lan_only(shared.clone(), stopping.clone()).await;
                 }
             };
             let lan = async {

@@ -59,6 +59,8 @@ pub(crate) const THUMBPRINT: &str = "kith-system/acme";
 /// Where the CA-holding node keeps the LAN root's certificate (`ca.crt`: public, for a client
 /// to trust) once a Service has a LAN name.
 pub(crate) const LAN_CA: &str = "Secret/kith-system/lan-ca";
+/// The `keep_lan` memo key for a LAN root that cannot be read (said once, not on each pass).
+const NO_LAN_CA: &str = "no LAN CA";
 /// A host is asked a certificate for once in this many seconds at most, so that a setup
 /// that cannot work does not use up what the authority allows.
 const BETWEEN_ORDERS: u64 = 3600;
@@ -1165,10 +1167,17 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
     if !named {
         return;
     }
+    // (Said once, the first time: each pass asks for the root again, and a failure would be said on each.)
     let lan = match ca.lan_root() {
-        Ok(lan) => lan,
+        Ok(lan) => {
+            tried.remove(NO_LAN_CA);
+            lan
+        }
         Err(e) => {
-            eprintln!("kithd: ingress: no LAN CA: {e}");
+            tried.entry(NO_LAN_CA.to_string()).or_insert_with(|| {
+                eprintln!("kithd: ingress: no LAN CA: {e}");
+                now()
+            });
             return;
         }
     };
@@ -1208,6 +1217,24 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
         match kept {
             Ok(()) => eprintln!("kithd: ingress: made a LAN certificate for {host}"),
             Err(e) => eprintln!("kithd: ingress: no LAN certificate for {host}: {e}"),
+        }
+    }
+}
+
+/// The node that holds the CA and serves no ingress keeps the LAN names' certificates with
+/// `keep_lan`, at each change of the store and at least once a minute (T-1213).
+pub async fn keep_lan_only(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+    let Some(cluster) = &shared.cluster else { return };
+    let Some(ca) = cluster.ca.as_ref() else { return };
+    let prefix = crate::mesh::prefix(&cluster.me.ca);
+    let mut generation = shared.generation.subscribe();
+    let mut lan_tried: BTreeMap<String, u64> = BTreeMap::new();
+    loop {
+        keep_lan(&shared, ca, prefix, &mut lan_tried).await;
+        tokio::select! {
+            _ = generation.changed() => {}
+            () = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = stopping.changed() => break,
         }
     }
 }
@@ -3336,6 +3363,99 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
             &under["tls.crt"],
             "web.kith.local"
         ));
+    }
+
+    /// On the node that holds the CA and serves no ingress, `keep_lan_only` is the loop that makes
+    /// the LAN name's certificate: a Service with a LAN name applied and the store's generation
+    /// moved on makes it, well before the loop's minute is up.
+    #[tokio::test]
+    async fn keep_lan_only_makes_a_lan_leaf_when_the_store_changes() {
+        use crate::cluster::{Cluster, pinned_peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of("keep-lan-only", control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(keep_lan_only(shared.clone(), stopping));
+        // (The loop has run once, with nothing to make, and waits for the store to change.)
+        tokio::task::yield_now().await;
+        let source = "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web, namespace: shop }\n\
+                      spec: { selector: { app: web }, ports: [{ port: 80 }], lan: {} }\n---\n";
+        let resources = Resource::from_source(source).unwrap().into_iter().map(Result::unwrap);
+        let apply = kith_store::Command::Apply {
+            resources: resources.collect(),
+            at: now(),
+        };
+        shared.submit(apply).await.unwrap();
+        shared.generation.send_modify(|g| *g += 1);
+
+        let made = async {
+            loop {
+                let leaf = {
+                    let state = shared.store.lock().unwrap();
+                    secret(&state.store, "Secret/shop/tls-web.kith.local")
+                };
+                if leaf.contains_key("tls.crt") {
+                    return leaf;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let made = tokio::time::timeout(Duration::from_secs(20), made)
+            .await
+            .expect("a LAN leaf is made after the store changes");
+        assert!(crate::pki::certified(&made["tls.crt"], &made["tls.key"], "web.kith.local").is_ok());
+        stop.send(true).unwrap();
+        looping.await.unwrap();
+    }
+
+    /// A CA whose LAN root is half there (a key, no certificate) is said once to have no LAN CA,
+    /// and makes nothing: each pass after the first asks for the root again and says nothing.
+    #[tokio::test]
+    async fn keep_lan_says_a_root_it_cannot_read_once() {
+        use crate::cluster::{Cluster, pinned_peer};
+        let dir = std::env::temp_dir().join(format!("kithd-keep-lan-no-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lan.key"), "not a key").unwrap();
+        let ca = crate::pki::Ca::create().unwrap().keep_in(&dir);
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of("keep-lan-no-ca", control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web, namespace: shop }\n\
+                      spec: { selector: { app: web }, ports: [{ port: 80 }], lan: {} }\n---\n";
+        let resources = Resource::from_source(source).unwrap().into_iter().map(Result::unwrap);
+        let apply = kith_store::Command::Apply {
+            resources: resources.collect(),
+            at: now(),
+        };
+        shared.submit(apply).await.unwrap();
+
+        let prefix = kith_mesh::prefix(b"ca");
+        let held = shared.cluster.as_ref().unwrap().ca.as_ref().unwrap();
+        let mut tried = BTreeMap::new();
+        keep_lan(&shared, held, prefix, &mut tried).await;
+        let said = tried.get(NO_LAN_CA).copied();
+        assert!(said.is_some());
+        keep_lan(&shared, held, prefix, &mut tried).await;
+        assert_eq!(tried.get(NO_LAN_CA).copied(), said);
+        let made = {
+            let state = shared.store.lock().unwrap();
+            secret(&state.store, "Secret/shop/tls-web.kith.local")
+        };
+        assert!(made.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A host that says `issuer: cluster` gets its certificate from the cluster CA, by the node
