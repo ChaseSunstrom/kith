@@ -845,8 +845,13 @@ fn cards() -> Vec<(String, Ipv4Addr)> {
 /// machine arrives from it.
 fn networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
     let all = nix::ifaddrs::getifaddrs().into_iter().flatten();
-    all.filter_map(|card| Some((card.address?.as_sockaddr_in()?.ip(), card.netmask?.as_sockaddr_in()?.ip())))
-        .collect()
+    all.filter_map(|card| {
+        Some((
+            card.address?.as_sockaddr_in()?.ip(),
+            card.netmask?.as_sockaddr_in()?.ip(),
+        ))
+    })
+    .collect()
 }
 
 /// Whether `peer` is on one of `networks` (a machine asking at port 4011 is on the PXE segment). A
