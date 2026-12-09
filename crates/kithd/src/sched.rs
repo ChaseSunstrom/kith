@@ -390,6 +390,8 @@ fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
         } else if wants(resource).is_some() {
             // A replica with a migration record stays on its node until the switch, which moves it.
             let (bound, open) = crate::vm_migrate::switch(status, of(&key, &made.bind));
+            // (A record whose spec changed, whose VM can no longer move, or that ran past its cap fails here.)
+            let open = crate::vm_migrate::recheck(store, &key, &resource.spec, open, crate::vm_migrate::now_secs());
             want.push(("nodes", bound));
             want.push(("unschedulable", of(&key, &made.unschedulable)));
             // Something to show when no node says anything (none yet, or none any more).
@@ -1920,10 +1922,30 @@ spec: { template: { containers: [{ name: run, image: img, volumeMounts: [{ volum
     #[test]
     fn migrate_switch_keeps_a_replica_on_its_source_while_its_record_lives() {
         // a has one CPU for the two replicas: the scheduler would move one to b, the record keeps it on a.
-        let mut store = web_with(json!({
-            "nodes": { "0": "a", "1": "a" },
-            "migrations": { "0": { "to": "b", "phase": "streaming" } }
-        }));
+        // The record can only move a VM, so web is a VM Workload here (two replicas, on a and b).
+        let mut store = Store::default();
+        let vm = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: web }
+spec:
+  replicas: 2
+  template:
+    vms: [{ name: machine, memory: 1Gi, disks: [{ path: /srv/os.img, readOnly: true }] }]
+";
+        for resource in Resource::from_source(&format!("{CLUSTER}---{vm}")).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        // (A record as the API writes it: the Workload's spec and the time of the ask.)
+        let spec = store.get("Workload/default/web").unwrap().spec.clone();
+        let record = json!({ "to": "b", "phase": "streaming", "at": crate::vm_migrate::now_secs(), "spec": spec });
+        let nodes = json!({ "0": "a", "1": "a" });
+        store
+            .set_status(
+                "Workload/default/web",
+                Some(json!({ "nodes": nodes, "migrations": { "0": record } })),
+            )
+            .unwrap();
         let there = |node: &str| match node {
             "a" => (Some((1.0, 8e9)), None),
             _ => (Some((4.0, 8e9)), None),

@@ -587,19 +587,53 @@ pub(crate) async fn migrate_out(
     .await
 }
 
-/// The field of a Workload's status that holds the migrations asked for: replica number to `{to, phase}`.
-/// The API writes a record (`refusal` is checked first), and the scheduler's `switch` moves the replica
-/// and clears the record once its phase is `completed`.
+/// The field of a Workload's status that holds the migrations asked for: replica number to `{to, phase, at,
+/// spec, reason}` (`at`: the seconds the ask was made, `spec`: the Workload's spec then, `reason`: once failed).
+/// The API writes a record (`refusal` is checked first), the scheduler checks the open ones again (`recheck`),
+/// and its `switch` moves the replica and clears the record once its phase is `completed`.
 pub(crate) const RECORDS: &str = "migrations";
 
+/// The seconds since the epoch, as a record's `at`.
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 /// Whether replica `replica` of the Workload at `key` may be migrated to node `to` now: `Ok`, or why not.
-/// `ready` says whether a node is Ready (heard from, has said what it has, and not lost).
+/// `ready` says whether a node is Ready (heard from, has said what it has, and not lost). A record that
+/// `failed` does not block a new ask.
 pub(crate) fn refusal(
     store: &kith_api::store::Store,
     key: &str,
     replica: u32,
     to: &str,
     ready: &dyn Fn(&str) -> bool,
+) -> Result<(), kith_api::store::Error> {
+    use kith_api::store::Error;
+    let open = store
+        .get(key)
+        .and_then(|resource| resource.status.as_ref())
+        .is_some_and(|status| {
+            let record = &status[RECORDS][replica.to_string()];
+            !record.is_null() && record["phase"] != "failed"
+        });
+    if open {
+        return Err(Error::Conflict(format!("{key} replica {replica} is already migrating")));
+    }
+    placement(store, key, replica, to, Some(ready))
+}
+
+/// Whether replica `replica` of the Workload at `key` sits where a migration to node `to` can start: a QEMU VM
+/// that is running, with no passed-through device and no writable or replicated disk, and a `to` that is another
+/// node, not cordoned or tainted, and Ready when `ready` is given (`recheck` leaves that out: a node that
+/// flickers NotReady does not fail a stream).
+fn placement(
+    store: &kith_api::store::Store,
+    key: &str,
+    replica: u32,
+    to: &str,
+    ready: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<(), kith_api::store::Error> {
     use kith_api::kinds::{Hypervisor, Template};
     use kith_api::store::Error;
@@ -609,9 +643,6 @@ pub(crate) fn refusal(
     }
     let resource = store.get(key).ok_or_else(|| Error::NotFound(key.to_string()))?;
     let status = resource.status.as_ref().unwrap_or(&Value::Null);
-    if !status[RECORDS][replica.to_string()].is_null() {
-        return Err(Error::Conflict(format!("{key} replica {replica} is already migrating")));
-    }
     let Some(from) = status["nodes"][replica.to_string()].as_str() else {
         return refuse("it is not running".into());
     };
@@ -628,7 +659,7 @@ pub(crate) fn refusal(
     if node.spec["taints"].as_array().is_some_and(|taints| !taints.is_empty()) {
         return refuse(format!("node {to} is tainted"));
     }
-    if !ready(to) {
+    if ready.is_some_and(|ready| !ready(to)) {
         return refuse(format!("node {to} is not Ready"));
     }
     let template: Template =
@@ -682,6 +713,40 @@ pub(crate) fn switch(status: &Value, mut bound: Value) -> (Value, Value) {
         }
     }
     (bound, Value::Object(open))
+}
+
+/// The open records of the Workload at `key`, checked again (the scheduler runs this every pass): a record fails,
+/// with its reason, when the Workload's spec changed since the ask, when its replica can no longer move
+/// (`placement`), or when it ran past the cap. A failed record stays, with its reason, until a new ask replaces it.
+pub(crate) fn recheck(store: &kith_api::store::Store, key: &str, spec: &Value, open: Value, now: u64) -> Value {
+    let mut records = match open {
+        Value::Object(records) => records,
+        other => return other,
+    };
+    for (replica, record) in records.iter_mut() {
+        if record["phase"] == "failed" || !record.is_object() {
+            continue;
+        }
+        let Ok(number) = replica.parse::<u32>() else {
+            continue;
+        };
+        let to = record["to"].as_str().unwrap_or_default().to_string();
+        let why = if record["spec"] != *spec {
+            "the Workload's spec changed".to_string()
+        } else if let Err(e) = placement(store, key, number, &to, None) {
+            e.to_string()
+        } else if record["at"]
+            .as_u64()
+            .is_some_and(|at| now.saturating_sub(at) > Pace::LIVE.cap.as_secs())
+        {
+            "the migration ran past its deadline".to_string()
+        } else {
+            continue;
+        };
+        record["phase"] = "failed".into();
+        record["reason"] = why.into();
+    }
+    Value::Object(records)
 }
 
 #[cfg(test)]
@@ -1585,5 +1650,51 @@ spec:
             .unwrap();
         let why = refusal(&store, "Workload/default/vm", 0, "b", &|_| true).unwrap_err();
         assert!(matches!(why, Error::Conflict(_)), "{why}");
+    }
+
+    #[test]
+    fn migrate_refused_a_failed_record_does_not_block_a_new_ask() {
+        let mut store = store(NODES, VM);
+        store
+            .set_status(
+                "Workload/default/vm",
+                Some(json!({ "nodes": { "0": "a" }, "migrations": { "0": { "to": "b", "phase": "failed" } } })),
+            )
+            .unwrap();
+        assert!(refusal(&store, "Workload/default/vm", 0, "b", &|_| true).is_ok());
+    }
+
+    #[test]
+    fn migrate_refused_a_spec_edit_fails_the_open_record() {
+        let store = store(NODES, VM);
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let open = json!({ "0": { "to": "b", "phase": "asked", "at": 1, "spec": {} } });
+        let open = recheck(&store, "Workload/default/vm", &spec, open, 1);
+        assert_eq!(open["0"]["phase"], "failed", "{open}");
+        assert!(open["0"]["reason"].as_str().unwrap().contains("spec changed"), "{open}");
+    }
+
+    #[test]
+    fn migrate_refused_a_record_whose_vm_became_refused_fails() {
+        let store = store(NODES, &VM.replace("readOnly: true", "readOnly: false"));
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let open = json!({ "0": { "to": "b", "phase": "streaming", "at": 1, "spec": spec } });
+        let open = recheck(&store, "Workload/default/vm", &spec, open, 1);
+        assert!(
+            open["0"]["reason"].as_str().unwrap().contains("writable local disk"),
+            "{open}"
+        );
+    }
+
+    #[test]
+    fn migrate_refused_a_record_past_its_cap_fails_and_a_young_one_stays() {
+        let store = store(NODES, VM);
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let cap = super::Pace::LIVE.cap.as_secs();
+        let record = |at: u64| json!({ "0": { "to": "b", "phase": "asked", "at": at, "spec": spec } });
+        let late = recheck(&store, "Workload/default/vm", &spec, record(0), cap + 1);
+        assert_eq!(late["0"]["phase"], "failed", "{late}");
+        let young = recheck(&store, "Workload/default/vm", &spec, record(0), cap);
+        assert_eq!(young["0"]["phase"], "asked", "{young}");
     }
 }

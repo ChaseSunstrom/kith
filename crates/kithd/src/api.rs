@@ -988,13 +988,22 @@ async fn migrate(
         crate::vm_migrate::refusal(&state.store, &key, options.replica, &options.to, &ready)
             .map_err(ApiError::Store)?;
         let status = state.store.get(&key).and_then(|resource| resource.status.clone());
+        let spec = state
+            .store
+            .get(&key)
+            .map_or(serde_json::Value::Null, |resource| resource.spec.clone());
         let mut records = status
             .as_ref()
             .and_then(|status| status[crate::vm_migrate::RECORDS].as_object().cloned())
             .unwrap_or_default();
         records.insert(
             options.replica.to_string(),
-            serde_json::json!({ "to": options.to, "phase": "asked" }),
+            serde_json::json!({
+                "to": options.to,
+                "phase": "asked",
+                "at": crate::vm_migrate::now_secs(),
+                "spec": spec,
+            }),
         );
         records
     };
