@@ -1017,6 +1017,7 @@ fn refuse_host(host: &Value) -> Result<(), Reply> {
         "Sysctls",
         "Mounts",
         "GroupAdd",
+        "VolumeDriver",
     ] {
         if set(&host[field]) {
             return Err(message(
@@ -2360,14 +2361,75 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_create_needs_no_node_flag() {
+    fn a_volume_needs_the_node_serve_was_given() {
+        // A kith Volume names its node (the schema requires it): with no --node there is none.
         let mem = MemStore::default();
         let c = Containers::new(Box::new(NoNode(mem.clone())));
-        let (status, made) = call(&c, "POST", "/volumes/create", r#"{"Name":"data"}"#);
-        assert_eq!(status, 201, "{made}");
-        let doc = mem.get("Volume/docker/data").unwrap().expect("the kith Volume");
-        assert!(doc["spec"]["node"].is_null(), "{doc}");
-        assert_eq!(call(&c, "GET", "/volumes/data", "").0, 200);
+        let (status, said) = call(&c, "POST", "/volumes/create", r#"{"Name":"data"}"#);
+        assert_eq!(status, 400, "{said}");
+        assert!(said.to_string().contains("--node"), "{said}");
+        assert!(mem.get("Volume/docker/data").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_volume_driver_or_its_options_are_refused() {
+        let (mem, c) = fixture();
+        for body in [
+            r#"{"Name":"h","Driver":"nfs"}"#,
+            r#"{"Name":"h","DriverOpts":{"type":"none","o":"bind","device":"/etc"}}"#,
+        ] {
+            assert_eq!(call(&c, "POST", "/volumes/create", body).0, 400, "{body}");
+        }
+        assert!(mem.get("Volume/docker/h").unwrap().is_none());
+        assert_eq!(
+            call(&c, "POST", "/volumes/create", r#"{"Name":"h","Driver":"local"}"#).0,
+            201
+        );
+    }
+
+    #[test]
+    fn a_volume_an_init_container_or_a_cronjob_mounts_is_not_removed() {
+        let (mem, c) = fixture();
+        assert_eq!(call(&c, "POST", "/volumes/create", r#"{"Name":"data"}"#).0, 201);
+        let mount = json!([{"volume": "data", "path": "/data"}]);
+        mem.apply(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Workload",
+            "metadata": {"name": "w", "namespace": "docker"},
+            "spec": {"template": {"containers": [], "initContainers": [{"name": "i", "volumeMounts": mount}]}}
+        }))
+        .unwrap();
+        assert_eq!(call(&c, "DELETE", "/volumes/data", "").0, 409);
+        mem.delete("Workload/docker/w").unwrap();
+        mem.apply(json!({
+            "apiVersion": "kith.dev/v1", "kind": "CronJob",
+            "metadata": {"name": "nightly", "namespace": "docker"},
+            "spec": {"job": {"template": {"containers": [{"name": "c", "volumeMounts": mount}]}}}
+        }))
+        .unwrap();
+        assert_eq!(call(&c, "DELETE", "/volumes/data", "").0, 409);
+        mem.delete("CronJob/docker/nightly").unwrap();
+        assert_eq!(call(&c, "DELETE", "/volumes/data", "").0, 204);
+    }
+
+    #[test]
+    fn an_internal_network_is_refused_and_a_clash_says_whose() {
+        let (_, c) = fixture();
+        assert_eq!(
+            call(&c, "POST", "/networks/create", r#"{"Name":"inner","Internal":true}"#).0,
+            400
+        );
+        assert_eq!(call(&c, "POST", "/networks/create", r#"{"Name":"a_b"}"#).0, 201);
+        let (status, said) = call(&c, "POST", "/networks/create", r#"{"Name":"a--b"}"#);
+        assert_eq!(status, 409);
+        assert!(said.to_string().contains("a_b"), "{said}");
+    }
+
+    #[test]
+    fn a_pull_from_a_registry_with_a_port_keeps_its_tag() {
+        let (_, c) = fixture();
+        let (status, said) = call(&c, "POST", "/images/create?fromImage=localhost:5000/foo&tag=1.0", "");
+        assert_eq!(status, 200);
+        assert!(said.to_string().contains("localhost:5000/foo:1.0"), "{said}");
     }
 
     #[test]

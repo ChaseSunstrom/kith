@@ -102,10 +102,29 @@ impl Containers {
                 ));
             }
         }
+        // (kith has one network: a network that says it isolates would say what kith does not do.)
+        if config["Internal"].as_bool() == Some(true) {
+            return Err(message(
+                400,
+                "kith: an internal network is refused: kith's one network isolates nothing",
+            ));
+        }
         let _held = self.lock();
-        // Any doc at the key is taken, not only a record: a foreign ConfigMap is never overwritten.
-        if name == BRIDGE || self.get(&key("ConfigMap", &kith_name(name)))?.is_some() {
+        if name == BRIDGE {
             return Err(message(409, format!("network with name {name} already exists")));
+        }
+        // Any doc at the key is taken, not only a record: a foreign ConfigMap is never overwritten.
+        if let Some(doc) = self.get(&key("ConfigMap", &kith_name(name)))? {
+            return Err(message(
+                409,
+                match network_name_of(&doc) {
+                    Some(held) if held != name => format!(
+                        "kith: network {name} is kept as {}, which network {held} holds already",
+                        kith_name(name)
+                    ),
+                    _ => format!("network with name {name} already exists"),
+                },
+            ));
         }
         self.put(record(name)).map_err(|e| message(400, e))?;
         Ok(json_reply(

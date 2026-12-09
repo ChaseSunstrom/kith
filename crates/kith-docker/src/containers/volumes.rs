@@ -69,11 +69,14 @@ impl Containers {
         self.volume_free(docker)?;
         let kith = kith_name(docker);
         check_name(&kith)?;
-        // The node is named when `kith docker serve --node` gave one; without it the Volume names none.
-        let mut spec = json!({"path": format!("/var/lib/kith/docker/{kith}")});
-        if let Some(node) = self.store.node() {
-            spec["node"] = json!(node);
-        }
+        // A kith Volume lives on one node: the one `kith docker serve --node` named.
+        let Some(node) = self.store.node().filter(|node| !node.is_empty()) else {
+            return Err(message(
+                400,
+                "kith: a volume lives on one node: start kith docker serve with --node NAME",
+            ));
+        };
+        let spec = json!({"path": format!("/var/lib/kith/docker/{kith}"), "node": node});
         let doc = resource("Volume", &kith, json!({LABEL: docker}), annotations(&[]), spec);
         self.put(doc).map_err(|e| message(400, e))?;
         Ok(Some(key("Volume", &kith)))
@@ -147,6 +150,22 @@ impl Containers {
         } else {
             serde_json::from_slice(body).map_err(|e| message(400, format!("kith: the body is not JSON: {e}")))?
         };
+        // (A driver or its options would say where the data lives: kith keeps it in a Volume of its own.)
+        match config["Driver"].as_str() {
+            None | Some("") | Some("local") => {}
+            Some(driver) => {
+                return Err(message(
+                    400,
+                    format!("kith: volume driver {driver} is refused: kith keeps volumes itself"),
+                ));
+            }
+        }
+        if config["DriverOpts"].as_object().is_some_and(|opts| !opts.is_empty()) {
+            return Err(message(
+                400,
+                "kith: volume DriverOpts are refused: a kith Volume is a directory on its node",
+            ));
+        }
         let docker = match config["Name"].as_str().filter(|n| !n.is_empty()) {
             Some(name) => name.to_string(),
             None => generated_name(),
@@ -175,15 +194,9 @@ impl Containers {
             return Err(message(404, format!("get {docker}: no such volume")));
         };
         let kith = kith_name(docker);
-        for kind in ["Workload", "Job"] {
+        for kind in ["Workload", "Job", "CronJob"] {
             for doc in self.store.list(kind, NAMESPACE).map_err(store_failed)? {
-                let mounted = doc["spec"]["template"]["containers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|c| c["volumeMounts"].as_array().into_iter().flatten())
-                    .any(|m| m["volume"].as_str() == Some(kith.as_str()));
-                if mounted {
+                if mounts(&doc["spec"], &kith) {
                     return Err(message(
                         409,
                         format!("remove {docker}: volume is in use by container {}", name_of(&doc)),
@@ -193,5 +206,21 @@ impl Containers {
         }
         self.store.delete(&key("Volume", &kith)).map_err(store_failed)?;
         Ok(empty(204))
+    }
+}
+
+/// Whether any `volumeMounts` under `spec` names `volume`: containers, init containers and a
+/// CronJob's Job template alike.
+fn mounts(spec: &Value, volume: &str) -> bool {
+    match spec {
+        Value::Object(fields) => fields.iter().any(|(name, value)| {
+            (name == "volumeMounts"
+                && value
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|m| m["volume"].as_str() == Some(volume))))
+                || mounts(value, volume)
+        }),
+        Value::Array(items) => items.iter().any(|item| mounts(item, volume)),
+        _ => false,
     }
 }

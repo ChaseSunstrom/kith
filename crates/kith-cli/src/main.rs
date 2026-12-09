@@ -1508,6 +1508,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 Some(path) => path,
                 None => return fail("no place for the socket: set --listen PATH"),
             };
+            if node.as_deref().is_some_and(|node| node.trim().is_empty()) {
+                return fail("--node needs a node's name");
+            }
             // (The backend first: one that cannot be reached makes no socket.)
             let backend = backend()?;
             sign_before_serving(&backend)?;

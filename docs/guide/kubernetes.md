@@ -232,12 +232,14 @@ Today it answers `docker version`, `docker info` and these container calls, each
   lists the images the containers' Workloads and Jobs name, and `docker rmi` is refused (400): an
   image goes with the containers that use it.
 - `docker volume create|ls|inspect|rm NAME`: a named volume is a kith Volume in the namespace
-  `docker`, kept on the node that `kith docker serve --node NAME` names (without `--node` the Volume
-  names no node). `docker volume rm` is 409 while a container mounts the volume, and a volume outlives its
-  containers. A `_` in a Docker name is `--` in the kith name; the Docker name stays as a label.
-- `docker network create|ls|inspect|rm NAME`: a record over kith's one network. Every container is
-  on `bridge`; a created network is a record a container does not yet join (`--network NAME` is
-  501). `bridge` cannot be removed (403).
+  `docker`, kept on the node that `kith docker serve --node NAME` names (without `--node` a volume
+  is refused: a kith Volume lives on one node). A volume driver other than `local`, and driver
+  options, are refused. `docker volume rm` is 409 while a container, an init container or a
+  CronJob mounts the volume, and a volume outlives its containers. A `_` in a Docker name is `--`
+  in the kith name; the Docker name stays as a label.
+- `docker network create|ls|inspect|rm NAME`: a record over kith's one network, which isolates
+  nothing: `--internal` is refused. Every container is on `bridge`; a created network is a record
+  a container does not yet join (`--network NAME` is 501). `bridge` cannot be removed (403).
 - `docker run -v NAME:PATH[:ro] -p HOST:PORT`: the named volume is mounted at PATH, and each
   published port is a port of a Service named as the container that selects it, so
   `kith get service NAME -n docker` shows it. Publishing on one address (not every address), a port

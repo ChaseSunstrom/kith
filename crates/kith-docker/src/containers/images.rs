@@ -126,7 +126,9 @@ impl Containers {
             return Err(message(400, "kith: fromImage is required"));
         }
         let tag = param(query, "tag").unwrap_or("");
-        let image = if tag.is_empty() || from.contains(':') {
+        // (A colon in a registry's port is no tag: only the last part of the name may carry one.)
+        let last = from.rsplit('/').next().unwrap_or(from);
+        let image = if tag.is_empty() || last.contains(':') || from.contains('@') {
             tagged(from)
         } else {
             format!("{from}:{tag}")
