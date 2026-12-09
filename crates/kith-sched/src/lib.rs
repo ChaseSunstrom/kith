@@ -152,7 +152,8 @@ fn free(n: &Node, used: Amount) -> Amount {
 }
 
 /// Why `n` cannot take `r` given what is already `used` on it.
-fn reject(n: &Node, r: &Replica, used: Amount) -> Option<&'static str> {
+/// Why `n` cannot take `r` given what is already `used` on it (None: it can).
+pub fn reject(n: &Node, r: &Replica, used: Amount) -> Option<&'static str> {
     let left = free(n, used);
     let require = r.placement.as_ref().map(|p| &p.require);
     Some(if n.lost_for.is_some() {

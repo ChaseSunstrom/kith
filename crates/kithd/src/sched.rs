@@ -210,7 +210,18 @@ pub(crate) fn seen_at(shared: &Shared, now: Instant) -> impl Fn(&str) -> (Option
 
 /// The nodes, the replicas asked to be placed and where the scheduler puts them. `drain` is a
 /// node to plan with its drain on, as `kith node drain` would leave it.
-fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> (Vec<Node>, Vec<Replica>, Plan) {
+/// What the scheduler decided, and the inputs it decided on: the nodes as they are (their
+/// capacity before any migration's incoming slot), the replicas, and each open migration's
+/// destination by replica id. A migration's destination is not free for anything else while its
+/// record lives: the plan is made with that slot taken, and a refusal reads the nodes as they are.
+pub(crate) struct Fit {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) replicas: Vec<Replica>,
+    pub(crate) plan: Plan,
+    pub(crate) incoming: BTreeMap<String, String>,
+}
+
+pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> Fit {
     let node = |node: &Resource| {
         let (capacity, lost_for) = seen(&node.metadata.name);
         let (cpu, memory) = capacity.unwrap_or_default();
@@ -344,7 +355,32 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> (V
             });
         }
     }
-    let mut made = kith_sched::schedule(&nodes, &replicas, grace);
+    // An open migration's slot on its destination: the plan is made with it taken (the replica
+    // itself is still where it is bound until the switch).
+    let mut incoming: BTreeMap<String, String> = BTreeMap::new();
+    for resource in owners(store) {
+        let Some(records) = resource
+            .status
+            .as_ref()
+            .and_then(|s| s[crate::vm_migrate::RECORDS].as_object())
+        else {
+            continue;
+        };
+        for (replica, record) in records {
+            let open = matches!(record["phase"].as_str(), Some("asked" | "streaming"));
+            if let (true, Some(to)) = (open, record["to"].as_str()) {
+                incoming.insert(format!("{}#{replica}", resource.key()), to.to_string());
+            }
+        }
+    }
+    let mut taken = nodes.clone();
+    for replica in &replicas {
+        let Some(to) = incoming.get(&replica.id) else { continue };
+        if let Some(node) = taken.iter_mut().find(|node| node.name == *to) {
+            node.capacity = less(node.capacity, Some(&replica.requests));
+        }
+    }
+    let mut made = kith_sched::schedule(&taken, &replicas, grace);
     // (One that fits nowhere, and asks for what some node's policy refuses: said, so that
     // "missing required labels" is not all there is to go on.)
     for (id, why) in &mut made.unschedulable {
@@ -356,11 +392,17 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> (V
         }
     }
     made.unschedulable.extend(waiting);
-    (nodes, replicas, made)
+    Fit {
+        nodes,
+        replicas,
+        plan: made,
+        incoming,
+    }
 }
 
 fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
-    let (nodes, _, made) = decide(store, seen, grace, None);
+    let fit = decide(store, seen, grace, None);
+    let (nodes, made) = (&fit.nodes, &fit.plan);
     // Ready: heard from, has said what it has, and not lost past the grace. A replica keeps its
     // node only while that node is Ready and not cordoned (a drain or an update cordon).
     let ready = |name: &str| nodes.iter().any(|node| node.name == name && node.lost_for.is_none());
@@ -401,8 +443,15 @@ fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
             let replicas = resource.spec["replicas"].as_u64().unwrap_or(1);
             let (bound, open) = crate::vm_migrate::switch(status, of(&key, &made.bind), replicas, &pinnable);
             // (A record whose spec changed, whose VM can no longer move, whose `to` is not Ready, or that ran past its cap fails here.)
-            let open =
-                crate::vm_migrate::recheck(store, &key, &resource.spec, open, &ready, crate::vm_migrate::now_secs());
+            let open = crate::vm_migrate::recheck(
+                store,
+                &key,
+                &resource.spec,
+                open,
+                &ready,
+                &fit,
+                crate::vm_migrate::now_secs(),
+            );
             want.push(("nodes", bound));
             want.push(("unschedulable", of(&key, &made.unschedulable)));
             // Something to show when no node says anything (none yet, or none any more).
@@ -476,7 +525,7 @@ pub(crate) fn handovers(
     // the Workloads that mount them; one that is not placed on another node holds its Volumes
     // back (more of them each time round, so it ends).
     while plan.values().any(Result::is_ok) {
-        let (.., made) = decide(&flipped(store, &plan), seen, grace, extra);
+        let made = decide(&flipped(store, &plan), seen, grace, extra).plan;
         let mut held: BTreeMap<String, String> = BTreeMap::new();
         for (owner, mounted) in crate::volumes::resolve(store).owners {
             let Ok(mounted) = mounted else { continue };
@@ -530,7 +579,12 @@ fn flipped(store: &Store, plan: &BTreeMap<String, Result<String, String>>) -> St
 /// Workload pinned by a replicated Volume moves with it, where [`handovers`] says it can.
 pub(crate) fn drain_lines(store: &Store, seen: Seen, grace: Duration, node: &str) -> Vec<Value> {
     let handed = handovers(store, seen, grace, Some(node), true);
-    let (nodes, replicas, made) = decide(&flipped(store, &handed), seen, grace, Some(node));
+    let Fit {
+        nodes,
+        replicas,
+        plan: made,
+        ..
+    } = decide(&flipped(store, &handed), seen, grace, Some(node));
     let (mounts, served) = (
         crate::volumes::resolve(store).owners,
         crate::volumes::served(store, node),
@@ -1707,7 +1761,7 @@ spec: { replicas: 2, template: { pod: true, containers: [{ name: web, image: x }
         let there = |_: &str| (Some((4.0, 8e9)), None);
         let grace = Duration::from_secs(300);
         let store = drained_store(source, &[("Node/a", hardened.clone())]);
-        let (_, _, made) = decide(&store, &there, grace, None);
+        let made = decide(&store, &there, grace, None).plan;
         let on = |made: &Plan, id: &str| made.bind.get(id).cloned();
         let tools = ["Workload/default/tool#0", "Workload/default/tool#1"];
         assert!(tools.iter().all(|id| on(&made, id).as_deref() == Some("b")), "{made:?}");
@@ -1715,7 +1769,7 @@ spec: { replicas: 2, template: { pod: true, containers: [{ name: web, image: x }
         let webs = ["Workload/default/web#0", "Workload/default/web#1"].map(|id| on(&made, id));
         assert!(webs.contains(&Some("a".into())), "{made:?}");
         let store = drained_store(source, &[("Node/a", hardened.clone()), ("Node/b", hardened)]);
-        let (_, _, made) = decide(&store, &there, grace, None);
+        let made = decide(&store, &there, grace, None).plan;
         let why = &made.unschedulable["Workload/default/tool#0"];
         assert!(why.contains("execUnits") && why.contains("status.policy"), "{why}");
         assert!(on(&made, "Workload/default/web#0").is_some(), "{made:?}");

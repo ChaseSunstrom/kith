@@ -609,6 +609,7 @@ pub(crate) fn refusal(
     replica: u32,
     to: &str,
     ready: &dyn Fn(&str) -> bool,
+    fit: &crate::sched::Fit,
 ) -> Result<(), kith_api::store::Error> {
     use kith_api::store::Error;
     let open = store
@@ -621,7 +622,7 @@ pub(crate) fn refusal(
     if open {
         return Err(Error::Conflict(format!("{key} replica {replica} is already migrating")));
     }
-    placement(store, key, replica, to, Some(ready))
+    placement(store, key, replica, to, Some(ready), fit)
 }
 
 /// Whether a Node's spec cordons it: `unschedulable`, or the drain's or an OS update's cordon record.
@@ -641,6 +642,7 @@ fn placement(
     replica: u32,
     to: &str,
     ready: Option<&dyn Fn(&str) -> bool>,
+    fit: &crate::sched::Fit,
 ) -> Result<(), kith_api::store::Error> {
     use kith_api::kinds::{Hypervisor, Template};
     use kith_api::store::Error;
@@ -695,6 +697,27 @@ fn placement(
             return refuse(format!("its disk {path} is a writable local disk"));
         }
     }
+    // And it fits there, by the scheduler's own rules: what is bound to `to`, or is coming there
+    // from another open migration, is not free. This replica's own slot is not counted.
+    let Some(room) = fit.nodes.iter().find(|node| node.name == to) else {
+        return refuse(format!("node {to} is not known to the scheduler"));
+    };
+    let id = format!("{key}#{replica}");
+    let Some(me) = fit.replicas.iter().find(|r| r.id == id) else {
+        return refuse("it has no placement the scheduler can give it".into());
+    };
+    let used = fit
+        .replicas
+        .iter()
+        .filter(|r| r.id != id)
+        .filter(|r| r.bound.as_deref() == Some(to) || fit.incoming.get(&r.id).is_some_and(|node| node.as_str() == to))
+        .fold(kith_sched::Amount::default(), |used, r| kith_sched::Amount {
+            cpu: used.cpu + r.requests.cpu,
+            memory: used.memory + r.requests.memory,
+        });
+    if let Some(why) = kith_sched::reject(room, me, used) {
+        return refuse(format!("node {to} cannot take it: {why}"));
+    }
     Ok(())
 }
 
@@ -741,6 +764,7 @@ pub(crate) fn recheck(
     spec: &Value,
     open: Value,
     ready: &dyn Fn(&str) -> bool,
+    fit: &crate::sched::Fit,
     now: u64,
 ) -> Value {
     let mut records = match open {
@@ -757,7 +781,7 @@ pub(crate) fn recheck(
         let to = record["to"].as_str().unwrap_or_default().to_string();
         let why = if record["spec"] != *spec {
             "the Workload's spec changed".to_string()
-        } else if let Err(e) = placement(store, key, number, &to, Some(ready)) {
+        } else if let Err(e) = placement(store, key, number, &to, Some(ready), fit) {
             e.to_string()
         } else if record["at"]
             .as_u64()
@@ -1582,9 +1606,20 @@ spec:
         store
     }
 
+    /// The room of every node: `a` and `b` as `ROOMY`, unless one is given another below.
+    const ROOMY: (f64, f64) = (8.0, 16e9);
+
+    /// The scheduler's view of `store` (every node Ready), with node `b` having `room` (cpu, memory).
+    fn fit_of(store: &Store, room: (f64, f64)) -> crate::sched::Fit {
+        let seen = |node: &str| -> (Option<(f64, f64)>, Option<std::time::Duration>) {
+            (Some(if node == "b" { room } else { ROOMY }), None)
+        };
+        crate::sched::decide(store, &seen, crate::members::GRACE, None)
+    }
+
     /// The refusal of moving replica 0 of `vm` to `to`, every node Ready, or why it is refused.
     fn refused(store: &Store, to: &str) -> String {
-        match refusal(store, "Workload/default/vm", 0, to, &|_| true) {
+        match refusal(store, "Workload/default/vm", 0, to, &|_| true, &fit_of(store, ROOMY)) {
             Ok(()) => panic!("{to} is not refused"),
             Err(e) => e.to_string(),
         }
@@ -1593,7 +1628,7 @@ spec:
     #[test]
     fn migrate_refused_takes_a_qemu_vm_with_no_writable_local_disk_to_a_ready_node() {
         let store = store(NODES, VM);
-        assert!(refusal(&store, "Workload/default/vm", 0, "b", &|_| true).is_ok());
+        assert!(refusal(&store, "Workload/default/vm", 0, "b", &|_| true, &fit_of(&store, ROOMY)).is_ok());
     }
 
     #[test]
@@ -1654,7 +1689,15 @@ spec:
     #[test]
     fn migrate_refused_says_why_a_destination_that_is_not_ready_is_refused() {
         let store = store(NODES, VM);
-        let why = refusal(&store, "Workload/default/vm", 0, "b", &|node| node != "b").unwrap_err();
+        let why = refusal(
+            &store,
+            "Workload/default/vm",
+            0,
+            "b",
+            &|node| node != "b",
+            &fit_of(&store, ROOMY),
+        )
+        .unwrap_err();
         assert!(why.to_string().contains("not Ready"), "{why}");
     }
 
@@ -1672,7 +1715,7 @@ spec:
                 Some(json!({ "nodes": { "0": "a" }, "migrations": { "0": { "to": "b", "phase": "asked" } } })),
             )
             .unwrap();
-        let why = refusal(&store, "Workload/default/vm", 0, "b", &|_| true).unwrap_err();
+        let why = refusal(&store, "Workload/default/vm", 0, "b", &|_| true, &fit_of(&store, ROOMY)).unwrap_err();
         assert!(matches!(why, Error::Conflict(_)), "{why}");
     }
 
@@ -1685,7 +1728,7 @@ spec:
                 Some(json!({ "nodes": { "0": "a" }, "migrations": { "0": { "to": "b", "phase": "failed" } } })),
             )
             .unwrap();
-        assert!(refusal(&store, "Workload/default/vm", 0, "b", &|_| true).is_ok());
+        assert!(refusal(&store, "Workload/default/vm", 0, "b", &|_| true, &fit_of(&store, ROOMY)).is_ok());
     }
 
     #[test]
@@ -1693,7 +1736,15 @@ spec:
         let store = store(NODES, VM);
         let spec = store.get("Workload/default/vm").unwrap().spec.clone();
         let open = json!({ "0": { "to": "b", "phase": "asked", "at": 1, "spec": {} } });
-        let open = recheck(&store, "Workload/default/vm", &spec, open, &|_| true, 1);
+        let open = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            open,
+            &|_| true,
+            &fit_of(&store, ROOMY),
+            1,
+        );
         assert_eq!(open["0"]["phase"], "failed", "{open}");
         assert!(open["0"]["reason"].as_str().unwrap().contains("spec changed"), "{open}");
     }
@@ -1703,7 +1754,15 @@ spec:
         let store = store(NODES, &VM.replace("readOnly: true", "readOnly: false"));
         let spec = store.get("Workload/default/vm").unwrap().spec.clone();
         let open = json!({ "0": { "to": "b", "phase": "streaming", "at": 1, "spec": spec } });
-        let open = recheck(&store, "Workload/default/vm", &spec, open, &|_| true, 1);
+        let open = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            open,
+            &|_| true,
+            &fit_of(&store, ROOMY),
+            1,
+        );
         assert!(
             open["0"]["reason"].as_str().unwrap().contains("writable local disk"),
             "{open}"
@@ -1716,9 +1775,18 @@ spec:
         let spec = store.get("Workload/default/vm").unwrap().spec.clone();
         let cap = super::Pace::LIVE.cap.as_secs();
         let record = |at: u64| json!({ "0": { "to": "b", "phase": "asked", "at": at, "spec": spec } });
-        let late = recheck(&store, "Workload/default/vm", &spec, record(0), &|_| true, cap + 1);
+        let fit = fit_of(&store, ROOMY);
+        let late = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            record(0),
+            &|_| true,
+            &fit,
+            cap + 1,
+        );
         assert_eq!(late["0"]["phase"], "failed", "{late}");
-        let young = recheck(&store, "Workload/default/vm", &spec, record(0), &|_| true, cap);
+        let young = recheck(&store, "Workload/default/vm", &spec, record(0), &|_| true, &fit, cap);
         assert_eq!(young["0"]["phase"], "asked", "{young}");
     }
 
@@ -1733,11 +1801,78 @@ spec:
             &spec,
             record("b"),
             &|node| node != "b",
+            &fit_of(&store, ROOMY),
             1,
         );
         assert_eq!(lost["0"]["phase"], "failed", "{lost}");
         assert!(lost["0"]["reason"].as_str().unwrap().contains("not Ready"), "{lost}");
-        let gone = recheck(&store, "Workload/default/vm", &spec, record("c"), &|_| true, 1);
+        let gone = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            record("c"),
+            &|_| true,
+            &fit_of(&store, ROOMY),
+            1,
+        );
         assert!(gone["0"]["reason"].as_str().unwrap().contains("not known"), "{gone}");
+    }
+
+    #[test]
+    fn migrate_refused_a_destination_without_room_for_the_replica_is_refused() {
+        let store = store(NODES, VM);
+        // b has half a cpu: one VM (one cpu) does not fit.
+        let why = refusal(
+            &store,
+            "Workload/default/vm",
+            0,
+            "b",
+            &|_| true,
+            &fit_of(&store, (0.5, 16e9)),
+        )
+        .unwrap_err();
+        assert!(why.to_string().contains("cannot take it: not enough cpu"), "{why}");
+    }
+
+    #[test]
+    fn migrate_refused_a_slot_another_open_migration_takes_is_not_room() {
+        let mut store = store(NODES, &VM.replace("  template:", "  replicas: 2\n  template:"));
+        store
+            .set_status(
+                "Workload/default/vm",
+                Some(
+                    json!({ "nodes": { "0": "a", "1": "a" }, "migrations": { "0": { "to": "b", "phase": "asked" } } }),
+                ),
+            )
+            .unwrap();
+        // b has room for one VM (one cpu, 1Gi), not for two: the slot replica 0 is moving into is taken.
+        let fit = fit_of(&store, (1.0, 2e9));
+        let why = refusal(&store, "Workload/default/vm", 1, "b", &|_| true, &fit).unwrap_err();
+        assert!(why.to_string().contains("cannot take it: not enough cpu"), "{why}");
+    }
+
+    #[test]
+    fn migrate_recheck_keeps_a_record_whose_own_slot_fits_and_fails_one_that_does_not() {
+        let mut store = store(NODES, VM);
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let record = json!({ "to": "b", "phase": "streaming", "at": 1, "spec": spec });
+        store
+            .set_status(
+                "Workload/default/vm",
+                Some(json!({ "nodes": { "0": "a" }, "migrations": { "0": record.clone() } })),
+            )
+            .unwrap();
+        let open = json!({ "0": record });
+        // b has room for exactly this VM: its own slot is not counted against it.
+        let fit = fit_of(&store, (1.0, 2e9));
+        let kept = recheck(&store, "Workload/default/vm", &spec, open.clone(), &|_| true, &fit, 1);
+        assert_eq!(kept["0"]["phase"], "streaming", "{kept}");
+        let fit = fit_of(&store, (0.5, 2e9));
+        let failed = recheck(&store, "Workload/default/vm", &spec, open, &|_| true, &fit, 1);
+        assert_eq!(failed["0"]["phase"], "failed", "{failed}");
+        assert!(
+            failed["0"]["reason"].as_str().unwrap().contains("not enough cpu"),
+            "{failed}"
+        );
     }
 }

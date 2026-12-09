@@ -985,7 +985,10 @@ async fn migrate(
     };
     let records = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        crate::vm_migrate::refusal(&state.store, &key, options.replica, &options.to, &ready)
+        // The fit as the scheduler reads it now: what is bound to or coming to the destination is not free.
+        let seen = crate::sched::seen_at(&shared, std::time::Instant::now());
+        let fit = crate::sched::decide(&state.store, &seen, shared.lost_after, None);
+        crate::vm_migrate::refusal(&state.store, &key, options.replica, &options.to, &ready, &fit)
             .map_err(ApiError::Store)?;
         let status = state.store.get(&key).and_then(|resource| resource.status.clone());
         let spec = state
