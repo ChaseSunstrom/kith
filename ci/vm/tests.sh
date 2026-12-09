@@ -38,10 +38,10 @@
 # (Membership check on one name per line, so a lane that adds a test does not
 # collide with another's: the test name first, then the names this runs.)
 vm_test_in() {
-    want=$1
+    vm_want=$1
     shift
     for vm_name in "$@"; do
-        [ "$vm_name" = "$want" ] && return 0
+        [ "$vm_name" = "$vm_want" ] && return 0
     done
     return 1
 }
