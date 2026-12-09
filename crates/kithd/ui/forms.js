@@ -186,3 +186,30 @@ export function diffLines(diff) {
     : 'same';
   return diff.replace(/\n$/, '').split('\n').map((text) => ({ text, what: what(text) }));
 }
+
+/** The image a container of a Workload runs: its spec's, by the container's name (the first when no name is given). */
+export function imageOf(resource, unit) {
+  const containers = resource.spec?.template?.containers ?? [];
+  return (containers.find((container) => container.name === unit) ?? containers[0])?.image ?? '';
+}
+
+/** The Scan button of a container: asks GET /v1/scan/NODE for the image, and shows each package OSV has ids for. */
+export function scanPane({ h, api, node, image }) {
+  const out = h('div', { class: 'scan', 'aria-live': 'polite' });
+  const run = async () => {
+    const [who, ref] = [node(), image()];
+    out.replaceChildren(h('p', { class: 'dim' }, `Scanning ${ref} on ${who}…`));
+    try {
+      const got = await api('GET', `scan/${encodeURIComponent(who)}?image=${encodeURIComponent(ref)}`);
+      out.replaceChildren(
+        h('p', { class: 'dim' }, `${got.packages} packages, ${got.vulnerable.length} with OSV ids${got.skipped ? `, ${got.skipped} not read` : ''}${got.incomplete ? ', OSV did not answer for all' : ''}`),
+        h('table', {},
+          h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Package'), h('th', { scope: 'col' }, 'Version'), h('th', { scope: 'col' }, 'OSV ids'))),
+          h('tbody', {}, got.vulnerable.map((hit) => h('tr', {}, h('td', {}, hit.name), h('td', {}, hit.version), h('td', {}, hit.ids.join(' ')))))),
+      );
+    } catch (error) {
+      out.replaceChildren(h('p', { class: 'bad' }, error.message));
+    }
+  };
+  return h('div', { class: 'scan-box' }, h('button', { type: 'button', class: 'small', onclick: run }, 'Scan'), out);
+}
