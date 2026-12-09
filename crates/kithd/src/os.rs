@@ -317,13 +317,19 @@ pub fn on_trial() -> bool {
 
 /// [`settle`] with the ESP mounted, tried again every `every` for as long as the ESP cannot be
 /// (a failed mount leaves the slot on trial, so a leader never moves the store's format). What
-/// each try says is printed; one that reads the ESP is the last.
-// ponytail: retries forever, at a fixed pace: an ESP that never mounts logs every `every`.
+/// each try says is printed; one that reads the ESP is the last. A failure is said when it is new
+/// (the first, or another reason than the last), not at every try.
+// ponytail: retries forever, at a fixed pace.
 pub fn settle_until_good(every: std::time::Duration, mut attempt: impl FnMut() -> Result<Vec<String>, String>) {
+    let mut last = None;
     loop {
         match attempt() {
             Ok(said) => return said.iter().for_each(|line| eprintln!("kithd: init: {line}")),
-            Err(e) => eprintln!("kithd: init: the slot is not marked good yet, trying again: {e}"),
+            Err(e) if last.as_ref() != Some(&e) => {
+                eprintln!("kithd: init: the slot is not marked good yet, trying again every {every:?}: {e}");
+                last = Some(e);
+            }
+            Err(_) => {}
         }
         std::thread::sleep(every);
     }
