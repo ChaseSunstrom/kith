@@ -2563,17 +2563,6 @@
             "type": "string"
           },
           "description": "The root certificates (PEM, 1 to 4) of the timestamp authority whose RFC 3161 timestamp\nsays when the signature was made. Without it a signature logged to Rekor v2 (which\nhas no promise of its own) is refused, and with it every signature needs the timestamp."
-        },
-        "tlog": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Tlog"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The transparency log whose checkpoint a Rekor v2 entry's inclusion proof is checked\nagainst. Without it such an entry is taken on its timestamp alone, as before."
         }
       },
       "required": [
@@ -4243,30 +4232,6 @@
         }
       },
       "description": "The units one replica runs: containers, exec units and virtual machines."
-    },
-    "Tlog": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "key": {
-          "type": "string",
-          "description": "The log's Ed25519 public key, PEM."
-        },
-        "origin": {
-          "type": "string",
-          "description": "The first line of the log's checkpoints, e.g. `rekor.example/v2`."
-        },
-        "name": {
-          "type": "string",
-          "description": "The name a checkpoint's signature line is by, e.g. `rekor.example`."
-        }
-      },
-      "required": [
-        "key",
-        "origin",
-        "name"
-      ],
-      "description": "A transparency log a rule checks Rekor v2 entries in: its checkpoint's key and origin."
     },
     "Trust": {
       "type": "string",

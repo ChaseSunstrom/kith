@@ -62,22 +62,6 @@ spec! {
         /// has no promise of its own) is refused, and with it every signature needs the timestamp.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tsa: Option<Vec<String>>,
-        /// The transparency log whose checkpoint a Rekor v2 entry's inclusion proof is checked
-        /// against. Without it such an entry is taken on its timestamp alone, as before.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub tlog: Option<Tlog>,
-    }
-}
-
-spec! {
-    /// A transparency log a rule checks Rekor v2 entries in: its checkpoint's key and origin.
-    pub struct Tlog {
-        /// The log's Ed25519 public key, PEM.
-        pub key: String,
-        /// The first line of the log's checkpoints, e.g. `rekor.example/v2`.
-        pub origin: String,
-        /// The name a checkpoint's signature line is by, e.g. `rekor.example`.
-        pub name: String,
     }
 }
 
@@ -1561,11 +1545,6 @@ fn not_keys(signers: &[Signer]) -> Option<String> {
         let text: String = lines.flat_map(str::chars).filter(|c| !c.is_whitespace()).collect();
         text.starts_with("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE") && text.len() == 124
     };
-    let ed25519 = |text: &str| {
-        let lines = text.lines().filter(|line| !line.trim_start().starts_with("-----"));
-        let text: String = lines.flat_map(str::chars).filter(|c| !c.is_whitespace()).collect();
-        text.starts_with("MCowBQYDK2VwAyEA") && text.len() == 60
-    };
     let identity = |identity: &Identity| {
         let name = |text: &str| !text.is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control);
         let who: String = identity.subject.chars().take(40).collect();
@@ -1589,14 +1568,6 @@ fn not_keys(signers: &[Signer]) -> Option<String> {
         {
             Some(format!(
                 "signedBy: the identity `{who}` gives its tsa as 1 to 4 PEM certificates of at most 8 KiB"
-            ))
-        } else if identity
-            .tlog
-            .as_ref()
-            .is_some_and(|tlog| !ed25519(&tlog.key) || !name(&tlog.origin) || !name(&tlog.name))
-        {
-            Some(format!(
-                "signedBy: the identity `{who}`'s tlog names an Ed25519 public key, an origin and a name (each at most 1024 characters)"
             ))
         } else {
             None
