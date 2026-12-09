@@ -1255,7 +1255,8 @@ pub async fn netboot(
         return Json(netboot::status()).into_response();
     }
     let done = if method == axum::http::Method::DELETE {
-        netboot::off();
+        // (Waited for: a netboot that is off has let its sockets go before the answer says so.)
+        netboot::off_and_wait().await;
         Ok(netboot::status())
     } else {
         async {
