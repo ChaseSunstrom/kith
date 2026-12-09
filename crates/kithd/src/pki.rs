@@ -35,6 +35,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod lan;
+
 /// The name every node certificate is valid for.
 const ANY_NODE: &str = "kith";
 /// What a node's own name is filed under in its certificate.
@@ -163,6 +165,8 @@ pub struct Ca {
     /// Where the LAN CA's files go (`keep_in`).
     dir: Option<std::path::PathBuf>,
     lan: Mutex<Option<Arc<LanCa>>>,
+    /// The LAN root for `.kith.local` (`lan_root`), kept once read or made.
+    root: Mutex<Option<Arc<lan::Lan>>>,
 }
 
 /// The certificate authority for names only a LAN knows (`issuer: cluster`): a key of its own,
@@ -251,6 +255,7 @@ impl Ca {
             cert,
             dir: None,
             lan: Mutex::new(None),
+            root: Mutex::new(None),
         })
     }
 
@@ -329,14 +334,7 @@ impl Ca {
         }
         // A file that is not there is none; one that is there and cannot be read is an error (a new
         // key made over it would end the CA every device trusts).
-        let read = |file: &str| -> Fallible<Option<String>> {
-            let Some(dir) = &self.dir else { return Ok(None) };
-            match std::fs::read_to_string(dir.join(file)) {
-                Ok(text) => Ok(Some(text)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(format!("reading {file}: {e}")),
-            }
-        };
+        let read = |file: &str| read_optional(self.dir.as_deref(), file);
         let key_pem = match held.as_ref() {
             Some(lan) => Some(lan.key.serialize_pem()),
             None => read("lan-ca.key")?,
@@ -438,6 +436,17 @@ impl Ca {
     }
 }
 
+/// The text of `file` in `dir`: none with no directory or no such file; an error when the file is
+/// there and cannot be read (a new key made over it would end the CA every device trusts).
+fn read_optional(dir: Option<&Path>, file: &str) -> Fallible<Option<String>> {
+    let Some(dir) = dir else { return Ok(None) };
+    match std::fs::read_to_string(dir.join(file)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("reading {file}: {e}")),
+    }
+}
+
 fn write_private(path: &Path, text: &str) -> Fallible<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -494,6 +503,7 @@ pub fn load(dir: &Path) -> Fallible<Option<(Identity, Option<Ca>)>> {
             cert: identity.ca.clone(),
             dir: Some(dir.to_path_buf()),
             lan: Mutex::new(None),
+            root: Mutex::new(None),
         }),
         false => None,
     };
