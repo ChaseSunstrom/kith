@@ -249,8 +249,15 @@ loader above over its `lib/modules`. A missing, altered, longer, linked or other
 loads nothing: one console line (`kithd: init: modules: ...`) and the Node's status (`modules`)
 say why, and the node serves as before. The disk and the network come up before the state, so
 `build.sh` refuses a block or network driver as a module in such a spec, at the config and
-again over the modules built, and a `.ko` in the root fails the build. Not here: the update path
-(an update's slot-b image), NVIDIA's modules.
+again over the modules built, and a `.ko` in the root fails the build.
+
+An update carries its release's image too: `os/update.sh --modules` names it in the signed
+header as two more pieces, `modules` and `modules-verity`, after the four. Before it writes
+anything the node checks that the state partition has room for them (short by N bytes: the
+update is refused, its other slot as it was), then writes each under `os/modules-<other slot>.img`
+through a temporary name, renamed once its sha256 is checked, and only then the slot's kernel
+image. The running slot's image is never touched, so a rollback boots the old root with the old
+image. The VM test is `sh ci/vm.sh --test modules-state-update`. Not here: NVIDIA's modules.
 ### Secure Boot: an image signed with your own key
 
 ```sh
