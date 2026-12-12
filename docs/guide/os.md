@@ -333,11 +333,11 @@ in that state, which is not open when the stick is read. Use the cluster's updat
 ### What an update keeps: the format of the store
 
 ```sh
-cargo test -p kith-store format        # this build reads a state written in format 1, and in 2
+cargo test -p kith-store format        # this build reads a state written in formats 1 to 4
 ```
 
 A node's copy of the cluster's resources is two files in its state, `raft/log.redb` and
-`raft/snapshot.json`, each saying its format, 1, 2 or 3 (a file from before the number is 1).
+`raft/snapshot.json`, each saying its format, 1, 2, 3 or 4 (a file from before the number is 1).
 Format 2 keeps when each resource was first made, apart from its history (which is trimmed): it
 says which of two Services naming one host was there first. A state stays in format 1 until the
 cluster's leader marks the store with one entry in the log, once every other node that keeps the
@@ -362,12 +362,22 @@ What there was at the mark counts as made at the time of its oldest revision sti
 Service edited more than a hundred times before may count as newer than one that names its host.
 Where that matters, keep the host with its Namespace's `hosts` before updating.
 
-- A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1`, `format-2` and
-  `format-3` are a state as each format writes it. A build that changes what is written takes the next
+- A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
+  `format-4` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.
-- Not numbered yet: what nodes say to each other, and the other files in a state. A node that
+- Every `kith_store::Command` is mapped, with no wildcard, to the format that brought it (the
+  test `every_command_has_a_format`): adding, renaming or removing one does not compile until it
+  is placed, and the newest must equal `FORMAT`.
+- The other files of a state carry a format too, and a kithd refuses one newer than it reads, with
+  the same words as the store: the audit log (`"format"` on each entry), the image index (`"format"`
+  in each `refs/` note) and the lock record (its first line, `kith-lock v1`). A file with no number
+  is format 1. The volume key files are format 1: the bare key, with no stamp, so that going back
+  to an older kithd still finds the key; a later format begins `kith-volume-key format N`.
+  Going back is sure only while every file is in a format that release reads: a kithd that
+  refuses a file says which, and the one that wrote it, or a newer, reads it.
+- Not numbered yet: what nodes say to each other. A node that
   passes a request on (`kith logs` of a replica elsewhere, `kith volume put` and `get`, `kith
   node passphrase`, a restore) now says who asked, and a node told nothing refuses it: mid-update,
   ask the node that has the thing.
