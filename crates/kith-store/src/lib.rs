@@ -113,29 +113,13 @@ pub fn header(header: &str) -> Result<Header<'_>, String> {
 
 /// A file in a format this build does not know is refused, never read as if it were its own.
 fn known(format: u32, file: &Path) -> Result<(), String> {
-    refuse_newer(file, format, FORMAT)
-}
-
-/// The same for the other files of a node's state (audit, volume keys, the lock record, the
-/// image index), each with its own number: `format` is the file's, `reads` the newest this build
-/// reads of that kind. A file with no number is format 1, and read.
-pub fn refuse_newer(file: &Path, format: u32, reads: u32) -> Result<(), String> {
-    if format > reads {
+    if format > FORMAT {
         let file = file.display();
         return Err(format!(
-            "{file} is in format {format} and this kithd reads up to format {reads}: start the kithd that wrote it, or a newer one"
+            "{file} is in format {format} and this kithd reads up to format {FORMAT}: start the kithd that wrote it, or a newer one"
         ));
     }
     Ok(())
-}
-
-/// [`refuse_newer`] for a JSON note that names its format in `"format"` (no field: format 1;
-/// one past `u32`: refused).
-pub fn refuse_newer_json(file: &Path, note: &serde_json::Value, reads: u32) -> Result<(), String> {
-    let format = note["format"]
-        .as_u64()
-        .map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX));
-    refuse_newer(file, format, reads)
 }
 
 /// One change to the store. Everything a replica needs to repeat it exactly is in here,
@@ -196,28 +180,6 @@ pub enum Command {
     /// the store keeping nonces first if it did not, and is in format 4: once, as
     /// [`Command::Mark`] is. Only then does the leader write signed entries.
     MarkChecked,
-}
-
-/// The format a node must read to read `command`: the one that brought its variant. A kithd
-/// that does not know a variant reads its entry as a reading error (serde_json), so the leader
-/// sends one only once every member reads that format (kithd's `mark`, which reads this). No
-/// wildcard: a variant added, renamed or removed stops this compiling until it is placed here,
-/// and the test in `tests.rs` holds FORMAT to the newest of them (T-0219).
-pub fn came_in(command: &Command) -> u32 {
-    match command {
-        Command::Apply { .. }
-        | Command::Delete { .. }
-        | Command::Rollback { .. }
-        | Command::Status { .. }
-        | Command::Patch { .. }
-        | Command::Report { .. }
-        | Command::Import { .. } => 1,
-        Command::Mark => 2,
-        Command::MarkSigned => 3,
-        // (A signed entry runs only once the store keeps nonces: format 3. What it carries came in when it did.)
-        Command::Signed { command, .. } => 3.max(came_in(command)),
-        Command::MarkChecked => 4,
-    }
 }
 
 /// What a command that worked gives back.
