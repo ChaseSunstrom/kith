@@ -570,7 +570,14 @@ where
     F: FnMut(&'static str, Option<String>) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let dir = replica_dir(shared, namespace, pod).map_err(|(_, why)| why)?;
+    // (Not this driver's to say when another migration of the machine is going: that one says its own phases.)
+    let dir = match replica_dir(shared, namespace, pod) {
+        Ok(dir) => dir,
+        Err((_, why)) => {
+            say("failed", Some(why.clone())).await;
+            return Err(why);
+        }
+    };
     let qmp_path = dir.join(crate::vm::CONTROL);
     let Some(busy) = Busy::take(&qmp_path) else {
         return Err("a migration of this machine is already going".into());
@@ -616,9 +623,7 @@ pub(crate) async fn drive_out(shared: Arc<Shared>, key: String, replica: u32) {
         else {
             return;
         };
-        let Some(there) = state.store.get(&format!("Node/{to}")).and_then(Upstream::of) else {
-            return;
-        };
+        let there = state.store.get(&format!("Node/{to}")).and_then(Upstream::of);
         let namespace = live.metadata.namespace.clone().unwrap_or_default();
         (
             namespace,
@@ -631,6 +636,13 @@ pub(crate) async fn drive_out(shared: Arc<Shared>, key: String, replica: u32) {
         let (shared, key) = (shared.clone(), key.clone());
         async move { say_phase(&shared, &key, replica, phase, why).await }
     };
+    // (Said as failed: the record names a node this kithd cannot stream to, so the migration cannot go on.)
+    let Some(there) = there else {
+        let why = format!("node {to} has no address to stream to, or is gone");
+        say("failed", Some(why.clone())).await;
+        eprintln!("kithd: migrating {key} replica {replica} to {to}: {why}");
+        return;
+    };
     if let Err(why) = migrate_out(&shared, &namespace, &pod, &to, &there, say).await {
         eprintln!("kithd: migrating {key} replica {replica} to {to}: {why}");
     }
@@ -639,7 +651,12 @@ pub(crate) async fn drive_out(shared: Arc<Shared>, key: String, replica: u32) {
 /// Says a replica's record in `phase` (with `why` once failed): this node's own write, which `worker::patch`
 /// takes only from the node that holds the replica, one phase after another. A record that is gone says nothing.
 async fn say_phase(shared: &Arc<Shared>, key: &str, replica: u32, phase: &'static str, why: Option<String>) {
-    // (A patch replaces the whole `migrations` map, so every replica's record is written back as it is, this one said.)
+    // (A patch replaces the whole `migrations` map, so every replica's record is written back as it is, this one said.
+    // The lock is held from the read to the write, so two replicas of one Workload saying at once cannot write back
+    // each other's stale copy. ponytail: a process-wide lock; the scheduler's and the ask's own writes of the map are
+    // not under it, per-replica fields in the store would be the fix.)
+    static SAYING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _saying = SAYING.lock().await;
     let stored = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let status = state.store.get(key).and_then(|live| live.status.as_ref());
@@ -1607,6 +1624,25 @@ mod hop {
         assert_eq!(said.first(), Some(&("streaming", None)), "{said:?}");
         assert!(
             matches!(said.last(), Some(("failed", Some(why))) if why.contains("boom")),
+            "{said:?}"
+        );
+    }
+
+    /// T-1270: a migration whose replica has no directory to be driven from says `failed` with why, once, so
+    /// its record does not stay `listening` for ever (no phase said was the old gap).
+    #[tokio::test]
+    async fn migrate_out_says_failed_when_its_replica_has_no_directory() {
+        let world = World::new("migrate-out-no-dir").await;
+        let said = Mutex::new(Vec::new());
+        let say = |phase: &'static str, why: Option<String>| {
+            said.lock().unwrap().push((phase, why));
+            std::future::ready(())
+        };
+        let sent = migrate_out(&world.a, "../escape", "vm-0", "b", &b_of(&world), say).await;
+        assert!(sent.is_err(), "{sent:?}");
+        let said = said.lock().unwrap().clone();
+        assert!(
+            matches!(said.as_slice(), [("failed", Some(why))] if !why.is_empty()),
             "{said:?}"
         );
     }
