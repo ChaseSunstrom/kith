@@ -14,9 +14,12 @@
 //! The source's driver (`drive_out`) is started by the controller for a replica whose record says `listening`.
 //! ponytail: it takes the pod's name to be the same on both nodes (a replica's name is its owner's).
 //!
-//! The target's QEMU starts paused (`-S`, `vm::control`) and stays so after the stream completes: slice C2
-//! starts it (`cont`) only after `migrate_out` returned `Ok`, and must quit it whenever `migrate_out` fails
-//! (the source is then running again, and the target holds a complete copy that nothing else quits).
+//! The target's QEMU starts paused (`-S`, `vm::control`) and stays so after the stream completes: the
+//! target's controller starts it (`cont`, `cutover`) only once the store places the replica on this node (the
+//! switch), and quits it whenever the migration fails (the source is then running again, and the target holds
+//! a complete copy that nothing else quits). A marker file in the replica's directory (`RESUME`) says a
+//! machine was started paused and has not been started yet, so a kithd that starts again after the switch
+//! still does it.
 
 use crate::Shared;
 use crate::access::Caller;
@@ -108,9 +111,7 @@ async fn ask<T: Send + 'static>(
 /// its control socket and its incoming socket on this node. `state` is the state directory; made here, at the
 /// start of the unit that needs it.
 pub(crate) fn incoming_dir(state: &Path, owner: &str, replica: u32) -> Result<PathBuf, String> {
-    let dir = state
-        .join(crate::files::REPLICAS)
-        .join(crate::controller::pod_of(owner, replica));
+    let dir = own_dir(state, owner, replica);
     if dir.as_os_str().len() + 1 + OUT.len().max(INCOMING.len()) > PATH_MAX {
         return Err(format!(
             "the state directory's path is too long for a socket in {}",
@@ -123,6 +124,60 @@ pub(crate) fn incoming_dir(state: &Path, owner: &str, replica: u32) -> Result<Pa
             .map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     Ok(dir)
+}
+
+/// Where `incoming_dir` puts the replica's directory; nothing is made here.
+fn own_dir(state: &Path, owner: &str, replica: u32) -> PathBuf {
+    state
+        .join(crate::files::REPLICAS)
+        .join(crate::controller::pod_of(owner, replica))
+}
+
+/// The marker in a replica's directory: its machine was started paused, to be started once it is the replica's own.
+const RESUME: &str = "resume";
+
+/// Says (`on`) or says no more that the machine started in `dir` waits for its cutover. A machine started with
+/// no incoming flags is not waiting, so a marker an earlier migration left does not start it.
+pub(crate) fn wait_for_cutover(dir: &Path, on: bool) -> Result<(), String> {
+    let marker = dir.join(RESUME);
+    let done = if on {
+        std::fs::write(&marker, b"")
+    } else {
+        std::fs::remove_file(&marker).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
+    };
+    done.map_err(|e| format!("{}: {e}", marker.display()))
+}
+
+/// Whether the machine of the replica `replica` of `owner` was started paused and not started since.
+pub(crate) fn awaits_cutover(state: &Path, owner: &str, replica: u32) -> bool {
+    waiting_dir(state, owner, replica).is_some()
+}
+
+/// The directory of the machine that awaits its cutover, if it does.
+pub(crate) fn waiting_dir(state: &Path, owner: &str, replica: u32) -> Option<PathBuf> {
+    Some(own_dir(state, owner, replica)).filter(|dir| dir.join(RESUME).exists())
+}
+
+/// The target's cutover (T-1270): the machine in `dir`, which the store now places on this node, is started
+/// (`cont`), and no longer waits once it is. A machine that cannot be started yet (or at all) is tried again at the
+/// next pass; one a migration is still going into is left to that. A running machine takes `cont` as no change.
+pub(crate) async fn cutover(dir: PathBuf) {
+    let qmp_path = dir.join(crate::vm::CONTROL);
+    let Some(_busy) = Busy::take(&qmp_path) else { return };
+    match ask(&qmp_path, |qmp| qmp.cont()).await {
+        Ok(()) => {
+            if let Err(e) = wait_for_cutover(&dir, false) {
+                eprintln!("kithd: {e}");
+            }
+        }
+        Err(e) => eprintln!("kithd: starting the migrated machine at {}: {e}", qmp_path.display()),
+    }
 }
 
 /// Whether `text` is a resource's name. The names come from another node, so none with a `/`, `..` or `_` gets
@@ -1457,6 +1512,64 @@ mod drive {
         let (a, b) = (calls(&rig.a), calls(&rig.b));
         assert!(!has(&a, "cont") && !rig.a.lock().unwrap().running, "{a:?}");
         assert!(has(&b, "quit"), "{b:?}");
+    }
+}
+
+/// The target's end of the switch: its machine, started paused, is started once the replica is its own.
+#[cfg(test)]
+mod switch {
+    use super::fakes::*;
+    use super::*;
+
+    /// A machine that waits for its cutover (the marker in its directory) is told `cont` and stops waiting: it
+    /// runs, and a pass after that asks it nothing. One that cannot be started keeps waiting, for the next pass.
+    #[tokio::test]
+    async fn migrate_switch_starts_the_paused_target_once_and_stops_waiting() {
+        let (state, owner) = (dir("cut"), "Workload/default/vm");
+        let machine_dir = incoming_dir(&state, owner, 0).unwrap();
+        let b = machine(false, "paused");
+        serve(&machine_dir, b.clone(), Role::Target { expect: 0 });
+        wait_for_cutover(&machine_dir, true).unwrap();
+        assert!(awaits_cutover(&state, owner, 0));
+        assert!(
+            !awaits_cutover(&state, owner, 1),
+            "another replica's directory has no marker"
+        );
+
+        b.lock().unwrap().refuse = Some("cont");
+        cutover(machine_dir.clone()).await;
+        assert!(
+            awaits_cutover(&state, owner, 0),
+            "a cont that was refused is tried again"
+        );
+        assert!(!b.lock().unwrap().running);
+
+        b.lock().unwrap().refuse = None;
+        cutover(machine_dir.clone()).await;
+        assert!(b.lock().unwrap().running, "the target was not started");
+        assert!(!awaits_cutover(&state, owner, 0));
+        let told = calls(&b).len();
+        // (No marker, no pass's call: `awaits_cutover` is what the controller asks first.)
+        wait_for_cutover(&machine_dir, false).unwrap();
+        assert_eq!(calls(&b).len(), told);
+    }
+
+    /// A machine a migration is still going into (its `Busy` held) is not started under it.
+    #[tokio::test]
+    async fn migrate_switch_leaves_a_machine_that_is_being_migrated_into() {
+        let (state, owner) = (dir("cutb"), "Workload/default/vm");
+        let machine_dir = incoming_dir(&state, owner, 0).unwrap();
+        let b = machine(false, "inmigrate");
+        let qmp = serve(&machine_dir, b.clone(), Role::Target { expect: 0 });
+        wait_for_cutover(&machine_dir, true).unwrap();
+        let busy = Busy::take(&qmp).unwrap();
+        cutover(machine_dir.clone()).await;
+        assert!(!has_cont(&b) && awaits_cutover(&state, owner, 0));
+        drop(busy);
+    }
+
+    fn has_cont(machine: &Machine) -> bool {
+        calls(machine).iter().any(|call| call == "cont")
     }
 }
 

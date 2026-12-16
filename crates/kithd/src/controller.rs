@@ -194,6 +194,14 @@ pub const UNITS: &str = "/run/kith/units";
 
 /// What a unit was started as: what `differs` compares, hashed (its values hold secrets). A
 /// kithd started again takes back a running unit only if its slot's mark is the same.
+/// What a pass takes of the unit wanted now (`new`) into the slot (`slot`) that is the same unit: nothing is
+/// started over for these. `incoming` is one of them: the switch that makes a streamed-in replica the replica's own
+/// ends its incoming state, and a slot that kept it would start the machine over as an incoming one at its next
+/// start.
+fn refreshed(slot: &mut Slot, new: &Slot) {
+    (slot.revision, slot.init, slot.after, slot.incoming) = (new.revision, new.init, new.after, new.incoming);
+}
+
 fn mark(slot: &Slot) -> String {
     use sha2::Digest;
     let what = format!(
@@ -2242,7 +2250,7 @@ impl Controller {
             match self.slots.get_mut(&id) {
                 Some(slot) if slot.leaving => {}
                 Some(slot) if !differs(&new, slot) => {
-                    (slot.revision, slot.init, slot.after) = (new.revision, new.init, new.after);
+                    refreshed(slot, &new);
                     // A ConfigMap or a Secret that changed: written again where it is mounted,
                     // all its files at once, and nothing is started over. (One that can no
                     // longer be read changes nothing, as with a value.)
@@ -2257,6 +2265,15 @@ impl Controller {
                 }
                 Some(_) => {}
                 None => drop(self.slots.insert(id, new)),
+            }
+        }
+        // A VM that a migration streamed in started paused, and the store places its replica here now (the switch):
+        // it is started, whatever kithd it was started under (T-1270). One pass asks again what one could not do.
+        for slot in self.slots.values() {
+            let running = slot.handle.is_some() && slot.state == "running" && !slot.leaving && !slot.incoming;
+            let waiting = || crate::vm_migrate::waiting_dir(&state, &slot.owner, slot.replica);
+            if let Some(dir) = waiting().filter(|_| running && matches!(slot.run, Run::Exec(_))) {
+                tokio::spawn(crate::vm_migrate::cutover(dir));
             }
         }
         // What a replica mounted of its own goes with it.
@@ -3846,10 +3863,23 @@ async fn start(
         Run::Exec(e) => {
             unit.command = e.command.clone();
             // (T-1270: a VM that a migration streams in starts paused, and is told where from by its control
-            // socket. The flags are added here, not in the command the mark is made of.)
-            if slot.incoming {
-                let dir = crate::vm_migrate::incoming_dir(state, &slot.owner, slot.replica)?;
-                crate::vm::control(&mut unit.command, &dir.join(crate::vm::CONTROL), true)?;
+            // socket. The flags are added here, not in the command the mark is made of. A QEMU that is not
+            // streamed into has the socket as well, for a migration out of it; where the socket cannot be made
+            // it runs without, and is not migrated.)
+            let qemu = unit
+                .command
+                .first()
+                .is_some_and(|binary| binary.starts_with("qemu-system-"));
+            if slot.incoming || qemu {
+                match crate::vm_migrate::incoming_dir(state, &slot.owner, slot.replica) {
+                    Ok(dir) => {
+                        crate::vm::control(&mut unit.command, &dir.join(crate::vm::CONTROL), slot.incoming)?;
+                        // (Waiting to be started once it is the replica's own: a start that is not incoming ends that.)
+                        crate::vm_migrate::wait_for_cutover(&dir, slot.incoming)?;
+                    }
+                    Err(e) if slot.incoming => return Err(e),
+                    Err(e) => eprintln!("kithd: {id}: no control socket: {e}"),
+                }
             }
             // (Through the root part, which takes it for made here: Kill and Delete name it.)
             root.exec(id, &unit, log("out")?, log("err")?)
@@ -4465,6 +4495,28 @@ mod tests {
         assert_eq!(mark(&slot), own);
         slot.incoming = false;
         assert_eq!(mark(&slot), own);
+    }
+
+    /// T-1270: the switch makes the incoming slot the replica's own: the pass that sees the replica here refreshes the
+    /// slot in place (it is not replaced: its unit keeps its pid), and the slot is no longer incoming, so a later
+    /// start of it is a plain one. A slot that was never incoming stays so.
+    #[test]
+    fn migrate_adopt_the_switch_ends_the_slots_incoming_state_in_place() {
+        let mut slot = slot_of("Workload/default/vm", &[], "machine");
+        slot.incoming = true;
+        let own = mark(&slot);
+        let mut wanted = slot_of("Workload/default/vm", &[], "machine");
+        (wanted.revision, wanted.after) = (Some(7), 2);
+        refreshed(&mut slot, &wanted);
+        assert!(!slot.incoming, "the replica is the node's own now");
+        assert_eq!((slot.revision, slot.after), (Some(7), 2));
+        assert_eq!(
+            mark(&slot),
+            own,
+            "its unit is the one it was started as: adopted, not restarted"
+        );
+        refreshed(&mut slot, &wanted);
+        assert!(!slot.incoming);
     }
 
     /// A slot of `owner`, with the device nodes `devices`, that runs the container `name`.
