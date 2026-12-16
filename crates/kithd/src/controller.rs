@@ -2548,6 +2548,14 @@ impl Controller {
                         let note = handle.note;
                         slot.handle = Some(handle);
                         slot.tuned = None;
+                        // (T-1270: a target's incoming replica is running, so it says `listening`; the source's
+                        // driver starts on that. Said by this node, which the record names as its target.)
+                        if slot.incoming {
+                            let (said, key, replica) = (shared.clone(), slot.owner.clone(), slot.replica);
+                            tokio::spawn(async move {
+                                crate::vm_migrate::say_phase(&said, &key, replica, "listening", None).await
+                            });
+                        }
                         // Why it was replaced for what it wrote stays said while it runs again, once.
                         let replaced = std::mem::take(&mut slot.replaced);
                         let replaced = slot

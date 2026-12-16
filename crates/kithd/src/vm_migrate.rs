@@ -650,7 +650,7 @@ pub(crate) async fn drive_out(shared: Arc<Shared>, key: String, replica: u32) {
 
 /// Says a replica's record in `phase` (with `why` once failed): this node's own write, which `worker::patch`
 /// takes only from the node that holds the replica, one phase after another. A record that is gone says nothing.
-async fn say_phase(shared: &Arc<Shared>, key: &str, replica: u32, phase: &'static str, why: Option<String>) {
+pub(crate) async fn say_phase(shared: &Arc<Shared>, key: &str, replica: u32, phase: &'static str, why: Option<String>) {
     // (A patch replaces the whole `migrations` map, so every replica's record is written back as it is, this one said.
     // The lock is held from the read to the write, so two replicas of one Workload saying at once cannot write back
     // each other's stale copy. ponytail: a process-wide lock; the scheduler's and the ask's own writes of the map are

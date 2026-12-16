@@ -474,8 +474,15 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
             };
             let moves = matches!(
                 (stored["phase"].as_str(), record["phase"].as_str()),
-                (Some("listening"), Some("streaming" | "failed")) | (Some("streaming"), Some("completed" | "failed"))
+                (Some("asked"), Some("listening"))
+                    | (Some("listening"), Some("streaming" | "failed"))
+                    | (Some("streaming"), Some("completed" | "failed"))
             );
+            // `asked` to `listening` is the target's to say (its incoming replica runs there); every other
+            // phase is the holder's (T-1270).
+            let target =
+                stored["phase"] == "asked" && record["phase"] == "listening" && record["to"].as_str() == Some(node);
+            let by = if stored["phase"] == "asked" { target } else { held };
             let same = ["to", "at", "spec"]
                 .iter()
                 .all(|field| record[*field] == stored[*field]);
@@ -490,7 +497,7 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
                 (_, None) => record.as_object().is_some_and(|r| r.len() == 4),
                 _ => false,
             };
-            match held && moves && same && reason {
+            match by && moves && same && reason {
                 true => Ok(()),
                 false => Err(refused(
                     key,
@@ -1956,6 +1963,39 @@ spec: { volume: there, every: 1d }
                 }
             )
             .is_err()
+        );
+    }
+
+    /// T-1270: the target says `listening` once its incoming replica runs, and no other node does; the holder
+    /// says nothing at `asked` but `listening` is not its phase to say.
+    #[test]
+    fn the_target_says_listening_once_its_incoming_replica_runs() {
+        let mut store = store();
+        let web = "Workload/default/web";
+        let asked = json!({ "0": { "to": "a", "phase": "asked", "at": 1000, "spec": 1 } });
+        store
+            .set_status(
+                web,
+                Some(json!({ "nodes": { "0": "w" }, "replicas": 1, "migrations": asked })),
+            )
+            .unwrap();
+        let listening = json!({ "migrations": { "0": { "to": "a", "phase": "listening", "at": 1000, "spec": 1 } } });
+        assert!(
+            try_as(&store, "a", patch_of(web, listening.clone())).is_ok(),
+            "the target says listening"
+        );
+        assert!(
+            try_as(&store, "w", patch_of(web, listening.clone())).is_err(),
+            "the holder does not say it"
+        );
+        assert!(
+            try_as(&store, "b", patch_of(web, listening)).is_err(),
+            "nor does another node"
+        );
+        let streaming = json!({ "migrations": { "0": { "to": "a", "phase": "streaming", "at": 1000, "spec": 1 } } });
+        assert!(
+            try_as(&store, "a", patch_of(web, streaming)).is_err(),
+            "asked goes to listening first"
         );
     }
 
