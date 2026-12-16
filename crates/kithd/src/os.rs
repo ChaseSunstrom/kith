@@ -55,8 +55,12 @@ fn header(block: &[u8]) -> Result<Header, String> {
     let header: Header =
         serde_json::from_slice(block.trim_ascii()).map_err(|e| format!("this is not a kith OS update: {e}"))?;
     let names: Vec<&str> = header.pieces.iter().map(|piece| piece.name.as_str()).collect();
+    let kinds = matches!(
+        names.as_slice(),
+        ["root", "verity", "a", "b"] | ["root", "verity", "a", "b", "modules", "modules-verity"]
+    );
     let hash = header.hash.len() == 64 && header.hash.bytes().all(|b| b.is_ascii_hexdigit());
-    if header.format != 1 || names != ["root", "verity", "a", "b"] || !hash {
+    if header.format != 1 || !kinds || !hash {
         return Err("this update is of a kind this kithd does not know".into());
     }
     Ok(header)
@@ -177,11 +181,44 @@ pub fn signed<'a>(
     }
 }
 
-/// Where a slot is: its two partitions and the ESP's directory of kernel images.
+/// Where a slot is: its two partitions and the ESP's directory of kernel images, and the
+/// state partition's root (where a feature's modules images go, `os/modules-SLOT.img`).
 pub struct Places {
     pub root: PathBuf,
     pub verity: PathBuf,
     pub esp: PathBuf,
+    pub state: PathBuf,
+}
+
+/// The state partition's files of the modules image of `slot`: the image and its verity tree
+/// (as modules.rs maps them).
+fn modules_files(state: &Path, slot: char) -> [PathBuf; 2] {
+    [
+        state.join(format!("os/modules-{slot}.img")),
+        state.join(format!("os/modules-{slot}.img.verity")),
+    ]
+}
+
+/// Bytes free on the file system of `at`.
+fn free_bytes(at: &Path) -> Result<u64, String> {
+    let fs = nix::sys::statvfs::statvfs(at).map_err(|e| format!("{}: {e}", at.display()))?;
+    Ok(fs.blocks_available() * fs.fragment_size())
+}
+
+/// A module piece, written under a name of its own and renamed to `to` once its sha256 is
+/// checked: a refused or cut piece leaves no file where `to` was.
+fn module_piece(from: &mut impl Read, piece: &Piece, to: &Path) -> Result<(), String> {
+    let tmp = PathBuf::from(format!("{}.new", to.display()));
+    let written = (|| {
+        let mut file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        self::piece(from, &mut file, piece)?;
+        file.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, to).map_err(|e| format!("{}: {e}", to.display()))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Write an update into slot `into` (the one this node does not run from) and hand the
@@ -219,6 +256,43 @@ pub fn install(
     {
         return Err(TOO_EARLY.into());
     }
+    // The modules the update brings must fit on state before anything is written: the other
+    // slot's own images, which go first, count as room.
+    let modules: u64 = header
+        .pieces
+        .iter()
+        .filter(|piece| piece.name.starts_with("modules"))
+        .fold(0, |sum, piece| sum.saturating_add(piece.size));
+    // (The other slot's files: its image and tree, and what a write cut short left of them.)
+    let theirs: Vec<PathBuf> = modules_files(&places.state, into)
+        .into_iter()
+        .flat_map(|file| [PathBuf::from(format!("{}.new", file.display())), file])
+        .collect();
+    if header.pieces.iter().any(|piece| piece.name.starts_with("modules")) {
+        let free = free_bytes(&places.state)?;
+        let kept: u64 = theirs
+            .iter()
+            .filter_map(|file| std::fs::symlink_metadata(file).ok())
+            .map(|meta| meta.len())
+            .sum();
+        let room = free.saturating_add(kept);
+        if modules > room {
+            return Err(format!(
+                "the update's kernel modules need {modules} bytes of the state partition and {room} are there, counting the other slot's old image: {} short",
+                modules - room
+            ));
+        }
+        std::fs::create_dir_all(places.state.join("os")).map_err(|e| format!("state: {e}"))?;
+    }
+    // What the other slot had in modules goes with its root: a root that names no image
+    // finds none, rather than the last update's.
+    for file in &theirs {
+        if let Err(e) = std::fs::remove_file(file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("removing {}: {e}", file.display()));
+        }
+    }
     let new = places.esp.join("kith.new");
     let _ = std::fs::remove_file(&new);
     for (name, ..) in listed.iter().filter(|(_, _, slot, _)| *slot == into) {
@@ -227,7 +301,19 @@ pub fn install(
     let settled = |what: &Path| std::fs::File::open(what).and_then(|file| file.sync_all());
     settled(&places.esp).map_err(|e| format!("writing the ESP: {e}"))?;
 
+    let modules = modules_files(&places.state, into);
     for piece in &header.pieces {
+        match piece.name.as_str() {
+            "modules" => {
+                module_piece(from, piece, &modules[0])?;
+                continue;
+            }
+            "modules-verity" => {
+                module_piece(from, piece, &modules[1])?;
+                continue;
+            }
+            _ => {}
+        }
         let to = match piece.name.as_str() {
             "root" => &places.root,
             "verity" => &places.verity,
@@ -304,8 +390,38 @@ pub static ON_SLOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// Whether this node runs from a slot not yet marked good: if it fails before that the node falls
 /// back to its other slot, which may not read a store format this one moves on to (T-0222). False
 /// on any host that is not a kith OS.
+//
+// (Two readings of "on trial". This one is in memory: ON_SLOT and GOOD, set at start and by
+// `settle`, so it is free to ask on every Raft answer. crypt.rs's reads the ESP instead
+// (`trial`: is this slot's count of tries still on its file), which is what the boot loader
+// counts, and is asked once at unlock. They agree after a start, since `settle` drops the count
+// and sets GOOD together; they differ only before the first `settle` returns, and when the ESP
+// cannot be read, where this one still says on trial.)
 pub fn on_trial() -> bool {
     ON_SLOT.load(std::sync::atomic::Ordering::Relaxed) && !GOOD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`settle`] with the ESP mounted, tried again every `every` until the slot is good (GOOD): an
+/// ESP that does not mount, or one where the boot file could not be renamed, leaves the slot on
+/// trial, so a leader never moves the store's format. What a try says is printed when it differs
+/// from the last try's, not at every try.
+// ponytail: retries forever, at a fixed pace.
+pub fn settle_until_good(every: std::time::Duration, mut attempt: impl FnMut() -> Result<Vec<String>, String>) {
+    let mut last = None;
+    loop {
+        let got = attempt();
+        if last.as_ref() != Some(&got) {
+            match &got {
+                Ok(said) => said.iter().for_each(|line| eprintln!("kithd: init: {line}")),
+                Err(e) => eprintln!("kithd: init: the slot is not marked good yet, trying again every {every:?}: {e}"),
+            }
+        }
+        if got.is_ok() && GOOD.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        last = Some(got);
+        std::thread::sleep(every);
+    }
 }
 
 /// This node came up from `slot`: mark it good (the boot loader stops counting its
@@ -511,6 +627,7 @@ pub fn into_slot(
             root,
             verity,
             esp: esp.into(),
+            state: crate::init::STATE.into(),
         };
         let mut block = Vec::new();
         let version = install(from, running, into, &places, |header| {
@@ -629,6 +746,34 @@ pub fn trial(slot: char, esp: &Path) -> bool {
         .any(|(_, _, its, tries)| *its == slot && tries.is_some())
 }
 
+/// Tests that set ON_SLOT or GOOD (process-wide) hold this, and put both back as they were.
+#[cfg(test)]
+pub(crate) mod test_slot {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) struct Held {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        was: (bool, bool),
+    }
+    pub(crate) fn hold() -> Held {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let was = (super::ON_SLOT.load(Relaxed), super::GOOD.load(Relaxed));
+        Held { _lock, was }
+    }
+    impl Held {
+        pub(crate) fn set(&self, on_slot: bool, good: bool) {
+            super::ON_SLOT.store(on_slot, Relaxed);
+            super::GOOD.store(good, Relaxed);
+        }
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            super::ON_SLOT.store(self.was.0, Relaxed);
+            super::GOOD.store(self.was.1, Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,22 +813,25 @@ mod tests {
 
     /// An update as os/update.sh packs it.
     fn packed(pieces: &[(&str, &[u8])], hash: &str) -> Vec<u8> {
+        let sized: Vec<(&str, u64, &[u8])> = pieces
+            .iter()
+            .map(|(name, bytes)| (*name, bytes.len() as u64, *bytes))
+            .collect();
+        packed_sized(&sized, hash)
+    }
+
+    /// [`packed`], with each piece's size as its header says it, which need not be its bytes.
+    fn packed_sized(pieces: &[(&str, u64, &[u8])], hash: &str) -> Vec<u8> {
         let list: Vec<String> = pieces
             .iter()
-            .map(|(name, bytes)| {
-                format!(
-                    r#"{{"name":"{name}","size":{},"sha256":"{}"}}"#,
-                    bytes.len(),
-                    sha(bytes)
-                )
-            })
+            .map(|(name, size, bytes)| format!(r#"{{"name":"{name}","size":{size},"sha256":"{}"}}"#, sha(bytes)))
             .collect();
         let line = format!(
             r#"{{"format":1,"version":"9.9","hash":"{hash}","pieces":[{}]}}"#,
             list.join(",")
         );
         let mut all = format!("{line:<4095}\n").into_bytes();
-        pieces.iter().for_each(|(_, bytes)| all.extend_from_slice(bytes));
+        pieces.iter().for_each(|(_, _, bytes)| all.extend_from_slice(bytes));
         all
     }
 
@@ -697,10 +845,13 @@ mod tests {
             std::fs::write(dir.join(partition), [0; 64]).unwrap();
         }
         std::fs::write(esp.join("kith-1-a.efi"), "old a").unwrap();
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("os")).unwrap();
         Places {
             root: dir.join("root"),
             verity: dir.join("verity"),
             esp,
+            state,
         }
     }
 
@@ -818,6 +969,75 @@ mod tests {
         assert!(refused(&packed(&PIECES[..3], HASH), "kind").contains("does not know"));
         assert!(refused(&packed(&PIECES, "short"), "hash").contains("does not know"));
         assert!(refused(b"not an update", "other").contains("not a kith OS update"));
+        // A module image needs its tree too: one of the two alone is not a kind this kithd knows.
+        let alone = [PIECES[0], PIECES[1], PIECES[2], PIECES[3], ("modules", &b"image"[..])];
+        assert!(refused(&packed(&alone, HASH), "alone").contains("does not know"));
+    }
+
+    const MODULES: [(&str, &[u8]); 2] = [("modules", b"the image"), ("modules-verity", b"its tree")];
+
+    fn with_modules() -> Vec<(&'static str, &'static [u8])> {
+        PIECES.iter().chain(MODULES.iter()).copied().collect()
+    }
+
+    #[test]
+    fn os_writes_a_modules_image_to_state_under_the_other_slot_and_never_touches_the_running_one() {
+        let places = places("modules");
+        std::fs::write(places.state.join("os/modules-a.img"), b"running").unwrap();
+        std::fs::write(places.state.join("os/modules-b.img"), b"an old b").unwrap();
+        // (What a write cut short left: taken away with the old image.)
+        std::fs::write(places.state.join("os/modules-b.img.verity.new"), b"cut short").unwrap();
+        let update = packed(&with_modules(), HASH);
+        install(&mut update.as_slice(), "kith.slot=a", 'b', &places, |_| Ok(())).unwrap();
+        // Renamed into place after its sha256 was checked: no temporary name is left.
+        assert_eq!(
+            std::fs::read(places.state.join("os/modules-b.img")).unwrap(),
+            b"the image"
+        );
+        assert_eq!(
+            std::fs::read(places.state.join("os/modules-b.img.verity")).unwrap(),
+            b"its tree"
+        );
+        assert!(!places.state.join("os/modules-b.img.new").exists());
+        assert!(!places.state.join("os/modules-b.img.verity.new").exists());
+        assert_eq!(
+            std::fs::read(places.state.join("os/modules-a.img")).unwrap(),
+            b"running"
+        );
+        assert_eq!(names(&places.esp), ["kith-1-a.efi", "kith-2-b+3.efi"]);
+    }
+
+    #[test]
+    fn os_refuses_a_modules_image_state_has_no_room_for_before_it_writes_anything() {
+        let places = places("room");
+        let mut pieces: Vec<(&str, u64, &[u8])> = PIECES
+            .iter()
+            .map(|(name, bytes)| (*name, bytes.len() as u64, *bytes))
+            .collect();
+        pieces.push(("modules", 1 << 50, b"x"));
+        pieces.push(("modules-verity", 1, b"y"));
+        let update = packed_sized(&pieces, HASH);
+        let why = install(&mut update.as_slice(), "kith.slot=a", 'b', &places, |_| Ok(())).unwrap_err();
+        assert!(why.contains("short") && why.contains("state"), "{why}");
+        assert_eq!(names(&places.esp), ["kith-1-a.efi"]);
+        assert_eq!(std::fs::read(&places.root).unwrap(), [0; 64]);
+        assert!(std::fs::read_dir(places.state.join("os")).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn os_refuses_a_modules_image_that_is_not_what_its_header_says_and_keeps_the_running_one() {
+        let places = places("modules-sha");
+        std::fs::write(places.state.join("os/modules-a.img"), b"running").unwrap();
+        let mut update = packed(&with_modules(), HASH);
+        *update.last_mut().unwrap() ^= 1;
+        let why = install(&mut update.as_slice(), "kith.slot=a", 'b', &places, |_| Ok(())).unwrap_err();
+        assert!(why.contains("damaged: its modules-verity"), "{why}");
+        assert_eq!(names(&places.esp), ["kith-1-a.efi"]);
+        assert!(!places.state.join("os/modules-b.img.verity.new").exists());
+        assert_eq!(
+            std::fs::read(places.state.join("os/modules-a.img")).unwrap(),
+            b"running"
+        );
     }
 
     #[test]
@@ -1033,8 +1253,43 @@ mod tests {
         (0..text.len()).step_by(2).map(pair).collect()
     }
 
+    /// An ESP that does not mount is tried again, every time, until one reads it; the slot is then
+    /// marked good and GOOD set (so the leader's format move is let go of).
+    #[test]
+    fn settle_is_tried_again() {
+        let held = test_slot::hold();
+        held.set(true, false);
+        let places = places("settle-again");
+        std::fs::write(places.esp.join("kith-2-b+2-1.efi"), "b").unwrap();
+        let mut tries = 0;
+        settle_until_good(std::time::Duration::ZERO, || {
+            tries += 1;
+            if tries < 3 {
+                return Err("mounting: no such device".to_string());
+            }
+            Ok(settle('b', &places.esp))
+        });
+        assert_eq!(tries, 3);
+        assert!(good('b', &places.esp) && GOOD.load(std::sync::atomic::Ordering::Relaxed));
+        // An ESP that mounts but where the boot file is not renamed (here: none to rename yet) is
+        // no good slot either: tried again until it is.
+        held.set(true, false);
+        let renamed = self::places("settle-rename");
+        let mut tries = 0;
+        settle_until_good(std::time::Duration::ZERO, || {
+            tries += 1;
+            if tries == 2 {
+                std::fs::write(renamed.esp.join("kith-2-b+2-1.efi"), "b").unwrap();
+            }
+            Ok(settle('b', &renamed.esp))
+        });
+        assert_eq!(tries, 2);
+        assert!(good('b', &renamed.esp) && GOOD.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
     #[test]
     fn os_marks_its_slot_good_and_says_which_slot_failed() {
+        let _held = test_slot::hold();
         let places = places("settles");
         std::fs::write(places.esp.join("kith-2-b+2-1.efi"), "b").unwrap();
         // (While its tries are counted a slot is not good; the other one here is.)

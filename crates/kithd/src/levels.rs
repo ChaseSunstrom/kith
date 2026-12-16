@@ -374,6 +374,29 @@ pub fn wanted(
     out
 }
 
+/// `wanted`, but with no device peers while the store is not `current` (T-1671: a node cut off
+/// from the cluster may hold a peer the others removed). The levels and their table stay; the
+/// peers and their internet rules go.
+pub fn wanted_now(
+    current: bool,
+    store: &Store,
+    prefixes: (Ipv6Addr, Ipv6Addr),
+    node: &str,
+    config: &Config,
+    links: Vec<(IpAddr, u8)>,
+    exits: &Held,
+) -> Wanted {
+    let mut asked = wanted(store, prefixes, node, config, links, exits);
+    if !current {
+        asked.people.clear();
+        asked.internet.clear();
+        asked
+            .notes
+            .push("the store is not current: no people's peers until it hears its leader again".into());
+    }
+    asked
+}
+
 /// The node's own IPv4 networks, but not the people's device's: what a level's `-out` never reaches.
 pub fn own_links() -> Vec<(IpAddr, u8)> {
     let Ok(all) = nix::ifaddrs::getifaddrs() else {
@@ -649,9 +672,10 @@ pub async fn run(shared: Arc<Shared>, config: Option<Config>, mut stopping: watc
             let links = own_links();
             // (The exits before the store: neither lock is held with the other.)
             let held = shared.exits.lock().expect("nothing panics holding the exits").held();
+            let current = crate::raft::current(&shared);
             let (asked, said) = {
                 let state = shared.store.lock().expect("nothing panics holding the store");
-                let asked = wanted(&state.store, prefixes, &cluster.me.name, &config, links, &held);
+                let asked = wanted_now(current, &state.store, prefixes, &cluster.me.name, &config, links, &held);
                 let said = state.store.get(&node).map(|own| {
                     own.status
                         .as_ref()
@@ -689,7 +713,9 @@ pub async fn run(shared: Arc<Shared>, config: Option<Config>, mut stopping: watc
                 last = Some((asked, Instant::now()));
             }
         }
-        let wait = if up { EVERY } else { Duration::from_secs(1) };
+        // (Looked at each second while up, so that a store going stale is seen within the window; a
+        // pass is still made only on a change or every EVERY.)
+        let wait = Duration::from_secs(1);
         tokio::select! {
             _ = generation.changed() => {}
             () = tokio::time::sleep(wait) => {}
@@ -984,6 +1010,91 @@ pub(crate) mod tests {
         // With no --people-networks, a level's networks are all left out: Services only.
         let none = wanted(&store, (mesh, people64), "n1", &config(&[]), vec![], &Held::new());
         assert!(none.levels.iter().all(|(_, level)| level.networks.is_empty()));
+    }
+
+    /// T-1671: a node whose store is not current asks for no device peers (the levels stay), and
+    /// asks for them again once it is; a single node is always current (see `raft::current_by`).
+    #[test]
+    fn people_stale_store_has_no_peers() {
+        let (mesh, people64) = ids();
+        let mut store = Store::default();
+        apply(&mut store, &level_yaml("family", "{ dns: '192.0.2.53' }"));
+        apply(&mut store, &peer_yaml("phone-1", "n1", "family", 1));
+        settle(&mut store);
+        let ask = |current: bool| {
+            wanted_now(
+                current,
+                &store,
+                (mesh, people64),
+                "n1",
+                &config(&[]),
+                Vec::new(),
+                &Held::new(),
+            )
+        };
+        let fresh = ask(true);
+        assert_eq!(fresh.people.len(), 1);
+        let stale = ask(false);
+        assert!(stale.people.is_empty() && stale.internet.is_empty());
+        assert_eq!(stale.levels.len(), fresh.levels.len(), "the table and the levels stay");
+        assert!(stale.notes.iter().any(|note| note.contains("not current")));
+        assert_eq!(ask(true).people.len(), 1, "current again: its peers again");
+    }
+
+    #[test]
+    fn people_freshness() {
+        use crate::raft::{CURRENT, accepts, current_by, majority_of};
+        use kith_store::openraft::raft::AppendEntriesResponse;
+        let now = Instant::now();
+        let window = CURRENT.as_millis() as u64;
+        // A single node is its own quorum: current with no signal at all.
+        assert!(current_by(true, 1, Some(1), None, None, false, now));
+        // A leader: a quorum acknowledged it within the window, and no more.
+        assert!(current_by(false, 1, Some(1), Some(0), None, false, now));
+        assert!(current_by(false, 1, Some(1), Some(window), None, false, now));
+        assert!(!current_by(false, 1, Some(1), Some(window + 1), None, true, now));
+        assert!(!current_by(false, 1, Some(1), None, None, true, now));
+        // A follower: its leader's append within the window, and a majority heard within it.
+        let heard = |secs: u64| Some(now - Duration::from_secs(secs));
+        assert!(
+            current_by(false, 1, Some(2), None, heard(9), true, now),
+            "leader and majority"
+        );
+        assert!(
+            !current_by(false, 1, Some(2), None, heard(9), false, now),
+            "a minority with its leader"
+        );
+        assert!(
+            !current_by(false, 1, Some(2), None, heard(11), true, now),
+            "the leader's append is old"
+        );
+        assert!(
+            !current_by(false, 1, Some(2), None, None, true, now),
+            "no append from the leader"
+        );
+        assert!(
+            !current_by(false, 1, None, Some(0), heard(0), true, now),
+            "no leader known"
+        );
+        // A majority of 3 is 2 (this node counted); of 4, 3; of 5, 3.
+        assert!(majority_of(3, 2) && !majority_of(3, 1));
+        assert!(majority_of(4, 3) && !majority_of(4, 2));
+        assert!(majority_of(5, 3) && !majority_of(5, 2));
+        // Only an append this node takes from the leader it follows refreshes its contact: a
+        // success or a log conflict from that leader. Not an error, a higher term, or another node.
+        let ok = Ok(AppendEntriesResponse::Success);
+        let conflict = Ok(AppendEntriesResponse::Conflict);
+        assert!(accepts(&ok, Some(2), Some(2)));
+        assert!(accepts(&conflict, Some(2), Some(2)));
+        assert!(!accepts(&ok, Some(3), Some(2)), "from a node that is not the leader");
+        assert!(!accepts(&ok, None, Some(2)), "from no one named");
+        assert!(!accepts(&ok, Some(2), None), "no leader known");
+        let higher = Ok(AppendEntriesResponse::HigherVote(kith_store::openraft::Vote::new(9, 3)));
+        assert!(!accepts(&higher, Some(3), Some(3)));
+        let failed = Err(kith_store::openraft::error::RaftError::Fatal(
+            kith_store::openraft::error::Fatal::Stopped,
+        ));
+        assert!(!accepts(&failed, Some(2), Some(2)));
     }
 
     #[test]

@@ -43,6 +43,12 @@ const STAMP_CERTS: usize = 4;
 const STAMP_DEPTH: usize = 10;
 /// The most RFC 3161 timestamps a Rekor v2 bundle may carry: each is read and must verify.
 const STAMPS: usize = 4;
+/// The most hashes in an entry's inclusion proof (a log of 2^64 entries has 64 levels), and the
+/// most bytes of its checkpoint that are read.
+const PATH: usize = 64;
+const ENVELOPE: usize = 4 * 1024;
+/// A PEM Ed25519 public key's DER before its 32 bytes (RFC 8410's SubjectPublicKeyInfo).
+const ED25519: &[u8] = &[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
 
 /// Who an image may be signed by without a kept key: whom the authority certified, as whom
 /// the issuer signed them in, and the authority's certificates and the log's key that say so.
@@ -58,6 +64,37 @@ pub struct Identity {
     /// The log's key (its point), and its id: SHA-256 of its DER, in hex.
     log: Vec<u8>,
     log_id: String,
+    /// The transparency log a Rekor v2 entry's inclusion proof is checked in (none: its entry is
+    /// taken on its timestamp alone, as before).
+    tlog: Option<Tlog>,
+}
+
+/// A rule's `tlog`: the log's Ed25519 key, the origin its checkpoints are of, and the name a
+/// checkpoint's signature line is by.
+struct Tlog {
+    origin: String,
+    name: String,
+    key: [u8; 32],
+}
+
+/// A rule's `tlog` as its JSON gives it: a PEM Ed25519 public key, and the origin and name.
+fn tlog(given: &Value, subject: &str) -> Result<Tlog> {
+    let text = |key: &str| {
+        given[key]
+            .as_str()
+            .filter(|text| !text.is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control))
+            .map(String::from)
+    };
+    let point = given["key"]
+        .as_str()
+        .and_then(pem)
+        .and_then(|der| <[u8; 32]>::try_from(der.strip_prefix(ED25519)?).ok());
+    match (text("origin"), text("name"), point) {
+        (Some(origin), Some(name), Some(key)) => Ok(Tlog { origin, name, key }),
+        _ => err(format!(
+            "signedBy: the identity {subject}'s `tlog` names an Ed25519 `key`, an `origin` and a `name`"
+        )),
+    }
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -129,14 +166,31 @@ pub fn identity(said: &str) -> Result<Identity> {
         ));
     };
     let log_id = hex(&sha256(log.as_deref().unwrap_or_default()));
+    let tlog = match said.get("tlog") {
+        None | Some(Value::Null) => None,
+        Some(given) => Some(tlog(given, &subject)?),
+    };
     let all = [issuer.as_bytes(), subject.as_bytes(), log_id.as_bytes()].into_iter();
     // (The tsa's roots are in the hash only when given, after a mark: an identity without one has
     // the id it had before there was a field, and one with is not another's with the roots moved.)
     let marked = (!tsa.is_empty()).then_some(b"tsa".as_slice());
+    // (A `tlog` is hashed the same way, after a mark of its own: a rule without one keeps its id.)
+    let logged: Vec<&[u8]> = tlog
+        .iter()
+        .flat_map(|tlog| {
+            [
+                b"tlog".as_slice(),
+                tlog.origin.as_bytes(),
+                tlog.name.as_bytes(),
+                tlog.key.as_slice(),
+            ]
+        })
+        .collect();
     let all: Vec<u8> = all
         .chain(authority.iter().map(|der| der.as_ref()))
         .chain(marked)
         .chain(tsa.iter().map(|der| der.as_ref()))
+        .chain(logged)
         .flat_map(sha256)
         .collect();
     Ok(Identity {
@@ -147,6 +201,7 @@ pub fn identity(said: &str) -> Result<Identity> {
         authority,
         tsa,
         log_id,
+        tlog,
     })
 }
 
@@ -160,8 +215,42 @@ pub struct Promise {
     signature: Vec<u8>,
 }
 
+/// A Rekor v2 entry's inclusion proof (RFC 6962): the entry (its canonicalized body, the leaf),
+/// its index, the audit path, and the checkpoint (a signed note) that states the tree's root.
+struct Proof {
+    leaf: Vec<u8>,
+    index: u64,
+    hashes: Vec<[u8; 32]>,
+    envelope: String,
+}
+
+/// The inclusion proof of an entry as the bundle gives it: none if it is one kith does not read.
+fn inclusion(entry: &Value) -> Option<Proof> {
+    let proof = &entry["inclusionProof"];
+    // (Protobuf's JSON leaves out an empty path and a zero index.)
+    let given = proof["hashes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if given.len() > PATH {
+        return None;
+    }
+    let hashes = given
+        .iter()
+        .map(|hash| <[u8; 32]>::try_from(base64(hash)?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let envelope = proof["checkpoint"]["envelope"]
+        .as_str()
+        .filter(|text| text.len() <= ENVELOPE)?;
+    Some(Proof {
+        leaf: base64(&entry["canonicalizedBody"])?,
+        index: u64::try_from(number(&proof["logIndex"]).unwrap_or(0)).ok()?,
+        hashes,
+        envelope: envelope.to_string(),
+    })
+}
+
 /// What a signature of an image without a kept key is made of, wherever it was kept.
 pub struct Signed {
+    /// A Rekor v2 entry's inclusion proof, when the bundle has one kith reads.
+    proof: Option<Proof>,
     /// The certificate (DER) whose key signed.
     cert: Vec<u8>,
     signature: Vec<u8>,
@@ -273,6 +362,7 @@ pub fn bundle(bytes: &[u8]) -> std::result::Result<Signed, String> {
         }
     };
     Ok(Signed {
+        proof: entries.first().and_then(inclusion),
         cert,
         signed: pae(kind, &payload),
         signature,
@@ -312,6 +402,7 @@ pub fn tagged(
     };
     let signed = payload.to_vec();
     Ok(Signed {
+        proof: None,
         cert,
         signature,
         signed,
@@ -408,6 +499,10 @@ fn promised(signed: &Signed, promise: &Promise, who: &Identity) -> std::result::
 /// Why not, if not. What a bundle was found to be timed by a rule is not kept for the next.
 pub fn verify(signed: &mut Signed, digest: &str, who: &Identity) -> std::result::Result<(), String> {
     signed.stamped = None;
+    // A rule that names a log checks that a Rekor v2 entry (one with no promise) is in it.
+    if let Some(tlog) = who.tlog.as_ref().filter(|_| signed.promise.is_none()) {
+        logged(signed, tlog)?;
+    }
     if who.tsa.is_empty() {
         if signed.promise.is_none() && !signed.stamps.is_empty() {
             return Err(
@@ -423,6 +518,30 @@ pub fn verify(signed: &mut Signed, digest: &str, who: &Identity) -> std::result:
     }
     timestamp(signed, &who.tsa)?;
     check(signed, digest, who)
+}
+
+/// That a Rekor v2 entry is in the log a rule names: its inclusion proof reaches the root that a
+/// checkpoint states, the checkpoint is of the rule's origin and signed by the rule's key, and the
+/// entry the proof is of is this signature.
+fn logged(signed: &Signed, tlog: &Tlog) -> std::result::Result<(), String> {
+    let proof = signed
+        .proof
+        .as_ref()
+        .ok_or("the rule names a `tlog`, and its entry has no inclusion proof kith can read")?;
+    let origin = proof.envelope.split('\n').next().unwrap_or_default();
+    if origin != tlog.origin {
+        return Err(format!(
+            "its checkpoint is of origin {}, not the rule's {}",
+            shown(origin),
+            shown(&tlog.origin)
+        ));
+    }
+    let (size, root) = crate::tlog::checkpoint(&proof.envelope, &tlog.origin, &tlog.name, &tlog.key)
+        .ok_or("its checkpoint is not signed by the rule's log key")?;
+    if !crate::tlog::verify_inclusion(&proof.leaf, proof.index, size, &proof.hashes, &root) {
+        return Err("its inclusion proof does not reach the checkpoint's root".into());
+    }
+    entry(signed, &proof.leaf)
 }
 
 /// Checks each of a Rekor v2 bundle's RFC 3161 timestamps against the roots `tsa` of the
@@ -1973,6 +2092,112 @@ pub(crate) mod tests {
             Value::from((0..5).map(|_| entry(&early)).collect::<Vec<Value>>());
         let said = super::bundle(five.to_string().as_bytes()).err().unwrap();
         assert!(said.contains("not more than 4"), "{said}");
+    }
+
+    const TLOG_ORIGIN: &str = "rekor.example/v2";
+    const TLOG_NAME: &str = "rekor.example";
+
+    /// The rule `who` with a `tlog` field: the Ed25519 key of seed `seed` (the one
+    /// `tlog::tests::note` signs with), the origin and the name the log's checkpoint is signed as.
+    fn with_tlog(who: &str, seed: u8, origin: &str) -> String {
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let spki = [
+            &[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00][..],
+            pair.public_key().as_ref(),
+        ]
+        .concat();
+        let mut said: Value = serde_json::from_str(who).unwrap();
+        said["tlog"] = serde_json::json!({ "key": pem_of("PUBLIC KEY", &spki), "origin": origin, "name": TLOG_NAME });
+        said.to_string()
+    }
+
+    /// The leaf a Rekor v2 bundle's entry is: its canonicalized body.
+    fn leaf_of(bundle: &Value) -> Vec<u8> {
+        base64(&bundle["verificationMaterial"]["tlogEntries"][0]["canonicalizedBody"]).unwrap()
+    }
+
+    /// The audit path of `body` at `index` of a log of `size` entries, and the tree's root.
+    fn tree(body: &[u8], index: usize, size: usize) -> (Vec<[u8; 32]>, [u8; 32]) {
+        let mut leaves = crate::tlog::tests::leaves(size);
+        leaves[index] = body.to_vec();
+        (
+            crate::tlog::tests::path(index, &leaves),
+            crate::tlog::tests::root(&leaves),
+        )
+    }
+
+    /// Gives the entry of `bundle` an inclusion proof: its audit path in a log of `size` entries,
+    /// and a checkpoint of `origin` that states `root` (signed under seed `seed`).
+    fn checkpointed(bundle: &mut Value, (index, size): (usize, usize), origin: &str, root: [u8; 32], seed: u8) {
+        let (path, _) = tree(&leaf_of(bundle), index, size);
+        let text = format!("{origin}\n{size}\n{}\n", STANDARD.encode(root));
+        let (envelope, _) = crate::tlog::tests::note(seed, TLOG_NAME, &text);
+        bundle["verificationMaterial"]["tlogEntries"][0]["inclusionProof"] = serde_json::json!({
+            "logIndex": index.to_string(),
+            "treeSize": size.to_string(),
+            "rootHash": STANDARD.encode(root),
+            "hashes": path.iter().map(|hash| STANDARD.encode(hash)).collect::<Vec<_>>(),
+            "checkpoint": { "envelope": envelope },
+        });
+    }
+
+    /// A Rekor v2 bundle timed by the rule's TSA, its entry leaf 3 of a log of 8, and the rule.
+    fn logged(seed: u8, origin: &str) -> (Value, Identity, [u8; 32]) {
+        let (authority, tsa, log) = (Authority::new(), Authority::new(), Log::new());
+        let who = named(WHO, ISSUED, &authority, &log);
+        let made = Making::new(&authority, &log, DIGEST);
+        let (cert, key) = tsa.leaf(START, "tsa@example.test", ISSUED, ExtendedKeyUsagePurpose::TimeStamping);
+        let mut bundle = v2(&made, &cert, &key, None, 60, "");
+        let root = tree(&leaf_of(&bundle), 3, 8).1;
+        checkpointed(&mut bundle, (3, 8), origin, root, seed);
+        let rule = identity(&with_tlog(&with_tsa(&who, &[&tsa.root]), 1, TLOG_ORIGIN)).unwrap();
+        (bundle, rule, root)
+    }
+
+    /// Verifies `bundle` under `rule` (its timestamp is the rule's, so the log's word is the test).
+    fn verified(bundle: &Value, rule: &Identity) -> std::result::Result<(), String> {
+        let mut signed = super::bundle(bundle.to_string().as_bytes())?;
+        verify(&mut signed, DIGEST, rule)
+    }
+
+    #[test]
+    fn logged_v2_entry_in_the_rules_log_is_taken() {
+        let (bundle, rule, _) = logged(1, TLOG_ORIGIN);
+        assert_eq!(verified(&bundle, &rule), Ok(()));
+    }
+
+    #[test]
+    fn logged_v2_proof_that_does_not_reach_the_checkpoint_is_refused() {
+        let (mut bundle, rule, _) = logged(1, TLOG_ORIGIN);
+        let other_root = tree(b"another entry", 3, 8).1;
+        checkpointed(&mut bundle, (3, 8), TLOG_ORIGIN, other_root, 1);
+        let said = verified(&bundle, &rule).unwrap_err();
+        assert!(said.contains("does not reach"), "{said}");
+    }
+
+    #[test]
+    fn logged_v2_checkpoint_not_signed_by_the_rules_log_key_is_refused() {
+        let (bundle, rule, _) = logged(2, TLOG_ORIGIN);
+        let said = verified(&bundle, &rule).unwrap_err();
+        assert!(said.contains("not signed by the rule's log key"), "{said}");
+    }
+
+    #[test]
+    fn logged_v2_checkpoint_of_another_origin_is_refused() {
+        let (bundle, rule, _) = logged(1, "rekor.example/v1");
+        let said = verified(&bundle, &rule).unwrap_err();
+        assert!(said.contains("origin rekor.example/v1"), "{said}");
+    }
+
+    #[test]
+    fn logged_v2_entry_without_a_proof_is_refused_when_the_rule_names_a_log() {
+        let (mut bundle, rule, _) = logged(1, TLOG_ORIGIN);
+        bundle["verificationMaterial"]["tlogEntries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("inclusionProof");
+        let said = verified(&bundle, &rule).unwrap_err();
+        assert!(said.contains("inclusion proof"), "{said}");
     }
 
     /// A token the test builds reads back its signer, signed attributes, digest, imprint and time.

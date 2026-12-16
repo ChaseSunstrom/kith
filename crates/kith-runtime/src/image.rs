@@ -3628,8 +3628,9 @@ mod tests {
         assert_eq!(image.downloaded, 6);
         assert_eq!(registry.peak.load(Ordering::SeqCst), LAYERS_AT_ONCE, "layers at once");
         assert_eq!(*seen.lock().unwrap(), bodies, "unpacked out of order");
-        // Two rounds of 300 ms, not six: a sequential pull takes at least 1.8 s.
-        assert!(took < Duration::from_millis(1500), "took {took:?}");
+        // Two rounds of 300 ms, not six: a sequential pull takes at least 1.8 s. The bound sits just
+        // below that, so a loaded test node (1.503 s seen) does not fail a pull that ran in parallel.
+        assert!(took < Duration::from_millis(1750), "took {took:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
