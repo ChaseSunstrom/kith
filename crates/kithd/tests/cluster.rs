@@ -3739,33 +3739,23 @@ fn mesh_address_of_a_lan_joined_node() {
     assert!(line.is_some_and(|line| line.contains(", handshake ")), "{status}");
 }
 
-/// Two nodes with the mesh on, in a network namespace of their own (this test runs itself
-/// again inside one, where it may make interfaces): each learns the other's key from the
-/// store, they shake hands, and a node that stops takes its interface with it.
+/// Each node has its own network namespace. The mesh refuses loopback endpoints.
+/// Both peers must shake hands and remove only their own interface when stopping.
 #[test]
 fn nodes_mesh() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
+    if !in_rig("nodes_mesh") {
         return;
     }
-    if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
-        let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
-        if !unshare(&["true"]).is_ok_and(|status| status.success()) {
-            return eprintln!("skipped: no unprivileged user namespaces here (unshare -Urn)");
-        }
-        let me = std::env::current_exe().unwrap();
-        let again = "ip link set lo up && KITH_IN_NAMESPACE=1 exec \"$0\" --exact nodes_mesh --nocapture";
-        let status = unshare(&["sh", "-c", again, me.to_str().unwrap()]).unwrap();
-        assert!(status.success(), "the test failed inside its namespace");
-        return;
-    }
-    let ports = (free_port().to_string(), free_port().to_string());
-    let alpha = Node::start("mesh", "alpha", &["--mesh", &ports.0, "--mesh-interface", "kith-alpha"]);
+    let rig = Rig::new(&[("alpha", false), ("beta", false)]);
+    let alpha = rig.start(
+        "mesh",
+        "alpha",
+        None,
+        &["--mesh", "51820", "--mesh-interface", "kith-alpha"],
+    );
     wait_for("alpha to lead", || alpha.kith(&["get", "node"]).0 == 0);
-    let token = alpha.ok(&["node", "token"]);
-    let join = ["--join", &alpha.address(), "--token", token.trim()];
-    let mesh = ["--mesh", &ports.1, "--mesh-interface", "kith-beta"];
-    let mut beta = Node::start("mesh", "beta", &[join, mesh].concat());
+    let mesh = ["--mesh", "51820", "--mesh-interface", "kith-beta"];
+    let mut beta = rig.start("mesh", "beta", Some(&alpha), &mesh);
 
     let shook = |node: &Node, other: &str| {
         let status = node.ok(&["node", "status"]);
@@ -3789,18 +3779,18 @@ fn nodes_mesh() {
             .starts_with("fd")
     );
 
-    // A node that stops takes its interface away; the other's stays.
-    let there = |name: &str| {
+    // Stopping beta removes its own interface while alpha keeps running.
+    let there = |node: &str| {
         Command::new("ip")
-            .args(["link", "show", name])
+            .args(["-n", node, "link", "show", &format!("kith-{node}")])
             .output()
             .unwrap()
             .status
             .success()
     };
-    assert!(there("kith-beta") && there("kith-alpha"));
+    assert!(there("beta") && there("alpha"));
     beta.stop();
-    assert!(!there("kith-beta") && there("kith-alpha"));
+    assert!(!there("beta") && there("alpha"));
 }
 
 /// A node rotates its mesh key (`spec.mesh.rotate` on its Node, T-1017): it makes a new key
