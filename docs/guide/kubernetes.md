@@ -110,6 +110,14 @@ it.
 | Not carried over | named on stderr by path, by the table [the Kubernetes API](#kubectl-and-helm-as-they-are) answers by: a field kith has nothing for (`hostNetwork`, an unknown kind, an object that would not validate), such as `not translated: Deployment/web: spec.template.spec.hostNetwork not translated`, and one taken that changes nothing (an `affinity`, most of a `securityContext`). Status, `managedFields`, `uid`, `resourceVersion` and Helm's own labels are ignored, not reported |
 | Exit status | 0 everything translated, 1 something is in the report (the output is still printed), 2 the input could not be read |
 
+For an Ingress with rules and no TLS settings, the report reminds you that kith serves
+the host over HTTPS. Supply its certificate or configure ACME. A `nodeSelector` that
+uses a Kubernetes label such as `kubernetes.io/hostname` still requires that label.
+Kith nodes do not set those labels by default. If a pod template and its parent give
+a label different values, the pod’s value wins and the report names the label.
+
+Expand YAML anchors and aliases first, for example with `yq 'explode(.)' input.yaml`.
+
 ### From a docker-compose file
 
 `kith import compose docker-compose.yml --node n1 -n media` prints the stack as kith resources,

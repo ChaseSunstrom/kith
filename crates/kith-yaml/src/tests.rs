@@ -91,6 +91,18 @@ fn typed_errors_point_at_the_offending_node() {
 }
 
 #[test]
+fn anchors_say_to_expand_them_first() {
+    for source in ["a: &x 1\nb: *x\n", "key: &ref [one, two]\n"] {
+        let (line, _, why) = err(source);
+        assert_eq!(line, 1);
+        assert!(
+            why.contains("anchors") && why.contains("expand") && why.contains("first"),
+            "{why}"
+        );
+    }
+}
+
+#[test]
 fn strictness_errors() {
     let (l, c, m) = err("a: 1\nb: 2\na: 3\n");
     assert_eq!((l, c, m.as_str()), (3, 1, "duplicate key `a`"));

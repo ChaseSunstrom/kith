@@ -1268,6 +1268,18 @@ fn pod(cx: &mut Cx, mut tpl: Map, at: &str, claims: &Strings, has_priority: bool
         &[("Always", "always"), ("OnFailure", "onFailure"), ("Never", "never")],
     );
     let node_selector = cx.strings(&mut s, "nodeSelector", &sp);
+    if cx.import {
+        for key in node_selector.keys() {
+            if key.starts_with("kubernetes.io/") || key.contains(".kubernetes.io/") {
+                cx.hint(
+                    &join(&sp, "nodeSelector"),
+                    &format!(
+                        "needs {key}, which kith nodes do not carry by default. Add the label or change the selector."
+                    ),
+                );
+            }
+        }
+    }
     let priority_class = cx.text(&mut s, "priorityClassName", &sp);
     if !has_priority && priority_class.is_some() {
         cx.hint(
@@ -1289,6 +1301,16 @@ fn pod(cx: &mut Cx, mut tpl: Map, at: &str, claims: &Strings, has_priority: bool
         labels,
         node_selector,
         priority_class: priority_class.filter(|_| has_priority),
+    }
+}
+
+/// Services select by the pod template's labels. Keep those when the two disagree.
+fn merge_labels(cx: &mut Cx, at: &str, object: &mut Strings, pod: Strings) {
+    for (key, value) in pod {
+        if cx.import && object.get(&key).is_some_and(|old| *old != value) {
+            cx.hint(at, &format!("label {key} on the pod replaces the object's value"));
+        }
+        object.insert(key, value);
     }
 }
 
@@ -1413,7 +1435,7 @@ fn workload(cx: &mut Cx, root: &mut Map, mut meta: Metadata, kind: &str, out: Ou
     }
     let node = kind == "DaemonSet";
     let pod = pod(cx, tpl, "spec.template", &claims, !node);
-    meta.labels.extend(pod.labels);
+    merge_labels(cx, "spec.template.metadata.labels", &mut meta.labels, pod.labels);
     let spec_value = if node {
         let selector = nonempty(json!(pod.node_selector));
         obj([("selector", selector), ("template", Some(pod.template))])
@@ -1490,7 +1512,7 @@ fn bare_pod(cx: &mut Cx, root: &mut Map, mut meta: Metadata, out: Out) {
             return;
         };
         let (spec, labels) = job_spec(cx, job, "spec");
-        meta.labels.extend(labels);
+        merge_labels(cx, "metadata.labels", &mut meta.labels, labels);
         out.push(make("Job", meta, spec));
     }
     // (Said as the Pod's, not as the template's of what it is held as.)
@@ -1539,7 +1561,12 @@ fn cron_job(cx: &mut Cx, root: &mut Map, mut meta: Metadata, out: Out) {
     if let Err(e) = kith_api::cron::Schedule::parse(&schedule) {
         cx.note("spec.schedule", &format!("is no schedule: {e}"));
     }
-    meta.labels.extend(labels);
+    merge_labels(
+        cx,
+        "spec.jobTemplate.spec.template.metadata.labels",
+        &mut meta.labels,
+        labels,
+    );
     let spec = obj([
         ("schedule", Some(json!(schedule))),
         ("timezone", some(timezone)),
@@ -1715,7 +1742,20 @@ fn ingress(cx: &mut Cx, meta: Metadata, root: &mut Map, out: Out) {
     }
     let namespace = meta.namespace.as_deref().unwrap_or("default");
     let mut spec = cx.map(root, "spec", "");
-    for (i, mut tls) in cx.maps(&mut spec, "tls", "spec").into_iter().enumerate() {
+    let tls = cx.maps(&mut spec, "tls", "spec");
+    if cx.import
+        && tls.is_empty()
+        && spec
+            .get("rules")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty())
+    {
+        cx.hint(
+            "spec.tls",
+            "is empty or absent. Kith serves the host over HTTPS. Supply a certificate or configure ACME.",
+        );
+    }
+    for (i, mut tls) in tls.into_iter().enumerate() {
         // The hosts come from the rules; `secretName` is what is left to report.
         tls.remove("hosts");
         cx.rest(tls, &format!("spec.tls[{i}]"));
@@ -1968,7 +2008,7 @@ pub fn take(objects: Vec<Value>, import: bool) -> Taken {
                 let spec = cx.map(&mut root, "spec", "");
                 let (spec, labels) = job_spec(&mut cx, spec, "spec");
                 let mut meta = meta;
-                meta.labels.extend(labels);
+                merge_labels(&mut cx, "spec.template.metadata.labels", &mut meta.labels, labels);
                 made.push(make("Job", meta, spec));
             }
             _ => cron_job(&mut cx, &mut root, meta, &mut made),
@@ -2233,11 +2273,14 @@ spec:
     #[test]
     fn import_the_ten_kinds_translate_and_validate() {
         let (all, report) = run(TEN);
-        // A headless Service is carried (its name answers the ready replicas); serviceName is
-        // the one thing left out: kith names each replica under every Service selecting it.
+        // A headless Service is carried. Kith names each replica under every Service
+        // selecting it. The Ingress needs a certificate even without a tls section.
         assert_eq!(
             report,
-            ["StatefulSet/db: spec.serviceName is taken and changes nothing: kith has no use for it"]
+            [
+                "StatefulSet/db: spec.serviceName is taken and changes nothing: kith has no use for it",
+                "Ingress/web: spec.tls is empty or absent. Kith serves the host over HTTPS. Supply a certificate or configure ACME.",
+            ]
         );
         let kinds: Vec<_> = all.iter().map(|r| r.kind.as_str()).collect();
         for kind in [
@@ -2796,6 +2839,71 @@ spec:
         }
         let containers = &find(&all, "Workload", "tiny").spec["template"]["containers"];
         assert_eq!(containers[0]["resources"], json!({ "storage": "65536" }));
+    }
+
+    #[test]
+    fn ingress_without_tls_says_kith_serves_https() {
+        let mut route = json!({"kind":"Ingress", "metadata":{"name":"site"},
+            "spec":{"rules":[{"host":"example.org","http":{"paths":[{"path":"/","pathType":"Prefix",
+            "backend":{"service":{"name":"web","port":{"number":80}}}}]}}]}});
+        let check = |item: &Value, import| {
+            let service = json!({"kind":"Service","metadata":{"name":"web"},
+                "spec":{"selector":{"app":"web"},"ports":[{"port":80}]}});
+            let got = take(vec![service, item.clone()], import);
+            assert!(got.refused.is_empty(), "{:?}", got.refused);
+            got.hints
+                .iter()
+                .any(|line| line.contains("spec.tls") && line.contains("HTTPS"))
+        };
+        assert!(check(&route, true));
+        assert!(!check(&route, false));
+        route["spec"]["tls"] = json!([]);
+        assert!(check(&route, true));
+        route["spec"]["tls"] = json!([{"hosts":["example.org"]}]);
+        assert!(!check(&route, true));
+        route["spec"] = json!({});
+        assert!(!check(&route, true));
+    }
+
+    #[test]
+    fn node_selector_kubernetes_io_key_is_noted() {
+        let pod = json!({"kind":"Pod","metadata":{"name":"web"},
+            "spec":{"containers":[{"name":"web","image":"web"}],"nodeSelector":{
+                "kubernetes.io/hostname":"worker","topology.kubernetes.io/zone":"east","example.org/region":"west"}}});
+        let taken = take(vec![pod.clone()], true);
+        assert!(taken.refused.is_empty(), "{:?}", taken.refused);
+        for key in ["kubernetes.io/hostname", "topology.kubernetes.io/zone"] {
+            assert!(
+                taken
+                    .hints
+                    .iter()
+                    .any(|s| s.contains("spec.nodeSelector") && s.contains(key))
+            );
+        }
+        assert!(!taken.hints.iter().any(|s| s.contains("example.org/region")));
+        let api = take(vec![pod], false);
+        assert!(!api.hints.iter().any(|s| s.contains("nodeSelector")));
+        assert_eq!(api.resources, taken.resources);
+    }
+
+    #[test]
+    fn labels_pod_label_overriding_object_label_is_noted() {
+        let pod = json!({"metadata":{"labels":{"app":"site","same":"x"}},"spec":{"containers":[{"name":"web","image":"web"}]}});
+        for kind in ["Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"] {
+            let spec = if kind == "CronJob" {
+                json!({"schedule":"0 1 * * *","jobTemplate":{"spec":{"template":pod}}})
+            } else {
+                json!({"template":pod})
+            };
+            let object = json!({"kind":kind,"metadata":{"name":"site","labels":{"app":"web","same":"x"}},"spec":spec});
+            let got = take(vec![object.clone()], true);
+            assert!(got.refused.is_empty(), "{kind}: {:?}", got.refused);
+            assert_eq!(got.resources[0].metadata.labels["app"], "site");
+            let hints: Vec<_> = got.hints.iter().filter(|s| s.contains("replaces")).collect();
+            assert_eq!(hints.len(), 1, "{kind}: {:?}", got.hints);
+            assert!(hints[0].contains("metadata.labels") && hints[0].contains("app"));
+            assert!(!take(vec![object], false).hints.iter().any(|s| s.contains("replaces")));
+        }
     }
 
     #[test]

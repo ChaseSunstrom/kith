@@ -100,9 +100,15 @@ fn pos(line: usize, col0: usize) -> Pos {
     Pos { line, col: col0 + 1 }
 }
 
+const ALIAS_ERROR: &str =
+    "aliases (*name) are not supported in kith YAML. You can expand them first with yq 'explode(.)'";
+
 fn plain_only(at: Pos, anchor: usize, tag: &Option<Cow<'_, Tag>>) -> Result<(), Error> {
     if anchor != 0 {
-        return Err(Error::at(at, "anchors (&name) are not supported in kith YAML"));
+        return Err(Error::at(
+            at,
+            "anchors (&name) are not supported in kith YAML. You can expand them first with yq 'explode(.)'",
+        ));
     }
     if let Some(tag) = tag {
         return Err(Error::at(
@@ -119,7 +125,9 @@ fn build<'a>(events: &mut Events<'a>, ev: Event<'a>, span: Span, depth: usize) -
         return Err(Error::at(at, format!("nested more than {MAX_DEPTH} levels deep")));
     }
     let value = match ev {
-        Event::Alias(_) => return Err(Error::at(at, "aliases (*name) are not supported in kith YAML")),
+        Event::Alias(_) => {
+            return Err(Error::at(at, ALIAS_ERROR));
+        }
         Event::Scalar(text, style, anchor, tag) => {
             plain_only(at, anchor, &tag)?;
             Value::Scalar {
@@ -151,7 +159,9 @@ fn build<'a>(events: &mut Events<'a>, ev: Event<'a>, span: Span, depth: usize) -
                         plain_only(key_at, anchor, &tag)?;
                         text.into_owned()
                     }
-                    Event::Alias(_) => return Err(Error::at(key_at, "aliases (*name) are not supported in kith YAML")),
+                    Event::Alias(_) => {
+                        return Err(Error::at(key_at, ALIAS_ERROR));
+                    }
                     _ => return Err(Error::at(key_at, "mapping keys must be scalars")),
                 };
                 if !seen.insert(name.clone()) {
