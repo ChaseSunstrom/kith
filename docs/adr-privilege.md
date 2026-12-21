@@ -382,7 +382,17 @@ a boundary here, and only a root kithd's clone closes it); a container's scratch
 files, identity, seat and pod files. A restore or replica replacement holds the destination's
 parent open without following links, checks the volume against the root part's descriptor,
 and creates and renames siblings relative to that parent (`backups.rs`, `replicas.rs`).
-An NFS export (`share.rs`) still names the directory by path. A node's own `hostPaths` directory refuses a link at its last
+For each NFS volume export or file handle reply, `share.rs` reopens the path without following
+links and checks its device and inode against the original descriptor. The kernel still looks
+up that path after the reply, so a swap in between remains possible. It can cache an answer
+for two minutes.
+
+Giving a volume to a workload skips multiply linked files. Backups read regular files even
+when they have other names. Keep `fs.protected_hardlinks=1` on the host to restrict who can
+create links to another user's files. It does not prevent reading an existing link or separate
+files owned by the same user.
+
+A node's own `hostPaths` directory refuses a link at its last
 component (`O_NOFOLLOW`, `O_DIRECTORY`), but an ancestor link is followed as before. The by-path
 steps of this list are not closed by this.
 

@@ -67,7 +67,7 @@ pub struct Table {
     /// `<state>/volumes`: what a client sees as `/`.
     pub root: PathBuf,
     /// The served volumes' directories, as the kernel names them (no links, no `..`).
-    pub served: BTreeSet<PathBuf>,
+    served: Vec<Export>,
     /// The mesh addresses of the cluster's nodes.
     pub clients: BTreeSet<Ipv6Addr>,
     /// The Shares (`NAMESPACE/NAME`) of volumes on this node that name NFS clients.
@@ -80,12 +80,45 @@ pub struct Table {
 /// A Share's volume as this node serves it to machines that are not nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lan {
-    pub dir: PathBuf,
+    dir: Export,
     /// IPv4 networks and their prefix lengths.
     pub clients: Vec<(Ipv4Addr, u32)>,
     pub read_only: bool,
     /// Who every client is on the volume's files, whoever it says it is.
     pub owner: (u32, u32),
+}
+
+/// The name nfsd needs and the identity of the directory the root part actually opened.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Export {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Export {
+    fn held(dir: crate::volumes::VolumeDir) -> Result<Self, String> {
+        let (fd, path) = dir.into_parts();
+        let stat = nix::sys::stat::fstat(fd.as_raw_fd()).map_err(|e| e.to_string())?;
+        Ok(Self {
+            path,
+            identity: (stat.st_dev, stat.st_ino),
+        })
+    }
+
+    /// A kernel cache reply can only name a path. Check every component immediately
+    /// before answering, even if a link would resolve to the original directory.
+    fn current(&self) -> bool {
+        use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+        let how = OpenHow::new()
+            .flags(OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_PATH)
+            .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS);
+        let Ok(fd) = openat2(nix::libc::AT_FDCWD, &self.path, how) else {
+            return false;
+        };
+        let stat = nix::sys::stat::fstat(fd);
+        let _ = nix::unistd::close(fd);
+        stat.is_ok_and(|s| self.identity == (s.st_dev, s.st_ino))
+    }
 }
 
 impl Lan {
@@ -144,19 +177,19 @@ impl Table {
 
     /// What `client` is served: every shared volume if it is the cluster's nodes, the volumes
     /// of the Shares it is named for if it is `share:…`, nothing otherwise.
-    fn dirs(&self, client: &str) -> Vec<&Path> {
+    fn dirs<'a>(&'a self, client: &'a str) -> impl Iterator<Item = &'a Export> {
         let shares = client.strip_prefix(LAN).into_iter().flat_map(|names| names.split(','));
-        let shares = shares.filter_map(|name| Some(self.shares.get(name)?.dir.as_path()));
-        let nodes = self.served.iter().map(PathBuf::as_path);
-        nodes.filter(|_| client == CLIENT).chain(shares).collect()
+        let shares = shares.filter_map(|name| Some(&self.shares.get(name)?.dir));
+        let nodes = if client == CLIENT { &self.served[..] } else { &[] };
+        nodes.iter().chain(shares)
     }
 
     /// The directories strictly between the root and a volume served to `client`: shown, and
     /// nothing in them.
-    fn on_the_way(&self, client: &str) -> BTreeSet<&Path> {
+    fn on_the_way<'a>(&'a self, client: &'a str) -> BTreeSet<&'a Path> {
         let mut found = BTreeSet::new();
         for dir in self.dirs(client) {
-            let above = dir.ancestors().skip(1);
+            let above = dir.path.ancestors().skip(1);
             found.extend(above.take_while(|up| *up != self.root && up.starts_with(&self.root)));
         }
         found
@@ -203,22 +236,26 @@ impl Table {
         let any = if client.starts_with(LAN) { ANYPORT } else { 0 };
         let way = READONLY | ROOTSQUASH | NOSUBTREECHECK | V4ROOT | any;
         let id = || format!("uuid \\x{}", crate::pki::hex(&self.id(&path)));
-        let dirs = self.dirs(client);
+
         // A Share's volume: every client is the Share's one user, and (the kernel checking
         // that a file handle names something under the volume) reaches nothing beside it.
         let shares = client.strip_prefix(LAN).into_iter().flat_map(|names| names.split(','));
         let lan = shares
             .filter_map(|name| self.shares.get(name))
-            .find(|lan| lan.dir == path);
-        let served = if dirs.is_empty() {
+            .find(|lan| lan.dir.path == path);
+        let served = if self.dirs(client).next().is_none() {
             String::new()
         } else if path == self.root {
             format!(" {} 65534 65534 0", way | FSID)
-        } else if let Some(lan) = lan {
-            let flags = ALLSQUASH | ANYPORT | if lan.read_only { READONLY } else { 0 };
-            format!(" {flags} {} {} 0 {}", lan.owner.0, lan.owner.1, id())
-        } else if dirs.contains(&path.as_path()) {
-            format!(" {NOSUBTREECHECK} 65534 65534 0 {}", id())
+        } else if let Some(dir) = self.dirs(client).find(|dir| dir.path == path) {
+            if !dir.current() {
+                String::new()
+            } else if let Some(lan) = lan {
+                let flags = ALLSQUASH | ANYPORT | if lan.read_only { READONLY } else { 0 };
+                format!(" {flags} {} {} 0 {}", lan.owner.0, lan.owner.1, id())
+            } else {
+                format!(" {NOSUBTREECHECK} 65534 65534 0 {}", id())
+            }
         } else if self.on_the_way(client).contains(path.as_path()) {
             format!(" {way} 65534 65534 0 {}", id())
         } else {
@@ -235,11 +272,13 @@ impl Table {
         let bytes = unhex(key)?;
         let known = || {
             let id = bytes.get(bytes.len().checked_sub(16)?..)?;
-            let all = self.dirs(client).into_iter().chain(self.on_the_way(client));
-            all.into_iter().find(|path| self.id(path) == id)
+            if let Some(dir) = self.dirs(client).find(|dir| self.id(&dir.path) == id) {
+                return dir.current().then_some(dir.path.as_path());
+            }
+            self.on_the_way(client).into_iter().find(|path| self.id(path) == id)
         };
         let path = match kind {
-            _ if self.dirs(client).is_empty() => None,
+            _ if self.dirs(client).next().is_none() => None,
             "1" if bytes == [0; 4] => Some(self.root.as_path()),
             "6" | "7" => known(),
             _ => None,
@@ -515,7 +554,7 @@ fn lans(store: &Store, me: &str) -> Vec<(String, Dir, Lan)> {
         let dir = dir.filter(|dir| !found.iter().any(|(_, given, _)| given == dir));
         if let Some(dir) = dir {
             let lan = Lan {
-                dir: PathBuf::new(),
+                dir: Export::default(),
                 clients,
                 read_only: spec.read_only == Some(true),
                 owner: (spec.uid.unwrap_or(NOBODY), spec.gid.unwrap_or(NOBODY)),
@@ -579,7 +618,7 @@ pub fn writes(store: &Store) -> Vec<(String, Option<Value>)> {
 }
 
 /// Answer the kernel's questions from `table`, for as long as this process lives.
-fn answer(table: Arc<Mutex<Table>>) -> Result<(), String> {
+fn answer(table: Arc<Mutex<Arc<Table>>>) -> Result<(), String> {
     type Answer = fn(&Table, &str, u64) -> Option<String>;
     let channels: [(&str, Answer); 3] = [
         ("auth.unix.ip", Table::who),
@@ -677,7 +716,7 @@ async fn report(shared: &Arc<crate::Shared>, me: &str, names: &[String], told: &
 pub async fn run(shared: Arc<crate::Shared>, state: PathBuf, mut stopping: tokio::sync::watch::Receiver<bool>) {
     let Some(cluster) = &shared.cluster else { return };
     let (me, prefix) = (cluster.me.name.as_str(), crate::mesh::prefix(&cluster.me.ca));
-    let table = Arc::new(Mutex::new(Table::default()));
+    let table = Arc::new(Mutex::new(Arc::new(Table::default())));
     let (mut answering, mut said) = (false, String::new());
     // Whether the kernel's server was handed a socket for every IPv4 address (once is enough:
     // it keeps it), and what this node last told its Node it serves.
@@ -713,35 +752,29 @@ pub async fn run(shared: Arc<crate::Shared>, state: PathBuf, mut stopping: tokio
             let root = state.canonicalize().map_err(|e| e.to_string())?.join("volumes");
             std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
             // (One volume whose directory cannot be made does not take the others with it.)
-            let (mut served, mut not) = (BTreeSet::new(), String::new());
+            let (mut served, mut not) = (Vec::with_capacity(dirs.len()), String::new());
             for dir in &dirs {
-                match crate::volumes::host_dir(&state, dir) {
-                    Ok(made) => drop(served.insert(made.real().to_path_buf())),
+                match crate::volumes::host_dir(&state, dir).and_then(Export::held) {
+                    Ok(made) => served.push(made),
                     Err(e) => not.push_str(&format!("; {}/{} is not served: {e}", dir.namespace, dir.name)),
                 }
             }
             let mut given = BTreeMap::new();
             for (name, dir, lan) in shares.clone() {
-                match crate::volumes::host_dir(&state, &dir) {
-                    Ok(made) => drop(given.insert(
-                        name,
-                        Lan {
-                            dir: made.real().to_path_buf(),
-                            ..lan
-                        },
-                    )),
+                match crate::volumes::host_dir(&state, &dir).and_then(Export::held) {
+                    Ok(dir) => drop(given.insert(name, Lan { dir, ..lan })),
                     Err(e) => not.push_str(&format!("; the Share {name} is not served: {e}")),
                 }
             }
-            let (count, shares, given) = (served.len(), given.clone(), given.len());
+            let (count, given, shares) = (served.len(), given.len(), given);
             let names: Vec<String> = shares.keys().cloned().collect();
-            *table.lock().expect("nothing panics holding the table") = Table {
+            *table.lock().expect("nothing panics holding the table") = Arc::new(Table {
                 root,
                 served,
                 clients,
                 shares,
                 nodes: nodes.clone(),
-            };
+            });
             let up = running()?;
             // (Listening for the questions before there is anybody to ask them.)
             if !answering {
@@ -810,13 +843,8 @@ mod tests {
 
     fn table() -> Table {
         Table {
-            root: "/var/lib/kith/volumes".into(),
-            served: [
-                "/var/lib/kith/volumes/default/media/films",
-                "/var/lib/kith/volumes/shop/my data/x",
-            ]
-            .map(PathBuf::from)
-            .into(),
+            root: PathBuf::new(),
+            served: Vec::new(),
             clients: ["fd00:1::1", "fd00:1::2"].map(|a| a.parse().unwrap()).into(),
             shares: BTreeMap::new(),
             nodes: BTreeSet::new(),
@@ -826,7 +854,7 @@ mod tests {
     /// The table with one Share on it: the films, to one LAN and one more machine, as uid 1000.
     fn given(read_only: bool) -> Table {
         let lan = Lan {
-            dir: "/var/lib/kith/volumes/default/media/films".into(),
+            dir: Export::default(),
             clients: vec![("192.168.1.0".parse().unwrap(), 24), ("10.0.2.2".parse().unwrap(), 32)],
             read_only,
             owner: (1000, 100),
@@ -835,6 +863,63 @@ mod tests {
             shares: [("default/films".to_string(), lan)].into(),
             ..table()
         }
+    }
+
+    fn local_exports(root: &Path, read_only: bool) -> Table {
+        let mut table = given(read_only);
+        table.root = root.to_path_buf();
+        for path in [root.join("default/media/films"), root.join("shop/my data/x")] {
+            std::fs::create_dir_all(&path).unwrap();
+            let fd = std::fs::File::open(&path).unwrap().into();
+            table
+                .served
+                .push(Export::held(crate::volumes::VolumeDir::from_parts(fd, path)).unwrap());
+        }
+        table.shares.get_mut("default/films").unwrap().dir = table.served[0].clone();
+        table
+    }
+
+    fn check_export(table: &Table, served: bool) {
+        let path = table.root.join("default/media/films");
+        for client in [CLIENT, "share:default/films"] {
+            let asked = format!("{client} {}", quote(path.to_str().unwrap()));
+            let reply = table.export(&asked, 99).unwrap();
+            assert_eq!(reply != format!("{asked} 99"), served, "{reply}");
+            let asked = format!("{client} 6 \\x{}", crate::pki::hex(&table.id(&path)));
+            let reply = table.handle(&asked, 99).unwrap();
+            assert_eq!(reply != format!("{asked} 99"), served, "{reply}");
+        }
+    }
+
+    #[test]
+    fn export_answers_for_the_same_directory() {
+        let root = crate::scratch::Scratch::new("kith-share-same");
+        let table = local_exports(&root, false);
+        std::fs::write(root.join("default/media/films/new"), "movie").unwrap();
+        check_export(&table, true);
+    }
+
+    #[test]
+    fn export_refuses_a_path_swapped_for_a_link() {
+        let root = crate::scratch::Scratch::new("kith-share-link");
+        let table = local_exports(&root, false);
+        // Even an ancestor link pointing to the original inode is no longer the checked path.
+        let parent = root.join("default/media");
+        let moved = root.join("moved");
+        std::fs::rename(&parent, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &parent).unwrap();
+        check_export(&table, false);
+    }
+
+    #[test]
+    fn export_refuses_a_replaced_directory() {
+        let root = crate::scratch::Scratch::new("kith-share-replaced");
+        let table = local_exports(&root, false);
+        let path = root.join("default/media/films");
+        std::fs::rename(&path, root.join("old")).unwrap();
+        check_export(&table, false);
+        std::fs::create_dir(&path).unwrap();
+        check_export(&table, false);
     }
 
     /// A machine a Share names is the client of that Share, whichever way the kernel writes
@@ -882,22 +967,21 @@ mod tests {
     /// and not as a Share that does not name it or is gone.
     #[test]
     fn a_shares_client_gets_its_volume_as_the_shares_user_and_nothing_else() {
-        let (table, client) = (given(false), "share:default/films");
+        let root = crate::scratch::Scratch::new("kith-share-lan");
+        let (table, client) = (local_exports(&root, false), "share:default/films");
+        let base = root.to_str().unwrap();
         let export = |table: &Table, client: &str, path: &str| {
             let said = table.export(&format!("{client} {path}"), 99).unwrap();
             said.strip_prefix(&format!("{client} {path} 99")).unwrap().to_string()
         };
-        let films = "/var/lib/kith/volumes/default/media/films";
+        let films = &format!("{base}/default/media/films");
         assert!(export(&table, client, films).starts_with(" 10 1000 100 0 uuid \\x"));
-        assert!(export(&given(true), client, films).starts_with(" 11 1000 100 0 uuid \\x"));
-        assert_eq!(
-            export(&table, client, "/var/lib/kith/volumes"),
-            format!(" {} 65534 65534 0", 0x12407)
-        );
-        assert!(export(&table, client, "/var/lib/kith/volumes/default/media").starts_with(&format!(" {} ", 0x10407)));
+        assert!(export(&local_exports(&root, true), client, films).starts_with(" 11 1000 100 0 uuid \\x"));
+        assert_eq!(export(&table, client, base), format!(" {} 65534 65534 0", 0x12407));
+        assert!(export(&table, client, &format!("{base}/default/media")).starts_with(&format!(" {} ", 0x10407)));
         for not in [
-            "/var/lib/kith/volumes/shop",
-            "/var/lib/kith/volumes/shop/my\\040data/x",
+            &format!("{base}/shop"),
+            &format!("{base}/shop/my\\040data/x"),
             "/var/lib/kith",
             "/",
         ] {
@@ -905,12 +989,12 @@ mod tests {
         }
         for nobody in ["share:default/other", "share:", "lan", ""] {
             assert_eq!(export(&table, nobody, films), "", "{nobody}");
-            assert_eq!(export(&table, nobody, "/var/lib/kith/volumes"), "", "{nobody}");
+            assert_eq!(export(&table, nobody, base), "", "{nobody}");
         }
         // The nodes get it as they did: theirs is the volume being `shared`, not the Share.
         assert!(export(&table, CLIENT, films).starts_with(&format!(" {NOSUBTREECHECK} 65534 65534 0 uuid")));
         // A file handle of the nodes' other volume names nothing to a Share's client.
-        let id = crate::pki::hex(&table.id(Path::new("/var/lib/kith/volumes/shop/my data/x")));
+        let id = crate::pki::hex(&table.id(&root.join("shop/my data/x")));
         let asked = format!("{client} 6 \\x{id}");
         assert_eq!(table.handle(&asked, 99).unwrap(), format!("{asked} 99"));
         let id = crate::pki::hex(&table.id(Path::new(films)));
@@ -1172,33 +1256,32 @@ spec: {volume: media, users: [ada]}
     /// nothing else under the root, nothing outside it and no other client gets anything.
     #[test]
     fn only_shared_volumes_directories_are_exported() {
-        let table = table();
+        let root = crate::scratch::Scratch::new("kith-share-exports");
+        let table = local_exports(&root, false);
+        let base = root.to_str().unwrap();
         let export = |path: &str| table.export(&format!("kith {path}"), 7).unwrap();
         let id = |path: &str| crate::pki::hex(&table.id(Path::new(path)));
-        assert_eq!(
-            export("/var/lib/kith/volumes"),
-            "kith /var/lib/kith/volumes 7 74757 65534 65534 0"
-        );
-        let way = "/var/lib/kith/volumes/default/media";
+        assert_eq!(export(base), format!("kith {base} 7 74757 65534 65534 0"));
+        let way = &format!("{base}/default/media");
         assert_eq!(
             export(way),
             format!("kith {way} 7 66565 65534 65534 0 uuid \\x{}", id(way))
         );
-        let films = "/var/lib/kith/volumes/default/media/films";
+        let films = &format!("{base}/default/media/films");
         assert_eq!(
             export(films),
             format!("kith {films} 7 1024 65534 65534 0 uuid \\x{}", id(films))
         );
         // A path with a space comes, and goes back, with the space written `\040`.
-        let spaced = "/var/lib/kith/volumes/shop/my\\040data/x";
+        let spaced = &format!("{base}/shop/my\\040data/x");
         let answer = export(spaced);
         assert!(answer.starts_with(&format!("kith {spaced} 7 1024 ")), "{answer}");
         for not in [
-            "/var/lib/kith/volumes/default/private",
-            "/var/lib/kith/volumes/default/media/films/inside",
+            &format!("{base}/default/private"),
+            &format!("{base}/default/media/films/inside"),
             "/var/lib/kith",
             "/",
-            "/var/lib/kith/volumes/../store",
+            &format!("{base}/../store"),
         ] {
             assert_eq!(export(not), format!("kith {not} 7"), "{not}");
         }
@@ -1213,17 +1296,19 @@ spec: {volume: media, users: [ada]}
     /// A file handle's key leads back to the directory it was made for, and to nothing else.
     #[test]
     fn a_shared_volumes_file_handle_names_its_directory() {
-        let table = table();
+        let root = crate::scratch::Scratch::new("kith-share-handle");
+        let table = local_exports(&root, false);
+        let base = root.to_str().unwrap();
         let handle = |kind: &str, key: &str| table.handle(&format!("kith {kind} \\x{key}"), 7).unwrap();
-        assert_eq!(handle("1", "00000000"), "kith 1 \\x00000000 7 /var/lib/kith/volumes");
-        let films = Path::new("/var/lib/kith/volumes/default/media/films");
+        assert_eq!(handle("1", "00000000"), format!("kith 1 \\x00000000 7 {base}"));
+        let films = &root.join("default/media/films");
         let id = crate::pki::hex(&table.id(films));
         // (Type 7 has the directory's inode number before the 16 bytes; type 6 has them alone.)
         let key = format!("0102030405060708{id}");
         assert_eq!(handle("7", &key), format!("kith 7 \\x{key} 7 {}", films.display()));
         assert_eq!(handle("6", &id), format!("kith 6 \\x{id} 7 {}", films.display()));
-        let spaced = crate::pki::hex(&table.id(Path::new("/var/lib/kith/volumes/shop/my data/x")));
-        assert!(handle("6", &spaced).ends_with(" 7 /var/lib/kith/volumes/shop/my\\040data/x"));
+        let spaced = crate::pki::hex(&table.id(&root.join("shop/my data/x")));
+        assert!(handle("6", &spaced).ends_with(&format!(" 7 {base}/shop/my\\040data/x")));
         let unknown = "ff".repeat(16);
         assert_eq!(handle("6", &unknown), format!("kith 6 \\x{unknown} 7"));
         assert_eq!(handle("1", "01000000"), "kith 1 \\x01000000 7");
