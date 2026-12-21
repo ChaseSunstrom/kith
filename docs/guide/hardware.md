@@ -362,9 +362,13 @@ spec:
 - **A disk in a replicated Volume.** `disks: [{ volume: home, file: disk.img, size: 40Gi }]`
   names a [Volume](storage.md) instead of a `path` (one of the two, not both; `file` is
   `disk.img` unless said, one name in the Volume's directory). The machine runs where the
-  Volume is, as a container that mounts it does, and kithd makes the image there once, sparse and
-  `size` big, if the file is missing; it never resizes or overwrites one that exists. A node
-  without the Volume is not given the machine: it says why in the unit's note. When the Volume
+  Volume is, as a container that mounts it does. If the file is missing, kithd creates a sparse
+  image of the requested size. It never resizes or overwrites an existing image. A sync copies
+  the whole image, including sparse regions, up to the Volume's size limit. If a disk requests
+  more than this limit, the scheduler leaves the workload unplaced and reports both sizes in
+  its status. This also applies to existing workloads after an upgrade. Raise the Volume's
+  `size` to fit the requested disk before upgrading. A Volume without a `size` has no such
+  limit. A node without the Volume cannot run the machine. When the Volume
   is handed over to another replica, the machine follows it and starts from the same image. Keep
   one replica of the machine. The hypervisor opens kithd's own hard link to the image (in
   `<state>/vm-images`, which no container mounts, made at every start), so a container that

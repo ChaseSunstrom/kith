@@ -469,7 +469,12 @@ pub fn wipe(state: &Path, dir: &Dir) -> Result<(), String> {
     }
 }
 
-/// The names of the volumes a workload's containers mount.
+fn vm_disks(owner: &Resource) -> impl Iterator<Item = &Value> {
+    let vms = owner.spec["template"]["vms"].as_array().into_iter().flatten();
+    vms.filter_map(|vm| vm["disks"].as_array()).flatten()
+}
+
+/// The names of the volumes a workload mounts or uses for VM disks.
 /// (Those a mount that is `perReplica` names are the second: the claims' common name.)
 fn mount_names(owner: &Resource) -> (BTreeSet<String>, BTreeSet<String>) {
     let containers = owner.spec["template"]["containers"].as_array().into_iter().flatten();
@@ -480,9 +485,7 @@ fn mount_names(owner: &Resource) -> (BTreeSet<String>, BTreeSet<String>) {
         .filter_map(|mount| Some((mount["volume"].as_str()?.to_string(), mount["perReplica"] == true)))
         .collect();
     // A VM's disk that is a Volume's file is held like a mount: the machine runs where the Volume is.
-    let vms = owner.spec["template"]["vms"].as_array().into_iter().flatten();
-    let disks = vms.filter_map(|vm| vm["disks"].as_array()).flatten();
-    named.extend(disks.filter_map(|disk| Some((disk["volume"].as_str()?.to_string(), false))));
+    named.extend(vm_disks(owner).filter_map(|disk| Some((disk["volume"].as_str()?.to_string(), false))));
     let (each, plain): (Vec<_>, Vec<_>) = named.into_iter().partition(|(_, each)| *each);
     let names = |list: Vec<(String, bool)>| list.into_iter().map(|(name, _)| name).collect();
     (names(plain), names(each))
@@ -515,6 +518,7 @@ fn volume_of<'a>(
 /// The Volumes `names` come to in `namespace`, and the one node they are on, or why they are not.
 /// `each`: the common names of the claims of each of `count` replicas (`name-0`, `name-1`...).
 fn held(
+    owner: &Resource,
     namespace: &str,
     (names, each): (BTreeSet<String>, BTreeSet<String>),
     count: u32,
@@ -533,6 +537,22 @@ fn held(
     if nodes.len() > 1 {
         let nodes: Vec<String> = nodes.into_iter().collect();
         return Err(format!("its volumes are on different nodes: {}", nodes.join(", ")));
+    }
+    // A sync copies the whole image, even a sparse one. Check every requested disk,
+    // including disks on the same Volume and disks bound through a claim.
+    for disk in vm_disks(owner) {
+        let (Some(name), Some(size)) = (disk["volume"].as_str(), disk["size"].as_str()) else {
+            continue;
+        };
+        let vol = volume_of(namespace, name, vols, bound)?;
+        if let Some(limit) = vol.size
+            && kith_api::kinds::Quantity::try_from(size.to_owned())?.value() > limit
+        {
+            return Err(format!(
+                "VM disk of size {size} exceeds Volume {} ({} bytes)",
+                vol.dir.name, limit as u64
+            ));
+        }
     }
     // A replica with a claim of its own with no Volume waits alone: the others go on.
     let mut own: BTreeMap<u32, Result<Own, String>> = BTreeMap::new();
@@ -640,7 +660,7 @@ pub fn resolve(store: &Store) -> Volumes {
         if !(names.0.is_empty() && names.1.is_empty()) {
             let key = owner.key();
             let count = crate::sched::wants(owner).map_or(0, |(count, ..)| count);
-            let outcome = held(parts(&key).0, names, count, &vols, &bound);
+            let outcome = held(owner, parts(&key).0, names, count, &vols, &bound);
             found.owners.insert(key, outcome);
         }
     }
@@ -962,6 +982,36 @@ spec: { node: a, path: tiny, size: 1Gi }
             disks.join(", ")
         );
         res("Workload", "default", name, &spec)
+    }
+
+    #[test]
+    fn qmp_vm_disk_may_not_exceed_its_resolved_volume() {
+        let source = [
+            vm_workload("large", &["tiny"]),
+            vm_workload("equal", &["tiny"]).replace("10Gi", "1Gi"),
+            res("Volume", "default", "open", "{ node: a, path: open }"),
+            vm_workload("unsized", &["open"]),
+            res("VolumeClaim", "default", "data", "{ size: 2Gi }"),
+            vm_workload("claimed", &["data"]).replace("10Gi", "200Gi"),
+        ]
+        .concat();
+        let store = store(&source);
+        let found = resolve(&store);
+        let why = found.owners["Workload/default/large"].as_ref().unwrap_err();
+        assert!(
+            why.contains("tiny") && why.contains("10Gi") && why.contains("1073741824"),
+            "{why}"
+        );
+        assert!(found.owners["Workload/default/equal"].is_ok());
+        assert!(found.owners["Workload/default/unsized"].is_ok());
+        let why = found.owners["Workload/default/claimed"].as_ref().unwrap_err();
+        assert!(
+            why.contains("fast") && why.contains("200Gi") && why.contains("107374182400"),
+            "{why}"
+        );
+        let mounted = mounts(&store, "a");
+        assert!(!mounted.contains_key("Workload/default/large"));
+        assert!(mounted.contains_key("Workload/default/equal"));
     }
 
     /// A VM whose disk is a Volume is placed where the Volume is, like a container that mounts it: a
