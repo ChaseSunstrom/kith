@@ -73,7 +73,8 @@ if vm_test_in "$test" \
     privilege \
     nested \
     nofile \
-    handover; then
+    handover \
+    latecard; then
         . "$root/ci/vm/cluster.sh"
     fi
     if vm_test_in "$test" \
