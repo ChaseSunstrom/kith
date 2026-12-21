@@ -212,7 +212,7 @@ Proxmox itself: see [As a guest on Proxmox VE](os.md#as-a-guest-on-proxmox-ve).
 
 ## The docker command, against kith
 
-The Docker Engine API in front of kith, begun: `kith docker serve [--listen PATH]` makes a socket
+The Docker Engine API in front of kith, begun: `kith docker serve [--listen PATH] [--node NAME]` makes a socket
 (`docker.sock` beside kithd's, mode 0600 from its first moment; a socket a dead run left is
 replaced, one in use is refused) and the `docker` command talks to it with
 `DOCKER_HOST=unix://PATH`. It is in the `kith-remote` build (cargo feature `docker`), not in the
@@ -235,6 +235,29 @@ Today it answers `docker version`, `docker info` and these container calls, each
   the container's unit through kithd's exec connection, its input is what you type (with `-i`), the
   window size follows your terminal, and its exit code is the command's. Not carried: `exec -d`,
   `--env`, `--workdir`, `--user` and `--privileged` (each is 501, with the reason).
+- `docker pull IMAGE[:TAG]` and `docker images`: kithd pulls an image on the node a container starts
+  on, so nothing is downloaded here: the pull answers a status line that says so. `docker images`
+  lists the images the containers' Workloads and Jobs name, and `docker rmi` is refused (400): an
+  image goes with the containers that use it.
+- `docker volume create|ls|inspect|rm NAME`. A named volume is a kith Volume in the
+  `docker` namespace. Start `kith docker serve --node NAME` to choose where new volumes
+  live. Use a valid kith node name without spaces. Creating a volume needs a node.
+  Only the `local` driver without options is supported. `docker volume rm` returns 409
+  while a container, an init container or a CronJob mounts the volume. A volume outlives
+  its containers. A `_` in a Docker name becomes `--` in the kith name. A label keeps
+  the original name.
+- `docker network create|ls|inspect|rm NAME`: a record over kith's one network, which isolates
+  nothing: `--internal` is refused. Every container is on `bridge`; a created network is a record
+  a container does not yet join (`--network NAME` is 501). `bridge` cannot be removed (403).
+- `docker run -v NAME:PATH[:ro] -p HOST:PORT`: the named volume is mounted at PATH, and each
+  published port is a port of a Service named as the container that selects it, so
+  `kith get service NAME -n docker` shows it. Publishing on one address (not every address), a port
+  without a host port, and other protocols than tcp and udp are 501.
+
+With `--store FILE`, Docker writes hold `FILE.docker.lock` across the whole operation.
+A second bridge writing the same file gets 409 and can retry. Reads remain available.
+This lock is local to the file store. When several bridges talk to kithd, avoid removing
+a volume while another bridge is creating a container that uses it.
 
 Stdin to a container's main process (`docker run -i`, `docker attach` with stdin) is refused with a
 501 that says why: kithd starts the main process with no input and has no way to attach to it.
@@ -247,14 +270,17 @@ while running): `kith get workload NAME -n docker` shows it. One with `no` (the 
 `docker run -d`) or `on-failure` is a Job while it runs: `kith get job NAME -n docker` shows it, and
 once stopped it is a Workload at `replicas: 0` again, until `docker start` makes the Job anew. A
 name is at most 61 characters. Its ID is the SHA-256 of its namespace and name, the same on every run.
+`docker rm` deletes the container's Service with it and keeps its named volumes. A create that cannot
+make all of its parts (its Workload, its Service, or a volume it makes) leaves none of them behind.
 
 Refused with a 400 and a JSON `message` in Docker's shape: a name Docker or kith would not take; a
-security-changing HostConfig field (`privileged`, `capAdd`, `securityOpt`, devices, binds and
-mounts, host PID, IPC, UTS, user or cgroup namespaces, `networkMode` host or `container:`); and a
-name another resource in the store already has (a 409).
+security-changing HostConfig field (`privileged`, `capAdd`, `securityOpt`, devices, mounts, host PID,
+IPC, UTS, user or cgroup namespaces, `networkMode` host or `container:`); a host-path bind
+(`-v /host:/path`); an anonymous volume (`-v /data`); `-P`; `docker rmi`; and a name another resource
+in the store already has (a 409).
 
-Answered 501 with a JSON `message`, never left waiting: `ps` with filters; port bindings; ulimits;
-`--rm`; memory, CPU and PID limits; DNS, extra hosts and links; a hostname, exposed ports, a
-health check and a stop signal; volumes, `--tmpfs`, `--volumes-from`, a read-only root and
-`--runtime`; other network modes; images; and any other call not listed above.
+Answered 501 with a JSON `message`, never left waiting: `ps` with filters; ulimits;
+`--rm`; memory, CPU and PID limits; DNS, extra hosts and links; a hostname, a health check and a stop
+signal; exposed ports that no `-p` publishes; `--tmpfs`, `--volumes-from`, a read-only root and
+`--runtime`; other network modes; `docker build`; and any other call not listed above.
 A request body sent chunked is 501 too.

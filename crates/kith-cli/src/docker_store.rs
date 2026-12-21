@@ -7,9 +7,40 @@ use kith_api::Resource;
 use kith_docker::{LogChunk, LogFrom, Session, Store};
 use serde_json::Value;
 
-pub struct DockerStore(pub Backend);
+/// The backend, and the node a Docker volume is kept on (`kith docker serve --node`).
+pub struct DockerStore(pub Backend, pub Option<String>);
 
 impl Store for DockerStore {
+    fn mutation_lock(&self) -> std::io::Result<Option<std::fs::File>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Backend::Local(path) = &self.0 else {
+            return Ok(None);
+        };
+        // FileStore locks one write at a time. The Docker operation must also
+        // cover the reads between writes. Never truncate or follow a symlink.
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut lock = path.as_os_str().to_owned();
+        lock.push(".docker.lock");
+        let file = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(lock)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("expected a regular Docker lock file"));
+        }
+        file.try_lock()?;
+        Ok(Some(file))
+    }
+
+    fn node(&self) -> Option<String> {
+        self.1.clone()
+    }
+
     fn get(&self, key: &str) -> Result<Option<Value>, String> {
         // One read of the one key; "not found" (local or kithd's refusal) is no resource, not a failure.
         match self.0.get(key) {

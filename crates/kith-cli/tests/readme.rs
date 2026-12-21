@@ -76,6 +76,16 @@ fn the_docker_section_says_what_streams_and_what_stdin_is_refused() {
         "`docker attach` with stdin",
         "no input",
         "`docker exec -i`",
+        "`docker pull IMAGE[:TAG]`",
+        "`docker images`",
+        "`docker rmi`",
+        "`docker volume create|ls|inspect|rm NAME`",
+        "`kith docker serve --node NAME`",
+        "`docker network create|ls|inspect|rm NAME`",
+        "`docker run -v NAME:PATH[:ro] -p HOST:PORT`",
+        "a host-path bind",
+        "an anonymous volume",
+        "`-P`",
     ] {
         assert!(section.contains(said), "the docker section does not say: {said}");
     }

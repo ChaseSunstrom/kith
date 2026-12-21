@@ -22,6 +22,12 @@ pub const LABEL: &str = "kith.dev/docker";
 /// The resources a container is made of, as their JSON documents (`apiVersion`, `kind`,
 /// `metadata`, `spec`, `status`). `key` is "Kind/namespace/name".
 pub trait Store: Send + Sync {
+    /// A second Docker bridge can share a file store. Hold its separate lock for
+    /// the whole mutation, including checks, any writes and rollback.
+    fn mutation_lock(&self) -> std::io::Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
     /// The document at `key`, status included, or None.
     fn get(&self, key: &str) -> Result<Option<Value>, String>;
     /// Every document of `kind` in `namespace`.
@@ -30,6 +36,10 @@ pub trait Store: Send + Sync {
     fn apply(&self, doc: Value) -> Result<(), String>;
     /// Remove the document at `key`, if there is one.
     fn delete(&self, key: &str) -> Result<(), String>;
+    /// The node a Volume made from a container is kept on (`kith docker serve --node`), or None.
+    fn node(&self) -> Option<String> {
+        None
+    }
     /// What the container at `key` (its first unit, its first copy) wrote to stdout, or to stderr,
     /// from `from`: at most a chunk of it; empty when nothing more is written yet.
     fn logs(&self, key: &str, stderr: bool, from: LogFrom) -> Result<LogChunk, String> {
@@ -90,6 +100,12 @@ impl Containers {
         body: &[u8],
         gone: &mut dyn FnMut() -> bool,
     ) -> Option<Reply> {
+        let kin = images::route(self, method, path, query)
+            .or_else(|| volumes::route(self, method, path, body))
+            .or_else(|| networks::route(self, method, path, body));
+        if let Some(answer) = kin {
+            return Some(answer.unwrap_or_else(|failed| failed));
+        }
         let parts: Vec<&str> = path.split('/').collect();
         let answer = match (method, parts.as_slice()) {
             ("POST", ["", "containers", "create"]) => self.create(query, body),
@@ -134,8 +150,16 @@ impl Containers {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(&self) -> Result<(MutexGuard<'_, ()>, Option<std::fs::File>), Reply> {
+        let held = self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let file = self.store.mutation_lock().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                message(409, "kith: another Docker request is changing this store, try again")
+            } else {
+                store_failed(format!("locking the Docker store: {err}"))
+            }
+        })?;
+        Ok((held, file))
     }
 
     fn execs(&self) -> MutexGuard<'_, HashMap<String, Exec>> {
@@ -208,7 +232,7 @@ impl Containers {
         }
         let name = match param(query, "name") {
             Some(name) => {
-                check_name(name)?;
+                check_name("container", name, name)?;
                 name.to_string()
             }
             None => generated_name(),
@@ -218,12 +242,14 @@ impl Containers {
         refuse_streams(&config)?;
         refuse_config(&config)?;
         if set(&config["Volumes"]) {
-            return Err(message(501, "kith: volumes are not supported yet"));
+            return Err(message(
+                400,
+                "kith: anonymous volumes are refused: name the volume in a bind, NAME:PATH",
+            ));
         }
         let restart = restart_of(host)?;
         let retries = host["RestartPolicy"]["MaximumRetryCount"].as_u64().unwrap_or(0);
-        let container = container_of(&config, &name)?;
-        let _held = self.lock();
+        let _held = self.lock()?;
         for kind in ["Workload", "Job"] {
             if self.get(&key(kind, &name))?.is_some() {
                 return Err(message(
@@ -231,6 +257,45 @@ impl Containers {
                     format!("Conflict. The container name \"/{name}\" is already in use"),
                 ));
             }
+        }
+        // What the create makes, in order; a failure takes back what it made (the Workload, a
+        // Service, the Volumes it made), so no half of a container is left.
+        let mut made = Vec::new();
+        if let Err(failed) = self.make(&config, &name, restart, retries, &mut made) {
+            for at in &made {
+                let _ = self.store.delete(at);
+            }
+            return Err(failed);
+        }
+        Ok(json_reply(
+            201,
+            json!({"Id": container_id(NAMESPACE, &name), "Warnings": []}).to_string(),
+        ))
+    }
+
+    /// What a create makes, in order: the Workload at zero replicas, then its Service when it
+    /// publishes ports. Each key goes in `made` before it is written, so a failure takes it back.
+    fn make(
+        &self,
+        config: &Value,
+        name: &str,
+        restart: &str,
+        retries: u64,
+        made: &mut Vec<String>,
+    ) -> Result<(), Reply> {
+        // A Service that is not the container's is not written over (put would replace it, and a
+        // rollback would delete it).
+        let service = service_of(config, name)?;
+        if service.is_some() && self.get(&key("Service", name))?.is_some_and(|doc| ours(&doc).is_none()) {
+            return Err(message(
+                409,
+                format!("kith: a Service named {name} is not the container's: it is kept"),
+            ));
+        }
+        let mut container = container_of(config, name)?;
+        let mounts = self.bind_mounts(&config["HostConfig"]["Binds"], made)?;
+        if !mounts.is_empty() {
+            container["volumeMounts"] = Value::Array(mounts);
         }
         let mut own = vec![
             (ANN_STATE, "created".to_string()),
@@ -241,19 +306,20 @@ impl Containers {
         if config["Tty"].as_bool() == Some(true) {
             own.push((ANN_TTY, "1".to_string()));
         }
-        let annotations = annotations(&own);
         let doc = resource(
             "Workload",
-            &name,
-            labels_of(&config, &name),
-            annotations,
+            name,
+            labels_of(config, name),
+            annotations(&own),
             json!({"replicas": 0, "template": template(container, "always")}),
         );
+        made.push(key("Workload", name));
         self.put(doc).map_err(|e| message(400, e))?;
-        Ok(json_reply(
-            201,
-            json!({"Id": container_id(NAMESPACE, &name), "Warnings": []}).to_string(),
-        ))
+        if let Some(service) = service {
+            made.push(key("Service", name));
+            self.put(service).map_err(|e| message(400, e))?;
+        }
+        Ok(())
     }
 
     /// `GET /containers/json`: the running ones, or all with `all=1`.
@@ -312,7 +378,7 @@ impl Containers {
 
     /// `start`, `stop`, `restart` and `kill`. 304 when there was nothing to do.
     fn act(&self, id: &str, action: &str, query: &str) -> Out {
-        let _held = self.lock();
+        let _held = self.lock()?;
         let doc = self.find(id)?;
         let name = name_of(&doc).to_string();
         let changed = match action {
@@ -335,7 +401,7 @@ impl Containers {
 
     /// `DELETE /containers/{id}`: a running container goes only with `force=1`.
     fn remove(&self, id: &str, query: &str) -> Out {
-        let _held = self.lock();
+        let _held = self.lock()?;
         let doc = self.find(id)?;
         let name = name_of(&doc).to_string();
         if state(&doc).running {
@@ -349,8 +415,8 @@ impl Containers {
             }
             self.halt(&doc, 137)?;
         }
-        // (Both kinds: after a crash in a conversion, both may be ours, and neither is left behind.)
-        for kind in ["Job", "Workload"] {
+        // (All kinds: after a crash in a conversion, both may be ours, and neither is left behind.)
+        for kind in ["Job", "Workload", "Service"] {
             let at = key(kind, &name);
             if self.get(&at)?.is_some_and(|doc| ours(&doc).is_some()) {
                 self.store.delete(&at).map_err(store_failed)?;
@@ -457,7 +523,10 @@ impl Containers {
 /// What a call answers: its reply, or the reply that says why not.
 type Out = Result<Reply, Reply>;
 
+mod images;
 mod live;
+mod networks;
+mod volumes;
 
 fn wait_json(code: i64) -> String {
     json!({"StatusCode": code, "Error": null}).to_string()
@@ -831,6 +900,61 @@ fn container_of(config: &Value, name: &str) -> Result<Value, Reply> {
     Ok(Value::Object(c))
 }
 
+/// The Service a create's `PortBindings` make: each published port a port of one Service that
+/// selects the container by its name label. None when no port is published.
+fn service_of(config: &Value, name: &str) -> Result<Option<Value>, Reply> {
+    let mut ports = Vec::new();
+    for (container_port, bindings) in config["HostConfig"]["PortBindings"].as_object().into_iter().flatten() {
+        let (number, proto) = container_port
+            .split_once('/')
+            .unwrap_or((container_port.as_str(), "tcp"));
+        let target: u16 = number
+            .parse()
+            .map_err(|_| message(400, format!("kith: port {container_port} is not a port number")))?;
+        let protocol = match proto {
+            "tcp" | "udp" => proto,
+            other => {
+                return Err(message(
+                    501,
+                    format!("kith: port protocol {other} is not supported yet: tcp and udp are"),
+                ));
+            }
+        };
+        for binding in bindings.as_array().into_iter().flatten() {
+            let ip = match binding.get("HostIp") {
+                None => "",
+                Some(Value::String(ip)) => ip.as_str(),
+                Some(_) => return Err(message(400, "kith: HostIp must be a string")),
+            };
+            if !matches!(ip, "" | "0.0.0.0") {
+                return Err(message(
+                    501,
+                    format!(
+                        "kith: a published port on the address {ip} is not supported yet: publish it on every address"
+                    ),
+                ));
+            }
+            let port: u16 = binding["HostPort"].as_str().unwrap_or("").parse().map_err(|_| {
+                message(
+                    501,
+                    "kith: -p needs a host port, HOST:PORT: a port picked at random is not supported yet",
+                )
+            })?;
+            ports.push(json!({"port": port, "targetPort": target, "protocol": protocol}));
+        }
+    }
+    if ports.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(resource(
+        "Service",
+        name,
+        json!({LABEL: name}),
+        annotations(&[]),
+        json!({"selector": {LABEL: name}, "ports": ports}),
+    )))
+}
+
 fn string_list(v: &Value, field: &str) -> Result<Vec<String>, Reply> {
     let refused = || message(400, format!("kith: {field} must be a list of strings"));
     match v {
@@ -860,7 +984,7 @@ const MAX_NAME: usize = 61;
 
 /// A container's name is a kith name: lowercase letters, digits, `-` and `.` (Docker's names, made
 /// stricter: no capitals or `_`), at most MAX_NAME characters, starting and ending with a letter or digit.
-fn check_name(name: &str) -> Result<(), Reply> {
+fn check_name(kind: &str, original: &str, name: &str) -> Result<(), Reply> {
     let ok = !name.is_empty()
         && name.len() <= MAX_NAME
         && name
@@ -874,7 +998,7 @@ fn check_name(name: &str) -> Result<(), Reply> {
         Err(message(
             400,
             format!(
-                "kith: invalid container name ({name}): use lowercase letters, digits, - and ., starting and ending with a letter or digit, at most {MAX_NAME} characters"
+                "kith: invalid {kind} name ({original}): use lowercase letters, digits, - and ., starting and ending with a letter or digit, at most {MAX_NAME} characters"
             ),
         ))
     }
@@ -909,9 +1033,9 @@ fn refuse_host(host: &Value) -> Result<(), Reply> {
         "Devices",
         "DeviceRequests",
         "Sysctls",
-        "Binds",
         "Mounts",
         "GroupAdd",
+        "VolumeDriver",
     ] {
         if set(&host[field]) {
             return Err(message(
@@ -942,8 +1066,16 @@ fn refuse_host(host: &Value) -> Result<(), Reply> {
             format!("kith: NetworkMode {network} is not supported yet: the default bridge is"),
         ));
     }
+    if host.get("PublishAllPorts").is_some_and(|value| !value.is_boolean()) {
+        return Err(message(400, "kith: HostConfig.PublishAllPorts must be a boolean"));
+    }
+    if host["PublishAllPorts"].as_bool() == Some(true) {
+        return Err(message(
+            400,
+            "kith: HostConfig.PublishAllPorts is refused: it publishes every exposed port; name the ports with -p HOST:PORT",
+        ));
+    }
     let not_yet = [
-        "PortBindings",
         "Ulimits",
         "Tmpfs",
         "VolumesFrom",
@@ -955,7 +1087,6 @@ fn refuse_host(host: &Value) -> Result<(), Reply> {
         "DnsOptions",
         "ExtraHosts",
         "Links",
-        "PublishAllPorts",
         "Init",
         "OomKillDisable",
         "CpusetCpus",
@@ -987,7 +1118,7 @@ fn refuse_host(host: &Value) -> Result<(), Reply> {
     if not_yet {
         return Err(message(
             501,
-            "kith: published ports, ulimits, --rm, resource limits, DNS settings, extra hosts, links, init, log drivers, volumes, tmpfs, read-only roots and runtimes are not supported yet",
+            "kith: ulimits, --rm, resource limits, DNS settings, extra hosts, links, init, log drivers, tmpfs, read-only roots and runtimes are not supported yet",
         ));
     }
     Ok(())
@@ -995,17 +1126,24 @@ fn refuse_host(host: &Value) -> Result<(), Reply> {
 
 /// Create-body fields outside HostConfig that the mapping has no place for: refused, not dropped.
 fn refuse_config(config: &Value) -> Result<(), Reply> {
-    let ignored = [
-        "Hostname",
-        "Domainname",
-        "ExposedPorts",
-        "Healthcheck",
-        "StopSignal",
-        "Shell",
-        "MacAddress",
-    ]
-    .iter()
-    .any(|f| set(&config[*f]))
+    // `docker run -p` sends an ExposedPorts entry with each PortBindings entry; an exposed port
+    // nothing publishes is not something kith can keep, so it is refused.
+    let unpublished = config["ExposedPorts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(port, _)| !set(&config["HostConfig"]["PortBindings"][port]));
+    let ignored = unpublished
+        || [
+            "Hostname",
+            "Domainname",
+            "Healthcheck",
+            "StopSignal",
+            "Shell",
+            "MacAddress",
+        ]
+        .iter()
+        .any(|f| set(&config[*f]))
         || config["NetworkDisabled"].as_bool() == Some(true)
         || config["StopTimeout"].as_i64().is_some_and(|n| n > 0);
     if ignored {
@@ -1109,6 +1247,9 @@ mod tests {
             self.0.lock().unwrap().remove(key);
             Ok(())
         }
+        fn node(&self) -> Option<String> {
+            Some("node-a".into())
+        }
     }
 
     /// A store that refuses the operations it is told to ("apply Job/docker/once", "delete
@@ -1144,6 +1285,9 @@ mod tests {
         fn delete(&self, key: &str) -> Result<(), String> {
             self.refused("delete", key)?;
             self.mem.delete(key)
+        }
+        fn node(&self) -> Option<String> {
+            self.mem.node()
         }
     }
 
@@ -1278,7 +1422,6 @@ mod tests {
     fn volumes_tmpfs_read_only_roots_and_runtimes_are_refused_not_dropped() {
         let (mem, c) = fixture();
         for body in [
-            r#"{"Image":"alpine","Volumes":{"/data":{}},"HostConfig":{}}"#,
             r#"{"Image":"alpine","HostConfig":{"Tmpfs":{"/tmp":""}}}"#,
             r#"{"Image":"alpine","HostConfig":{"VolumesFrom":["other"]}}"#,
             r#"{"Image":"alpine","HostConfig":{"ReadonlyRootfs":true}}"#,
@@ -1394,7 +1537,7 @@ mod tests {
         // The doc `start` was handed is ours; by the time it deletes, the Job at the key is not.
         let doc = mem.get("Job/docker/once").unwrap().unwrap();
         mem.apply(theirs.clone()).unwrap();
-        let _held = c.lock();
+        let _held = c.lock().unwrap();
         let reply = c.start(doc).unwrap_err();
         assert_eq!(reply.status, 409);
         assert_eq!(
@@ -1684,7 +1827,10 @@ mod tests {
             c.route("POST", "/containers/web/attach", "", b"", &mut || false)
                 .is_none()
         );
-        assert!(c.route("GET", "/images/json", "", b"", &mut || false).is_none());
+        assert!(
+            c.route("GET", "/images/alpine/history", "", b"", &mut || false)
+                .is_none()
+        );
         let stdin = r#"{"Image":"alpine","AttachStdin":true,"OpenStdin":true,"HostConfig":{}}"#;
         let (status, reply) = call(&c, "POST", "/containers/create?name=web", stdin);
         assert_eq!(status, 501, "docker run -i: stdin to a main process is refused");
@@ -2159,6 +2305,302 @@ mod tests {
             bytes = &bytes[8 + size..];
         }
         out
+    }
+
+    /// Kith's view of the images, volumes and networks, and what a create makes of its Binds and
+    /// PortBindings (T-1269): a red test until those are answered.
+    #[test]
+    fn images_are_the_ones_kith_resources_reference() {
+        let (_, c) = fixture();
+        assert_eq!(call(&c, "POST", "/containers/create?name=web", WEB).0, 201);
+        let (status, list) = call(&c, "GET", "/images/json", "");
+        assert_eq!(status, 200);
+        assert_eq!(list[0]["RepoTags"], json!(["alpine:latest"]), "{list}");
+        let (status, image) = call(&c, "GET", "/images/alpine/json", "");
+        assert_eq!(status, 200, "{image}");
+        assert_eq!(image["RepoTags"], json!(["alpine:latest"]));
+        assert_eq!(call(&c, "GET", "/images/nothing/json", "").0, 404);
+        let (status, pulled) = call(&c, "POST", "/images/create?fromImage=busybox&tag=1.36", "");
+        assert_eq!(status, 200, "{pulled}");
+        assert!(
+            pulled
+                .to_string()
+                .contains("kith pulls the image on a node when a container starts"),
+            "{pulled}"
+        );
+        let (status, refused) = call(&c, "DELETE", "/images/alpine", "");
+        assert_eq!(status, 400, "{refused}");
+        assert!(refused["message"].as_str().unwrap_or("").contains("kith:"), "{refused}");
+    }
+
+    #[test]
+    fn volumes_are_kith_volumes_labelled_with_their_docker_name() {
+        let (mem, c) = fixture();
+        let (status, made) = call(&c, "POST", "/volumes/create", r#"{"Name":"my_data"}"#);
+        assert_eq!(status, 201, "{made}");
+        assert_eq!(made["Name"], json!("my_data"));
+        let doc = mem.get("Volume/docker/my--data").unwrap().expect("the kith Volume");
+        assert_eq!(doc["metadata"]["labels"][LABEL], json!("my_data"));
+        assert_eq!(doc["spec"]["node"], json!("node-a"));
+        assert_eq!(call(&c, "GET", "/volumes/my_data", "").0, 200);
+        let (_, listed) = call(&c, "GET", "/volumes", "");
+        assert_eq!(listed["Volumes"][0]["Name"], json!("my_data"), "{listed}");
+        let run = r#"{"Image":"alpine","HostConfig":{"Binds":["my_data:/data:ro"]}}"#;
+        assert_eq!(call(&c, "POST", "/containers/create?name=web", run).0, 201);
+        let workload = mem.get("Workload/docker/web").unwrap().expect("the Workload");
+        let mounts = &workload["spec"]["template"]["containers"][0]["volumeMounts"];
+        assert_eq!(
+            mounts,
+            &json!([{"volume": "my--data", "path": "/data", "readOnly": true}])
+        );
+        let (status, busy) = call(&c, "DELETE", "/volumes/my_data", "");
+        assert_eq!(status, 409, "{busy}");
+        assert_eq!(call(&c, "DELETE", "/containers/web", "").0, 204);
+        assert_eq!(call(&c, "DELETE", "/volumes/my_data", "").0, 204);
+        assert!(mem.get("Volume/docker/my--data").unwrap().is_none());
+    }
+
+    /// A store with no node (kith docker serve without --node): the Volume names no node.
+    struct NoNode(MemStore);
+
+    impl Store for NoNode {
+        fn get(&self, key: &str) -> Result<Option<Value>, String> {
+            self.0.get(key)
+        }
+        fn list(&self, kind: &str, namespace: &str) -> Result<Vec<Value>, String> {
+            self.0.list(kind, namespace)
+        }
+        fn apply(&self, doc: Value) -> Result<(), String> {
+            self.0.apply(doc)
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.0.delete(key)
+        }
+        fn node(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_volume_needs_the_node_serve_was_given() {
+        // A kith Volume names its node (the schema requires it): with no --node there is none.
+        let mem = MemStore::default();
+        let c = Containers::new(Box::new(NoNode(mem.clone())));
+        let (status, said) = call(&c, "POST", "/volumes/create", r#"{"Name":"data"}"#);
+        assert_eq!(status, 400, "{said}");
+        assert!(said.to_string().contains("--node"), "{said}");
+        assert!(mem.get("Volume/docker/data").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_volume_driver_or_its_options_are_refused() {
+        let (mem, c) = fixture();
+        for body in [
+            r#"{"Name":"h","Driver":"nfs"}"#,
+            r#"{"Name":"h","DriverOpts":{"type":"none","o":"bind","device":"/etc"}}"#,
+        ] {
+            assert_eq!(call(&c, "POST", "/volumes/create", body).0, 400, "{body}");
+        }
+        assert!(mem.get("Volume/docker/h").unwrap().is_none());
+        assert_eq!(
+            call(&c, "POST", "/volumes/create", r#"{"Name":"h","Driver":"local"}"#).0,
+            201
+        );
+    }
+
+    #[test]
+    fn a_volume_an_init_container_or_a_cronjob_mounts_is_not_removed() {
+        let (mem, c) = fixture();
+        assert_eq!(call(&c, "POST", "/volumes/create", r#"{"Name":"data"}"#).0, 201);
+        let mount = json!([{"volume": "data", "path": "/data"}]);
+        mem.apply(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Workload",
+            "metadata": {"name": "w", "namespace": "docker"},
+            "spec": {"template": {"containers": [], "initContainers": [{"name": "i", "volumeMounts": mount}]}}
+        }))
+        .unwrap();
+        assert_eq!(call(&c, "DELETE", "/volumes/data", "").0, 409);
+        mem.delete("Workload/docker/w").unwrap();
+        mem.apply(json!({
+            "apiVersion": "kith.dev/v1", "kind": "CronJob",
+            "metadata": {"name": "nightly", "namespace": "docker"},
+            "spec": {"job": {"template": {"containers": [{"name": "c", "volumeMounts": mount}]}}}
+        }))
+        .unwrap();
+        assert_eq!(call(&c, "DELETE", "/volumes/data", "").0, 409);
+        mem.delete("CronJob/docker/nightly").unwrap();
+        assert_eq!(call(&c, "DELETE", "/volumes/data", "").0, 204);
+    }
+
+    #[test]
+    fn an_internal_network_is_refused_and_a_clash_says_whose() {
+        let (_, c) = fixture();
+        assert_eq!(
+            call(&c, "POST", "/networks/create", r#"{"Name":"inner","Internal":true}"#).0,
+            400
+        );
+        assert_eq!(call(&c, "POST", "/networks/create", r#"{"Name":"a_b"}"#).0, 201);
+        let (status, said) = call(&c, "POST", "/networks/create", r#"{"Name":"a--b"}"#);
+        assert_eq!(status, 409);
+        assert!(said.to_string().contains("a_b"), "{said}");
+    }
+
+    #[test]
+    fn a_pull_from_a_registry_with_a_port_keeps_its_tag() {
+        let (_, c) = fixture();
+        let (status, said) = call(&c, "POST", "/images/create?fromImage=localhost:5000/foo&tag=1.0", "");
+        assert_eq!(status, 200);
+        assert!(said.to_string().contains("localhost:5000/foo:1.0"), "{said}");
+    }
+
+    #[test]
+    fn a_network_create_leaves_a_foreign_configmap_alone() {
+        let (mem, c) = fixture();
+        let foreign = json!({
+            "apiVersion": "kith.dev/v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "front", "namespace": "docker"},
+            "spec": {"data": {"keep": "me"}}
+        });
+        mem.apply(foreign).unwrap();
+        assert_eq!(call(&c, "POST", "/networks/create", r#"{"Name":"front"}"#).0, 409);
+        let doc = mem.get("ConfigMap/docker/front").unwrap().expect("the ConfigMap");
+        assert_eq!(doc["spec"]["data"]["keep"], json!("me"), "{doc}");
+        assert!(
+            doc["metadata"]["labels"].get("kith.dev/docker-network").is_none(),
+            "{doc}"
+        );
+    }
+
+    #[test]
+    fn networks_are_records_over_the_one_network() {
+        let (_, c) = fixture();
+        let (_, listed) = call(&c, "GET", "/networks", "");
+        assert_eq!(listed[0]["Name"], json!("bridge"), "{listed}");
+        assert_eq!(call(&c, "POST", "/networks/create", r#"{"Name":"front"}"#).0, 201);
+        assert_eq!(call(&c, "POST", "/networks/create", r#"{"Name":"front"}"#).0, 409);
+        let (_, listed) = call(&c, "GET", "/networks", "");
+        assert!(listed.to_string().contains("\"front\""), "{listed}");
+        assert_eq!(call(&c, "GET", "/networks/front", "").0, 200);
+        assert_eq!(call(&c, "DELETE", "/networks/front", "").0, 204);
+        assert_eq!(call(&c, "GET", "/networks/front", "").0, 404);
+        assert_eq!(call(&c, "DELETE", "/networks/bridge", "").0, 403);
+    }
+
+    #[test]
+    fn docker_review_rejects_malformed_port_options_before_writing() {
+        for value in [json!(127), json!(false), Value::Null, json!([]), json!({})] {
+            let (mem, c) = fixture();
+            let binding = json!({"HostIp": value, "HostPort": "8080"});
+            let host = json!({"PortBindings": {"80/tcp": [binding]}});
+            let body = json!({"Image":"alpine","HostConfig":host});
+            let (code, reply) = call(&c, "POST", "/containers/create?name=web", &body.to_string());
+            assert_eq!(code, 400, "{value}: {reply}");
+            assert!(reply["message"].as_str().unwrap().contains("HostIp"));
+            assert!(mem.0.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn docker_review_publish_all_ports_requires_a_boolean() {
+        let (mem, c) = fixture();
+        for value in [json!("true"), json!(1), Value::Null, json!([])] {
+            let body = json!({"Image":"alpine", "HostConfig":{"PublishAllPorts":value}});
+            let (code, reply) = call(&c, "POST", "/containers/create?name=web", &body.to_string());
+            assert_eq!(code, 400, "{value}: {reply}");
+            assert!(reply["message"].as_str().unwrap().contains("PublishAllPorts"));
+            assert!(mem.0.lock().unwrap().is_empty());
+        }
+        let valid = json!({"Image":"alpine", "HostConfig":{
+            "PublishAllPorts":false, "PortBindings":{"80/tcp":[{"HostPort":"8080"}]}
+        }});
+        assert_eq!(
+            call(&c, "POST", "/containers/create?name=web", &valid.to_string()).0,
+            201
+        );
+        assert!(mem.get("Service/docker/web").unwrap().is_some());
+    }
+
+    #[test]
+    fn docker_review_names_the_resource_that_has_an_invalid_name() {
+        let (mem, c) = fixture();
+        for kind in ["volume", "network"] {
+            for name in ["Data", "a_"] {
+                let path = format!("/{kind}s/create");
+                let (code, reply) = call(&c, "POST", &path, &json!({"Name":name}).to_string());
+                assert_eq!(code, 400, "{reply}");
+                let message = reply["message"].as_str().unwrap();
+                assert!(
+                    message.contains(&format!("invalid {kind} name")) && message.contains(name),
+                    "{message}"
+                );
+            }
+        }
+        assert!(mem.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn port_bindings_become_a_service_and_a_failed_service_leaves_no_workload() {
+        let body = r#"{"Image":"alpine","HostConfig":{"PortBindings":{"80/tcp":[{"HostIp":"","HostPort":"8080"}]}}}"#;
+        let (mem, c) = fixture();
+        assert_eq!(call(&c, "POST", "/containers/create?name=web", body).0, 201);
+        let service = mem.get("Service/docker/web").unwrap().expect("the Service");
+        assert_eq!(service["spec"]["selector"][LABEL], json!("web"));
+        assert_eq!(service["spec"]["ports"][0]["port"], json!(8080));
+        assert_eq!(service["spec"]["ports"][0]["targetPort"], json!(80));
+        // Remove the container: its Service goes, a recreate under the same name works.
+        assert_eq!(call(&c, "DELETE", "/containers/web", "").0, 204);
+        assert!(mem.get("Service/docker/web").unwrap().is_none());
+        assert_eq!(call(&c, "POST", "/containers/create?name=web", body).0, 201);
+
+        let (mem, _, refusing) = failing(&["apply Service/docker/web"]);
+        let (status, reply) = call(&refusing, "POST", "/containers/create?name=web", body);
+        assert_eq!(status, 400, "{reply}");
+        assert!(
+            mem.get("Workload/docker/web").unwrap().is_none(),
+            "no Workload is left behind"
+        );
+        assert!(mem.get("Service/docker/web").unwrap().is_none());
+    }
+
+    #[test]
+    fn refusals_are_in_dockers_json_shape() {
+        let (mem, c) = fixture();
+        for body in [
+            r#"{"Image":"alpine","HostConfig":{"Mounts":[{"Type":"bind","Source":"/etc","Target":"/e"}]}}"#,
+            r#"{"Image":"alpine","HostConfig":{"Binds":["/etc:/etc"]}}"#,
+            r#"{"Image":"alpine","HostConfig":{"Binds":["/data"]}}"#,
+            r#"{"Image":"alpine","Volumes":{"/data":{}}}"#,
+            r#"{"Image":"alpine","HostConfig":{"NetworkMode":"host"}}"#,
+            r#"{"Image":"alpine","HostConfig":{"PublishAllPorts":true}}"#,
+        ] {
+            let (status, reply) = call(&c, "POST", "/containers/create?name=x", body);
+            assert_eq!(status, 400, "{body}: {reply}");
+            assert!(
+                reply["message"].as_str().is_some_and(|m| m.starts_with("kith:")),
+                "{reply}"
+            );
+        }
+        assert!(mem.0.lock().unwrap().is_empty(), "nothing was made");
+    }
+
+    #[test]
+    fn a_service_that_is_not_the_containers_is_kept() {
+        let (mem, c) = fixture();
+        mem.apply(json!({"apiVersion": "kith.dev/v1", "kind": "Service",
+            "metadata": {"name": "web", "namespace": "docker"}, "spec": {"ports": []}}))
+            .unwrap();
+        let published =
+            r#"{"Image":"alpine","HostConfig":{"PortBindings":{"80/tcp":[{"HostIp":"","HostPort":"8080"}]}}}"#;
+        let (status, reply) = call(&c, "POST", "/containers/create?name=web", published);
+        assert_eq!(status, 409, "{reply}");
+        assert!(mem.get("Workload/docker/web").unwrap().is_none(), "no Workload is left");
+        assert!(
+            mem.get("Service/docker/web").unwrap().unwrap()["spec"]["ports"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

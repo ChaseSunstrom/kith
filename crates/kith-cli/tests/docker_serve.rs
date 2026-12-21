@@ -9,6 +9,24 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[test]
+fn docker_review_refuses_an_invalid_volume_node_before_listening() {
+    // A child socket below a regular file cannot bind even if the CLI misses validation.
+    let socket = Path::new(env!("CARGO_BIN_EXE_kith")).join("no-socket");
+    for node in ["", "   ", " node-a", "node-a ", "node a"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+            .arg("--store")
+            .arg(&socket)
+            .args(["docker", "serve", "--node", node, "--listen"])
+            .arg(&socket)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("--node"), "{node:?}: {err}");
+    }
+}
+
+#[test]
 fn docker_serve_listens_on_a_private_socket_and_answers_ping() {
     // (A short root: a socket path is limited to 108 bytes, and a build's target dir can be longer.)
     let dir = std::env::temp_dir().join(format!("docker-serve-{}", std::process::id()));
@@ -129,7 +147,7 @@ fn the_docker_cli_runs_containers_through_kith_against_a_store() {
         Command::new(env!("CARGO_BIN_EXE_kith"))
             .arg("--store")
             .arg(&store)
-            .args(["docker", "serve", "--listen"])
+            .args(["docker", "serve", "--node", "node-a", "--listen"])
             .arg(&socket)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -167,6 +185,24 @@ fn the_docker_cli_runs_containers_through_kith_against_a_store() {
         assert!(ok, "docker {what} failed:\n{text}");
         text
     };
+
+    // Another bridge holds the store-wide mutation lock between checking mounts
+    // and deleting a volume. The read path stays available to both sessions.
+    let guard = std::fs::File::create(dir.join("store.json.docker.lock")).unwrap();
+    guard.lock().unwrap();
+    let (ok, text) = cli(&["volume", "create", "busy"]);
+    assert!(!ok && text.contains("another Docker request"), "{text}");
+    must("volume ls", cli(&["volume", "ls"]));
+    drop(guard);
+    must("volume create", cli(&["volume", "create", "busy"]));
+    let guard = std::fs::File::open(dir.join("store.json.docker.lock")).unwrap();
+    guard.lock().unwrap();
+    let (ok, text) = cli(&["run", "-d", "--name", "busy-app", "-v", "busy:/data", "alpine"]);
+    assert!(!ok && text.contains("another Docker request"), "{text}");
+    let (ok, text) = cli(&["volume", "rm", "busy"]);
+    assert!(!ok && text.contains("another Docker request"), "{text}");
+    drop(guard);
+    must("volume rm", cli(&["volume", "rm", "busy"]));
 
     must(
         "run -d",
@@ -231,6 +267,55 @@ fn the_docker_cli_runs_containers_through_kith_against_a_store() {
     assert!(
         !kith(&["get", "Workload", "web", "-n", "docker"]).0,
         "web is still in the store"
+    );
+
+    // Images, volumes, networks and published ports (T-1269): the same store, read by kith.
+    must("pull", cli(&["pull", "alpine"]));
+    let images = must("images", cli(&["images"]));
+    assert!(images.contains("alpine") && images.contains("latest"), "{images}");
+    must("volume create", cli(&["volume", "create", "data"]));
+    let volumes = must("volume ls", cli(&["volume", "ls"]));
+    assert!(volumes.contains("data"), "{volumes}");
+    let volume = must("volume inspect", cli(&["volume", "inspect", "data"]));
+    assert!(volume.contains("\"Name\": \"data\""), "{volume}");
+    must("network create", cli(&["network", "create", "backend"]));
+    let networks = must("network ls", cli(&["network", "ls"]));
+    assert!(
+        networks.contains("backend") && networks.contains("bridge"),
+        "{networks}"
+    );
+    must("network rm", cli(&["network", "rm", "backend"]));
+    must(
+        "run -v -p",
+        cli(&[
+            "run",
+            "-d",
+            "--name",
+            "db",
+            "-v",
+            "data:/data",
+            "-p",
+            "8080:80",
+            "alpine",
+            "sleep",
+            "300",
+        ]),
+    );
+    let (ok, service) = kith(&["get", "service", "db", "-n", "docker", "-o", "json"]);
+    assert!(
+        ok && service.contains("\"port\": 8080") && service.contains("\"targetPort\": 80"),
+        "{service}"
+    );
+    let (ok, kept) = kith(&["get", "volume", "data", "-n", "docker", "-o", "json"]);
+    assert!(ok && kept.contains("\"node\": \"node-a\""), "kith get volume: {kept}");
+    assert!(
+        !cli(&["volume", "rm", "data"]).0,
+        "a volume a container mounts is not removed"
+    );
+    must("rm -f db", cli(&["rm", "-f", "db"]));
+    assert!(
+        kith(&["get", "volume", "data", "-n", "docker"]).0,
+        "the named volume is kept when its container goes"
     );
 }
 
