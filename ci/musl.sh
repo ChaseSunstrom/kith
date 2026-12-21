@@ -61,7 +61,11 @@ if [ "${KITH_MUSL_REMOTE:-}" = 1 ]; then
     cargo build --release --quiet --target "$target" -p kith-cli --features remote,docker >&2
     cp "$out/kith" "$out/kith-remote"
 fi
-cargo build --release --quiet --target "$target" -p kithd -p kith-cli >&2
+# Separate builds keep Cargo from enabling the daemon's dependencies in the
+# CLI (notably clap colour and live package support). Preserve the same store
+# fields as the joint build when the CLI reads and writes a file.
+cargo build --release --quiet --target "$target" -p kithd >&2
+cargo build --release --quiet --target "$target" -p kith-cli --features kith-api/signing >&2
 # Whatever the environment held, this kithd is the one that ships: it has no forge route. (Not
 # "/v1/forge" alone: it is the start of "/v1/forget", which kithd has; the startup line of a
 # forge build is the other thing only that build has.)
