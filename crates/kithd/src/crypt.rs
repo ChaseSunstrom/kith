@@ -2273,8 +2273,8 @@ fn seal_ready(trial: bool, refused: Option<Duration>) -> bool {
 /// For as long as the node runs: have the cluster hold the key and take it off the disk
 /// once another node does; restart when the cluster locks this node, and end when it
 /// wipes it. `opened`: the key the state was opened with, and who gave it at this start
-/// (the cluster: so it was not locked). A NodeKey that is gone, or was written over with
-/// what is not this key, is given again: without it the next start has no key.
+/// (the cluster: so it was not locked). A missing NodeKey is given again. The node may
+/// create its registration once. Only the owner may change one already there.
 ///
 /// And the TPM's seal: made while the cluster's NodeKey says `seal` and the node is not
 /// locked, and only when a cluster handed the key out this start and the running system is
@@ -2323,20 +2323,25 @@ pub async fn keep(
         }
     }
     loop {
-        let (mine, peers) = {
+        let (registered, mine, peers) = {
             let state = shared.store.lock().expect("nothing panics holding the store");
             let this = |key: &&kith_api::Resource| {
                 let wrapped = key.spec["wrapped"].as_str().and_then(unhex);
                 let key_held = wrapped.and_then(|wrapped| unwrap(&record.secret, &wrapped));
                 key.spec["id"] == id.as_str() && (gone(key) || key_held.as_ref() == Some(&opened))
             };
-            let mine = state.store.get(&me).filter(this);
+            let held = state.store.get(&me);
+            let mine = held.filter(this);
             let address = |node: &kith_api::Resource| {
                 let there = node.status.as_ref()?["address"].as_str()?;
                 (node.metadata.name != cluster.me.name).then(|| there.to_string())
             };
             let peers: Vec<String> = state.store.list(Some("Node")).filter_map(address).collect();
-            (mine.map(|key| (key.spec.clone(), key.status.clone())), peers)
+            (
+                held.is_some(),
+                mine.map(|key| (key.spec.clone(), key.status.clone())),
+                peers,
+            )
         };
         let (mine, said) = mine.unzip();
         // (A node whose own policy takes no wipe from the cluster: its record is kept, and
@@ -2522,10 +2527,12 @@ pub async fn keep(
                     }
                 }
             }
+            (None, _) if registered => {
+                eprintln!("kithd: this node's registered key does not match its disk");
+            }
             (None, _) => {
-                let resources = vec![to_hold(&cluster.me.name, &id, &record.secret, &opened)];
-                let at = kith_api::store::now();
-                if let Err(e) = shared.submit_node(Command::Apply { resources, at }).await {
+                let key = to_hold(&cluster.me.name, &id, &record.secret, &opened);
+                if let Err(e) = register_key(&shared, key).await {
                     eprintln!("kithd: giving the cluster this node's key to hold: {e}");
                 }
             }
@@ -3010,6 +3017,23 @@ fn taken(id: &str, nonce: &[u8]) -> bool {
         .position(|(_, of, number)| of == id && number[..] == *nonce);
     let was = at.and_then(|at| given.remove(at));
     was.is_some_and(|(when, ..)| when.elapsed() < FRESH)
+}
+
+async fn register_key(shared: &Shared, key: kith_api::Resource) -> Result<(), kith_api::store::Error> {
+    // At startup the leader can already have the registration while we are still
+    // replaying. A worker follows a view instead and has no Raft log to wait on.
+    if shared.view.borrow().is_none() {
+        crate::cluster::committed_here(shared).await?;
+    }
+    {
+        let state = shared.store.lock().expect("nothing panics holding the store");
+        if state.store.get(&key.key()).is_some() {
+            return Ok(());
+        }
+    }
+    let resources = vec![key];
+    let at = kith_api::store::now();
+    shared.submit_node(Command::Apply { resources, at }).await.map(drop)
 }
 
 /// The NodeKey node `name` gives the cluster to hold: the key of its disk `id`, wrapped
@@ -4821,6 +4845,38 @@ mod tests {
             ]
         );
         assert!(put_back(&kith_store::Done::Nothing).is_empty());
+    }
+
+    #[tokio::test]
+    async fn node_key_registration_rechecks_a_stale_absence() {
+        use crate::cluster::pinned_peer::{node, shared_of};
+        let ca = crate::pki::Ca::create().unwrap();
+        let cluster = crate::cluster::Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let shared = shared_of("key-offer", cluster, &[]).await;
+        let offer = || to_hold("a", "aa", &[7; 32], &[9; 32]);
+        let held = || {
+            shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get("NodeKey/a")
+                .map(|key| key.spec.clone())
+        };
+        assert!(held().is_none());
+        // Both decisions saw an empty store. The first registration is now committed.
+        let stale = offer();
+        register_key(&shared, offer()).await.unwrap();
+        let first = held().unwrap();
+        assert_eq!(first["id"], "aa");
+        let before = shared.raft.metrics().borrow().last_applied;
+        register_key(&shared, stale).await.unwrap();
+        assert!(held().as_ref() == Some(&first), "the committed registration changed");
+        assert_eq!(
+            shared.raft.metrics().borrow().last_applied,
+            before,
+            "duplicate proposal"
+        );
     }
 
     /// The store drops its log after a write that takes a wrapped key out (kith-store's

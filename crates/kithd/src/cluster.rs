@@ -1401,22 +1401,9 @@ async fn leader_barrier(shared: &Shared) -> Result<u64, kith_api::store::Error> 
     Ok(index)
 }
 
-/// [`register`] for the node the cluster started on, at each start, and the only way it is called for it:
-/// it makes its Node only while the store holds no Node at all (the start that made the cluster, or one
-/// that ended before its Node was in), so a node deleted stays deleted across its restart. False: its Node
-/// is gone, or is a joiner's under the name (another certificate), and nothing was written.
-/// It waits first for the store to have applied what the cluster committed (on the leader, Raft's
-/// linearizable read; on any other node, all the log it holds, of the term it is in, and then a
-/// barrier write through the leader, applied here): until then a
-/// Node that is there may not show, and one deleted may.
-pub async fn register_first(
-    shared: &Shared,
-    name: &str,
-    address: &str,
-    id: u64,
-    print: &str,
-    more: serde_json::Value,
-) -> Result<bool, kith_api::store::Error> {
+/// Before registering something once, make sure a committed registration cannot
+/// still be missing from this control node's local view.
+pub(crate) async fn committed_here(shared: &Shared) -> Result<(), kith_api::store::Error> {
     let unsaid =
         |e: &dyn std::fmt::Display| kith_api::store::Error::Io(format!("no leader to say what the store holds: {e}"));
     // The leader: its store has what a quorum says is committed once the read index is applied.
@@ -1435,6 +1422,26 @@ pub async fn register_first(
         }
         Err(e) => return Err(unsaid(&e)),
     }
+    Ok(())
+}
+
+/// [`register`] for the node the cluster started on, at each start, and the only way it is called for it:
+/// it makes its Node only while the store holds no Node at all (the start that made the cluster, or one
+/// that ended before its Node was in), so a node deleted stays deleted across its restart. False: its Node
+/// is gone, or is a joiner's under the name (another certificate), and nothing was written.
+/// It waits first for the store to have applied what the cluster committed (on the leader, Raft's
+/// linearizable read; on any other node, all the log it holds, of the term it is in, and then a
+/// barrier write through the leader, applied here): until then a
+/// Node that is there may not show, and one deleted may.
+pub async fn register_first(
+    shared: &Shared,
+    name: &str,
+    address: &str,
+    id: u64,
+    print: &str,
+    more: serde_json::Value,
+) -> Result<bool, kith_api::store::Error> {
+    committed_here(shared).await?;
     let (has_none, own) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let own = state.store.get(&node_key(name)).map(|node| {
