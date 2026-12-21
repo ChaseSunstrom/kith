@@ -221,6 +221,94 @@ fn held(dir: &Path) -> (BTreeSet<String>, Vec<(PathBuf, Duration)>) {
     (blobs, others)
 }
 
+/// Keep at most one read in flight. A slow disk must not delay the other copies or their reports.
+#[derive(Default)]
+struct Scrub {
+    last: Option<String>,
+    resume: Option<Instant>,
+    checking: tokio::task::JoinSet<(String, std::io::Result<Option<BadCopy>>)>,
+}
+
+impl Scrub {
+    /// Walk the existing sorted names, then rest for a day. A restart begins a fresh pass.
+    fn next<'a>(&mut self, have: &'a BTreeSet<String>, now: Instant) -> Option<&'a str> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if self.resume.is_some_and(|until| now < until) || have.is_empty() {
+            return None;
+        }
+        let next = match &self.last {
+            Some(last) => have.range::<String, _>((Excluded(last), Unbounded)).next(),
+            None => have.first(),
+        };
+        if next.is_none() || next == have.last() {
+            self.last = None;
+            self.resume = Some(now + Duration::from_secs(86400));
+        } else {
+            self.last = next.cloned();
+        }
+        next.map(String::as_str)
+    }
+
+    fn tick(&mut self, dir: &Path, have: &mut BTreeSet<String>, now: Instant) -> std::io::Result<()> {
+        if let Some(checked) = self.checking.try_join_next() {
+            let (name, bad) = checked.map_err(std::io::Error::other)?;
+            if let Some(bad) = bad?
+                && remove_spoiled(&dir.join(&name), bad)?
+            {
+                have.remove(&name);
+            }
+        }
+        if self.checking.is_empty()
+            && let Some(name) = self.next(have, now)
+        {
+            let (path, name) = (dir.join(name), name.to_owned());
+            self.checking.spawn_blocking(move || {
+                let result = spoiled(&path, &name);
+                (name, result)
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Keep the descriptor until the next round so its inode number cannot be reused.
+struct BadCopy {
+    file: std::fs::File,
+    before: std::fs::Metadata,
+}
+
+fn spoiled(path: &Path, name: &str) -> std::io::Result<Option<BadCopy>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(std::io::Error::other("expected a regular blob file"));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file)?;
+    let bad = &hasher.finalize().to_hex()[..62] != name;
+    Ok(bad.then_some(BadCopy { file, before }))
+}
+
+/// Only the replication loop removes named files. If another copy took its place, leave it alone.
+fn remove_spoiled(path: &Path, bad: BadCopy) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let current = std::fs::symlink_metadata(path)?;
+    let checked = bad.file.metadata()?;
+    if current.dev() != checked.dev()
+        || current.ino() != checked.ino()
+        || checked.len() != bad.before.len()
+        || checked.modified()? != bad.before.modified()?
+    {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
 /// What a copy comes to, once it has ended, as its callers see it.
 type Answer = watch::Receiver<Option<Result<(), String>>>;
 
@@ -358,6 +446,7 @@ async fn fetch_many(
 pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let (dir, me) = (dir(&shared), shared.members.me().to_string());
     let mut said = String::new();
+    let mut scrub = Scrub::default();
     // The blobs a Blob has named since this kithd started.
     let mut named_once: BTreeSet<String> = BTreeSet::new();
     loop {
@@ -382,11 +471,16 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 .collect();
             (wants(&state.store), addresses, workers)
         };
-        let (have, others) = held(&dir);
+        let (mut have, others) = held(&dir);
+        let now = Instant::now();
+        if let Err(e) = scrub.tick(&dir, &mut have, now)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("kithd: checking a stored blob: {e}");
+        }
         if wants.is_empty() && have.is_empty() && others.is_empty() {
             continue;
         }
-        let now = Instant::now();
         let here = |node: &&str| shared.members.lost_for(node, now).is_some_and(|gone| gone < AWAY);
         let mut live: Vec<&str> = addresses.keys().map(String::as_str).filter(here).collect();
         if !live.contains(&me.as_str()) {
@@ -995,6 +1089,79 @@ mod tests {
             state.store.set_status(&format!("Blob/default/{name}"), status).unwrap();
         }
         (shared, name, holder)
+    }
+
+    #[tokio::test]
+    async fn scrub_removes_a_held_copy_whose_bytes_do_not_match_its_name() {
+        use std::sync::atomic::Ordering;
+        let (shared, name, peer) = copier("scrub-fetch").await;
+        let dir = dir(&shared);
+        put(&dir, BYTES, Some(&name)).unwrap();
+        let path = dir.join(&name);
+        std::fs::write(&path, &BYTES[..BYTES.len() - 1]).unwrap();
+        let (mut have, _) = held(&dir);
+        let mut scrub = Scrub::default();
+        let now = Instant::now();
+        scrub.tick(&dir, &mut have, now).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while have.contains(&name) {
+                tokio::task::yield_now().await;
+                scrub.tick(&dir, &mut have, now).unwrap();
+            }
+        })
+        .await
+        .expect("corrupt file still advertised");
+        assert!(!path.exists());
+
+        let wanted = wants(&shared.store.lock().unwrap().store);
+        let (fetches, _) = plan(&wanted, &have, "a", &["a", "b"]);
+        let addresses = BTreeMap::from([("b".into(), peer.address.clone())]);
+        peer.gate.send(true).unwrap();
+        let client = &shared.cluster.as_ref().unwrap().client;
+        assert_eq!(fetch_many(client, &dir, &addresses, fetches).await, "");
+        assert_eq!(peer.served.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(path).unwrap(), BYTES);
+    }
+
+    #[test]
+    fn scrub_leaves_a_good_copy_and_checks_each_blob_once_a_day() {
+        let dir = crate::scratch::Scratch::new("scrub-good");
+        put(&dir, b"one", None).unwrap();
+        put(&dir, b"two", None).unwrap();
+        let incoming = Incoming::new(&dir).unwrap();
+        let (have, _) = held(&dir);
+        assert_eq!(have.len(), 2);
+        let mut scrub = Scrub::default();
+        let now = Instant::now();
+        for name in &have {
+            assert_eq!(scrub.next(&have, now), Some(name.as_str()));
+            assert!(spoiled(&dir.join(name), name).unwrap().is_none());
+        }
+        assert_eq!(scrub.next(&have, now + Duration::from_secs(86399)), None);
+        assert_eq!(
+            scrub.next(&have, now + Duration::from_secs(86400)),
+            have.first().map(String::as_str)
+        );
+        assert_eq!(held(&dir).0, have);
+        assert!(incoming.path().exists());
+    }
+
+    #[test]
+    fn scrub_keeps_a_replacement_and_never_follows_a_link() {
+        let dir = crate::scratch::Scratch::new("scrub-replaced");
+        let (name, _) = put(&dir, b"one", None).unwrap();
+        let path = dir.join(&name);
+        std::fs::write(&path, b"bad").unwrap();
+        let bad = spoiled(&path, &name).unwrap().unwrap();
+        let moved = dir.join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"one").unwrap();
+        assert!(!remove_spoiled(&path, bad).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(spoiled(&path, &name).is_err());
+        assert_eq!(std::fs::read(moved).unwrap(), b"bad");
     }
 
     #[tokio::test]

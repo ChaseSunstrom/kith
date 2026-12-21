@@ -257,6 +257,10 @@ kith blob get NAME -o backup.tar  # from any node, whichever nodes hold them
   Standard output, pipes and character devices receive bytes as they arrive.
 - Each node can fetch up to three missing blobs at once during background replication.
   Requests for the same blob still share one transfer.
+- Each node checks one stored file at a time in the background. It waits a day between
+  passes and starts a fresh pass after a restart. If a file no longer matches its name,
+  the node removes its damaged copy. A node meant to hold the blob then requests it from
+  a peer. Recovery requires another good copy.
 
 ### Files in and out of a volume
 
