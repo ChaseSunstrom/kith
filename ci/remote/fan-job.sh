@@ -1,0 +1,27 @@
+#!/bin/sh
+# What a node runs, as its Job's command. It takes CACHE (the node's Volume) and WORK (scratch),
+# REPO, COMMIT, BASES (what GitHub has that the bundle builds on, or COMMIT itself), ARGS, IDX, N,
+# PART, CAP_MB. Its last line is SUMMARY, then the failures as FAILED lines are above it.
+cache=${CACHE:-/cache} work=${WORK:-/work}
+mkdir -p "$cache" "$work" && exec 9>"$cache/lock" && flock 9 || exit 1
+cd "$cache" && mkdir -p cargo in src || exit 1
+warm=cold; [ ! -d target ] || warm=warm
+find in -type f -mtime +1 -delete
+mb=$(du -sm target 2>/dev/null | cut -f1); [ "${mb:-0}" -lt "$CAP_MB" ] || { rm -rf target; warm=cold; }
+export CARGO_HOME=$cache/cargo CARGO_TARGET_DIR=$cache/target HOME=$work
+t0=$(date +%s)
+cd src && { [ -d .git ] || git init -q; } || exit 1
+[ "$REPO" = bundle ] || git fetch -q --depth 1 "$REPO" $BASES || { echo "SUMMARY exit=2 why=fetch"; exit 2; }
+[ ! -f "../in/$COMMIT.bundle" ] || git bundle unbundle "../in/$COMMIT.bundle" >/dev/null || { echo "SUMMARY exit=2 why=bundle"; exit 2; }
+git checkout -q -f --detach "$COMMIT" && git clean -fdxq || { echo "SUMMARY exit=2 why=checkout"; exit 2; }
+if ! cargo test $ARGS -- --list --format terse >"$work/raw.txt" 2>"$work/err.txt"; then
+    tail -40 "$work/err.txt"; echo "SUMMARY exit=101 why=listing"; exit 101
+fi
+sed -n "s/: test\$//p" "$work/raw.txt" | LC_ALL=C sort -u >"$work/all.txt"
+awk -v N="$N" -v I="$IDX" "$PART" "$work/all.txt" >"$work/mine.txt"
+xargs -r -d "\n" cargo test --no-fail-fast $ARGS -- --exact <"$work/mine.txt" >"$work/out.txt" 2>&1
+code=$?; [ "$code" = 0 ] || code=101
+sed -n "s/^test \(.*\) \.\.\. FAILED\$/FAILED \1/p" "$work/out.txt"
+grep -E -A2 "panicked at|^error" "$work/out.txt" | head -150
+echo "SUMMARY exit=$code host=$(hostname) cache=$warm cpus=$(nproc) of=$(wc -l <"$work/all.txt") share=$(wc -l <"$work/mine.txt") $(awk "/^test result:/ { p += \$4; f += \$6; i += \$8 } END { print \"passed=\" p + 0, \"failed=\" f + 0, \"ignored=\" i + 0 }" "$work/out.txt") secs=$(($(date +%s) - t0))"
+exit $code

@@ -355,13 +355,25 @@ EOF
 echo "$@" >"$FAKE_RAN"
 exit 7
 EOF
-    # shellcheck disable=SC2031 # (the PATH of the subshell above is not wanted here)
-    for env in "env -u KITH_REMOTE" "env KITH_REMOTE=127.0.0.1:1 KITH_REMOTE_CREDS=$t"; do
+    fallback() {
+        expected=$1
+        shift
         : >"$t/ran"
         code=0
-        $env PATH="$t/bin:$PATH" FAKE_RAN="$t/ran" sh "$self" HEAD -p kithd -q 2>/dev/null || code=$?
-        [ "$code" = 7 ] || die "no fallback ($env): exit $code"
-        [ "$(cat "$t/ran")" = "test -p kithd -q" ] || die "fallback args ($env): $(cat "$t/ran")"
+        # shellcheck disable=SC2031 # (the PATH of the subshell above is not wanted here)
+        $env PATH="$t/bin:$PATH" FAKE_RAN="$t/ran" sh "$self" "$@" 2>/dev/null || code=$?
+        if [ -z "$expected" ]; then
+            [ "$code" = 64 ] && [ ! -s "$t/ran" ] || die "unknown commit fell through to cargo ($env)"
+        else
+            [ "$code" = 7 ] || die "no fallback ($env): exit $code"
+            grep -Fqx "test $expected" "$t/ran" || die "expected cargo test $expected ($env)"
+        fi
+    }
+    for env in "env -u KITH_REMOTE" "env KITH_REMOTE=127.0.0.1:1 KITH_REMOTE_CREDS=$t"; do
+        fallback "-p kithd -q" HEAD -p kithd -q
+        fallback "-p kithd --bin kithd netboot" -p kithd --bin kithd netboot
+        fallback "netboot" --fan HEAD netboot
+        fallback "" missing/commit/for/this/test
     done
     ok "with no cluster, cargo test runs here with the same args and exit status"
     echo "self-test passed"

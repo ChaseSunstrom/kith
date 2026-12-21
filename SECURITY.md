@@ -650,8 +650,10 @@ done as root.
 
 These are how kith is today. Each is a decision or a gap that is known; plan around it.
 
-- **Netboot (`PUT /v1/netboot`) is on for an hour at most, for a named machine's file.** Each
-  file is named with a random per-machine secret, so the MAC alone does not fetch it (HTTP and
+- **Netboot (`PUT /v1/netboot`) is on for an hour at most, for a named machine's file.** The timer
+  uses elapsed time as well as the wall clock. Moving the clock back cannot extend the elapsed
+  time limit. A forward jump or a suspend can bring the wall clock to its deadline first.
+  Each file is named with a random per-machine secret, so the MAC alone does not fetch it (HTTP and
   TFTP alike), and one peer's TFTP request does not end another's transfer; HTTP holds at most
   sixteen connections in all, two per named machine and two per address before naming, and TFTP
   eight transfers. Port 4011, where firmware asks again by unicast, answers only a peer on one of
