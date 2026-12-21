@@ -1010,6 +1010,30 @@ fn answers(
     is_second(slot) == live_gen(gens, surging, slots, &slot.owner, slot.replica)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RollStep {
+    Wait,
+    Replace,
+    Start,
+}
+
+/// Choose a step before changing any slots. A pending replacement can be
+/// discarded while its old generation still serves.
+fn roll_step(surge: Option<Option<Instant>>, ready: bool, allowed: impl FnOnce(bool) -> bool) -> RollStep {
+    let serving = match surge {
+        Some(Some(_)) => return RollStep::Wait, // The old generation is draining.
+        Some(None) => false,                    // Only the pending generation would stop.
+        None => ready,
+    };
+    if !allowed(serving) {
+        RollStep::Wait
+    } else if serving {
+        RollStep::Start
+    } else {
+        RollStep::Replace
+    }
+}
+
 /// Each node chooses its lowest changed replica locally. A serving replica must also wait
 /// for every other placement to report ready and each lower number to reach this revision.
 /// During a move only the node named by the scheduler speaks for a replica.
@@ -2144,16 +2168,12 @@ impl Controller {
                     let current = store.get(owner);
                     may_roll(serving, others_ready, pick, current, me, target.revision, unreachable)
                 };
-                match (self.surging.get(&at).map(|s| s.1), ready_pick) {
-                    // Its new replica is not ready, and what it was started as is not what is
-                    // wanted now: it is replaced (the old one answers meanwhile).
-                    (Some(None), _) if allowed(false) => vec![pick],
-                    // Wait if the placement changed or the old one is draining.
-                    (Some(_), _) => Vec::new(),
-                    (None, _) if !allowed(ready_pick) => {
+                let surge = self.surging.get(&at).map(|s| s.1);
+                match roll_step(surge, ready_pick, allowed) {
+                    RollStep::Wait => {
                         // (No note in a cluster: a status field only one node would say is
                         // rewritten by the others for ever.)
-                        if me.is_none() {
+                        if me.is_none() && surge.is_none() {
                             let note = notes.entry(owner.into()).or_default();
                             note.push(format!(
                                 "rolling update: replica {pick} is next, once the others are ready"
@@ -2161,8 +2181,8 @@ impl Controller {
                         }
                         Vec::new()
                     }
-                    (None, false) => vec![pick],
-                    (None, true) => {
+                    RollStep::Replace => vec![pick],
+                    RollStep::Start => {
                         // Beside the old, the new one starts first, unless it holds what is held
                         // once, or the node has no room for both.
                         let units: Vec<&Slot> = wanted
@@ -4134,6 +4154,30 @@ mod tests {
         let current = Some(&rolling_owner(&status));
         assert!(may_roll(false, false, 1, current, "b", Some(8), |_| true));
         assert!(!may_roll(true, true, 1, current, "b", Some(8), |_| true));
+    }
+
+    #[test]
+    fn rolling_update_dispatch_checks_failed_and_pending_replacements() {
+        use RollStep::*;
+        let mut owner = rolling_owner(&json!({"nodes":{"0":"a","1":"b"},"containers":[]}));
+        let step = |owner: &Resource, surge, ready| {
+            roll_step(surge, ready, |serving| {
+                may_roll(serving, false, 1, Some(owner), "b", Some(8), |_| true)
+            })
+        };
+        // A failed replica or a pending replacement can be retried without stopping
+        // a serving replica. A draining one has to finish first.
+        assert_eq!(step(&owner, None, false), Replace);
+        assert_eq!(step(&owner, Some(None), true), Replace);
+        assert_eq!(step(&owner, Some(Some(Instant::now())), true), Wait);
+        assert_eq!(step(&owner, None, true), Wait);
+        assert_eq!(roll_step(None, true, |serving| serving), Start);
+
+        // The old generation may still answer here after the scheduler has moved
+        // the new one away. Neither retry may go through on this node then.
+        owner.status.as_mut().unwrap()["nodes"]["1"] = json!("c");
+        assert_eq!(step(&owner, Some(None), true), Wait);
+        assert_eq!(step(&owner, None, false), Wait);
     }
 
     #[test]
