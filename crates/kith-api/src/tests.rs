@@ -2821,3 +2821,32 @@ fn session_recipe_costs_are_said() {
     let job = row("A Job that was running");
     assert!(job.contains("waits") && job.contains("starts over"), "{job}");
 }
+
+#[test]
+fn device_path_and_extra_nodes_are_plain_names_under_dev() {
+    let read = |fields: &str| {
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Device\nmetadata: {{ name: card }}\nspec: {{ node: n1, class: gpu, {fields} }}\n"
+        );
+        Resource::from_source(&text).and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>())
+    };
+    read("path: /dev/dri/card0, nodes: [/dev/dri/renderD128, /dev/nvidia-uvm]").unwrap();
+    read("nodes: []").unwrap();
+    for path in [
+        "",
+        "/dev",
+        "/dev/",
+        "dev/card0",
+        "/dev/a/",
+        "/dev/a/../b",
+        "/dev//a",
+        "/dev/./a",
+        "//dev/a",
+        "/tmp/a",
+    ] {
+        for fields in [format!("path: '{path}'"), format!("nodes: [/dev/ok, '{path}']")] {
+            let error = read(&fields).expect_err(&fields);
+            assert!(error.msg.contains("/dev/"), "{fields}: {}", error.msg);
+        }
+    }
+}

@@ -1849,7 +1849,6 @@ no_checks!(
     VolumeClaimSpec,
     ConfigMapSpec,
     SecretSpec,
-    DeviceSpec,
     PackageSpec,
     ReleaseSpec,
     RepositorySpec,
@@ -3200,6 +3199,27 @@ impl Spec for DnsRecordSpec {
             };
             if !ok {
                 return Err(format!("values: `{value}` is not {want}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A device node has one or more plain components below `/dev`. Recheck
+/// this when granting a device from a stored resource, including older data.
+pub fn device_path(path: &str) -> bool {
+    path.strip_prefix("/dev/")
+        .is_some_and(|rest| !rest.contains('\0') && rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+}
+
+impl Spec for DeviceSpec {
+    fn check(&self) -> Result<(), String> {
+        if self.path.as_deref().is_some_and(|path| !device_path(path)) {
+            return Err("spec.path: expected a plain path under /dev/".into());
+        }
+        for (n, path) in self.nodes.iter().enumerate() {
+            if !device_path(path) {
+                return Err(format!("spec.nodes[{n}]: expected a plain path under /dev/"));
             }
         }
         Ok(())

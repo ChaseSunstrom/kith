@@ -21,8 +21,7 @@ const DISCOVERED: &str = "kith.dev/discovered";
 /// On a Device or Seat kept while its hardware is gone (it was given namespaces): no claim gets it.
 pub(crate) const ABSENT: &str = "kith.dev/absent";
 
-/// Every label discovery writes. A worker's Device may carry these and no other
-/// (`crate::worker`): one added here is one a control node takes from a worker.
+/// Every label discovery writes. Adding a name here lets a worker set it.
 pub(crate) const LABELS: [&str; 14] = [
     DISCOVERED,
     ABSENT,
@@ -474,8 +473,18 @@ fn ours(resource: &Resource, node: &str) -> bool {
     discovered(resource) && resource.spec["node"] == node
 }
 
-/// A name of this node's it does not list, and the node that has it.
-type Held = (String, String);
+/// Labels a scan must leave unchanged, including the namespace grant. The
+/// ordered map lets the worker check compare both sets without allocating.
+pub(crate) fn admin_labels(resource: &Resource) -> impl Iterator<Item = (&String, &String)> {
+    resource
+        .metadata
+        .labels
+        .iter()
+        .filter(|(key, _)| !LABELS.contains(&key.as_str()))
+}
+
+/// A name this node cannot list and its owner. None means a hand-written resource.
+type Held = (String, Option<String>);
 
 /// What to do to the store to make this node's discovered `Device`s and `Seat` what was `found`:
 /// what to apply (new or changed), the keys to delete (gone), and what of its own it does not
@@ -487,7 +496,7 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
     for new in found {
         let theirs = whose_of(&nodes, &new.metadata.name);
         if !theirs.is_empty() && !theirs.contains(&node) {
-            held.push((new.key(), theirs.join(", ")));
+            held.push((new.key(), Some(theirs.join(", "))));
             continue;
         }
         match store.get(&new.key()) {
@@ -502,23 +511,21 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
                 changed.push(new.key());
             }
             Some(live) if ours(live, node) => {
-                // (The namespaces an admin gave it are theirs to set: a pass keeps the label there is.)
                 let mut wanted = new.clone();
-                if let Some(namespaces) = live.metadata.labels.get(crate::claims::NAMESPACES) {
-                    wanted
-                        .metadata
-                        .labels
-                        .insert(crate::claims::NAMESPACES.into(), namespaces.clone());
+                for (key, value) in admin_labels(live) {
+                    wanted.metadata.labels.insert(key.clone(), value.clone());
                 }
                 if live.metadata.labels != wanted.metadata.labels || live.spec != wanted.spec {
                     apply.push(wanted);
                 }
             }
             Some(live) if discovered(live) => {
-                held.push((new.key(), live.spec["node"].as_str().unwrap_or_default().to_string()));
+                held.push((
+                    new.key(),
+                    Some(live.spec["node"].as_str().unwrap_or_default().to_string()),
+                ));
             }
-            // (One someone wrote under the same name is theirs.)
-            Some(_) => {}
+            Some(_) => held.push((new.key(), None)),
         }
     }
     let live = store.list(Some("Device")).chain(store.list(Some("Seat")));
@@ -570,14 +577,18 @@ fn held_lines(said: &mut Vec<Held>, held: Vec<Held>) -> Vec<String> {
     if *said == held {
         return Vec::new();
     }
-    *said = held;
     let line = |(key, node): &Held| {
+        let Some(node) = node else {
+            return format!("kithd: devices: this node's {key} is not listed: a hand-written resource has that name");
+        };
         format!(
             "kithd: devices: this node's {key} is not listed: node {node} has that name (give one of the \
              two nodes another name; or, if {node} should not have it, delete that {key})"
         )
     };
-    said.iter().map(line).collect()
+    let lines = held.iter().filter(|entry| !said.contains(entry)).map(line).collect();
+    *said = held;
+    lines
 }
 
 /// Keep the store's `Device`s and `Seat` of this node as `/sys` says, until stopped.
@@ -1286,9 +1297,9 @@ mod tests {
     }
 
     /// A name of this node's that another node's discovery made a Device under is not listed, and
-    /// said once: again only when what is held changes. One a person wrote is theirs, silently.
+    /// said once: again only when what is held changes. A hand-written resource keeps its name too.
     #[test]
-    fn held_name_is_said_once_and_a_persons_is_not() {
+    fn held_names_are_reported_once_without_replacing_a_persons_device() {
         let root = tree("held");
         laptop(&root);
         let found = scan(&root, "n1");
@@ -1304,13 +1315,16 @@ mod tests {
             .apply(written(&hand.replace("HAND", &found[1].metadata.name)))
             .unwrap();
         let (apply, gone, held) = changes(&store, "n1", &found);
-        assert_eq!(held, [(found[0].key(), "n".to_string())]);
+        assert_eq!(held, [(found[0].key(), Some("n".to_string())), (found[1].key(), None)]);
         assert_eq!(apply.len(), found.len() - 2, "neither is written over");
         assert!(gone.is_empty(), "a worker takes nothing of another node's away");
         let mut said = Vec::new();
         let lines = held_lines(&mut said, held.clone());
         assert!(
-            lines.len() == 1 && lines[0].contains(&found[0].key()) && lines[0].contains("node n "),
+            lines.len() == 2
+                && lines[0].contains(&found[0].key())
+                && lines[0].contains("node n ")
+                && lines[1].contains("hand-written"),
             "{lines:?}"
         );
         assert!(held_lines(&mut said, held).is_empty(), "said once");
@@ -1323,7 +1337,7 @@ mod tests {
         store.apply(node("n1-gpu", "worker")).unwrap();
         let (apply, _, held) = changes(&store, "n1", &found);
         let gpu = found.iter().find(|r| r.metadata.name.starts_with("n1-gpu-")).unwrap();
-        assert!(held.contains(&(gpu.key(), "n1-gpu".to_string())), "{held:?}");
+        assert!(held.contains(&(gpu.key(), Some("n1-gpu".to_string()))), "{held:?}");
         assert!(apply.iter().all(|r| r.key() != gpu.key()));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1356,6 +1370,55 @@ mod tests {
         let (apply, _, held) = changes(&after, "w-b", &found);
         assert!(apply.iter().any(|r| r.key() == early.key()) && held.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pass_keeps_labels_it_does_not_own() {
+        let root = tree("extra-labels");
+        laptop(&root);
+        let found = scan(&root, "n1");
+        let mut store = Store::default();
+        store.apply(node("n1", "worker")).unwrap();
+        for fresh in &found {
+            let mut old = fresh.clone();
+            old.metadata.labels.insert("rack".into(), "lab".into());
+            old.metadata.labels.insert("driver".into(), "obsolete".into());
+            old.metadata.labels.insert(ABSENT.into(), "true".into());
+            store.apply(old).unwrap();
+        }
+        let (apply, gone, _) = changes(&store, "n1", &found);
+        assert!(gone.is_empty());
+        assert_eq!(apply.len(), found.len());
+        for updated in apply {
+            let fresh = found.iter().find(|r| r.key() == updated.key()).unwrap();
+            let mut expected = fresh.metadata.labels.clone();
+            expected.insert("rack".into(), "lab".into());
+            assert_eq!(updated.metadata.labels, expected);
+            store.apply(updated).unwrap();
+        }
+        assert!(changes(&store, "n1", &found).0.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_shadowed_device_is_said_once() {
+        let root = tree("shadowed");
+        laptop(&root);
+        let found = scan(&root, "n1");
+        let mut store = Store::default();
+        store.apply(node("n1", "worker")).unwrap();
+        let mut said = Vec::new();
+        let mut notice = |store: &Store| held_lines(&mut said, changes(store, "n1", &found).2);
+        for device in &found[..2] {
+            let mut hand = device.clone();
+            hand.metadata.labels.remove(DISCOVERED);
+            store.apply(hand).unwrap();
+            let lines = notice(&store);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(&device.key()) && lines[0].contains("hand-written"));
+            assert!(notice(&store).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// An admin's `kith.dev/namespaces` on this node's Device is not one discovery takes back: a

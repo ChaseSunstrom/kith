@@ -16,9 +16,14 @@ its `spec` has `node`, `class` and the device node as `path`. The class is `gpu`
   device also `bus`, its port (`1-2`), and `serial`, a hash of its serial where it says one:
   its ids are the stick's own to say, so name one stick by `serial` or `bus` with
   `kith.dev/node`; another serial (or none) in its port takes it from its holder.
-- `NODE-seat0` is a `Seat` naming the node's displays, inputs, sound cards and GPUs. What
-  carries `kith.dev/discovered` is kept in step (rewritten if you edit it, deleted when the
-  hardware goes); a `Device` or `Seat` you wrote yourself is never touched.
+- `NODE-seat0` is a `Seat` naming the node's displays, inputs, sound cards and GPUs. A rescan
+  refreshes the hardware labels on a discovered `Device` or `Seat` and keeps labels you add
+  outside that set, such as `rack`. A worker can only repeat those labels unchanged. A resource
+  you write by hand keeps its name. If it hides a discovered one, kithd logs the collision
+  once until the name is free again.
+- For a device node, use a path under `/dev/` for `spec.path` and every entry in `spec.nodes`.
+  Kith rejects empty components, `.` and `..` at apply time. The node checks the paths again
+  before granting access to a container.
 - Do not name nodes `alpha` and `alpha-gpu`: a Device belongs to the node with the longest name
   that starts it. A join that would take a listed Device is refused.
 - **NVIDIA's own driver.** A card on it also has `nodes`: what CUDA, OpenGL and Vulkan open

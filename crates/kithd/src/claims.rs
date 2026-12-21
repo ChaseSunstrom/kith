@@ -512,15 +512,6 @@ pub fn writes(store: &Store) -> Vec<(String, Option<Value>)> {
         .collect()
 }
 
-/// Whether `p` names something under /dev: `/dev/` and then one or more plain names, none
-/// empty, `.` or `..` (`/dev`, `/dev/`, `/dev//x`, `/dev/./x` and `//dev/x` are all refused).
-fn in_dev(p: &str) -> bool {
-    let Some(rest) = p.strip_prefix("/dev/") else {
-        return false;
-    };
-    rest.split('/').all(|c| !matches!(c, "" | "." | ".."))
-}
-
 /// The kernel subsystems (`/sys/dev/char/MAJ:MIN/subsystem`) whose character devices are raw
 /// access to a disk, flash, a TPM, persistent or physical memory, a bus or the CPU's registers;
 /// their majors are not fixed. (A list to deny, not one to allow: a Device is set by the admin
@@ -640,7 +631,7 @@ fn granted_with(
             // not a character device here (a disk, a file, /dev/mem) grants nothing, and the
             // workload is not run (said in its status) rather than run without its device.
             let bad = spec.path.iter().chain(&spec.nodes).find_map(|p| {
-                let why = if in_dev(p) {
+                let why = if kith_api::kinds::device_path(p) {
                     node_ok(p).err()?
                 } else {
                     "is not a plain path under /dev"
@@ -1631,16 +1622,14 @@ spec: { node: b, devices: [b-usb0] }
             "{ node: a, class: gpu, path: //dev/x }",
             "{ node: a, class: gpu, path: /dev/dri/card1, nodes: [''] }",
         ] {
-            let forged = format!(
-                "---\napiVersion: kith.dev/v1\nkind: Device\nmetadata: {{ name: a-gpu-card1 }}\nspec: {spec}\n"
-            );
-            let source = [
-                forged,
-                claim("cuda", "{ device: a-gpu-card1 }"),
-                workload("train", "[cuda]"),
-            ]
-            .concat();
-            let on_a = granted(&self::store(&source), "a", &empty);
+            // Seed the stored value directly. New manifests are now rejected
+            // before they reach this independent check at grant time.
+            let mut store = store(&[claim("cuda", "{ device: a-gpu-card1 }"), workload("train", "[cuda]")].concat());
+            let mut forged = store.get("Device/a-gpu-card0").unwrap().clone();
+            forged.metadata.name = "a-gpu-card1".into();
+            forged.spec = kith_yaml::from_node(&kith_yaml::parse(spec).unwrap()[0]).unwrap();
+            store.put(forged);
+            let on_a = granted(&store, "a", &empty);
             assert!(on_a["Workload/default/train"].devices.is_empty(), "{spec}");
             assert!(on_a["Workload/default/train"].classes.is_empty(), "{spec}");
         }
@@ -1667,24 +1656,16 @@ spec: { node: b, devices: [b-usb0] }
             workload("app", "[apps]"),
         ]
         .concat();
-        let hardware = |gpu: &str| {
-            let hardware = HARDWARE.replace("spec: { node: a, class: gpu, path: /dev/dri/card0 }", gpu);
-            let mut store = Store::default();
-            for resource in Resource::from_source(&format!("{hardware}---\n{client}")).unwrap() {
-                store.apply(resource.unwrap()).unwrap();
-            }
-            store
-        };
-        let real = granted(
-            &hardware("spec: { node: a, class: gpu, path: /dev/dri/card0 }"),
-            "a",
-            &root,
-        );
+        let mut stored = store(&client);
+        let real = granted(&stored, "a", &root);
         assert_eq!(
             real["Workload/default/app"].devices,
             [PathBuf::from("/dev/dri/renderD128")]
         );
-        let forged = granted(&hardware("spec: { node: a, class: gpu, path: /etc/card0 }"), "a", &root);
+        let mut gpu = stored.get("Device/a-gpu-card0").unwrap().clone();
+        gpu.spec["path"] = "/etc/card0".into();
+        stored.put(gpu);
+        let forged = granted(&stored, "a", &root);
         assert!(forged["Workload/default/app"].devices.is_empty());
         assert!(forged["Workload/default/app"].classes.is_empty());
         let _ = std::fs::remove_dir_all(&root);

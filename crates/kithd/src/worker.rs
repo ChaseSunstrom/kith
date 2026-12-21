@@ -753,31 +753,22 @@ pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource) -> Res
                         .get(DISCOVERED)
                         .is_some_and(|made| made == "true")
             };
-            // The labels discovery writes and no other, a claim's selector reads them: with
-            // one of its own choosing, this node's Device would be one more that a claim made
-            // for another node's comes to. And a name that is its own (`devices::whose`): one
-            // that starts as its own do, and as no other node's with a longer name does (`w`
-            // does not make `w-b-gpu-card0`: node `w-b` would then leave its own out).
+            // A worker can report discovery labels for its node, but it cannot
+            // add, change or remove an admin's selectors or namespace grants.
             let class = resource.spec["class"].as_str();
-            let plain = resource
-                .metadata
-                .labels
-                .iter()
-                .all(|(label, value)| match label.as_str() {
-                    "kith.dev/node" => value == node,
-                    "class" => Some(value.as_str()) == class,
-                    // (Checked below: the label is an admin's, not this node's to write.)
-                    crate::claims::NAMESPACES => true,
-                    other => crate::devices::LABELS.contains(&other),
-                });
-            if !(own(resource) && live.is_none_or(own) && plain) {
+            let labels = &resource.metadata.labels;
+            if !own(resource)
+                || !live.is_none_or(own)
+                || labels.get("kith.dev/node").is_some_and(|value| value != node)
+                || labels.get("class").is_some_and(|value| Some(value.as_str()) != class)
+            {
                 return Err(refused(&key, "it is not one this node's hardware made"));
             }
-            // The namespaces a Device or Seat is given to are set by an admin, and kept as the store has
-            // them: a worker neither adds, changes nor takes that label away.
-            let namespaces = |resource: &Resource| resource.metadata.labels.get(crate::claims::NAMESPACES).cloned();
-            if namespaces(resource) != live.and_then(namespaces) {
-                return Err(refused(&key, "its kith.dev/namespaces label is an admin's to set"));
+            if !crate::devices::admin_labels(resource).eq(live.into_iter().flat_map(crate::devices::admin_labels)) {
+                return Err(refused(
+                    &key,
+                    "only an admin can set labels outside discovery, including kith.dev/namespaces",
+                ));
             }
             // A Device's class is what its hardware was found to be: a live one keeps the class it has.
             if live.is_some_and(|live| live.spec["class"] != resource.spec["class"]) {
@@ -1722,6 +1713,35 @@ spec: { volume: there, every: 1d }
             let refused = try_as(&store, "w", report_of("w", "Workload/default/web", said(forged)));
             assert!(refused.is_err(), "{forged}");
         }
+    }
+
+    #[test]
+    fn a_worker_can_only_echo_the_admins_device_labels() {
+        let mut store = store();
+        let mut device: Resource = serde_json::from_value(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Device",
+            "metadata": { "name": "w-gpu-card0", "labels": { DISCOVERED: "true", "kith.dev/node": "w", "rack": "east" } },
+            "spec": { "node": "w", "class": "gpu", "path": "/dev/dri/card0" },
+        })).unwrap();
+        let ask = |store: &Store, device: &Resource| {
+            try_as(
+                store,
+                "w",
+                Command::Apply {
+                    resources: vec![device.clone()],
+                    at: 0,
+                },
+            )
+            .is_ok()
+        };
+        assert!(!ask(&store, &device));
+        store.apply(device.clone()).unwrap();
+        device.metadata.labels.insert("driver".into(), "amdgpu".into());
+        assert!(ask(&store, &device));
+        device.metadata.labels.insert("rack".into(), "west".into());
+        assert!(!ask(&store, &device));
+        device.metadata.labels.remove("rack");
+        assert!(!ask(&store, &device));
     }
 
     #[test]

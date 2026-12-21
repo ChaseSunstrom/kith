@@ -824,11 +824,13 @@ spec:
     #[test]
     fn a_path_in_the_store_is_not_trusted_and_a_seat_with_nothing_to_look_at_is_not_judged() {
         let mut tv = Tv::new("paths");
+        // Model a value already stored before device paths were checked at apply.
+        let keyboard = tv.store.get("Device/a-kbd").unwrap().clone();
         let device = |node: &str, path: &str| {
-            let source = format!(
-                "apiVersion: kith.dev/v1\nkind: Device\nmetadata: {{ name: a-kbd }}\nspec: {{ node: {node}, class: input, path: {path} }}\n"
-            );
-            Resource::from_source(&source).unwrap().remove(0).unwrap()
+            let mut device = keyboard.clone();
+            device.spec["node"] = node.into();
+            device.spec["path"] = path.into();
+            device
         };
         let inputs = |tv: &Tv| {
             plan(&tv.store, "a", &tv.dir)
@@ -847,13 +849,13 @@ spec:
             "/dev/input/event0x",
             "/dev/input/event0/..",
         ] {
-            tv.store.apply(device("a", path)).unwrap();
+            tv.store.put(device("a", path));
             assert!(inputs(&tv).is_empty(), "{path}");
         }
         // A Device of another node is not read, whatever its path.
-        tv.store.apply(device("b", "/dev/input/event0")).unwrap();
+        tv.store.put(device("b", "/dev/input/event0"));
         assert!(inputs(&tv).is_empty());
-        tv.store.apply(device("a", "/dev/input/event7")).unwrap();
+        tv.store.put(device("a", "/dev/input/event7"));
         assert_eq!(inputs(&tv), [tv.dir.join("input/event7").to_string_lossy()]);
         // A seat with no card and no input (a GPU alone) keeps what a session POSTed.
         let mut gpu = self::store(SEATED);
