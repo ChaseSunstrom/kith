@@ -2371,6 +2371,76 @@ pub(crate) mod pinned_peer {
         assert_eq!(answer.headers()[crate::raft::READS], "1");
     }
 
+    #[tokio::test]
+    async fn activity_route_for_an_identity() {
+        use kith_store::openraft::BasicNode;
+        let ca = pki::Ca::create().unwrap();
+        let me = node(&ca, "a");
+        let shared = shared_with("seat-activity", me.clone(), &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .initialize(std::collections::BTreeMap::from([(id, BasicNode::new(""))]))
+            .await
+            .unwrap();
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(20)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "
+apiVersion: kith.dev/v1
+kind: Seat
+metadata: { name: desk }
+spec: { node: a, devices: [] }
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: { name: session }
+spec: { rules: [{ kinds: [Seat], verbs: [apply] }] }
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: { name: session }
+spec: { role: session, subjects: [alice] }
+";
+        let mut resources: Vec<_> = kith_api::Resource::from_source(source)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let mut person = |name: &str| {
+            let (cert, key, public) = ca.issue_user(name).unwrap();
+            let spec = serde_json::json!({"publicKey":public});
+            let text = format!("apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {{name: {name}}}\nspec: {spec}\n");
+            resources.push(kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap());
+            Identity {
+                name: name.into(),
+                ca: ca.cert.clone(),
+                cert,
+                key,
+            }
+        };
+        let (alice, bob) = (person("alice"), person("bob"));
+        shared.submit(Command::Apply { resources, at: 1 }).await.unwrap();
+        let address = serving(shared.clone(), &me).await;
+        let endpoint = format!("https://{address}/v1/seats/desk/activity");
+        let (status, _) = call_as(&alice, |client| client.post(format!("{endpoint}?state=fullscreen"))).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            call_as(&bob, |client| client.post(format!("{endpoint}?state=idle")))
+                .await
+                .0,
+            403
+        );
+        let state = shared.store.lock().unwrap();
+        assert_eq!(
+            state.store.get("Seat/desk").unwrap().status.as_ref().unwrap()["activity"],
+            "fullscreen"
+        );
+    }
+
     /// A call to `address` as `who`: its status, and what it said.
     async fn call_as(
         who: &Identity,

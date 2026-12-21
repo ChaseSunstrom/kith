@@ -2582,7 +2582,7 @@ impl Controller {
             let Some(handle) = slot.handle.as_ref().filter(|_| !slot.leaving) else {
                 continue;
             };
-            let asked = tunes.get(&slot.owner).copied();
+            let asked = tunes.get(&slot.owner).map(crate::seats::Tune::limits);
             if asked.is_none() && slot.tuned.is_none() && !slot.idle {
                 continue;
             }
@@ -2674,6 +2674,9 @@ impl Controller {
                         .collect();
                     if !message.is_empty() {
                         c["message"] = json!(message.join("; "));
+                    }
+                    if let Some(tune) = tunes.get(&key) {
+                        tune.explain(&mut c);
                     }
                     // (The logs of a replica replaced beside the old are those of the new: `log_of`.)
                     if is_second(slot) {

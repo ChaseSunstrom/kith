@@ -213,15 +213,20 @@ spec:
   seat's sound card plays (any playback counts, music too), `active` for three minutes after its
   keyboard, mouse or pad is touched (kithd notes only that something came, never what), `idle`
   otherwise. A seat nobody holds is idle, and one with no sound card or input is left as it is.
-  A session may say better with `POST
-  /v1/seats/desk-seat0/activity?state=active|idle|fullscreen` (it needs an Identity whose Role
-  may apply `Seat`s): a POST wins for ten minutes, then kithd judges again. Posting the same
+  A session can report `active`, `idle` or `fullscreen`. Run `kith seat activity desk-seat0 fullscreen`
+  when a game takes the screen. Use `kith seat activity desk-seat0 idle` when it finishes.
+  The command sends `POST /v1/seats/desk-seat0/activity?state=fullscreen` or the selected state.
+  Over TLS, the Identity needs a Role that may apply `Seat`s.
+  A change wins for ten minutes, then kithd judges again. Posting the same
   value again does not extend the ten minutes (there is no heartbeat yet): a session that must
   stay `fullscreen` longer than that has a sound card or input that says so. (A POST of the value
   already there, or one made before the node first looks at the seat, is not seen as a POST.) A plan with
   `waitForIdleSeats` waits for a node whose seat is `active` or `fullscreen`.
 - A workload with `yieldTo` runs on a twentieth of a CPU on that seat's node while the seat is
   in a state it names, and gets its limit back when the state changes (about ten seconds).
+  While a replica yields, its unit's `message` in `status.containers` names the seat and
+  activity, for example `yielding CPU to desk-seat0 (fullscreen)`.
+  Replicas on other nodes keep their CPU limits.
 - A template that says `priority: idle` goes further down: `cpu.idle`, the lowest `io.weight` and
   a `memory.high`, on every node and whatever the seat does. Batch work beside a desktop takes
   only spare cycles (see [idle work](workloads.md#idle-work)).

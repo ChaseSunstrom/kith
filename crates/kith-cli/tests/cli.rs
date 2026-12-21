@@ -1899,3 +1899,55 @@ fn blob_put_and_get_stream_a_64_mib_blob_within_a_memory_cap() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("64 MiB"));
 }
+
+#[test]
+fn seat_activity_posts_the_state() {
+    use std::io::{BufRead, BufReader, Write};
+    let sb = Sandbox::short("seat-activity");
+    let socket = sb.path().join("kithd.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let run = |seat: &str, state: &str| {
+        Command::new(env!("CARGO_BIN_EXE_kith"))
+            .args(["seat", "activity", seat, state])
+            .env("KITH_SOCKET", &socket)
+            .env_remove("KITH_STORE")
+            .output()
+            .unwrap()
+    };
+    let server = std::thread::spawn(move || {
+        let answer = |reply: &str| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let lines: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect();
+
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            lines[0].clone()
+        };
+        assert_eq!(answer("{}"), "GET /v1/cluster HTTP/1.1");
+        answer(r#"{"seat":"a-seat0","activity":"fullscreen"}"#)
+    });
+    let result = run("a-seat0", "fullscreen");
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("fullscreen"));
+    assert_eq!(
+        server.join().unwrap(),
+        "POST /v1/seats/a-seat0/activity?state=fullscreen HTTP/1.1"
+    );
+    for (name, state, why) in [
+        ("a-seat0", "other", "invalid value"),
+        ("../desk", "active", "invalid name"),
+    ] {
+        let result = run(name, state);
+        assert!(!result.status.success());
+        let reason = String::from_utf8_lossy(&result.stderr);
+        assert!(reason.contains(why), "{reason}");
+    }
+}

@@ -166,6 +166,11 @@ enum Command {
     },
     /// Print the JSON Schema of a kind, or list the kinds
     Schema { kind: Option<String> },
+    /// Report the activity of a seat
+    Seat {
+        #[command(subcommand)]
+        command: SeatCommand,
+    },
     /// Manage the nodes of the cluster
     Node {
         #[command(subcommand)]
@@ -553,6 +558,16 @@ fn peer_text(answer: &serde_json::Value) -> Result<String, String> {
     Ok(format!(
         "{name}'s WireGuard configuration for {node}, shown this once and kept nowhere: put it in the WireGuard app (scan the QR code of the web UI's Add a peer instead, or paste this) before you lose it. It holds {name}'s private key: whoever has it is this peer. Take the peer away with `kith delete RemotePeer {name}`.\n\n{config}"
     ))
+}
+
+#[derive(Subcommand)]
+enum SeatCommand {
+    /// Tell kithd what the session is doing
+    Activity {
+        name: String,
+        #[arg(value_parser = ["active", "idle", "fullscreen"])]
+        state: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1943,6 +1958,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     }
                 }
             }
+        }
+        Command::Seat {
+            command: SeatCommand::Activity { name, state },
+        } => {
+            kith_api::check_name(&name)?;
+            let Backend::Daemon(kithd) = backend()? else {
+                return fail("seat activity needs kithd: leave out --store");
+            };
+            let path = format!("/v1/seats/{name}/activity?state={state}");
+            let _: serde_json::Value = request(&kithd, "POST", &path, b"")?;
+            println!("{name} is {state}");
         }
         Command::Node {
             command: NodeCommand::Token { worker, ingress },

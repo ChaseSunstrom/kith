@@ -20,7 +20,7 @@ use axum::extract::{Path as Named, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use kith_api::kinds::{Access, Activity, DeviceClaimSpec, DeviceClass, DeviceSpec, SeatSpec, Template, YieldTo};
+use kith_api::kinds::{Access, Activity, DeviceClaimSpec, DeviceClass, DeviceSpec, SeatSpec, YieldTo};
 use kith_api::store::Store;
 use kith_sched::Amount;
 use kith_store::Command;
@@ -38,12 +38,14 @@ fn seat(store: &Store, name: &str) -> Option<SeatSpec> {
     serde_json::from_value(store.get(&format!("Seat/{name}"))?.spec.clone()).ok()
 }
 
+pub type Holders = BTreeMap<String, Vec<String>>;
+
 /// The seats each workload holds (its key): those its `DeviceClaim`s name, once the claims come
 /// to a node (a holder that waits for the seat holds nothing yet).
-fn holders(store: &Store) -> BTreeMap<String, Vec<String>> {
+pub fn holders(store: &Store, claims: &crate::claims::Claims) -> Holders {
     let mut found = BTreeMap::new();
-    for (key, outcome) in crate::claims::resolve(store).owners {
-        let (Ok(_), Some(owner)) = (outcome, store.get(&key)) else {
+    for (key, outcome) in &claims.owners {
+        let (Ok(_), Some(owner)) = (outcome, store.get(key)) else {
             continue;
         };
         let namespace = owner.metadata.namespace.as_deref().unwrap_or_default();
@@ -56,7 +58,7 @@ fn holders(store: &Store) -> BTreeMap<String, Vec<String>> {
         });
         let seats: Vec<String> = seats.collect();
         if !seats.is_empty() {
-            found.insert(key, seats);
+            found.insert(key.clone(), seats);
         }
     }
     found
@@ -64,7 +66,7 @@ fn holders(store: &Store) -> BTreeMap<String, Vec<String>> {
 
 /// For the scheduler: what to take off each node (its name) for its seats, and what a
 /// holder (its key) has of that already, so it is not asked to fit twice.
-pub fn reserves(store: &Store) -> (BTreeMap<String, Amount>, BTreeMap<String, Amount>) {
+pub fn reserves(store: &Store, held: &Holders) -> (BTreeMap<String, Amount>, BTreeMap<String, Amount>) {
     let add = |sum: &mut Amount, more: Amount| {
         sum.cpu += more.cpu;
         sum.memory += more.memory;
@@ -83,9 +85,9 @@ pub fn reserves(store: &Store) -> (BTreeMap<String, Amount>, BTreeMap<String, Am
     // seat, the first by key (and the scheduler gives it to that one's first replica).
     let mut owners: BTreeMap<String, Amount> = BTreeMap::new();
     let mut given = std::collections::BTreeSet::new();
-    for (key, seats) in holders(store) {
-        for name in seats.into_iter().filter(|name| given.insert(name.clone())) {
-            if let Some(amount) = seat(store, &name).as_ref().and_then(reserve) {
+    for (key, seats) in held {
+        for name in seats.iter().filter(|name| given.insert(*name)) {
+            if let Some(amount) = seat(store, name).as_ref().and_then(reserve) {
                 add(owners.entry(key.clone()).or_default(), amount);
             }
         }
@@ -104,6 +106,32 @@ pub fn held_back(yield_to: &YieldTo, activity: Option<&str>) -> bool {
     yield_to.when.contains(&now)
 }
 
+/// What the controller applies to a unit on this node. The same decision supplies its
+/// status message, so another node's report cannot clear it or claim the same limit.
+#[derive(Default)]
+pub struct Tune {
+    memory: Option<u64>,
+    yielding: Option<String>,
+}
+
+impl Tune {
+    pub fn limits(&self) -> (Option<u64>, bool) {
+        (self.memory, self.yielding.is_some())
+    }
+
+    pub fn explain(&self, unit: &mut Value) {
+        if let Some(why) = &self.yielding {
+            match &mut unit["message"] {
+                Value::String(message) => {
+                    message.push_str("; ");
+                    message.push_str(why);
+                }
+                other => *other = Value::String(why.clone()),
+            }
+        }
+    }
+}
+
 /// A seat of node `me` that last said `active` or `fullscreen`: its name, and which (the first by
 /// the first listed). A seat that says nothing, or idle, or is not on `me`, is not busy (as `held_back` reads it).
 pub fn busy(store: &Store, me: &str) -> Option<(String, String)> {
@@ -117,29 +145,35 @@ pub fn busy(store: &Store, me: &str) -> Option<(String, String)> {
 /// What the cgroup of each unit of a workload on `me` should say: the memory it is guaranteed
 /// (a holder of a seat of `me` with a reserve; 0 when the reserve names no memory) and whether
 /// it is held back. Only workloads that hold such a seat or say `yieldTo` are in it.
-pub fn tunes(store: &Store, me: &str) -> BTreeMap<String, (Option<u64>, bool)> {
-    let mut tunes: BTreeMap<String, (Option<u64>, bool)> = BTreeMap::new();
-    for (key, seats) in holders(store) {
+pub fn tunes(store: &Store, me: &str) -> BTreeMap<String, Tune> {
+    let mut tunes: BTreeMap<String, Tune> = BTreeMap::new();
+    for (key, seats) in holders(store, &crate::claims::resolve(store)) {
         let here = seats.iter().filter_map(|name| seat(store, name));
         let reserves = here.filter(|spec| spec.node == me).filter_map(|spec| spec.reserve);
         let memory: Vec<u64> = reserves.map(|r| Amount::of_resources(&r).memory as u64).collect();
         if !memory.is_empty() {
-            tunes.entry(key).or_default().0 = Some(memory.iter().sum());
+            tunes.entry(key).or_default().memory = Some(memory.iter().sum());
         }
     }
     let owners = ["Workload", "NodeWorkload", "Job"]
         .into_iter()
         .flat_map(|kind| store.list(Some(kind)));
     for owner in owners {
-        let template = serde_json::from_value::<Template>(owner.spec["template"].clone());
-        let Some(yield_to) = template.ok().and_then(|template| template.yield_to) else {
+        let Some(rule) = owner.spec["template"].get("yieldTo") else {
             continue;
         };
-        // (A seat of another node is not this node's business: nothing here is in its way.)
-        let found = store.get(&format!("Seat/{}", yield_to.seat));
-        let mine = seat(store, &yield_to.seat).is_some_and(|spec| spec.node == me);
-        let activity = found.and_then(|seat| seat.status.as_ref()?["activity"].as_str());
-        tunes.entry(owner.key()).or_default().1 = mine && held_back(&yield_to, activity);
+        let Ok(rule) = serde_json::from_value::<YieldTo>(rule.clone()) else {
+            continue;
+        };
+        let tune = tunes.entry(owner.key()).or_default();
+        let Some(seat) = store.get(&format!("Seat/{}", rule.seat)) else {
+            continue;
+        };
+        let activity = seat.status.as_ref().and_then(|s| s["activity"].as_str());
+        if seat.spec["node"] == me && held_back(&rule, activity) {
+            let activity = activity.unwrap_or("idle");
+            tune.yielding = Some(format!("yielding CPU to {} ({activity})", rule.seat));
+        }
     }
     tunes
 }
@@ -160,8 +194,8 @@ fn saying(seat: &kith_api::Resource, activity: Option<&str>) -> Option<Value> {
 /// The seats that say what they do with nobody holding them: key, and its status without that.
 /// (A session that went away while fullscreen would hold the others back for good. One that
 /// spoke a moment before its claim came to a node says it again.)
-pub fn writes(store: &Store) -> Vec<(String, Option<Value>)> {
-    let held: Vec<String> = holders(store).into_values().flatten().collect();
+pub fn writes(store: &Store, holders: Holders) -> Vec<(String, Option<Value>)> {
+    let held: std::collections::BTreeSet<String> = holders.into_values().flatten().collect();
     let stale = store.list(Some("Seat")).filter(|seat| {
         let says = seat.status.as_ref().is_some_and(|status| !status["activity"].is_null());
         says && !held.contains(&seat.metadata.name)
@@ -308,7 +342,10 @@ fn plan(store: &Store, me: &str, dev: &Path) -> Vec<Plan> {
     {
         return Vec::new();
     }
-    let held: std::collections::BTreeSet<String> = holders(store).into_values().flatten().collect();
+    let held: std::collections::BTreeSet<String> = holders(store, &crate::claims::resolve(store))
+        .into_values()
+        .flatten()
+        .collect();
     let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let mut plans = Vec::new();
     for name in held {
@@ -556,7 +593,7 @@ spec:
     #[test]
     fn seat_reserve_comes_off_the_node_and_is_the_holders_guarantee() {
         let store = store(SEATED);
-        let (nodes, owners) = reserves(&store);
+        let (nodes, owners) = reserves(&store, &holders(&store, &crate::claims::resolve(&store)));
         let four = 4.0 * 1024.0 * 1024.0 * 1024.0;
         assert_eq!((nodes["a"].cpu, nodes["a"].memory), (2.0, four));
         assert_eq!(owners["Workload/default/desktop"].cpu, 2.0);
@@ -564,28 +601,54 @@ spec:
         // Two that share the seat: the reserve came off the node once, and is one holder's.
         let shared = "---\napiVersion: kith.dev/v1\nkind: DeviceClaim\nmetadata: { name: desk }\nspec: { seat: a-seat0, access: shared }\n---\napiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: also }\nspec: { template: { exec: [{ name: run, command: [sleep, inf] }], deviceClaims: [desk] } }\n";
         let both = self::store(&format!("{SEATED}{shared}"));
-        let (nodes, owners) = reserves(&both);
+        let (nodes, owners) = reserves(&both, &holders(&both, &crate::claims::resolve(&both)));
         assert_eq!((nodes["a"].cpu, owners.len()), (2.0, 1));
         assert_eq!(owners["Workload/default/also"].cpu, 2.0);
         // An app of the seat (a client) is not its holder: the reserve is the session's still.
         let app = "---\napiVersion: kith.dev/v1\nkind: DeviceClaim\nmetadata: { name: apps }\nspec: { seat: a-seat0, access: client }\n---\napiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: app }\nspec: { template: { exec: [{ name: run, command: [sleep, inf] }], deviceClaims: [apps] } }\n";
         let with_app = self::store(&format!("{SEATED}{app}"));
-        let (nodes, owners) = reserves(&with_app);
+        let (nodes, owners) = reserves(&with_app, &holders(&with_app, &crate::claims::resolve(&with_app)));
         assert_eq!((nodes["a"].cpu, owners.len()), (2.0, 1));
         assert_eq!(owners["Workload/default/desktop"].cpu, 2.0);
         assert!(!tunes(&with_app, "a").contains_key("Workload/default/app"));
         // On its node the holder's units are guaranteed the memory; on another node nothing is said.
         assert_eq!(
-            tunes(&store, "a")["Workload/default/desktop"],
+            tunes(&store, "a")["Workload/default/desktop"].limits(),
             (Some(four as u64), false)
         );
         assert!(!tunes(&store, "b").contains_key("Workload/default/desktop"));
     }
 
     #[test]
+    fn held_back_says_why() {
+        let mut store = store(SEATED);
+        let report = |store: &Store, node: &str, replica: u32, old| {
+            let mut unit = json!({"name":"run","replica":replica,"ready":true,"message":"existing"});
+            let tunes = tunes(store, node);
+            tunes["Workload/default/batch"].explain(&mut unit);
+            kith_store::reported(old, node, Some(json!({"containers":[unit]})))
+        };
+        says(&mut store, "fullscreen");
+        let first = report(&store, "a", 0, None);
+        let second = report(&store, "b", 1, Some(first));
+        assert_eq!(
+            second["containers"][0]["message"],
+            "existing; yielding CPU to a-seat0 (fullscreen)"
+        );
+        assert_eq!(second["containers"][1]["message"], "existing");
+        says(&mut store, "idle");
+        let idle = report(&store, "a", 0, Some(second));
+        assert_eq!(idle["containers"][0]["message"], "existing");
+        let mut blank = json!({});
+        says(&mut store, "fullscreen");
+        tunes(&store, "a")["Workload/default/batch"].explain(&mut blank);
+        assert_eq!(blank["message"], "yielding CPU to a-seat0 (fullscreen)");
+    }
+
+    #[test]
     fn seat_activity_holds_back_who_yields_and_a_seat_nobody_holds_is_idle() {
         let mut store = store(SEATED);
-        let batch = |store: &Store, node: &str| tunes(store, node)["Workload/default/batch"];
+        let batch = |store: &Store, node: &str| tunes(store, node)["Workload/default/batch"].limits();
         // Nothing said is idle: not held back. Active is not one of its states either.
         assert_eq!(batch(&store, "a"), (None, false));
         assert_eq!(busy(&store, "a"), None);
@@ -601,13 +664,13 @@ spec:
         // (A copy of it on another node is in nobody's way.)
         assert_eq!(batch(&store, "b"), (None, false));
         // Held, the seat keeps what it says; its last holder gone, it says nothing again.
-        assert!(writes(&store).is_empty());
+        assert!(writes(&store, holders(&store, &crate::claims::resolve(&store))).is_empty());
         store.delete("Workload/default/desktop").unwrap();
-        let cleared = writes(&store);
+        let cleared = writes(&store, holders(&store, &crate::claims::resolve(&store)));
         assert_eq!(cleared, [("Seat/a-seat0".to_string(), None)]);
         kith_store::run(&mut store, Command::Status { statuses: cleared }).unwrap();
         assert_eq!(batch(&store, "a"), (None, false));
-        assert!(writes(&store).is_empty());
+        assert!(writes(&store, holders(&store, &crate::claims::resolve(&store))).is_empty());
     }
 
     #[tokio::test]
@@ -715,7 +778,7 @@ spec:
         }
 
         fn batch(&self) -> (Option<u64>, bool) {
-            tunes(&self.store, "a")["Workload/default/batch"]
+            tunes(&self.store, "a")["Workload/default/batch"].limits()
         }
     }
 
@@ -866,7 +929,7 @@ spec:
             round(&plan(&gpu, "a", &tv.dir), &tv.dir, &mut memory, 5 * EXPLICIT_FOR),
             []
         );
-        assert_eq!(tunes(&gpu, "a")["Workload/default/batch"], (None, true));
+        assert_eq!(tunes(&gpu, "a")["Workload/default/batch"].limits(), (None, true));
     }
 
     #[test]

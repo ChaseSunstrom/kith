@@ -208,9 +208,18 @@ pub(crate) fn seen_at(shared: &Shared, now: Instant) -> impl Fn(&str) -> (Option
     }
 }
 
+/// Placement and the device ownership it was based on, from one store read.
+struct Decision {
+    nodes: Vec<Node>,
+    replicas: Vec<Replica>,
+    made: Plan,
+    claims: crate::claims::Claims,
+    seats: crate::seats::Holders,
+}
+
 /// The nodes, the replicas asked to be placed and where the scheduler puts them. `drain` is a
 /// node to plan with its drain on, as `kith node drain` would leave it.
-fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> (Vec<Node>, Vec<Replica>, Plan) {
+fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> Decision {
     let node = |node: &Resource| {
         let (capacity, lost_for) = seen(&node.metadata.name);
         let (cpu, memory) = capacity.unwrap_or_default();
@@ -260,7 +269,9 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> (V
     let mut nodes: Vec<Node> = store.list(Some("Node")).filter_map(node).collect();
     // A seat's reserve is its holder's: the node has that much less for everything else, and
     // the holder is asked to fit only what it wants beyond it.
-    let (reserved, seated) = crate::seats::reserves(store);
+    let claims = crate::claims::resolve(store);
+    let seats = crate::seats::holders(store, &claims);
+    let (reserved, seated) = crate::seats::reserves(store, &seats);
     let less = |have: Amount, by: Option<&Amount>| Amount {
         cpu: (have.cpu - by.map_or(0.0, |by| by.cpu)).max(0.0),
         memory: (have.memory - by.map_or(0.0, |by| by.memory)).max(0.0),
@@ -268,7 +279,6 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> (V
     for node in &mut nodes {
         node.capacity = less(node.capacity, reserved.get(&node.name));
     }
-    let claims = crate::claims::resolve(store).owners;
     let mounts = crate::volumes::resolve(store).owners;
     let guarded = guarded(store);
     let (mut replicas, mut waiting) = (Vec::new(), BTreeMap::new());
@@ -313,7 +323,7 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> (V
                     .map_err(Clone::clone)
                     .and_then(|held| held.of_replica(replica))
             });
-            let node = crate::volumes::together(claims.get(&key), held.as_ref());
+            let node = crate::volumes::together(claims.owners.get(&key), held.as_ref());
             node.and_then(|node| crate::exits::pinned(store, resource, node))
         };
         let own = matches!(mounts.get(&key), Some(Ok(held)) if !held.each.is_empty());
@@ -356,11 +366,27 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> (V
         }
     }
     made.unschedulable.extend(waiting);
-    (nodes, replicas, made)
+    Decision {
+        nodes,
+        replicas,
+        made,
+        claims,
+        seats,
+    }
 }
 
-fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
-    let (nodes, _, made) = decide(store, seen, grace, None);
+type Statuses = Vec<(String, Option<Value>)>;
+
+fn plan(store: &Store, seen: Seen, grace: Duration) -> (Writes, Statuses) {
+    let Decision {
+        nodes,
+        made,
+        claims,
+        seats,
+        ..
+    } = decide(store, seen, grace, None);
+    let mut claimed = crate::claims::writes(store, claims);
+    claimed.extend(crate::seats::writes(store, seats));
     let guarded = guarded(store);
     let of = |key: &str, by_id: &BTreeMap<String, String>| {
         let mine = by_id.iter().filter_map(|(id, value)| {
@@ -416,7 +442,7 @@ fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
         let stale = said.into_iter().filter(|name| gone.contains(name) || !known(name));
         left.extend(stale.map(|name| (name.to_string(), key.clone())));
     }
-    (fields, left)
+    ((fields, left), claimed)
 }
 
 /// Where each replicated Volume on a drained node (one with the drain record, and `extra`: a node
@@ -460,7 +486,7 @@ pub(crate) fn handovers(
     // the Workloads that mount them; one that is not placed on another node holds its Volumes
     // back (more of them each time round, so it ends).
     while plan.values().any(Result::is_ok) {
-        let (.., made) = decide(&flipped(store, &plan), seen, grace, extra);
+        let made = decide(&flipped(store, &plan), seen, grace, extra).made;
         let mut held: BTreeMap<String, String> = BTreeMap::new();
         for (owner, mounted) in crate::volumes::resolve(store).owners {
             let Ok(mounted) = mounted else { continue };
@@ -514,7 +540,9 @@ fn flipped(store: &Store, plan: &BTreeMap<String, Result<String, String>>) -> St
 /// Workload pinned by a replicated Volume moves with it, where [`handovers`] says it can.
 pub(crate) fn drain_lines(store: &Store, seen: Seen, grace: Duration, node: &str) -> Vec<Value> {
     let handed = handovers(store, seen, grace, Some(node), true);
-    let (nodes, replicas, made) = decide(&flipped(store, &handed), seen, grace, Some(node));
+    let Decision {
+        nodes, replicas, made, ..
+    } = decide(&flipped(store, &handed), seen, grace, Some(node));
     let (mounts, served) = (
         crate::volumes::resolve(store).owners,
         crate::volumes::served(store, node),
@@ -680,14 +708,12 @@ pub async fn run(shared: Arc<Shared>, grace: Duration, mut stopping: watch::Rece
         let seen = seen_at(&shared, Instant::now());
         let (fields, left, claimed, (made, gone)) = {
             let state = shared.store.lock().expect("nothing panics holding the store");
-            let (fields, left) = plan(&state.store, &seen, grace);
+            let ((fields, left), mut claimed) = plan(&state.store, &seen, grace);
             // The Volumes to make for claims that ask for one made, and those to remove at once
             // (data that stays, or a node that cannot remove it); the others' nodes remove the
             // data and then the Volume (`controller::tend_wipes`).
             let volumes = crate::volumes::provision(&state.store, &|node| seen(node).1.is_none());
-            let mut claimed = crate::claims::writes(&state.store);
             claimed.extend(crate::volumes::writes(&state.store));
-            claimed.extend(crate::seats::writes(&state.store));
             claimed.extend(crate::share::writes(&state.store));
             // Where each replicated volume is now, and on which nodes its copies are.
             let lost = |name: &str| seen(name).1;
@@ -782,6 +808,69 @@ pub async fn run(shared: Arc<Shared>, grace: Duration, mut stopping: watch::Rece
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Most scheduling tests only inspect placement.
+    fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {
+        super::plan(store, seen, grace).0
+    }
+
+    fn seat_round_store() -> Store {
+        let source = "
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: a }
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Device
+metadata: { name: a-input }
+spec: { node: a, class: input, path: /dev/input/event0 }
+---
+apiVersion: kith.dev/v1
+kind: Seat
+metadata: { name: a-seat0, labels: { kith.dev/namespaces: default } }
+spec: { node: a, devices: [a-input], reserve: { cpu: 1 } }
+---
+apiVersion: kith.dev/v1
+kind: DeviceClaim
+metadata: { name: desk }
+spec: { seat: a-seat0 }
+---
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: session }
+spec: { template: { exec: [{ name: run, command: [sleep, inf] }], deviceClaims: [desk] } }
+---
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: batch }
+spec: { template: { exec: [{ name: run, command: [sleep, inf] }], yieldTo: { seat: a-seat0, when: [fullscreen] } } }
+";
+        let mut store = Store::default();
+        for item in Resource::from_source(source).unwrap() {
+            store.apply(item.unwrap()).unwrap();
+        }
+        store
+            .set_status("Seat/a-seat0", Some(json!({"activity":"fullscreen"})))
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn seats_take_the_resolved_claims() {
+        let store = seat_round_store();
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        crate::claims::RESOLUTIONS.set(0);
+        let ((fields, _), statuses) = super::plan(&store, &there, Duration::from_secs(300));
+        assert_eq!(crate::claims::RESOLUTIONS.get(), 1);
+        assert!(
+            fields
+                .iter()
+                .any(|(key, fields)| key == "Workload/default/session" && fields["nodes"]["0"] == "a")
+        );
+        assert!(statuses.iter().any(|(key, _)| key == "DeviceClaim/default/desk"));
+        assert!(!statuses.iter().any(|(key, _)| key == "Seat/a-seat0"));
+    }
 
     const CLUSTER: &str = "
 apiVersion: kith.dev/v1
@@ -1280,7 +1369,7 @@ spec: { template: { exec: [{ name: run, command: [sleep, inf] }], deviceClaims: 
         let there = |_: &str| (Some((4.0, 8e9)), None);
         let (fields, _) = plan(&store, &there, Duration::from_secs(300));
         kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
-        let statuses = crate::claims::writes(&store);
+        let statuses = crate::claims::writes(&store, crate::claims::resolve(&store));
         kith_store::run(&mut store, Command::Status { statuses }).unwrap();
         let status = |key: &str| store.get(key).unwrap().status.clone().unwrap();
         assert_eq!(status("Workload/default/one")["nodes"], json!({ "0": "b" }));
@@ -1297,7 +1386,7 @@ spec: { template: { exec: [{ name: run, command: [sleep, inf] }], deviceClaims: 
         );
         // Nothing more to write.
         assert_eq!(plan(&store, &there, Duration::from_secs(300)), (vec![], vec![]));
-        assert!(crate::claims::writes(&store).is_empty());
+        assert!(crate::claims::writes(&store, crate::claims::resolve(&store)).is_empty());
     }
 
     #[test]
@@ -1691,7 +1780,7 @@ spec: { replicas: 2, template: { pod: true, containers: [{ name: web, image: x }
         let there = |_: &str| (Some((4.0, 8e9)), None);
         let grace = Duration::from_secs(300);
         let store = drained_store(source, &[("Node/a", hardened.clone())]);
-        let (_, _, made) = decide(&store, &there, grace, None);
+        let made = decide(&store, &there, grace, None).made;
         let on = |made: &Plan, id: &str| made.bind.get(id).cloned();
         let tools = ["Workload/default/tool#0", "Workload/default/tool#1"];
         assert!(tools.iter().all(|id| on(&made, id).as_deref() == Some("b")), "{made:?}");
@@ -1699,7 +1788,7 @@ spec: { replicas: 2, template: { pod: true, containers: [{ name: web, image: x }
         let webs = ["Workload/default/web#0", "Workload/default/web#1"].map(|id| on(&made, id));
         assert!(webs.contains(&Some("a".into())), "{made:?}");
         let store = drained_store(source, &[("Node/a", hardened.clone()), ("Node/b", hardened)]);
-        let (_, _, made) = decide(&store, &there, grace, None);
+        let made = decide(&store, &there, grace, None).made;
         let why = &made.unschedulable["Workload/default/tool#0"];
         assert!(why.contains("execUnits") && why.contains("status.policy"), "{why}");
         assert!(on(&made, "Workload/default/web#0").is_some(), "{made:?}");

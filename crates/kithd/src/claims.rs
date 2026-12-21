@@ -12,6 +12,11 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a claim, or all of a workload's claims, come to: one node and the names of its `Device`s.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Held {
@@ -216,6 +221,8 @@ fn claimants(store: &Store) -> Vec<(String, String, Vec<String>)> {
 /// else for being named. A workload holds all its claims or none, so two that want each other's
 /// never wait for ever.
 pub fn resolve(store: &Store) -> Claims {
+    #[cfg(test)]
+    RESOLUTIONS.set(RESOLUTIONS.get() + 1);
     let known: BTreeMap<String, Known> = store
         .list(Some("DeviceClaim"))
         .map(|claim| {
@@ -502,8 +509,8 @@ pub fn resolve(store: &Store) -> Claims {
 }
 
 /// The `DeviceClaim`s whose status is not what it should be: key and new status.
-pub fn writes(store: &Store) -> Vec<(String, Option<Value>)> {
-    let status = resolve(store).status;
+pub fn writes(store: &Store, claims: Claims) -> Vec<(String, Option<Value>)> {
+    let status = claims.status;
     let differs = |(key, new): &(String, Value)| store.get(key).is_none_or(|claim| claim.status.as_ref() != Some(new));
     status
         .into_iter()
@@ -746,9 +753,9 @@ spec: { node: a, devices: [a-gpu-card0, a-display-card0-hdmi-a-1] }
     /// The status of the DeviceClaim and what `resolve` says, written into the store as the scheduler does.
     fn settle(store: &mut Store) -> Claims {
         let claims = resolve(store);
-        let statuses = writes(store);
+        let statuses = writes(store, resolve(store));
         kith_store::run(store, Command::Status { statuses }).unwrap();
-        assert!(writes(store).is_empty(), "a second look writes nothing");
+        assert!(writes(store, resolve(store)).is_empty(), "a second look writes nothing");
         claims
     }
 
