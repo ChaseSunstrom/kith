@@ -1496,6 +1496,7 @@ fn node_lock_escapes_the_name_on_the_wire() {
         ("recovery", &[], "/recovery"),
         ("encrypt", &["--cancel"], "/encrypt"),
         ("pin", &["--off"], "/pin"),
+        ("passphrase", &["--off"], "/passphrase"),
     ] {
         let mut args = vec!["node", verb, name];
         args.extend_from_slice(options);
