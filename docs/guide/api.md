@@ -161,6 +161,18 @@ vim.api.nvim_create_autocmd("FileType", {
 })
 ```
 
+## Watching for changes
+
+Call `GET /v1/watch?kind=Workload` for the current generation and the Workloads you
+can see. Pass the returned generation as `after` on the next request. Any store change,
+including a status update, wakes the watch. The `kind` filter limits the resources in the
+reply, so the generation can advance while your list stays the same. After `wait` seconds
+(25 by default and at most), the server returns the current state even if nothing changed.
+
+The workload controller has no debounce. A change wakes it immediately. A process exit
+or a pending deadline can also wake it, and it checks again after at most 10 seconds
+when idle.
+
 ## Kinds of your own
 
 A `KindDefinition` makes a new kind, whose resources are applied, listed, watched, kept with

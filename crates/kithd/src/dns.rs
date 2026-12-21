@@ -1070,6 +1070,44 @@ spec: {}
 ";
 
     #[test]
+    fn dns_overlapping_client_lists_longest_prefix_wins() {
+        let yaml = format!(
+            "{HOME}---
+apiVersion: kith.dev/v1
+kind: DNSZone
+metadata: {{ name: desk }}
+spec: {{ domain: home.example, clients: [192.168.1.0/24] }}
+---
+apiVersion: kith.dev/v1
+kind: DNSRecord
+metadata: {{ name: nas-desk }}
+spec: {{ zone: desk, name: nas, type: A, values: [192.168.1.30] }}
+---
+apiVersion: kith.dev/v1
+kind: DNSZone
+metadata: {{ name: office }}
+spec: {{ domain: office.example, clients: [192.168.0.0/16] }}
+---
+apiVersion: kith.dev/v1
+kind: DNSRecord
+metadata: {{ name: office-printer }}
+spec: {{ zone: office, name: printer, type: A, values: [192.168.2.10] }}
+"
+        );
+        let (zones, _) = zones_of(&store(&yaml), None);
+        let nas = |client| ask(&zones, client, "nas.home.example").unwrap();
+        assert_eq!(nas("192.168.1.5"), ["192.168.1.30"]);
+        assert_eq!(nas("192.168.2.5"), ["192.168.1.20"]);
+        assert_eq!(nas("198.51.100.1"), ["203.0.113.7"]);
+        // The narrower view wins as a whole, even for a zone only the wider list has.
+        assert_eq!(ask(&zones, "192.168.1.5", "printer.office.example"), Err(None));
+        assert_eq!(
+            ask(&zones, "192.168.2.5", "printer.office.example").unwrap(),
+            ["192.168.2.10"]
+        );
+    }
+
+    #[test]
     fn zones_come_from_the_store() {
         let mut store = store(HOME);
         let mesh = kith_mesh::prefix(b"test");

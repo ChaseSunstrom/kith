@@ -800,9 +800,11 @@ Every node started with `--dns` answers the same names.
   address, where the asked node is on the mesh).
 - A `DNSZone` is a domain kithd answers; a `DNSRecord` is a name in it: A, AAAA, CNAME, TXT,
   SRV, NS or PTR, `*.apps` for a wildcard, `@` for the apex. Values are full names.
-- **Split horizon:** a zone with `clients: [192.168.0.0/16]` replaces the everyone-zone of that
-  domain for those clients. A client in two lists gets the longest prefix (ties: the list that
-  sorts first), so give related zones the same list.
+- **Split horizon.** Zones with the same exact `clients` list form one view. Kith picks
+  the whole view with the longest prefix matching the client. The first list in sort
+  order wins a tie. A client in both `192.168.0.0/16` and `192.168.1.0/24` gets only
+  the `/24` view. Each zone in that view replaces the public zone for its domain.
+  Other public zones remain visible. Give related zones the same list.
 - **Other names** go to `/etc/resolv.conf`'s resolvers (re-read every few seconds) or
   `--dns-upstream 1.1.1.1,9.9.9.9`, for private-network clients only, so kithd is never an open
   resolver. Point your router's DHCP at a node and the house uses it. A CNAME out of a zone
