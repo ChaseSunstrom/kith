@@ -2264,6 +2264,12 @@ static CHOSEN: std::sync::OnceLock<tokio::sync::mpsc::Sender<Chosen>> = std::syn
 /// How long a seal that [`again`] refused waits before it is tried again.
 const UNSEALED_RETRY: Duration = Duration::from_secs(300);
 
+/// The running image has its good name only after the slot settles. Trying
+/// earlier would count the missing file as a refusal and delay the first seal.
+fn seal_ready(trial: bool, refused: Option<Duration>) -> bool {
+    !trial && refused.is_none_or(|age| age >= UNSEALED_RETRY)
+}
+
 /// For as long as the node runs: have the cluster hold the key and take it off the disk
 /// once another node does; restart when the cluster locks this node, and end when it
 /// wipes it. `opened`: the key the state was opened with, and who gave it at this start
@@ -2473,8 +2479,7 @@ pub async fn keep(
                 let due = seal
                     && record.key.is_none()
                     && !(fits && record.parent.is_some() && (record.tpm.is_some() || record.pin.is_some()));
-                let retry = unsealed.as_ref().is_none_or(|(at, _)| at.elapsed() >= UNSEALED_RETRY);
-                if due && retry {
+                if due && seal_ready(crate::os::on_trial(), unsealed.as_ref().map(|(at, _)| at.elapsed())) {
                     // (A cluster handed the key out this start: it opened by one, or a peer
                     // answers with it. Only then is the system checked, off the runtime.)
                     let mut handed = by == By::Cluster;
@@ -3503,6 +3508,15 @@ mod tests {
     /// The checks of docs/adr-unlock.md before the TPM's: a node seals its key again only when
     /// it is asked to, a cluster handed the key out this start, and the system is signed. The
     /// reason of the first that fails is what NodeKey's status says.
+    #[test]
+    fn seal_waits_for_the_good_slot_before_charging_the_refusal_delay() {
+        assert!(!seal_ready(true, None), "the new image still has a counted name");
+        assert!(seal_ready(false, None), "first wake after the slot is good");
+        assert!(!seal_ready(false, Some(Duration::from_secs(299))));
+        assert!(seal_ready(false, Some(Duration::from_secs(300))));
+        assert!(!seal_ready(true, Some(Duration::from_secs(300))));
+    }
+
     #[test]
     fn seals_again_only_when_every_check_holds() {
         assert_eq!(again(true, true, || Ok(())), Ok(()));
