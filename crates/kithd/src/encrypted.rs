@@ -173,12 +173,24 @@ fn stamped(wrapped: &[u8]) -> Vec<u8> {
     [STAMP, format!("{KEY_FORMAT}\n").as_bytes(), wrapped].concat()
 }
 
+struct CopyLock {
+    folder: File,
+}
+
+impl Drop for CopyLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the same open file description.
+        // Closing our descriptor alone would leave the directory locked until it exits or execs.
+        let _ = self.folder.unlock();
+    }
+}
+
 /// Keep the check, stage and rename together. Another writer in this directory
 /// retries on the owner's next round instead of replacing a file still being written.
-fn lock_copies(parent: &Path) -> std::io::Result<File> {
+fn lock_copies(parent: &Path) -> std::io::Result<CopyLock> {
     let folder = File::open(parent)?;
     folder.try_lock()?;
-    Ok(folder)
+    Ok(CopyLock { folder })
 }
 
 /// A file written whole at `new` (never there before), on the disk when this returns.
@@ -212,7 +224,7 @@ fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Res
     let parent = path.parent().unwrap_or(state);
     let mut made = std::fs::DirBuilder::new();
     made.recursive(true).mode(0o700).create(parent).map_err(failed)?;
-    let folder = lock_copies(parent).map_err(failed)?;
+    let guard = lock_copies(parent).map_err(failed)?;
     // Zeros are an erase cut short (forget writes them, then unlinks): no key, so it goes.
     if read_copy(&path).is_ok_and(|held| held.iter().all(|&b| b == 0)) {
         std::fs::remove_file(&path).map_err(failed)?;
@@ -231,7 +243,7 @@ fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Res
     let _ = std::fs::remove_file(&new);
     match named {
         // (On the disk before the volume's node hears that it is kept.)
-        Ok(()) => folder.sync_all().map_err(failed),
+        Ok(()) => guard.folder.sync_all().map_err(failed),
         // (A bare copy that did not get its wrap is still no wrapped copy: not kept, so not "Ok".)
         Err(_) if bare_here => Err("the key copy kept here is not wrapped under this node's lock secret".into()),
         Err(e) => match held_under(state, dir, secret) {
@@ -282,7 +294,7 @@ fn seal_bare(state: &Path, secret: &[u8]) {
         };
         // (A temporary file of a put that did not end is `.name.new`; one already wrapped is not KEY long.
         // Zeros are an erase cut short: no key, never wrapped.)
-        let folder = match lock_copies(parent) {
+        let guard = match lock_copies(parent) {
             Ok(folder) => folder,
             Err(e) => {
                 eprintln!("kithd: cannot lock the key copies for {node}/{}: {e}", copy.namespace);
@@ -306,7 +318,7 @@ fn seal_bare(state: &Path, secret: &[u8]) {
         let new = parent.join(format!(".{}.seal.new", copy.name));
         let done = stage(&new, &stored)
             .and_then(|()| std::fs::rename(&new, &copy.path))
-            .and_then(|()| folder.sync_all());
+            .and_then(|()| guard.folder.sync_all());
         match done {
             Ok(()) => eprintln!(
                 "kithd: the key copy of {}/{} is wrapped under this node's lock secret",
@@ -1365,13 +1377,32 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_key_copy_lock_ends_with_the_writer_even_after_a_fork() {
+        let state = crate::scratch::Scratch::new("kith-copy-lock");
+        let writer = lock_copies(&state).unwrap();
+        // Like a descriptor inherited by a child before exec, this shares the open file description.
+        let inherited = writer.folder.try_clone().unwrap();
+        assert_eq!(
+            lock_copies(&state).err().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(writer);
+        let next = lock_copies(&state).unwrap();
+        drop(inherited);
+        assert_eq!(
+            lock_copies(&state).err().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(next);
+    }
+
+    #[test]
     fn encrypted_key_copy_serializes_staging_and_migration() {
         let (dir, secret, key) = (vault(), [5u8; 32], [7u8; KEY]);
         let state = state("key-staging");
         keep_under(&state, &dir, &key, None).unwrap();
         let file = kept(&state, &dir);
-        let parent = File::open(file.parent().unwrap()).unwrap();
-        parent.try_lock().unwrap();
+        let parent = lock_copies(file.parent().unwrap()).unwrap();
         let pending = file.with_file_name(".vault.new");
         std::fs::write(&pending, b"working").unwrap();
         assert!(keep_under(&state, &dir, &key, Some(&secret)).is_err());
