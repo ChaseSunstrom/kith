@@ -1,7 +1,7 @@
 //! README.md and the guides in docs/guide/ say what exists: these fail when they stop
 //! being so. (Below, "the README" is all of them: the front page and its guides.)
 //
-// ponytail: this reads what can be read by a program: the examples, one count, the
+// ponytail: this reads what can be read by a program: the examples, counts, the
 // links, the paths, and phrases that were once stale. Whether a sentence is true is
 // still read by a person; a markdown parser if the fences ever nest. An example is
 // read and validated as `kith lint` does without a store: what only a KindDefinition
@@ -242,6 +242,18 @@ fn readme_examples_are_taken_by_this_build() {
         parts, PARTS,
         "yaml blocks with no apiVersion (a part is not checked: make it whole, or count it here)"
     );
+}
+
+#[test]
+fn development_counts_the_vm_tests_the_runner_accepts() {
+    let (_, names) = include_str!("../../../ci/vm.sh").split_once("vm_test_known='").unwrap();
+    let (names, _) = names.split_once('\'').unwrap();
+    let count = names.split_whitespace().count();
+    let distinct = names.split_whitespace().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(count, distinct.len(), "duplicate VM test names");
+    let guide = include_str!("../../../docs/guide/development.md");
+    let expected = format!("Of the {count} tests `ci/vm.sh --test` knows");
+    assert!(guide.contains(&expected), "expected {expected}");
 }
 
 #[test]
