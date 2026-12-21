@@ -379,9 +379,10 @@ container's init in its own namespaces: `still_held` refuses a path whose device
 the held directory's, just before the init is forked, but a swap after that check binds what the
 link names, anything kithd's own user can reach; the tenant and that user are the two sides of
 a boundary here, and only a root kithd's clone closes it); a container's scratch directory, map
-files, identity, seat and pod files; a restore's and a replica's new copy, whose `read_dir`, `canonicalize` and
-rename into place name the directory by path (`backups.rs`, `replicas.rs`); and an NFS export
-(`share.rs`), which exports by path. A node's own `hostPaths` directory refuses a link at its last
+files, identity, seat and pod files. A restore or replica replacement holds the destination's
+parent open without following links, checks the volume against the root part's descriptor,
+and creates and renames siblings relative to that parent (`backups.rs`, `replicas.rs`).
+An NFS export (`share.rs`) still names the directory by path. A node's own `hostPaths` directory refuses a link at its last
 component (`O_NOFOLLOW`, `O_DIRECTORY`), but an ancestor link is followed as before. The by-path
 steps of this list are not closed by this.
 

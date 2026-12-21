@@ -21,6 +21,7 @@ use kith_api::kinds::{BackupSpec, S3, SecretSpec, Verb, every};
 use kith_api::store::{Error, Store};
 use kith_store::Command;
 use serde_json::{Value, json};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -237,13 +238,64 @@ pub(crate) async fn receive(
     }
 }
 
+/// A volume replacement works beside the volume. Hold its parent through unpack, cleanup,
+/// installation and rollback. Only single names are passed to mkdirat and renameat.
+pub(crate) struct Destination {
+    parent: nix::dir::Dir,
+    pub(crate) path: PathBuf,
+}
+
+impl Destination {
+    pub(crate) fn open(dir: &Path) -> std::io::Result<Self> {
+        use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+        let name = dir
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("a directory with no name"))?;
+        let how = OpenHow::new()
+            .flags(OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_RDONLY)
+            .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS);
+        let fd = openat2(nix::libc::AT_FDCWD, dir.parent().unwrap(), how)?;
+        let parent = nix::dir::Dir::from_fd(fd)?;
+        let path = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name);
+        Ok(Self { parent, path })
+    }
+
+    /// The name under the held parent must still refer to the directory the root part checked.
+    pub(crate) fn for_volume(dir: &crate::volumes::VolumeDir) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        let why = |e: std::io::Error| format!("opening {} for replacement: {e}", dir.real().display());
+        let target = Self::open(dir.real()).map_err(why)?;
+        let held = std::fs::metadata(dir.held()).map_err(why)?;
+        let at = std::fs::symlink_metadata(&target.path).map_err(why)?;
+        if (held.dev(), held.ino()) != (at.dev(), at.ino()) {
+            return Err(format!("{} changed before replacement", dir.real().display()));
+        }
+        Ok(target)
+    }
+
+    pub(crate) fn empty(&self) -> std::io::Result<bool> {
+        let dir = open_dir(&self.path)?;
+        let held = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        Ok(std::fs::read_dir(held)?.next().transpose()?.is_none())
+    }
+
+    pub(crate) fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let parent = Some(self.parent.as_raw_fd());
+        fn name(p: &Path) -> std::io::Result<&std::ffi::OsStr> {
+            p.file_name()
+                .ok_or_else(|| std::io::Error::other("a directory with no name"))
+        }
+        Ok(nix::fcntl::renameat(parent, name(from)?, parent, name(to)?)?)
+    }
+}
+
 /// The tar at `archive` into `dir`, which must have nothing in it. Unpacked beside it and
 /// moved into its place when all of it is there: a restore that fails leaves `dir` as it was.
 /// `cap`: how many bytes it may unpack to (see [`unpack_beside`]).
-fn unpack(archive: &Path, dir: &Path, cap: u64) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("restoring into {}: {e}", dir.display());
+fn unpack(archive: &Path, dir: &Destination, cap: u64) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("restoring into {}: {e}", dir.path.display());
     let full = || "the volume has files in it: a backup is restored into an empty volume".to_string();
-    if std::fs::read_dir(dir).map_err(failed)?.next().is_some() {
+    if !dir.empty().map_err(failed)? {
         return Err(full());
     }
     // (An archive may come from a bucket others can write: nothing in it becomes a program
@@ -254,14 +306,14 @@ fn unpack(archive: &Path, dir: &Path, cap: u64) -> Result<(), String> {
 /// The directory `beside` moved to `dir`, which must still be empty. It is renamed over
 /// `dir`, with nothing removed first: a move that fails leaves `dir` there as it was, its mode
 /// and owner too, and `beside` goes.
-fn into_place(beside: &Path, dir: &Path) -> Result<(), String> {
-    let moved = std::fs::rename(beside, dir).map_err(|e| {
+fn into_place(beside: &Path, dir: &Destination) -> Result<(), String> {
+    let moved = dir.rename(beside, &dir.path).map_err(|e| {
         // (A rename takes the place of an empty directory only.)
         let full = [nix::errno::Errno::ENOTEMPTY, nix::errno::Errno::EEXIST];
         if full.iter().any(|full| e.raw_os_error() == Some(*full as i32)) {
             "the volume has files in it: a backup is restored into an empty volume".to_string()
         } else {
-            format!("restoring into {}: {e}", dir.display())
+            format!("restoring into {}: {e}", dir.path.display())
         }
     });
     if moved.is_err() {
@@ -273,7 +325,7 @@ fn into_place(beside: &Path, dir: &Path) -> Result<(), String> {
 /// The object `object` of `bucket` restored into `dir` (see [`unpack`]), to at most `cap`
 /// bytes. It is downloaded into `blobs` and unpacked from there, and the download is
 /// removed when the unpack is done or refused: it is not a blob of the store.
-async fn from_bucket(bucket: &Bucket, object: &str, blobs: &Path, dir: PathBuf, cap: u64) -> Result<(), String> {
+async fn from_bucket(bucket: &Bucket, object: &str, blobs: &Path, dir: Destination, cap: u64) -> Result<(), String> {
     let mut answer = s3(bucket, reqwest::Method::GET, object, None).await?;
     let mut incoming = Incoming::new(blobs).map_err(|e| e.to_string())?;
     let said = |e: String| format!("the bucket: {e}");
@@ -297,13 +349,20 @@ const BLOCK: u64 = 4096;
 /// is the error. A GNU sparse entry says its whole length (the tar crate gives that as
 /// `size()`, and unpacks it as a hole that takes next to no disk): it counts whole, as
 /// the next archive of the Volume reads it whole.
-pub(crate) fn unpack_beside(archive: &Path, dir: &Path, mask: u32, cap: u64) -> Result<PathBuf, String> {
-    let failed = |e: std::io::Error| format!("unpacking for {}: {e}", dir.display());
-    let beside = beside(dir).ok_or_else(|| failed(std::io::Error::other("a directory with no name")))?;
+pub(crate) fn unpack_beside(archive: &Path, dir: &Destination, mask: u32, cap: u64) -> Result<PathBuf, String> {
+    let failed = |e: std::io::Error| format!("unpacking for {}: {e}", dir.path.display());
+    let beside = beside(&dir.path).ok_or_else(|| failed(std::io::Error::other("a directory with no name")))?;
     remove_unpacked(&beside);
-    let unpacked = std::fs::create_dir(&beside)
-        .and_then(|()| beside.canonicalize())
-        .and_then(|to| unpack_to(archive, &to, mask, cap));
+    nix::sys::stat::mkdirat(
+        Some(dir.parent.as_raw_fd()),
+        beside.file_name().unwrap(),
+        nix::sys::stat::Mode::from_bits_truncate(0o777), // As create_dir, subject to the process umask.
+    )
+    .map_err(|e| failed(e.into()))?;
+    let unpacked = open_dir(&beside).and_then(|fd| {
+        let to = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        unpack_to(archive, Path::new(&to), mask, cap)
+    });
     if unpacked.is_err() {
         remove_unpacked(&beside);
     }
@@ -539,7 +598,7 @@ fn unpack_to(archive: &Path, to: &Path, mask: u32, cap: u64) -> std::io::Result<
 fn close(to: &Path, dir: Inside) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let at = to.join(&dir.path);
-    if at.canonicalize()? != at {
+    if at.canonicalize()? != to.canonicalize()?.join(&dir.path) {
         return Ok(());
     }
     let file = open_dir(&at)?;
@@ -998,23 +1057,16 @@ pub async fn restore(
         let _alone = BUSY.lock().await;
         let state = shared.logs.parent().ok_or("kithd has no state directory")?;
         let into = crate::root_part::restore(state, &dir)?;
+        let into = Destination::for_volume(&into)?;
         match (entry["blob"].as_str(), entry["object"].as_str(), &spec.s3) {
             (Some(blob), _, _) => {
                 let archive = crate::blobs::here(&shared, &format!("Blob/{namespace}/{blob}")).await?;
-                // (The directory is replaced by its name: the path it was taken at.)
-                let unpacked = tokio::task::spawn_blocking(move || unpack(&archive, into.real(), cap)).await;
+                let unpacked = tokio::task::spawn_blocking(move || unpack(&archive, &into, cap)).await;
                 unpacked.map_err(|e| e.to_string())?
             }
             (None, Some(object), Some(s3_spec)) => {
                 let bucket = bucket(&shared, &namespace, s3_spec)?;
-                from_bucket(
-                    &bucket,
-                    object,
-                    &crate::blobs::dir(&shared),
-                    into.real().to_path_buf(),
-                    cap,
-                )
-                .await
+                from_bucket(&bucket, object, &crate::blobs::dir(&shared), into, cap).await
             }
             _ => Err("the backup says neither which blob nor which object it is".to_string()),
         }
@@ -1032,11 +1084,61 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn unpack(archive: &Path, dir: &Path, cap: u64) -> Result<(), String> {
+        let target = Destination::open(dir).map_err(|e| e.to_string())?;
+        super::unpack(archive, &target, cap)
+    }
+
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kith-backup-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn restore_into_a_dir_swapped_for_a_link_is_refused() {
+        let root = temp("moved-parent");
+        let (from, blobs, parent) = (root.join("from"), root.join("blobs"), root.join("parent"));
+        let (outside, into) = (root.join("outside"), parent.join("volume"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("file"), "restored").unwrap();
+        let (name, _) = archive(&from, &blobs).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        let volume = crate::volumes::VolumeDir::from_parts(open_dir(&into).unwrap().into(), into.clone());
+        assert!(Destination::for_volume(&volume).is_ok());
+        std::fs::create_dir_all(outside.join("volume")).unwrap();
+        std::fs::rename(&parent, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+        let restored = unpack(&blobs.join(name), &into, u64::MAX);
+        assert!(!outside.join("volume/file").exists());
+        assert!(restored.is_err());
+        assert!(Destination::for_volume(&volume).is_err());
+        // An ordinary replacement directory is not the one the root part held, either.
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        assert!(Destination::for_volume(&volume).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_rename_goes_to_the_held_parent_not_the_path() {
+        let root = temp("rename-parent");
+        let (parent, moved, outside) = (root.join("parent"), root.join("moved"), root.join("outside"));
+        for folder in [&parent, &outside] {
+            std::fs::create_dir_all(folder.join("v")).unwrap();
+            std::fs::create_dir_all(folder.join(".v.restoring")).unwrap();
+            std::fs::write(folder.join(".v.restoring/file"), "copy").unwrap();
+        }
+        let into = Destination::open(&parent.join("v")).unwrap();
+        let ready = beside(&into.path).unwrap();
+        std::fs::rename(&parent, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+        into_place(&ready, &into).unwrap();
+        assert!(moved.join("v/file").exists());
+        assert!(outside.join(".v.restoring/file").exists());
+        assert!(!outside.join("v/file").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1053,7 +1155,9 @@ mod tests {
 
         let (name, size) = archive(&from, &blobs).unwrap();
         assert!(crate::blobs::named(&name) && size > 100_000);
+        let default_mode = std::fs::metadata(&into).unwrap().permissions().mode();
         unpack(&blobs.join(&name), &into, u64::MAX).unwrap();
+        assert_eq!(std::fs::metadata(&into).unwrap().permissions().mode(), default_mode);
         assert_eq!(std::fs::read(into.join("a")).unwrap(), b"one");
         assert_eq!(std::fs::read(into.join("deep/er/b")).unwrap(), vec![7u8; 100_000]);
         assert_eq!(
@@ -1736,7 +1840,7 @@ mod tests {
         let inode = std::fs::metadata(&dir).unwrap().ino();
         // What the Volume's workload wrote meanwhile: the move fails, and nothing was removed first.
         std::fs::write(dir.join("late"), b"its own").unwrap();
-        let refused = into_place(&beside, &dir).unwrap_err();
+        let refused = into_place(&beside, &Destination::open(&dir).unwrap()).unwrap_err();
         assert!(refused.contains("restored into an empty volume"), "{refused}");
         let now = std::fs::metadata(&dir).unwrap();
         assert_eq!((now.ino(), now.mode() & 0o7777), (inode, 0o701));
@@ -1745,7 +1849,7 @@ mod tests {
         // Empty: the unpacked directory is renamed over it.
         std::fs::remove_file(dir.join("late")).unwrap();
         std::fs::create_dir_all(beside.join("restored")).unwrap();
-        into_place(&beside, &dir).unwrap();
+        into_place(&beside, &Destination::open(&dir).unwrap()).unwrap();
         assert!(dir.join("restored").is_dir() && !beside.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1761,7 +1865,7 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o701)).unwrap();
         let inode = std::fs::metadata(&dir).unwrap().ino();
         // Nothing beside it to move: the rename fails.
-        assert!(into_place(&beside, &dir).is_err());
+        assert!(into_place(&beside, &Destination::open(&dir).unwrap()).is_err());
         let now = std::fs::metadata(&dir).unwrap();
         assert_eq!((now.ino(), now.mode() & 0o7777), (inode, 0o701));
         let _ = std::fs::remove_dir_all(&root);
@@ -1983,7 +2087,7 @@ mod tests {
         ] {
             let into = root.join(format!("into-{object}-{cap}"));
             std::fs::create_dir_all(&into).unwrap();
-            let restored = from_bucket(&bucket, object, &blobs, into.clone(), cap).await;
+            let restored = from_bucket(&bucket, object, &blobs, Destination::open(&into).unwrap(), cap).await;
             assert_eq!(restored.is_ok(), fine, "{object} {cap}: {restored:?}");
             assert_eq!(left(), 0, "{object} {cap}");
             assert_eq!(into.join("b/c").exists(), fine);

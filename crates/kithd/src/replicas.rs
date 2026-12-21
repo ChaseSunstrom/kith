@@ -18,6 +18,7 @@
 // filesystem's snapshots) when volumes are large.
 
 use crate::Shared;
+use crate::backups::Destination;
 use crate::blobs::Incoming;
 use crate::cluster::Peer;
 use crate::volumes::Dir;
@@ -364,7 +365,8 @@ fn marker(state: &Path, dir: &Dir) -> PathBuf {
 
 /// Puts the directory at `new` in the place of `dir`. What was in `dir` goes, unless it is
 /// not a copy this node was sent (`aside`): then it is kept beside it as `.NAME.was-AT`.
-fn swap(new: &Path, dir: &Path, aside: Option<u64>) -> std::io::Result<()> {
+fn swap(new: &Path, target: &Destination, aside: Option<u64>) -> std::io::Result<()> {
+    let dir = &target.path;
     // (A dot name, as `backups::beside` gives `.NAME.restoring`: `NAME.old` may be another Volume's.)
     let mut name = std::ffi::OsString::from(".");
     name.push(
@@ -373,20 +375,24 @@ fn swap(new: &Path, dir: &Path, aside: Option<u64>) -> std::io::Result<()> {
     );
     name.push(aside.map_or(".old".to_string(), |at| format!(".was-{at}")));
     let old = dir.with_file_name(name);
+    let empty = match target.empty() {
+        Ok(empty) => empty,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e),
+    };
     // (One left here makes the rename below fail, so it is said.)
     if let Err(e) = crate::controller::storage::remove_tree(&old, &|| false)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!("kithd: removing {}: {e}", old.display());
     }
-    let empty = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none());
-    match std::fs::rename(dir, &old) {
+    match target.rename(dir, &old) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    if let Err(e) = std::fs::rename(new, dir) {
-        let _ = std::fs::rename(&old, dir);
+    if let Err(e) = target.rename(new, dir) {
+        let _ = target.rename(&old, dir);
         return Err(e);
     }
     if (aside.is_none() || empty)
@@ -489,7 +495,7 @@ fn cap_of(store: &Store, dir: &Dir) -> Result<u64, String> {
 fn place(
     incoming: Incoming,
     temp: &Path,
-    into: &Path,
+    into: &Destination,
     cap: u64,
     finish: impl FnOnce(PathBuf) -> Result<(), String>,
 ) -> Result<String, String> {
@@ -513,7 +519,7 @@ fn put_in(
     dir: &Dir,
     me: &str,
     new: &Path,
-    into: &Path,
+    into: &Destination,
     marker: &Path,
     aside: Option<u64>,
     remove: impl FnOnce(&Path),
@@ -526,7 +532,7 @@ fn put_in(
     }
     // (No marker while the two are changing places: a crash there starts over.)
     let _ = std::fs::remove_file(marker);
-    swap(new, into, aside).map_err(|e| format!("{}: {e}", into.display()))
+    swap(new, into, aside).map_err(|e| format!("{}: {e}", into.path.display()))
 }
 
 /// Brings this node's copy of `dir` up to date from the node at `address`. The hash of what
@@ -567,10 +573,10 @@ async fn sync(
     let placed = tokio::task::spawn_blocking(move || {
         let into = crate::root_part::open(&state, &dir)?;
         let marker = self::marker(&state, &dir);
-        // (The directory is replaced by its name: the path it was taken at.)
-        let hash = place(incoming, &temp, into.real(), cap, |new| {
+        let into = Destination::for_volume(&into)?;
+        let hash = place(incoming, &temp, &into, cap, |new| {
             let me = shared.members.me();
-            put_in(&shared.store, &dir, me, &new, into.real(), &marker, aside, |new| {
+            put_in(&shared.store, &dir, me, &new, &into, &marker, aside, |new| {
                 crate::backups::remove_unpacked(new);
             })
         })?;
@@ -885,6 +891,28 @@ mod tests {
     }
 
     #[test]
+    fn replica_swap_after_parent_replaced_by_link_touches_nothing_outside() {
+        let root = std::env::temp_dir().join(format!("kith-replica-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (parent, moved, outside) = (root.join("parent"), root.join("moved"), root.join("outside"));
+        for folder in [&parent, &outside] {
+            std::fs::create_dir_all(folder.join("d")).unwrap();
+            std::fs::write(folder.join("d/old"), "original").unwrap();
+            std::fs::create_dir_all(folder.join(".d.restoring")).unwrap();
+            std::fs::write(folder.join(".d.restoring/new"), "copy").unwrap();
+        }
+        let into = Destination::open(&parent.join("d")).unwrap();
+        let new = parent.join(".d.restoring");
+        std::fs::rename(&parent, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+        swap(&new, &into, Some(7)).unwrap();
+        assert!(outside.join("d/old").exists() && outside.join(".d.restoring/new").exists());
+        assert!(!outside.join(".d.was-7").exists());
+        assert!(moved.join("d/new").exists() && moved.join(".d.was-7/old").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_replica_swaps_in_what_it_was_sent_and_sets_aside_what_it_was_not() {
         let root = std::env::temp_dir().join(format!("kith-replica-swap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -895,15 +923,15 @@ mod tests {
         };
         // The first copy, where there was nothing; then the next, in its place.
         fill(&new, "one");
-        swap(&new, &dir, Some(7)).unwrap();
+        swap(&new, &Destination::open(&dir).unwrap(), Some(7)).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "one");
         fill(&new, "two");
-        swap(&new, &dir, None).unwrap();
+        swap(&new, &Destination::open(&dir).unwrap(), None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "two");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         // What was this node's own (it was the primary) is kept beside the copy.
         fill(&new, "three");
-        swap(&new, &dir, Some(9)).unwrap();
+        swap(&new, &Destination::open(&dir).unwrap(), Some(9)).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "three");
         assert_eq!(std::fs::read_to_string(root.join(".d.was-9/file")).unwrap(), "two");
         let _ = std::fs::remove_dir_all(&root);
@@ -925,7 +953,7 @@ mod tests {
         fill(&root.join("data.was-1"), "sibling was");
         fill(&dir, "copy");
         fill(&new, "sent");
-        swap(&new, &dir, None).unwrap();
+        swap(&new, &Destination::open(&dir).unwrap(), None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "sent");
         assert_eq!(
             std::fs::read_to_string(root.join("data.old/file")).unwrap(),
@@ -938,7 +966,7 @@ mod tests {
         assert!(!root.join(".data.old").exists());
         // What was this node's own is kept as `.data.was-9`, and the sibling is still there.
         fill(&new, "kept");
-        swap(&new, &dir, Some(9)).unwrap();
+        swap(&new, &Destination::open(&dir).unwrap(), Some(9)).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "kept");
         assert_eq!(std::fs::read_to_string(root.join(".data.was-9/file")).unwrap(), "sent");
         assert!(!root.join("data.was-9").exists());
@@ -981,11 +1009,20 @@ mod tests {
         let (state, dir, new, into, marker) = (&state, &dir, &new, &into, &marker);
         std::thread::scope(|scope| {
             let put = scope.spawn(move || {
-                put_in(state, dir, "a", new, into, marker, None, |new| {
-                    running.send(()).unwrap();
-                    released.recv().unwrap();
-                    std::fs::remove_dir_all(new).unwrap();
-                })
+                put_in(
+                    state,
+                    dir,
+                    "a",
+                    new,
+                    &Destination::open(into).unwrap(),
+                    marker,
+                    None,
+                    |new| {
+                        running.send(()).unwrap();
+                        released.recv().unwrap();
+                        std::fs::remove_dir_all(new).unwrap();
+                    },
+                )
             });
             // The removal is running and held: the store answers.
             running_in.recv().unwrap();
@@ -1006,15 +1043,16 @@ mod tests {
         let (temp, into) = (root.join("temp"), root.join("d"));
         std::fs::create_dir_all(&into).unwrap();
         std::fs::write(into.join("old"), "before").unwrap();
-        let swapped = |new: PathBuf| swap(&new, &into, None).map_err(|e| e.to_string());
-        let refused = place(sent(&temp, 98_304), &temp, &into, 98_303, swapped).unwrap_err();
+        let target = Destination::open(&into).unwrap();
+        let swapped = |new: PathBuf| swap(&new, &target, None).map_err(|e| e.to_string());
+        let refused = place(sent(&temp, 98_304), &temp, &target, 98_303, swapped).unwrap_err();
         assert!(refused.contains("more than 98303 bytes"), "{refused}");
         // The copy as it was, nothing beside it and no archive left.
         assert_eq!(std::fs::read_to_string(into.join("old")).unwrap(), "before");
         assert!(!root.join(".d.restoring").exists() && !root.join(".d.old").exists());
         assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
         // As much as the volume holds: the copy.
-        place(sent(&temp, 98_304), &temp, &into, 98_304, swapped).unwrap();
+        place(sent(&temp, 98_304), &temp, &target, 98_304, swapped).unwrap();
         assert_eq!(std::fs::metadata(into.join("big")).unwrap().len(), 98_304);
         assert!(!into.join("old").exists());
         let _ = std::fs::remove_dir_all(&root);
