@@ -26,7 +26,7 @@ use kith_api::store::{Error, Store};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// The module a definition carries for `role` (`controller`, `admission`), if any.
@@ -163,7 +163,7 @@ impl Shared {
 /// What a run answered for: the resource's revision, the definition's (the controller acts
 /// as whoever applied it: applied again, a refused run is made again), what that one's rights
 /// are read from ([`rights`]), the module, and the revision of each thing it owns. The same
-/// again is not asked again.
+/// again is asked again only after a failed attempt.
 type Stamp = (
     releases::Stamp,
     (releases::Stamp, u64),
@@ -185,15 +185,34 @@ pub(crate) fn rights(store: &Store, definition: &Resource) -> u64 {
     hasher.finish()
 }
 
+/// Only unchanged inputs wait after a failure. Record successes too, so a status
+/// update cannot by itself wake the same controller for another run.
+struct Attempt {
+    stamp: Stamp,
+    retry: Option<(u32, Instant)>,
+}
+
+impl Attempt {
+    fn finished(stamp: Stamp, failures: u32, failed: bool, now: Instant) -> Self {
+        let retry = failed.then(|| {
+            let seconds = (30u64 << failures.min(5)).min(600);
+            (failures.saturating_add(1), now + Duration::from_secs(seconds))
+        });
+        Self { stamp, retry }
+    }
+}
+
 struct Job {
+    failures: u32,
     key: String,
     stamp: Stamp,
-    wasm: Vec<u8>,
+    // Decoded once for all queued runs of this definition.
+    wasm: Arc<Vec<u8>>,
     input: Value,
 }
 
-/// The runs that are due: resources of a kind with a controller, not yet asked about as they are.
-fn due(store: &Store, seen: &BTreeMap<String, Stamp>) -> Vec<Job> {
+/// The runs that are due now, including failures whose retry delay has elapsed.
+fn due_at(store: &Store, seen: &BTreeMap<String, Attempt>, now: Instant) -> Vec<Job> {
     let mut jobs = Vec::new();
     for definition in store.list(Some("KindDefinition")) {
         // (A module that is not base64 was refused when it was applied through kithd.)
@@ -201,6 +220,7 @@ fn due(store: &Store, seen: &BTreeMap<String, Stamp>) -> Vec<Job> {
             continue;
         };
         let digest = wasm::digest(&wasm);
+        let wasm = Arc::new(wasm);
         let defined = (releases::stamp(store, definition), rights(store, definition));
         for resource in store.list(definition.spec["kind"].as_str()) {
             let key = resource.key();
@@ -219,15 +239,21 @@ fn due(store: &Store, seen: &BTreeMap<String, Stamp>) -> Vec<Job> {
                 digest,
                 recorded.iter().map(revision).collect(),
             );
-            if seen.get(&key) != Some(&stamp) {
-                let input = json!({ "resource": resource, "owned": owned });
-                jobs.push(Job {
-                    key,
-                    stamp,
-                    wasm: wasm.clone(),
-                    input,
-                });
-            }
+            let failures = match seen.get(&key).filter(|last| last.stamp == stamp) {
+                None => 0,
+                Some(last) => match last.retry {
+                    Some((count, at)) if now >= at => count,
+                    _ => continue,
+                },
+            };
+            let input = json!({ "resource": resource, "owned": owned });
+            jobs.push(Job {
+                failures,
+                key,
+                stamp,
+                wasm: wasm.clone(),
+                input,
+            });
         }
     }
     jobs
@@ -237,6 +263,7 @@ fn due(store: &Store, seen: &BTreeMap<String, Stamp>) -> Vec<Job> {
 const KEPT: [&str; 3] = ["Release", "Source", "KindDefinition"];
 /// The most resources one resource's controller may answer.
 const ANSWERED: usize = 64;
+const MAX_DEPTH: usize = 8;
 
 /// The resources a controller answered, as `owner`'s own: in its namespace, marked.
 fn desired(store: &Store, owner: &Resource, answer: &Value) -> Result<Vec<Resource>, String> {
@@ -244,6 +271,19 @@ fn desired(store: &Store, owner: &Resource, answer: &Value) -> Result<Vec<Resour
     let answered = answer["resources"].as_array().map_or(&[][..], Vec::as_slice);
     if answered.len() > ANSWERED {
         return Err(format!("it answered {} resources: {ANSWERED} at most", answered.len()));
+    }
+    // Bound the walk itself, including a cycle. At the limit a controller may
+    // still report status or withdraw everything it used to own.
+    if !answered.is_empty() {
+        let mut current = owner;
+        for depth in 1..=MAX_DEPTH {
+            let Some(parent) = releases::owner(current) else { break };
+            if depth == MAX_DEPTH {
+                return Err(format!("controller ownership depth exceeds {MAX_DEPTH}"));
+            }
+            let Some(next) = store.get(parent) else { break };
+            current = next;
+        }
     }
     for resource in answered {
         let mut resource: Resource =
@@ -278,7 +318,7 @@ fn desired(store: &Store, owner: &Resource, answer: &Value) -> Result<Vec<Resour
 }
 
 /// What to do to the store for one run's answer. `None`: the resource is gone.
-fn step(store: &Store, key: &str, answered: Result<Value, String>) -> Option<Step> {
+fn plan(store: &Store, key: &str, answered: Result<Value, String>) -> Option<(Step, bool)> {
     let owner = store.get(key)?;
     let mut step = Step {
         release: key.to_string(),
@@ -296,6 +336,7 @@ fn step(store: &Store, key: &str, answered: Result<Value, String>) -> Option<Ste
         releases::writer_may(store, definition, &resources, &done.delete)?;
         Ok((answer, done))
     });
+    let failed = done.is_err();
     let revision = owner.metadata.revision;
     let mut status = Map::new();
     match done {
@@ -323,17 +364,30 @@ fn step(store: &Store, key: &str, answered: Result<Value, String>) -> Option<Ste
         .iter()
         .any(|(field, value)| live.and_then(|live| live.get(field)) != Some(value));
     step.status = news.then_some(status);
-    Some(step)
+    Some((step, failed))
+}
+
+struct Answer {
+    step: Step,
+    stamp: Stamp,
+    failures: u32,
+    failed: bool,
 }
 
 /// Do what the runs asked for. What cannot be applied (an admission module's refusal,
 /// say) is said in the resource's status like any other failure of its controller.
 /// (What a resource that is gone owned goes with the Releases' leftovers.)
-/// Returns the resources whose run has to be made again.
-async fn carry_out(shared: &Shared, steps: Vec<Step>) -> Vec<String> {
+async fn carry_out(shared: &Shared, steps: Vec<Answer>, seen: &mut BTreeMap<String, Attempt>) {
     use kith_store::Command;
-    let (mut statuses, mut again) = (Vec::new(), Vec::new());
-    for step in steps {
+    let mut statuses = Vec::new();
+    let mut finished = Vec::new();
+    for Answer {
+        step,
+        stamp,
+        failures,
+        mut failed,
+    } in steps
+    {
         let mut status = step.status;
         let mut done = Ok(());
         if !step.apply.is_empty() {
@@ -351,56 +405,114 @@ async fn carry_out(shared: &Shared, steps: Vec<Step>) -> Vec<String> {
             }
         }
         if let Err(e) = done {
-            // The store could not take it just now: that says nothing of the answer. Asked again later.
-            if matches!(e, Error::Io(_)) {
-                again.push(step.release);
-                continue;
-            }
-            let said = json!({ "state": "error", "message": e.to_string() });
-            status = Some(Map::from_iter([("controller".to_string(), said)]));
+            failed = true;
+            // A transient store failure says nothing about the module's answer.
+            status = if matches!(e, Error::Io(_)) {
+                None
+            } else {
+                let said = json!({ "state": "error", "message": e.to_string() });
+                Some(Map::from_iter([("controller".to_string(), said)]))
+            };
         }
-        statuses.extend(status.map(|status| (step.release, status)));
+        if let Some(status) = status {
+            statuses.push((step.release.clone(), status));
+            finished.push((step.release, stamp, failures, failed));
+        } else {
+            seen.insert(step.release, Attempt::finished(stamp, failures, failed, Instant::now()));
+        }
     }
-    if !statuses.is_empty()
-        && let Err(e) = shared.submit(Command::Patch { statuses }).await
-    {
-        eprintln!("kithd: controllers: {e}");
+    if !statuses.is_empty() {
+        let result = shared.submit(Command::Patch { statuses }).await;
+        if let Err(e) = &result {
+            eprintln!("kithd: controllers: {e}");
+        }
+        let now = Instant::now();
+        for (key, stamp, failures, failed) in finished {
+            seen.insert(key, Attempt::finished(stamp, failures, failed || result.is_err(), now));
+        }
     }
-    again
+}
+
+/// Allow the current call to finish and keep the answers collected before shutdown.
+async fn answer_jobs<J, T>(
+    jobs: impl IntoIterator<Item = J>,
+    stop: &watch::Receiver<bool>,
+    mut ask: impl AsyncFnMut(J) -> Option<T>,
+) -> Vec<T> {
+    let mut answers = Vec::new();
+    for job in jobs {
+        if *stop.borrow() || stop.has_changed().is_err() {
+            break;
+        }
+        answers.extend(ask(job).await);
+    }
+    answers
+}
+
+/// The same shutdown deadline covers an outstanding call and submitting its writes.
+async fn drain(work: impl Future<Output = ()>, stop: &mut watch::Receiver<bool>, grace: Duration) {
+    let requested = async {
+        let _ = stop.wait_for(|value| *value).await;
+    };
+    tokio::pin!(work);
+    tokio::select! {
+        () = &mut work => {}
+        () = requested => {
+            let _ = tokio::time::timeout(grace, work).await;
+        }
+    }
 }
 
 /// Run the controllers, as long as this node leads the store, until told to stop.
 pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
-    let mut seen: BTreeMap<String, Stamp> = BTreeMap::new();
+    let mut seen = BTreeMap::<String, Attempt>::new();
     let mut generation = shared.generation.subscribe();
-    loop {
+    let mut deadline = stopping.clone();
+    while !*stopping.borrow() {
         let metrics = shared.raft.metrics().borrow().clone();
+        let now = Instant::now();
+        let mut wake = now + Duration::from_secs(30);
         if metrics.current_leader == Some(metrics.id) {
             let jobs = {
                 let state = shared.store.lock().expect("nothing panics holding the store");
-                seen.retain(|key, _| state.store.get(key).is_some());
-                due(&state.store, &seen)
+                seen.retain(|key, attempt| {
+                    if let Some((_, at)) = attempt.retry
+                        && at > now
+                    {
+                        wake = wake.min(at);
+                    }
+                    state.store.get(key).is_some()
+                });
+                due_at(&state.store, &seen, now)
             };
-            let mut steps = Vec::new();
-            // (One at a time, off the threads everything else waits on: a module is someone else's code.)
-            for job in jobs {
-                let (wasm, input) = (job.wasm, job.input);
-                let answered = shared
-                    .wasm
-                    .run(move |modules| modules.call(&wasm, "kith_reconcile", &input));
-                let answered = answered.await.and_then(|answered| answered);
-                let state = shared.store.lock().expect("nothing panics holding the store");
-                steps.extend(step(&state.store, &job.key, answered));
-                seen.insert(job.key, job.stamp);
-            }
-            for key in carry_out(&shared, steps).await {
-                seen.remove(&key);
+            if !jobs.is_empty() {
+                let work = async {
+                    let steps = answer_jobs(jobs, &stopping, async |job| {
+                        // One at a time and off the async workers. A module is someone else's code.
+                        let (wasm, input) = (job.wasm, job.input);
+                        let answered = shared
+                            .wasm
+                            .run(move |modules| modules.call(&wasm, "kith_reconcile", &input));
+                        let answered = answered.await.and_then(|answered| answered);
+                        let state = shared.store.lock().expect("nothing panics holding the store");
+                        let (step, failed) = plan(&state.store, &job.key, answered)?;
+                        Some(Answer {
+                            step,
+                            stamp: job.stamp,
+                            failures: job.failures,
+                            failed,
+                        })
+                    })
+                    .await;
+                    carry_out(&shared, steps, &mut seen).await;
+                };
+                drain(work, &mut deadline, Duration::from_secs(5)).await;
             }
         }
         tokio::select! {
             _ = generation.changed() => {}
-            () = tokio::time::sleep(Duration::from_secs(30)) => {}
-            _ = stopping.changed() => break,
+            () = tokio::time::sleep_until(wake.into()) => {}
+            _ = stopping.wait_for(|value| *value) => break,
         }
     }
 }
@@ -408,6 +520,14 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn step(store: &Store, key: &str, answered: Result<Value, String>) -> Option<Step> {
+        plan(store, key, answered).map(|(step, _)| step)
+    }
+
+    fn due(store: &Store, seen: &BTreeMap<String, Attempt>) -> Vec<Job> {
+        due_at(store, seen, Instant::now())
+    }
 
     fn store(source: &str) -> Store {
         let mut store = Store::default();
@@ -422,6 +542,123 @@ mod tests {
         metadata: { name: gameserver, annotations: { 'kith.dev/written-by': 'local socket' } }\n\
         spec: { group: games.example.com, version: v1, kind: GameServer, schema: { type: object } }\n---\n\
         apiVersion: games.example.com/v1\nkind: GameServer\nmetadata: { name: one, namespace: play }\nspec: { map: dust }\n";
+
+    #[test]
+    fn controller_depth_cap_stops_writes_across_kinds() {
+        let mut store = store(&format!(
+            "{KIND}---\napiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: {{ name: lobby }}\nspec: {{ group: games.example.com, version: v1, kind: Lobby, schema: {{ type: object }} }}\n"
+        ));
+        let mut key = "GameServer/play/one".to_string();
+        for depth in 1..=9 {
+            let owner = store.get(&key).unwrap();
+            let name = format!("child-{depth}");
+            let kind = if depth % 2 == 1 { "Lobby" } else { "GameServer" };
+            let answer = json!({"resources": [{"apiVersion":"games.example.com/v1","kind":kind,
+                "metadata":{"name":name},"spec":{}}]});
+            let got = desired(&store, owner, &answer);
+            if depth == 9 {
+                let why = got.unwrap_err();
+                assert!(why.contains("depth") && why.contains('8'), "{why}");
+                assert!(desired(&store, owner, &json!({"resources":[]})).unwrap().is_empty());
+                break;
+            }
+            let child = got.unwrap().pop().unwrap();
+            key = child.key();
+            store.apply(child).unwrap();
+        }
+    }
+
+    #[test]
+    fn controller_backoff_batch_shares_its_module() {
+        let size = 256 * 1024;
+        let module = base64::engine::general_purpose::STANDARD.encode(vec![0; size]);
+        let source = KIND.replace(
+            "schema: { type: object }",
+            &format!("schema: {{ type: object }}, controller: {{ wasm: {module} }}"),
+        );
+        let mut store = store(&source);
+        let template = store.get("GameServer/play/one").unwrap().clone();
+        for i in 1..64 {
+            let mut game = template.clone();
+            game.metadata.name = format!("other-{i}");
+            game.metadata.revision = None;
+            store.apply(game).unwrap();
+        }
+        let jobs = due(&store, &BTreeMap::new());
+        assert_eq!(jobs.len(), 64);
+        assert!(jobs.iter().all(|job| job.wasm.len() == size));
+        let unique: std::collections::BTreeSet<_> = jobs.iter().map(|job| job.wasm.as_ptr()).collect();
+        assert_eq!(unique.len() * size, size, "bytes in distinct module buffers");
+    }
+
+    #[test]
+    fn controller_backoff_retries_even_when_no_new_error_needs_writing() {
+        let mut store = store(KIND);
+        let key = "GameServer/play/one";
+        let failure = || Err("out of fuel".to_string());
+        let (first, failed) = plan(&store, key, failure()).unwrap();
+        assert!(failed);
+        store.set_status(key, first.status.map(Value::Object)).unwrap();
+        let (again, failed) = plan(&store, key, failure()).unwrap();
+        assert!(failed && again.status.is_none());
+        let (recovered, failed) = plan(&store, key, Ok(json!({}))).unwrap();
+        assert!(!failed);
+        assert_eq!(recovered.status.unwrap()["controller"]["state"], "ok");
+    }
+
+    #[test]
+    fn controller_backoff_waits_grow_until_the_cap_and_new_input_runs_immediately() {
+        let source = KIND.replace(
+            "schema: { type: object }",
+            "schema: { type: object }, controller: { wasm: AAEC }",
+        );
+        let mut store = store(&source);
+        let mut seen = BTreeMap::new();
+        let mut now = Instant::now();
+        for seconds in [30, 60, 120, 240, 480, 600, 600] {
+            let mut jobs = due_at(&store, &seen, now);
+            assert_eq!(jobs.len(), 1);
+            let job = jobs.pop().unwrap();
+            seen.insert(job.key, Attempt::finished(job.stamp, job.failures, true, now));
+            now += Duration::from_secs(seconds);
+            assert!(due_at(&store, &seen, now - Duration::from_millis(1)).is_empty());
+        }
+        let mut changed = store.get("GameServer/play/one").unwrap().clone();
+        changed.spec["map"] = json!("night");
+        store.apply(changed).unwrap();
+        let mut jobs = due_at(&store, &seen, now - Duration::from_secs(1));
+        let job = jobs.pop().unwrap();
+        assert_eq!(job.failures, 0);
+        seen.insert(job.key, Attempt::finished(job.stamp, job.failures, false, now));
+        assert!(due_at(&store, &seen, now + Duration::from_secs(3600)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn controller_shutdown_finishes_the_current_run_and_bounds_the_drain() {
+        let (stop, mut stopping) = watch::channel(false);
+        let mut carried = Vec::new();
+        let work = async {
+            let answers = answer_jobs([1, 2], &stopping, async |job| {
+                stop.send_replace(true);
+                tokio::task::yield_now().await;
+                Some(job)
+            })
+            .await;
+            carried.extend(answers);
+        };
+        let mut signal = stopping.clone();
+        drain(work, &mut signal, Duration::from_secs(5)).await;
+        assert_eq!(carried, vec![1]);
+        let none = answer_jobs([3], &stopping, async |job| Some(job)).await;
+        assert!(none.is_empty());
+        // The stop was already signalled when this drain began.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            drain(std::future::pending(), &mut stopping, Duration::from_millis(5)),
+        )
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn wasm_controller_answers_become_owned_resources() {
@@ -627,7 +864,10 @@ mod tests {
         let jobs = due(&store, &seen);
         assert_eq!(jobs.len(), 1);
         // (It ran and was refused: what the run does records it as seen.)
-        seen.insert(key.to_string(), jobs.into_iter().next().unwrap().stamp);
+        seen.insert(
+            key.to_string(),
+            Attempt::finished(jobs.into_iter().next().unwrap().stamp, 0, true, Instant::now()),
+        );
         assert!(due(&store, &seen).is_empty());
         // The definition applied again, by someone else.
         let again = with_module.replace("'local socket'", "bob");
@@ -651,10 +891,13 @@ mod tests {
             store.apply(resource.unwrap()).unwrap();
         }
         let mut seen = BTreeMap::new();
-        let ran = |store: &Store, seen: &mut BTreeMap<String, Stamp>| {
+        let ran = |store: &Store, seen: &mut BTreeMap<String, Attempt>| {
             let jobs = due(store, seen);
             assert_eq!(jobs.len(), 1);
-            seen.insert(key.to_string(), jobs.into_iter().next().unwrap().stamp);
+            seen.insert(
+                key.to_string(),
+                Attempt::finished(jobs.into_iter().next().unwrap().stamp, 0, true, Instant::now()),
+            );
             assert!(due(store, seen).is_empty());
         };
         ran(&store, &mut seen);

@@ -2,6 +2,7 @@ target/
 .kith/
 /sdk/**/target
 /sdk/**/Cargo.lock
+!/sdk/kith-controller/examples/gameserver/Cargo.lock
 __pycache__/
 # (ci/site_shots.py makes whole pages and pieces of them to look at: only docs/shots/top/ is kept.)
 docs/shots/site-*.png

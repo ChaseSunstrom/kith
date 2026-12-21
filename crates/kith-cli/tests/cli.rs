@@ -42,6 +42,69 @@ impl Sandbox {
     }
 }
 
+#[test]
+fn controller_set_refuses_a_concurrent_edit() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+
+    let sb = Sandbox::new("controller-conflict");
+    let definition = "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: gameserver }\n\
+        spec: { group: games.example.com, version: v1, kind: GameServer, schema: { type: object } }\n";
+    let apply = |source: &str| {
+        sb.write("definition.yaml", source);
+        let (code, _, error) = sb.kith(&["apply", "-f", "definition.yaml"]);
+        assert_eq!(code, 0, "{error}");
+    };
+    apply(definition);
+
+    // The command reads the module after listing definitions. Hold it there until the second edit lands.
+    let fifo = sb.path().join("module");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kith"))
+        .args(["controller", "set", "GameServer", "--controller", "module"])
+        .current_dir(sb.path())
+        .env("KITH_STORE", sb.path().join("store/store.json"))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut writer = loop {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&fifo);
+        match opened {
+            Ok(file) => break file,
+            Err(e)
+                if e.raw_os_error() == Some(nix::libc::ENXIO)
+                    && Instant::now() < until
+                    && child.try_wait().unwrap().is_none() =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "waiting for controller set: {e}, {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    };
+    apply(&definition.replace("name: gameserver", "name: gameserver, labels: { updated: changed }"));
+    writer.write_all(b"\0asm\x01\0\0\0").unwrap();
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("at revision 2") && error.contains("based on revision 1"),
+        "{error}"
+    );
+}
+
 const WEB: &str = "\
 apiVersion: kith.dev/v1
 kind: Workload
