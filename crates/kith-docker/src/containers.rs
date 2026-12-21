@@ -717,11 +717,16 @@ fn parked(job: &Value) -> Value {
 /// The Job a parked Workload becomes when it starts: its template under the policy its restart
 /// names, with the retries it was created with.
 fn job_from(parked: &Value) -> Value {
+    let restart = annotation(parked, ANN_RESTART);
     let mut template = parked["spec"]["template"].clone();
-    template["restartPolicy"] = json!(job_policy(annotation(parked, ANN_RESTART)));
+    template["restartPolicy"] = json!(job_policy(restart));
     let retries: u32 = annotation(parked, ANN_RETRIES).parse().unwrap_or(0);
     let mut spec = json!({"template": template});
-    if retries > 0 {
+    // A run with no restart policy is reported at its first failure: kithd's default would run it
+    // three more times, so it is written as 0 retries.
+    if restart == "no" {
+        spec["retries"] = json!(0);
+    } else if retries > 0 {
         spec["retries"] = json!(retries);
     }
     let mut doc = parked.clone();
@@ -1427,6 +1432,7 @@ mod tests {
         let j = mem.get("Job/docker/once").unwrap().expect("a Job named once");
         assert_eq!(j["metadata"]["labels"][LABEL], "once");
         assert_eq!(j["spec"]["template"]["restartPolicy"], "never");
+        assert_eq!(j["spec"]["retries"], 0, "run once: kithd's default of 3 would run it again");
         assert!(
             mem.get("Workload/docker/once").unwrap().is_none(),
             "the parked Workload is gone"
