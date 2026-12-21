@@ -292,8 +292,13 @@ name answers the addresses of its ready replicas, and it cannot be `expose`d. Ea
 is also named `NAME-N.SERVICE.NAMESPACE.svc.cluster.local` (a StatefulSet's pod names) under every
 Service that selects its Workload. With no ready replica the name still exists: it answers NODATA
 (no records), not NXDOMAIN. A Service's name exists exactly, so a wildcard `DNSRecord` no longer
-answers it (it answers NODATA for a type the Service has no address for). A Workload whose longest replica name `NAME-N` passes 63 characters (a
-DNS label) is refused when applied, by name.
+answers it (it answers NODATA for a type the Service has no address for).
+
+Service and Namespace names must each fit in one DNS label. The longest replica name
+of a Workload (`NAME-N`) must fit in 63 characters. These rules also apply to new or
+changed resources from Releases, Sources and custom controllers. If a template breaks
+a rule, the owner reports the error in its status. Correct the template before retrying.
+Existing resources remain readable after an upgrade.
 
 - Relaying runs on up to four threads of its own and DNS on one more, so a busy Service holds up
   neither the API nor lookups.

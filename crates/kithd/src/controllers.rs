@@ -544,6 +544,26 @@ mod tests {
         apiVersion: games.example.com/v1\nkind: GameServer\nmetadata: { name: one, namespace: play }\nspec: { map: dust }\n";
 
     #[test]
+    fn a_controller_answer_with_a_dotted_service_name_is_refused() {
+        let store = store(KIND);
+        let mut answer = answers("ConfigMap", "permitted");
+        answer["resources"].as_array_mut().unwrap().push(json!({
+            "apiVersion":"kith.dev/v1","kind":"Service","metadata":{"name":"two.labels"},
+            "spec":{"selector":{"app":"web"},"ports":[{"port":80}]}
+        }));
+        let refused = step(&store, "GameServer/play/one", Ok(answer)).unwrap();
+        assert!(refused.apply.is_empty() && refused.delete.is_empty());
+        let status = refused.status.unwrap();
+        assert_eq!(status["controller"]["state"], "error");
+        assert!(
+            status["controller"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("one DNS label")
+        );
+    }
+
+    #[test]
     fn controller_depth_cap_stops_writes_across_kinds() {
         let mut store = store(&format!(
             "{KIND}---\napiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: {{ name: lobby }}\nspec: {{ group: games.example.com, version: v1, kind: Lobby, schema: {{ type: object }} }}\n"

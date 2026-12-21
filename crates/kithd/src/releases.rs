@@ -899,6 +899,9 @@ pub fn reconcile(
         done.kept.insert(resource.key());
         let live = store.get(&resource.key());
         if !live.is_some_and(|live| same(live, resource)) {
+            // Releases, Sources and controllers share this plan. Validate the entire
+            // change before submitting any part of it, including removals.
+            resource.submitted_by_node()?;
             done.apply.push(resource.clone());
             done.differ.extend(live.map(Resource::key));
         }
@@ -935,6 +938,8 @@ fn gate(store: &Store, release: &str, version: &str, hooks: &[&Resource], point:
         .iter()
         .filter(|hook| hook.metadata.annotations.get(HOOK).is_some_and(|at| at == point))
     {
+        // Hook Jobs go around reconcile. Check before replacing a previous Job.
+        hook.submitted_by_node()?;
         let at = hook.key();
         let ran = crate::pki::hex(&Sha256::digest(format!("{version} {}", hook.spec)));
         let Some(live) = store.get(&at) else {
@@ -1985,6 +1990,52 @@ mod tests {
 
     fn status_of(store: &Store) -> Value {
         store.get(SELF).unwrap().status.clone().unwrap()
+    }
+
+    fn refused_output(template: &str, why: &str) {
+        let mut store = Store::default();
+        apply(&mut store, RELEASE);
+        store
+            .apply(package("1.0.0", &[("valid.yaml", MAP), ("other.yaml", template)]))
+            .unwrap();
+        settle(&mut store, &mut Renders::new());
+        let status = status_of(&store);
+        assert_eq!(status["state"], "error", "{status}");
+        assert!(status["message"].as_str().unwrap().contains(why), "{status}");
+        assert!(!store.list(None).any(|resource| owner(resource) == Some(SELF)));
+    }
+
+    #[test]
+    fn a_release_that_renders_a_dotted_service_name_is_refused() {
+        refused_output(
+            "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: two.labels }\n\
+             spec: { selector: { app: web }, ports: [{ port: 80 }] }\n",
+            "one DNS label",
+        );
+    }
+
+    #[test]
+    fn a_release_that_renders_a_long_replica_name_is_refused() {
+        let name = "a".repeat(62);
+        refused_output(
+            &format!(
+                "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: {name} }}\n\
+                spec: {{ template: {{ containers: [{{ name: web, image: img }}] }} }}\n"
+            ),
+            "replica name",
+        );
+    }
+
+    #[test]
+    fn a_release_hook_checks_its_namespace_before_creating_a_job() {
+        let job: Resource = serde_json::from_value(json!({
+            "apiVersion":"kith.dev/v1","kind":"Job",
+            "metadata":{"name":"start","namespace":"two.labels","annotations":{(HOOK):"pre-install"}},
+            "spec":{"template":{"exec":[{"name":"setup","command":["true"]}]}}
+        }))
+        .unwrap();
+        let result = gate(&Store::default(), SELF, "1.0.0", &[&job], "pre-install");
+        assert!(matches!(result, Err(why) if why.contains("one DNS label")));
     }
 
     /// A Release that is not following says in `status.pending` which resources moving to the
