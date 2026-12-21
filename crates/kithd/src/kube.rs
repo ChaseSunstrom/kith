@@ -49,7 +49,7 @@ use std::time::Duration;
 /// `kubectl apply` works its next change out from is in it, so it is given back whole.
 pub const SENT: &str = "kube.kith.dev/sent";
 /// And when it was made (seconds): Kubernetes's `creationTimestamp`, and part of its `uid`.
-const MADE: &str = "kube.kith.dev/made";
+pub const MADE: &str = "kube.kith.dev/made";
 
 /// The longest a watch is kept open: the client asks again from where it was.
 const WATCH_SECS: u64 = 300;
@@ -3609,6 +3609,11 @@ mod tests {
 
     /// The UI's terminal takes an upgrade from its own page only (an Origin that is the Host it was sent to, and no
     /// browser word of another site); the Kubernetes route takes no Origin at all.
+    #[test]
+    fn made_annotation_spelling_is_stable() {
+        assert_eq!(MADE, "kube.kith.dev/made");
+    }
+
     #[test]
     fn foreign_origin_lets_only_the_uis_own_page_open_a_shell() {
         let ask = |pairs: &[(&'static str, &str)], ui: bool| {

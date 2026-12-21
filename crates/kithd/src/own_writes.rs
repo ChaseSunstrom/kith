@@ -690,7 +690,7 @@ fn made(store: &Store, prefix: Ipv6Addr, by: (&str, bool), resource: &Resource) 
             // (A CronJob sent here stamps its Job with when it was made, `kube::MADE`: not compared.)
             let untimed = |job: &Resource| {
                 let mut job = job.clone();
-                job.metadata.annotations.remove("kube.kith.dev/made");
+                job.metadata.annotations.remove(crate::kube::MADE);
                 job
             };
             let same = |cron: &Resource| {
@@ -1313,6 +1313,26 @@ mod tests {
         let mut open = Store::default();
         open.apply(named("Node", "a", serde_json::json!({}))).unwrap();
         assert!(decide(&open, patch("raftId", &id)).is_ok());
+    }
+
+    #[test]
+    fn the_made_annotation_key_is_the_kube_const() {
+        let mut store = Store::default();
+        let cron = named(
+            "CronJob",
+            "tick",
+            serde_json::json!({
+                "schedule": "* * * * *", "job": { "template": { "exec": [{ "name": "tick", "command": ["true"] }] } },
+            }),
+        );
+        store.apply(cron.clone()).unwrap();
+        let mut job = crate::cron::job_for(&cron, "tick-1".into());
+        let allowed = |job: &Resource| made(&store, Ipv6Addr::LOCALHOST, ("a", true), job).is_ok();
+        assert!(allowed(&job));
+        job.metadata.annotations.insert(crate::kube::MADE.into(), "123".into());
+        assert!(allowed(&job));
+        job.metadata.annotations.insert("other".into(), "123".into());
+        assert!(!allowed(&job));
     }
 
     /// A node's Volume, Job and Secret writes, signed by its key, are applied where a claim, a
