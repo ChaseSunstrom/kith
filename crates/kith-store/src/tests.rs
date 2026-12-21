@@ -1,4 +1,4 @@
-use crate::{Command, Done, Log, Machine, TypeConfig, node_id, reported, run};
+use crate::{Command, Done, Log, Machine, TypeConfig, came_in, node_id, reported, run};
 use kith_api::store::{Error, Store};
 use openraft::StorageError;
 use openraft::testing::{StoreBuilder, Suite};
@@ -1620,6 +1620,100 @@ fn forgotten_key_refused_write_is_in_no_log_entry() {
         drop(replica);
         assert!(!holds(&dir.0, WRAPPED).await);
     });
+}
+
+/// A number for each variant, 0 up with no gap: the test below holds its samples to every one, so
+/// a variant added and mapped but not sampled is caught (no wildcard here either).
+fn slot(command: &Command) -> usize {
+    match command {
+        Command::Apply { .. } => 0,
+        Command::Delete { .. } => 1,
+        Command::Rollback { .. } => 2,
+        Command::Status { .. } => 3,
+        Command::Patch { .. } => 4,
+        Command::Report { .. } => 5,
+        Command::Import { .. } => 6,
+        Command::Mark => 7,
+        Command::MarkSigned => 8,
+        Command::Signed { .. } => 9,
+        Command::MarkChecked => 10,
+    }
+}
+
+/// Every Command variant is mapped to the format that brought it, the newest is FORMAT, and
+/// that format has its fixture: a build that adds a variant must raise FORMAT and check in
+/// `fixtures/format-N`, or this fails (an old node would read the variant as an error).
+#[test]
+fn every_command_has_a_format() {
+    // Raise this with each variant added: `samples` and `pinned` are typed by it, so a sample or
+    // a pin missing after the raise is a compile error, and the set check below fails a sample
+    // whose slot is not one of 0..VARIANTS.
+    const VARIANTS: usize = 11;
+    let one = || vec![("Config/default/a".to_string(), None)];
+    let samples: [Command; VARIANTS] = [
+        Command::Apply {
+            resources: vec![],
+            at: 1,
+        },
+        Command::Delete { key: "k".into() },
+        Command::Rollback {
+            key: "k".into(),
+            to: 1,
+            at: 1,
+        },
+        Command::Status { statuses: one() },
+        Command::Patch { statuses: vec![] },
+        Command::Report {
+            node: "n".into(),
+            statuses: one(),
+        },
+        Command::Import {
+            store: Store::default(),
+        },
+        Command::Mark,
+        signed("ann", 1000, 1, Command::Mark),
+        Command::MarkSigned,
+        Command::MarkChecked,
+    ];
+    let slots: std::collections::BTreeSet<usize> = samples.iter().map(slot).collect();
+    let all: std::collections::BTreeSet<usize> = (0..VARIANTS).collect();
+    assert_eq!(slots, all, "a Command variant has no sample (or `slot` skips a number)");
+    let newest = samples.iter().map(came_in).max().unwrap();
+    assert_eq!(
+        newest,
+        crate::FORMAT,
+        "a variant came in at a format other than FORMAT: raise FORMAT"
+    );
+    // The format each sample came in, written out by hand in the order of `samples`: every
+    // variant is held to its own number, not only the marks (a change to `came_in` alone fails).
+    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4];
+    for (sample, format) in samples.iter().zip(pinned) {
+        assert_eq!(came_in(sample), format, "{sample:?} came in at another format");
+    }
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("fixtures/format-{}", crate::FORMAT));
+    assert!(
+        fixture.join("log.redb").exists(),
+        "{} is not checked in",
+        fixture.display()
+    );
+    // The log's own mark for each of the marks says the same format.
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    for mark in samples
+        .iter()
+        .filter(|c| matches!(c, Command::Mark | Command::MarkSigned | Command::MarkChecked))
+    {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.0.join("snapshot.json"), r#"{"format":1}"#).unwrap();
+        let log = Log::open(&scratch.0.join("log.redb")).unwrap();
+        let log_id = LogId::new(CommittedLeaderId::new(1, 1), 1);
+        log.put([Entry {
+            log_id,
+            payload: EntryPayload::Normal(mark.clone()),
+        }])
+        .unwrap();
+        drop(log);
+        assert_eq!(formats(&scratch.0).0, came_in(mark), "{mark:?}");
+    }
 }
 
 /// A store brought in over one that holds a NodeKey the new one lacks: the log, which has the

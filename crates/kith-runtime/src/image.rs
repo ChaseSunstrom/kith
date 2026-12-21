@@ -30,6 +30,23 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::SystemTime;
 
+/// The newest format of a `refs/` note this build reads (and writes): a note with no number is 1.
+pub const INDEX_FORMAT: u32 = 1;
+
+/// `Err` for a `refs/` note of a format past [`INDEX_FORMAT`]; no `"format"` is 1 (T-0219).
+fn refuse_newer_json(file: &Path, note: Option<&serde_json::Value>) -> Result<()> {
+    let format = note
+        .and_then(|note| note["format"].as_u64())
+        .map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX));
+    if format > INDEX_FORMAT {
+        return err(format!(
+            "{} is in format {format} and this kithd reads up to format {INDEX_FORMAT}: start the kithd that wrote it, or a newer one",
+            file.display()
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct ImageStore {
     root: PathBuf,
@@ -358,10 +375,18 @@ impl ImageStore {
                 found.push((hex.to_string(), used.max(floor)));
             }
         }
-        let mut kept: std::collections::BTreeSet<String> = keep
-            .iter()
-            .filter_map(|reference| self.noted(&reference.parse().ok()?))
-            .collect();
+        let mut kept = std::collections::BTreeSet::new();
+        for reference in keep {
+            if let Some(hex) = reference
+                .parse()
+                .ok()
+                .map(|reference| self.noted(&reference))
+                .transpose()?
+                .flatten()
+            {
+                kept.insert(hex);
+            }
+        }
         for named in self.bundles()? {
             let from = found.iter().map(|(hex, _)| hex);
             kept.extend(from.filter(|hex| named.contains(&format!("/images/{hex}/"))).cloned());
@@ -403,9 +428,15 @@ impl ImageStore {
     }
 
     /// The hex of the manifest `reference` resolved to when last pulled here, if it was.
-    fn noted(&self, reference: &Reference) -> Option<String> {
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(self.ref_file(reference).ok()?).ok()?).ok()?;
-        Some(sha256_hex(saved["digest"].as_str()?).ok()?.to_string())
+    /// A note of a newer format is an error: its image is not one to call unused.
+    fn noted(&self, reference: &Reference) -> Result<Option<String>> {
+        let Some(saved) = self.read_note(reference)? else {
+            return Ok(None);
+        };
+        Ok(saved["digest"]
+            .as_str()
+            .and_then(|digest| sha256_hex(digest).ok())
+            .map(str::to_string))
     }
 
     /// Where the store keeps its files.
@@ -508,11 +539,14 @@ impl ImageStore {
         fs::rename(&dir, &aside).ctx(format!("removing image {digest}"))?;
         // (Only for what it answers: a note of an image not here is asked again all the same.)
         for entry in fs::read_dir(self.root.join("refs")).into_iter().flatten().flatten() {
-            // (A note is a file the store wrote; nothing else is read.)
+            // (A note is a file the store wrote; nothing else is read. One of a newer format is
+            // none of this kithd's to drop: it is refused where it is read, as the newer kithd's.)
             let note = (entry.file_type().is_ok_and(|kind| kind.is_file())).then(|| fs::read(entry.path()).ok());
             let note = note.flatten();
             let note: Option<serde_json::Value> = note.and_then(|note| serde_json::from_slice(&note).ok());
-            if note.as_ref().and_then(|note| sha256_hex(note["digest"].as_str()?).ok()) == Some(hex) {
+            if note.as_ref().and_then(|note| sha256_hex(note["digest"].as_str()?).ok()) == Some(hex)
+                && refuse_newer_json(&entry.path(), note.as_ref()).is_ok()
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -596,31 +630,48 @@ impl ImageStore {
     /// Where the store remembers what `reference` resolved to.
     fn ref_file(&self, reference: &Reference) -> Result<PathBuf> {
         // The whole reference as one file name: `/` and anything unusual become `%xx`.
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._:@".contains(&b);
-        let escape = |b: u8| {
-            if plain(b) {
-                (b as char).to_string()
+        use std::fmt::Write as _;
+        let whole = reference.whole();
+        let mut name = String::with_capacity(whole.len());
+        for byte in whole.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._:@".contains(&byte) {
+                name.push(char::from(byte));
             } else {
-                format!("%{b:02x}")
+                write!(name, "%{byte:02x}").unwrap();
             }
-        };
-        let name: String = reference.whole().bytes().map(escape).collect();
+        }
         if name.len() > 250 || name.starts_with('.') {
             return err(format!("image reference `{reference}` is too long"));
         }
         Ok(self.root.join("refs").join(name))
     }
 
-    /// The image `reference` resolved to last time, if it is still unpacked here: what a pull would
-    /// find already stored, with no pull, no network and nothing written.
-    pub fn here(&self, reference: &str) -> Option<Image> {
-        self.cached(&reference.parse().ok()?)
+    /// Validate the same bytes the caller uses. A concurrent pull can replace the note by rename.
+    /// A reference with no file name has no note. A newer format must stop a pull or collection.
+    fn read_note(&self, reference: &Reference) -> Result<Option<serde_json::Value>> {
+        let Ok(file) = self.ref_file(reference) else {
+            return Ok(None);
+        };
+        let saved = fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        refuse_newer_json(&file, saved.as_ref())?;
+        Ok(saved)
     }
 
-    /// The image `reference` resolved to last time, if it is still unpacked here.
-    fn cached(&self, reference: &Reference) -> Option<Image> {
-        let saved = fs::read(self.ref_file(reference).ok()?).ok()?;
-        let saved: serde_json::Value = serde_json::from_slice(&saved).ok()?;
+    /// The image last resolved here, with no pull, network or writes. A pull reports why
+    /// a note in a newer format cannot be read.
+    pub fn here(&self, reference: &str) -> Option<Image> {
+        self.cached(&reference.parse().ok()?).ok().flatten()
+    }
+
+    fn cached(&self, reference: &Reference) -> Result<Option<Image>> {
+        Ok(self
+            .read_note(reference)?
+            .and_then(|saved| self.image_from_note(&saved)))
+    }
+
+    fn image_from_note(&self, saved: &serde_json::Value) -> Option<Image> {
         let strings = |key: &str| -> Option<Vec<String>> { serde_json::from_value(saved[key].clone()).ok() };
         let digest = saved["digest"].as_str()?;
         let dir = self.root.join("images").join(sha256_hex(digest).ok()?);
@@ -693,11 +744,11 @@ impl ImageStore {
             .await
             .ctx("locking the images")?
             .ctx("locking the images")?;
-        let here = self.cached(&reference);
+        let mut here = self.cached(&reference)?;
         let signed = |image: &Image| keys.is_empty() || keys.iter().any(|key| image.signed_by.contains(&key.id));
         if own.is_none()
             && policy != PullPolicy::Always
-            && let Some(image) = here.clone().filter(signed)
+            && let Some(image) = here.take_if(|image| signed(image))
         {
             mark_used(image.rootfs.parent().unwrap_or(&image.rootfs));
             return Ok(image);
@@ -839,7 +890,7 @@ impl ImageStore {
         };
         // Remember the answer. Written whole, then renamed: a reader sees the old one or the new one.
         let saved = serde_json::json!({
-            "digest": image.digest, "entrypoint": image.entrypoint, "cmd": image.cmd,
+            "format": INDEX_FORMAT, "digest": image.digest, "entrypoint": image.entrypoint, "cmd": image.cmd,
             "env": image.env, "workingDir": image.working_dir, "user": image.user, "signedBy": image.signed_by,
         });
         // Best effort: the image is here either way, and without the note the next pull just asks again.
@@ -1430,6 +1481,61 @@ mod tests {
 
     const TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 
+    /// A note of a format past INDEX_FORMAT is no image to call unused (T-0219).
+    #[test]
+    fn state_file_format_newer_note_is_not_taken_for_an_unused_image() {
+        let (dir, _) = sandbox("newer-note");
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let reference: Reference = "busybox".parse().unwrap();
+        let hex = "a".repeat(64);
+        fs::create_dir_all(dir.join("store/images").join(&hex)).unwrap();
+        fs::write(dir.join("store/images").join(&hex).join("config.json"), "{}").unwrap();
+        let note = |format: u32| serde_json::json!({ "format": format, "digest": format!("sha256:{hex}") });
+        let (file, keep) = (store.ref_file(&reference).unwrap(), ["busybox".to_string()]);
+        fs::write(&file, note(INDEX_FORMAT).to_string()).unwrap();
+        assert!(store.unused(&keep, SystemTime::UNIX_EPOCH).unwrap().is_empty());
+        fs::write(&file, note(INDEX_FORMAT + 1).to_string()).unwrap();
+        let said = store.unused(&keep, SystemTime::UNIX_EPOCH).unwrap_err().to_string();
+        assert!(said.contains(&format!("format {}", INDEX_FORMAT + 1)), "{said}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reference too long for a note's file name has no note to refuse: a pull is not stopped by
+    /// the check before it, and `here` says none (T-0219).
+    #[test]
+    fn state_file_format_long_reference_has_no_note_to_refuse() {
+        let (dir, _) = sandbox("long-reference");
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        // OCI counts the repository, while the store escapes each slash as three bytes.
+        let long = format!("example.com/{}app:1", "a/".repeat(60));
+        let reference: Reference = long.parse().unwrap();
+        assert!(store.ref_file(&reference).is_err());
+        assert!(store.cached(&reference).unwrap().is_none());
+        assert!(store.here(&long).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Removing an image keeps a note of a format past INDEX_FORMAT: its newer kithd reads it (T-0219).
+    #[test]
+    fn state_file_format_newer_note_survives_a_removal() {
+        let (dir, _) = sandbox("newer-note-removal");
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let reference: Reference = "busybox".parse().unwrap();
+        let hex = "a".repeat(64);
+        fs::create_dir_all(dir.join("store/images").join(&hex)).unwrap();
+        fs::write(dir.join("store/images").join(&hex).join("config.json"), "{}").unwrap();
+        let file = store.ref_file(&reference).unwrap();
+        let note = serde_json::json!({ "format": INDEX_FORMAT + 1, "digest": format!("sha256:{hex}") });
+        fs::write(&file, note.to_string()).unwrap();
+        let removed = store.remove_image(&format!("sha256:{hex}"), SystemTime::now()).unwrap();
+        assert!(
+            removed.is_some(),
+            "the image was not removed, so the note was not reached"
+        );
+        assert!(file.exists(), "a newer note was dropped");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_note_that_does_not_say_the_images_user_is_asked_again() {
         let (dir, _) = sandbox("old-note");
@@ -1441,7 +1547,7 @@ mod tests {
         let noted = |user: &str| {
             let text = format!(r#"{{"digest":"sha256:{hex}","entrypoint":[],"cmd":[],"env":[]{user}}}"#);
             fs::write(store.ref_file(&reference).unwrap(), text).unwrap();
-            store.cached(&reference).map(|image| image.user)
+            store.cached(&reference).unwrap().map(|image| image.user)
         };
         assert_eq!(noted(r#","user":"app""#), Some(Some("app".to_string())));
         assert_eq!(noted(r#","user":null"#), Some(None));
@@ -1468,22 +1574,22 @@ mod tests {
         assert!(store.ref_file(&long).is_err());
 
         // Nothing remembered, a damaged note, or a note about an image that is gone: ask the registry.
-        assert!(store.cached(&reference).is_none());
+        assert!(store.cached(&reference).unwrap().is_none());
         fs::write(&file, "{ not json").unwrap();
-        assert!(store.cached(&reference).is_none());
+        assert!(store.cached(&reference).unwrap().is_none());
         let digest = format!("sha256:{}", "a".repeat(64));
         let note = serde_json::json!({ "digest": digest, "entrypoint": ["sh"], "cmd": [], "env": ["A=1"], "workingDir": null, "user": null });
         fs::write(&file, note.to_string()).unwrap();
-        assert!(store.cached(&reference).is_none());
+        assert!(store.cached(&reference).unwrap().is_none());
         fs::write(&file, note.to_string().replace("sha256:", "sha256:../")).unwrap();
-        assert!(store.cached(&reference).is_none());
+        assert!(store.cached(&reference).unwrap().is_none());
 
         // The image is unpacked: the note is enough.
         fs::write(&file, note.to_string()).unwrap();
         let image_dir = dir.join("store/images").join("a".repeat(64));
         fs::create_dir_all(&image_dir).unwrap();
         fs::write(image_dir.join("config.json"), "{}").unwrap();
-        let image = store.cached(&reference).unwrap();
+        let image = store.cached(&reference).unwrap().unwrap();
         assert!(image.from_cache);
         assert_eq!(
             (image.entrypoint, image.env, image.rootfs),
@@ -1493,6 +1599,13 @@ mod tests {
                 image_dir.join("rootfs")
             )
         );
+        // The cache must check the format of the same note it uses for the image.
+        let mut future = note;
+        future["format"] = (INDEX_FORMAT + 1).into();
+        fs::write(&file, future.to_string()).unwrap();
+        let error = store.cached(&reference).unwrap_err().to_string();
+        assert!(error.contains(&format!("format {}", INDEX_FORMAT + 1)), "{error}");
+        assert!(store.here("busybox").is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3228,12 +3341,12 @@ mod tests {
         assert!(freed > own, "{freed} bytes freed, less than its own layer's {own}");
         assert!(!images.join(sha256_hex(&a).unwrap()).exists());
         assert!(
-            store.cached(&"a:1".parse().unwrap()).is_none(),
+            store.cached(&"a:1".parse().unwrap()).unwrap().is_none(),
             "a start would take what is gone"
         );
         assert_eq!(fs::read_dir(&refs).unwrap().count(), 1, "its note stayed");
         assert_eq!(
-            store.noted(&"b:1".parse().unwrap()),
+            store.noted(&"b:1".parse().unwrap()).unwrap(),
             sha256_hex(&b).ok().map(String::from)
         );
         assert!(!blob('2').exists(), "the layer only it named stayed");
@@ -3348,7 +3461,7 @@ mod tests {
         );
         assert!(!marker(&store, &a).exists() && !stuck.exists());
         assert!(
-            store.cached(&"a:1".parse().unwrap()).is_none(),
+            store.cached(&"a:1".parse().unwrap()).unwrap().is_none(),
             "a start would take half an image"
         );
         assert!(store.unused(&[], EVER).unwrap().is_empty());
