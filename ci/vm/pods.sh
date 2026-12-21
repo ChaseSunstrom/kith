@@ -2,7 +2,27 @@
 # shellcheck disable=SC2034,SC2154 # (names the driver and its parts share)
 # shellcheck disable=SC2086 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test pods: it runs inside the driver's shell, with its
-# variables and functions; not a script to run alone.
+# variables and functions. Run only the decoder with sh ci/vm/pods.sh --self-test-mknod.
+            holds_mknod() {
+                python3 -c '
+import json, re, sys
+line = json.load(sys.stdin)["data"]
+matched = re.fullmatch(r"node: made .*, caps eff ([0-9a-f]{16})\n?", line)
+sys.exit(0 if matched and int(matched[1], 16) >> 27 & 1 else 1)'
+            }
+            # Check bit 27 even when other capabilities are set.
+            if [ "${1:-}" = --self-test-mknod ]; then
+                printf '%s\n' '{"data":"node: made 0, read Ok(0), caps eff 00000000a80425fb\n","next":52,"more":false}' | holds_mknod || exit 1
+                printf '%s\n' '{"data":"node: made -1, read Err, caps eff 0000000008000000\n"}' | holds_mknod || exit 1
+                for other in 0000000000000001 0000000007ffffff fffffffff7ffffff '?' 0000000008000000x; do
+                    if printf '{"data":"node: made -1, read Err, caps eff %s\\n"}\n' "$other" | holds_mknod; then
+                        echo "pods.sh: accepted CapEff $other without CAP_MKNOD" >&2
+                        exit 1
+                    fi
+                done
+                echo 'pods.sh: CAP_MKNOD checks passed'
+                exit 0
+            fi
             # This machine, as something outside the cluster a pod asks: the nodes reach it
             # at 10.0.2.2, and only from an address their card out has (a pod's own is not
             # one the network out there knows).
@@ -240,7 +260,7 @@ EOF
                         sleep 1
                     done
                     grep -q "$4" "$work/$1-$replica.out" || fail "copy $replica of $1 did not say $4: $(cat "$work/$1-$replica.out")"
-                    grep -q 'caps eff 0*[1-9a-f]' "$work/$1-$replica.out" || fail "copy $replica of $1 holds no capability, so its refusal would prove nothing: $(cat "$work/$1-$replica.out")"
+                    holds_mknod <"$work/$1-$replica.out" || fail "copy $replica of $1 does not show CAP_MKNOD, so its refusal would prove nothing: $(cat "$work/$1-$replica.out")"
                 done
                 api 1 DELETE "/v1/resources/NodeWorkload/default/$1" >/dev/null || fail "the NodeWorkload $1 was not deleted"
             }
