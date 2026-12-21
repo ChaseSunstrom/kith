@@ -95,6 +95,8 @@
 # (writes go to a temporary file), and a path under /dev is refused. Where there is no
 # QEMU, no KVM or no readable kernel it prints "skipped: ..." and exits 0.
 set -eu
+# Only the access, fido2 and privilege tests select a special build in vm/tests.sh.
+unset KITHD_FEATURES
 
 usage() {
     cat <<'EOF'
@@ -628,13 +630,20 @@ if [ "$selftest" = sweep ]; then
     uid=$(id -u)
     mkdir "$st/bin" "$st/kith-vm-work-$uid.stale" "$st/kith-vm-work-${uid}0.keep"
     : >"$st/kith-vm-work-$uid.stale/disk.raw"
-    printf '#!/bin/sh\nexit 0\n' >"$st/bin/qemu-system-x86_64"
+    cat >"$st/bin/qemu-system-x86_64" <<'EOF'
+#!/bin/sh
+if [ -z "${KITHD_FEATURES:-}" ]; then
+    : >"$TMPDIR/regular-build"
+fi
+exit 0
+EOF
     chmod +x "$st/bin/qemu-system-x86_64"
     : >"$st/kernel"; : >"$st/initrd"
     # (The run ends with "nothing of kithd's": only what it left matters here.)
-    KITH_VM_STUB=1 KITH_VM_LOCK="$st/lock" TMPDIR="$st" PATH="$st/bin:$PATH" \
+    KITHD_FEATURES=fido2-test KITH_VM_STUB=1 KITH_VM_LOCK="$st/lock" TMPDIR="$st" PATH="$st/bin:$PATH" \
         sh "$0" --kernel "$st/kernel" --initrd "$st/initrd" --time 5 >/dev/null 2>&1 8>&- || true
     bad=0
+    [ -f "$st/regular-build" ] || { echo "vm.sh: selftest: FAIL: regular VM did not start with a clean feature selection" >&2; bad=1; }
     [ ! -e "$st/kith-vm-work-$uid.stale" ] || { echo "vm.sh: selftest: FAIL: a work folder a killed run left was not swept" >&2; bad=1; }
     [ -d "$st/kith-vm-work-${uid}0.keep" ] || { echo "vm.sh: selftest: FAIL: the sweep took a folder that is not under the prefix" >&2; bad=1; }
     [ -f "$st/lock" ] || { echo "vm.sh: selftest: FAIL: the lock file was removed" >&2; bad=1; }

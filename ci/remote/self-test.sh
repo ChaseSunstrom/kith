@@ -119,6 +119,29 @@ EOF
     echo "$j" | jq -e '.[0].spec.template | .deviceClaims == ["ci-kvm-n1"] and (.containers[0] | .runAsUser == 1000 and (keys - ["name", "image", "runAsUser", "userNamespaces", "env", "volumeMounts", "command"]) == [] and (.volumeMounts | map(.volume) | index("ci-n1")) != null and (.env | map(select(.name == "TEST" and .value == "alone")) | length == 1))' >/dev/null || die "the Job does not claim ci-kvm-n1 as 1000: $j"
     echo "$j" | jq -e --arg cap "$cache_mb" '.[0].spec.template.containers[0].env | map(select(.name == "CAP_MB" and .value == $cap)) | length == 1' >/dev/null || die "the --vm Job has no CAP_MB for its cache: $j"
     ok "--vm: a Device of each node's /dev/kvm, a shared claim, and a Job that names it, as 1000, with the cache's cap"
+    # Check the packages the Job actually receives. The standard build has a tool loop
+    # and a separate check for bc and mcopy. Signing tools are only used with --secure-boot.
+    packages=$(echo "$j" | jq -er '.[0].spec.template.containers[0].env[] | select(.name == "PKGS").value')
+    tools=$(sed -n 's/^for tool in \(.*\); do$/\1/p' "$here/../os/build.sh")
+    [ -n "$tools" ] || die "cannot find the standard tool list in os/build.sh"
+    for tool in bc mcopy $tools; do
+        case $tool in
+        cargo | gcc | make | flock | objdump | objcopy) continue ;; # In the Rust build image.
+        mcopy) package=mtools ;;
+        sfdisk) package=fdisk ;;
+        mksquashfs) package=squashfs-tools ;;
+        veritysetup) package=cryptsetup-bin ;;
+        mkfs.vfat) package=dosfstools ;;
+        mkfs.ext4) package=e2fsprogs ;;
+        qemu-img) package=qemu-utils ;;
+        *) package=$tool ;;
+        esac
+        case " $packages " in
+        *" $package "*) ;;
+        *) die "VM Job needs $package for os/build.sh ($tool)" ;;
+        esac
+    done
+    ok "--vm: the Job installs the tools needed to build the standard OS image"
     # a test name that is a glob is refused by what it says, not by the files it would match here
     code=0
     (cd "$t/w" && vm '*' HEAD) >/dev/null 2>&1 || code=$?
