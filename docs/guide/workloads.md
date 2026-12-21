@@ -50,9 +50,10 @@ directory is refused.
   `timeoutSeconds` (1) is killed and fails. A container whose only probe is `exec` readiness is
   not ready (and a rolling update does not move on, nor `kubectl rollout status` return) until
   the command has passed once. Its output is not read: keep it small.
-- **Updates.** A changed Workload (or a changed `ConfigMap` or `Secret` value in a unit's `env`) is
-  replaced one replica at a time, the next once the others are ready: an update that does not come
-  up stops at its first replica and the status says where. `strategy: recreate` replaces all at once.
+- **Updates.** A new Workload revision rolls across nodes in replica number order. Each node
+  waits for the other replicas to be ready before replacing a serving replica. A replica already
+  down can go ahead. If only a `ConfigMap` or `Secret` value in a unit's `env` changes, each node
+  replaces its own replicas one at a time. `strategy: recreate` replaces all at once.
   A rolling update surges: the replacement starts beside the old replica, and the old one stops
   only after the new one is ready (and its Service address has moved, 3 seconds), so a
   `replicas: 1` Workload behind a Service is never without a ready replica. A replica that holds

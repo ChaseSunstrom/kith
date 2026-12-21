@@ -211,6 +211,7 @@ pub fn zones_serving(
             own.push(Record { name, ttl, data });
         }
     }
+    let down = crate::services::unreachable(store);
     // Each Service, by its name (`<service>.<namespace>.kith`, and as Kubernetes writes it,
     // under `svc.cluster.local`, where a pod is told to look): the Service's address on the
     // mesh, or for a headless one, the addresses of its ready replicas. Each ready replica is
@@ -230,7 +231,7 @@ pub fn zones_serving(
             if !one_label(workload) {
                 continue;
             }
-            for (replica, address) in crate::services::ready_addresses(workload) {
+            for (replica, address) in crate::services::ready_addresses(workload, &down) {
                 let named = format!(
                     "{}-{replica}.{name}.{namespace}.svc.cluster.local",
                     workload.metadata.name

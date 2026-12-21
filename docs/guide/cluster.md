@@ -270,6 +270,11 @@ ready replica in turn, wherever it runs: kithd relays it, over the mesh if neede
 replica's port on `127.0.0.1` (or `::1`). TCP only; a named `targetPort` is a container port of
 that name. A kithd restart drops the connections through it.
 
+When a node becomes `unreachable`, Services skip its replicas for new connections. DNS also
+leaves them out of headless Service answers and individual replica records. They return when
+the node reports ready again. Cached DNS answers can last until their TTL expires. The Workload
+can still count those replicas as ready until the scheduler moves them after `--lost-after`.
+
 A Service also has an IPv4 address, `status.addressV4`, for a client with no IPv6: the leader gives
 it the first free address of the Service range (`--service-range ADDRESS/BITS` or
 `KITH_SERVICE_RANGE`, default `100.87.0.0/16`; give every node the same one), and the Service's name
@@ -371,8 +376,12 @@ NetworkPolicies let in counts as a connection or wakes anything; a refused one i
 
 ### Rolling updates
 
-A changed Workload is replaced one replica at a time, on the node that runs it. The replacement
-starts beside the old replica (its own pod and address, a second copy of the storage limit) and the
+For a new Workload revision, nodes replace serving replicas one at a time, starting with the
+lowest replica number still on the old revision. A node waits for the others to report their
+assigned replicas ready. An unreachable node holds up the update until it recovers or the
+scheduler moves its replicas. A replica already down can be replaced immediately.
+
+The replacement starts beside the old replica (its own pod and address, a second copy of the storage limit) and the
 old one stops only once the replacement is ready and has been for 3 seconds, the time a Service
 on another node is given to move to the new address. So a `replicas: 1` Workload behind a Service
 is never without a ready replica.
@@ -622,9 +631,8 @@ under `NS/NAME` for the first node by name and `NS/NAME@NODE` for each other.
 
 - Workloads have no mesh addresses (Services do); two nodes behind NATs that give a port per
   address meet only through an edge node.
-- A changed Workload's replicas on different nodes are replaced all at once (one at a time on
-  one node; a NodeWorkload always all at once). Replicas on an unreachable node count as ready
-  until `--lost-after`; a roaming node's, indefinitely.
+- When only a ConfigMap or Secret changes an environment value, each node rolls its own
+  replicas independently. A NodeWorkload still updates all at once.
 - A change whose answer was lost with the leader may or may not have happened: `kith get`.
 - Joining needs an empty `--state`; a node that changes address, or a join that died halfway,
   needs `kith delete node/NAME` and a new token. Only the first node admits, and its tokens do

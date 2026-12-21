@@ -1006,6 +1006,57 @@ fn answers(
     is_second(slot) == live_gen(gens, surging, slots, &slot.owner, slot.replica)
 }
 
+/// Each node chooses its lowest changed replica locally. A serving replica must also wait
+/// for every other placement to report ready and each lower number to reach this revision.
+/// During a move only the node named by the scheduler speaks for a replica.
+fn may_roll(
+    ready: bool,
+    others_ready: bool,
+    pick: u32,
+    status: &Value,
+    me: &str,
+    revision: Option<u64>,
+    unreachable: impl Fn(&str) -> bool,
+) -> bool {
+    if !ready {
+        return true;
+    }
+    let Some(nodes) = status["nodes"].as_object() else {
+        return false;
+    };
+    if !others_ready || nodes.get(&pick.to_string()).and_then(Value::as_str) != Some(me) {
+        return false;
+    }
+    let mut remote = BTreeMap::new();
+    for (number, node) in nodes {
+        let (Ok(number), Some(node)) = (number.parse::<u32>(), node.as_str()) else {
+            return false;
+        };
+        if node != me {
+            if unreachable(node) {
+                return false;
+            }
+            remote.insert(number, (node, false));
+        }
+    }
+    for unit in status["containers"].as_array().into_iter().flatten() {
+        let Some(number) = unit["replica"].as_u64().and_then(|n| u32::try_from(n).ok()) else {
+            continue;
+        };
+        let Some((node, seen)) = remote.get_mut(&number) else {
+            continue;
+        };
+        if unit["node"].as_str() != Some(*node) {
+            continue;
+        }
+        if unit["ready"] != true || (number < pick && unit["revision"].as_u64() != revision) {
+            return false;
+        }
+        *seen = true;
+    }
+    remote.values().all(|(_, seen)| *seen)
+}
+
 /// What the status says of a unit: its revision and whether it is ready (a probe passed, if it has one).
 fn unit_status(slot: &Slot) -> Value {
     json!({ "name": slot.run.name(), "replica": slot.replica, "state": slot.state, "ready": slot.ready(), "restarts": slot.restarts, "revision": slot.revision })
@@ -2047,8 +2098,8 @@ impl Controller {
                     .filter(|slot| slot.replica == replica && live(slot))
                     .all(Slot::ready)
             };
-            let rolling = wanted.values().any(|new| new.owner == owner && new.rolling);
-            let go: Vec<u32> = if rolling {
+            let rolling = wanted.values().find(|new| new.owner == owner && new.rolling);
+            let go: Vec<u32> = if let Some(target) = rolling {
                 // One replica at a time: one that is down anyway first; a ready one only
                 // while every other replica is ready, so at most one is ever down for the update.
                 let pick = replicas
@@ -2062,13 +2113,31 @@ impl Controller {
                         || (ready(slot.replica) && !self.surging.contains_key(&(owner.to_string(), slot.replica)))
                 });
                 let (ready_pick, at) = (ready(pick), (owner.to_string(), pick));
+                let allowed = || {
+                    let Some(me) = me else {
+                        return !ready_pick || others_ready;
+                    };
+                    let state = shared.store.lock().expect("a handler panicked holding the store");
+                    let store = &state.store;
+                    let current = store.get(owner).filter(|r| r.metadata.revision == target.revision);
+                    let Some(status) = current.and_then(|r| r.status.as_ref()) else {
+                        return false;
+                    };
+                    let unreachable = |node: &str| {
+                        store
+                            .get(&format!("Node/{node}"))
+                            .and_then(|r| r.status.as_ref())
+                            .is_some_and(|s| s["state"] == "unreachable")
+                    };
+                    may_roll(ready_pick, others_ready, pick, status, me, target.revision, unreachable)
+                };
                 match (self.surging.get(&at).map(|s| s.1), ready_pick) {
                     // Its new replica is not ready, and what it was started as is not what is
                     // wanted now: it is replaced (the old one answers meanwhile).
-                    (Some(None), _) | (None, false) => vec![pick],
+                    (Some(None), _) => vec![pick],
                     // Its new replica answers and the old one is draining: the next update waits.
                     (Some(Some(_)), _) => Vec::new(),
-                    (None, true) if !others_ready => {
+                    (None, _) if !allowed() => {
                         // (No note in a cluster: a status field only one node would say is
                         // rewritten by the others for ever.)
                         if me.is_none() {
@@ -2079,6 +2148,7 @@ impl Controller {
                         }
                         Vec::new()
                     }
+                    (None, false) => vec![pick],
                     (None, true) => {
                         // Beside the old, the new one starts first, unless it holds what is held
                         // once, or the node has no room for both.
@@ -3962,6 +4032,49 @@ fn signers(rules: &[(String, Vec<String>)], image: &str, template: &[String]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_update_waits_for_a_replica_on_another_node() {
+        let mut status = json!({
+            "nodes":{"0":"a","1":"b","2":"c"},
+            "containers":[
+                {"node":"a","replica":0,"ready":true,"revision":7},
+                {"node":"b","replica":1,"ready":true,"revision":7},
+                {"node":"c","replica":2,"ready":true,"revision":7}
+            ]
+        });
+        let allowed = |pick, me, status: &Value| may_roll(true, true, pick, status, me, Some(8), |_| false);
+        assert!(allowed(0, "a", &status));
+        assert!(!allowed(1, "b", &status));
+        assert!(!allowed(2, "c", &status));
+        status["containers"][0]["revision"] = json!(8);
+        status["containers"][0]["ready"] = json!(false);
+        assert!(!allowed(1, "b", &status));
+        status["containers"][0]["ready"] = json!(true);
+        assert!(allowed(1, "b", &status));
+        assert!(!allowed(2, "c", &status));
+        assert!(!may_roll(true, true, 1, &status, "b", Some(8), |n| n == "c"));
+        assert!(!may_roll(true, false, 1, &status, "b", Some(8), |_| false));
+        // Every unit must agree, even on a higher numbered replica.
+        status["containers"].as_array_mut().unwrap().push(json!({
+            "node":"c","replica":2,"ready":false,"revision":7
+        }));
+        assert!(!allowed(1, "b", &status));
+        // A placement with no report yet blocks. Old reports stop mattering once rebound.
+        status["nodes"]["2"] = json!("d");
+        assert!(!allowed(1, "b", &status));
+        status["containers"].as_array_mut().unwrap().push(json!({
+            "node":"d","replica":2,"ready":true,"revision":7
+        }));
+        assert!(may_roll(true, true, 1, &status, "b", Some(8), |n| n == "c"));
+    }
+
+    #[test]
+    fn a_replica_that_is_down_anyway_goes_at_once_across_nodes() {
+        let status = json!({"nodes":{"0":"a","1":"b"},"containers":[]});
+        assert!(may_roll(false, false, 1, &status, "b", Some(8), |_| true));
+        assert!(!may_roll(true, true, 1, &status, "b", Some(8), |_| true));
+    }
 
     /// The timeline's shape (`ci/budgets.py --phases` reads it), and a mark off by default.
     #[test]

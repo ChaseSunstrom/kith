@@ -182,10 +182,19 @@ pub fn behind<'a>(store: &'a Store, service: &Resource, spec: &ServiceSpec) -> V
     store.list(Some("Workload")).filter(picks).collect()
 }
 
-/// The mesh address of each ready replica of `workload`, by replica number. (A unit with no
-/// address, or one that is not on the mesh, names nothing.)
-pub fn ready_addresses(workload: &Resource) -> BTreeMap<u32, Ipv6Addr> {
-    let ready: BTreeSet<u32> = ready_on(workload).into_iter().map(|(_, replica)| replica).collect();
+/// Nodes whose last ready reports cannot be used, even while placements stay put.
+pub fn unreachable(store: &Store) -> BTreeSet<&str> {
+    store
+        .list(Some("Node"))
+        .filter(|node| node.status.as_ref().is_some_and(|s| s["state"] == "unreachable"))
+        .map(|node| node.metadata.name.as_str())
+        .collect()
+}
+
+/// The mesh address of each ready replica of `workload`, by replica number. A replica
+/// being moved can have reports from two nodes. Only use the ready node's address.
+pub fn ready_addresses(workload: &Resource, down: &BTreeSet<&str>) -> BTreeMap<u32, Ipv6Addr> {
+    let ready = ready_on(workload, down);
     let units = workload
         .status
         .as_ref()
@@ -193,11 +202,9 @@ pub fn ready_addresses(workload: &Resource) -> BTreeMap<u32, Ipv6Addr> {
     let mut addresses = BTreeMap::new();
     for unit in units.into_iter().flatten() {
         let replica = unit["replica"].as_u64().and_then(|replica| u32::try_from(replica).ok());
-        let address = unit["address"]
-            .as_str()
-            .and_then(|address| address.parse::<Ipv6Addr>().ok());
-        if let (Some(replica), Some(address)) = (replica, address)
-            && ready.contains(&replica)
+        if let (Some(replica), Some(node)) = (replica, unit["node"].as_str())
+            && ready.contains_key(&(replica, node))
+            && let Some(address) = unit["address"].as_str().and_then(|a| a.parse::<Ipv6Addr>().ok())
         {
             addresses.entry(replica).or_insert(address);
         }
@@ -205,23 +212,24 @@ pub fn ready_addresses(workload: &Resource) -> BTreeMap<u32, Ipv6Addr> {
     addresses
 }
 
-/// The replicas of `workload` with every unit ready, and the node each runs on.
-fn ready_on(workload: &Resource) -> Vec<(String, u32)> {
-    let mut replicas: BTreeMap<(u64, &str), bool> = BTreeMap::new();
+/// The replicas of `workload` with every unit ready on a reachable node.
+fn ready_on<'a>(workload: &'a Resource, down: &BTreeSet<&str>) -> BTreeMap<(u32, &'a str), bool> {
+    let mut replicas = BTreeMap::new();
     let units = workload
         .status
         .as_ref()
         .and_then(|status| status["containers"].as_array());
     for unit in units.into_iter().flatten() {
-        let (Some(replica), Some(node)) = (unit["replica"].as_u64(), unit["node"].as_str()) else {
+        let replica = unit["replica"].as_u64().and_then(|r| u32::try_from(r).ok());
+        let (Some(replica), Some(node)) = (replica, unit["node"].as_str()) else {
             continue;
         };
-        *replicas.entry((replica, node)).or_insert(true) &= unit["ready"] == true;
+        if !down.contains(node) {
+            *replicas.entry((replica, node)).or_insert(true) &= unit["ready"] == true;
+        }
     }
-    let ready = replicas.into_iter().filter(|(_, ready)| *ready);
-    ready
-        .map(|((replica, node), _)| (node.to_string(), replica as u32))
-        .collect()
+    replicas.retain(|_, ready| *ready);
+    replicas
 }
 
 /// The (address, port) pairs kithd really listens on for the Services, IPv4 and IPv6 (not the relay's
@@ -257,6 +265,7 @@ fn target_of(port: &kith_api::kinds::ServicePort, workload: &Resource) -> Option
 /// Service before it (by key) has it.
 fn table(store: &Store, prefix: Ipv6Addr, services: Option<Range>) -> Table {
     let mut table = Table::new();
+    let down = unreachable(store);
     let claims = services.map(|range| v4::claims(store, &range)).unwrap_or_default();
     for service in store.list(Some("Service")) {
         let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
@@ -281,13 +290,16 @@ fn table(store: &Store, prefix: Ipv6Addr, services: Option<Range>) -> Table {
             }
             let mut found = Vec::new();
             for workload in &workloads {
-                let target = target_of(port, workload);
+                let Some(target) = target_of(port, workload) else {
+                    continue;
+                };
                 let pod = workload.spec["template"]["pod"] == true;
-                let nodes = ready_on(workload).into_iter();
-                found.extend(target.into_iter().flat_map(|target| {
-                    let backend = move |(node, replica)| (node, target, workload.key(), pod.then_some(replica));
-                    nodes.clone().map(backend)
-                }));
+                let nodes = ready_on(workload, &down);
+                found.extend(
+                    nodes
+                        .into_keys()
+                        .map(|(replica, node)| (node.to_string(), target, workload.key(), pod.then_some(replica))),
+                );
             }
             for at in address4.into_iter().chain([address]) {
                 table.entry((at, port.port)).or_default().extend(found.iter().cloned());
@@ -2507,6 +2519,74 @@ spec:
     - { port: 9000 }
     - { port: 53, protocol: udp }
 ";
+
+    fn two_nodes(headless: bool) -> Store {
+        let mut store = Store::default();
+        for resource in Resource::from_source(HOME).unwrap() {
+            let mut resource = resource.unwrap();
+            if headless && resource.kind == "Service" {
+                resource.spec["headless"] = json!(true);
+            }
+            store.apply(resource).unwrap();
+        }
+        let node: Resource = serde_json::from_value(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Node", "metadata": {"name":"b"}, "spec": {}
+        }))
+        .unwrap();
+        store.apply(node).unwrap();
+        let unit = |replica, node: &str, address: &str| {
+            json!({
+                "name":"main", "replica":replica, "node":node, "ready":true, "address":address
+            })
+        };
+        // During a move both nodes still report replica 1. The old address must not win
+        // just because that replica number is ready on a different node.
+        let status = json!({"containers":[
+            unit(0, "b", "fd00::1"), unit(1, "b", "fd00::2"), unit(1, "c", "fd00::3")
+        ]});
+        store.set_status("Workload/default/web", Some(status)).unwrap();
+        store
+            .set_status("Node/b", Some(json!({"state":"unreachable"})))
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn connections_skip_replicas_on_an_unreachable_node() {
+        let mut store = two_nodes(false);
+        let nodes = |store: &Store| {
+            let prefix = kith_mesh::prefix(b"test");
+            let address = addresses(store, prefix)["Service/default/web"];
+            table(store, prefix, None)[&(address.into(), 80)]
+                .iter()
+                .map(|b| b.0.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(nodes(&store), ["c"]);
+        store.set_status("Node/b", Some(json!({"state":"ready"}))).unwrap();
+        assert_eq!(nodes(&store), ["b", "b", "c"]);
+    }
+
+    #[test]
+    fn dns_skips_replicas_on_an_unreachable_node() {
+        let mut store = two_nodes(true);
+        let answers = |store: &Store, name: &str| {
+            let (zones, _) = crate::dns::zones_of(store, Some(kith_mesh::prefix(b"test")));
+            zones
+                .lookup(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), name, 28)
+                .into_iter()
+                .flat_map(|r| r.answers)
+                .map(|r| r.data)
+                .collect::<Vec<_>>()
+        };
+        let ip = |text: &str| kith_dns::Rdata::Aaaa(text.parse().unwrap());
+        let replica = "web-0.web.default.svc.cluster.local";
+        assert!(answers(&store, replica).is_empty());
+        assert_eq!(answers(&store, "web-1.web.default.svc.cluster.local"), [ip("fd00::3")]);
+        assert_eq!(answers(&store, "web.default.kith"), [ip("fd00::3")]);
+        store.set_status("Node/b", Some(json!({"state":"ready"}))).unwrap();
+        assert_eq!(answers(&store, replica), [ip("fd00::1")]);
+    }
 
     #[test]
     fn connections_go_to_ready_replicas() {
