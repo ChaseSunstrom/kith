@@ -13,8 +13,7 @@
 // ponytail: one layer and no base image (the volume holds the whole root); made once for a
 // spec (a new tag is a new image: nodes keep a tag they have pulled); nothing is pushed
 // with the registry protocol; the Blobs of an Image that is deleted are let go of by the leader
-// ten minutes after nothing lists them (see [`released`]); an Image that waits (no Volume, its
-// Job not done) says nothing in its status. Each is left for later.
+// ten minutes after nothing lists them (see [`released`]).
 
 use crate::Shared;
 use crate::blobs::Incoming;
@@ -35,8 +34,6 @@ use tokio::sync::watch;
 
 /// How often a node looks for an image to make.
 const ROUND: Duration = Duration::from_secs(5);
-/// One that failed is tried again after this long.
-const AGAIN: u64 = 60;
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
 /// An image to make now.
@@ -50,6 +47,69 @@ struct Job {
     of: String,
     /// The Blobs of the image it was before.
     old: Vec<String>,
+    failures: u32,
+}
+
+/// A status from before the spec changed says nothing about this run.
+fn succeeded(job: &kith_api::Resource) -> Option<u64> {
+    let revision = job.metadata.revision?;
+    let status = job.status.as_ref()?;
+    (status["observedRevision"] == revision && status["state"] == "succeeded").then_some(revision)
+}
+
+/// Only the leader reports missing inputs. The birth entry survives compaction
+/// and changes even when a Job is deleted, recreated and completed between two
+/// rounds at the same revision. A worker's view lacks this history.
+fn waiting(store: &Store) -> Vec<(String, serde_json::Map<String, Value>)> {
+    let mut statuses = Vec::new();
+    for image in store.list(Some("Image")) {
+        let namespace = image.metadata.namespace.as_deref().unwrap_or("default");
+        let Some(volume) = image.spec["volume"].as_str() else {
+            continue;
+        };
+        let volume = format!("Volume/{namespace}/{volume}");
+        let job = image.spec["job"].as_str().map(|name| format!("Job/{namespace}/{name}"));
+        let pending = job.as_ref().filter(|key| store.get(key).and_then(succeeded).is_none());
+        let entry = job.as_ref().and_then(|key| store.born(key)).map(|(entry, _)| entry);
+        let status = image.status.as_ref().unwrap_or(&Value::Null);
+        let last = status["jobEntry"].as_u64();
+        let mut fields = serde_json::Map::new();
+        if entry != last {
+            fields.insert("jobEntry".into(), json!(entry));
+        }
+        // A store without birth entries can still observe a Job waiting for its next run.
+        if (pending.is_some() || last.is_some() && entry != last)
+            && (!status["of"].is_null() || !status["tried"].is_null())
+        {
+            for key in ["of", "tried", "failures"] {
+                fields.insert(key.into(), Value::Null);
+            }
+        }
+        let reason = if store.get(&volume).is_none() {
+            Some(format!("waiting for {volume}"))
+        } else {
+            pending.map(|key| format!("waiting for {key} to succeed"))
+        };
+        if let Some(reason) = reason {
+            if status["message"] != reason || status["waiting"] != true {
+                fields.insert("message".into(), reason.into());
+                fields.insert("waiting".into(), true.into());
+            }
+        } else if status["waiting"] == true {
+            fields.insert("waiting".into(), Value::Null);
+            fields.insert("message".into(), Value::Null);
+        }
+        if !fields.is_empty() {
+            statuses.push((image.key(), fields));
+        }
+    }
+    statuses
+}
+
+fn failure(job: &Job, why: &str, now: u64) -> Value {
+    let failures = job.failures.saturating_add(1);
+    let wait = crate::replicas::retry_after(failures).as_secs();
+    json!({"message": format!("{why} (retry in {wait} seconds)"), "tried": now, "failures": failures})
 }
 
 /// The Images of volumes on `me` that are to be made at `now`.
@@ -58,20 +118,18 @@ fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
         let spec: ImageSpec = serde_json::from_value(image.spec.clone()).ok()?;
         let namespace = image.metadata.namespace.clone().unwrap_or_else(|| "default".into());
         let dir = crate::volumes::dir(store, &namespace, &spec.volume).filter(|dir| dir.node == me)?;
-        // (The Job as it is now: a status from before it was changed says nothing of this run.)
+        let status = image.status.as_ref().unwrap_or(&Value::Null);
+        // The leader clears its waiting message before a worker can report a build failure.
+        if status["waiting"] == true {
+            return None;
+        }
         let ran = match &spec.job {
-            Some(job) => {
-                let job = store.get(&format!("Job/{namespace}/{job}"))?;
-                let status = job.status.as_ref()?;
-                let current = status["observedRevision"].as_u64() == job.metadata.revision;
-                (current && status["state"] == "succeeded").then_some(job.metadata.revision)?
-            }
-            None => None,
+            Some(job) => succeeded(store.get(&format!("Job/{namespace}/{job}"))?)?,
+            None => 0,
         };
         // What it is made of: the spec, and which run of the Job filled the volume.
-        let of = format!("{}/{}", image.spec, ran.unwrap_or(0));
+        let of = format!("{}/{ran}", image.spec);
         let of = blake3::hash(of.as_bytes()).to_hex()[..16].to_string();
-        let status = image.status.clone().unwrap_or_default();
         // (Made once, unless a Blob of it is gone: one let go of as unlisted in the instant between
         // a make that reused it and the status that lists it. Made again, it is put back.)
         let whole = status["blobs"].as_object().is_none_or(|blobs| {
@@ -80,7 +138,11 @@ fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
                 .filter_map(Value::as_str)
                 .all(|blob| store.get(&format!("Blob/{namespace}/{blob}")).is_some())
         });
-        if status["of"] == of.as_str() && whole || status["tried"].as_u64().is_some_and(|tried| now < tried + AGAIN) {
+        let failures = u32::try_from(status["failures"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+        let retry = status["tried"]
+            .as_u64()
+            .map(|tried| tried.saturating_add(crate::replicas::retry_after(failures).as_secs()));
+        if status["of"] == of.as_str() && whole || retry.is_some_and(|at| now < at) {
             return None;
         }
         let old = status["blobs"].as_object().into_iter().flatten();
@@ -92,6 +154,7 @@ fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
             spec,
             of,
             old,
+            failures,
         })
     };
     store.list(Some("Image")).filter_map(job).collect()
@@ -187,7 +250,7 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
         .collect();
     Ok(json!({
         "digest": format!("sha256:{}", manifest.0), "size": layer.2 + config.2 + manifest.2,
-        "blobs": named, "of": job.of, "message": null, "tried": null,
+        "blobs": named, "of": job.of, "message": null, "tried": null, "failures": null,
     }))
 }
 
@@ -257,10 +320,18 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
         let now = kith_api::store::now();
         // One node lets go of the Blobs of deleted Images: the leader (blob gc does the files).
         if crate::dns::leads(&shared) {
-            let gone = {
+            let (gone, statuses) = {
                 let state = shared.store.lock().expect("a handler panicked holding the store");
-                released(&state.store, &mut unlisted, Instant::now())
+                (
+                    released(&state.store, &mut unlisted, Instant::now()),
+                    waiting(&state.store),
+                )
             };
+            if !statuses.is_empty()
+                && let Err(e) = shared.submit(Command::Patch { statuses }).await
+            {
+                eprintln!("kithd: waiting images: {e}");
+            }
             for key in gone {
                 match shared.submit_node(Command::Delete { key: key.clone() }).await {
                     Ok(_) | Err(kith_api::store::Error::NotFound(_)) => {}
@@ -288,7 +359,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 }
                 Err(e) => {
                     eprintln!("kithd: image {} was not made: {e}", job.key);
-                    json!({ "message": e, "tried": now })
+                    failure(&job, &e, kith_api::store::now())
                 }
             };
             let statuses = vec![(job.key.clone(), fields.as_object().expect("an object").clone())];
@@ -296,7 +367,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 eprintln!("kithd: image {}: its status was not written: {e}", job.key);
                 // (Refused whole, as a worker's that names a blob another node made is: said
                 // on it and tried again later, not made anew each round.)
-                let failed = json!({ "message": e.to_string(), "tried": now });
+                let failed = failure(&job, &e.to_string(), kith_api::store::now());
                 let statuses = vec![(job.key.clone(), failed.as_object().expect("an object").clone())];
                 drop(shared.submit(Command::Patch { statuses }).await);
             }
@@ -1632,6 +1703,76 @@ mod tests {
         store
     }
 
+    fn say_waiting(store: &mut Store) {
+        let statuses = waiting(store);
+        kith_store::run(store, Command::Patch { statuses }).unwrap();
+        assert!(waiting(store).is_empty(), "do not write the same status every round");
+    }
+
+    #[test]
+    fn images_a_waiting_image_says_what_it_waits_for() {
+        let key = "Image/default/hello";
+        let mut store = cluster(json!({"of": "last run"}), "running");
+        say_waiting(&mut store);
+        let status = |store: &Store| store.get(key).unwrap().status.clone().unwrap();
+        assert!(
+            status(&store)["message"]
+                .as_str()
+                .unwrap()
+                .contains("Job/default/build")
+        );
+        assert!(status(&store)["of"].is_null());
+        store.remove("Volume/default/out");
+        say_waiting(&mut store);
+        assert!(
+            status(&store)["message"]
+                .as_str()
+                .unwrap()
+                .contains("Volume/default/out")
+        );
+        let mut ready = cluster(status(&store), "succeeded");
+        say_waiting(&mut ready);
+        assert!(status(&ready)["message"].is_null());
+    }
+
+    #[test]
+    fn images_a_job_applied_again_makes_the_image_again() {
+        let mut store = cluster(Value::Null, "succeeded");
+        store.mark();
+        let of = due(&store, "n1", 100)[0].of.clone();
+        store.set_status("Image/default/hello", Some(json!({"of":of}))).unwrap();
+        say_waiting(&mut store);
+        assert!(due(&store, "n1", 100).is_empty());
+        // Delete, recreate and finish before the next scan. Same name, revision and spec.
+        let key = "Job/default/build";
+        let mut job = store.get(key).unwrap().clone();
+        let ran = job.status.take();
+        job.metadata.revision = None;
+        store.remove(key);
+        store.entry(30);
+        store.apply(job).unwrap();
+        store.set_status(key, ran).unwrap();
+        say_waiting(&mut store);
+        assert_eq!(due(&store, "n1", 105).len(), 1);
+    }
+
+    #[test]
+    fn images_a_failing_image_waits_longer_each_time() {
+        let failed = cluster(json!({"tried":90, "failures": 1}), "succeeded");
+        let job = due(&failed, "n1", 150).pop().unwrap();
+        let status = failure(&job, "disk full", 170);
+        assert_eq!(status["failures"], 2);
+        assert_eq!(status["tried"], 170);
+        assert_eq!(status["message"], "disk full (retry in 300 seconds)");
+        let late = cluster(json!({"tried":u64::MAX}), "succeeded");
+        assert!(due(&late, "n1", 150).is_empty());
+        for (failures, wait) in [(1, 60), (2, 300), (3, 1500), (4, 1800), (u32::MAX, 1800)] {
+            let failed = cluster(json!({"tried": 90, "failures": failures}), "succeeded");
+            assert!(due(&failed, "n1", 90 + wait - 1).is_empty(), "attempt {failures}");
+            assert_eq!(due(&failed, "n1", 90 + wait).len(), 1);
+        }
+    }
+
     /// An image is made on its volume's node, when its Job has succeeded, once for a spec;
     /// one that failed is tried again later.
     #[test]
@@ -1663,7 +1804,7 @@ mod tests {
         assert_eq!(due(&stale, "n1", 100)[0].old, ["b1"]);
         let failed = cluster(json!({ "tried": 90, "message": "no" }), "succeeded");
         assert!(due(&failed, "n1", 100).is_empty());
-        assert_eq!(due(&failed, "n1", 90 + AGAIN).len(), 1);
+        assert_eq!(due(&failed, "n1", 90 + 60).len(), 1);
     }
 
     /// The registry answers for an Image's tag and for its pieces by digest, in its own
@@ -1715,6 +1856,7 @@ mod tests {
         let blobs = [(&*own, IMAGE), (&*theirs, BACKUP), (&*hand, "mine")];
         let (shared, _dir) = crate::blobs::shared_with_blobs("image-forget", &blobs).await;
         let job = Job {
+            failures: 0,
             key: "Image/default/hello".into(),
             namespace: "default".into(),
             dir: Dir {

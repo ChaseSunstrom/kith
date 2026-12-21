@@ -481,8 +481,15 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
             only(
                 key,
                 fields,
-                &["digest", "size", "blobs", "of", "backups", "message", "tried"],
+                &[
+                    "digest", "size", "blobs", "of", "backups", "message", "tried", "failures",
+                ],
             )?;
+            if let Some(n) = fields.get("failures")
+                && (live.kind != "Image" || !(n.is_null() || n.as_u64().is_some_and(|v| u32::try_from(v).is_ok())))
+            {
+                return Err(refused(key, "`failures` is an Image retry count or null"));
+            }
             let before = named(live.status.as_ref());
             let said = Value::Object(fields.clone());
             match named(Some(&said))
@@ -1212,6 +1219,17 @@ spec: { volume: there, every: 1d }
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn images_a_worker_reports_failures_only_for_its_own_image() {
+        let store = store();
+        let report = |n: Value| patch_of("Image/default/packed", json!({"failures": n, "tried": 9}));
+        assert!(try_as(&store, "w", report(2.into())).is_ok());
+        assert!(try_as(&store, "w", report(Value::Null)).is_ok());
+        assert!(try_as(&store, "w-b", report(2.into())).is_err());
+        assert!(try_as(&store, "w", report((-1).into())).is_err());
+        assert!(try_as(&store, "w", patch_of("Backup/default/nightly", json!({"failures": 2}))).is_err());
     }
 
     #[test]

@@ -364,11 +364,15 @@ spec:
       --set 'script=cc -static -o /out/hello /src/hello.c' | kith apply -f -
   ```
 
-- An Image is made once per spec and Job run; a node keeps a tag it has pulled, so give what
-  should roll out a new tag.
+- Kith builds an Image once per spec and Job run. Deleting and recreating the Job
+  starts a new run even with the same spec. Nodes keep tags they have pulled, so use
+  a new tag for a rollout.
+- An Image's `status.message` names a missing Volume or a Job that has yet to succeed.
+  A failed build reports the error and the delay before the next attempt. Retries
+  wait 1 minute, then 5, then 25, then 30 minutes until a build succeeds.
 - What runs in a namespace runs that namespace's Images only: a template in `web` naming
   `localhost:5000/default/hello:1` is not started, and says why. Writing an Image takes leave to
-  read its Volume.
+  read its Volume, including when a Release or controller creates the Image.
 - Not yet: a base image under the layer (`FROM`); Dockerfiles; `docker push`; a registry other
   machines can reach; deleting an Image leaves its Blobs. Not tested: a pull on another node.
 

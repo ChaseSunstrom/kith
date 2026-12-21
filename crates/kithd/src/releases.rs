@@ -2377,6 +2377,20 @@ mod tests {
         (status["state"].clone(), message)
     }
 
+    #[test]
+    fn release_rights_an_image_made_by_a_release_needs_read_on_its_volume() {
+        let mut store = Store::default();
+        bob(&mut store, "Release, Image");
+        let image = "apiVersion: kith.dev/v1\nkind: Image\nmetadata: { name: packed }\nspec: { volume: v, tag: one }\n";
+        store.apply(package("1.0.0", &[("image.yaml", image)])).unwrap();
+        apply(&mut store, &by_bob(RELEASE, 0));
+        settle(&mut store, &mut Renders::new());
+        let (state, why) = said(&store);
+        assert_eq!(state, "error", "{why}");
+        assert!(why.contains("bob may not get Volume in namespace shop"), "{why}");
+        assert!(store.get("Image/shop/packed").is_none());
+    }
+
     /// A Release makes what whoever applied it may make, and nothing more: one who may
     /// write Releases and no Secret gets no Secret by way of a package.
     #[test]
