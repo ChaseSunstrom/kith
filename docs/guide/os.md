@@ -760,8 +760,12 @@ Then set each machine to start from the network (PXE, or UEFI HTTP boot, IPv4) o
 machine that has the installer is not answered again and goes on to its disk. **Everything on
 that disk is lost**, and nobody is asked at the machine: name only cards of machines you mean to
 erase. `--disk only` (the default) installs on a machine's one disk and refuses a machine with
-several; `--disk nvme0n1` names it. Netboot turns itself off after `--minutes` (30; at most 60),
-when the node restarts, or with `--off`.
+several. Use `--disk nvme0n1` to name the disk.
+
+Netboot turns itself off after `--minutes` (30 by default, at most 60), when the node restarts,
+or with `--off`. The timer checks both elapsed time and the wall clock. Setting the clock back
+cannot extend the elapsed time limit. The wall clock counts time spent suspended, and setting
+it forward can end netboot early.
 
 The machine is installed with this node's release keys (as the node holds them when netboot is
 turned on) and `--lan-releases`, if the node has them: it takes kith OS releases from the same

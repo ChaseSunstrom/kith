@@ -2,10 +2,12 @@
 # Run the workspace's tests spread over every node of a kith cluster, from a commit that need not
 # be pushed, so this machine does not.
 #
-#   KITH_REMOTE=ADDR[:PORT] KITH_REMOTE_CREDS=DIR sh ci/remote.sh [--fan] [COMMIT|--tree [CARGO TEST ARGS]]
+#   KITH_REMOTE=ADDR[:PORT] KITH_REMOTE_CREDS=DIR sh ci/remote.sh [--fan] [COMMIT|--tree] [CARGO TEST ARGS]
 #   KITH_REMOTE=ADDR[:PORT] KITH_REMOTE_CREDS=DIR sh ci/remote.sh --vm TEST[,TEST...] [COMMIT]
 #   sh ci/remote.sh --self-test
 #
+# A leading cargo option such as -p selects HEAD. Give HEAD explicitly before a bare test
+# name, as in sh ci/remote.sh HEAD netboot. Without a cluster, cargo uses the working tree.
 # DIR holds ca.crt, root.crt and root.key: the cluster's CA and a client allowed to apply Volumes
 # and Jobs and to put files into a Volume. COMMIT is HEAD unless named; --tree in its place is
 # the working tree as it is (a lane's uncommitted and untracked files too; not ignored ones, nor
@@ -54,34 +56,6 @@ ns=ci
 part='BEGIN { for (i = 1; i < 256; i++) o[sprintf("%c", i)] = i }
 NF { h = 0; n = length($0); for (i = 1; i <= n; i++) h = (h * 31 + o[substr($0, i, 1)]) % 2147483647; if (h % N == I) print }'
 
-# What a node runs, as its Job's command. It takes CACHE (the node's Volume) and WORK (scratch),
-# REPO, COMMIT, BASES (what GitHub has that the bundle builds on, or COMMIT itself), ARGS, IDX, N,
-# PART, CAP_MB. Its last line is SUMMARY, then the failures as FAILED lines are above it.
-# shellcheck disable=SC2016 # (expanded by the Job's shell, on the node)
-job_script='cache=${CACHE:-/cache} work=${WORK:-/work}
-mkdir -p "$cache" "$work" && exec 9>"$cache/lock" && flock 9 || exit 1
-cd "$cache" && mkdir -p cargo in src
-warm=cold; [ ! -d target ] || warm=warm
-find in -type f -mtime +1 -delete
-mb=$(du -sm target 2>/dev/null | cut -f1); [ "${mb:-0}" -lt "$CAP_MB" ] || { rm -rf target; warm=cold; }
-export CARGO_HOME=$cache/cargo CARGO_TARGET_DIR=$cache/target HOME=$work
-t0=$(date +%s)
-cd src && { [ -d .git ] || git init -q; }
-[ "$REPO" = bundle ] || git fetch -q --depth 1 "$REPO" $BASES || { echo "SUMMARY exit=2 why=fetch"; exit 2; }
-[ ! -f "../in/$COMMIT.bundle" ] || git bundle unbundle "../in/$COMMIT.bundle" >/dev/null || { echo "SUMMARY exit=2 why=bundle"; exit 2; }
-git checkout -q -f --detach "$COMMIT" && git clean -fdxq || { echo "SUMMARY exit=2 why=checkout"; exit 2; }
-if ! cargo test $ARGS -- --list --format terse >"$work/raw.txt" 2>"$work/err.txt"; then
-    tail -40 "$work/err.txt"; echo "SUMMARY exit=101 why=listing"; exit 101
-fi
-sed -n "s/: test\$//p" "$work/raw.txt" | LC_ALL=C sort -u >"$work/all.txt"
-awk -v N="$N" -v I="$IDX" "$PART" "$work/all.txt" >"$work/mine.txt"
-xargs -r -d "\n" cargo test --no-fail-fast $ARGS -- --exact <"$work/mine.txt" >"$work/out.txt" 2>&1
-code=$?; [ "$code" = 0 ] || code=101
-sed -n "s/^test \(.*\) \.\.\. FAILED\$/FAILED \1/p" "$work/out.txt"
-grep -E -A2 "panicked at|^error" "$work/out.txt" | head -150
-echo "SUMMARY exit=$code host=$(hostname) cache=$warm cpus=$(nproc) of=$(wc -l <"$work/all.txt") share=$(wc -l <"$work/mine.txt") $(awk "/^test result:/ { p += \$4; f += \$6; i += \$8 } END { print \"passed=\" p + 0, \"failed=\" f + 0, \"ignored=\" i + 0 }" "$work/out.txt") secs=$(($(date +%s) - t0))"
-exit $code'
-
 api() {
     path=$1
     shift
@@ -113,8 +87,9 @@ volume_json() {
 # --vm: what the VM tests need that the image lacks; apt puts it into a copy of the image's root.
 pkgs='qemu-system-x86 qemu-utils ovmf socat openssl curl python3 cpio zstd xz-utils flex bison bc libelf-dev libssl-dev mtools dosfstools fdisk e2fsprogs squashfs-tools cryptsetup-bin systemd-repart systemd-boot-efi musl-tools swtpm bubblewrap kmod xxd iproute2 wireguard-tools xorriso'
 
-# What a node runs for one VM test, as its Job's command (ci/remote/vm-job.sh says what it takes).
+# Each Job runs one of these scripts on its node.
 here=$(dirname "$0")
+job_script=$(cat "$here/remote/fan-job.sh")
 vm_script=$(cat "$here/remote/vm-job.sh")
 
 # dev_json NODE: the Device of NODE's /dev/kvm, which namespace ci alone may claim, and its shared claim.
@@ -362,13 +337,23 @@ case "${1-}" in
     ;;
 esac
 [ "${1-}" != --fan ] || shift
+commit=HEAD
+case ${1-} in
+--tree) commit=--tree; shift ;;
+-* | '') ;;
+*)
+    commit=$1
+    shift
+    git rev-parse --verify --quiet "$commit^{commit}" >/dev/null || {
+        echo "remote.sh: unknown commit '$commit'. For a test name use HEAD before it." >&2
+        exit 64
+    }
+    ;;
+esac
 if [ -z "${KITH_REMOTE-}" ]; then
-    [ $# -lt 1 ] || shift
     echo "remote.sh: KITH_REMOTE is not set: cargo test here, on the working tree" >&2
     [ $# -gt 0 ] || set -- --workspace
     exec cargo test "$@"
 fi
-commit=${1:-HEAD}
-[ $# -lt 1 ] || shift
 [ "$commit" != --tree ] || commit=$(tree_commit)
 fan "$commit" "$@"
