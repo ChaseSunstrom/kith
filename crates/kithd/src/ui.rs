@@ -343,6 +343,19 @@ mod tests {
         assert!(kinds(&store, &Grants::of(&Caller::Identity("mallory".into()), &store)).is_empty());
     }
 
+    #[test]
+    fn ui_board_draws_at_every_width() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/board.mjs");
+        let run = match std::process::Command::new("node").arg(script).output() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: no node to run crates/kithd/ui/board.mjs with");
+                return;
+            }
+            result => result.expect("run the board test with node"),
+        };
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    }
+
     /// The page's own functions, run by node over the real schemas (`ui/test.mjs`).
     /// Skipped, with a line saying so, where there is no node.
     #[test]
