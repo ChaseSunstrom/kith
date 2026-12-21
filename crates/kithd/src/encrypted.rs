@@ -193,9 +193,38 @@ fn lock_copies(parent: &Path) -> std::io::Result<CopyLock> {
     Ok(CopyLock { folder })
 }
 
+/// The separator cannot occur in a Volume name. A decimal suffix such as .9.1
+/// is legal and must not turn a different volume's old temporary file into ours.
+fn temp(parent: &Path, name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(".{name}~{}~{next}.new", std::process::id()))
+}
+
+fn staged_name(file: &str) -> Option<&str> {
+    let rest = file.strip_prefix('.')?.strip_suffix(".new")?;
+    let Some((name, suffix)) = rest.split_once('~') else {
+        return Some(rest);
+    };
+    let (pid, sequence) = suffix.split_once('~')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(pid) && digits(sequence)).then_some(name)
+}
+
+/// Only while holding the directory lock. An interrupted link may still share
+/// the kept file's inode, so unlink the temporary name without writing to it.
+fn sweep(parent: &Path, name: &str) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry.file_name().to_str().and_then(staged_name) == Some(name) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// A file written whole at `new` (never there before), on the disk when this returns.
 fn stage(new: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(new);
     let mut file = File::options().write(true).create_new(true).mode(0o600).open(new)?;
     let written = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all());
     // (A part written is no copy: gone, so no rename of it can put it over the bare key.)
@@ -209,6 +238,16 @@ fn stage(new: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// of the state alone (a backup, a snapshot) then holds no key. With a secret, a bare copy of the
 /// same key (kept before) is rewritten wrapped, atomically; a bare one of another key is refused.
 fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Result<(), String> {
+    keep_with(state, dir, key, secret, stage)
+}
+
+fn keep_with(
+    state: &Path,
+    dir: &Dir,
+    key: &[u8],
+    secret: Option<&[u8]>,
+    write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
     let path = kept(state, dir);
     let stored = Zeroizing::new(match secret {
         Some(secret) => stamped(&crate::crypt::wrap_bound(
@@ -224,6 +263,10 @@ fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Res
     let parent = path.parent().unwrap_or(state);
     let mut made = std::fs::DirBuilder::new();
     made.recursive(true).mode(0o700).create(parent).map_err(failed)?;
+    // Queue local PUTs on the blocking pool. Migration and writers in another
+    // process still use the nonblocking directory lock and can retry next round.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = WRITER.lock().expect("a volume key writer panicked");
     let guard = lock_copies(parent).map_err(failed)?;
     // Zeros are an erase cut short (forget writes them, then unlinks): no key, so it goes.
     if read_copy(&path).is_ok_and(|held| held.iter().all(|&b| b == 0)) {
@@ -231,9 +274,22 @@ fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Res
     }
     // Whole under another name first, then given its name only if nothing has it: a key is
     // there entirely or not at all, and never in place of another.
-    let new = parent.join(format!(".{}.new", dir.name));
+    let new = temp(parent, &dir.name);
     let bare_here = secret.is_some() && read_copy(&path).is_ok_and(|bare| bare.as_slice() == key);
-    let named = stage(&new, &stored).and_then(|()| {
+    // Repeated PUTs of an already stored key need no new file or directory scan.
+    if !bare_here && let Ok(Some(held)) = held_under(state, dir, secret) {
+        return if held.as_slice() == key {
+            // A completed link whose temporary name was never removed.
+            if path.metadata().map_err(failed)?.nlink() > 1 {
+                sweep(parent, &dir.name).map_err(failed)?;
+            }
+            guard.folder.sync_all().map_err(failed)
+        } else {
+            Err("this node keeps another key for a volume of that name".into())
+        };
+    }
+    sweep(parent, &dir.name).map_err(failed)?;
+    let named = write(&new, &stored).and_then(|()| {
         if bare_here {
             std::fs::rename(&new, &path)
         } else {
@@ -314,9 +370,9 @@ fn seal_bare(state: &Path, secret: &[u8]) {
             &bound(node, &copy.namespace, &copy.name),
             &bare,
         ));
-        // (Its own temporary name: a put of the same copy stages under `.NAME.new` at the same time.)
-        let new = parent.join(format!(".{}.seal.new", copy.name));
-        let done = stage(&new, &stored)
+        let new = temp(parent, &copy.name);
+        let done = sweep(parent, &copy.name)
+            .and_then(|()| stage(&new, &stored))
             .and_then(|()| std::fs::rename(&new, &copy.path))
             .and_then(|()| guard.folder.sync_all());
         match done {
@@ -485,10 +541,15 @@ pub async fn put(
         Ok(_) => return (StatusCode::BAD_REQUEST, "a key is 64 bytes").into_response(),
         Err(why) => return (StatusCode::FORBIDDEN, why).into_response(),
     };
-    match shared.logs.parent().map(|state| keep(state, &dir, &key)) {
-        Some(Ok(())) => StatusCode::OK.into_response(),
-        Some(Err(why)) => (StatusCode::CONFLICT, why).into_response(),
-        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let Some(state) = shared.logs.parent().map(Path::to_path_buf) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    // Own the queued request as a zeroizing key, including on cancellation.
+    let key = VolumeKey::new(key.into());
+    match tokio::task::spawn_blocking(move || keep(&state, &dir, &key)).await {
+        Ok(Ok(())) => StatusCode::OK.into_response(),
+        Ok(Err(why)) => (StatusCode::CONFLICT, why).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -541,7 +602,7 @@ async fn ask(client: &reqwest::Client, address: &str, dir: &Dir) -> Said {
     };
     match answer.status() {
         StatusCode::OK => match tokio::time::timeout(QUIET, answer.bytes()).await {
-            Ok(Ok(key)) if key.len() == KEY => Said::Key(Zeroizing::new(key.to_vec())),
+            Ok(Ok(key)) if key.len() == KEY => Said::Key(VolumeKey::new(key.into())),
             _ => Said::Nothing,
         },
         StatusCode::NO_CONTENT => Said::None,
@@ -954,7 +1015,7 @@ fn found(state: &Path) -> Vec<Found> {
             for (file, path, identity) in files(&folder, true) {
                 // (Another name that starts with a `.` is none of ours.)
                 let name = match file.strip_prefix('.') {
-                    Some(rest) => rest.strip_suffix(".new").map(str::to_string),
+                    Some(_) => staged_name(&file).map(str::to_string),
                     None => Some(file.clone()),
                 };
                 let owner = Some(owner.clone());
@@ -1394,6 +1455,149 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
         drop(next);
+    }
+
+    #[test]
+    fn encrypted_restart_with_the_key_on_a_peer_opens_the_volume() {
+        let (peer, own) = (state("restart-peer"), state("restart-own"));
+        let dir = asked(&store(""), "default", "vault", "a").unwrap();
+        let key = VolumeKey::new(vec![7; KEY]);
+        // The peer kept it (in its state); the volume's node has the file and no key.
+        keep(&peer, &dir, &key).unwrap();
+        std::fs::create_dir_all(own.join("encrypted/default")).unwrap();
+        std::fs::write(backing(&own, "default", "vault"), b"made").unwrap();
+        assert!(backing(&own, "default", "vault").exists() && held(&own, &dir).unwrap().is_none());
+        let said = [Said::Key(held(&peer, &dir).unwrap().unwrap()), Said::Nothing];
+        assert_eq!(plan(true, &said), Plan::Open(vec![VolumeKey::new(vec![7; KEY])]));
+        // The order in `tend`: the key is given before the file is made.
+        let source = include_str!("encrypted.rs");
+        let tend = &source[source.find("async fn tend(").unwrap()..];
+        let (given, made) = (
+            tend.find("give(&client, &peer.address, &dir, &new)"),
+            tend.find("make(&at, &of, &with, size)"),
+        );
+        assert!(
+            given.unwrap() < made.unwrap(),
+            "the key is given to the peers before make runs"
+        );
+        let _ = (std::fs::remove_dir_all(&peer), std::fs::remove_dir_all(&own));
+    }
+
+    #[test]
+    fn encrypted_key_temp_name_is_unique_and_keys_are_zeroized() {
+        let state = state("temp");
+        let (first, second) = (temp(&state, "vault"), temp(&state, "vault"));
+        assert_ne!(first, second);
+        assert_eq!(first.file_name().unwrap().to_str().and_then(staged_name), Some("vault"));
+        let dir = asked(&store(""), "default", "vault", "a").unwrap();
+        let key = VolumeKey::new(vec![9u8; KEY]);
+        // (Plain, and wrapped under a lock secret: the other write path.)
+        for round in 0..16 {
+            let secret = (round % 2 == 0).then_some([5u8; 32]);
+            let _ = std::fs::remove_dir_all(state.join("volume-keys"));
+            let barrier = std::sync::Barrier::new(2);
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let each = || {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        keep_under(&state, &dir, &key, secret.as_ref().map(|s| &s[..]))
+                    })
+                };
+                [each(), each()].into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert_eq!(
+                std::fs::read_dir(kept(&state, &dir).parent().unwrap()).unwrap().count(),
+                1
+            );
+        }
+        // What `held` gives is wiped when it goes (the type says so).
+        fn wiped<Z: zeroize::ZeroizeOnDrop>(_: &Z) {}
+        let held = held_under(&state, &dir, None).unwrap().unwrap();
+        wiped(&held);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn encrypted_key_copy_write_cut_short_keeps_the_bare_copy() {
+        let (dir, secret, key) = (vault(), [5u8; 32], [7u8; KEY]);
+        let state = state("key-cut");
+        keep_under(&state, &dir, &key, None).unwrap();
+        let cut = |new: &Path, bytes: &[u8]| {
+            std::fs::write(new, &bytes[..bytes.len() / 2])?;
+            Err(std::io::Error::other("no space left"))
+        };
+        assert!(keep_with(&state, &dir, &key, Some(&secret), cut).is_err());
+        let folder = kept(&state, &dir).parent().unwrap().to_path_buf();
+        assert_eq!(std::fs::read(kept(&state, &dir)).unwrap(), key);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        // The next whole write wraps it.
+        keep_under(&state, &dir, &key, Some(&secret)).unwrap();
+        assert!(
+            std::fs::read(kept(&state, &dir))
+                .unwrap()
+                .starts_with(b"kith-volume-key format 2\n")
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn encrypted_key_temp_after_a_link_is_removed_without_writing_through_it() {
+        let (dir, key) = (vault(), [9u8; KEY]);
+        let state = state("linked-temp");
+        keep_under(&state, &dir, &key, None).unwrap();
+        let file = kept(&state, &dir);
+        let leftover = file.with_file_name(".vault~9~2.new");
+        std::fs::hard_link(&file, &leftover).unwrap();
+        keep_under(&state, &dir, &key, None).unwrap();
+        assert!(!leftover.exists());
+        assert!(read_copy(&file).unwrap().as_slice() == key);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn encrypted_key_copy_leftover_temp_files_are_erased() {
+        let (dir, secret, key) = (vault(), [5u8; 32], [7u8; KEY]);
+        let state = state("key-sweep");
+        let folder = kept(&state, &dir).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&folder).unwrap();
+        let strays = |names: &[&str]| {
+            for name in names {
+                std::fs::write(folder.join(name), [3u8; KEY]).unwrap();
+            }
+        };
+        let left = |name: &str| folder.join(name).exists();
+        strays(&[".vault.new", ".vault~9~1.new", ".other~9~1.new"]);
+        keep_under(&state, &dir, &key, None).unwrap();
+        assert!(!left(".vault.new") && !left(".vault~9~1.new") && left(".other~9~1.new"));
+        strays(&[".vault~9~2.new"]);
+        seal_bare(&state, &secret);
+        assert!(!left(".vault~9~2.new") && left(".other~9~1.new"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn encrypted_forgotten_stray_temp_name_is_read_as_its_volume() {
+        let state = state("forgotten-stray-temp");
+        let folder = state.join("volume-keys/a/default");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (ghost, live) = (folder.join(".ghost~77~1.new"), folder.join(".vault~77~2.new"));
+        for path in [&ghost, &live] {
+            std::fs::write(path, [9u8; KEY]).unwrap();
+        }
+        let numeric = folder.join(".vault.77.1.new");
+        std::fs::write(&numeric, [9u8; KEY]).unwrap();
+        assert!(
+            found(&state)
+                .iter()
+                .any(|file| file.path == numeric && file.name == "vault.77.1")
+        );
+        std::fs::remove_file(numeric).unwrap();
+        let mut seen = BTreeMap::new();
+        let none = quiet("");
+        let _ = forgotten(&none, &state, &mut seen, 0);
+        assert_eq!(forgotten(&none, &state, &mut seen, GONE), vec![ghost.clone()]);
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
