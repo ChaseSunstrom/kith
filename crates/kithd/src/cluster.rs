@@ -2606,6 +2606,29 @@ pub(crate) mod pinned_peer {
         assert_eq!(ask(&carol, format!("name=d&key={print_d}")).await.0, 403);
     }
 
+    fn above_tests(text: &str) -> &str {
+        // A test-only helper can sit between two production functions.
+        for (offset, attr) in text.match_indices("#[cfg(test)]") {
+            if !text[..offset].rsplit('\n').next().unwrap().trim().is_empty() {
+                continue;
+            }
+            let item = text[offset + attr.len()..].trim_start();
+            if item.starts_with("mod ") || item.starts_with("pub(crate) mod ") || item.starts_with("pub mod ") {
+                return &text[..offset];
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn above_tests_keeps_a_test_only_item_above_the_module() {
+        let code = "// #[cfg(test)] mod in a comment\nfn first() {}\n#[cfg(test)]\nfn helper() {}\nfn second() {}\n";
+        assert_eq!(above_tests(code), code);
+        for module in ["mod tests {}", "pub(crate) mod pinned_peer {}", "pub mod fixture;"] {
+            assert_eq!(above_tests(&format!("{code}#[cfg(test)]\n{module}\n")), code);
+        }
+    }
+
     fn sources(dir: &std::path::Path, into: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -2614,7 +2637,7 @@ pub(crate) mod pinned_peer {
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
                 // What a file does is above its first test module.
-                let code = text.split("#[cfg(test)]").next().unwrap().to_string();
+                let code = above_tests(&text).to_string();
                 let name = path.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap();
                 into.push((name.display().to_string().replace('\\', "/"), code));
             }
@@ -2632,6 +2655,8 @@ pub(crate) mod pinned_peer {
             ("src/backups.rs", 1),
             // A blob fetched by digest and checked against it, whoever sends it (two calls).
             ("src/blobs.rs", 2),
+            // A public HTTPS blocklist, fetched from vetted addresses without proxies or redirects.
+            ("src/blocklist.rs", 1),
             // The boot-time unlock: only a key wrapped under the disk's own secret goes.
             ("src/crypt.rs", 1),
             // `client_for` (the pinned clients and the plain one) and the join, which the token's
