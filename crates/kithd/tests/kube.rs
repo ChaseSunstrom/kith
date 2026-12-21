@@ -27,12 +27,16 @@ struct Cluster {
     config: PathBuf,
 }
 
-/// Whether a kubectl runs here (`KITH_KUBECTL`, or the one on `PATH`); a test that needs one has nothing to say without.
+/// Require a working kubectl in CI. Local runs can skip tests that need it.
 fn has_kubectl() -> bool {
     let kubectl = std::env::var("KITH_KUBECTL").unwrap_or("kubectl".into());
     let runs = Command::new(&kubectl).args(["version", "--client"]).output();
     let runs = runs.is_ok_and(|out| out.status.success());
     if !runs {
+        assert!(
+            std::env::var_os("KITH_REQUIRE_KUBECTL").as_deref() != Some(std::ffi::OsStr::new("1")),
+            "KITH_REQUIRE_KUBECTL=1 requires a working kubectl (KITH_KUBECTL or PATH)"
+        );
         eprintln!("skipped: no kubectl (KITH_KUBECTL or PATH)");
     }
     runs

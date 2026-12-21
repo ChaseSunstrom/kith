@@ -10,6 +10,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  KITH_REQUIRE_KUBECTL: "1"
 
 jobs:
   check:
