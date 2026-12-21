@@ -59,23 +59,22 @@ impl<const K: usize> Cell<K> {
     };
 }
 
-/// `N` slots of `step` seconds, each of `K` values.
-struct Ring<const K: usize, const N: usize> {
-    step: u64,
+/// `N` slots of `STEP` seconds, each of `K` values. Keeping the interval in the type
+/// leaves the empty node history all zeroes, so it takes no space in the executable.
+struct Ring<const K: usize, const N: usize, const STEP: u64> {
     cells: [Cell<K>; N],
 }
 
-impl<const K: usize, const N: usize> Ring<K, N> {
-    const fn new(step: u64) -> Self {
+impl<const K: usize, const N: usize, const STEP: u64> Ring<K, N, STEP> {
+    const fn new() -> Self {
         Ring {
-            step,
             cells: [Cell::EMPTY; N],
         }
     }
 
     /// Put the sample taken at unix time `at` in its slot, over what an older slot left there.
     fn add(&mut self, at: u64, values: [f64; K]) {
-        let slot = at / self.step;
+        let slot = at / STEP;
         let cell = &mut self.cells[(slot % N as u64) as usize];
         if cell.n == 0 || cell.slot != slot {
             *cell = Cell { slot, ..Cell::EMPTY };
@@ -93,7 +92,7 @@ impl<const K: usize, const N: usize> Ring<K, N> {
     /// nobody wrote (or one a newer slot took the place of, or one before the epoch). A value of
     /// a slot that no sample had is NaN.
     fn series(&self, end: u64, points: usize) -> Vec<Option<[f64; K]>> {
-        let last = end / self.step;
+        let last = end / STEP;
         (0..points)
             .map(|i| {
                 let slot = last.checked_sub((points - 1 - i) as u64)?;
@@ -107,8 +106,8 @@ impl<const K: usize, const N: usize> Ring<K, N> {
 /// One Workload's two rings: CPU in cores and memory in bytes.
 struct Work {
     last: u64,
-    fine: Ring<2, FINE_N>,
-    coarse: Ring<2, COARSE_N>,
+    fine: Ring<2, FINE_N, FINE>,
+    coarse: Ring<2, COARSE_N, COARSE>,
 }
 
 /// Everything this node has sampled.
@@ -117,8 +116,8 @@ struct Rings {
     mem_total: u64,
     disk_total: u64,
     /// cpu (0 to 1), mem, disk, disk read, disk write, rx, tx (bytes, and per second), load1.
-    fine: Ring<8, FINE_N>,
-    coarse: Ring<8, COARSE_N>,
+    fine: Ring<8, FINE_N, FINE>,
+    coarse: Ring<8, COARSE_N, COARSE>,
     work: BTreeMap<String, Box<Work>>,
 }
 
@@ -135,8 +134,8 @@ impl Rings {
             cpus: 0,
             mem_total: 0,
             disk_total: 0,
-            fine: Ring::new(FINE),
-            coarse: Ring::new(COARSE),
+            fine: Ring::new(),
+            coarse: Ring::new(),
             work: BTreeMap::new(),
         }
     }
@@ -161,8 +160,8 @@ impl Rings {
         let work = self.work.entry(key.to_string()).or_insert_with(|| {
             Box::new(Work {
                 last: at,
-                fine: Ring::new(FINE),
-                coarse: Ring::new(COARSE),
+                fine: Ring::new(),
+                coarse: Ring::new(),
             })
         });
         work.last = at;
@@ -964,11 +963,11 @@ mod tests {
 
     #[test]
     fn metrics_ring_drops_the_oldest_and_shows_gaps() {
-        let mut ring = Ring::<1, 4>::new(10);
+        let mut ring = Ring::<1, 4, 10>::new();
         for (at, v) in [(0, 1.0), (10, 2.0), (20, 3.0), (30, 4.0)] {
             ring.add(at, [v]);
         }
-        let all = |ring: &Ring<1, 4>, end| {
+        let all = |ring: &Ring<1, 4, 10>, end| {
             ring.series(end, 4)
                 .into_iter()
                 .map(|p| p.map(|[v]| v))
@@ -982,7 +981,7 @@ mod tests {
         // time before the epoch is null too.
         assert_eq!(all(&ring, 20), [None, None, Some(2.0), Some(3.0)]);
         // A slot nobody sampled is a gap, and a time not yet reached is too.
-        let mut gappy = Ring::<1, 4>::new(10);
+        let mut gappy = Ring::<1, 4, 10>::new();
         gappy.add(0, [1.0]);
         gappy.add(30, [4.0]);
         assert_eq!(all(&gappy, 30), [Some(1.0), None, None, Some(4.0)]);
@@ -991,13 +990,24 @@ mod tests {
 
     #[test]
     fn metrics_coarse_slots_average_their_samples() {
-        let mut ring = Ring::<2, 3>::new(300);
+        let mut ring = Ring::<2, 3, 300>::new();
         ring.add(0, [1.0, 10.0]);
         ring.add(10, [3.0, 30.0]);
         ring.add(290, [5.0, 50.0]);
         ring.add(300, [100.0, 0.0]);
         let rows = ring.series(300, 2);
         assert_eq!(rows, [Some([3.0, 30.0]), Some([100.0, 0.0])]);
+    }
+
+    #[test]
+    fn metrics_empty_histories_store_only_the_cells() {
+        let rings = Rings::new();
+        for (ring, cells) in [
+            (size_of_val(&rings.fine), size_of_val(&rings.fine.cells)),
+            (size_of_val(&rings.coarse), size_of_val(&rings.coarse.cells)),
+        ] {
+            assert_eq!(ring, cells);
+        }
     }
 
     #[test]
@@ -1010,8 +1020,11 @@ mod tests {
         let held = |cells: &[Cell<8>]| cells.iter().filter(|cell| cell.n > 0).count();
         assert_eq!((held(&rings.fine.cells), held(&rings.coarse.cells)), (360, 288));
         // (And the two are what an hour and a day are: 10 s and 5 min points.)
-        assert_eq!((rings.fine.step * 360, rings.coarse.step * 288), (3600, 86_400));
-        assert!(std::mem::size_of::<Ring<8, 360>>() + std::mem::size_of::<Ring<8, 288>>() < 100 << 10);
+        fn span<const N: usize, const STEP: u64>(_: &Ring<8, N, STEP>) -> u64 {
+            N as u64 * STEP
+        }
+        assert_eq!((span(&rings.fine), span(&rings.coarse)), (3600, 86_400));
+        assert!(size_of_val(&rings.fine) + size_of_val(&rings.coarse) < 100 << 10);
         // A workload not seen for an hour is forgotten, and no more than MAX_WORKLOADS are kept.
         let mut rings = Rings::new();
         rings.work(1000, "a/old", [1.0, 1.0]);
@@ -1228,7 +1241,7 @@ mod tests {
 
     #[test]
     fn metrics_a_value_that_is_not_known_is_null_and_the_rest_of_the_point_stays() {
-        let mut ring = Ring::<2, 3>::new(300);
+        let mut ring = Ring::<2, 3, 300>::new();
         ring.add(0, [1.0, f64::NAN]);
         ring.add(10, [3.0, 5.0]);
         ring.add(300, [7.0, f64::NAN]);
