@@ -137,10 +137,24 @@ files they point at, and refuses a link out of the tree, a cycle or a glob that 
 spec for it with `all` is refused (nouveau as modules and built in). Its first real use is a TV
 seat: [a TV or kiosk seat](hardware.md#a-tv-or-kiosk-seat).
 
+For [VM units](hardware.md#virtual-machines), add `vms` to the spec or build the example.
+
+```
+sh os/build.sh --spec os/examples/vms.yaml --out target/os-vms --check
+```
+
+Build on x86-64 with the system QEMU at `/usr/bin/qemu-system-x86_64`, user networking,
+`ldd`, SeaBIOS and the virtio network ROM installed. The verified root includes that executable,
+its shared libraries and the firmware for a headless q35 machine. These are inputs from the
+build host. Use the same package versions to reproduce an image and rebuild when those
+packages need updates. The plain image omits QEMU. Both images include KVM for Intel and
+AMD. Enable virtualization in the node's firmware and provide the guest kernel or disk
+separately. A node running inside another VM needs nested KVM.
+
 `vfio`, to prepare the kernel for handing a PCI card (a GPU, a USB controller) to a virtual
 machine: the IOMMU switched on (Intel's, with interrupt remapping) and `vfio-pci` built in
-(`os/examples/vfio.yaml`). That is all it does: binding a card to `vfio-pci`, and `vms` on kith
-OS (there is no qemu in the image), come later. Every kith OS kernel, spec or not, has the
+(`os/examples/vfio.yaml`). This feature neither binds a card nor installs QEMU.
+Every kith OS kernel, spec or not, has the
 IOMMU drivers pinned in `os/kernel.config` (x86's default config already had them), Intel's
 off by default as before: nothing on an installed node's command line can turn it on, so the
 spec does. Measured: the plain kernel is byte for byte the one it was, 13,489,152 bytes, the

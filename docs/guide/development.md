@@ -98,7 +98,7 @@ The VM tests (`sh ci/vm.sh --test NAME`) can go to the same cluster:
   runs its own one at a time. One merged report names `FAILED: NODE: TEST` for each failure; a test
   that ci/vm.sh skips (no KVM, a tool missing) counts as failed, with its reason: so the tests
   below that skip by design on a Job (`blackout`, `tpm`, `netboot`) keep an all-tests run red.
-- **What runs there.** Of the 40 tests `ci/vm.sh --test` knows, the first run on a cluster of three
+- **What runs there.** Of the 41 tests `ci/vm.sh --test` knows, the first run on a cluster of three
   nodes (33 of them then) passed 21: alone, image,
   update, modules, disk, rollout, install, vps, access, pods, poddns, nested, outlive, services,
   compose, quota, worker, chaos, home, policy and tunnel (from 30 s warm to 17 minutes for the

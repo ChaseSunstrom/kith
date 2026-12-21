@@ -220,7 +220,7 @@ trap 'rm -f "$kconfig"; [ -z "$tree" ] || rm -f "$tree/certs/signing_key.pem"' E
 trap 'exit 1' HUP INT TERM
 cp "$root/os/kernel.config" "$kconfig"
 fwdir=$cache/firmware-$firmware_date
-firmware='' modules='' fwextra='' mstate=''
+firmware='' modules='' fwextra='' mstate='' with_qemu=''
 if [ -n "$spec" ]; then
     bad=$(spec_list features | grep '^?' | head -n 1) || true
     [ -z "$bad" ] || die "--spec: not a feature, a firmware or a list item: '${bad#?}'"
@@ -241,6 +241,7 @@ if [ -n "$spec" ]; then
         { echo "# --spec: $f"; cat "$root/os/features/$f.config"; } >>"$kconfig"
         # (`# modules: state`: its modules go to the state partition, in an image the root pins.)
         ! grep -qx '# modules: state' "$root/os/features/$f.config" || mstate=1
+        ! grep -qx '# qemu: yes' "$root/os/features/$f.config" || with_qemu=1
         globs="$globs
 $(sed -n 's/^# firmware:[ \t]*//p' "$root/os/features/$f.config")"
     done
@@ -432,6 +433,11 @@ built=$cache/kernel-$key/config
 for want_on in CONFIG_HIDRAW=y CONFIG_USB_HID=y; do
     grep -qxF "$want_on" "$built" || die "the kernel's .config has no $want_on"
 done
+if [ -n "$with_qemu" ]; then
+    for want_on in CONFIG_KVM=y CONFIG_KVM_INTEL=y CONFIG_KVM_AMD=y; do
+        grep -qxF "$want_on" "$built" || die "vms: the kernel's .config has no $want_on"
+    done
+fi
 if [ -n "$spec" ] && spec_list features | grep -qx uhid-test; then
     grep -qxF 'CONFIG_UHID=y' "$built" || die "the uhid-test kernel's .config has no CONFIG_UHID=y"
 else
@@ -547,6 +553,39 @@ bin=${KITH_OS_BIN:-$(sh "$root/ci/musl.sh")}
 version=${KITH_OS_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)}
 case $version in '' | *[!0-9A-Za-z.+-]*) die "a version is letters, digits, dots, + and -: not '$version'" ;; esac
 
+# The VM launcher uses q35, KVM, a serial console and virtio with user networking.
+# Take just those ROMs and the native runtime of the builder's system QEMU. Keep
+# the interpreter and SONAME paths even on a host with /lib linked to /usr/lib.
+copy_qemu() (
+    [ "$(uname -m)" = x86_64 ] || die "vms needs an x86_64 build host"
+    unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT
+    emulator=/usr/bin/qemu-system-x86_64
+    [ -x "$emulator" ] || die "vms needs $emulator"
+    "$emulator" -netdev help | grep -qx user || die "vms needs QEMU with user networking"
+    install -Dm755 "$emulator" "$r$emulator"
+    ln -s "../usr/bin/qemu-system-x86_64" "$r/bin/qemu-system-x86_64"
+    LC_ALL=C ldd "$emulator" >"$w/qemu.ldd" || die "vms: cannot list QEMU libraries"
+    ! grep -q 'not found' "$w/qemu.ldd" || die "vms: missing QEMU libraries (see $w/qemu.ldd)"
+    awk '{ for (i=1; i<=NF; i++) if (substr($i,1,1)=="/") print $i }' "$w/qemu.ldd" >"$w/qemu.libs"
+    [ -s "$w/qemu.libs" ] || die "vms: no QEMU libraries in $w/qemu.ldd"
+    while IFS= read -r lib; do
+        case $lib in
+            */../*) die "vms: unexpected QEMU library path: $lib" ;;
+            /lib/* | /lib64/* | /usr/lib/* | /usr/lib64/*) install -Dm755 "$lib" "$r$lib" ;;
+            *) die "vms: expected system QEMU libraries, got $lib" ;;
+        esac
+    done <"$w/qemu.libs"
+    rm "$w/qemu.ldd" "$w/qemu.libs"
+    for rom in bios-256k.bin kvmvapic.bin linuxboot_dma.bin efi-virtio.rom; do
+        for dir in /usr/share/qemu /usr/share/qemu-firmware /usr/share/seabios /usr/lib/ipxe/qemu; do
+            [ -f "$dir/$rom" ] || continue
+            install -Dm644 "$dir/$rom" "$r/usr/share/qemu/$rom"
+            continue 2
+        done
+        die "vms: missing QEMU firmware $rom"
+    done
+)
+
 # One slot's worth of system, and the disk around it, into DIR.
 assemble() { # DIR
     w=$1
@@ -561,6 +600,7 @@ assemble() { # DIR
     mkdir -p "$r/sbin" "$r/bin" "$r/etc/ssl/certs" "$r/proc" "$r/sys" "$r/dev" "$r/run" "$r/tmp" "$r/var/lib/kith"
     cp "$bin/kithd" "$r/sbin/init"
     cp "$bin/kith" "$r/bin/kith"
+    if [ -n "$with_qemu" ]; then copy_qemu; fi
     cp "$cache/cacert-$ca_date.pem" "$r/etc/ssl/certs/ca-certificates.crt"
     ln -s /run/resolv.conf "$r/etc/resolv.conf"
     printf 'NAME="kith OS"\nID=kith\nVERSION_ID=%s\nPRETTY_NAME="kith OS %s"\n' "$version" "$version" >"$r/etc/os-release"

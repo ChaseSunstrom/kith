@@ -1,0 +1,5 @@
+# kith OS with QEMU for VM units. Build on x86-64 with qemu-system-x86_64,
+# its user network backend, SeaBIOS and the virtio network ROM installed.
+#   sh os/build.sh --spec os/examples/vms.yaml --out target/os-vms --check
+features: [vms]
+firmware: []

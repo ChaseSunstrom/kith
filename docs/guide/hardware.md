@@ -394,9 +394,12 @@ spec:
   gets no PCI device. This note does not stop the VM. A VM with no claims needs no passthrough.
   The scanner can find a card bound to `vfio-pci`, but the Device API currently accepts device
   nodes under `/dev/`. It cannot grant the card's PCI address under `/sys/bus/pci/devices/`.
-- Not yet: Firecracker; a network beyond QEMU's own NAT (the machine reaches out, nothing
-  reaches it); live migration of a machine with a Volume disk; kithd binding `vfio-pci`; `vms` on kith OS. Tested: a Job
-  boots a kernel under KVM. Not tested: cloud-hypervisor, a real GPU passed through.
+- On kith OS, build the [`vms` spec](os.md#a-node-that-needs-more-a-spec) for QEMU on
+  x86-64. The plain image omits the hypervisor. In `sh ci/vm.sh --test vms`, a Job boots a
+  guest kernel under nested KVM and its serial output reaches the unit log.
+- QEMU uses NAT for outbound connections. Inbound connections, Firecracker, live migration
+  with a Volume disk and automatic driver binding are unavailable. The test covers neither
+  cloud-hypervisor nor a physical GPU.
 
 ### Switching one GPU
 

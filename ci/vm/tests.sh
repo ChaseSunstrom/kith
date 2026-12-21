@@ -25,6 +25,7 @@
     [ -z "${KITH_OS_SPEC:-}" ] || osdir=$root/target/os-spec
     [ "$test" != modules-state ] || osdir=$root/target/os-modules-state
     [ "$test" != modules-state-update ] || osdir=$root/target/os-modules-state
+    [ "$test" != vms ] || { KITH_OS_SPEC=os/examples/vms.yaml osdir=$root/target/os-vms; }
     # (access: the image of a kithd built with the feature forge, whose leader can append an entry it
     # was not asked for (ci/vm/access.sh); in a folder of its own, so the plain image stays plain.)
     [ "$test" != access ] || { KITHD_FEATURES=forge osdir=$root/target/os-forge; export KITHD_FEATURES; }
@@ -74,6 +75,7 @@ if vm_test_in "$test" \
     nested \
     nofile \
     handover \
+    vms \
     latecard; then
         . "$root/ci/vm/cluster.sh"
     fi

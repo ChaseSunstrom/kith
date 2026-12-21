@@ -53,6 +53,19 @@
         # (access: the nodes run the image tests.sh built with the forge feature; privilege: with the
         # confine-probe feature.)
         { vm_test_not_in "$test" access privilege; } || base=$osdir
+      if [ "$test" = vms ]; then
+        # One node. Its state disk supplies the nested guest's kernel, not a hypervisor.
+        others='' base=$osdir
+        seed() {
+            mkdir -p "$work/seed/tools"
+            cp "$base/vmlinuz" "$work/seed/tools/guest"
+            sfdisk -l -o Start,Sectors,Name "$1" | awk '$3 == "state" { print $1, $2 }' >"$work/state.at"
+            read -r state_start state_sectors <"$work/state.at"
+            mkfs.ext4 -q -d "$work/seed" -E root_owner=0:0 "$work/state.img" "$((state_sectors / 2))k" >&2
+            dd if="$work/state.img" of="$1" bs=512 seek="$state_start" conv=notrunc status=none
+            truncate -s 1G "$1"
+        }
+      fi
       if vm_test_in "$test" \
           share \
           pods \
@@ -530,6 +543,9 @@ EOF
         fi
         if [ "$test" = privilege ]; then
             . "$root/ci/vm/privilege.sh"
+        fi
+        if [ "$test" = vms ]; then
+            . "$root/ci/vm/vms.sh"
         fi
         if [ "$test" = latecard ]; then
             . "$root/ci/vm/latecard.sh"
