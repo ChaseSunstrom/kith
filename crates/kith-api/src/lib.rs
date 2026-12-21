@@ -237,44 +237,52 @@ pub fn kind(name: &str) -> Option<&'static KindInfo> {
     KINDS.iter().find(|k| k.kind.eq_ignore_ascii_case(name))
 }
 
+fn at_field(node: Option<&Node>, path: &[&str], msg: String) -> kith_yaml::Error {
+    let pos = node.map(|root| path.iter().try_fold(root, |n, key| n.get(key)).unwrap_or(root).pos);
+    kith_yaml::Error { msg, pos }
+}
+
+/// Keep the envelope checks out of the code generated for each spec type.
+fn check_metadata(
+    node: Option<&Node>,
+    info: &KindInfo,
+    api_version: &str,
+    metadata: &mut Metadata,
+) -> Result<(), kith_yaml::Error> {
+    if api_version != API_VERSION {
+        let msg = format!("unsupported apiVersion `{api_version}`, expected `{API_VERSION}`");
+        return Err(at_field(node, &["apiVersion"], msg));
+    }
+    check_name(&metadata.name).map_err(|msg| at_field(node, &["metadata", "name"], msg))?;
+    match (&metadata.namespace, info.namespaced) {
+        (Some(_), false) => {
+            let msg = format!("{} is cluster-scoped and takes no namespace", info.kind);
+            return Err(at_field(node, &["metadata", "namespace"], msg));
+        }
+        (Some(ns), true) => check_name(ns).map_err(|msg| at_field(node, &["metadata", "namespace"], msg))?,
+        (None, true) => metadata.namespace = Some(DEFAULT_NAMESPACE.into()),
+        (None, false) => {}
+    }
+    Ok(())
+}
+
 /// Checks that need more than the shape, then the typed spec back to JSON.
 /// `node` is the YAML the resource came from, used to point errors at the right place.
 fn finish<S: Spec + Serialize + DeserializeOwned>(
     node: Option<&Node>,
     typed: Typed<S>,
 ) -> Result<Resource, kith_yaml::Error> {
-    let err = |path: &[&str], msg: String| {
-        let pos = node.map(|root| path.iter().try_fold(root, |n, key| n.get(key)).unwrap_or(root).pos);
-        kith_yaml::Error { msg, pos }
-    };
     let info = kind(&typed.kind).expect("finish is only reached through a KindInfo");
 
-    if typed.api_version != API_VERSION {
-        let msg = format!(
-            "unsupported apiVersion `{}`, expected `{API_VERSION}`",
-            typed.api_version
-        );
-        return Err(err(&["apiVersion"], msg));
-    }
     let mut metadata = typed.metadata;
-    check_name(&metadata.name).map_err(|msg| err(&["metadata", "name"], msg))?;
-    match (&metadata.namespace, info.namespaced) {
-        (Some(_), false) => {
-            let msg = format!("{} is cluster-scoped and takes no namespace", info.kind);
-            return Err(err(&["metadata", "namespace"], msg));
-        }
-        (Some(ns), true) => check_name(ns).map_err(|msg| err(&["metadata", "namespace"], msg))?,
-        (None, true) => metadata.namespace = Some(DEFAULT_NAMESPACE.into()),
-        (None, false) => {}
-    }
+    check_metadata(node, info, &typed.api_version, &mut metadata)?;
     // A missing `spec` is fine for kinds with no required fields.
     let spec: S = match typed.spec {
         Some(spec) => spec,
-        None => {
-            serde_json::from_value(Value::Object(Default::default())).map_err(|e| err(&[], format!("spec: {e}")))?
-        }
+        None => serde_json::from_value(Value::Object(Default::default()))
+            .map_err(|e| at_field(node, &[], format!("spec: {e}")))?,
     };
-    spec.check().map_err(|msg| err(&["spec"], msg))?;
+    spec.check().map_err(|msg| at_field(node, &["spec"], msg))?;
     Ok(Resource {
         api_version: typed.api_version,
         kind: info.kind.into(),

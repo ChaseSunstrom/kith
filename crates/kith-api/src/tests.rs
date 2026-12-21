@@ -56,6 +56,26 @@ fn workload(extra: &str) -> String {
 }
 
 #[test]
+fn metadata_validation_precedes_spec_defaults() {
+    // Workload requires a template. With no spec, report a bad envelope first.
+    let doc = "apiVersion: apps/v1\nkind: Workload\nmetadata:\n  name: BAD\n  namespace: BAD\n";
+    let (line, col, msg) = err(doc);
+    assert_eq!((line, col), (1, 13), "{msg}");
+    assert!(msg.contains("unsupported apiVersion"), "{msg}");
+    let doc = doc.replace("apps/v1", API_VERSION);
+    let (line, col, msg) = err(&doc);
+    assert_eq!((line, col), (4, 9), "{msg}");
+    let (line, col, msg) = err(&doc.replace("name: BAD", "name: web"));
+    assert_eq!((line, col), (5, 14), "{msg}");
+    assert!(msg.contains("invalid name"), "{msg}");
+
+    let web = one(&workload(""));
+    assert_eq!(web.metadata.namespace.as_deref(), Some(DEFAULT_NAMESPACE));
+    let ns = one("apiVersion: kith.dev/v1\nkind: Namespace\nmetadata: {name: web}\n");
+    assert_eq!(ns.metadata.namespace, None);
+}
+
+#[test]
 fn plan_examples_validate_and_normalise() {
     let docs = load(JELLYFIN);
     assert_eq!(
