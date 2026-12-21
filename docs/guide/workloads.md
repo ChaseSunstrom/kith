@@ -434,10 +434,13 @@ spec:
 
 ### A workload that outlives its node
 
-A dev session, a desktop app, a game server or a database is one process that holds state and runs
-for weeks. Kith keeps it going across a node's restarts with three kinds it has already: a
-Workload of one replica, its home on a replicated Volume, its key in a Secret, and each long
-command as a Job of its own.
+A dev session, a desktop app, a game server or a database can restart on another node with
+its files. Give the Workload one replica, put its home on a replicated Volume and keep its
+key in a Secret. Two copies protect the files. To keep making placement decisions after the
+loss of one voting node, use at least three voters so the survivors still have a majority.
+
+Replace the example image and key before applying this recipe. It assumes an application
+that authenticates clients, listens on TCP port 8443 and resumes from `/home/dev`.
 
 ```yaml
 apiVersion: kith.dev/v1
@@ -458,16 +461,24 @@ spec:
 ---
 apiVersion: kith.dev/v1
 kind: Workload
-metadata: { name: session }
+metadata: { name: session, labels: { app: session } }
 spec:
   replicas: 1            # one: it is a process with one home, not a service to spread
   template:
     containers:
       - name: dev
         image: ghcr.io/example/devbox:1
+        ports: [{ name: session, port: 8443 }]
         volumeMounts: [{ volume: home, path: /home/dev }]
         env:
           - { name: API_KEY, secret: { name: session-key, key: API_KEY } }
+---
+apiVersion: kith.dev/v1
+kind: Service
+metadata: { name: session }
+spec:
+  selector: { app: session }
+  ports: [{ name: session, port: 8443, targetPort: session }]
 ```
 
 The long commands are Jobs, so that the session itself is only what you type into, and a build,
@@ -502,8 +513,16 @@ the session and its Jobs share one home. Put the key in the Secret and not in th
 Volume. A worker is sent the Secrets of what is placed on it and no others, but a control node
 holds every Secret of the cluster (`docs/adr-workers.md`), so a key in a Secret is as safe as the
 cluster's control nodes are.
-Clients find the session after a move by a Service that selects the Workload, not by a node's
-address ([Services across nodes](cluster.md#services-across-nodes)).
+
+From a desktop with cluster DNS and mesh access, connect to `session.default.kith:8443`
+with the application's client. The [Service](cluster.md#services-across-nodes) follows the
+ready replica. An open connection drops on restart. Reconnect to the same name and have
+the application reopen its saved session. The example creates no public ingress.
+
+For [rolling OS updates](os.md#rolling-a-release-through-the-cluster), set both `drain: true`
+and `waitForIdleSeats: true` on the UpdatePlan. The plan waits for a busy desktop up to
+`idleWaitSeconds` (3600 by default). Once it picks the node, it waits up to `drainSeconds`
+(300 by default) for movable workloads to start elsewhere.
 
 What each restart of the node costs:
 

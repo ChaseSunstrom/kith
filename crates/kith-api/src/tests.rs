@@ -2693,6 +2693,35 @@ fn session_recipe_validates() {
     }
 }
 
+/// Reconnecting after a move uses the Service's stable name and the port on the replacement.
+#[test]
+fn session_recipe_reconnects_through_an_internal_service() {
+    let docs: Vec<_> = yaml_blocks(session_section())
+        .iter()
+        .flat_map(|block| load(block))
+        .collect();
+    let resource = |kind: &str| {
+        docs.iter()
+            .find(|r| r.kind == kind)
+            .unwrap_or_else(|| panic!("missing {kind}"))
+    };
+    let session = resource("Workload");
+    let service = resource("Service");
+    assert_eq!(service.metadata.namespace, session.metadata.namespace);
+    let selector = service.spec["selector"].as_object().unwrap();
+    assert!(!selector.is_empty());
+    for (key, value) in selector {
+        assert_eq!(session.metadata.labels.get(key).map(String::as_str), value.as_str());
+    }
+    let port = &service.spec["ports"][0];
+    let app = &session.spec["template"]["containers"][0]["ports"][0];
+    assert!(app["name"].is_string());
+    assert_eq!(port["targetPort"], app["name"]);
+    assert!(service.spec["expose"].is_null());
+    let address = format!("{}.default.kith:{}", service.metadata.name, port["port"]);
+    assert!(session_section().contains(&address), "missing {address}");
+}
+
 /// The section says what each of three restarts costs, as a table, with the sync's number.
 #[test]
 fn session_recipe_costs_are_said() {
