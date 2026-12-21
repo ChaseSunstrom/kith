@@ -954,6 +954,20 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         .build()
         .map_err(|e| format!("starting: {e}"))?;
     let sealed = boot.as_mut().and_then(|boot| boot.sealed.take());
+    // (Before anything is served: the key copies this node keeps are wrapped under its lock secret from the first one.)
+    // (A kithd started by hand has no `early` to read the record: it is read here, the same way.)
+    let held = match boot.as_mut() {
+        Some(boot) => boot.held.take(),
+        None => args
+            .state
+            .clone()
+            .or_else(default_state)
+            .as_deref()
+            .and_then(init::held_by_hand),
+    };
+    if let Some(record) = held {
+        crypt::hold(&record);
+    }
     // As the first process, SIGTERM and Ctrl-Alt-Del are heard from the start: the kernel
     // drops what process 1 does not handle. (Anywhere else the default, which ends kithd, stays until serving.)
     let mut early = None;

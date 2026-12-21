@@ -195,11 +195,22 @@ spec:
 
 - On its node the volume is one file of that size, opened through dm-crypt (aes-xts, a 512-bit
   key) and mounted where the volume's directory would be.
-- **The key is never on the volume's node's disk.** Every other node keeps a copy and hands it
+- **The key is never on the volume's node's disk.** Other control nodes keep copies and hand the key
   to the volume's node alone, over the cluster's mutual TLS, each time that node opens the
   volume. A disk taken from the node has the file and no key. **When a node's disk is lost,
   delete its Node** (`kith delete node/NAME`), or `kith node lock NAME` if its state is
-  encrypted: the others then hand its keys to nobody.
+  encrypted. The other nodes then stop handing out its keys.
+- A control node with a [state lock record](os.md#encrypted-state) wraps each key copy with
+  its own lock secret. The copy belongs to one volume on one node. Keep that record safe.
+  A control node with plain state and no lock record keeps the key in plain form. Protect
+  its disk and any backups of its state accordingly.
+- **Before upgrading**, check that another control node can supply the key and keep a
+  recoverable backup. At startup a holder with a lock secret converts its plain copies to
+  format 2 if it has no wrapped copies yet. Once it has a wrapped copy it refuses any
+  remaining plain ones until the volume's node sends the same keys again. Allow this to
+  finish before restarting the owner. **Do not roll back the last compatible holder.**
+  Older daemons can report a format 2 copy as missing. Losing all readable copies makes
+  the volume inaccessible.
 - Until it is open, a workload that mounts it does not start and says so. **A cluster of one
   node cannot have an encrypted volume**; if every node that keeps the key is gone, so is the
   volume.
@@ -211,10 +222,12 @@ spec:
   key waits for the volume's node to say it no longer holds the file (a node that has said
   nothing of its files keeps the copy), and a day more. Apply the Volume again inside that day
   and it is as it was.
-- Not yet: someone with the volume's node's disk *and* another node's disk can open it, unless
-  that node's state is [encrypted too](os.md#encrypted-state). A Backup or an Image of it is not
-  encrypted. It cannot be `shared`, have `replicas`, or be in `kith-system`; it is not resized;
-  it needs kith OS. Tested in VMs (`sh ci/vm.sh --test share`).
+- A Backup or an Image of the volume is unencrypted. An encrypted volume has a fixed size.
+  It cannot be `shared`, have `replicas`, or be in `kith-system`.
+- kith OS provides a seed file system. Without the seed, kithd looks for `mkfs.ext4` in
+  absolute directories on its `PATH` and runs it with an empty environment. If `PATH` is
+  unset, it searches `/usr/sbin:/sbin:/usr/bin:/bin`. An empty `PATH` disables the search.
+  Tested in VMs (`sh ci/vm.sh --test share`).
 
 ### Blobs
 

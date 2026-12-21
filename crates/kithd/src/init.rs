@@ -755,6 +755,9 @@ pub struct Boot {
     /// The node's state is encrypted and not mounted yet (see crypt.rs): its lock record,
     /// and the config partition that holds it.
     pub sealed: Option<(crate::crypt::Record, std::path::PathBuf)>,
+    /// The lock record whose secret wraps the key copies this node keeps: `sealed`'s, or, started
+    /// again over a mounted state (`sealed` is None then), the config partition's.
+    pub held: Option<crate::crypt::Record>,
 }
 
 /// Told once this node has its state to use: at once where it is not encrypted, and where
@@ -1523,6 +1526,71 @@ fn heartbeat() {
     });
 }
 
+/// A mapped kith state still needs its lock record after a daemon restart.
+/// Keep serving the node on failure, but refuse to store new bare copies.
+fn mounted_record(
+    record: Option<crate::crypt::Record>,
+    device: &std::path::Path,
+) -> Result<Option<crate::crypt::Record>, String> {
+    if record.is_some() {
+        return Ok(record);
+    }
+    match std::fs::read_to_string(device.join("dm/name")) {
+        Ok(name) if name.trim() == "kith-state" => Err("the open kith-state device has no lock record".into()),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && device.is_dir() && !device.join("dm").exists() => {
+            Ok(None)
+        }
+        Err(e) => Err(format!("checking the mounted state device: {e}")),
+    }
+}
+
+fn state_record(
+    record: Option<crate::crypt::Record>,
+    state: &std::path::Path,
+) -> Result<Option<crate::crypt::Record>, String> {
+    use nix::sys::stat::{major, minor};
+    use std::os::unix::fs::MetadataExt;
+    if record.is_some() {
+        return Ok(record);
+    }
+    let dev = match std::fs::metadata(state) {
+        Ok(metadata) => metadata.dev(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("reading the state device: {e}")),
+    };
+    if major(dev) == 0 {
+        return Ok(None);
+    }
+    let sys = format!("/sys/dev/block/{}:{}", major(dev), minor(dev));
+    mounted_record(record, std::path::Path::new(&sys))
+}
+
+#[test]
+fn lock_record_missing_on_an_open_state_is_refused() {
+    let device = crate::scratch::Scratch::new("kith-open-state");
+    assert!(mounted_record(None, &device).unwrap().is_none());
+    std::fs::create_dir(device.join("dm")).unwrap();
+    std::fs::write(device.join("dm/name"), "kith-state\n").unwrap();
+    assert!(mounted_record(None, &device).is_err());
+    std::fs::write(device.join("dm/name"), "other\n").unwrap();
+    assert!(mounted_record(None, &device).unwrap().is_none());
+    assert!(mounted_record(None, &device.join("unavailable")).is_err());
+}
+
+/// The lock record a kithd started by hand (no keeper, so no [`early`]) holds: read from the config
+/// partition as `early` reads it, and refused for bare key copies when it is not read.
+pub(crate) fn held_by_hand(state: &std::path::Path) -> Option<crate::crypt::Record> {
+    let config = labelled("config");
+    match crate::crypt::held_record(None, false, config.as_deref()).and_then(|record| state_record(record, state)) {
+        Ok(held) => held,
+        Err(why) => {
+            crate::crypt::refuse_bare_copies(&why);
+            None
+        }
+    }
+}
+
 /// kithd as the machine's first (under the keeper): what it learns of the machine, and, on
 /// the machine's first start of it (`again` false), what it does to it once. Started again
 /// (`again`), it reads the command line and the config as before and changes nothing: the
@@ -1556,7 +1624,10 @@ pub fn early(again: bool) -> Boot {
     }
     // (An encrypted state waits for its key, and that for the network: see `main`.)
     // (Started again: an encrypted state was opened by the kithd before, and is mounted.)
-    let sealed = labelled("config").filter(|_| opens_sealed(installing, again, mounted(STATE)));
+    let config_device = labelled("config");
+    let sealed = config_device
+        .clone()
+        .filter(|_| opens_sealed(installing, again, mounted(STATE)));
     let sealed = sealed.and_then(|device| match crate::crypt::Record::read(&device) {
         Ok(record) => Some((record?, device)),
         Err(e) => {
@@ -1567,6 +1638,25 @@ pub fn early(again: bool) -> Boot {
             end(!erased)
         }
     });
+    // (The secret the key copies are wrapped under, also when started again over a mounted state, where `sealed` is None.)
+    let held = match crate::crypt::held_record(
+        sealed.as_ref().map(|(record, _)| record),
+        installing,
+        config_device.as_deref(),
+    )
+    .and_then(|record| {
+        if !installing && again && mounted(STATE) {
+            state_record(record, std::path::Path::new(STATE))
+        } else {
+            Ok(record)
+        }
+    }) {
+        Ok(held) => held,
+        Err(why) => {
+            crate::crypt::refuse_bare_copies(&why);
+            None
+        }
+    };
     // What the config says is obeyed below and measured by no firmware: it goes into the
     // TPM before the TPM is asked for the state's key (tpm.rs).
     if let (Some(told), Some(_), false) = (&told, &sealed, again) {
@@ -1634,6 +1724,7 @@ pub fn early(again: bool) -> Boot {
         args,
         install: options.install,
         sealed,
+        held,
     }
 }
 

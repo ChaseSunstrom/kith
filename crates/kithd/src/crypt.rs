@@ -291,20 +291,108 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
 }
 
 fn sealing(secret: &[u8]) -> aead::LessSafeKey {
+    sealing_for(secret, b"wrap")
+}
+
+/// The key drawn from `secret` for one purpose (`info`): a NodeKey's wrap and a volume key copy's
+/// never share a key.
+fn sealing_for(secret: &[u8], info: &[u8]) -> aead::LessSafeKey {
     let drawn = hkdf::Salt::new(hkdf::HKDF_SHA256, b"kith-lock").extract(secret);
-    let key = drawn.expand(&[b"wrap"], &aead::CHACHA20_POLY1305);
+    let info = [info];
+    let key = drawn.expand(&info, &aead::CHACHA20_POLY1305);
     aead::LessSafeKey::new(aead::UnboundKey::from(key.expect("a key's length")))
 }
 
 /// `key` sealed under `secret` (ChaCha20-Poly1305, its key drawn from the secret): a
 /// nonce, then what only the secret opens.
 fn wrap(secret: &[u8], key: &[u8]) -> Vec<u8> {
+    wrap_with(sealing(secret), b"", key)
+}
+
+/// This node's lock record's secret, set once by [`hold`] before anything is served: what a volume
+/// key copy this node keeps for another node's volume is wrapped under (`encrypted.rs`). None on a
+/// node with no lock record.
+static HOLDER: std::sync::OnceLock<zeroize::Zeroizing<Vec<u8>>> = std::sync::OnceLock::new();
+
+pub(crate) fn hold(record: &Record) {
+    let _ = HOLDER.set(zeroize::Zeroizing::new(record.secret.clone()));
+}
+
+#[cfg(test)]
+pub(crate) fn test_holder() {
+    hold(&Record {
+        secret: vec![4; 32],
+        ..Record::default()
+    });
+}
+
+/// The record whose secret this kithd [`hold`]s: the one this start opens the state with, else the
+/// config partition's own, read and nothing more (no pass, no stop on a record that is not read). A
+/// kithd started again over a mounted state opens nothing, and still keeps wrapped copies.
+/// (A record that is not read is said, not taken for none: see [`refuse_bare_copies`].)
+pub(crate) fn held_record(
+    opened: Option<&Record>,
+    installing: bool,
+    config: Option<&Path>,
+) -> Result<Option<Record>, String> {
+    if let Some(record) = opened {
+        return Ok(Some(record.clone()));
+    }
+    match config.filter(|_| !installing) {
+        Some(config) => Record::read(config),
+        None => Ok(None),
+    }
+}
+
+/// Fill `buf` from `at` of `file`: past its end the rest is left as it is (zeros: a copy the disk does
+/// not have is no copy), and an I/O error is said.
+fn read_part(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        match file.read_at(&mut buf[got..], at + got as u64) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Set when this start could not read the lock record it would hold: a key copy kept bare then
+/// would be one a copy of the state alone holds, so none is kept by this start (`encrypted.rs`).
+static BARE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn refuse_bare_copies(why: &str) {
+    BARE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("kithd: the lock record is not read, so no key copy is kept bare: {why}");
+}
+
+pub(crate) fn bare_copies_refused() -> bool {
+    BARE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn holder() -> Option<&'static [u8]> {
+    HOLDER.get().map(|secret| secret.as_slice())
+}
+
+/// `key` wrapped under `secret` and bound to `bound` (a name: the AAD), so a wrapped copy opens
+/// only where it was made for, and a NodeKey's wrap (no AAD) is not one.
+pub(crate) fn wrap_bound(secret: &[u8], bound: &[u8], key: &[u8]) -> Vec<u8> {
+    wrap_with(sealing_for(secret, b"volume-key"), bound, key)
+}
+
+fn wrap_with(cipher: aead::LessSafeKey, bound: &[u8], key: &[u8]) -> Vec<u8> {
     let nonce: [u8; NONCE] = random();
     let mut sealed = zeroize::Zeroizing::new(key.to_vec());
     let nonced = aead::Nonce::assume_unique_for_key(nonce);
-    let done = sealing(secret).seal_in_place_append_tag(nonced, aead::Aad::empty(), &mut *sealed);
+    let done = cipher.seal_in_place_append_tag(nonced, aead::Aad::from(bound), &mut *sealed);
     done.expect("a key is short enough to seal");
     [&nonce[..], &sealed].concat()
+}
+
+pub(crate) fn unwrap_bound(secret: &[u8], bound: &[u8], wrapped: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    unwrap_with(sealing_for(secret, b"volume-key"), bound, wrapped)
 }
 
 fn unwrap(secret: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
@@ -314,11 +402,17 @@ fn unwrap(secret: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
 /// The key `wrapped` holds, if `secret` opens it: kept in what wipes itself, as is the copy
 /// it was opened in.
 fn unwrap_kept(secret: &[u8], wrapped: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    unwrap_with(sealing(secret), b"", wrapped)
+}
+
+/// Open `wrapped` (a nonce, then the sealed key) with `key` and `bound` as its AAD; the key opened
+/// is kept in what wipes itself.
+fn unwrap_with(key: aead::LessSafeKey, bound: &[u8], wrapped: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     let (nonce, sealed) = wrapped.split_at_checked(NONCE)?;
     let mut sealed = zeroize::Zeroizing::new(sealed.to_vec());
     let nonce = aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
-    let key = sealing(secret).open_in_place(nonce, aead::Aad::empty(), &mut sealed);
-    key.ok().map(|key| zeroize::Zeroizing::new(key.to_vec()))
+    let opened = key.open_in_place(nonce, aead::Aad::from(bound), &mut sealed);
+    opened.ok().map(|opened| zeroize::Zeroizing::new(opened.to_vec()))
 }
 
 fn drawn(passphrase: &str, salt: &[u8], (memory, passes): (u32, u32)) -> Option<[u8; 32]> {
@@ -555,7 +649,7 @@ impl Record {
     /// not a file system to mount as it lies.
     pub fn read(config: &Path) -> Result<Option<Record>, String> {
         let mut bytes = vec![0; 2 * ROOM];
-        let read = File::open(config).and_then(|config| config.read_exact_at(&mut bytes, AT));
+        let read = File::open(config).and_then(|config| read_part(&config, &mut bytes, AT));
         let (record, copy) = bytes.split_at(ROOM);
         // (The copy, where a write was cut in the record: it was written first.)
         let said = &mut |line: &str| eprintln!("{line}");
@@ -573,7 +667,9 @@ impl Record {
                 return Err(ERASED.into());
             }
             (Ok(()), record) => record,
-            (Err(_), _) => None,
+            // (No config partition is no record; one that is there and is not read is not taken for none.)
+            (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => None,
+            (Err(e), _) => return Err(format!("this node's lock record is not read: {}", e.kind())),
         })
     }
 
@@ -3269,6 +3365,81 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A kithd started again over a mounted state opens nothing (`sealed` is None, init's
+    /// `opens_sealed` is false), and still holds the secret of the config partition's record: the
+    /// key copies it keeps are wrapped, and the wrapped ones read, after a restart. No record, or
+    /// the installer: none held. A volume key copy's wrap is not a NodeKey's, and not the other's way (T-1031).
+    #[test]
+    fn lock_record_is_held_by_a_kithd_started_again_over_a_mounted_state() {
+        let path = std::env::temp_dir().join(format!("kith-crypt-held-{}", std::process::id()));
+        std::fs::write(&path, vec![0; AT as usize + ROOM]).unwrap();
+        assert_eq!(
+            held_record(None, false, Some(&path)),
+            Ok(None),
+            "no record on the partition"
+        );
+        let record = Record {
+            secret: vec![7; 32],
+            ..Record::default()
+        };
+        let disk = File::options().read(true).write(true).open(&path).unwrap();
+        record.write(&disk, AT).unwrap();
+        assert_eq!(
+            held_record(None, false, Some(&path)),
+            Ok(Some(record.clone())),
+            "started again, state mounted"
+        );
+        // A partition with no room for the copy: the record is read from its own place, not taken for none.
+        disk.set_len(AT + ROOM as u64).unwrap();
+        assert_eq!(
+            held_record(None, false, Some(&path)),
+            Ok(Some(record.clone())),
+            "the copy is past the end"
+        );
+        assert_eq!(
+            held_record(None, true, Some(&path)),
+            Ok(None),
+            "the installer holds none"
+        );
+        assert_eq!(held_record(None, false, None), Ok(None), "no config partition");
+        let other = Record {
+            secret: vec![8; 32],
+            ..Record::default()
+        };
+        assert_eq!(
+            held_record(Some(&other), false, Some(&path)),
+            Ok(Some(other)),
+            "the opened record first"
+        );
+        // A record that is damaged on both copies is said, not taken for none (no bare copy is kept then).
+        disk.write_all_at(b"kith-lock v1\nsum: 00\nsecret: 07", AT).unwrap();
+        disk.write_all_at(b"kith-lock v1\nsum: 00\nsecret: 07", AT + ROOM as u64)
+            .unwrap();
+        assert!(
+            held_record(None, false, Some(&path)).is_err(),
+            "a damaged record is not none"
+        );
+        assert_eq!(
+            held_record(None, true, Some(&path)),
+            Ok(None),
+            "the installer reads none"
+        );
+        let _ = std::fs::remove_file(&path);
+
+        let (key, bound) = ([5u8; 64], b"bound".as_slice());
+        let wrapped = wrap_bound(&record.secret, bound, &key);
+        assert_eq!(
+            unwrap_bound(&record.secret, bound, &wrapped).as_deref(),
+            Some(&key.to_vec())
+        );
+        assert_eq!(unwrap(&record.secret, &wrapped), None, "a copy is not a NodeKey's wrap");
+        assert_eq!(
+            unwrap_bound(&record.secret, b"", &wrap(&record.secret, &key)).as_deref(),
+            None,
+            "a NodeKey's wrap is not a copy"
+        );
+    }
+
     /// Against a software TPM: a seal of the old form (no tpm-parent:) is sealed again with
     /// the storage key's name, written, read back and opened; a name kept is sealed to
     /// again, another one is not, and a line that cannot be read is not.
@@ -4146,6 +4317,8 @@ mod tests {
         assert!(Record::read(Path::new(&path)).is_err());
         disk.write_all_at(&[0; 2 * ROOM], AT).unwrap();
         assert_eq!(Record::read(Path::new(&path)), Ok(None));
+        // A partition that cannot be read is said, not taken for no record.
+        assert!(Record::read(&std::env::temp_dir()).is_err());
         // Erased: a record that was there is zeros, as read back.
         many.write(&disk, AT).unwrap();
         assert!(Record::read(Path::new(&path)).unwrap().is_some());

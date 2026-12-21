@@ -1182,7 +1182,19 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     Volume's whole copy is sent only to a node the store names among its replicas
     (any node, not workers alone). The key of an encrypted Volume is given to control
     nodes to keep and to no worker, and a node made a worker deletes the keys it
-    kept. **A Volume gone from the store for a day has its key copies and its file erased,
+    kept. With a lock record the holder wraps the copy under its own lock secret and
+    binds it to the owner's node name, namespace and Volume name. Keep the record
+    separate from backups of the state. If a mounted kith-state device has lost its
+    record, the holder refuses to write a plain copy. Holders with plain state and no
+    lock record still keep plain copies. Protect their state and backups as keys.
+    On first upgrade the holder converts existing copies to format 2. It detects
+    this migration by the presence of a wrapped copy. Removing all wrapped copies
+    also removes that evidence. This does not protect against rollback of the
+    entire state or against someone who also has the holder's lock secret.
+    See the [upgrade precautions](docs/guide/storage.md#encrypted-volumes) before
+    replacing or rolling back a holder.
+
+    **A Volume gone from the store for a day has its key copies and its file erased,
     and that cannot be undone:** the Volume's own node closes it if it is open (unmounts it and
     removes its mapping; one still in use is left and tried again), then unlinks the file; a
     node that keeps a key copy waits until that node says (its Node's `encrypted`, `[]` for
