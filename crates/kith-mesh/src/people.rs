@@ -1037,31 +1037,15 @@ pub(crate) mod tests {
         chains.iter().map(|c| (c.name.clone(), c.rules.len())).collect()
     }
 
-    /// Fails unless this is root in a network namespace of its own (`unshare -Urn`): the E2E
-    /// tests never touch the host's nftables. They all share one table name in that namespace,
-    /// so the guard returned is held for the whole test: one at a time, or a test's listing
-    /// reads another's table mid-replace.
-    fn own_namespace() -> std::sync::MutexGuard<'static, ()> {
-        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    /// Give this test thread a fresh network namespace before touching nftables.
+    /// Other mesh tests can create links in the suite's namespace at any time.
+    fn own_namespace() {
         assert!(
             nix::unistd::getuid().is_root(),
             "KITH_E2E=1 needs `unshare -Urn`: not root"
         );
-        // (A fresh network namespace has only its loopback; the host's has more.)
-        let devices = std::fs::read_to_string("/proc/net/dev").unwrap();
-        let names: Vec<&str> = devices
-            .lines()
-            .skip(2)
-            .filter_map(|l| l.split(':').next())
-            .map(str::trim)
-            .collect();
-        assert_eq!(
-            names,
-            ["lo"],
-            "KITH_E2E=1 needs `unshare -Urn`: this is not a namespace of its own"
-        );
-        guard
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET)
+            .expect("KITH_E2E=1 needs permission to create a private network namespace");
     }
 
     /// Makes `chains` the table here. A kernel with no masquerade in a namespace refuses the post
@@ -1079,14 +1063,13 @@ pub(crate) mod tests {
 
     /// Under `unshare -Urn` (KITH_E2E=1), the kernel takes the table whole or not at all, and a
     /// second build replaces the first in one batch: the dump lists the built chains in order,
-    /// with their rules. Under KITH_E2E=1 but outside its own network namespace it fails, never
-    /// skips: it must not touch the host's nftables.
+    /// with their rules. If the test cannot isolate its table from the host, it fails.
     #[test]
     fn the_kernel_takes_the_table_whole_and_a_second_build_replaces_it() {
         if std::env::var_os("KITH_E2E").is_none() {
             return eprintln!("skipped: KITH_E2E=1 unshare -Urn cargo test -p kith-mesh people");
         }
-        let _one_at_a_time = own_namespace();
+        own_namespace();
 
         let people64: Ipv6Addr = PEOPLE64.parse().unwrap();
         let people = [peer()];
@@ -1138,7 +1121,7 @@ pub(crate) mod tests {
         if std::env::var_os("KITH_E2E").is_none() {
             return eprintln!("skipped: KITH_E2E=1 unshare -Urn cargo test -p kith-mesh people");
         }
-        let _one_at_a_time = own_namespace();
+        own_namespace();
         let people: Vec<Person> = (1..=200u16)
             .map(|offset| Person {
                 level: "work".into(),
