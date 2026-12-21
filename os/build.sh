@@ -575,6 +575,11 @@ assemble() { # DIR
     truncate -s 8M "$r/usr/share/kith/volume.ext4"
     E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH mkfs.ext4 -q -b 4096 -N 4096 -L kith-volume -U "$seed" \
         -E "hash_seed=$seed,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" "$r/usr/share/kith/volume.ext4" >&2
+    # A blank state partition needs the same project quotas and inode count
+    # as 40-state below. A volume seed has neither. The zero space compresses.
+    truncate -s 32M "$r/usr/share/kith/state.ext4"
+    E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH mkfs.ext4 -q -b 4096 -N 8192 -O quota,project -L state -U "$seed" \
+        -E "hash_seed=$seed,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" "$r/usr/share/kith/state.ext4" >&2
     # The same for a second disk's data (docs/adr-second-disk.md, section 4), with room kept for
     # the descriptor blocks of a disk of 2^30 blocks (4 TiB): an ext4 grows online only as far
     # as it reserved, and one made this small reserves little. The grow is one transaction that

@@ -203,6 +203,41 @@ if vm_test_in "$test" \
     cat "$work/log.first"
     ! said 'kithd: ' || fail "kithd ran from a root that was tampered with"
     said 'device-mapper: verity: .* is corrupted' || fail "the kernel did not say the root was corrupted"
+    # A second disposable copy, with no state filesystem. A fresh, entirely
+    # blank partition can start a node. A zero head alone never permits it.
+    if [ "$test" = image ] && [ -z "${KITH_OS_SPEC:-}" ]; then
+        second_resident=$resident
+        cp "$osdir/kith-os.raw" "$work/disk.raw"
+        read -r offset sectors <<EOF
+$(sfdisk -l -o Start,Sectors,Name "$work/disk.raw" | awk '$3 == "state" { print $1, $2 }')
+EOF
+        [ -n "$offset" ] && [ "$sectors" -gt 8 ] || fail "no state extent in the copy"
+        dd if=/dev/zero of="$work/disk.raw" bs=512 seek="$offset" count="$sectors" conv=notrunc status=none
+        truncate -s +96M "$work/disk.raw"
+        boot $wd
+        up
+        said 'kithd: init: initialized empty state' || fail "the empty partition was not initialized"
+        said "kithd: init: the state's file system grown" || fail "the new state was not grown"
+        who
+        blank=$who
+        restart
+        said "pods' storage limits are held at the write, by the state disk's project quota" || fail "the new state has no project quota"
+        boot $wd
+        up
+        ! said 'initialized empty state' || fail "the new state was initialized twice"
+        who
+        [ "$who" = "$blank" ] || fail "the newly initialized state did not survive"
+        restart
+        # Remove the primary superblock but leave the rest of the filesystem.
+        dd if=/dev/zero of="$work/disk.raw" bs=512 seek="$offset" count=8 conv=notrunc status=none
+        boot $wd
+        heard 'the state partition is damaged'
+        ! said 'initialized empty state' || fail "the damaged partition was initialized"
+        kill "$vm" 2>/dev/null || true
+        wait "$vm" || true
+        resident=$second_resident
+        echo "vm.sh: ok: blank state initialized once and kept, damaged state refused"
+    fi
     echo "vm.sh: the image served other nodes ${took} ms after QEMU started (firmware, boot loader and kernel included)"
     # (Of the second start, from the image's own root: read from the disk, as a node's is.)
     [ -n "$resident" ] || fail "kithd did not say what it held in memory when told to stop"

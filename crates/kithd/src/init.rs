@@ -504,9 +504,25 @@ fn check_boot_disk() -> Result<(), String> {
 
 /// Where the disk this node runs from goes on past its state partition, make the partition
 /// end where the disk does (see `gpt`): the image's is 32 MB, whatever it was written to.
-/// Before the state is mounted or opened; `mount_state` grows the file system to it.
-fn widen() {
+/// Check for a blank partition *before* growing it. Otherwise the image's
+/// old backup GPT lies inside the extended partition, which is no longer blank.
+fn prepare_state(plain: bool, keep_size: bool) {
     let Some(device) = labelled("state") else { return };
+    // Only the plain state on our own verity root disk. Never an encrypted
+    // partition or a mapping opened with its key, nor a development host.
+    if plain && std::path::Path::new(ROOT_SLAVES).is_dir() {
+        match initialize_state(&device, std::path::Path::new("/usr/share/kith/state.ext4")) {
+            Ok(true) => eprintln!("kithd: init: initialized empty state on {}", device.display()),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("kithd: init: checking or initializing {}: {e}", device.display());
+                return;
+            }
+        }
+    }
+    if keep_size {
+        return;
+    }
     let Some(disk) = disk(&std::path::Path::new("/sys/class/block").join(device.file_name().unwrap_or_default()))
     else {
         return;
@@ -687,6 +703,60 @@ fn grow(device: &std::path::Path) -> Option<String> {
             "kithd: init: the state's file system is not as big as its partition: {e}"
         )),
     }
+}
+
+/// An unreadable or damaged partition is never a fresh one. Even a lost
+/// superblock can leave an all-zero head. Read just 4 KiB on a normal boot.
+fn empty_state(device: &mut impl std::io::Read, mut bytes: u64) -> std::io::Result<bool> {
+    if bytes < 4096 {
+        return Ok(false);
+    }
+    let mut head = [0; 4096];
+    device.read_exact(&mut head)?;
+    if head.iter().any(|&b| b != 0) {
+        return Ok(false);
+    }
+    bytes -= head.len() as u64;
+    let mut buf = vec![0; 128 * 1024];
+    while bytes != 0 {
+        let n = bytes.min(buf.len() as u64) as usize;
+        device.read_exact(&mut buf[..n])?;
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        bytes -= n as u64;
+    }
+    Ok(true)
+}
+
+/// Read and write through one exclusive open of the unmounted partition.
+/// Check the seed's whole extent and that it fits before changing any byte.
+fn initialize_state(device: &std::path::Path, seed: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::{Error, Seek, SeekFrom};
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let mut target = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(nix::libc::O_EXCL | nix::libc::O_NOFOLLOW)
+        .open(device)?;
+    let size = target.seek(SeekFrom::End(0))?;
+    target.rewind()?;
+    if !empty_state(&mut target, size)? {
+        return Ok(false);
+    }
+    let mut seed = std::fs::File::open(seed)?;
+    let mut superblock = [0; 1024];
+    seed.read_exact_at(&mut superblock, 1024)?;
+    let len = seed.metadata()?.len();
+    if len < 4096 || len > size || ext4_blocks(&superblock).and_then(|(n, b)| n.checked_mul(b)) != Some(len) {
+        return Err(Error::other("invalid state filesystem image or partition too small"));
+    }
+    target.rewind()?;
+    if std::io::copy(&mut seed, &mut target)? != len {
+        return Err(Error::other("short state filesystem image"));
+    }
+    target.sync_all()?;
+    Ok(true)
 }
 
 /// Mount the state partition, or say that there is none and keep the state in memory.
@@ -1662,8 +1732,8 @@ pub fn early(again: bool) -> Boot {
     if let (Some(told), Some(_), false) = (&told, &sealed, again) {
         crate::tpm::measure(told);
     }
-    if !installing && !again && !options(&line).0.keep {
-        widen();
+    if !installing && !again {
+        prepare_state(sealed.is_none(), options(&line).0.keep);
     }
     // (A node with a lock record whose state is to be encrypted in place, before that state is
     // opened under the key the record holds: see `encrypt_in_place`. Also when started again: a
@@ -2284,6 +2354,55 @@ mod tests {
         // (Opened before anything waits, as on a node whose state is not encrypted: the same.)
         open.notify_one();
         tokio::time::timeout(wait * 50, state_then(&open, wait)).await.unwrap();
+    }
+
+    #[test]
+    fn init_probe_tells_an_empty_state_from_a_damaged_one() {
+        let mut bytes = vec![0; 256 * 1024 + 512];
+        let len = bytes.len() as u64;
+        assert!(empty_state(&mut &bytes[..], len).unwrap());
+        assert!(!empty_state(&mut &bytes[..512], 512).unwrap());
+        assert!(empty_state(&mut &bytes[..4096], len).is_err());
+        *bytes.last_mut().unwrap() = 1;
+        assert!(!empty_state(&mut &bytes[..], len).unwrap());
+        bytes.fill(0);
+        bytes[1024 + 0x38..1024 + 0x3a].copy_from_slice(&[0x53, 0xef]);
+        assert!(!empty_state(&mut &bytes[..], len).unwrap());
+        bytes[1024 + 0x18] = 60;
+        assert_eq!(ext4_blocks(&bytes[1024..]), None);
+        assert!(!empty_state(&mut &bytes[..], len).unwrap());
+    }
+
+    #[test]
+    fn init_formats_an_empty_state_from_the_seed() {
+        use std::fs::{read, write};
+        let dir = crate::scratch::Scratch::new("empty-state");
+        let device = dir.join("state");
+        let seed = dir.join("seed");
+        let mut image = vec![0; 8192];
+        image[1024 + 0x38..1024 + 0x3a].copy_from_slice(&[0x53, 0xef]);
+        image[1024 + 4] = 2;
+        image[1024 + 0x18] = 2;
+        write(&seed, &image).unwrap();
+        let mut bytes = vec![0; 16384];
+        bytes[16000] = 1;
+        write(&device, &bytes).unwrap();
+        assert!(!initialize_state(&device, &seed).unwrap());
+        assert_eq!(read(&device).unwrap(), bytes);
+        bytes.fill(0);
+        write(&device, &bytes[..4096]).unwrap();
+        assert!(initialize_state(&device, &seed).is_err());
+        assert_eq!(read(&device).unwrap(), &bytes[..4096]);
+        write(&device, &bytes).unwrap();
+        write(&seed, &image[..2048]).unwrap();
+        assert!(initialize_state(&device, &seed).is_err());
+        assert_eq!(read(&device).unwrap(), bytes);
+        write(&seed, &image).unwrap();
+        assert!(initialize_state(&device, &seed).unwrap());
+        bytes[..image.len()].copy_from_slice(&image);
+        assert_eq!(read(&device).unwrap(), bytes);
+        assert!(!initialize_state(&device, &seed).unwrap());
+        assert_eq!(read(&device).unwrap(), bytes);
     }
 
     #[test]
