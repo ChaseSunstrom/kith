@@ -466,7 +466,7 @@ fn running() -> Result<bool, String> {
 /// Start the kernel's NFS server: 4.2 only (so no rpcbind and no lock manager), listening on
 /// `address` alone: the socket is bound here and handed over, where a port alone would listen
 /// on every address.
-fn start(address: Ipv6Addr) -> Result<(), String> {
+async fn start(address: Ipv6Addr) -> Result<(), String> {
     let control = Path::new("/proc/fs/nfsd");
     let tell = |name: &str, text: &str| std::fs::write(control.join(name), text).map_err(|e| format!("{name}: {e}"));
     let listening = std::fs::read_to_string(control.join("portlist")).unwrap_or_default();
@@ -476,18 +476,19 @@ fn start(address: Ipv6Addr) -> Result<(), String> {
         tell("versions", "-3 +4 -4.0 -4.1 +4.2\n")?;
         tell("nfsv4leasetime", "30\n")?;
         tell("nfsv4gracetime", "30\n")?;
-        listen(IpAddr::V6(address))?;
+        listen(IpAddr::V6(address)).await?;
     }
     std::fs::write(OURS, "").map_err(|e| format!("{OURS}: {e}"))?;
     tell("threads", "4\n")
 }
 
 /// Have the kernel's server listen on `address` too (a socket bound here and handed over).
-fn listen(address: IpAddr) -> Result<(), String> {
-    let given = listen_at(address, PORT, |listener| {
+async fn listen(address: IpAddr) -> Result<(), String> {
+    let given = bind_listener(address, PORT, |listener| {
         std::fs::write("/proc/fs/nfsd/portlist", format!("{}\n", listener.as_raw_fd()))
             .map_err(|e| format!("portlist: {e}"))
-    });
+    })
+    .await;
     // (Where the port is held, and the server is the one kithd started, the port is held by
     // that server: kithd's last start made this listener, and a restart does not unmake it.)
     let held = std::fs::read_to_string("/proc/fs/nfsd/portlist").is_ok_and(|ports| !ports.trim().is_empty());
@@ -501,6 +502,16 @@ fn listen(address: IpAddr) -> Result<(), String> {
 /// (musl says "Address in use", glibc "Address already in use").
 fn in_use(error: &str) -> bool {
     error.contains("(os error 98)")
+}
+
+/// The privileged bind may wait for the root part. Pass the socket on
+/// before leaving the blocking thread, so the handoff cannot stall the API.
+async fn bind_listener(
+    address: IpAddr,
+    port: u16,
+    give: impl FnOnce(std::os::fd::OwnedFd) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    off_thread(move || listen_at(address, port, give)).await
 }
 
 /// Bind `address` and `port` and hand the socket to `give`. The socket is closed when `give`
@@ -748,7 +759,7 @@ pub async fn run(shared: Arc<crate::Shared>, state: PathBuf, mut stopping: tokio
             report(&shared, me, &[], &mut told).await;
             continue;
         }
-        let serve = || -> Result<(String, Vec<String>), String> {
+        let serve = async {
             let root = state.canonicalize().map_err(|e| e.to_string())?.join("volumes");
             std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
             // (One volume whose directory cannot be made does not take the others with it.)
@@ -782,7 +793,7 @@ pub async fn run(shared: Arc<crate::Shared>, state: PathBuf, mut stopping: tokio
                 answering = true;
             }
             if !up {
-                start(kith_mesh::node_address(prefix, me))?;
+                start(kith_mesh::node_address(prefix, me)).await?;
             }
             // ponytail: once a Share here names NFS clients the server listens on every IPv4
             // address of this node until it restarts, answering only whom a Share names;
@@ -791,7 +802,7 @@ pub async fn run(shared: Arc<crate::Shared>, state: PathBuf, mut stopping: tokio
             // (Once: the kernel's server keeps the socket it was given, and the same address
             // bound again is in use. The kernel's list of listeners does not say which are IPv4.)
             if given > 0 && !v4 {
-                listen(IpAddr::V4(Ipv4Addr::UNSPECIFIED))?;
+                listen(IpAddr::V4(Ipv4Addr::UNSPECIFIED)).await?;
                 v4 = true;
             }
             let lan = if given > 0 {
@@ -801,9 +812,9 @@ pub async fn run(shared: Arc<crate::Shared>, state: PathBuf, mut stopping: tokio
             };
             let saying =
                 format!("serving {count} shared volume(s) to the cluster's nodes (NFS 4.2, mesh only){lan}{not}");
-            Ok((saying, names))
+            Ok::<_, String>((saying, names))
         };
-        let (saying, serving) = match serve() {
+        let (saying, serving) = match serve.await {
             Ok(done) => done,
             // (What did not start serves nobody, and the Node says so.)
             Err(e) => (format!("shared volumes are not served: {e}"), Vec::new()),
@@ -1196,6 +1207,22 @@ spec: {volume: media, users: [ada]}
         // and the refusal comes back as text.
         let nothing = std::env::temp_dir().join(format!("kith-share-nothing-{}", std::process::id()));
         assert!(detach(nothing).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_nfs_listener_is_given_off_the_async_thread() {
+        let here = std::thread::current().id();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let free = std::net::TcpListener::bind((address, 0)).unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        bind_listener(address, port, move |listener| {
+            assert_ne!(here, std::thread::current().id());
+            drop(listener);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     /// The listener is bound again where nothing holds the old one (the kernel's server keeps

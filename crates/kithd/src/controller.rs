@@ -2400,70 +2400,98 @@ impl Controller {
                     let mut reported: Option<tokio::task::JoinHandle<()>> = None;
                     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + PULL_SAID, PULL_SAID);
                     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    let mut starting = std::pin::pin!(async {
-                        if let Some((handle, _)) = taken {
-                            eprintln!("kithd: {id}: taken back, as it ran");
-                            if let Some((pod, _)) = slot.pod.as_ref().filter(|_| nix::unistd::getuid().is_root()) {
-                                let egress = {
-                                    let held = shared.store.lock().expect("a handler panicked holding the store");
-                                    let prefix = crate::services::mesh_prefix(shared);
-                                    crate::services::egress_of(&held.store, &slot.owner, prefix)
-                                };
-                                let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
-                                let state = self.logs.parent().unwrap_or(&self.logs);
-                                if let Err(e) = pods.adopt(state, pod, handle.pid(), &slot.owner, egress) {
-                                    eprintln!("kithd: {id}: {e}");
-                                }
-                            }
-                            return Ok(handle);
-                        }
-                        let project = given.transpose()?;
-                        kith_runtime::timeline::mark("start");
-                        start(shared, &self.runtime, &self.logs, mesh, id, slot, project).await
-                    });
+                    let adopted = taken.is_some();
                     let mut last: Option<(kith_runtime::Progress, Instant)> = None;
-                    let started = loop {
-                        tokio::select! {
-                            started = &mut starting => break started,
-                            // A pull can take minutes; shutting down does not wait for it.
-                            _ = stop_now.changed() => {
-                                if let Some(r) = reported.take() {
-                                    r.abort();
-                                }
-                                return TICK;
-                            }
-                            _ = ticks.tick() => {
-                                // (By the reference the image is asked with, so another asker of the same
-                                // reference, an API pull, is read as this unit's: both pull the same layers.)
-                                let pull = image.as_deref().and_then(|i| self.runtime.images.pull_progress(i));
-                                let Some(pull) = pull else { continue };
-                                // Each report is a write through the cluster's log: only when it says more.
-                                let since = last.map_or(Duration::MAX, |(_, at)| at.elapsed());
-                                if !pull_worth_saying(last.map(|(said, _)| said), pull, since) {
-                                    continue;
-                                }
-                                // Not waited for, and one at a time: a report that is late is not stacked.
-                                if reported.as_ref().is_some_and(|r| !r.is_finished()) {
-                                    continue;
-                                }
-                                last = Some((pull, Instant::now()));
-                                let node = shared.members.me().to_string();
-                                let status = {
-                                    let held = shared.store.lock().expect("a handler panicked holding the store");
-                                    let Some(live) = held.store.get(&owner) else { continue };
-                                    pulling(live.status.as_ref(), &node, live.kind == "Job", &unit, Some(pull))
-                                };
-                                let Some(status) = status else { continue };
-                                let (shared, owner) = (shared.clone(), owner.clone());
-                                reported = Some(tokio::spawn(async move {
-                                    for report in crate::raft::in_parts(&node, vec![(owner, Some(status))]) {
-                                        if let Err(e) = shared.submit(report).await {
-                                            eprintln!("kithd: saving status: {e}");
-                                        }
+                    let prepared = {
+                        let mut starting = std::pin::pin!(async {
+                            if let Some((handle, _)) = taken {
+                                eprintln!("kithd: {id}: taken back, as it ran");
+                                if let Some((pod, _)) = slot.pod.as_ref().filter(|_| nix::unistd::getuid().is_root()) {
+                                    let egress = {
+                                        let held = shared.store.lock().expect("a handler panicked holding the store");
+                                        let prefix = crate::services::mesh_prefix(shared);
+                                        crate::services::egress_of(&held.store, &slot.owner, prefix)
+                                    };
+                                    let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
+                                    let state = self.logs.parent().unwrap_or(&self.logs);
+                                    if let Err(e) = pods.adopt(state, pod, handle.pid(), &slot.owner, egress) {
+                                        eprintln!("kithd: {id}: {e}");
                                     }
-                                }));
+                                }
+                                return Ok(handle);
+                            }
+                            let project = given.transpose()?;
+                            kith_runtime::timeline::mark("start");
+                            prepare(shared, &self.runtime, &self.logs, mesh, id, slot, project).await
+                        });
+                        loop {
+                            tokio::select! {
+                                started = &mut starting => break started,
+                                // A pull can take minutes; shutting down does not wait for it.
+                                _ = stop_now.changed() => {
+                                    if let Some(r) = reported.take() {
+                                        r.abort();
+                                    }
+                                    return TICK;
+                                }
+                                _ = ticks.tick() => {
+                                    // (By the reference the image is asked with, so another asker of the same
+                                    // reference, an API pull, is read as this unit's: both pull the same layers.)
+                                    let pull = image.as_deref().and_then(|i| self.runtime.images.pull_progress(i));
+                                    let Some(pull) = pull else { continue };
+                                    // Each report is a write through the cluster's log: only when it says more.
+                                    let since = last.map_or(Duration::MAX, |(_, at)| at.elapsed());
+                                    if !pull_worth_saying(last.map(|(said, _)| said), pull, since) {
+                                        continue;
+                                    }
+                                    // Not waited for, and one at a time: a report that is late is not stacked.
+                                    if reported.as_ref().is_some_and(|r| !r.is_finished()) {
+                                        continue;
+                                    }
+                                    last = Some((pull, Instant::now()));
+                                    let node = shared.members.me().to_string();
+                                    let status = {
+                                        let held = shared.store.lock().expect("a handler panicked holding the store");
+                                        let Some(live) = held.store.get(&owner) else { continue };
+                                        pulling(live.status.as_ref(), &node, live.kind == "Job", &unit, Some(pull))
+                                    };
+                                    let Some(status) = status else { continue };
+                                    let (shared, owner) = (shared.clone(), owner.clone());
+                                    reported = Some(tokio::spawn(async move {
+                                        for report in crate::raft::in_parts(&node, vec![(owner, Some(status))]) {
+                                            if let Err(e) = shared.submit(report).await {
+                                                eprintln!("kithd: saving status: {e}");
+                                            }
+                                        }
+                                    }));
+                                }
                             }
                         }
+                    };
+                    // Pull and create can be cancelled. Once we have the handle, wait for
+                    // start or its cleanup, including when shutdown arrives in between.
+                    let started = match prepared {
+                        Ok(handle) if !adopted => {
+                            let (shared, runtime, name, mark) =
+                                (shared.clone(), self.runtime.clone(), id.to_owned(), mark(slot));
+                            let undo = name.clone();
+                            let started = start_or_delete(
+                                handle,
+                                move |handle| {
+                                    Direct::today(&shared.pods, Some(&runtime))
+                                        .start(handle, &name, &mark)
+                                        .map_err(Box::new)
+                                },
+                                move |handle| Direct::units().delete(handle, &undo).map_err(Box::new),
+                            )
+                            .await;
+                            started.map_err(|(error, deleted)| {
+                                slot.tried = Some(Instant::now());
+                                stopped(id, slot, deleted);
+                                error
+                            })
+                        }
+                        other => other,
                     };
                     // A report still on its way must not land after the one that takes the pull off:
                     // waited for a little, then dropped. (The pass's own report comes only at its end,
@@ -3506,8 +3534,25 @@ async fn blocking_create<T: Send + 'static>(
         .map_err(|_| "making the container was cut short".to_string())?
 }
 
+/// Record and start on the blocking pool. A failed start has to finish
+/// deleting there too. The controller keeps any handle still in use.
+async fn start_or_delete<T: Send + 'static, E: Send + 'static>(
+    made: T,
+    start: impl FnOnce(T) -> Result<T, Box<(T, String)>> + Send + 'static,
+    delete: impl FnOnce(T) -> Result<(), Box<E>> + Send + 'static,
+) -> Result<T, (String, Result<(), E>)> {
+    tokio::task::spawn_blocking(move || {
+        start(made).map_err(|failed| {
+            let (handle, error) = *failed;
+            (error, delete(handle).map_err(|left| *left))
+        })
+    })
+    .await
+    .expect("the root part panicked starting a unit")
+}
+
 /// `mesh`: the cluster's mesh and this node's name, for a volume another node serves.
-async fn start(
+async fn prepare(
     shared: &std::sync::Arc<Shared>,
     runtime: &std::sync::Arc<Runtime>,
     logs: &Path,
@@ -3520,8 +3565,6 @@ async fn start(
         Run::Container(c) => &c.resources,
         Run::Exec(e) => &e.resources,
     };
-    // What this node's root part does for the units it starts (docs/adr-privilege.md).
-    let root = crate::root_part::Direct::today(&shared.pods, Some(&**runtime));
     let mut unit = Unit {
         env: slot.env.clone()?,
         // (An exec unit is given none: it sees all of `/dev`. A PCI device held for a VM is
@@ -3688,7 +3731,13 @@ async fn start(
                 owner: slot.owner.clone(),
                 egress,
             };
-            let given = crate::root_part::pod(&root, &shared.pods, ask)?;
+            let (shared, runtime) = (shared.clone(), runtime.clone());
+            let given = tokio::task::spawn_blocking(move || {
+                let root = Direct::today(&shared.pods, Some(&runtime));
+                crate::root_part::pod(&root, &shared.pods, ask)
+            })
+            .await
+            .map_err(|e| format!("making the pod: {e}"))??;
             unit.netns = Some(given.netns);
             unit.hostname = Some(given.hostname);
             address = Some(given.address).or(address);
@@ -3721,7 +3770,7 @@ async fn start(
             .open(&path)
             .map_err(|e| format!("opening {}: {e}", path.display()))
     };
-    let created = match &slot.run {
+    match &slot.run {
         Run::Container(c) => {
             (unit.command, unit.args, unit.working_dir) = (c.command.clone(), c.args.clone(), c.working_dir.clone());
             unit.user = c.run_as_user;
@@ -3804,24 +3853,18 @@ async fn start(
         }
         Run::Exec(e) => {
             unit.command = e.command.clone();
-            // (Through the root part, which takes it for made here: Kill and Delete name it.)
-            root.exec(id, &unit, log("out")?, log("err")?)
-        }
-    };
-    let handle = created?;
-    // Written down before it runs (`Hands::start`): a unit may end kithd at once (as
-    // ci/vm/outlive.sh's does), and one that ran with no record would be run again by the next.
-    // ponytail: an exec unit whose kithd ends between this and `start` gets no go, ends, and is
-    // taken back as ended: a Job fails once in that window of microseconds.
-    match root.start(handle, id, &mark(slot)) {
-        Ok(handle) => Ok(handle),
-        Err((handle, e)) => {
-            // It never ran; what processes it left are the slot's to hold until they are gone.
-            // (Deleted here, not on a thread: this start is given up when kithd ends, and a
-            // delete nobody waits for any more would be cut short by the exit.)
-            slot.tried = Some(Instant::now());
-            stopped(id, slot, root.delete(handle, id));
-            Err(e)
+            let (out, err) = (log("out")?, log("err")?);
+            let (shared, runtime, name) = (shared.clone(), runtime.clone(), id.to_owned());
+            let undo = name.clone();
+            blocking_create(
+                move || Direct::today(&shared.pods, Some(&runtime)).exec(&name, &unit, out, err),
+                move |handle| {
+                    if let Err((_, e)) = Direct::units().delete(handle, &undo) {
+                        eprintln!("kithd: {undo}: made as kithd stopped, and not deleted: {e}");
+                    }
+                },
+            )
+            .await
         }
     }
 }
@@ -5125,6 +5168,33 @@ mod tests {
         let left = wait_for_storage(jobs, Duration::from_millis(50)).await;
         assert_eq!(left, ["the removal of pod b"]);
         assert!(wait_for_storage(Vec::new(), Duration::from_millis(50)).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_root_call_in_start_runs_off_the_async_thread() {
+        let here = std::thread::current().id();
+        let start = move |handle| {
+            assert_ne!(here, std::thread::current().id());
+            Ok(handle)
+        };
+        let made = start_or_delete(7, start, |_| -> Result<(), Box<()>> {
+            panic!("deleted a started unit")
+        })
+        .await;
+        assert_eq!(made, Ok(7));
+        let refused = start_or_delete(
+            9,
+            move |handle| {
+                assert_ne!(here, std::thread::current().id());
+                Err(Box::new((handle, "start refused".to_string())))
+            },
+            move |handle| {
+                assert_ne!(here, std::thread::current().id());
+                Err(Box::new(handle))
+            },
+        )
+        .await;
+        assert_eq!(refused, Err(("start refused".to_string(), Err(9))));
     }
 
     /// A container's create (a chown walk over a big volume) goes through `blocking_create`: the
