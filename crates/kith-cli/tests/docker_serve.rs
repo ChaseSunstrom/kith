@@ -883,10 +883,7 @@ fn the_docker_cli_execs_in_a_container_through_kithds_exec() {
     let heads = rig.stand.lock().unwrap().heads.clone();
     let line = &heads[0];
     // The Job's pod, and a command with no terminal and no input.
-    assert!(
-        line.starts_with("GET /api/v1/namespaces/docker/pods/web-j0/exec?"),
-        "{line}"
-    );
+    assert!(line.starts_with("GET /v1/exec/docker/web-j0?"), "{line}");
     for want in ["tty=false", "stdin=false", "command=hello"] {
         assert!(line.contains(want), "{want} in {line}");
     }
@@ -955,4 +952,108 @@ fn the_docker_cli_execs_with_a_terminal() {
     let line = rig.stand.lock().unwrap().heads[0].clone();
     assert!(line.contains("tty=true") && line.contains("stdin=true"), "{line}");
     let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[test]
+fn docker_compose_reuses_the_project_and_removes_its_network_and_volume() {
+    use std::os::unix::fs::DirBuilderExt;
+    let docker = Path::new("/usr/bin/docker");
+    if !docker.exists() && std::env::var_os("KITH_SKIP_DOCKER_CLI").is_some_and(|v| v == "1") {
+        eprintln!("SKIPPED: docker CLI missing");
+        return;
+    }
+    struct Clean(std::path::PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("compose-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let _clean = Clean(dir.clone());
+    let socket = dir.join("d.sock");
+    let cli = || {
+        let mut cmd = Command::new(docker);
+        cmd.env_clear()
+            .current_dir(&dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("DOCKER_CONFIG", dir.join("config"))
+            .env("COMPOSE_DISABLE_ENV_FILE", "1")
+            .env("DOCKER_HOST", format!("unix://{}", socket.display()));
+        cmd
+    };
+    if !cli().args(["compose", "version"]).output().unwrap().status.success() {
+        assert!(
+            std::env::var_os("KITH_REQUIRE_COMPOSE").is_none(),
+            "Docker Compose is required"
+        );
+        eprintln!("SKIPPED: docker compose plugin missing");
+        return;
+    }
+    std::fs::write(
+        dir.join("compose.yaml"),
+        r#"services:
+  web:
+    image: alpine:3.20
+    pull_policy: never
+    restart: always
+    command: ["sleep", "300"]
+    volumes:
+      - data:/data
+volumes:
+  data: {}
+"#,
+    )
+    .unwrap();
+    let _server = Stop(
+        Command::new(env!("CARGO_BIN_EXE_kith"))
+            .env_clear()
+            .env("HOME", &dir)
+            .arg("--store")
+            .arg(dir.join("state.json"))
+            .args(["docker", "serve", "--node", "alpha", "--listen"])
+            .arg(&socket)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_socket(&socket);
+    let run = |args: &[&str]| {
+        let mut cmd = cli();
+        cmd.args(args);
+        let (exit, out, err) = Running::new(cmd).finish();
+        assert_eq!(exit, Some(0), "{args:?}: {out} {err}");
+        out
+    };
+    let project = |args: &[&str]| run(&[&["compose", "-p", "garden"][..], args].concat());
+    let up = || project(&["up", "-d", "--pull", "never", "--no-build"]);
+    up();
+    assert!(project(&["ps", "-a", "--format", "json"]).contains("garden-web-1"));
+    up();
+    let inspect = run(&["inspect", "garden-web-1"]);
+    let info: Value = serde_json::from_str(&inspect).unwrap();
+    assert_eq!(info[0]["Mounts"][0]["Name"], "garden_data");
+    assert_eq!(info[0]["Mounts"][0]["Destination"], "/data");
+    let aliases = &info[0]["NetworkSettings"]["Networks"]["garden_default"]["Aliases"];
+    assert!(aliases.as_array().unwrap().iter().any(|alias| alias == "web"));
+    run(&["network", "create", "backend"]);
+    run(&["network", "connect", "--alias", "reader", "backend", "garden-web-1"]);
+    let joined = run(&["inspect", "garden-web-1"]);
+    let info: Value = serde_json::from_str(&joined).unwrap();
+    assert_eq!(
+        info[0]["NetworkSettings"]["Networks"]["backend"]["Aliases"][0],
+        "reader"
+    );
+    let members = run(&["network", "inspect", "backend"]);
+    assert!(members.contains("garden-web-1"));
+    run(&["network", "disconnect", "backend", "garden-web-1"]);
+    run(&["network", "rm", "backend"]);
+    project(&["up", "-d", "--pull", "always", "--no-build"]);
+    project(&["stop"]);
+    project(&["down", "--volumes", "--timeout", "0"]);
+    assert!(!run(&["network", "ls"]).contains("garden_default"));
+    assert!(!run(&["volume", "ls"]).contains("garden_data"));
+    assert!(!run(&["ps", "-a"]).contains("garden-web-1"));
 }

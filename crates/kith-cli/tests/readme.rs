@@ -119,6 +119,10 @@ fn readme_says_how_a_compose_stack_becomes_kiths() {
         "Service",
         "Volume",
         "kith import compose",
+        "kith docker serve",
+        "docker compose up -d",
+        "network isolation",
+        "docs/guide/kubernetes.md#the-docker-command-against-kith",
         "docs/guide/kubernetes.md#from-a-docker-compose-file",
     ] {
         assert!(section.contains(said), "the compose section does not say: {said}");

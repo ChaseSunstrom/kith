@@ -7,10 +7,10 @@
 use super::*;
 
 /// The volume calls, or None when the call is not one of them.
-pub(super) fn route(c: &Containers, method: &str, path: &str, body: &[u8]) -> Option<Out> {
+pub(super) fn route(c: &Containers, method: &str, path: &str, query: &str, body: &[u8]) -> Option<Out> {
     let parts: Vec<&str> = path.split('/').collect();
     match (method, parts.as_slice()) {
-        ("GET", ["", "volumes"]) => Some(c.volume_list()),
+        ("GET", ["", "volumes"]) => Some(c.volume_list(query)),
         ("POST", ["", "volumes", "create"]) => Some(c.volume_create(body)),
         ("GET", ["", "volumes", name]) => Some(c.volume_inspect(name)),
         ("DELETE", ["", "volumes", name]) => Some(c.volume_remove(name)),
@@ -24,13 +24,45 @@ pub(super) fn kith_name(docker: &str) -> String {
     docker.replace('_', "--")
 }
 
+pub(super) fn binds(doc: &Value) -> Value {
+    let raw = annotation(doc, ANN_BINDS);
+    if raw.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+pub(super) fn mounts_json(doc: &Value) -> Vec<Value> {
+    let binds = binds(doc);
+    let container = &doc["spec"]["template"]["containers"][0];
+    container["volumeMounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, mount)| {
+            let volume = mount["volume"].as_str().unwrap_or_default();
+            let name = binds[i]
+                .as_str()
+                .and_then(|s| s.split_once(':'))
+                .map(|(name, _)| name)
+                .filter(|name| kith_name(name) == volume)
+                .unwrap_or(volume);
+            let ro = mount["readOnly"] == true;
+            json!({"Type":"volume","Name":name,"Destination":mount["path"],"Driver":"local",
+            "Mode":if ro {"ro"} else {"rw"}, "RW":!ro})
+        })
+        .collect()
+}
+
 /// The Docker volume document a kith Volume answers as.
-fn volume_json(docker: &str, kith: &str) -> Value {
+fn volume_json(docker: &str, doc: &Value) -> Value {
+    // The mount belongs to the selected node. There is no path on the client.
     json!({
         "Name": docker,
         "Driver": "local",
-        "Mountpoint": format!("/var/lib/kith/docker/{kith}"),
-        "Labels": {LABEL: docker},
+        "Mountpoint": "",
+        "Labels": doc["metadata"]["labels"],
         "Scope": "local",
         "CreatedAt": ZERO_TIME,
         "Options": {},
@@ -62,8 +94,19 @@ impl Containers {
 
     /// Make the Volume `docker` names, unless it is there; the node is the one `serve` was given.
     /// Returns the kith key when it made one (so a failed create can take it back).
-    pub(super) fn volume_ensure(&self, docker: &str) -> Result<Option<String>, Reply> {
-        if self.volume_at(docker)?.is_some() {
+    fn volume_ensure(&self, docker: &str, config: &Value) -> Result<Option<String>, Reply> {
+        if let Some(existing) = self.volume_at(docker)? {
+            if existing["spec"]["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with('/'))
+            {
+                return Err(message(
+                    409,
+                    format!(
+                        "volume {docker} needs a relative path in the docker namespace. Choose a new name or correct the Volume in kith."
+                    ),
+                ));
+            }
             return Ok(None);
         }
         self.volume_free(docker)?;
@@ -76,8 +119,15 @@ impl Containers {
                 "kith: a volume lives on one node: start kith docker serve with --node NAME",
             ));
         };
-        let spec = json!({"path": format!("/var/lib/kith/docker/{kith}"), "node": node});
-        let doc = resource("Volume", &kith, json!({LABEL: docker}), annotations(&[]), spec);
+        // Each volume has its own directory. Only kith-system takes absolute paths.
+        let spec = json!({"path": "data", "node": node});
+        let doc = resource(
+            "Volume",
+            &kith,
+            labels_of(config, LABEL, docker),
+            annotations(&[]),
+            spec,
+        );
         self.put(doc).map_err(|e| message(400, e))?;
         Ok(Some(key("Volume", &kith)))
     }
@@ -117,7 +167,7 @@ impl Containers {
                 "rw" => false,
                 _ => return Err(message(400, format!("kith: bind mode {mode} is not ro or rw"))),
             };
-            if let Some(at) = self.volume_ensure(source)? {
+            if let Some(at) = self.volume_ensure(source, &Value::Null)? {
                 made.push(at);
             }
             let mut mount = json!({"volume": kith_name(source), "path": path});
@@ -130,11 +180,14 @@ impl Containers {
     }
 
     /// `GET /volumes/json`: the volumes `docker volume` made.
-    fn volume_list(&self) -> Out {
+    fn volume_list(&self, query: &str) -> Out {
+        let filter = Labels::parse(query)?;
         let mut volumes = Vec::new();
         for doc in self.store.list("Volume", NAMESPACE).map_err(store_failed)? {
-            if let Some(name) = docker_name_of(&doc) {
-                volumes.push(volume_json(name, name_of(&doc)));
+            if let Some(name) = docker_name_of(&doc)
+                && filter.matches(&doc["metadata"]["labels"])
+            {
+                volumes.push(volume_json(name, &doc));
             }
         }
         Ok(json_reply(
@@ -171,17 +224,17 @@ impl Containers {
             None => generated_name(),
         };
         let _held = self.lock()?;
-        let made = self.volume_ensure(&docker)?;
-        if made.is_none() && self.volume_at(&docker)?.is_none() {
-            return Err(message(500, "kith: the volume was not made"));
-        }
-        Ok(json_reply(201, volume_json(&docker, &kith_name(&docker)).to_string()))
+        self.volume_ensure(&docker, &config)?;
+        let doc = self
+            .volume_at(&docker)?
+            .ok_or_else(|| message(500, "kith: the volume was not made"))?;
+        Ok(json_reply(201, volume_json(&docker, &doc).to_string()))
     }
 
     /// `GET /volumes/{name}`.
     fn volume_inspect(&self, docker: &str) -> Out {
         match self.volume_at(docker)? {
-            Some(_) => Ok(json_reply(200, volume_json(docker, &kith_name(docker)).to_string())),
+            Some(doc) => Ok(json_reply(200, volume_json(docker, &doc).to_string())),
             None => Err(message(404, format!("get {docker}: no such volume"))),
         }
     }

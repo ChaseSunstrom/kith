@@ -126,7 +126,7 @@ is still there when it starts again.
 kith import compose docker-compose.yml --node n1 -n media > stack.yaml   # review it, then: kith apply -f stack.yaml
 ```
 
-This is a translation, once; kith does not run compose. Each service becomes a Workload
+This command translates the file once. Each service becomes a Workload
 (a pod of its own, as in compose), its `ports` a Service of the compose name, and each host
 directory or named volume a Volume on the node `--node` names. Exit status 1 means something
 is in the report on stderr: the resources are still printed.
@@ -135,6 +135,14 @@ kith refuses by path and name what it cannot carry: `cap_add` (kith only drops c
 `sysctls`, `devices` (a DeviceClaim hands hardware in), `privileged`, `env_file` (write the
 variables under `environment`), `build`, `security_opt` and `tmpfs`; the guide lists the rest.
 The whole table is [From a docker-compose file](docs/guide/kubernetes.md#from-a-docker-compose-file).
+
+To use the Docker CLI directly, start `kith docker serve --node n1` with the
+Docker-enabled build and set `DOCKER_HOST` to the socket it prints. You can
+run `docker compose up -d --no-build`, `ps`, `stop` and `down` for image-based
+projects. The bridge supports named volumes and service aliases. Named networks
+provide DNS grouping without network isolation. Local builds, host-path binds
+and host networking are refused. See [the Docker command against kith](docs/guide/kubernetes.md#the-docker-command-against-kith)
+for the supported options and limits.
 
 ## A name only your LAN knows
 

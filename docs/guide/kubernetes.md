@@ -121,8 +121,7 @@ Expand YAML anchors and aliases first, for example with `yq 'explode(.)' input.y
 ### From a docker-compose file
 
 `kith import compose docker-compose.yml --node n1 -n media` prints the stack as kith resources,
-the same way: review, then `kith apply -f` it. It is a translation, once; kith does not run
-compose. kith's YAML has no anchors, merge keys or variables: `docker compose config` writes them
+the same way: review, then `kith apply -f` it. This is a one-time translation. For live Compose commands, see the Docker socket below. kith's YAML has no anchors, merge keys or variables: `docker compose config` writes them
 out, and a value that still holds a `$` is refused by name.
 
 | compose | kith |
@@ -216,7 +215,7 @@ The Docker Engine API in front of kith, begun: `kith docker serve [--listen PATH
 (`docker.sock` beside kithd's, mode 0600 from its first moment; a socket a dead run left is
 replaced, one in use is refused) and the `docker` command talks to it with
 `DOCKER_HOST=unix://PATH`. It is in the `kith-remote` build (cargo feature `docker`), not in the
-default `kith` or in kithd: nothing in the daemon changed. Against a kithd with `signing: required`
+default `kith`. kithd provides DNS for containers on named networks. Against a kithd with `signing: required`
 it asks for the admin's passphrase once, before it serves (at a terminal, or one line on stdin),
 and refuses to start without it; it never asks in the middle of a call.
 
@@ -238,21 +237,54 @@ Today it answers `docker version`, `docker info` and these container calls, each
 - `docker pull IMAGE[:TAG]` and `docker images`: kithd pulls an image on the node a container starts
   on, so nothing is downloaded here: the pull answers a status line that says so. `docker images`
   lists the images the containers' Workloads and Jobs name, and `docker rmi` is refused (400): an
-  image goes with the containers that use it.
+  image goes with the containers that use it. To support Compose, the bridge
+  remembers up to 256 recent pull references for image inspection until the
+  bridge exits or a container using that image is removed. A successful
+  inspection does not mean a node has downloaded the image.
 - `docker volume create|ls|inspect|rm NAME`. A named volume is a kith Volume in the
   `docker` namespace. Start `kith docker serve --node NAME` to choose where new volumes
-  live. Use a valid kith node name without spaces. Creating a volume needs a node.
+  live. To run a mounted container, use a cluster node. Each new volume uses
+  `data` under its own directory there. Docker shows an empty `Mountpoint`
+  because the client has no local path. If an older volume has an absolute
+  path, use a new name or correct the Volume in kith. The bridge leaves the
+  old record intact.
   Only the `local` driver without options is supported. `docker volume rm` returns 409
   while a container, an init container or a CronJob mounts the volume. A volume outlives
   its containers. A `_` in a Docker name becomes `--` in the kith name. A label keeps
   the original name.
-- `docker network create|ls|inspect|rm NAME`: a record over kith's one network, which isolates
-  nothing: `--internal` is refused. Every container is on `bridge`; a created network is a record
-  a container does not yet join (`--network NAME` is 501). `bridge` cannot be removed (403).
+- `docker network create|ls|inspect|rm NAME`, `docker run --network NAME`, and
+  `docker network connect|disconnect NAME CONTAINER`. Names group containers for DNS.
+  **All networks share the same transport.** A named network provides no traffic
+  isolation. Kith refuses `--internal` and static endpoint addresses. A network in
+  use returns 409 on removal. The built-in `bridge` stays in place.
 - `docker run -v NAME:PATH[:ro] -p HOST:PORT`: the named volume is mounted at PATH, and each
   published port is a port of a Service named as the container that selects it, so
   `kith get service NAME -n docker` shows it. Publishing on one address (not every address), a port
   without a host port, and other protocols than tcp and udp are 501.
+
+With the socket selected in `DOCKER_HOST`, try an image-based Compose project
+with a named volume. Use `--node NAME` on the bridge for volume creation.
+
+```sh
+export COMPOSE_PROJECT_NAME=garden
+docker compose up -d --no-build
+docker compose ps -a
+docker compose stop
+docker compose down
+```
+
+The bridge keeps Compose labels and filters lists by label. Repeating `up` with
+the same settings reuses the container. To change its settings, run `down`
+before `up`. In-place replacement and local image builds are unsupported.
+Use `down --volumes` to remove the project's volume records as well.
+
+Containers on a named network use a pod network on a node running kithd as root.
+Stop an existing container before connecting it to its first named network.
+A pod can look up ready peers by service name or network alias. For example,
+`web` resolves through `web.docker.svc.cluster.local`. The answer depends on
+the networks the caller and peer share. Local peers can have IPv4 and mesh
+IPv6 addresses. Peers on another reachable node use mesh IPv6. The file
+store alone can exercise the Docker API without running pods or serving DNS.
 
 With `--store FILE`, Docker writes hold `FILE.docker.lock` across the whole operation.
 A second bridge writing the same file gets 409 and can retry. Reads remain available.
@@ -279,7 +311,7 @@ IPC, UTS, user or cgroup namespaces, `networkMode` host or `container:`); a host
 (`-v /host:/path`); an anonymous volume (`-v /data`); `-P`; `docker rmi`; and a name another resource
 in the store already has (a 409).
 
-Answered 501 with a JSON `message`, never left waiting: `ps` with filters; ulimits;
+Answered 501 with a JSON `message`, never left waiting: `ps` with filters other than labels; ulimits;
 `--rm`; memory, CPU and PID limits; DNS, extra hosts and links; a hostname, a health check and a stop
 signal; exposed ports that no `-p` publishes; `--tmpfs`, `--volumes-from`, a read-only root and
 `--runtime`; other network modes; `docker build`; and any other call not listed above.

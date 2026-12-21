@@ -315,11 +315,18 @@ pub struct View {
     pub records: Records,
 }
 
+/// Addresses that depend on the caller's local identity. Only an exact
+/// match takes precedence over the regular split-horizon view.
+pub trait LocalNames: std::fmt::Debug + Send + Sync {
+    fn addresses(&self, client: IpAddr, name: &str) -> Vec<IpAddr>;
+}
+
 /// Everything the server answers from. Cheap to rebuild: swap a new one in through the watch channel.
 #[derive(Debug, Clone, Default)]
 pub struct Zones {
     /// For clients no view claims.
     pub records: Records,
+    pub local: Option<std::sync::Arc<dyn LocalNames>>,
     /// The view with the longest prefix holding the client replaces `records` for it; of equal
     /// prefixes, the first listed.
     pub views: Vec<View>,
@@ -339,6 +346,32 @@ impl Zones {
     }
 
     pub fn lookup(&self, client: IpAddr, qname: &str, qtype: u16) -> Option<Found> {
+        if let Some(local) = &self.local {
+            let name = key(qname);
+            let addresses = local.addresses(client, &name);
+            if !addresses.is_empty() {
+                let answers = addresses
+                    .into_iter()
+                    .filter_map(|ip| {
+                        let data = match ip {
+                            IpAddr::V4(ip) => Rdata::A(ip),
+                            IpAddr::V6(ip) => Rdata::Aaaa(ip),
+                        };
+                        (data.rtype() == qtype).then(|| Record {
+                            name: name.clone(),
+                            ttl: 0,
+                            data,
+                        })
+                    })
+                    .take(MAX_RRSET)
+                    .collect();
+                return Some(Found {
+                    rcode: 0,
+                    answers,
+                    authority: Vec::new(),
+                });
+            }
+        }
         let prefix = |v: &View| v.nets.iter().filter(|n| n.contains(client)).map(|n| n.bits).max();
         // min_by_key keeps the first of equals; Reverse makes the longest prefix the smallest.
         let view = self

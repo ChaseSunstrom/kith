@@ -213,8 +213,16 @@ pub fn exec(
 
 /// The exec request for `argv` in `pod`: on a terminal with `tty`, else on pipes with the error
 /// output apart.
-fn exec_path(namespace: &str, pod: &str, container: Option<&str>, tty: bool, root: bool, argv: &[String]) -> String {
-    let mut query = vec![format!("tty={tty}"), "stdin=true".into(), "stdout=true".into()];
+fn exec_path(
+    namespace: &str,
+    pod: &str,
+    container: Option<&str>,
+    tty: bool,
+    stdin: bool,
+    root: bool,
+    argv: &[String],
+) -> String {
+    let mut query = vec![format!("tty={tty}"), format!("stdin={stdin}"), "stdout=true".into()];
     if !tty {
         query.push("stderr=true".into());
     }
@@ -241,7 +249,7 @@ fn run(
     } else {
         argv
     };
-    let path = exec_path(namespace, pod, container, tty, root, &argv);
+    let path = exec_path(namespace, pod, container, tty, true, root, &argv);
     let mut wire = connect(kithd)?;
     let mut buf = upgrade(&mut wire, &path)?;
     // A shell is idle as long as its user is: there is no timeout on it (the terminal's hangup ends it).
@@ -366,17 +374,8 @@ pub fn session(
     stdin: bool,
 ) -> Result<kith_docker::Session, String> {
     use kith_docker::{Event, Input};
-    let mut query = vec![format!("tty={tty}"), format!("stdin={stdin}"), "stdout=true".into()];
-    if !tty {
-        query.push("stderr=true".into());
-    }
-    query.extend(command.iter().map(|word| format!("command={}", escape(word))));
-    let path = format!(
-        "/api/v1/namespaces/{}/pods/{}/exec?{}",
-        kith_docker::NAMESPACE,
-        escape(pod),
-        query.join("&")
-    );
+    // A Docker Job or Workload is native. Use the same authorized endpoint as kith exec.
+    let path = exec_path(kith_docker::NAMESPACE, pod, None, tty, stdin, false, command);
     let mut wire = connect(kithd)?;
     let mut buf = upgrade(&mut wire, &path)?;
     // (An exec is idle as long as its command is quiet: the client hanging up ends it.)
@@ -493,11 +492,11 @@ mod tests {
             .map(String::from)
             .into();
         assert_eq!(
-            exec_path("ci", "sampo-worker-2", Some("py"), false, false, &argv),
+            exec_path("ci", "sampo-worker-2", Some("py"), false, true, false, &argv),
             "/v1/exec/ci/sampo-worker-2?tty=false&stdin=true&stdout=true&stderr=true\
              &container=py&command=rsync&command=--server&command=-e.iLs&command=.&command=/work/a%20b"
         );
-        let shell = exec_path("default", "dev-0", None, true, true, &["sh".into()]);
+        let shell = exec_path("default", "dev-0", None, true, true, true, &["sh".into()]);
         assert_eq!(
             shell,
             "/v1/exec/default/dev-0?tty=true&stdin=true&stdout=true&root=true&command=sh"

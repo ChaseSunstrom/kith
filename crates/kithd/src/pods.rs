@@ -85,6 +85,7 @@ const SPARE_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Default)]
 pub struct Pods {
+    pub(crate) docker_clients: DockerClients,
     made: BTreeMap<String, Pod>,
     told: BTreeMap<String, Told>,
     spares: BTreeMap<String, Spare>,
@@ -258,6 +259,7 @@ impl Pods {
                 }
                 return Err(failed(e));
             }
+            self.docker_clients.update(number, owner, true);
             self.moved.notify_one();
         }
         let pod = &self.made[id];
@@ -336,6 +338,7 @@ impl Pods {
         self.made.retain(|id, pod| {
             let kept = wanted(id);
             if !kept {
+                self.docker_clients.update(pod.number, &pod.owner, false);
                 forget(&pod.dir);
                 let _ = std::fs::remove_file(Path::new(RECORDS).join(id));
                 // (What of it lingers still goes nowhere: `release` leaves that rule.)
@@ -399,6 +402,7 @@ impl Pods {
         };
         self.made.insert(id.into(), pod);
         self.serve().map_err(|e| failed(&e))?;
+        self.docker_clients.update(number, owner, true);
         if first {
             self.up.notify_one();
         }
@@ -721,6 +725,30 @@ pub fn serve_again(shared: &Shared) {
     let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
     if !pods.made.is_empty() {
         pods.remake();
+    }
+}
+
+/// DNS sees assignments and releases immediately, even before the next
+/// status reaches the store. No lock on the whole pod table during a query.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DockerClients(Arc<std::sync::RwLock<BTreeMap<Ipv4Addr, String>>>);
+
+impl DockerClients {
+    pub(crate) fn update(&self, number: u16, owner: &str, present: bool) {
+        if !owner.starts_with("Job/docker/") && !owner.starts_with("Workload/docker/") {
+            return;
+        }
+        let ip = range().address(number);
+        let mut clients = self.0.write().expect("updating pod addresses");
+        if present {
+            clients.insert(ip, owner.to_owned());
+        } else {
+            clients.remove(&ip);
+        }
+    }
+
+    pub(crate) fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<Ipv4Addr, String>> {
+        self.0.read().expect("reading pod addresses")
     }
 }
 

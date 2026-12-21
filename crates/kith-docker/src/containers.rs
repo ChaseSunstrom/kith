@@ -77,6 +77,8 @@ pub struct Containers {
     /// One change at a time (create, start, stop, remove): a name is checked and then taken.
     lock: Mutex<()>,
     execs: Mutex<HashMap<String, Exec>>,
+    /// Recent deferred pulls by reference ID. The image list still describes only containers.
+    pulls: Mutex<std::collections::VecDeque<String>>,
     made: AtomicU64,
 }
 
@@ -86,6 +88,7 @@ impl Containers {
             store,
             lock: Mutex::new(()),
             execs: Mutex::new(HashMap::new()),
+            pulls: Mutex::default(),
             made: AtomicU64::new(0),
         }
     }
@@ -101,8 +104,8 @@ impl Containers {
         gone: &mut dyn FnMut() -> bool,
     ) -> Option<Reply> {
         let kin = images::route(self, method, path, query)
-            .or_else(|| volumes::route(self, method, path, body))
-            .or_else(|| networks::route(self, method, path, body));
+            .or_else(|| volumes::route(self, method, path, query, body))
+            .or_else(|| networks::route(self, method, path, query, body));
         if let Some(answer) = kin {
             return Some(answer.unwrap_or_else(|failed| failed));
         }
@@ -293,25 +296,34 @@ impl Containers {
             ));
         }
         let mut container = container_of(config, name)?;
-        let mounts = self.bind_mounts(&config["HostConfig"]["Binds"], made)?;
-        if !mounts.is_empty() {
-            container["volumeMounts"] = Value::Array(mounts);
-        }
         let mut own = vec![
             (ANN_STATE, "created".to_string()),
             (ANN_RESTART, restart.to_string()),
             (ANN_RETRIES, retries.to_string()),
             (ANN_CREATED, now().to_string()),
         ];
+        let named_network = self.join_networks(config, &mut own)?;
+        let mounts = self.bind_mounts(&config["HostConfig"]["Binds"], made)?;
+        if !mounts.is_empty() {
+            container["volumeMounts"] = Value::Array(mounts);
+            // The spelling of the Docker volume name cannot be recovered from the kith key.
+            own.push((ANN_BINDS, config["HostConfig"]["Binds"].to_string()));
+        }
         if config["Tty"].as_bool() == Some(true) {
             own.push((ANN_TTY, "1".to_string()));
+        }
+        let mut labels = labels_of(config, LABEL, name);
+        images::label_reference(config, &mut labels);
+        let mut template = template(container, "always");
+        if named_network {
+            template["pod"] = json!(true);
         }
         let doc = resource(
             "Workload",
             name,
-            labels_of(config, name),
+            labels,
             annotations(&own),
-            json!({"replicas": 0, "template": template(container, "always")}),
+            json!({"replicas": 0, "template": template}),
         );
         made.push(key("Workload", name));
         self.put(doc).map_err(|e| message(400, e))?;
@@ -324,14 +336,12 @@ impl Containers {
 
     /// `GET /containers/json`: the running ones, or all with `all=1`.
     fn list(&self, query: &str) -> Out {
-        if param(query, "filters").is_some_and(|f| !f.is_empty()) {
-            return Err(message(501, "kith: container filters are not answered yet"));
-        }
+        let filter = Labels::parse(query)?;
         let all = flag(query, "all");
         let items: Vec<Value> = self
             .records()?
             .iter()
-            .filter(|doc| all || state(doc).running)
+            .filter(|doc| filter.matches(&doc["metadata"]["labels"]) && (all || state(doc).running))
             .map(list_item)
             .collect();
         Ok(json_reply(200, Value::Array(items).to_string()))
@@ -421,6 +431,9 @@ impl Containers {
             if self.get(&at)?.is_some_and(|doc| ours(&doc).is_some()) {
                 self.store.delete(&at).map_err(store_failed)?;
             }
+        }
+        if let Some(image) = doc["spec"]["template"]["containers"][0]["image"].as_str() {
+            self.forget_pull(image);
         }
         Ok(empty(204))
     }
@@ -542,6 +555,7 @@ const ANN_RETRIES: &str = "kith.dev/docker-retries";
 /// How many times it was started (a `wait` for the next exit counts from the number it found), and
 /// whether it was made with a terminal (`1`): what its streams look like to `docker logs`.
 const ANN_STARTS: &str = "kith.dev/docker-starts";
+const ANN_BINDS: &str = "kith.dev/docker-binds";
 const ANN_TTY: &str = "kith.dev/docker-tty";
 /// How often `wait` looks again.
 const WAIT_POLL: Duration = Duration::from_millis(200);
@@ -604,15 +618,60 @@ fn template(container: Value, restart_policy: &str) -> Value {
     json!({"containers": [container], "restartPolicy": restart_policy})
 }
 
-/// The label of a container as made: the create body's labels, and its own name.
-fn labels_of(config: &Value, name: &str) -> Value {
+/// Docker sends either a list or the older object whose keys are checked labels.
+/// Keep only the requested labels and decode the query once per list call.
+#[derive(Default)]
+struct Labels(Vec<String>);
+
+impl Labels {
+    fn parse(query: &str) -> Result<Self, Reply> {
+        let Some(raw) = param(query, "filters").filter(|s| !s.is_empty()) else {
+            return Ok(Self::default());
+        };
+        let invalid = || message(400, "kith: expected Docker label filters");
+        let text = images::unescape(&raw.replace('+', " "));
+        let filters = serde_json::from_str::<Value>(&text).map_err(|_| invalid())?;
+        let mut labels = Vec::new();
+        for (key, values) in filters.as_object().ok_or_else(invalid)? {
+            if key != "label" {
+                return Err(message(501, format!("kith: unsupported filter {key}")));
+            }
+            match values {
+                Value::Array(list) => {
+                    for value in list {
+                        labels.push(value.as_str().ok_or_else(invalid)?.to_owned());
+                    }
+                }
+                Value::Object(map) => {
+                    for (label, on) in map {
+                        if on.as_bool().ok_or_else(invalid)? {
+                            labels.push(label.clone());
+                        }
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(Self(labels))
+    }
+
+    fn matches(&self, labels: &Value) -> bool {
+        self.0.iter().all(|test| match test.split_once('=') {
+            Some((key, value)) => labels[key].as_str() == Some(value),
+            None => labels.get(test).is_some(),
+        })
+    }
+}
+
+/// Keep the label which identifies the kith resource under the bridge's control.
+fn labels_of(config: &Value, label: &str, name: &str) -> Value {
     let mut labels: Map<String, Value> = config["Labels"]
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), json!(v))))
         .collect();
-    labels.insert(LABEL.to_string(), json!(name));
+    labels.insert(label.to_string(), json!(name));
     Value::Object(labels)
 }
 
@@ -777,9 +836,9 @@ fn list_item(doc: &Value) -> Value {
         "Labels": doc["metadata"]["labels"],
         "State": st.status,
         "Status": status,
-        "HostConfig": {"NetworkMode": "default"},
-        "NetworkSettings": {"Networks": {}},
-        "Mounts": [],
+        "HostConfig": {"NetworkMode": networks::mode(doc)},
+        "NetworkSettings": {"Networks": networks::settings(doc)},
+        "Mounts": volumes::mounts_json(doc),
     })
 }
 
@@ -847,12 +906,12 @@ fn inspect_json(doc: &Value) -> Value {
         "HostConfig": {
             "RestartPolicy": {"Name": annotation(doc, ANN_RESTART), "MaximumRetryCount": retries(doc)},
             "Privileged": false,
-            "NetworkMode": "default",
-            "Binds": null,
+            "NetworkMode": networks::mode(doc),
+            "Binds": volumes::binds(doc),
             "PortBindings": {},
         },
-        "Mounts": [],
-        "NetworkSettings": {"Networks": {}},
+        "Mounts": volumes::mounts_json(doc),
+        "NetworkSettings": {"Networks": networks::settings(doc)},
     })
 }
 
@@ -1058,12 +1117,6 @@ fn refuse_host(host: &Value) -> Result<(), Reply> {
         return Err(message(
             400,
             format!("kith: NetworkMode {network} is refused: it shares the node's network"),
-        ));
-    }
-    if !matches!(network, "" | "default" | "bridge") {
-        return Err(message(
-            501,
-            format!("kith: NetworkMode {network} is not supported yet: the default bridge is"),
         ));
     }
     if host.get("PublishAllPorts").is_some_and(|value| !value.is_boolean()) {
@@ -1844,7 +1897,7 @@ mod tests {
         let (_, reply) = call(&c, "GET", "/containers/web/json", "");
         assert_eq!(reply["Config"]["Tty"], true);
         let (status, _) = call(&c, "GET", "/containers/json?filters=%7B%7D", "");
-        assert_eq!(status, 501, "filters are not answered yet");
+        assert_eq!(status, 200, "an empty filter selects every running container");
     }
 
     /// What each exec was asked: the container, the command, and its stdin and tty flags.
@@ -2339,7 +2392,9 @@ mod tests {
         let (status, made) = call(&c, "POST", "/volumes/create", r#"{"Name":"my_data"}"#);
         assert_eq!(status, 201, "{made}");
         assert_eq!(made["Name"], json!("my_data"));
+        assert_eq!(made["Mountpoint"], "");
         let doc = mem.get("Volume/docker/my--data").unwrap().expect("the kith Volume");
+        assert_eq!(doc["spec"]["path"], "data");
         assert_eq!(doc["metadata"]["labels"][LABEL], json!("my_data"));
         assert_eq!(doc["spec"]["node"], json!("node-a"));
         assert_eq!(call(&c, "GET", "/volumes/my_data", "").0, 200);
@@ -2358,6 +2413,22 @@ mod tests {
         assert_eq!(call(&c, "DELETE", "/containers/web", "").0, 204);
         assert_eq!(call(&c, "DELETE", "/volumes/my_data", "").0, 204);
         assert!(mem.get("Volume/docker/my--data").unwrap().is_none());
+    }
+
+    #[test]
+    fn absolute_volume_paths_are_refused_without_mutating_the_volume() {
+        let (mem, c) = fixture();
+        assert_eq!(call(&c, "POST", "/volumes/create", r#"{"Name":"old"}"#).0, 201);
+        let key = "Volume/docker/old";
+        let mut old = mem.get(key).unwrap().unwrap();
+        old["spec"]["path"] = json!("/var/lib/kith/docker/old");
+        mem.apply(old.clone()).unwrap();
+        let run = r#"{"Image":"alpine","HostConfig":{"Binds":["old:/data"]}}"#;
+        let (status, said) = call(&c, "POST", "/containers/create?name=web", run);
+        assert_eq!(status, 409, "{said}");
+        assert!(said.to_string().contains("relative"));
+        assert_eq!(mem.get(key).unwrap(), Some(old));
+        assert!(mem.get("Workload/docker/web").unwrap().is_none());
     }
 
     /// A store with no node (kith docker serve without --node): the Volume names no node.
@@ -2446,6 +2517,74 @@ mod tests {
     }
 
     #[test]
+    fn compose_inspects_short_names_after_an_expanded_pull() {
+        let (_, c) = fixture();
+        let url = "/images/create?fromImage=docker.io%2Flibrary%2Falpine&tag=3.20";
+        assert_eq!(call(&c, "POST", url, "").0, 200);
+        assert_eq!(call(&c, "GET", "/images/alpine:3.20/json", "").0, 200);
+        assert_eq!(call(&c, "GET", "/images/registry.example/alpine:3.20/json", "").0, 404);
+    }
+
+    #[test]
+    fn compose_inspects_deferred_pulls_before_creating_the_first_container() {
+        let (_, c) = fixture();
+        let path = "/images/registry.example:5000/app:1/json";
+        assert_eq!(call(&c, "GET", path, "").0, 404);
+        assert_eq!(
+            call(
+                &c,
+                "POST",
+                "/images/create?fromImage=registry.example%3A5000%2Fapp&tag=1",
+                ""
+            )
+            .0,
+            200
+        );
+        let (status, pending) = call(&c, "GET", path, "");
+        assert_eq!(status, 200);
+        assert_eq!(pending["RepoTags"][0], "registry.example:5000/app:1");
+        assert_eq!(
+            call(&c, "GET", "/images/json", "").1,
+            json!([]),
+            "no download or container yet"
+        );
+        assert_eq!(call(&c, "GET", "/images/registry.example:5000/app:2/json", "").0, 404);
+        assert_eq!(
+            call(
+                &c,
+                "POST",
+                "/containers/create?name=web",
+                r#"{"Image":"registry.example:5000/app:1"}"#
+            )
+            .0,
+            201
+        );
+        assert_eq!(call(&c, "GET", path, "").1["Id"], pending["Id"]);
+        assert_eq!(call(&c, "DELETE", "/containers/web", "").0, 204);
+        assert_eq!(call(&c, "GET", path, "").0, 404);
+    }
+
+    #[test]
+    fn compose_pull_reports_the_decoded_image_reference() {
+        let (_, c) = fixture();
+        let (_, said) = call(
+            &c,
+            "POST",
+            "/images/create?fromImage=registry.example%3A5000%2Fapp&tag=1.0",
+            "",
+        );
+        assert!(
+            said["status"]
+                .as_str()
+                .unwrap()
+                .starts_with("registry.example:5000/app:1.0:"),
+            "{said}"
+        );
+        // A progress line is printed on a terminal.
+        assert_eq!(call(&c, "POST", "/images/create?fromImage=web%1B&tag=1.0", "").0, 400);
+    }
+
+    #[test]
     fn a_pull_from_a_registry_with_a_port_keeps_its_tag() {
         let (_, c) = fixture();
         let (status, said) = call(&c, "POST", "/images/create?fromImage=localhost:5000/foo&tag=1.0", "");
@@ -2473,6 +2612,95 @@ mod tests {
     }
 
     #[test]
+    fn compose_connect_does_not_change_a_live_containers_network_namespace() {
+        let (_, c) = fixture();
+        assert_eq!(call(&c, "POST", "/networks/create", r#"{"Name":"front"}"#).0, 201);
+        assert_eq!(call(&c, "POST", "/containers/create?name=app", WEB).0, 201);
+        assert_eq!(call(&c, "POST", "/containers/app/start", "").0, 204);
+        let connect = || call(&c, "POST", "/networks/front/connect", r#"{"Container":"app"}"#).0;
+        assert_eq!(connect(), 409, "must stop first to change to pod networking");
+        assert_eq!(call(&c, "POST", "/containers/app/stop", "").0, 204);
+        assert_eq!(connect(), 200);
+        assert_eq!(c.find("app").unwrap()["spec"]["template"]["pod"], true);
+    }
+
+    #[test]
+    fn compose_endpoints_follow_the_container_across_job_and_workload_changes() {
+        let (_, c) = fixture();
+        let create = |name| call(&c, "POST", "/networks/create", &json!({"Name":name}).to_string()).1;
+        let front = create("garden_default");
+        let back = create("garden_db");
+        let body = json!({
+            "Image":"alpine", "HostConfig":{"NetworkMode":"garden_default"},
+            "NetworkingConfig":{"EndpointsConfig":{"garden_default":{
+                "NetworkID":front["Id"], "Aliases":["garden-web-1","web"]
+            }}}
+        });
+        let (code, created) = call(&c, "POST", "/containers/create?name=garden-web-1", &body.to_string());
+        assert_eq!(code, 201, "{created}");
+        let id = created["Id"].as_str().unwrap();
+        assert_eq!(
+            c.find(id).unwrap()["spec"]["template"]["pod"],
+            true,
+            "a separate pod is needed for DNS"
+        );
+        let network = format!("/networks/{}", back["Id"].as_str().unwrap());
+        let args = json!({"Container":id,"EndpointConfig":{"Aliases":["reader"]}}).to_string();
+        let join = format!("{network}/connect");
+        assert_eq!(call(&c, "POST", &join, &args).0, 200);
+        assert_eq!(call(&c, "POST", &join, &args).0, 409);
+        for action in ["start", "stop"] {
+            assert_eq!(call(&c, "POST", &format!("/containers/{id}/{action}"), "").0, 204);
+            let (_, info) = call(&c, "GET", &format!("/containers/{id}/json"), "");
+            let endpoints = &info["NetworkSettings"]["Networks"];
+            assert_eq!(info["HostConfig"]["NetworkMode"], "garden_default");
+            assert_eq!(endpoints["garden_default"]["Aliases"], json!(["garden-web-1", "web"]));
+            assert_eq!(endpoints["garden_db"]["NetworkID"], back["Id"]);
+            assert_eq!(endpoints["garden_db"]["Aliases"], json!(["reader"]));
+            assert_eq!(
+                call(&c, "GET", &network, "").1["Containers"][id]["Name"],
+                "garden-web-1"
+            );
+            let (_, list) = call(&c, "GET", "/containers/json?all=1", "");
+            assert_eq!(&list[0]["NetworkSettings"]["Networks"], endpoints);
+            assert_eq!(call(&c, "DELETE", &network, "").0, 409);
+        }
+        assert_eq!(call(&c, "POST", "/networks/garden_db/disconnect", &args).0, 200);
+        assert_eq!(call(&c, "DELETE", &network, "").0, 204);
+        assert_eq!(call(&c, "DELETE", "/containers/garden-web-1", "").0, 204);
+        assert_eq!(call(&c, "DELETE", "/networks/garden_default", "").0, 204);
+    }
+
+    #[test]
+    fn compose_checks_network_names_ids_aliases_and_unsupported_endpoint_options_before_writing() {
+        let (_, c) = fixture();
+        assert_eq!(
+            call(&c, "POST", "/networks/create", r#"{"Name":"garden_default"}"#).0,
+            201
+        );
+        for (endpoint, expected) in [
+            (json!({"Aliases":[false]}), 400),
+            (json!({"NetworkID":"wrong"}), 400),
+            (json!({"Aliases":["bad name"]}), 400),
+            (json!({"IPAMConfig":{"IPv4Address":"fixed"}}), 501),
+            (json!({"Links":["db:backend"]}), 501),
+        ] {
+            let config = json!({"Image":"alpine","NetworkingConfig":{"EndpointsConfig":{"garden_default":endpoint}}});
+            assert_eq!(
+                call(&c, "POST", "/containers/create?name=app", &config.to_string()).0,
+                expected,
+                "{endpoint}"
+            );
+        }
+        let config = json!({"Image":"alpine","HostConfig":{"NetworkMode":"absent"}});
+        assert_eq!(
+            call(&c, "POST", "/containers/create?name=app", &config.to_string()).0,
+            404
+        );
+        assert_eq!(call(&c, "GET", "/containers/app/json", "").0, 404);
+    }
+
+    #[test]
     fn networks_are_records_over_the_one_network() {
         let (_, c) = fixture();
         let (_, listed) = call(&c, "GET", "/networks", "");
@@ -2485,6 +2713,50 @@ mod tests {
         assert_eq!(call(&c, "DELETE", "/networks/front", "").0, 204);
         assert_eq!(call(&c, "GET", "/networks/front", "").0, 404);
         assert_eq!(call(&c, "DELETE", "/networks/bridge", "").0, 403);
+    }
+
+    #[test]
+    fn compose_filters_every_list_by_the_saved_labels() {
+        let (_, c) = fixture();
+        for project in ["one", "two"] {
+            let labels = json!({"com.docker.compose.project":project, "note":"a+b & c=d"});
+            let config = json!({"Name": project, "Labels": labels});
+            assert_eq!(call(&c, "POST", "/networks/create", &config.to_string()).0, 201);
+            assert_eq!(call(&c, "POST", "/volumes/create", &config.to_string()).0, 201);
+            let path = format!("/containers/create?name={project}");
+            let body = json!({"Image":"alpine", "Labels":labels});
+            assert_eq!(call(&c, "POST", &path, &body.to_string()).0, 201);
+        }
+        for endpoint in ["/networks", "/volumes", "/containers/json"] {
+            for filters in [
+                r#"%7B%22label%22%3A%5B%22com.docker.compose.project%3Done%22%2C%22note%3Da%2Bb+%26+c%3Dd%22%5D%7D"#,
+                r#"{"label":{"com.docker.compose.project=one":true,"note":true}}"#,
+            ] {
+                let path = format!("{endpoint}?all=1&filters={filters}");
+                let (code, result) = call(&c, "GET", &path, "");
+                assert_eq!(code, 200, "{path}: {result}");
+                let items = result.get("Volumes").unwrap_or(&result).as_array().unwrap();
+                assert_eq!(items.len(), 1, "{path}: {items:?}");
+                assert_eq!(items[0]["Labels"]["com.docker.compose.project"], "one");
+            }
+            let path = format!(r#"{endpoint}?filters={{"label":["note","missing"]}}"#);
+            let (_, result) = call(&c, "GET", &path, "");
+            assert_eq!(result.get("Volumes").unwrap_or(&result), &json!([]));
+            for (filters, expected) in [
+                ("bad", 400),
+                ("[]", 400),
+                (r#"{"label":[1]}"#, 400),
+                (r#"{"other":["x"]}"#, 501),
+            ] {
+                let path = format!("{endpoint}?filters={filters}");
+                assert_eq!(call(&c, "GET", &path, "").0, expected, "{path}");
+            }
+        }
+        for path in ["/networks/one", "/volumes/one", "/containers/one/json"] {
+            let (_, inspect) = call(&c, "GET", path, "");
+            let labels = &inspect.get("Config").unwrap_or(&inspect)["Labels"];
+            assert_eq!(labels["com.docker.compose.project"], "one", "{path}: {inspect}");
+        }
     }
 
     #[test]

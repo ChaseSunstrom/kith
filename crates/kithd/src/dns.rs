@@ -91,8 +91,147 @@ fn records_of(record: &DnsRecordSpec, domain: &str, ttl: u32) -> Result<Vec<Reco
     record.values.iter().map(one).collect()
 }
 
+const NETWORKS: &str = "kith.dev/docker-networks";
+
+fn docker_member(r: &Resource) -> bool {
+    r.metadata.namespace.as_deref() == Some("docker")
+        && r.metadata.labels.get("kith.dev/docker") == Some(&r.metadata.name)
+        && r.metadata.annotations.contains_key(NETWORKS)
+}
+
+#[derive(Debug)]
+struct Endpoint {
+    owner: String,
+    local: Option<Ipv4Addr>,
+    mesh: Option<Ipv6Addr>,
+}
+
+/// Store one set of records per network. A client may belong to several.
+/// Pod assignments are live, independently of reports and zone rebuilds.
+#[derive(Debug)]
+struct Compose {
+    clients: crate::pods::DockerClients,
+    networks: BTreeMap<String, Vec<String>>,
+    names: BTreeMap<String, BTreeMap<String, Vec<Arc<Endpoint>>>>,
+}
+
+impl kith_dns::LocalNames for Compose {
+    fn addresses(&self, client: IpAddr, name: &str) -> Vec<IpAddr> {
+        let IpAddr::V4(ip) = client else { return Vec::new() };
+        let Some(records) = name
+            .strip_suffix(".docker.svc.cluster.local")
+            .and_then(|name| self.names.get(name))
+        else {
+            return Vec::new();
+        };
+        let clients = self.clients.read();
+        let Some(networks) = clients.get(&ip).and_then(|key| self.networks.get(key)) else {
+            return Vec::new();
+        };
+        let mut ips = BTreeSet::new();
+        for peer in networks.iter().filter_map(|network| records.get(network)).flatten() {
+            if let Some(local) = peer.local {
+                if clients.get(&local) != Some(&peer.owner) {
+                    continue;
+                }
+                ips.insert(IpAddr::V4(local));
+            }
+            if let Some(ip) = peer.mesh {
+                ips.insert(IpAddr::V6(ip));
+            }
+        }
+        ips.into_iter().collect()
+    }
+}
+
+/// The IPv4 range repeats on other nodes. Only use it on this node. Validate
+/// the mesh address against the reporting node before deriving a local number.
+fn endpoint(owner: &str, unit: &Value, mesh: Option<Ipv6Addr>, me: &str, down: &BTreeSet<&str>) -> Option<Endpoint> {
+    let node = unit["node"].as_str()?;
+    if unit["ready"] != true || down.contains(node) {
+        return None;
+    }
+    let range = crate::pods::range();
+    let (local, mesh) = match unit["address"].as_str()?.parse::<IpAddr>().ok()? {
+        IpAddr::V4(ip) if node == me => (Some(ip), None),
+        IpAddr::V4(_) => return None,
+        IpAddr::V6(ip) => {
+            let number = ip.segments()[7];
+            let net = kith_mesh::node_net(mesh?, node);
+            let expected = kith_mesh::pod::addresses(range, Some(net), number);
+            if expected.1 != Some(ip) || (node == me && !range.numbers().contains(&number)) {
+                return None;
+            }
+            ((node == me).then_some(expected.0), Some(ip))
+        }
+    };
+    Some(Endpoint {
+        owner: owner.into(),
+        local,
+        mesh,
+    })
+}
+
+fn compose_names(
+    store: &Store,
+    mesh: Option<Ipv6Addr>,
+    me: &str,
+    clients: crate::pods::DockerClients,
+) -> Option<Arc<dyn kith_dns::LocalNames>> {
+    let mut view = Compose {
+        clients,
+        networks: BTreeMap::new(),
+        names: BTreeMap::new(),
+    };
+    let mut down = None;
+    for kind in ["Workload", "Job"] {
+        for resource in store.list(Some(kind)).filter(|r| docker_member(r)) {
+            let raw = &resource.metadata.annotations[NETWORKS];
+            let Ok(groups) = serde_json::from_str::<BTreeMap<String, Vec<String>>>(raw) else {
+                continue;
+            };
+            if groups.is_empty() {
+                continue;
+            }
+            let key = resource.key();
+            let down = down.get_or_insert_with(|| crate::services::unreachable(store));
+            let peers = resource
+                .status
+                .as_ref()
+                .and_then(|status| status["containers"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|unit| endpoint(&key, unit, mesh, me, down).map(Arc::new))
+                .collect::<Vec<_>>();
+            view.networks.insert(key, groups.keys().cloned().collect());
+            for (network, mut aliases) in groups {
+                aliases.push(resource.metadata.name.clone());
+                aliases.sort_unstable();
+                aliases.dedup();
+                for alias in aliases {
+                    view.names
+                        .entry(alias.to_ascii_lowercase())
+                        .or_default()
+                        .entry(network.clone())
+                        .or_default()
+                        .extend_from_slice(&peers);
+                }
+            }
+        }
+    }
+    (!view.networks.is_empty()).then(|| Arc::new(view) as Arc<dyn kith_dns::LocalNames>)
+}
+
 /// The kinds the zones are made of (see [`zones_made_of`]).
-const ZONE_KINDS: [&str; 6] = ["Node", "Service", "Workload", "DNSZone", "DNSRecord", "Namespace"];
+const ZONE_KINDS: [&str; 7] = [
+    "Node",
+    "Service",
+    "Workload",
+    "Job",
+    "DNSZone",
+    "DNSRecord",
+    "Namespace",
+];
 
 #[cfg(test)]
 thread_local! {
@@ -104,13 +243,13 @@ thread_local! {
 /// that was last looked at: a store whose counts have not moved is not read at all.
 #[derive(Default)]
 pub(crate) struct Built {
-    counts: Option<[u64; 6]>,
+    counts: Option<[u64; ZONE_KINDS.len()]>,
     from: Option<Vec<(String, Value, Option<Value>)>>,
 }
 
 impl Built {
     /// Whether the zones now differ from the ones last built. The zone kinds are read only when
-    /// one of their counts moved, so a write to any other kind costs six counter reads.
+    /// one of their counts moved, so a write to any other kind costs seven counter reads.
     pub(crate) fn changed(&mut self, store: &Store) -> bool {
         let counts = ZONE_KINDS.map(|kind| store.changes(kind));
         if self.counts == Some(counts) {
@@ -134,11 +273,12 @@ fn zones_made_of(store: &Store) -> Vec<(String, Value, Option<Value>)> {
     ZONE_KINDS
         .into_iter()
         .flat_map(|kind| store.list(Some(kind)))
+        .filter(|r| r.kind != "Job" || docker_member(r))
         .map(|r| {
             let status = r.status.as_ref().map(|s| {
                 if r.kind == "Node" {
                     json!([s["address"], s["lan"], s["serves"], s["state"]])
-                } else if r.kind == "Workload" {
+                } else if matches!(r.kind.as_str(), "Workload" | "Job") {
                     let units = s["containers"].as_array().into_iter().flatten();
                     let units: Vec<Value> = units
                         .map(|unit| json!([unit["replica"], unit["node"], unit["ready"], unit["address"]]))
@@ -150,7 +290,12 @@ fn zones_made_of(store: &Store) -> Vec<(String, Value, Option<Value>)> {
                     s["address"].clone()
                 }
             });
-            (r.key(), r.spec.clone(), status)
+            let spec = if matches!(r.kind.as_str(), "Job" | "Workload") && docker_member(r) {
+                json!([r.spec, r.metadata.annotations[NETWORKS]])
+            } else {
+                r.spec.clone()
+            };
+            (r.key(), spec, status)
         })
         .collect()
 }
@@ -429,6 +574,7 @@ pub fn zones_serving(
             records,
             views,
             blocks: Vec::new(),
+            local: None,
         },
         status,
     )
@@ -687,6 +833,8 @@ pub async fn run(
     let feed = async {
         let mut generation = shared.generation.subscribe();
         // What the zones were last built from: most changes to the store are not about DNS.
+        let clients = (listen.ip().is_unspecified() || listen.ip() == crate::pods::range().gateway())
+            .then(|| shared.pods.lock().expect("reading pod clients").docker_clients.clone());
         let mut built = Built::default();
         loop {
             let reports = {
@@ -699,6 +847,9 @@ pub async fn run(
                         .as_ref()
                         .map(|cluster| crate::mesh::prefix(&cluster.me.ca));
                     let (mut built, reports) = zones_serving(&state.store, mesh, crate::pods::service_range());
+                    if let Some(clients) = &clients {
+                        built.local = compose_names(&state.store, mesh, shared.members.me(), clients.clone());
+                    }
                     built.blocks = lists_now.borrow().to_vec();
                     zones.send_replace(Arc::new(built));
                     let stale = |(key, report): &(String, Value)| {
@@ -1699,6 +1850,114 @@ spec: {}
             .collect();
         ips.sort();
         ips
+    }
+
+    fn compose_store() -> Store {
+        let mut store = Store::default();
+        for (kind, name, network) in [
+            ("Workload", "blue-api", "blue_default"),
+            ("Job", "blue-web", "blue_default"),
+            ("Job", "red-api", "red_default"),
+            ("Workload", "red-web", "red_default"),
+        ] {
+            let alias = name.split_once('-').unwrap().1;
+            let source = format!(
+                "apiVersion: kith.dev/v1\nkind: {kind}\nmetadata: {{ namespace: docker, name: {name} }}\nspec:\n  template:\n    containers: [{{ name: main, image: example.org/web }}]\n"
+            );
+            let mut doc = Resource::from_source(&source).unwrap().remove(0).unwrap();
+            doc.metadata.labels.insert("kith.dev/docker".into(), name.into());
+            doc.metadata.annotations.insert(
+                "kith.dev/docker-networks".into(),
+                json!({network:[alias,name]}).to_string(),
+            );
+            store.apply(doc).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn compose_dns_rebuilds_for_job_status_and_endpoint_changes_alone() {
+        let mut store = compose_store();
+        let mut built = Built::default();
+        assert!(built.changed(&store));
+        assert!(!built.changed(&store));
+        let job = "Job/docker/blue-web";
+        store
+            .set_status(job, Some(json!({"containers":[{"replica":0,"node":"a","ready":true}]})))
+            .unwrap();
+        assert!(built.changed(&store), "a job became ready");
+        for key in [job, "Workload/docker/red-web"] {
+            let mut doc = store.get(key).unwrap().clone();
+            doc.metadata.annotations.remove("kith.dev/docker-networks");
+            store.apply(doc).unwrap();
+            assert!(built.changed(&store), "endpoint disconnected from {key}");
+        }
+    }
+
+    #[test]
+    fn compose_members_see_only_their_own_ready_endpoints_even_after_address_reuse() {
+        let mut store = compose_store();
+        let range = crate::pods::range();
+        let prefix = kith_mesh::prefix(b"test");
+        let local = kith_mesh::node_net(prefix, "a");
+        let remote = kith_mesh::node_net(prefix, "b");
+        let blue = kith_mesh::pod::addresses(range, Some(local), 4).1.unwrap();
+        let red = kith_mesh::pod::addresses(range, Some(remote), 5).1.unwrap();
+        let report = |address: Ipv6Addr, node: &str, ready: bool| {
+            Some(json!({"containers":[{
+                "node":node,"address":address,"replica":0,"ready":ready
+            }]}))
+        };
+        store
+            .set_status("Job/docker/blue-web", report(blue, "a", true))
+            .unwrap();
+        store
+            .set_status("Workload/docker/red-web", report(red, "b", true))
+            .unwrap();
+        let clients = crate::pods::DockerClients::default();
+        let blue_client = range.address(2).to_string();
+        let red_client = range.address(3).to_string();
+        let other = range.address(6).to_string();
+        let web = "web.docker.svc.cluster.local";
+        let set = |number, name: &str| clients.update(number, name, true);
+        set(2, "Workload/docker/blue-api");
+        set(3, "Job/docker/red-api");
+        set(4, "Job/docker/blue-web");
+        let build = |store: &Store| {
+            let (mut zones, _) = zones_of(store, Some(prefix));
+            zones.local = compose_names(store, Some(prefix), "a", clients.clone());
+            zones
+        };
+        let zones = build(&store);
+        assert_eq!(ask(&zones, &blue_client, web).unwrap(), [range.address(4).to_string()]);
+        assert_eq!(answers6(&zones, &blue_client, web), [blue]);
+        assert_eq!(answers6(&zones, &red_client, web), [red]);
+        assert!(
+            ask(&zones, &red_client, web).unwrap().is_empty(),
+            "remote IPv4 isn't routable"
+        );
+        assert!(answers6(&zones, &other, web).is_empty());
+        assert!(answers6(&zones, &blue_client, "web.default.svc.cluster.local").is_empty());
+        set(2, "Job/docker/red-api");
+        assert_eq!(answers6(&zones, &blue_client, web), [red], "client address was reused");
+        set(2, "Workload/docker/blue-api");
+        clients.update(4, "Job/docker/blue-web", false);
+        assert!(
+            answers6(&zones, &blue_client, web).is_empty(),
+            "server address was released"
+        );
+        set(4, "Job/docker/blue-web");
+        store
+            .set_status("Job/docker/blue-web", report(blue, "a", false))
+            .unwrap();
+        assert!(answers6(&build(&store), &blue_client, web).is_empty());
+        let mut node = Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: b }\nspec: {}")
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        node.status = Some(json!({"state":"unreachable"}));
+        store.put(node);
+        assert!(answers6(&build(&store), &red_client, web).is_empty());
     }
 
     #[test]

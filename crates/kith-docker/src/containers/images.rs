@@ -1,5 +1,5 @@
 //! Docker's images as kith shows them (T-1269): the images the containers' Workloads and Jobs name,
-//! and nothing else. A pull is said honestly: kithd pulls an image on the node a container starts
+//! plus inspection of recent pull requests. kithd pulls an image on the node a container starts
 //! on, so nothing is downloaded here, and an image is removed only with the containers that use it.
 
 use super::*;
@@ -37,7 +37,7 @@ fn tagged(name: &str) -> String {
 }
 
 /// Percent-decoding of one path segment (Docker's clients escape the `/` of `library/alpine`).
-fn unescape(segment: &str) -> String {
+pub(super) fn unescape(segment: &str) -> String {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -57,11 +57,38 @@ fn unescape(segment: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// Compose expands a Docker Hub name on pull and inspects the short form.
+fn reference(tagged: &str) -> &str {
+    let name = tagged.strip_prefix("docker.io/").unwrap_or(tagged);
+    name.strip_prefix("library/")
+        .filter(|short| !short.contains('/'))
+        .unwrap_or(name)
+}
+
 fn image_id(tagged: &str) -> String {
-    format!("sha256:{}", sha256_hex(&[tagged.as_bytes()]))
+    format!("sha256:{}", sha256_hex(&[reference(tagged).as_bytes()]))
+}
+
+/// Compose compares this label to the next image inspection. Supply it
+/// even when the client skipped the pull and has no ID to send.
+pub(super) fn label_reference(config: &Value, labels: &mut Value) {
+    if labels["com.docker.compose.project"].is_string() && labels.get("com.docker.compose.image").is_none() {
+        labels["com.docker.compose.image"] = json!(image_id(&tagged(config["Image"].as_str().unwrap_or_default())));
+    }
 }
 
 impl Containers {
+    // A Compose client inspects an image just after pull, before a container
+    // can name it. Remember only a bounded number of fixed-size IDs.
+    fn pulls(&self) -> MutexGuard<'_, std::collections::VecDeque<String>> {
+        self.pulls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn forget_pull(&self, name: &str) {
+        let id = image_id(&tagged(name));
+        self.pulls().retain(|held| held != &id);
+    }
+
     /// The images the Workloads and Jobs name, tagged, each once.
     fn referenced_images(&self) -> Result<BTreeSet<String>, Reply> {
         let mut images = BTreeSet::new();
@@ -103,11 +130,17 @@ impl Containers {
     /// `GET /images/{name}/json`: an image the containers name, or 404.
     fn image_inspect(&self, name: &str) -> Out {
         let image = tagged(name);
-        if !self.referenced_images()?.contains(&image) {
+        let id = image_id(&image);
+        if !self.pulls().contains(&id)
+            && !self
+                .referenced_images()?
+                .iter()
+                .any(|entry| reference(entry) == reference(&image))
+        {
             return Err(message(404, format!("No such image: {name}")));
         }
         let doc = json!({
-            "Id": image_id(&image),
+            "Id": id,
             "RepoTags": [image],
             "RepoDigests": [],
             "Created": "",
@@ -121,18 +154,27 @@ impl Containers {
 
     /// `POST /images/create`: one progress line that says what kith does about the pull.
     fn image_pull(&self, query: &str) -> Out {
-        let from = param(query, "fromImage").unwrap_or("");
+        let from = unescape(param(query, "fromImage").unwrap_or(""));
         if from.is_empty() {
             return Err(message(400, "kith: fromImage is required"));
         }
-        let tag = param(query, "tag").unwrap_or("");
+        let tag = unescape(param(query, "tag").unwrap_or(""));
+        if from.contains(char::is_control) || tag.contains(char::is_control) {
+            return Err(message(400, "kith: invalid image reference"));
+        }
         // (A colon in a registry's port is no tag: only the last part of the name may carry one.)
-        let last = from.rsplit('/').next().unwrap_or(from);
+        let last = from.rsplit('/').next().unwrap_or(&from);
         let image = if tag.is_empty() || last.contains(':') || from.contains('@') {
-            tagged(from)
+            tagged(&from)
         } else {
             format!("{from}:{tag}")
         };
+        let id = image_id(&image);
+        let mut pulls = self.pulls();
+        pulls.retain(|held| held != &id);
+        pulls.push_front(id);
+        pulls.truncate(256);
+        drop(pulls);
         let line = json!({
             "status": format!("{image}: kith pulls the image on a node when a container starts; nothing is downloaded here"),
         });
