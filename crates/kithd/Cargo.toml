@@ -74,6 +74,7 @@ base64 = "0.22"
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }
 # A body read and sent a piece at a time (blobs.rs; a test's request too); in the tree already.
 futures-util = "0.3"
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 # A backup is a tar (in the tree through kith-runtime, which unpacks image layers with it).
 tar = { version = "0.4", default-features = false }
 # The blob store's names. `pure`: no C or assembly to build for musl.

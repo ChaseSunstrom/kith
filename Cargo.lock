@@ -1507,6 +1507,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
+ "rustix 1.1.6",
  "rustls",
  "rustls-webpki",
  "semver",

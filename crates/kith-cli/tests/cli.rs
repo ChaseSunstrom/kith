@@ -2046,3 +2046,37 @@ fn backup_now_reports_a_failed_try_and_times_out_without_a_second_request() {
         assert!(calls.len() <= 3, "busy poll");
     }
 }
+
+#[test]
+fn backup_restore_into_and_replace_are_explicit_on_the_wire() {
+    let sb = Sandbox::short("backup-replace");
+    let (socket, seen) = fake_kithd(&sb, |_, _, _| {
+        r#"{"restored":{"at":54},"volume":"spare","node":"local"}"#.into()
+    });
+    let (code, _, err) = kith_at(&socket.0, &["backup", "restore", "nightly"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = kith_at(
+        &socket.0,
+        &[
+            "backup",
+            "restore",
+            "nightly",
+            "-n",
+            "team",
+            "--at",
+            "54",
+            "--into",
+            "spare",
+            "--replace",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("spare"), "{out}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "POST /v1/backups/default/nightly/restore ",
+            "POST /v1/backups/team/nightly/restore-to/spare?at=54&replace=true "
+        ]
+    );
+}

@@ -41,7 +41,8 @@ pub fn passed_on(method: &str, path: &str) -> bool {
         | ["scan", _]
         | ["volumes", _, _, "files"]
         | ["lock", _, "passphrase" | "recovery" | "encrypt" | "fido2"]
-        | ["backups", _, _, "restore"] => true,
+        | ["backups", _, _, "restore"]
+        | ["backups", _, _, "restore-to", _] => true,
         ["apply"] => method == "POST",
         ["resources", ..] => method == "DELETE",
         ["rollback", ..] => method == "POST",

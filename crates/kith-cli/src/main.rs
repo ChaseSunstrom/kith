@@ -431,7 +431,7 @@ enum BackupCommand {
         #[arg(short, long, default_value = DEFAULT_NAMESPACE)]
         namespace: String,
     },
-    /// Unpack a backup of the Backup NAME into its volume, which must be empty
+    /// Unpack a backup into an empty volume, or replace its files with --replace
     Restore {
         name: String,
         #[arg(short, long, default_value = DEFAULT_NAMESPACE)]
@@ -439,6 +439,12 @@ enum BackupCommand {
         /// Which one: the `at` of one in the Backup's status [default: the last]
         #[arg(long, value_name = "SECONDS")]
         at: Option<u64>,
+        /// Use another Volume in the same namespace
+        #[arg(long, value_name = "VOLUME")]
+        into: Option<String>,
+        /// Replace the destination's current files after unpacking succeeds
+        #[arg(long)]
+        replace: bool,
     },
 }
 
@@ -1910,13 +1916,39 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         }
         Command::Backup {
-            command: BackupCommand::Restore { name, namespace, at },
+            command:
+                BackupCommand::Restore {
+                    name,
+                    namespace,
+                    at,
+                    into,
+                    replace,
+                },
         } => {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("a backup is restored by kithd: leave out --store");
             };
-            let at = at.map_or(String::new(), |at| format!("?at={at}"));
-            let path = format!("/v1/backups/{}/{}/restore{at}", escape(&namespace), escape(&name));
+            let mut path = format!(
+                "/v1/backups/{}/{}/restore",
+                encode_path(&namespace, false),
+                encode_path(&name, false)
+            );
+            let mut query = Vec::new();
+            if let Some(at) = at {
+                query.push(format!("at={at}"));
+            }
+            if let Some(volume) = into {
+                kith_api::check_name(&volume)?;
+                path.push_str("-to/");
+                path.push_str(&volume);
+            }
+            if replace {
+                query.push("replace=true".into());
+            }
+            if !query.is_empty() {
+                path.push('?');
+                path.push_str(&query.join("&"));
+            }
             let done: serde_json::Value = request(&kithd, "POST", &path, b"")?;
             println!(
                 "{name}: the backup made at {} is back in volume {} on node {}",

@@ -17,6 +17,7 @@ use crate::blobs::Incoming;
 use crate::volumes::Dir;
 use axum::Json;
 use axum::extract::{Extension, Path as UrlPath, Query, State};
+use futures_util::StreamExt;
 use kith_api::kinds::{BackupSpec, S3, SecretSpec, Verb, every};
 use kith_api::store::{Error, Store};
 use kith_store::Command;
@@ -51,27 +52,25 @@ struct Job {
 /// A new Backup starts with one copy. After a gap, make at most one
 /// catch-up copy. Bound the search even after a long shutdown.
 fn scheduled(text: &str, since: u64, now: u64) -> bool {
-    let Some(elapsed) = now.checked_sub(since) else {
+    if since / 60 >= now / 60 {
         return false;
-    };
+    }
     let Ok(schedule) = kith_api::cron::Schedule::parse(text) else {
         return false;
     };
-    elapsed > 8 * 86400
-        || (since / 60 + 1..=now / 60)
-            .rev()
-            .any(|minute| schedule.due(minute * 60))
+    let start = (since / 60 + 1).max((now / 60).saturating_sub(8 * 1440));
+    (start..=now / 60).rev().any(|minute| schedule.due(minute * 60))
 }
 
 /// The Backups of volumes on `me` that are due at `now`.
-fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
+fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
     let job = |backup: &kith_api::Resource| {
         let spec: BackupSpec = serde_json::from_value(backup.spec.clone()).ok()?;
-        let namespace = backup.metadata.namespace.clone().unwrap_or_else(|| "default".into());
-        let dir = crate::volumes::dir(store, &namespace, &spec.volume).filter(|dir| dir.node == me)?;
-        let status = backup.status.clone().unwrap_or_default();
-        let backups = status["backups"].as_array().cloned().unwrap_or_default();
-        let last = backups.last().and_then(|last| last["at"].as_u64());
+        let status = backup.status.as_ref().unwrap_or(&Value::Null);
+        let backups = status["backups"].as_array();
+        let last = backups
+            .and_then(|entries| entries.last())
+            .and_then(|last| last["at"].as_u64());
         let tried = status["tried"].as_u64();
         let since = tried.max(last);
         let requested = status["asked"]
@@ -85,16 +84,23 @@ fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
                 } else if let Some(wait) = wait {
                     now.saturating_sub(since) >= wait
                 } else {
-                    spec.schedule.as_deref().is_some_and(|text| scheduled(text, since, now))
+                    spec.schedule
+                        .as_deref()
+                        .is_some_and(|text| scheduled(text, since.max(checked), now))
                 }
             });
-        ready.then(|| Job {
+        if !ready {
+            return None;
+        }
+        let namespace = backup.metadata.namespace.clone().unwrap_or_else(|| "default".into());
+        let dir = crate::volumes::dir(store, &namespace, &spec.volume).filter(|dir| dir.node == me)?;
+        Some(Job {
             key: backup.key(),
             namespace,
             name: backup.metadata.name.clone(),
             dir,
             spec,
-            backups,
+            backups: backups.cloned().unwrap_or_default(),
         })
     };
     store.list(Some("Backup")).filter_map(job).collect()
@@ -268,21 +274,23 @@ pub(crate) async fn receive(
 /// A volume replacement works beside the volume. Hold its parent through unpack, cleanup,
 /// installation and rollback. Only single names are passed to mkdirat and renameat.
 pub(crate) struct Destination {
-    parent: nix::dir::Dir,
+    parent: std::os::fd::OwnedFd,
     pub(crate) path: PathBuf,
 }
 
 impl Destination {
     pub(crate) fn open(dir: &Path) -> std::io::Result<Self> {
-        use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
         let name = dir
             .file_name()
             .ok_or_else(|| std::io::Error::other("a directory with no name"))?;
-        let how = OpenHow::new()
-            .flags(OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_RDONLY)
-            .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS);
-        let fd = openat2(nix::libc::AT_FDCWD, dir.parent().unwrap(), how)?;
-        let parent = nix::dir::Dir::from_fd(fd)?;
+        let parent = openat2(
+            CWD,
+            dir.parent().unwrap(),
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::RDONLY,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?;
         let path = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name);
         Ok(Self { parent, path })
     }
@@ -316,18 +324,33 @@ impl Destination {
     }
 }
 
-/// The tar at `archive` into `dir`, which must have nothing in it. Unpacked beside it and
+/// The tar at `archive` into `dir`, empty unless replacement was requested. Unpacked beside it and
 /// moved into its place when all of it is there: a restore that fails leaves `dir` as it was.
 /// `cap`: how many bytes it may unpack to (see [`unpack_beside`]).
-fn unpack(archive: &Path, dir: &Destination, cap: u64) -> Result<(), String> {
+fn unpack(archive: &Path, dir: &Destination, cap: u64, replace: bool) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("restoring into {}: {e}", dir.path.display());
     let full = || "the volume has files in it: a backup is restored into an empty volume".to_string();
-    if !dir.empty().map_err(failed)? {
+    if !dir.empty().map_err(failed)? && !replace {
         return Err(full());
     }
     // (An archive may come from a bucket others can write: nothing in it becomes a program
     // that runs as its owner.)
-    unpack_beside(archive, dir, 0o6000, cap).and_then(|beside| into_place(&beside, dir))
+    let beside = unpack_beside(archive, dir, 0o6000, cap)?;
+    if !replace {
+        return into_place(&beside, dir);
+    }
+    // Exchange complete directories in the held parent. A failed exchange
+    // leaves the old tree in place. On success it is the one beside us.
+    use rustix::fs::{RenameFlags, renameat_with};
+    let moved = renameat_with(
+        &dir.parent,
+        beside.file_name().expect("a sibling"),
+        &dir.parent,
+        dir.path.file_name().expect("a volume"),
+        RenameFlags::EXCHANGE,
+    );
+    remove_unpacked(&beside);
+    moved.map_err(|e| failed(e.into()))
 }
 
 /// The directory `beside` moved to `dir`, which must still be empty. It is renamed over
@@ -352,7 +375,14 @@ fn into_place(beside: &Path, dir: &Destination) -> Result<(), String> {
 /// The object `object` of `bucket` restored into `dir` (see [`unpack`]), to at most `cap`
 /// bytes. It is downloaded into `blobs` and unpacked from there, and the download is
 /// removed when the unpack is done or refused: it is not a blob of the store.
-async fn from_bucket(bucket: &Bucket, object: &str, blobs: &Path, dir: Destination, cap: u64) -> Result<(), String> {
+async fn from_bucket(
+    bucket: &Bucket,
+    object: &str,
+    blobs: &Path,
+    dir: Destination,
+    cap: u64,
+    replace: bool,
+) -> Result<(), String> {
     let mut answer = s3(bucket, reqwest::Method::GET, object, None).await?;
     let mut incoming = Incoming::new(blobs).map_err(|e| e.to_string())?;
     let said = |e: String| format!("the bucket: {e}");
@@ -360,7 +390,7 @@ async fn from_bucket(bucket: &Bucket, object: &str, blobs: &Path, dir: Destinati
         .await
         .map_err(said)?;
     // (`incoming` goes with the closure, when the unpack ends however it ends: its file with it.)
-    let unpacked = tokio::task::spawn_blocking(move || unpack(incoming.path(), &dir, cap)).await;
+    let unpacked = tokio::task::spawn_blocking(move || unpack(incoming.path(), &dir, cap, replace)).await;
     unpacked.map_err(|e| e.to_string())?
 }
 
@@ -821,8 +851,17 @@ async fn s3(
 
 // ---- Making them ----
 
-/// One at a time on a node, a backup or a restore: neither reads what the other half wrote.
-static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Multiple archives can read at once. A restore must have the node to itself.
+static BUSY: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+fn parallel<F: Future>(work: impl Iterator<Item = F>) -> impl futures_util::Stream<Item = F::Output> {
+    futures_util::stream::iter(work)
+        .map(|make| async move {
+            let _read = BUSY.read().await;
+            make.await
+        })
+        .buffer_unordered(3)
+}
 
 /// One backup of `job`: what `status.backups` says of it.
 async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value, String> {
@@ -833,7 +872,6 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
         .as_ref()
         .map(|s3| bucket(shared, &job.namespace, s3))
         .transpose()?;
-    let _alone = BUSY.lock().await;
     let from = crate::root_part::volume(state, &job.dir)?;
     let blobs = crate::blobs::dir(shared);
     let into = blobs.clone();
@@ -929,6 +967,8 @@ async fn forget(shared: &Shared, job: &Job, old: &Value) -> Result<(), String> {
 /// Makes the backups that are due of the volumes on this node.
 pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Receiver<bool>) {
     let me = shared.members.me().to_string();
+    // After the initial catch-up, examine only newly elapsed minutes.
+    let mut checked = 0;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(ROUND) => {}
@@ -937,22 +977,24 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
         let now = kith_api::store::now();
         let jobs = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
-            due(&state.store, &me, now)
+            due_after(&state.store, &me, checked, now)
         };
-        // ponytail: one at a time; a long archive holds up the next volume's.
-        for job in jobs {
-            let fields = match make(&shared, &state, &job, now).await {
+        checked = now;
+        let work = parallel(jobs.into_iter().map(|job| async {
+            let made = make(&shared, &state, &job, now).await;
+            (job, made)
+        }));
+        futures_util::pin_mut!(work);
+        let mut expired = Vec::new();
+        while let Some((mut job, made)) = work.next().await {
+            let mut remove = Vec::new();
+            let fields = match made {
                 Ok(new) => {
                     let keep = job.spec.keep.map_or(KEEP, |keep| keep as usize);
-                    let (kept, gone) = kept(job.backups.clone(), new, keep);
-                    let mut message = Value::Null;
-                    for old in &gone {
-                        if let Err(e) = forget(&shared, &job, old).await {
-                            message = format!("an old backup was not removed: {e}").into();
-                        }
-                    }
+                    let (kept, gone) = kept(std::mem::take(&mut job.backups), new, keep);
+                    remove = gone;
                     eprintln!("kithd: backup {} made ({} kept)", job.key, kept.len());
-                    json!({ "backups": kept, "message": message, "tried": null })
+                    json!({ "backups": kept, "message": null, "tried": null })
                 }
                 Err(e) => {
                     eprintln!("kithd: backup {} was not made: {e}", job.key);
@@ -966,7 +1008,23 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 // on it and tried again later, not made anew each round.)
                 let failed = json!({ "message": e.to_string(), "tried": now });
                 let statuses = vec![(job.key.clone(), failed.as_object().expect("an object").clone())];
-                drop(shared.submit(Command::Patch { statuses }).await);
+                if shared.submit(Command::Patch { statuses }).await.is_err() {
+                    checked = 0;
+                }
+            } else if !remove.is_empty() {
+                expired.push((job, remove));
+            }
+        }
+        // A concurrent archive can be identical to a copy another Backup
+        // just released. Publish the whole round before checking references.
+        for (job, gone) in expired {
+            for old in &gone {
+                if let Err(e) = forget(&shared, &job, old).await {
+                    let message = format!("an old backup was not removed: {e}");
+                    let fields = serde_json::Map::from_iter([("message".into(), message.into())]);
+                    let statuses = vec![(job.key.clone(), fields)];
+                    drop(shared.submit(Command::Patch { statuses }).await);
+                }
             }
         }
     }
@@ -978,15 +1036,51 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
 pub struct Restore {
     /// Which: the `at` of one in `status.backups`. None: the last.
     at: Option<u64>,
+    #[serde(default)]
+    replace: bool,
+    #[serde(skip)]
+    into: Option<String>,
+}
+
+/// Give alternate destinations a distinct path. An old daemon ignores
+/// unknown query fields and could otherwise restore to the source.
+#[derive(serde::Deserialize)]
+pub struct RestorePath {
+    namespace: String,
+    name: String,
+    into: Option<String>,
+}
+
+impl Restore {
+    fn target(&self, store: &Store, namespace: &str, original: &str) -> Result<(Dir, u64), String> {
+        let name = self.into.as_deref().unwrap_or(original);
+        kith_api::check_name(name)?;
+        let dir = crate::volumes::dir(store, namespace, name)
+            .ok_or_else(|| format!("there is no Volume {name} to restore into"))?;
+        let cap = crate::volumes::size(store, namespace, name).unwrap_or(u64::MAX);
+        Ok((dir, cap))
+    }
+
+    fn path(&self, at: u64) -> String {
+        let mut path = match &self.into {
+            Some(volume) => format!("restore-to/{volume}?at={at}"),
+            None => format!("restore?at={at}"),
+        };
+        if self.replace {
+            path.push_str("&replace=true");
+        }
+        path
+    }
 }
 
 /// `POST /v1/backups/NS/NAME/restore`: a backup back into its volume, on the volume's node.
 pub async fn restore(
     State(shared): State<Arc<Shared>>,
     Extension(caller): Extension<Caller>,
-    UrlPath((namespace, name)): UrlPath<(String, String)>,
-    Query(which): Query<Restore>,
+    UrlPath(RestorePath { namespace, name, into }): UrlPath<RestorePath>,
+    Query(mut which): Query<Restore>,
 ) -> Result<Json<Value>, ApiError> {
+    which.into = into;
     let both = [
         ("Backup".to_string(), Some(namespace.clone())),
         ("Volume".into(), Some(namespace.clone())),
@@ -1003,8 +1097,7 @@ pub async fn restore(
             .get(&key)
             .ok_or_else(|| ApiError::Store(Error::NotFound(key.clone())))?;
         let spec: BackupSpec = serde_json::from_value(backup.spec.clone()).map_err(|e| invalid(e.to_string()))?;
-        let dir = crate::volumes::dir(&state.store, &namespace, &spec.volume);
-        let dir = dir.ok_or_else(|| invalid(format!("{key}: there is no Volume {} to restore into", spec.volume)))?;
+        let (dir, cap) = which.target(&state.store, &namespace, &spec.volume).map_err(invalid)?;
         let backups = backup.status.as_ref().and_then(|status| status["backups"].as_array());
         let mut backups = backups.into_iter().flatten();
         let entry = match which.at {
@@ -1016,14 +1109,9 @@ pub async fn restore(
             .ok_or_else(|| invalid(format!("{key} has no such backup")))?;
         let there = state.store.get(&format!("Node/{}", dir.node));
         let address = there.and_then(crate::view::Upstream::of);
-        // (What the Volume holds, where it says: no more than that is restored into it.)
-        let cap = crate::volumes::size(&state.store, &namespace, &spec.volume).unwrap_or(u64::MAX);
         (spec, dir, entry, address, cap)
     };
-    let what = vec![format!(
-        "{key} at {} into Volume/{namespace}/{}",
-        entry["at"], spec.volume
-    )];
+    let what = vec![format!("{key} at {} into Volume/{namespace}/{}", entry["at"], dir.name)];
     // (Asked by a node, it was sent here as the node that has the volume: never sent on again.)
     if caller.node().is_some() && dir.node != me {
         return Err(invalid(format!("node {} has that volume, not this node", dir.node)));
@@ -1046,8 +1134,13 @@ pub async fn restore(
         let url = match &carried {
             Some(relay) => format!("https://{}{}", there.address, relay.path),
             None => format!(
-                "https://{}/v1/backups/{namespace}/{name}/restore?at={}",
-                there.address, entry["at"]
+                "https://{}/v1/backups/{namespace}/{name}/{}",
+                there.address,
+                which.path(
+                    entry["at"]
+                        .as_u64()
+                        .ok_or_else(|| invalid("the backup has no time".into()))?
+                )
             ),
         };
         // (The node that has the volume, and no other at its address.)
@@ -1081,19 +1174,19 @@ pub async fn restore(
         return outcome.map(|()| Json(said)).map_err(invalid);
     }
     let restored = async {
-        let _alone = BUSY.lock().await;
+        let _alone = BUSY.write().await;
         let state = shared.logs.parent().ok_or("kithd has no state directory")?;
         let into = crate::root_part::restore(state, &dir)?;
         let into = Destination::for_volume(&into)?;
         match (entry["blob"].as_str(), entry["object"].as_str(), &spec.s3) {
             (Some(blob), _, _) => {
                 let archive = crate::blobs::here(&shared, &format!("Blob/{namespace}/{blob}")).await?;
-                let unpacked = tokio::task::spawn_blocking(move || unpack(&archive, &into, cap)).await;
+                let unpacked = tokio::task::spawn_blocking(move || unpack(&archive, &into, cap, which.replace)).await;
                 unpacked.map_err(|e| e.to_string())?
             }
             (None, Some(object), Some(s3_spec)) => {
                 let bucket = bucket(&shared, &namespace, s3_spec)?;
-                from_bucket(&bucket, object, &crate::blobs::dir(&shared), into, cap).await
+                from_bucket(&bucket, object, &crate::blobs::dir(&shared), into, cap, which.replace).await
             }
             _ => Err("the backup says neither which blob nor which object it is".to_string()),
         }
@@ -1101,9 +1194,7 @@ pub async fn restore(
     let restored: Result<(), String> = restored.await;
     shared.audit.record(&caller, "restore", what, restored.clone());
     restored.map_err(invalid)?;
-    Ok(Json(
-        json!({ "restored": entry, "volume": spec.volume, "node": dir.node }),
-    ))
+    Ok(Json(json!({ "restored": entry, "volume": dir.name, "node": dir.node })))
 }
 
 #[cfg(test)]
@@ -1111,9 +1202,13 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
+        due_after(store, me, 0, now)
+    }
+
     fn unpack(archive: &Path, dir: &Path, cap: u64) -> Result<(), String> {
         let target = Destination::open(dir).map_err(|e| e.to_string())?;
-        super::unpack(archive, &target, cap)
+        super::unpack(archive, &target, cap, false)
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -1166,6 +1261,77 @@ mod tests {
         assert!(outside.join(".v.restoring/file").exists());
         assert!(!outside.join("v/file").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_replace_swaps_only_a_complete_archive() {
+        let root = temp("replace-full");
+        let (from, blobs, dir) = (root.join("from"), root.join("blobs"), root.join("into"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(dir.join("old")).unwrap();
+        std::fs::write(dir.join("old/kept"), b"old").unwrap();
+        std::fs::write(from.join("new"), b"new").unwrap();
+        let tar = blobs.join(archive(&from, &blobs).unwrap().0);
+        let dest = Destination::open(&dir).unwrap();
+        let scratch = beside(&dest.path).unwrap();
+        assert!(super::unpack(&tar, &dest, u64::MAX, false).is_err());
+        assert!(super::unpack(&tar, &dest, 1, true).is_err());
+        assert_eq!(std::fs::read(dir.join("old/kept")).unwrap(), b"old");
+        assert!(!scratch.exists());
+        super::unpack(&tar, &dest, u64::MAX, true).unwrap();
+        assert!(!dir.join("old").exists());
+        assert_eq!(std::fs::read(dir.join("new")).unwrap(), b"new");
+        assert!(!scratch.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_into_uses_the_selected_volumes_node_size_and_namespace() {
+        let mut store = store(json!({}));
+        store
+            .apply(
+                serde_json::from_value(json!({
+                    "apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"spare"},
+                    "spec":{"node":"b","path":"target","size":"2Mi"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let which = Restore {
+            at: None,
+            into: Some("spare".into()),
+            replace: true,
+        };
+        let (dir, cap) = which.target(&store, "default", "data").unwrap();
+        assert_eq!(
+            (dir.name.as_str(), dir.node.as_str(), cap),
+            ("spare", "b", 2 * 1024 * 1024)
+        );
+        assert!(which.target(&store, "other", "data").is_err());
+        assert_eq!(which.path(54), "restore-to/spare?at=54&replace=true");
+        let plain = Restore {
+            at: None,
+            into: None,
+            replace: false,
+        };
+        assert_eq!(plain.target(&store, "default", "data").unwrap().0.node, "a");
+        assert_eq!(plain.path(54), "restore?at=54");
+    }
+
+    #[tokio::test]
+    async fn backups_due_together_run_three_at_a_time_and_stop_for_a_restore() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let work = parallel((0..7).map(|_| async {
+            let n = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            assert!(BUSY.try_write().is_err());
+            tokio::task::yield_now().await;
+            running.fetch_sub(1, Ordering::SeqCst);
+        }));
+        assert_eq!(work.collect::<Vec<_>>().await.len(), 7);
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -1360,6 +1526,14 @@ mod tests {
     }
 
     #[test]
+    fn backups_schedule_an_idle_month_does_not_force_an_extra_copy() {
+        // Jan 1 to Jan 11 is ten days without a matching tick.
+        assert!(!scheduled("0 0 1 * *", 0, 10 * 86400));
+        assert!(scheduled("0 0 1 * *", 0, 31 * 86400 + 59));
+        assert!(!scheduled("0 0 1 * *", 31 * 86400, 31 * 86400 + 59));
+    }
+
+    #[test]
     fn backups_schedule_uses_utc_minutes_and_catches_up_once() {
         let scheduled = |status| {
             let mut store = store(status);
@@ -1373,6 +1547,8 @@ mod tests {
         assert!(due(&before, "a", at - 1).is_empty());
         assert_eq!(due(&before, "a", at).len(), 1);
         assert_eq!(due(&before, "a", at + 61).len(), 1);
+        assert!(due_after(&before, "a", at, at + 61).is_empty());
+        assert_eq!(due_after(&before, "a", at - 1, at + 61).len(), 1);
         let made = scheduled(json!({"backups":[{"at":at+1}]}));
         assert!(due(&made, "a", at + 59).is_empty());
         assert!(due(&made, "a", at - 5).is_empty());
@@ -2152,7 +2328,7 @@ mod tests {
         ] {
             let into = root.join(format!("into-{object}-{cap}"));
             std::fs::create_dir_all(&into).unwrap();
-            let restored = from_bucket(&bucket, object, &blobs, Destination::open(&into).unwrap(), cap).await;
+            let restored = from_bucket(&bucket, object, &blobs, Destination::open(&into).unwrap(), cap, false).await;
             assert_eq!(restored.is_ok(), fine, "{object} {cap}: {restored:?}");
             assert_eq!(left(), 0, "{object} {cap}");
             assert_eq!(into.join("b/c").exists(), fine);

@@ -25,6 +25,11 @@ fn key_enrol_timeouts_leave_room_for_a_reply_at_each_hop() {
 
 #[test]
 fn passed_on_is_one_list_for_the_nodes_and_the_cli() {
+    assert!(passed_on(
+        "POST",
+        "/v1/backups/team/nightly/restore-to/spare?at=54&replace=true"
+    ));
+    assert!(!passed_on("POST", "/v1/backups/team/nightly/restore-to/spare/extra"));
     // Reads a node passes on to the node that has the thing.
     assert!(passed_on("GET", "/v1/logs/Workload/default/web?replica=0"));
     assert!(passed_on("GET", "/v1/volumes/default/data/files"));

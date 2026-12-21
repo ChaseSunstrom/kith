@@ -318,9 +318,9 @@ spec:
 
 - To run daily at 03:00 UTC, replace `every: 24h` with `schedule: "0 3 * * *"`.
   Choose exactly one. A new Backup takes its first copy right away. Later
-  copies follow the interval or the [CronJob](workloads.md) schedule in UTC.
-  After a gap the node makes at most one catch-up copy. After more than eight
-  days without a copy or an attempt, it takes a fresh copy on its next check.
+  copies follow the interval or the [CronJob](workloads.md#cronjobs) schedule in UTC.
+  After a gap the node makes at most one catch-up copy for scheduled times
+  in the last eight days.
 - Run `kith backup now nightly` to request a copy at the next controller check
   (normally within ten seconds). The command waits for the new archive or a
   failed attempt. Requests that overlap can share one copy. Use
@@ -349,9 +349,20 @@ spec:
   the LAN, not to the node itself, a link-local address or the mesh; redirects are not followed.
   Whoever may apply a Backup chooses where the volumes go, so it needs `get` on `Volume` and
   `Secret` as well as `apply` on `Backup`.
-- `kith backup restore NAME [--at SECONDS]` unpacks one (the last unless said) into the volume,
-  on its node, whichever node is asked. The volume must be empty. It needs `apply` on `Backup`
-  and `Volume`. Files keep their owner, mode and times, less setuid and setgid.
+- Kith can make up to three backups at once on a node. A restore waits for
+  active archives. Stop workloads using the destination before restoring.
+- `kith backup restore nightly` restores the newest archive into the original
+  volume. Use `--at SECONDS` to choose an `at` value from `status.backups`.
+  You need `apply` on `Backup` and `Volume`. Files keep their owner, mode and
+  times, with setuid and setgid cleared.
+- `kith backup restore nightly --into spare` writes to an existing Volume
+  in the same namespace. The destination determines the node and size limit.
+  A restore requires an empty destination by default.
+- **`--replace` discards the destination’s current files.** Add this flag to
+  the preceding command only if you want to replace the contents of `spare`.
+  Kith unpacks beside the old directory, then swaps the two and removes
+  the displaced directory. Leave room for both copies. If unpacking
+  or the swap fails, the original directory stays in place.
 - An archive holds files, directories and links (never followed); pipes, sockets and devices are
   left out. A volume more than 128 directories deep, or with a file kithd cannot read, is not
   archived: the Backup's status says which.
