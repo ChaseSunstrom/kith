@@ -68,6 +68,8 @@ fn within(outer: (IpAddr, u8), inner: (IpAddr, u8)) -> bool {
 /// What the store asks of the kernel for this node.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wanted {
+    /// An empty device while waiting for the leader is not a list of deleted peers.
+    stale: bool,
     levels: Vec<(String, Level)>,
     people: Vec<(Person, Peer)>,
     /// The IPv4 addresses of the peers whose level has an internet, with the table rule 9011 sends
@@ -388,6 +390,7 @@ pub fn wanted_now(
 ) -> Wanted {
     let mut asked = wanted(store, prefixes, node, config, links, exits);
     if !current {
+        asked.stale = true;
         asked.people.clear();
         asked.internet.clear();
         asked
@@ -431,7 +434,7 @@ pub struct Kernel {
     /// Rule 9011 from an address to a table: made, or with `false` taken away.
     pub internet: fn(Ipv4Addr, u32, bool) -> io::Result<()>,
     pub set_peers: fn(&[Peer]) -> io::Result<()>,
-    pub forget: fn(u32) -> io::Result<()>,
+    pub forget: fn(u32, u16) -> io::Result<()>,
 }
 
 impl Kernel {
@@ -443,7 +446,7 @@ impl Kernel {
             hold: kith_mesh::exit::people_hold,
             internet: kith_mesh::exit::people_internet,
             set_peers: kith_mesh::people::set_peers,
-            forget: kith_mesh::exit::forget_marked,
+            forget: kith_mesh::exit::forget_block,
         }
     }
 }
@@ -459,6 +462,8 @@ pub struct Tend {
     device: BTreeMap<u16, Peer>,
     /// The peers taken off the device whose connections are not flushed yet.
     flush: BTreeSet<u16>,
+    /// Conntrack outlives the daemon. Sweep it before the first peers come on.
+    swept: bool,
     /// The kernel calls of the passes since the last clear, in order (the tests read them).
     pub steps: Vec<String>,
 }
@@ -472,8 +477,25 @@ impl Tend {
             sent: None,
             device: BTreeMap::new(),
             flush: BTreeSet::new(),
+            swept: false,
             steps: Vec::new(),
         }
+    }
+
+    /// Cover the gaps between sorted offsets with aligned blocks. Each delete
+    /// matches only people's marks. An empty network takes a single request.
+    fn sweep(&self, wanted: &BTreeMap<u16, &Peer>) -> io::Result<()> {
+        let mut start = 0u32;
+        for end in wanted.keys().copied().map(u32::from).chain([1 << 16]) {
+            while start < end {
+                // Largest power of two aligned at start that fits before end.
+                let size = 1 << start.trailing_zeros().min((end - start).ilog2());
+                (self.kernel.forget)(0x6b79_0000 | start, !(size - 1) as u16)?;
+                start += size;
+            }
+            start = end + 1;
+        }
+        Ok(())
     }
 
     /// Make the kernel what `w` asks, in the order of docs/adr-people.md: a peer leaves the device
@@ -529,6 +551,14 @@ impl Tend {
             return notes;
         }
 
+        if !self.swept && !w.stale {
+            if let Err(e) = self.sweep(&wanted) {
+                notes.push(format!("flushing old peer connections: {e}"));
+                return notes;
+            }
+            self.swept = true;
+        }
+
         // 3. Onto the device, behind all of it. What the kernel has is what was last set without
         // an error: after a failure the next pass asks again (and a peer still wrongly on it goes).
         let all: Vec<Peer> = w.people.iter().map(|(_, peer)| peer.clone()).collect();
@@ -558,7 +588,7 @@ impl Tend {
         for offset in self.flush.clone() {
             let mark = 0x6b79_0000 | u32::from(offset);
             step(&mut self.steps, format!("flush {mark:#x}"));
-            match (self.kernel.forget)(mark) {
+            match (self.kernel.forget)(mark, u16::MAX) {
                 Ok(()) => {
                     self.flush.remove(&offset);
                 }
@@ -1035,6 +1065,7 @@ pub(crate) mod tests {
         let fresh = ask(true);
         assert_eq!(fresh.people.len(), 1);
         let stale = ask(false);
+        assert!(stale.stale && !fresh.stale);
         assert!(stale.people.is_empty() && stale.internet.is_empty());
         assert_eq!(stale.levels.len(), fresh.levels.len(), "the table and the levels stay");
         assert!(stale.notes.iter().any(|note| note.contains("not current")));
@@ -1197,6 +1228,58 @@ pub(crate) mod tests {
                 .collect(),
             ..Wanted::default()
         }
+    }
+
+    /// The device starts empty, but conntrack survives the previous daemon.
+    #[test]
+    fn people_restart_forgets_only_unwanted_connections() {
+        use std::cell::RefCell;
+        thread_local! {
+            static DELETES: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+        }
+        let kernel = Kernel {
+            table: |_, _, _, _, _| Ok(()),
+            present: || Ok(true),
+            rules: || Ok(Vec::new()),
+            hold: || Ok(()),
+            internet: |_, _, _| Ok(()),
+            set_peers: |_| Ok(()),
+            forget: |mark, mask| {
+                DELETES.with_borrow_mut(|calls| calls.push((mark, 0xffff_0000 | u32::from(mask))));
+                Ok(())
+            },
+        };
+        let mut tend = Tend::new(kernel, ids().1, "kith0".into());
+        let wanted = [2, 3, 42, 250];
+        let ask = asks(&wanted, Vec::new());
+        let stale = Wanted {
+            stale: true,
+            ..Wanted::default()
+        };
+        tend.pass(&stale);
+        assert!(DELETES.take().is_empty(), "wait for the store");
+        let forget = tend.kernel.forget;
+        tend.kernel.forget = |_, _| failing();
+        assert!(!tend.pass(&ask).is_empty());
+        assert!(tend.device.is_empty(), "no peers until the retry succeeds");
+        tend.kernel.forget = forget;
+        assert!(tend.pass(&ask).is_empty());
+        assert_eq!(tend.device.len(), wanted.len());
+        let calls = DELETES.take();
+        let flushed = |mark: u32| calls.iter().any(|&(value, mask)| mark & mask == value);
+        assert!(flushed(0x6b79_0004), "peer removed while down");
+        for offset in 0..=u16::MAX {
+            assert_eq!(flushed(0x6b79_0000 | u32::from(offset)), !wanted.contains(&offset));
+        }
+        assert!(calls.iter().all(|&(_, mask)| mask >> 16 == 0xffff));
+        assert!(!flushed(kith_mesh::exit::MARK));
+        assert!(calls.len() <= 16 * wanted.len());
+        assert!(tend.pass(&ask).is_empty());
+        assert!(DELETES.take().is_empty(), "no sweep during ordinary passes");
+
+        let mut empty = Tend::new(tend.kernel, ids().1, "kith0".into());
+        assert!(empty.pass(&Wanted::default()).is_empty());
+        assert_eq!(DELETES.take(), [(0x6b79_0000, 0xffff_0000)]);
     }
 
     fn peers_on_device() -> usize {

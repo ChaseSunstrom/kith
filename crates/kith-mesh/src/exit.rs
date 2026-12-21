@@ -494,9 +494,16 @@ pub fn forget() -> Result<()> {
 
 /// Forget every connection tracked with exactly this `mark` (a person's: `0x6b79_0000` and its offset).
 pub fn forget_marked(mark: u32) -> Result<()> {
+    forget_block(mark, u16::MAX)
+}
+
+/// Forget a block of marks. Only offset bits may be ignored. The high half
+/// always has to match, even for an entire network with no peers left.
+pub fn forget_block(mark: u32, offset_mask: u16) -> Result<()> {
+    let mask = 0xffff_0000 | u32::from(offset_mask);
     // (Of nfnetlink's conntrack (1), delete (2), with no tuple: all of those whose mark is it.)
     let mut message = Vec::new();
-    let attributes = [crate::pod::number(8, mark), crate::pod::number(21, u32::MAX)].concat();
+    let attributes = [crate::pod::number(8, mark & mask), crate::pod::number(21, mask)].concat();
     message.extend((attributes.len() as u32 + 20).to_ne_bytes());
     message.extend(0x102u16.to_ne_bytes());
     message.extend(5u16.to_ne_bytes()); // a request, acknowledged

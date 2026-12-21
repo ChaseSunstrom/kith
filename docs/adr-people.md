@@ -1,9 +1,8 @@
 # People's devices into the home network: peers, levels and where a level holds
 
-Status: design, before any code (T-0322, step 1). Nothing here is built. It builds on the
-`Exit` kind, its tunnel and its kernel options as they stand on T-0321's branch (not
-merged): that lands first. A security review reads this record before close; what it
-finds is decided under "Review".
+Kith implements WireGuard peers and levels on nodes started with `--people`. The
+sections headed “Built” describe the implementation and its limits. The original design
+and review follow.
 
 ## The problem
 
@@ -513,6 +512,10 @@ RemotePeers, their AccessLevels and Services) and makes what the kernel holds ma
 - The `kith-people` table is written whole, in one batch, from the people and their levels.
   There is no `ct state established` accept, so a narrowed level is cut by the rewrite alone; a
   peer taken away also has its connections' marks (`0x6b79_0000 | offset`) deleted from conntrack.
+  Connections survive a daemon restart. Before restoring peers, kithd waits for a current
+  store and deletes the marks for all unused offsets, including peers removed while it was
+  down. It keeps wanted offsets and other mark ranges. If the kernel refuses a deletion,
+  the device stays empty and the next pass retries.
 - Rules 9010 (main table, `suppress_prefixlen 0`), 9012 (unreachable) for both families, and 9011
   (the peer's /32, the full main table) for each peer of a level with `internet: true`, all `iif
   kwg0`. exit.rs's 9000-9005 are untouched; its `Rule` gained `suppress`.
@@ -540,7 +543,7 @@ RemotePeers, their AccessLevels and Services) and makes what the kernel holds ma
   have leaves its people out. What was left out, and why, is the Node's `peopleNotes` (up to 16
   lines of 200 characters; a worker may say only its own).
 
-Not built: a conntrack flush for a peer deleted while kithd was down; the node's own IPv6 links
+Not built: the node's own IPv6 links
 in the table's link list (IPv4 only); a start failure's reason beyond stderr; exit levels (slice
 E2a, below). The Service listener, the per-peer limits and the resolver's refusal are slice E2b,
 below.
