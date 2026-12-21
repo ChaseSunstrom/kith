@@ -217,7 +217,7 @@
 {"u":"adr-unlock.html#a-seal-across-a-signed-update","t":"The ways into a node's encrypted state, and what each leaves open","h":"A seal across a signed update"},
 {"u":"adr-unlock.html#sealing-again-after-opening-another-way","t":"The ways into a node's encrypted state, and what each leaves open","h":"Sealing again after opening another way"},
 {"u":"adr-unlock.html#what-each-piece-needs","t":"The ways into a node's encrypted state, and what each leaves open","h":"What each piece needs"},
-{"u":"adr-unlock.html#fido2-deferred","t":"The ways into a node's encrypted state, and what each leaves open","h":"FIDO2: deferred"},
+{"u":"adr-unlock.html#fido2","t":"The ways into a node's encrypted state, and what each leaves open","h":"FIDO2"},
 {"u":"adr-unlock.html#rivals","t":"The ways into a node's encrypted state, and what each leaves open","h":"Rivals"},
 {"u":"adr-unlock.html#the-lock-record","t":"The ways into a node's encrypted state, and what each leaves open","h":"The lock record"},
 {"u":"adr-unlock.html#order-of-writes","t":"The ways into a node's encrypted state, and what each leaves open","h":"Order of writes"},

@@ -1,20 +1,14 @@
 # A FIDO2 key as a way into a node's state
 
-Status: design (T-0863); built so far: the console's "touch your key" (T-0974: `crypt.rs`'s
-`console` tries the keys plugged in on `/dev/hidraw*`, `fido2.rs`'s `hidraw`, after what is typed,
-a key not enrolled answered as a wrong line is, and no key looked for after a duress code); the
-rest of it called by nothing yet: the client's wire half (T-0966:
-CTAPHID framing, the CBOR subset) and its second half (T-0968: AES-256-CBC, ECDH, `hmac-secret`,
-`makeCredential` and `getAssertion`), all tested on a scripted key and never yet on a real one;
-and the software key of section 2's test build (T-0970: `crates/kithd/src/fido2_test.rs`, the
-cargo feature `fido2-test`, with its four release guards in `os/build.sh`, `ci/vm/tests.sh` and
-`ci/musl.sh`; its VM test is `sh ci/vm.sh --test fido2`, `ci/vm/fido2.sh`, T-0973: the client
-against the stand-in through uhid and hidraw, the hmac-secret checked from the seed outside Rust,
-a withheld touch timed out).
-This record settles what [adr-unlock.md](adr-unlock.md)
-left as "FIDO2: deferred", item by item, so that the build can be cut into slices that each
-stand alone. Where the code differs from a line here, the code is the word. A decision here
-that a build finds wrong is changed here, in the same commit.
+The client, two-key enrolment, console unlock and removal are built. Section 4 describes
+the commands and how the node writes the lock record. Tests use scripted devices and
+software stand-ins only. No real key has been tried.
+
+The VM test (`sh ci/vm.sh --test fido2`) uses the test-only `fido2-test` feature to run
+the client against a software authenticator over uhid and hidraw. It checks the result
+against the test seed and times out when the stand-in withholds a touch. The console
+tries keys after typed input and skips them after a duress code. This decision completes
+the FIDO2 part of [the unlock design](adr-unlock.md).
 
 What it is for: a person at a node's console (a screen and keyboard, or a serial line) opens the
 node's encrypted state by touching a security key, as they would by typing a passphrase.

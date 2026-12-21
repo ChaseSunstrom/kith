@@ -3,9 +3,10 @@
 Status: decided (T-0189 step 1). Steps 2 (the session, T-0585) and 3 (TPM plus PIN, T-0612)
 are built and have run against swtpm only; `kith node pin` is refused unless the owner passes
 `--untried-tpm`, which says the owner's checklist has not run on that machine's TPM. Step 4
-is built but for dropping `tpm-next:` on a fallback (T-0858 to T-0860); step 5 is not built. They follow "Steps, in order". A security review reads this record before any code is written. Nothing in this
-task runs on a real TPM, a real FIDO2 key or a real disk: a software TPM (swtpm) and VM disk
-files only. What the owner would run on hardware is the checklist near the end. Every claim
+is built but for dropping `tpm-next:` on a fallback (T-0858 to T-0860). Step 5 includes
+[FIDO2 enrolment and console unlock](adr-fido2.md). The tests use a software TPM, software
+security keys and VM disk files. No real TPM, FIDO2 key or physical disk was used.
+What the owner would run on hardware is the checklist near the end. Every claim
 about the TPM that tpm.rs does not already exercise against swtpm is marked "unverified" where
 it is made and listed again under "Unverified".
 
@@ -20,7 +21,7 @@ The request: several ways in, any one enough, so that a copied disk opens nothin
 is locked out; and for each way, what it leaves open. Three of the ways it names are missing
 (the TPM and a PIN together, an encrypted session to the TPM, a seal that a signed OS update
 does not break). One exists in a form that is too loose (a node that opened another way seals
-again today for whatever system runs). FIDO2 is the fifth, and is deferred here.
+again today for whatever system runs). FIDO2 is the fifth, built in [a separate step](adr-fido2.md).
 
 ## What exists, and what the request asks
 
@@ -35,7 +36,7 @@ again today for whatever system runs). FIDO2 is the fifth, and is deferred here.
 | An encrypted session to the TPM | no when this record was written: the key crossed the TPM's bus in the clear | step 2, built (T-0585) |
 | TPM plus the cluster's key, automatic | not as asked: the cluster's key alone is automatic, and so is the TPM alone | not here ("Open") |
 | TPM plus a PIN | no (README, "Not yet": two locks) | step 3 |
-| A FIDO2 key touched at the console, two enrolled | no | deferred ("FIDO2") |
+| A FIDO2 key touched at the console, two enrolled | yes, tested with software stand-ins only | [FIDO2](adr-fido2.md) |
 | Recovery key: works with the TPM or board gone | yes | unchanged |
 | ... can be turned off | no | not here (a non-goal; "Open") |
 | ... made anew from a running node | yes (`kith node recovery`, T-0186) | unchanged |
@@ -75,9 +76,9 @@ Wanted, and what this task builds:
    that needs the cluster.
 9. **Sealing again after opening another way** (step 5): only on a system the release key
    signed, on the TPM it sealed to before, while the cluster still hands the key out.
+10. **FIDO2**. Enrol two keys, then touch either one at the console.
 
-Not built here: FIDO2 ("FIDO2"), and TPM plus the cluster's key as the request reads it
-("Open").
+Combining the TPM and the cluster's key as the request describes remains open.
 
 ## What each way leaves open
 
@@ -106,7 +107,7 @@ something: every row stands beside the others, and any one way is enough.
 | TPM plus PIN | nothing | M guesses at once, then one every I seconds: at most 1% of the PINs in a year (the bounds below); a PIN seen as it is typed opens (a camera, or a boot file changed to record it: the boot file is not signed); a TPM whose secrets are read out gives up the PIN's object too | nothing; a node that relayed the PIN when it was set would see it (as built, T-0612, none relays one) | opens: it reads the PIN's object out of the TPM's state |
 | A seal for the next system | nothing | as the seal it stands for; and a copy of an older record, written back with the older signed system it was sealed for, opens (no seal can be taken back) | nothing more than today: a seal is made only for a boot file in an update the release key signed, and no node holds that key | opens |
 | Sealing again after opening another way | nothing | as the seal | nothing: a node seals again only at a start where a node of the cluster handed its key out | opens |
-| FIDO2 (deferred) | nothing | opens with a touch if the key is with the machine | nothing | opens: it reads the VM's memory |
+| FIDO2 | opens offline with either enrolled key, even after removal if the copy predates it | opens with either key and a touch | no access through this method alone | opens while the state key is in memory |
 | TPM plus the cluster's key (not built) | nothing, even beside a taken cluster node | opens where it starts within reach of a cluster that hands its key out | nothing, even with a copy of the disk | opens |
 
 Said once for every row:
@@ -551,37 +552,19 @@ cipher alone), for the session's CFB: ring has no raw AES. kithd's size grows by
 is an estimate: no build was made for this record. `python3 ci/budgets.py` measures it at
 each step.
 
-## FIDO2: deferred
+## FIDO2
 
-What it would take, with no libfido2: CTAPHID over `/dev/hidraw*` (initialization, channels,
-64-byte reports, keep-alives), a CBOR subset written here, CTAP2's getInfo, clientPIN
-getKeyAgreement (ECDH P-256, which ring has), makeCredential with hmac-secret to enroll each
-of two keys, and getAssertion with hmac-secret at the console, its salts encrypted with
-AES-256-CBC (PIN protocol 1 or 2). Then the record's lines, the console's "touch your key",
-and verbs to enroll and remove. About 850 lines and the `cbc` crate on top of `aes`; an
-estimated 100 to 200 kB of kithd. The size would fit the budget.
+[The FIDO2 decision](adr-fido2.md) describes the client, the test hardware emulation and
+the order of writes. On a clustered node, run `kith node key add NAME`. Follow the console
+prompts to touch each of two different keys twice. Either key can then open the state on
+its own. Store the spare away from the machine. The keys supplement the other ways in.
 
-Deferred, for reasons other than size:
+A touch proves presence. Whoever has a key can use it with a copied disk offline or with
+the stolen machine. `kith node key remove NAME` removes both entries together. It does
+not rotate the state key, so a lost key still works with an older copy of the lock record.
 
-- Nothing here can test it. QEMU's emulated security key speaks U2F, not CTAP2 (unverified),
-  so the tests would first need a software authenticator behind uhid, about as large as the
-  client.
-- The kernel's configuration names neither CONFIG_HIDRAW nor CONFIG_USB_HID (whether
-  x86_64_defconfig gives them is unverified).
-- Two keys enrolled is the request's guard against losing one. That needs an enrollment flow
-  at a running node's console that nothing else here has.
-- For a person at the console, TPM plus PIN covers most of what a touch would.
-
-Captured as its own task at step 5. Until it is built, README and SECURITY.md say that it is
-not (criterion 5).
-
-**Decided since, in [adr-fido2.md](adr-fido2.md)** (T-0863): the client without a `cbc` crate (CBC by
-hand over the `aes` crate already in), the stand-in authenticator written in this tree behind
-`/dev/uhid` (QEMU here has neither `u2f-emulated` nor `canokey`), the three kernel options named
-(`CONFIG_UHID` only in a test build), the two-key enrolment, and the slices T-0953 to T-0956. It
-also corrects the size line above: kithd has about 30 kB under its budget now (13.20 MB, `ci/budgets.py`),
-so the client does not fit without a budget raise. The second disk, which also stands on the state's
-opening, is in [adr-second-disk.md](adr-second-disk.md) (T-0957, T-0958).
+The VM uses software stand-ins behind uhid. The trial with real keys belongs to the owner.
+[A second encrypted disk](adr-second-disk.md) remains a design.
 
 ## Rivals
 
@@ -848,10 +831,10 @@ resets the count. Item 8 is not: kithd refuses an M or an I of 0 before the TPM 
     left `CONFIG_SECURITYFS` off, so the log could not be read; with it on, the VM test's
     update leg reads swtpm's log. A real machine's firmware log is still the owner's checklist.)
 19. A sealed blob is about 200 bytes. swtpm made it 272 ("The lock record" uses that).
-20. QEMU's emulated security key speaks U2F only; the kernel's merged configuration lacks
-    CONFIG_HIDRAW and CONFIG_USB_HID. (Checked since in [adr-fido2.md](adr-fido2.md): this
-    machine's QEMU 11.1.3 lists neither `u2f-emulated` nor `canokey`; the kernel options stay
-    unnamed in `os/`, and whether the defconfig gives them is still unverified.)
+20. Real FIDO2 hardware. The owner's trial must check discovery over USB, the touch
+    prompts, both supported PIN/UV protocols, how a key with a PIN set responds, and
+    whether either enrolled key can unlock the node with the other physically absent.
+    Only software stand-ins have run. See [the FIDO2 decision](adr-fido2.md).
 21. A 4 KiB aligned write is whole after a power cut (depends on the disk).
 22. One maker's firmware TPM has had its secrets read out by faulting it (published; not
     checked here).
@@ -876,8 +859,8 @@ Decisions that are the owner's:
 - **The `aes` crate**, a new dependency, for the session's AES-128-CFB, and later FIDO2's CBC.
   Taken at step 2 (T-0585): `aes` 0.9, the block cipher alone, CFB written in tpm.rs; kithd
   grew by 16 KiB (12,026,656 to 12,043,040 bytes, musl release).
-- **FIDO2**: designed in [adr-fido2.md](adr-fido2.md), built as the tasks it lists (T-0953 to
-  T-0956), with a software authenticator for its tests.
+- **FIDO2 hardware trials** remain open. [Enrolment, removal and console unlock](adr-fido2.md)
+  are built and tested with software stand-ins.
 - **A second copy of the lock record** against a torn write, and what a duress code and an
   older kithd then do with it. (Built since, T-0596: a copy follows the record and is written
   first, `crates/kithd/src/crypt.rs:96-100`, with a `sum:` line.)

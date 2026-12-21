@@ -1664,9 +1664,17 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   keep nothing from them. Every test of the TPM seal and the PIN ran against swtpm, in VMs on
   disk files; none ran on a real TPM, a real security key or a real disk, which is why
   `kith node pin` is refused without `--untried-tpm`. What each way leaves open, attacker by
-  attacker, is the table in docs/adr-unlock.md. **FIDO2 is not built:** a security key touched
-  at the console as a way into the state, and a second encrypted disk, are designed in
-  docs/adr-fido2.md and docs/adr-second-disk.md; kith has neither today.
+  attacker, is the table in docs/adr-unlock.md.
+- **Either enrolled FIDO2 key can open the state.** On a clustered node, `kith node key add NAME`
+  enrols two different keys together. A touch proves someone is present. It does not identify
+  that person or require a PIN. A copied disk alone lacks the key for this way in. With either
+  key, someone can open a copy offline or unlock the stolen machine. Store each key separately
+  from the machine. Other ways into the state still work.
+  `kith node key remove NAME` removes both entries from the current lock record. It leaves
+  the state key unchanged. Treat a lost key and an old copy of the record as enough to read
+  the state, even after removal. Tests used software stand-ins only. No real key has been
+  tried. See [the FIDO2 decision](docs/adr-fido2.md). A
+  [second encrypted disk](docs/adr-second-disk.md) is still a design.
 - **A node with a PIN** (`kith node pin NAME --untried-tpm`, off unless given; the line
   `tpm-pin:` of its lock record) opens its state with its TPM and a PIN of 6 to 32 digits
   typed at its console, and no longer by its TPM alone: its record holds a half of the key

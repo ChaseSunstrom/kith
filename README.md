@@ -202,9 +202,16 @@ its console, by the cluster, by a recovery key or by a passphrase. A virtual TPM
 host: whoever runs the machine under a VM reads its memory and the virtual TPM's state, so
 no way keeps the key from them. Every test of the TPM and the PIN ran on a software TPM
 (swtpm); none ran on a real TPM, so the PIN is refused unless the owner passes
-`--untried-tpm`. Not yet: a FIDO2 security key as a way in, and a second encrypted disk,
-are designed ([docs/adr-fido2.md](docs/adr-fido2.md), [docs/adr-second-disk.md](docs/adr-second-disk.md))
-and not built. What each way leaves open is in [SECURITY.md](SECURITY.md) and
+`--untried-tpm`.
+
+You can also [enrol two FIDO2 security keys](docs/adr-fido2.md) and touch either one at
+the console. Tests used software stand-ins only. No real key has been tried. Keep both
+keys away from the machine. Whoever has either key and a copied disk or the stolen
+machine can open the state. Removing the keys leaves the state key unchanged, so a lost
+key still works with a copy of the lock record made before removal.
+
+A [second encrypted disk](docs/adr-second-disk.md) is still a design.
+What each way leaves open is in [SECURITY.md](SECURITY.md) and
 [docs/adr-unlock.md](docs/adr-unlock.md#what-each-way-leaves-open).
 
 `kithd` runs as a service on an existing Linux distro (agent mode), or as the
