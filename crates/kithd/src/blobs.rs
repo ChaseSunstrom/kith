@@ -322,6 +322,38 @@ async fn fetch(client: &reqwest::Client, address: &str, name: &str, dir: &Path) 
     incoming.keep(Some(name)).map(drop)
 }
 
+/// Fetch at most three blobs at once. Each still shares its in-flight copy
+/// with other readers. A bad source does not stop the rest of the round.
+async fn fetch_many(
+    client: &reqwest::Client,
+    dir: &Path,
+    addresses: &BTreeMap<String, String>,
+    fetches: Vec<(String, Vec<String>)>,
+) -> String {
+    let mut copies = futures_util::stream::iter(fetches)
+        .map(|(name, from)| async move {
+            let from: Vec<_> = from
+                .into_iter()
+                .filter_map(|node| {
+                    let address = addresses.get(&node)?;
+                    Some((node, address.clone()))
+                })
+                .collect();
+            if from.is_empty() {
+                return Ok(());
+            }
+            copied(client, dir, &name, from).await
+        })
+        .buffer_unordered(3);
+    let mut saying = String::new();
+    while let Some(result) = copies.next().await {
+        if let Err(e) = result {
+            saying = e;
+        }
+    }
+    saying
+}
+
 /// Keeps what this node should hold, lets go of what it need not, and says which it has.
 pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let (dir, me) = (dir(&shared), shared.members.me().to_string());
@@ -366,21 +398,10 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         for name in removes {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        let mut saying = String::new();
-        // ponytail: one blob at a time; fetch several at once when there are many to move.
-        for (name, from) in fetches {
-            let Some(cluster) = &shared.cluster else { break };
-            let from: Vec<(String, String)> = from
-                .into_iter()
-                .filter_map(|node| Some((node.clone(), addresses.get(&node)?.clone())))
-                .collect();
-            if from.is_empty() {
-                continue;
-            }
-            if let Err(e) = copied(&cluster.client, &dir, &name, from).await {
-                saying = e;
-            }
-        }
+        let mut saying = match &shared.cluster {
+            Some(cluster) => fetch_many(&cluster.client, &dir, &addresses, fetches).await,
+            None => String::new(),
+        };
         // Read again, and nothing awaited from here to the removals: a Blob put while this
         // node was fetching is seen, and so is what the others said meanwhile.
         let wants = self::wants(&shared.store.lock().expect("a handler panicked holding the store").store);
@@ -910,6 +931,13 @@ mod tests {
     }
 
     async fn serving(ca: &crate::pki::Ca, bytes: &'static [u8]) -> Holder {
+        serving_each(ca, move |_| bytes).await
+    }
+
+    async fn serving_each(
+        ca: &crate::pki::Ca,
+        content: impl Fn(&str) -> &'static [u8] + Clone + Send + Sync + 'static,
+    ) -> Holder {
         use crate::cluster::{listen, pinned_peer::node};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -919,7 +947,8 @@ mod tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let (gate, open) = watch::channel(false);
         let (count, tell) = (served.clone(), started.clone());
-        let app = axum::Router::new().fallback(move || {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let bytes = content(uri.path().rsplit('/').next().unwrap());
             count.fetch_add(1, Ordering::SeqCst);
             tell.notify_one();
             let mut open = open.clone();
@@ -966,6 +995,45 @@ mod tests {
             state.store.set_status(&format!("Blob/default/{name}"), status).unwrap();
         }
         (shared, name, holder)
+    }
+
+    #[tokio::test]
+    async fn blobs_are_fetched_several_at_once_and_the_bytes_are_the_same() {
+        use crate::cluster::pinned_peer::{at, node, shared_with};
+        use std::sync::atomic::Ordering;
+        let ca = crate::pki::Ca::create().unwrap();
+        let files = [b"first".as_slice(), b"second", b"third", b"fourth", b"fifth"];
+        let names: BTreeMap<_, _> = files
+            .into_iter()
+            .map(|bytes| (blake3::hash(bytes).to_hex()[..62].to_string(), bytes))
+            .collect();
+        let served = names.clone();
+        let peer = serving_each(&ca, move |name| served[name]).await;
+        let shared = shared_with("multi-blob", node(&ca, "a"), &[at("b", &peer.address, None)]).await;
+        let addresses = BTreeMap::from([("b".to_string(), peer.address.clone())]);
+        let requests = names.keys().map(|name| (name.clone(), vec!["b".into()])).collect();
+        let dir = dir(&shared);
+        let copying = fetch_many(&shared.cluster.as_ref().unwrap().client, &dir, &addresses, requests);
+        tokio::pin!(copying);
+        // Each request is held halfway through. Three must arrive before any may finish.
+        let full = async {
+            while peer.served.load(Ordering::SeqCst) < 3 {
+                peer.started.notified().await;
+            }
+        };
+        tokio::select! {
+            early = &mut copying => panic!("finished before the peer replied: {early}"),
+            ready = tokio::time::timeout(Duration::from_secs(5), full) => {
+                ready.expect("peer did not receive three simultaneous requests");
+            }
+        }
+        assert_eq!(peer.served.load(Ordering::SeqCst), 3);
+        peer.gate.send(true).unwrap();
+        assert_eq!(copying.await, "");
+        assert_eq!(peer.served.load(Ordering::SeqCst), files.len());
+        for (name, bytes) in names {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
+        }
     }
 
     #[tokio::test]

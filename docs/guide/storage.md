@@ -249,7 +249,14 @@ kith blob get NAME -o backup.tar  # from any node, whichever nodes hold them
   does not hash to its name is thrown away; a holder not heard from for a minute is replaced.
 - Reading needs `get` on `Blob` in its namespace, putting needs `apply`; a Blob cannot be made
   with `kith apply`, so knowing a name lets no other namespace read it.
-- Not yet: a blob passes through the CLI's memory whole; no size limit but the disk.
+- The CLI streams uploads and downloads. When the cluster requires the admin’s signature,
+  a local upload must fit in memory so the CLI can sign it before sending. The limit for that
+  upload is 64 MiB. Larger uploads stop before any blob bytes are sent.
+- With `-o`, a regular file is replaced only after the whole reply arrives. The new file is
+  private to the user. Choose a writable file in a directory where you can create files.
+  Standard output, pipes and character devices receive bytes as they arrive.
+- Each node can fetch up to three missing blobs at once during background replication.
+  Requests for the same blob still share one transfer.
 
 ### Files in and out of a volume
 

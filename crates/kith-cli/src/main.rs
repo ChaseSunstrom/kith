@@ -1153,10 +1153,6 @@ fn unchunk(from: &mut impl std::io::BufRead, to: &mut dyn std::io::Write) -> std
     }
 }
 
-/// One request to kithd whose body (`from`, sent in chunks as it is read) or whose reply
-/// (written to `to` as it comes) is too long to hold: a volume's files. The reply's body,
-/// when it did not go to `to`. An error reading `from` ends the request unfinished, which
-/// kithd takes as no request at all.
 /// Why a body sent as a stream (a volume's files put from stdin or a tar) cannot be sent to a
 /// cluster that says `signing: required`: the digest the signature covers is not known until the
 /// body is all sent, so it goes unsigned, and kithd refuses an unsigned change there. Stays so.
@@ -1167,22 +1163,82 @@ fn streamed_refusal(status: &serde_json::Value) -> Option<&'static str> {
     )
 }
 
+/// Stage regular files beside the destination so a refused or short reply
+/// leaves the previous file untouched. Pipes and devices take a stream directly.
+fn blob_file(kithd: &Kithd, path: &str, output: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let writing = |e| format!("error: writing {}: {e}", output.display());
+    if let Ok(meta) = output.symlink_metadata() {
+        let kind = meta.file_type();
+        if kind.is_fifo() || kind.is_char_device() {
+            let mut file = std::fs::File::options().write(true).open(output).map_err(writing)?;
+            return carry(kithd, "GET", path, None, Some(&mut file)).map(drop);
+        }
+        if !kind.is_file() || meta.permissions().readonly() {
+            return fail(format!("{} is not a writable regular file", output.display()));
+        }
+    }
+    let draft = output.with_file_name(format!(".kith-blob-{}", std::process::id()));
+    let mut file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&draft)
+        .map_err(writing)?;
+    let result =
+        carry(kithd, "GET", path, None, Some(&mut file)).and_then(|_| std::fs::rename(&draft, output).map_err(writing));
+    if result.is_err() {
+        let _ = std::fs::remove_file(draft);
+    }
+    result
+}
+
+enum Upload<'a> {
+    Blob(&'a mut std::fs::File),
+    Volume(&'a mut dyn Read),
+}
+
+/// One request to kithd whose body (`from`, sent in chunks as it is read) or whose reply
+/// (written to `to` as it comes) is too long to hold: a blob or a volume's files. The reply's body,
+/// when it did not go to `to`. An error reading `from` ends the request unfinished, which
+/// kithd takes as no request at all.
 fn carry(
     kithd: &Kithd,
     method: &str,
     path: &str,
-    from: Option<&mut dyn Read>,
+    upload: Option<Upload<'_>>,
     to: Option<&mut dyn std::io::Write>,
 ) -> Result<Vec<u8>, String> {
     use std::io::{BufRead, Write};
-    // (A body sent in chunks is not signed: its digest is not known before it is sent. Where the
-    // cluster requires the admin's signature kithd refuses it unsigned, so it is refused here, and
-    // says why, before any of it is sent. That stays so until a streamed body can be signed.)
-    if from.is_some() && matches!(kithd.route, Route::Socket(_)) {
-        let status: serde_json::Value = request(kithd, "GET", "/v1/cluster", b"")?;
-        if let Some(why) = streamed_refusal(&status) {
-            return fail(why);
+    // A streamed body cannot be signed before its digest is known. On a
+    // signing cluster keep the existing signed upload for bounded blobs.
+    let mut from: Option<&mut dyn Read> = None;
+    if let Some(source) = upload {
+        if matches!(kithd.route, Route::Socket(_)) {
+            let status: serde_json::Value = request(kithd, "GET", "/v1/cluster", b"")?;
+            if let Some(why) = streamed_refusal(&status) {
+                let Upload::Blob(file) = source else {
+                    return fail(why);
+                };
+                const LIMIT: u64 = 64 << 20;
+                let large = "this cluster requires a signature. A signed blob put is limited to 64 MiB";
+                let size = file.metadata().map_err(|e| e.to_string())?.len();
+                if size > LIMIT {
+                    return fail(large);
+                }
+                let mut bytes = Vec::with_capacity(size as usize);
+                // A growing file or a pipe can give more than its reported size.
+                file.take(LIMIT).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if file.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+                    return fail(large);
+                }
+                return raw(kithd, method, path, &bytes);
+            }
         }
+        from = Some(match source {
+            Upload::Volume(reader) => reader,
+            Upload::Blob(file) => file,
+        });
     }
     let asked = if from.is_none() {
         signed(kithd, method, path, b"")?
@@ -1778,18 +1834,18 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("blobs are kept by kithd: leave out --store");
             };
-            // ponytail: a blob passes through memory whole, as a netboot image does;
-            // stream it when blobs outgrow that.
             match command {
                 BlobCommand::Put {
                     file,
                     namespace,
                     copies,
                 } => {
-                    let bytes = std::fs::read(&file).or_else(|e| fail(format!("{}: {e}", file.display())))?;
+                    let mut input = std::fs::File::open(&file).or_else(|e| fail(format!("{}: {e}", file.display())))?;
                     let copies = copies.map_or(String::new(), |copies| format!("&copies={copies}"));
                     let path = format!("/v1/blobs?namespace={}{copies}", escape(&namespace));
-                    let kept: serde_json::Value = request(&kithd, "PUT", &path, &bytes)?;
+                    let reply = carry(&kithd, "PUT", &path, Some(Upload::Blob(&mut input)), None)?;
+                    let kept: serde_json::Value =
+                        serde_json::from_slice(&reply).or_else(|e| fail(format!("reading kithd's reply: {e}")))?;
                     println!("{}", kept["name"].as_str().unwrap_or_default());
                 }
                 BlobCommand::Get {
@@ -1797,14 +1853,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     namespace,
                     output,
                 } => {
-                    use std::io::Write;
                     let path = format!("/v1/blobs/{}/{}", escape(&namespace), escape(&name));
-                    let bytes = raw(&kithd, "GET", &path, b"")?;
-                    let written = match &output {
-                        Some(file) => std::fs::write(file, &bytes),
-                        None => std::io::stdout().write_all(&bytes),
-                    };
-                    written.or_else(|e| fail(format!("writing the blob: {e}")))?;
+                    match output {
+                        Some(file) => blob_file(&kithd, &path, &file)?,
+                        None => {
+                            carry(&kithd, "GET", &path, None, Some(&mut std::io::stdout().lock()))?;
+                        }
+                    }
                 }
             }
         }
@@ -1825,7 +1880,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     let route = route(&namespace, &name);
                     let done = if path.as_os_str() == "-" {
                         STDIN_WAS_INPUT.store(true, std::sync::atomic::Ordering::SeqCst);
-                        carry(&kithd, "PUT", &route, Some(&mut std::io::stdin().lock()), None)?
+                        carry(
+                            &kithd,
+                            "PUT",
+                            &route,
+                            Some(Upload::Volume(&mut std::io::stdin().lock())),
+                            None,
+                        )?
                     } else {
                         // A directory's content, or the one file, under the name it has.
                         let found = std::fs::metadata(&path).or_else(|e| fail(format!("{}: {e}", path.display())))?;
@@ -1842,7 +1903,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         let packing = tar("-cf", dir).arg(what).stdout(Stdio::piped()).spawn();
                         let mut packing = packing.or_else(no_tar)?;
                         let packed = packing.stdout.take().expect("it was asked for");
-                        carry(&kithd, "PUT", &route, Some(&mut Piped(packing, packed)), None)?
+                        carry(
+                            &kithd,
+                            "PUT",
+                            &route,
+                            Some(Upload::Volume(&mut Piped(packing, packed))),
+                            None,
+                        )?
                     };
                     let done: serde_json::Value =
                         serde_json::from_slice(&done).or_else(|e| fail(format!("reading kithd's reply: {e}")))?;

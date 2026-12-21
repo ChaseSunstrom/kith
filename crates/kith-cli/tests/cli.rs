@@ -1760,3 +1760,142 @@ fn help_lists_launch_and_ps_and_run_keeps_its_meaning() {
     let (_, out, _) = sb.kith(&["launch", "--help"]);
     assert!(out.contains("Job") && out.contains("--detach"), "{out}");
 }
+
+// Exercise the actual CLI with less address space than the file. The mock only
+// keeps one block and checks every uploaded byte, including the final chunk.
+#[test]
+fn blob_put_and_get_stream_a_64_mib_blob_within_a_memory_cap() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    let sb = Sandbox::short("blob-stream");
+    let socket = sb.path().join("daemon");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let input = sb.path().join("in");
+    const SIZE: usize = 64 << 20;
+    let block = vec![0x5a; 64 << 10];
+    let write = |to: &mut dyn Write| {
+        for _ in 0..SIZE / block.len() {
+            to.write_all(&block).unwrap();
+        }
+    };
+    write(&mut std::fs::File::create(&input).unwrap());
+    let cli = |args: &[&str]| {
+        Command::new("sh")
+            .args(["-c", "ulimit -c 0 && ulimit -v 49152 && exec \"$@\"", "blob"])
+            .arg(env!("CARGO_BIN_EXE_kith"))
+            .arg("blob")
+            .args(args)
+            .current_dir(sb.path())
+            .env_remove("KITH_STORE")
+            .env("KITH_SOCKET", &socket)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let serve = |child: &mut std::process::Child, required: bool| {
+        listener.set_nonblocking(true).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (conn, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if child.try_wait().unwrap().is_some() {
+                        return;
+                    }
+                    assert!(std::time::Instant::now() < until, "the CLI made no request");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut stream = BufReader::new(conn);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(stream.read_line(&mut head).unwrap() > 0);
+            }
+            if head.starts_with("GET /v1/cluster ") {
+                let body = if required { r#"{"signing":"required"}"# } else { "{}" };
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                continue;
+            }
+            assert!(!required, "no unsigned upload to a signed cluster");
+            if head.starts_with("PUT /v1/blobs?namespace=default&copies=3 ") {
+                assert!(head.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+                let mut got = 0;
+                let mut buf = vec![0; block.len()];
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    let n = usize::from_str_radix(line.trim(), 16).unwrap();
+                    stream.read_exact(&mut buf[..n]).unwrap();
+                    assert_eq!(buf[..n], block[..n]);
+                    let mut end = [0; 2];
+                    stream.read_exact(&mut end).unwrap();
+                    assert_eq!(end, *b"\r\n");
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                assert_eq!(got, SIZE);
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{{\"name\":\"abc\"}}"
+                )
+                .unwrap();
+            } else {
+                let short = head.starts_with("GET /v1/blobs/default/short ");
+                assert!(short || head.starts_with("GET /v1/blobs/default/abc "));
+                write!(stream.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n").unwrap();
+                if short {
+                    stream.get_mut().write_all(b"short").unwrap();
+                } else {
+                    write(stream.get_mut());
+                }
+            }
+            return;
+        }
+    };
+    let mut put = cli(&["put", "in", "--copies", "3"]);
+    serve(&mut put, false);
+    let out = put.wait_with_output().unwrap();
+    assert!(out.status.success(), "put: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, b"abc\n");
+    let mut get = cli(&["get", "abc", "-o", "out"]);
+    serve(&mut get, false);
+    let out = get.wait_with_output().unwrap();
+    assert!(out.status.success(), "get: {}", String::from_utf8_lossy(&out.stderr));
+    let output = sb.path().join("out");
+    let mut file = std::fs::File::open(&output).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), SIZE as u64);
+    let mut buf = vec![0; block.len()];
+    for _ in 0..SIZE / block.len() {
+        file.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, block);
+    }
+    sb.write("out", "keep me");
+    let mut short = cli(&["get", "short", "-o", "out"]);
+    serve(&mut short, false);
+    assert!(!short.wait().unwrap().success());
+    assert_eq!(std::fs::read(&output).unwrap(), b"keep me");
+    std::fs::File::options()
+        .write(true)
+        .open(input)
+        .unwrap()
+        .set_len(SIZE as u64 + 1)
+        .unwrap();
+    let mut signed = cli(&["put", "in"]);
+    serve(&mut signed, true);
+    let out = signed.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("64 MiB"));
+}
