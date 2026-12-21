@@ -1496,8 +1496,18 @@
           "description": "The Volume, in this namespace."
         },
         "every": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "description": "How often: a number and `s`, `m`, `h` or `d` (`24h`)."
+        },
+        "schedule": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A five-field cron schedule in UTC. Specify either this or every."
         },
         "keep": {
           "type": [
@@ -1530,8 +1540,7 @@
         }
       },
       "required": [
-        "volume",
-        "every"
+        "volume"
       ],
       "description": "A Volume's directory as an archive, made every so often by the volume's node and\nkept as a blob (on other nodes too) or in an S3 bucket."
     },

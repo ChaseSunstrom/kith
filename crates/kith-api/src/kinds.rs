@@ -1128,7 +1128,11 @@ spec! {
         /// The Volume, in this namespace.
         pub volume: String,
         /// How often: a number and `s`, `m`, `h` or `d` (`24h`).
-        pub every: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub every: Option<String>,
+        /// A five-field cron schedule in UTC. Specify either this or every.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub schedule: Option<String>,
         /// How many are kept [default: 7].
         #[serde(skip_serializing_if = "Option::is_none")]
         pub keep: Option<u32>,
@@ -2095,11 +2099,16 @@ impl Spec for ImageSpec {
 
 impl Spec for BackupSpec {
     fn check(&self) -> Result<(), String> {
-        if every(&self.every).is_none() {
-            return Err(format!(
-                "every: `{}` is not a number and s, m, h or d (`24h`)",
-                self.every
-            ));
+        match (self.every.as_deref(), self.schedule.as_deref()) {
+            (Some(period), None) => {
+                if every(period).is_none() {
+                    return Err(format!("every: `{period}` is not a number and s, m, h or d (`24h`)"));
+                }
+            }
+            (None, Some(schedule)) => {
+                crate::cron::Schedule::parse(schedule).map_err(|e| format!("schedule: {e}"))?;
+            }
+            _ => return Err("give exactly one of every or schedule".into()),
         }
         let Some(s3) = &self.s3 else { return Ok(()) };
         // (What is in a URL's path as it is written, and signed as it is written.)

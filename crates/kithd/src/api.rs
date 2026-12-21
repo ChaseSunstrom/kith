@@ -97,6 +97,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/metrics", get(crate::metrics::serve))
         .route("/v1/restart/{*key}", post(restart))
         .route("/v1/blobs", axum::routing::put(crate::blobs::put))
+        .route("/v1/backups/{namespace}/{name}/now", post(backup_now))
         .route("/v1/backups/{namespace}/{name}/restore", post(crate::backups::restore))
         .route("/v1/blobs/{namespace}/{name}", get(crate::blobs::get))
         .route(
@@ -454,7 +455,7 @@ fn back_takes(store: &Store, key: &str, to: u64) -> Vec<Right> {
 /// with an Identity's name on it is refused.
 ///
 /// Not every route an Identity reaches is decided here. Seat activity (`seats.rs`), `/v1/lock`
-/// and the duress routes (`crypt.rs`), blobs, volume files, backups and the node routes of
+/// and the duress routes (`crypt.rs`), blobs, volume files, restores and the node routes of
 /// `cluster.rs` ask [`permit`] as the request arrives and then `submit` or `write` with no
 /// caller: they are decided once, and a Role taken away meanwhile does not stop them (T-0555).
 /// Before a caller is passed with them, this must learn their commands: seat activity writes a
@@ -465,6 +466,16 @@ pub(crate) fn refused(store: &Store, caller: &Caller, command: &Command) -> Opti
         Command::Apply { resources, .. } => takes(store, resources),
         Command::Rollback { key, to, .. } => back_takes(store, key, *to),
         Command::Delete { key } => vec![right_of(Verb::Delete, key)],
+        // Only the request field can be written by an Identity. The
+        // archive list and the outcome belong to the controller.
+        Command::Patch { statuses }
+            if let [(key, fields)] = statuses.as_slice()
+                && key.starts_with("Backup/")
+                && fields.len() == 1
+                && fields.get("asked").is_some_and(serde_json::Value::is_u64) =>
+        {
+            backup_rights(key)
+        }
         _ => {
             return Some(format!(
                 "{caller} may not write this to the store: it is not an apply, a delete or a rollback"
@@ -771,6 +782,46 @@ async fn watch(
             "resources": seen(store, &caller, Verb::Watch, kind).collect::<Vec<_>>(),
         }))
     })
+}
+
+/// Asking for a backup exercises the same rights as applying it. The
+/// requesting CLI also needs to read the result.
+fn backup_rights(key: &str) -> Vec<Right> {
+    let mut rights = reached(&[place_of(key)]);
+    rights.push(right_of(Verb::Apply, key));
+    rights.push(right_of(Verb::Get, key));
+    rights
+}
+
+async fn backup_now(
+    State(shared): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    Path((namespace, name)): Path<(String, String)>,
+) -> Reply<serde_json::Value> {
+    let key = format!("Backup/{namespace}/{name}");
+    allowed(&shared, &caller, |_| backup_rights(&key))?;
+    let Json(asked) = read(&shared, |store| {
+        let backup = store.get(&key).ok_or_else(|| Error::NotFound(key.clone()))?;
+        let now = kith_api::store::now();
+        let Some(status) = &backup.status else {
+            return Ok(now);
+        };
+        let last = status["backups"]
+            .as_array()
+            .and_then(|b| b.last())
+            .and_then(|b| b["at"].as_u64());
+        let tried = last.max(status["tried"].as_u64()).unwrap_or_default();
+        // Share a pending request, but never acknowledge a previous copy
+        // or failure just because it occurred in this same second.
+        Ok(status["asked"]
+            .as_u64()
+            .filter(|asked| *asked > tried)
+            .unwrap_or_else(|| now.max(tried.saturating_add(1))))
+    })?;
+    let fields = serde_json::Map::from_iter([("asked".to_string(), asked.into())]);
+    let statuses = vec![(key.clone(), fields)];
+    change(&shared, &caller, "backup", vec![key], Command::Patch { statuses }).await?;
+    Ok(Json(serde_json::json!({"asked":asked})))
 }
 
 async fn get_one(
@@ -1259,6 +1310,35 @@ spec: {}
         assert!(reach(&shared, &Caller::Admin, &repo(login)).is_ok());
         assert!(reach(&shared, &Caller::Admin, &share).is_ok());
         assert!(reach(&shared, &Caller::Admin, &backup).is_ok());
+        shared.store.lock().unwrap().store.apply(backup[0].clone()).unwrap();
+        let ask = |who| {
+            backup_now(
+                State(shared.clone()),
+                Extension(who),
+                Path(("default".into(), "b".into())),
+            )
+        };
+        assert!(ask(bob.clone()).await.is_err());
+        let key = "Backup/default/b";
+        assert!(shared.store.lock().unwrap().store.get(key).unwrap().status.is_none());
+        let answer = ask(Caller::Admin).await.ok().expect("admin may request a backup").0;
+        let asked = answer["asked"].as_u64().unwrap();
+        assert!(asked > 0);
+        assert_eq!(
+            ask(Caller::Admin).await.ok().expect("admin may request a backup").0["asked"],
+            asked
+        );
+        {
+            let state = shared.store.lock().unwrap();
+            assert_eq!(state.store.get(key).unwrap().status.as_ref().unwrap()["asked"], asked);
+            let other = Command::Patch {
+                statuses: vec![(
+                    key.to_string(),
+                    serde_json::Map::from_iter([("backups".into(), serde_json::json!([]))]),
+                )],
+            };
+            assert!(refused(&state.store, &Caller::Admin, &other).is_some());
+        }
         // An Image gives a Volume's files to every process of every node: leave to read it.
         let image = one("apiVersion: kith.dev/v1\nkind: Image\nmetadata: {name: i}\nspec: {volume: v}\n");
         assert!(reach(&shared, &bob, &image).is_ok(), "bob may read Volumes");

@@ -48,6 +48,21 @@ struct Job {
     backups: Vec<Value>,
 }
 
+/// A new Backup starts with one copy. After a gap, make at most one
+/// catch-up copy. Bound the search even after a long shutdown.
+fn scheduled(text: &str, since: u64, now: u64) -> bool {
+    let Some(elapsed) = now.checked_sub(since) else {
+        return false;
+    };
+    let Ok(schedule) = kith_api::cron::Schedule::parse(text) else {
+        return false;
+    };
+    elapsed > 8 * 86400
+        || (since / 60 + 1..=now / 60)
+            .rev()
+            .any(|minute| schedule.due(minute * 60))
+}
+
 /// The Backups of volumes on `me` that are due at `now`.
 fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
     let job = |backup: &kith_api::Resource| {
@@ -58,10 +73,22 @@ fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
         let backups = status["backups"].as_array().cloned().unwrap_or_default();
         let last = backups.last().and_then(|last| last["at"].as_u64());
         let tried = status["tried"].as_u64();
-        let wait = every(&spec.every)?;
-        let wait = if tried > last { wait.min(AGAIN) } else { wait };
         let since = tried.max(last);
-        since.is_none_or(|since| now >= since + wait).then(|| Job {
+        let requested = status["asked"]
+            .as_u64()
+            .is_some_and(|asked| Some(asked) > since && asked <= now);
+        let ready = requested
+            || since.is_none_or(|since| {
+                let wait = spec.every.as_deref().and_then(every);
+                if tried > last {
+                    now.saturating_sub(since) >= wait.unwrap_or(AGAIN).min(AGAIN)
+                } else if let Some(wait) = wait {
+                    now.saturating_sub(since) >= wait
+                } else {
+                    spec.schedule.as_deref().is_some_and(|text| scheduled(text, since, now))
+                }
+            });
+        ready.then(|| Job {
             key: backup.key(),
             namespace,
             name: backup.metadata.name.clone(),
@@ -1315,6 +1342,44 @@ mod tests {
         // One that failed is tried again in ten minutes, not in an hour and not at once.
         let failed = store(json!({ "backups": [{ "at": 1000, "blob": "x", "size": 1 }], "tried": 4600 }));
         assert_eq!((due_on(&failed, "a", 5199), due_on(&failed, "a", 5200)), (0, 1));
+    }
+
+    #[test]
+    fn backups_asked_now_runs_once_even_after_a_failure() {
+        let job = |asked: u64, tried: u64, made: u64| {
+            store(json!({
+                "asked":asked,"tried":tried,"backups":[{"at":made}]
+            }))
+        };
+        let pending = job(1100, 1099, 1000);
+        assert_eq!(due(&pending, "a", 1100).len(), 1);
+        assert!(due(&pending, "b", 1100).is_empty());
+        assert!(due(&pending, "a", 1099).is_empty());
+        assert!(due(&job(1100, 1100, 1000), "a", 1101).is_empty());
+        assert!(due(&job(1100, 1099, 1100), "a", 1101).is_empty());
+    }
+
+    #[test]
+    fn backups_schedule_uses_utc_minutes_and_catches_up_once() {
+        let scheduled = |status| {
+            let mut store = store(status);
+            let mut b = store.get("Backup/default/nightly").unwrap().clone();
+            b.spec = json!({"volume":"data","schedule":"0 3 * * *"});
+            store.apply(b).unwrap();
+            store
+        };
+        let at = 3 * 3600;
+        let before = scheduled(json!({"backups":[{"at":60}]}));
+        assert!(due(&before, "a", at - 1).is_empty());
+        assert_eq!(due(&before, "a", at).len(), 1);
+        assert_eq!(due(&before, "a", at + 61).len(), 1);
+        let made = scheduled(json!({"backups":[{"at":at+1}]}));
+        assert!(due(&made, "a", at + 59).is_empty());
+        assert!(due(&made, "a", at - 5).is_empty());
+        assert_eq!(due(&made, "a", at + 86400).len(), 1);
+        let failed = scheduled(json!({"tried":at}));
+        assert!(due(&failed, "a", at + AGAIN - 1).is_empty());
+        assert_eq!(due(&failed, "a", at + AGAIN).len(), 1);
     }
 
     #[test]

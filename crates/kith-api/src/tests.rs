@@ -1441,6 +1441,14 @@ fn a_backup_says_how_often_and_sends_keys_over_tls_only() {
             "{{ volume: data, every: 1h, s3: {{ endpoint: '{endpoint}', bucket: '{bucket}', secret: keys }} }}"
         ))
     };
+    backup("{ volume: data, schedule: '0 3 * * *' }").unwrap();
+    for bad in [
+        "{ volume: data }",
+        "{ volume: data, every: 1d, schedule: '0 3 * * *' }",
+        "{ volume: data, schedule: '0 25 * * *' }",
+    ] {
+        assert!(backup(bad).unwrap_err().contains("schedule"), "{bad}");
+    }
     s3("https://s3.example.org", "backups").unwrap();
     assert!(s3("http://127.0.0.1:9000", "backups").unwrap_err().contains("https://"));
     assert!(s3("http://s3.example.org", "backups").unwrap_err().contains("https://"));

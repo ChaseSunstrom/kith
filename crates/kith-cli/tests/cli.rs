@@ -2001,3 +2001,48 @@ fn seat_activity_posts_the_state() {
         assert!(reason.contains(why), "{reason}");
     }
 }
+
+#[test]
+fn backup_now_waits_for_the_requested_archive() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let sb = Sandbox::short("backup-now");
+    let polls = AtomicUsize::new(0);
+    let (socket, seen) = fake_kithd(&sb, move |method, _, _| {
+        if method == "POST" {
+            return r#"{"asked":100}"#.into();
+        }
+        let at = if polls.fetch_add(1, Ordering::Relaxed) == 0 {
+            99
+        } else {
+            101
+        };
+        serde_json::json!({"status":{"tried":98,"backups":[{"at":at}]}}).to_string()
+    });
+    let (code, out, err) = kith_at(&socket.0, &["backup", "now", "nightly", "-n", "team", "--timeout", "5"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("nightly") && out.contains("101"), "{out}");
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls[0], "POST /v1/backups/team/nightly/now ");
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1], "GET /v1/resources/Backup/team/nightly ");
+    assert_eq!(calls[1], calls[2]);
+}
+
+#[test]
+fn backup_now_reports_a_failed_try_and_times_out_without_a_second_request() {
+    for (tag, tried, expected) in [("failed", 100, "archive failed"), ("waiting", 98, "timeout")] {
+        let sb = Sandbox::short(tag);
+        let (socket, seen) = fake_kithd(&sb, move |method, _, _| {
+            if method == "POST" {
+                return r#"{"asked":100}"#.into();
+            }
+            serde_json::json!({"status":{"tried":tried,"message":"archive failed"}}).to_string()
+        });
+        let (code, _, err) = kith_at(&socket.0, &["backup", "now", "nightly", "--timeout", "1"]);
+        assert_ne!(code, 0);
+        assert!(err.contains(expected), "{err}");
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.iter().filter(|s| s.starts_with("POST ")).count(), 1);
+        assert!(calls.len() <= 3, "busy poll");
+    }
+}

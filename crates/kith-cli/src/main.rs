@@ -425,6 +425,12 @@ enum VolumeCommand {
 
 #[derive(Subcommand)]
 enum BackupCommand {
+    /// Request a backup and wait up to --timeout seconds for the archive
+    Now {
+        name: String,
+        #[arg(short, long, default_value = DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
     /// Unpack a backup of the Backup NAME into its volume, which must be empty
     Restore {
         name: String,
@@ -1853,6 +1859,53 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 println!(
                     "{} asks for {holder} (revision {revision}): `kith get deviceclaim {claim}` shows who holds it",
                     change.after.key()
+                );
+            }
+        }
+        Command::Backup {
+            command: BackupCommand::Now { name, namespace },
+        } => {
+            let Backend::Daemon(mut kithd) = backend()? else {
+                return fail("a backup is made by kithd: leave out --store");
+            };
+            let namespace = encode_path(&namespace, false);
+            let part = encode_path(&name, false);
+            let start = std::time::Instant::now();
+            let path = format!("/v1/backups/{namespace}/{part}/now");
+            let queued: serde_json::Value = request(&kithd, "POST", &path, b"")?;
+            let asked = queued["asked"]
+                .as_u64()
+                .ok_or("kithd did not return a backup request time")?;
+            let path = format!("/v1/resources/Backup/{namespace}/{part}");
+            loop {
+                kithd.timeout = timeout.saturating_sub(start.elapsed());
+                if kithd.timeout.is_zero() {
+                    return fail(format!(
+                        "{name}: still waiting for the backup after {} s (--timeout). Check its status with kith get backup",
+                        timeout.as_secs()
+                    ));
+                }
+                let backup: serde_json::Value = request(&kithd, "GET", &path, b"")?;
+                let status = &backup["status"];
+                if let Some(at) = status["backups"]
+                    .as_array()
+                    .and_then(|entries| entries.last())
+                    .and_then(|last| last["at"].as_u64())
+                    .filter(|at| *at >= asked)
+                {
+                    println!("{name}: backup kept at {at}");
+                    break;
+                }
+                if status["tried"].as_u64().is_some_and(|tried| tried >= asked) {
+                    return fail(format!(
+                        "{name}: {}",
+                        status["message"].as_str().unwrap_or("backup failed")
+                    ));
+                }
+                std::thread::sleep(
+                    timeout
+                        .saturating_sub(start.elapsed())
+                        .min(std::time::Duration::from_secs(1)),
                 );
             }
         }

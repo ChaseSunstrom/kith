@@ -316,6 +316,18 @@ spec:
   keep: 7           # how many are kept (7 unless said)
 ```
 
+- To run daily at 03:00 UTC, replace `every: 24h` with `schedule: "0 3 * * *"`.
+  Choose exactly one. A new Backup takes its first copy right away. Later
+  copies follow the interval or the [CronJob](workloads.md) schedule in UTC.
+  After a gap the node makes at most one catch-up copy. After more than eight
+  days without a copy or an attempt, it takes a fresh copy on its next check.
+- Run `kith backup now nightly` to request a copy at the next controller check
+  (normally within ten seconds). The command waits for the new archive or a
+  failed attempt. Requests that overlap can share one copy. Use
+  `kith backup now nightly --timeout 300` to wait up to five minutes.
+  Timing out leaves the request pending. Check `kith get backup nightly -o json`
+  before asking again. You need permission to read and apply the Backup and
+  to read Volumes and Secrets in its namespace.
 - The node the volume is on makes a tar of its directory when one is due and keeps it as a blob
   (`copies`, 2 unless said). `status.backups` lists them, oldest first (`at`, `size`, `blob`).
   One that fails says why in `status.message` and is tried again in ten minutes.
