@@ -12,6 +12,11 @@
         [ "$test" != quota ] || command -v socat >/dev/null 2>&1 || skip "no socat to restart a node with"
         [ "$test" != home ] || command -v socat >/dev/null 2>&1 || skip "no socat to reset and stop a node with"
         [ "$test" != latecard ] || command -v socat >/dev/null 2>&1 || skip "no socat to plug a card in with"
+        if [ "$test" = rollout ]; then
+            for tool in debugfs e2fsck; do
+                command -v "$tool" >/dev/null 2>&1 || skip "no $tool to read the state disks after power loss"
+            done
+        fi
         if [ "$test" = pods ]; then
             command -v socat >/dev/null 2>&1 || skip "no socat to plug a keyboard in with"
         fi
@@ -359,6 +364,7 @@ EOF
                 -netdev "user,id=out,hostfwd=tcp:127.0.0.1:$((port + $1))-:7443,hostfwd=tcp:127.0.0.1:$((port + 4 + $1))-:$inside${https:+,hostfwd=tcp:127.0.0.1:$((port + 10 + $1))-:443}$guest${net_restrict-,restrict=on}" -device "virtio-net-pci,netdev=out,mac=52:54:00:00:0a:0$1" $dumps ${ports-} \
                 -smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=kith.hostname=n$1 kith.ip=10.9.0.$1/24$gateway${nolink:+ KITH_NO_LINK=1} -- --listen ${listen:-0.0.0.0:7443} --advertise 10.9.0.$1:7443 $more $lan ${2:-}" \
                 -serial "file:$work/n$1.log" -monitor "unix:$work/keys$1,server,nowait" </dev/null >/dev/null 2>&1 8>&- &
+            if [ "$test" = rollout ]; then rollout_vms="${rollout_vms:-} $!"; fi
             vms="$vms $!"
         }
         field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]], end="")' "$1"; }
@@ -661,5 +667,34 @@ print(",".join(sorted(((n.get("status") or {}).get("os") or {}).get("releaseKeys
             sleep 1
         done
         [ "$(($(starts 1 a) + $(starts 2 a) + $(starts 3 a)))" = 6 ] || fail "expected three tries of the broken release on one node"
+        # Cut power without a guest shutdown. The two successful nodes must
+        # have forgotten the attempt. The one which fell back must have kept
+        # its complete marker. Replay ext4 journals on copies, never the disks.
+        for n in 1 2 3; do
+            echo quit | socat - "unix-connect:$work/keys$n" >/dev/null
+        done
+        for pid in $rollout_vms; do
+            wait "$pid" || fail "a rollout guest was lost before the power cut"
+        done
+        for n in 1 2 3; do
+            disk=$work/n$n.raw
+            sfdisk -l -o Start,Sectors,Name "$disk" | awk '$3 == "state" {print $1, $2}' >"$work/state.at"
+            read -r start sectors <"$work/state.at" || fail "no state on rollout node $n"
+            part=$work/recovered.ext4
+            dd if="$disk" of="$part" bs=512 skip="$start" count="$sectors" status=none
+            e2fsck -p -E journal_only "$part" || [ $? = 1 ] || fail "cannot replay node $n's journal"
+            debugfs -R 'ls -p /' "$part" >"$work/root.list" 2>/dev/null
+            grep -q '^/2/04' "$work/root.list" || fail "cannot read node $n's recovered state"
+            if grep -aqF 'slot a did not come up in 3 tries: this is slot b' "$work/n$n.log"; then
+                debugfs -R 'cat /os-update.json' "$part" 2>/dev/null | python3 -c '
+import json, sys
+marker = json.load(sys.stdin)
+sys.exit(marker.get("version") != "9.0.0-broken" or marker.get("why") != "")
+' || fail "node $n lost the failed update marker"
+            else
+                ! grep -qF '/os-update.json/' "$work/root.list" || fail "node $n retained a stale update marker"
+            fi
+        done
+        echo "vm.sh: ok: after a power cut only the node that fell back retained a complete update marker"
         echo "vm.sh: ok: three nodes, claimed and joined over TLS; a first release by a key their image was not built with refused; a forged release refused; a signed one taken by all three, one at a time, as one cluster, and with it the key it handed over to; a release under their floor and one by the key left out refused; one that cannot start, signed by the new key, tried by one node, which came back, and the plan paused: $line"
         exit 0

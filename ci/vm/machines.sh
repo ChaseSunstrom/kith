@@ -36,6 +36,9 @@
         vm() { # NAME [QEMU's arguments]: a machine whose serial console is logged and can be typed at
             name=$1
             shift
+            # Reusing a guest name (alpha after the trial boots): hears
+            # can run before QEMU opens the log. Drop the previous boot first.
+            : >"$work/$name.log"
             timeout --foreground "$time" qemu-system-x86_64 -enable-kvm -cpu host -m 512 -smp 2 -display none -no-reboot \
                 -machine q35 -bios "$firmware" "$@" \
                 -chardev "socket,id=tty,path=$work/$name.tty,server=on,wait=off,logfile=$work/$name.log" -serial chardev:tty \
@@ -188,6 +191,27 @@ sys.exit(1)
 
         # Answers on the stick: the only disk, a name, a fixed address, a new cluster.
         blank alpha
+        # Cut power while copying the image. Throttle only the disposable
+        # target so polling the console cannot miss the write. Require a real
+        # GPT header on it and an unfinished tail before retrying that disk.
+        monitor=unix:$work/install-cut.mon,server=on,wait=off
+        # shellcheck disable=SC2046
+        vm install-cut $(drive alpha.stick) -drive "file=$work/alpha.disk,format=raw,if=virtio,throttling.bps-write=16777216"
+        monitor=
+        hears install-cut 'kithd: install: 10%'
+        tries=0
+        until cmp -s -n 512 -i 512 "$osdir/kith-os.raw" "$work/alpha.disk"; do
+            tries=$((tries + 1))
+            [ "$tries" -lt 100 ] || fail "no primary GPT on the interrupted disk"
+            sleep 0.05
+        done
+        echo quit | socat - "unix-connect:$work/install-cut.mon" >/dev/null
+        wait "$vm" || fail "could not stop the installer during the write"
+        ! grep -aqF 'kithd: install: 100%' "$work/install-cut.log" || fail "the installer finished before the cut"
+        tail_at=$(($(stat -c %s "$osdir/kith-os.raw") - 512))
+        cmp -s -n 512 -i "$tail_at:0" "$work/alpha.disk" /dev/zero ||
+            fail "the end of the image reached the disk before the cut"
+        echo "vm.sh: power cut during install, retrying the same partial disk"
         # (The picture is drawn whatever the answers' source: the disk written part of the way,
         # then the end screen, both as the site draws them, with no kernel text on them.)
         monitor=unix:$work/install-alpha.mon,server=on,wait=off

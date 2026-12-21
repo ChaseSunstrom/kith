@@ -723,6 +723,11 @@ with open(sys.argv[1], "r+b") as disk:
                 done
                 echo "vm.sh: the machine gave its key again after $tries tries of 0.2 s"
                 ! grep -aqF 'has locked this node' "$work/beta3.log" || fail "the unlocked machine restarted as if locked"
+                # A second boot need not repeat the lock message. Count
+                # starts of the installed kernel across unlock and key return.
+                [ "$(grep -ac 'Kernel command line:.*kith.slot=' "$work/beta3.log")" = 1 ] ||
+                    fail "expected one boot from the locked state through unlock and key return"
+                echo "vm.sh: ok: one boot through unlock and key return"
                 # An update given to a node whose key holder is off: it is written to slot b and started
                 # there with no key, so slot b stays on trial (not marked good), and after three starts
                 # without its key the boot loader is back on slot a. Read from beta's ESP, where the counter is.

@@ -98,7 +98,7 @@ if vm_test_in "$test" \
     boot() { # [more of QEMU's arguments]: $once empty lets the guest restart itself
         : >"$work/log"
         timeout --foreground "$time" qemu-system-x86_64 -enable-kvm -cpu host -m 512 -smp 2 -display none ${once:+-no-reboot} \
-            -machine q35 -bios "$firmware" -drive "file=$work/disk.raw,format=raw,if=virtio" \
+            -machine q35 -bios "$firmware" -drive "file=$work/${boot_image:-disk.raw,format=raw},if=virtio" \
             -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:7443${net_restrict-,restrict=on}" -device virtio-net-pci,netdev=n0 \
             -smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=$more" "$@" \
             -serial "file:$work/log" -monitor "unix:$work/keys,server,nowait" </dev/null >/dev/null 2>&1 8>&- &
@@ -209,6 +209,16 @@ if vm_test_in "$test" \
     # blank partition can start a node. A zero head alone never permits it.
     if [ "$test" = image ] && [ -z "${KITH_OS_SPEC:-}" ]; then
         second_resident=$resident
+        # Exercise QEMU's qcow2 driver as well as the raw image. Write only
+        # to our own copy, including the ESP changes made by the firmware.
+        cp "$osdir/kith-os.qcow2" "$work/image.qcow2"
+        boot_image=image.qcow2,format=qcow2 boot $wd
+        up
+        said 'kithd: init: state on /dev/vda7' || fail "the qcow2 did not mount its state"
+        restart
+        qemu-img check -q -f qcow2 "$work/image.qcow2" || fail "the qcow2 is damaged after a boot"
+        echo "vm.sh: ok: booted the qcow2 and verified it after shutdown"
+
         cp "$osdir/kith-os.raw" "$work/disk.raw"
         read -r offset sectors <<EOF
 $(sfdisk -l -o Start,Sectors,Name "$work/disk.raw" | awk '$3 == "state" { print $1, $2 }')
