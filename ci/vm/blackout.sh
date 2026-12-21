@@ -15,6 +15,21 @@
 [ "$time" -gt 1800 ] || time=1800
 mkdir "$work/tpm1" "$work/tpm2"
 
+# The installer has no signed slot header. Give the two TPM voters a real
+# signed release, as in the TPM test. Only the update is in the web root.
+command -v xxd >/dev/null 2>&1 || skip "no xxd to make a test release key"
+(umask 077 && openssl genpkey -algorithm ed25519 -outform DER | xxd -p -c 256 >"$work/signer")
+public=$(xxd -r -p <"$work/signer" | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | xxd -p -c 64)
+KITH_RELEASE_KEY="$public" KITH_OS_VERSION=9.1.0 sh "$root/os/build.sh" --out "$work/release" >&2
+mkdir "$work/www"
+mv "$work/release/kith-os.update" "$work/www/voter.update"
+signature=$(sh "$root/os/update.sh" --sign "$work/signer" "$work/www/voter.update")
+web_up "$work/www" $((port + 7)) || fail "the local release server did not start"
+# lan expands a list of arguments. Keep the forward's command a single word.
+printf '#!/bin/sh\nexec socat - TCP:127.0.0.1:%s\n' "$((port + 7))" >"$work/serve-release"
+chmod 700 "$work/serve-release"
+net_restrict=",restrict=on,guestfwd=tcp:10.0.2.100:80-cmd:$work/serve-release"
+
 # The cluster's admin, through node N: N METHOD PATH [FILE with JSON to send].
 api() {
     curl -sf --max-time "${patience:-10}" --cacert "$work/ca.pem" --cert "$work/cert.pem" --key "$work/key.pem" \
@@ -52,10 +67,10 @@ power() { # N LOG
             [ "$tries" -lt 50 ] || fail "swtpm $n did not start"
             sleep 0.1
         done
-        vm "$log" -m 1024 -pidfile "$work/$log.pid" $(drive "n$n.disk") $(lan "$n") \
+        vm "$log" -m 1024 -pidfile "$work/n$n.pid" $(drive "n$n.disk") $(lan "$n") \
             -chardev "socket,id=tpmc,path=$work/tpm$n.sock" -tpmdev emulator,id=tpm0,chardev=tpmc -device tpm-tis,tpmdev=tpm0
     else
-        vm "$log" -m 1024 -pidfile "$work/$log.pid" $(drive "n$n.disk") $(lan "$n")
+        vm "$log" -m 1024 -pidfile "$work/n$n.pid" $(drive "n$n.disk") $(lan "$n")
     fi
     eval "boot$n=\$vm"
 }
@@ -71,6 +86,9 @@ forget() { # PID...
 install() { # N [TOKEN]: the installer, with its answers on a stick, on a blank disk (join the cluster at n1 by TOKEN)
     {
         printf 'disk: only\nhostname: n%s\nip: 10.9.0.%s/24\nencrypt: true\n' "$1" "$1"
+        if [ "$1" -lt 3 ]; then
+            printf 'releaseKey: "%s"\nlanReleases: true\n' "$public"
+        fi
         [ -z "${2:-}" ] || printf 'join:\n  address: 10.9.0.1:7443\n  token: %s\n' "$2"
     } >"$work/n$1.yaml"
     stick "n$1" "$work/n$1.yaml"
@@ -113,9 +131,44 @@ echo "vm.sh: four nodes installed with their state encrypted: n1, n2 and n3 cont
 # Each node's key is held by the others now (and off its own disk); n1 and n2 seal theirs to
 # their TPMs, n3 and n4 have none and go on asking.
 for n in 1 2 3 4; do until_ok "the cluster holds n$n's key" held "n$n"; done
+# Run the update on one voter at a time, leaving a majority to hand
+# its key back. Keep n3 available for requests while either one restarts.
+upgrade() { # N BOOT-PID TPM-PID
+    api 3 GET "/v1/resources/Node/n$1" >"$work/node.json"
+    python3 - "$work/node.json" "$public" "$signature" >"$work/upgrade.json" <<'PYTHON'
+import json, sys
+node = json.load(open(sys.argv[1]))
+if isinstance(node, list):
+    node, = node
+node["metadata"].pop("revision", None)
+node["metadata"].setdefault("labels", {})["ring"] = "sealed"
+release = {"version": "9.1.0", "image": "http://10.0.2.100/voter.update",
+           "publicKey": sys.argv[2], "signature": sys.argv[3]}
+plan = {"release": "voter", "selector": {"ring": "sealed"}}
+json.dump([node, {"apiVersion": "kith.dev/v1", "kind": "OSRelease", "metadata": {"name": "voter"}, "spec": release},
+           {"apiVersion": "kith.dev/v1", "kind": "UpdatePlan", "metadata": {"name": "voters"}, "spec": plan}], sys.stdout)
+PYTHON
+    api 3 POST /v1/apply "$work/upgrade.json" >/dev/null || fail "n$1 did not get its update plan"
+    tries=0
+    while kill -0 "$2" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 300 ] || fail "n$1 did not restart for its signed release"
+        sleep 1
+    done
+    wait "$2" || fail "n$1 did not restart cleanly"
+    kill "$3" 2>/dev/null || true
+    wait "$3" 2>/dev/null || true
+    forget "$2" "$3"
+    hears "n$1" 'kith OS 9.1.0 is in the other slot: restarting into it'
+    power "$1" "n$1signed"
+    hears "n$1signed" 'slot b is good'
+    until_ok "n$1 serves after its signed release" api "$1" GET "/v1/resources/Node/n$1" >/dev/null
+}
+upgrade 2 "$boot2" "$tpm2"
+upgrade 1 "$boot1" "$tpm1"
 for n in 1 2; do
     [ "$(api $((3 - n)) POST "/v1/lock/n$n?do=seal" | field seal)" = True ] || fail "n$n could not be told to seal its key"
-    hears "n$n" "this machine's TPM holds the key of its state"
+    hears "n${n}signed" "this machine's TPM holds the key of its state"
     until_ok "n$n's NodeKey says it is sealed" sealed "n$n"
 done
 for n in 3 4; do ! sealed "n$n" || fail "n$n, which has no TPM, says its key is sealed"; done
