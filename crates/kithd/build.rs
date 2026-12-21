@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    write_site(&dir, &PathBuf::from(std::env::var("OUT_DIR").unwrap()));
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    write_site(&dir, &out);
+    write_ui(&dir, &out);
     features_table();
     println!("cargo::rerun-if-changed=../kith-cli/no-unwind.ld");
     println!("cargo::rerun-if-changed=kithd.order");
@@ -25,7 +27,6 @@ fn main() {
         return;
     }
     // Written where cargo builds (see kith-cli's build.rs).
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let script = out.join("no-unwind.ld");
     let unwind = include_str!("../kith-cli/no-unwind.ld");
     let arg = |arg: String| println!("cargo::rustc-link-arg-bins={arg}");
@@ -63,6 +64,23 @@ fn main() {
     arg(format!("-Wl,-T,{}", script.display()));
     arg("-Wl,--no-eh-frame-hdr".into());
     arg("-Wl,-z,pack-relative-relocs".into());
+}
+
+/// Compress the public text assets once. GzEncoder omits the source name and timestamp.
+fn write_ui(dir: &Path, out: &Path) {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    println!("cargo::rerun-if-changed=ui");
+    for file in std::fs::read_dir(dir.join("ui")).unwrap() {
+        let path = file.unwrap().path();
+        if !matches!(path.extension().and_then(|e| e.to_str()), Some("js" | "html" | "css")) {
+            continue;
+        }
+        let compressed = out.join(format!("{}.gz", path.file_name().unwrap().to_str().unwrap()));
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&std::fs::read(path).unwrap()).unwrap();
+        std::fs::write(compressed, encoder.finish().unwrap()).unwrap();
+    }
 }
 
 /// What the installer's picture (src/install/fb.rs) is drawn with, written to OUT_DIR/site.rs:

@@ -1485,6 +1485,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "clap",
+ "flate2",
  "futures-util",
  "hyper",
  "hyper-util",

@@ -12,7 +12,7 @@ use crate::Shared;
 use crate::access::{Caller, Grants};
 use crate::api::{ApiError, Reply};
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -23,47 +23,34 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// The page: name under `/ui/`, content type, content.
-const FILES: [(&str, &str, &[u8]); 9] = [
-    ("", "text/html; charset=utf-8", include_bytes!("../ui/index.html")),
-    ("app.css", "text/css; charset=utf-8", include_bytes!("../ui/app.css")),
-    (
-        "app.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../ui/app.js"),
-    ),
-    (
-        "forms.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../ui/forms.js"),
-    ),
-    (
-        "install.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../ui/install.js"),
-    ),
-    // The QR code of a peer's WireGuard configuration, drawn in the page: no library, no service.
-    ("qr.js", "text/javascript; charset=utf-8", include_bytes!("../ui/qr.js")),
-    // The overview (the main page): tiles, a panel per measure from `/v1/metrics`, drawn as SVG here.
-    (
-        "dash.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../ui/dash.js"),
-    ),
-    // The Terminal and Files tabs: a shell over a WebSocket and a Volume's files, in the page's own code.
-    (
-        "shell.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../ui/shell.js"),
-    ),
-    // The page's face (Overpass, SIL OFL: its copyright and licence are in the file's own
-    // name table and in docs/fonts/OFL.txt). The website's copy: there is one in the tree.
-    (
-        "overpass.woff2",
-        "font/woff2",
-        include_bytes!("../../../docs/fonts/overpass.woff2"),
-    ),
-];
+// A single allowlist for the shipped files and the uncompressed originals in tests.
+// The font is already compressed. Its copyright and licence are in docs/fonts/OFL.txt.
+type Files = [(&'static str, &'static str, &'static [u8]); 9];
+macro_rules! files {
+    ($text:ident) => {
+        [
+            ("", "text/html; charset=utf-8", $text!("index.html")),
+            ("app.css", "text/css; charset=utf-8", $text!("app.css")),
+            ("app.js", "text/javascript; charset=utf-8", $text!("app.js")),
+            ("forms.js", "text/javascript; charset=utf-8", $text!("forms.js")),
+            ("install.js", "text/javascript; charset=utf-8", $text!("install.js")),
+            ("qr.js", "text/javascript; charset=utf-8", $text!("qr.js")),
+            ("dash.js", "text/javascript; charset=utf-8", $text!("dash.js")),
+            ("shell.js", "text/javascript; charset=utf-8", $text!("shell.js")),
+            (
+                "overpass.woff2",
+                "font/woff2",
+                include_bytes!("../../../docs/fonts/overpass.woff2"),
+            ),
+        ]
+    };
+}
+macro_rules! compressed {
+    ($file:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $file, ".gz"))
+    };
+}
+const ASSETS: Files = files!(compressed);
 
 /// The page may run its own script and style, show its own face and talk to where it came
 /// from: nothing inline, nothing from elsewhere, nobody's frame. (What it shows is other people's text:
@@ -78,23 +65,102 @@ pub fn pages() -> Router {
     let slash = || async { (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, "ui/")]) };
     Router::new()
         .route("/ui", get(slash))
-        .route("/ui/", get(|| page(Path(String::new()))))
+        .route("/ui/", get(|headers| page(Path(String::new()), headers)))
         .route("/ui/{file}", get(page))
 }
 
-async fn page(Path(file): Path<String>) -> Response {
-    let Some((_, kind, content)) = FILES.iter().find(|(name, ..)| *name == file) else {
+/// An HTTP quality value in thousandths. Treat malformed preferences as zero.
+fn quality(value: &str) -> Option<u16> {
+    let (key, value) = value.split_once('=')?;
+    if !key.trim().eq_ignore_ascii_case("q") {
+        return None;
+    }
+    let value = value.trim();
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match whole {
+        "1" if fraction.bytes().all(|b| b == b'0') => Some(1000),
+        "0" => Some(
+            fraction
+                .bytes()
+                .zip([100, 10, 1])
+                .map(|(b, n)| u16::from(b - b'0') * n)
+                .sum(),
+        ),
+        _ => None,
+    }
+}
+
+/// Prefer gzip when offered. An explicit coding takes priority over a wildcard.
+/// Identity is available by default unless explicitly excluded, including by *;q=0.
+fn use_gzip(headers: &HeaderMap, text: bool) -> Option<bool> {
+    let (mut gzip, mut identity, mut wildcard) = (None, None, None);
+    for line in headers.get_all(header::ACCEPT_ENCODING) {
+        for part in line.to_str().unwrap_or_default().split(',') {
+            let (name, q) = part
+                .split_once(';')
+                .map_or((part, 1000), |(name, value)| (name, quality(value).unwrap_or(0)));
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
+                gzip = Some(q);
+            } else if name.eq_ignore_ascii_case("identity") {
+                identity = Some(q);
+            } else if name == "*" {
+                wildcard = Some(q);
+            }
+        }
+    }
+    let gzip = gzip.or(wildcard).unwrap_or(0);
+    if text && gzip > 0 && gzip >= identity.unwrap_or(0) {
+        Some(true)
+    } else if identity.map_or(wildcard != Some(0), |q| q > 0) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+async fn page(Path(file): Path<String>, request: HeaderMap) -> Response {
+    use std::io::Read;
+    use std::sync::OnceLock;
+    let Some((index, (_, kind, content))) = ASSETS.iter().enumerate().find(|(_, (name, ..))| *name == file) else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let text = *kind != "font/woff2";
+    let Some(gzip) = use_gzip(&request, text) else {
+        return (StatusCode::NOT_ACCEPTABLE, [(header::VARY, "Accept-Encoding")]).into_response();
+    };
+    // Only an identity request allocates space for a plain copy, once per public file.
+    type Plain = OnceLock<Option<Box<[u8]>>>;
+    static PLAIN: [Plain; ASSETS.len()] = [const { OnceLock::new() }; ASSETS.len()];
+    let bytes = if text && !gzip {
+        let plain = PLAIN[index].get_or_init(|| {
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(*content).read_to_end(&mut decoded).ok()?;
+            Some(decoded.into_boxed_slice())
+        });
+        let Some(bytes) = plain.as_deref() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        bytes
+    } else {
+        *content
     };
     let headers = [
         (header::CONTENT_TYPE, *kind),
         (header::CONTENT_SECURITY_POLICY, POLICY),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
-        // (Small, and a new kithd has a new page: asked for again each time.)
+        (header::VARY, "Accept-Encoding"),
         (header::CACHE_CONTROL, "no-cache"),
     ];
-    (headers, *content).into_response()
+    if gzip {
+        (headers, [(header::CONTENT_ENCODING, "gzip")], bytes).into_response()
+    } else {
+        (headers, bytes).into_response()
+    }
 }
 
 /// What the page asks that is not a resource; part of the API, behind who is asking.
@@ -229,6 +295,13 @@ async fn diff(
 mod tests {
     use super::*;
 
+    macro_rules! original {
+        ($file:literal) => {
+            include_bytes!(concat!("../ui/", $file))
+        };
+    }
+    const FILES: Files = files!(original);
+
     const GAME: &str = "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: gameserver }\nspec:\n  \
         group: games.example.com\n  version: v1\n  kind: GameServer\n  schema:\n    type: object\n    required: [map]\n    \
         properties:\n      map: { type: string }\n      players: { type: integer, maximum: 64 }\n      \
@@ -316,10 +389,86 @@ mod tests {
         }
     }
 
+    async fn fetch_ui(file: &str, accept: &[&str]) -> Response {
+        use hyper::service::Service;
+        use hyper_util::service::TowerToHyperService;
+        let mut request = hyper::Request::get(format!("/ui/{file}"));
+        for value in accept {
+            request = request.header(header::ACCEPT_ENCODING, *value);
+        }
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        TowerToHyperService::new(pages()).call(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn ui_gzip_is_the_original_text_with_the_same_security_headers() {
+        use std::io::Read;
+        for (name, kind, original) in FILES {
+            for encoded in [true, false] {
+                let accept = if encoded { "br, gzip" } else { "gzip;q=0, *;q=1" };
+                let response = fetch_ui(name, &[accept]).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let headers = response.headers();
+                assert_eq!(headers[header::CONTENT_TYPE], kind);
+                assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);
+                assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                let gzip = encoded && kind != "font/woff2";
+                assert_eq!(headers.contains_key(header::CONTENT_ENCODING), gzip, "{name}");
+                if kind != "font/woff2" {
+                    assert_eq!(headers[header::VARY], "Accept-Encoding");
+                }
+                if gzip {
+                    assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
+                }
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                if gzip {
+                    assert!(body.len() < original.len());
+                    let mut plain = Vec::new();
+                    flate2::read::GzDecoder::new(&body[..]).read_to_end(&mut plain).unwrap();
+                    assert_eq!(plain.as_slice(), original, "{name}");
+                } else {
+                    assert_eq!(body.as_ref(), original, "{name}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ui_selects_an_acceptable_encoding() {
+        for (accept, gzip) in [
+            (&[][..], false),
+            (&[""][..], false),
+            (&["GZip; q=0.125"][..], true),
+            (&["br", "gzip"][..], true),
+            (&["*"][..], true),
+            (&["br, gzip;q=0.000"][..], false),
+            (&["identity;q=0.9, gzip;q=0.3"][..], false),
+            (&["*", "gzip; q=0"][..], false),
+            (&["gzip;q=oops"][..], false),
+            (&["xgzip"][..], false),
+        ] {
+            let answer = fetch_ui("app.js", accept).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            assert_eq!(
+                answer.headers().contains_key(header::CONTENT_ENCODING),
+                gzip,
+                "{accept:?}"
+            );
+        }
+        for (name, accept) in [
+            ("app.js", "*;q=0"),
+            ("", "br, identity;q=0"),
+            ("overpass.woff2", "gzip, identity;q=0"),
+        ] {
+            assert_eq!(fetch_ui(name, &[accept]).await.status(), StatusCode::NOT_ACCEPTABLE);
+        }
+        assert_eq!(fetch_ui("unknown.js", &["gzip"]).await.status(), StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn ui_pages_are_served_locked_down() {
         for (name, kind, content) in FILES {
-            let served = page(Path(name.to_string())).await;
+            let served = fetch_ui(name, &[]).await;
             assert_eq!(served.status(), StatusCode::OK);
             assert_eq!(served.headers()[header::CONTENT_TYPE], kind);
             assert_eq!(served.headers()[header::CONTENT_SECURITY_POLICY], POLICY);
@@ -343,7 +492,10 @@ mod tests {
                 assert_eq!(found, None, "{name} has {banned}");
             }
         }
-        assert_eq!(page(Path("../Cargo.toml".into())).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            page(Path("../Cargo.toml".into()), HeaderMap::new()).await.status(),
+            StatusCode::NOT_FOUND
+        );
         // What the style sheet loads is a file of the page, and the policy lets it: a face
         // the policy stops is a page in whatever the browser has.
         let css = std::str::from_utf8(FILES[1].2).unwrap();
@@ -568,7 +720,7 @@ mod tests {
             std::str::from_utf8(content).unwrap()
         };
         let (index, dash, app) = (text(""), text("dash.js"), text("app.js"));
-        assert_eq!(page(Path("dash.js".into())).await.status(), StatusCode::OK);
+        assert_eq!(fetch_ui("dash.js", &[]).await.status(), StatusCode::OK);
         let opening = |id: &str| {
             index
                 .lines()

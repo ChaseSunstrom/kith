@@ -20,7 +20,13 @@ fido2-test = []
 # (confine.rs). As root it makes and gives away a directory, so it is no part of a build that ships.
 confine-probe = []
 
+[build-dependencies]
+# Compress the public UI files once, at build time.
+flate2 = "1"
+
 [dependencies]
+# The same decoder used by kith-runtime, for clients that need plain UI files.
+flate2 = "1"
 # The same as kith-runtime pulls images with.
 oci-client = { version = "0.18", default-features = false, features = ["rustls-tls-no-provider"] }
 semver = "1"
