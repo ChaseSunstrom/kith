@@ -18,7 +18,7 @@ use kith_api::Resource;
 use kith_api::store::{Error, Store};
 use kith_store::{Command, Done, Reply};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 /// The kinds a worker is sent whole: what it runs, and what the proxy, the claims, the seats,
 /// the mesh and the resolver read of every node's. A kind that is not here is sent by what
-/// names it ([`named`]) or not at all: a kind someone defines, an Identity, a Role.
+/// names it ([`Last`]) or not at all: a kind someone defines, an Identity, a Role.
 const WHOLE: [&str; 21] = [
     "Cluster",
     "Node",
@@ -59,40 +59,36 @@ fn namespace(resource: &Resource) -> &str {
     resource.metadata.namespace.as_deref().unwrap_or("default")
 }
 
-/// The keys of what the worker `node` is sent because something names it: the Secrets and
-/// ConfigMaps of the templates placed on it (in `env`, `envFrom` and files), the Backups of
-/// the Volumes on it with the Secret each names, the ConfigMaps of the resolver's block
-/// lists, and its own NodeKey. A Secret for control nodes (`trust: control`) is never among
-/// them, whatever names it.
-//
-// ponytail: worked out again on every round that touches a kind in [`NAMES`] (a unit's report
-// touches its Workload), by listing every template and reading those placed here: keep it
-// per template when a store has thousands.
-pub fn named(store: &Store, node: &str) -> BTreeSet<String> {
+const TEMPLATES: [&str; 3] = ["Workload", "NodeWorkload", "Job"];
+
+/// Only the keys, never the values. A report touches the entire template, even
+/// when no placement or spec changed. Refresh just that entry on this worker.
+fn references(resource: &Resource) -> Vec<String> {
+    let Ok((template, _)) = crate::controller::template_of(resource) else {
+        return Vec::new();
+    };
+    let at = namespace(resource);
+    template
+        .secrets()
+        .map(|name| format!("Secret/{at}/{name}"))
+        .chain(template.config_maps().map(|name| format!("ConfigMap/{at}/{name}")))
+        .collect()
+}
+
+/// Names independent of the placements of Workloads, NodeWorkloads and Jobs.
+fn other_names(store: &Store, node: &str) -> BTreeSet<String> {
     let mut named = BTreeSet::from([format!("NodeKey/{node}")]);
-    let mut secrets = BTreeSet::new();
-    let templates = ["Workload", "NodeWorkload", "Job"]
-        .into_iter()
-        .flat_map(|kind| store.list(Some(kind)));
-    for resource in templates.filter(|resource| crate::worker::on(resource, node)) {
-        let Ok((template, _)) = crate::controller::template_of(resource) else {
-            continue;
-        };
-        let at = namespace(resource);
-        secrets.extend(template.secrets().map(|name| format!("Secret/{at}/{name}")));
-        named.extend(template.config_maps().map(|name| format!("ConfigMap/{at}/{name}")));
-    }
     let backups = store.list(Some("Backup"));
     for backup in backups.filter(|backup| crate::worker::of_its_volume(store, backup, node)) {
         named.insert(backup.key());
         let secret = backup.spec["s3"]["secret"].as_str();
-        secrets.extend(secret.map(|secret| format!("Secret/{}/{secret}", namespace(backup))));
+        named.extend(secret.map(|secret| format!("Secret/{}/{secret}", namespace(backup))));
     }
     // The node an Exit names holds its tunnel: it alone is sent the Exit and the Secret of its key.
     for exit in store.list(Some("Exit")).filter(|exit| exit.spec["node"] == node) {
         named.insert(exit.key());
         let secret = exit.spec["secret"].as_str();
-        secrets.extend(secret.map(|secret| format!("Secret/kith-system/{secret}")));
+        named.extend(secret.map(|secret| format!("Secret/kith-system/{secret}")));
     }
     for list in store.list(Some("DNSBlockList")) {
         let map = list.spec["configMap"]["name"].as_str();
@@ -102,16 +98,12 @@ pub fn named(store: &Store, node: &str) -> BTreeSet<String> {
     // certificate of each host exposed, and the thumbprint it answers challenges with.
     if serves_ingress(store, node) {
         let hosts = crate::ingress::exposed(store, std::net::Ipv6Addr::UNSPECIFIED).0;
-        secrets.extend(hosts.iter().map(|(host, of)| crate::ingress::tls_secret(host, of)));
+        named.extend(hosts.iter().map(|(host, of)| crate::ingress::tls_secret(host, of)));
         if hosts.keys().any(|host| host.ends_with(kith_api::kinds::LAN_SUFFIX)) {
             named.insert(crate::ingress::LAN_CA.to_string());
         }
         named.insert(format!("ConfigMap/{}", crate::ingress::THUMBPRINT));
     }
-    let for_control = |key: &String| store.get(key).is_some_and(|secret| secret.spec["trust"] == "control");
-    // (The account key orders certificates: a control node's alone, whatever names it.)
-    let sendable = |key: &String| !for_control(key) && key != crate::ingress::ACCOUNT;
-    named.extend(secrets.into_iter().filter(sendable));
     named
 }
 
@@ -122,18 +114,8 @@ pub fn serves_ingress(store: &Store, node: &str) -> bool {
         .is_some_and(|node| node.spec["ingress"] == true)
 }
 
-/// The kinds [`named`] reads: what it says changes only when one of these does, the
-/// worker's own Node, or (for a worker that serves ingress) one of [`EXPOSES`].
-const NAMES: [&str; 8] = [
-    "Exit",
-    "Workload",
-    "NodeWorkload",
-    "Job",
-    "Backup",
-    "Volume",
-    "DNSBlockList",
-    "Secret",
-];
+/// The kinds `other_names` reads besides the worker's Node and the services it exposes.
+const OTHERS: [&str; 4] = ["Exit", "Backup", "Volume", "DNSBlockList"];
 
 /// What says which hosts are exposed.
 const EXPOSES: [&str; 2] = ["Service", "Namespace"];
@@ -156,10 +138,82 @@ pub enum Sent {
     },
 }
 
-/// What one worker was sent last: at which index, and which keys it was sent by name.
+/// One sender's view. Only templates placed here need entries. Losing the change
+/// history (including installing a snapshot) discards the entire cache.
 pub struct Last {
     at: u64,
     named: BTreeSet<String>,
+    templates: BTreeMap<String, Vec<String>>,
+    other: BTreeSet<String>,
+}
+
+impl Last {
+    fn new(store: &Store, node: &str, at: u64) -> Self {
+        let templates = store
+            .list(None)
+            .filter(|r| TEMPLATES.contains(&r.kind.as_str()) && crate::worker::on(r, node))
+            .map(|r| (r.key(), references(r)))
+            .collect();
+        let mut last = Self {
+            at,
+            named: BTreeSet::new(),
+            templates,
+            other: other_names(store, node),
+        };
+        last.named = last.allowed(store);
+        last
+    }
+
+    // Check trust against the current store even for unchanged templates. The
+    // account key orders certificates and belongs only on control nodes.
+    fn allowed(&self, store: &Store) -> BTreeSet<String> {
+        self.other
+            .iter()
+            .chain(self.templates.values().flatten())
+            .filter(|key| {
+                !key.starts_with("Secret/")
+                    || (key.as_str() != crate::ingress::ACCOUNT
+                        && !store.get(key).is_some_and(|secret| secret.spec["trust"] == "control"))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Return the previous keys only when the worker's references may have changed.
+    fn refresh(&mut self, store: &Store, node: &str, touched: &BTreeSet<&str>) -> Option<BTreeSet<String>> {
+        let (mut changed, mut other) = (false, false);
+        for &key in touched {
+            let kind = kind(key);
+            if TEMPLATES.contains(&kind) {
+                // The same key and revision may have been deleted and recreated.
+                if let Some(resource) = store.get(key).filter(|r| crate::worker::on(r, node)) {
+                    self.templates.insert(key.to_string(), references(resource));
+                    changed = true;
+                } else {
+                    changed |= self.templates.remove(key).is_some();
+                }
+            } else if kind == "Secret" {
+                changed = true;
+            } else if OTHERS.contains(&kind)
+                || key.strip_prefix("Node/") == Some(node)
+                || (EXPOSES.contains(&kind) && serves_ingress(store, node))
+            {
+                other = true;
+            }
+        }
+        if other {
+            self.other = other_names(store, node);
+        }
+        (changed || other).then(|| {
+            let next = self.allowed(store);
+            std::mem::replace(&mut self.named, next)
+        })
+    }
+}
+
+#[cfg(test)]
+fn named(store: &Store, node: &str) -> BTreeSet<String> {
+    Last::new(store, node, 0).named
 }
 
 /// What the worker `node`, which was sent `last`, is sent next: `None` while the store is
@@ -181,43 +235,32 @@ fn round_of<'a>(
     if last.as_ref().is_some_and(|last| last.at == at) {
         return None;
     }
-    let changed = last.as_ref().and_then(|last| Some((last, touched(last.at)?)));
-    let own = format!("Node/{node}");
-    let names = |last: &Last, key: &str| {
-        let ingress = last
-            .named
-            .contains(&format!("ConfigMap/{}", crate::ingress::THUMBPRINT));
-        NAMES.contains(&kind(key)) || key == own || (ingress && EXPOSES.contains(&kind(key)))
+    let Some((prior, touched)) = last.as_mut().and_then(|last| touched(last.at).map(|keys| (last, keys))) else {
+        let fresh = Last::new(store, node, at);
+        let resources = store
+            .list(None)
+            .filter(|resource| sent(&resource.key(), &fresh.named))
+            .cloned()
+            .collect();
+        *last = Some(fresh);
+        return Some(Sent::Whole { at, resources });
     };
-    let named = match &changed {
-        Some((last, touched)) if !touched.iter().any(|key| names(last, key)) => last.named.clone(),
-        _ => named(store, node),
-    };
-    let message = match changed {
-        None => {
-            let resources = store.list(None).filter(|resource| sent(&resource.key(), &named));
-            Sent::Whole {
-                at,
-                resources: resources.cloned().collect(),
-            }
+    let old = prior.refresh(store, node, &touched);
+    let mut keys = touched;
+    if let Some(old) = &old {
+        keys.extend(prior.named.symmetric_difference(old).map(String::as_str));
+    }
+    let before = old.as_ref().unwrap_or(&prior.named);
+    let (mut put, mut gone) = (Vec::new(), Vec::new());
+    for key in keys {
+        match store.get(key).filter(|_| sent(key, &prior.named)) {
+            Some(resource) => put.push(resource.clone()),
+            None if sent(key, before) => gone.push(key.to_string()),
+            None => {}
         }
-        Some((last, touched)) => {
-            // What a command changed, and what a placement began or stopped naming.
-            let moved = named.symmetric_difference(&last.named).map(String::as_str);
-            let keys: BTreeSet<&str> = touched.into_iter().chain(moved).collect();
-            let (mut put, mut gone) = (Vec::new(), Vec::new());
-            for key in keys {
-                match store.get(key).filter(|_| sent(key, &named)) {
-                    Some(resource) => put.push(resource.clone()),
-                    None if sent(key, &last.named) => gone.push(key.to_string()),
-                    None => {}
-                }
-            }
-            Sent::Changed { at, put, gone }
-        }
-    };
-    *last = Some(Last { at, named });
-    Some(message)
+    }
+    prior.at = at;
+    Some(Sent::Changed { at, put, gone })
 }
 
 /// No more rounds a second than this for one worker, and a line this often when nothing
@@ -883,6 +926,111 @@ spec: {}
         let status = json!({ "nodes": { "0": node } });
         let key = format!("Workload/default/{workload}");
         store.set_status(&key, Some(status)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "measure the cost of a report across 500 workers"]
+    fn named_cost_at_scale() {
+        let workers = (0..500).map(|i| format!("w{i}")).collect::<Vec<_>>();
+        let mut store = Store::default();
+        for i in 0..4000 {
+            let name = format!("web{i}");
+            let template = json!({
+                "containers": [{
+                    "name": "web", "image": "img",
+                    "envFrom": [{ "secret": name }],
+                    "volumeMounts": [{ "path": "/etc/conf", "configMap": name }]
+                }]
+            });
+            let mut resource: Resource = serde_json::from_value(json!({
+                "apiVersion": "kith.dev/v1", "kind": "Workload",
+                "metadata": { "name": name, "namespace": "default" },
+                "spec": { "template": template }
+            }))
+            .unwrap();
+            resource.status = Some(json!({ "nodes": { "0": workers[i % workers.len()] } }));
+            store.put(resource);
+        }
+        let start = Instant::now();
+        let mut views: Vec<_> = workers.iter().map(|node| Some(Last::new(&store, node, 1))).collect();
+        let cold = start.elapsed();
+        // A unit reports on one worker. Every worker gets the updated Workload.
+        place(&mut store, "web0", "w0");
+        let start = Instant::now();
+        for (worker, view) in workers.iter().zip(&mut views) {
+            let touched = |_| Some(BTreeSet::from(["Workload/default/web0"]));
+            let Some(Sent::Changed { put, gone, .. }) = round_of(&store, 2, touched, worker, view) else {
+                panic!("expected an incremental view");
+            };
+            assert_eq!(put.len(), 1);
+            assert!(gone.is_empty());
+            assert_eq!(view.as_ref().unwrap().named.len(), 17);
+        }
+        let total = start.elapsed();
+        eprintln!(
+            "4000 templates, 500 workers: cold names {cold:?}, {:?} per call, {total:?} per report",
+            total / workers.len() as u32
+        );
+    }
+
+    #[test]
+    fn named_with_a_cache_is_the_same_as_without() {
+        let mut store = store();
+        let mut last = None;
+        let mut index = 0;
+        let mut check = |store: &Store, touched: &[&str]| {
+            index += 1;
+            let before = last.as_ref().map(|last: &Last| last.named.clone());
+            let expected = named(store, "w");
+            let message = round_of(
+                store,
+                index,
+                |_| Some(touched.iter().copied().collect()),
+                "w",
+                &mut last,
+            );
+            let current = last.as_ref().unwrap();
+            assert_eq!(current.named, expected, "round {index}");
+            if let Some(before) = before {
+                let Some(Sent::Changed { put, gone, .. }) = message else {
+                    panic!("expected change")
+                };
+                for key in expected.difference(&before).filter(|key| store.get(key).is_some()) {
+                    assert!(keys(&put).contains(key), "missing {key} at {index}");
+                }
+                for key in before.difference(&expected) {
+                    assert!(gone.contains(key), "retained {key} at {index}");
+                }
+            }
+        };
+        check(&store, &[]);
+        // A report from another node must not disturb this worker's references.
+        place(&mut store, "api", "other");
+        check(&store, &["Workload/default/api"]);
+        // A template can be deleted and recreated with the same revision between reports.
+        let web = "Workload/default/web";
+        let prior = store.get(web).unwrap().clone();
+        let mut changed = prior.clone();
+        changed.spec["template"]["containers"][0]["env"][0]["secret"]["name"] = "other".into();
+        store.remove(web);
+        store.put(changed);
+        check(&store, &[web]);
+        let mut secret = store.get("Secret/default/other").unwrap().clone();
+        secret.spec["trust"] = "control".into();
+        store.put(secret.clone());
+        check(&store, &["Secret/default/other"]);
+        secret.spec.as_object_mut().unwrap().remove("trust");
+        store.put(secret);
+        check(&store, &["Secret/default/other"]);
+        // Shared references last until the final placement goes away.
+        place(&mut store, "api", "w");
+        check(&store, &["Workload/default/api"]);
+        store.remove(web);
+        check(&store, &[web]);
+        place(&mut store, "api", "a");
+        check(&store, &["Workload/default/api"]);
+        store.put(prior);
+        check(&store, &[web]);
     }
 
     fn keys(resources: &[Resource]) -> Vec<String> {
