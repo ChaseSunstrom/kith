@@ -95,9 +95,13 @@ impl Incoming {
         &self.path
     }
 
+    fn name(&self) -> String {
+        self.hasher.finalize().to_hex()[..62].to_string()
+    }
+
     /// The file under its name, on disk. `expected`: the name the bytes must hash to.
     pub fn keep(self, expected: Option<&str>) -> Result<(String, u64), String> {
-        let name = self.hasher.finalize().to_hex()[..62].to_string();
+        let name = self.name();
         if expected.is_some_and(|expected| expected != name) {
             return Err(format!("the bytes are those of {name}"));
         }
@@ -629,13 +633,40 @@ pub async fn put(
     permit(&shared, &caller, Verb::Apply, |_| {
         vec![("Blob".into(), Some(namespace.clone()))]
     })?;
-    // ponytail: no limit on a blob's size but the disk; a quota per namespace when
-    // callers who may put are not all trusted with the disk.
+    let quota = shared
+        .store
+        .lock()
+        .expect("reading namespace quota")
+        .store
+        .blob_quota(&namespace)
+        .map_err(ApiError::Store)?;
     let mut incoming = Incoming::new(&dir(&shared)).map_err(|e| io(format!("the blob store: {e}")))?;
     let mut chunks = body.into_data_stream();
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.map_err(|e| ApiError::Store(Error::Invalid(format!("the upload ended early: {e}"))))?;
+        if let Some(limit) = &quota {
+            limit
+                .check_stream(&namespace, incoming.size.saturating_add(chunk.len() as u64))
+                .map_err(ApiError::Store)?;
+        }
         incoming.write(&chunk).map_err(|e| io(format!("the blob store: {e}")))?;
+    }
+    // Before publishing a file, disambiguate a possible repeat by its digest.
+    // A concurrent upload can still win the space. Store::plan makes the final call.
+    if let Some(limit) = &quota
+        && let Err(full) = limit.check_new(&namespace, incoming.size)
+    {
+        let key = format!("Blob/{namespace}/{}", incoming.name());
+        if shared
+            .store
+            .lock()
+            .expect("checking a repeated blob")
+            .store
+            .get(&key)
+            .is_none()
+        {
+            return Err(ApiError::Store(full));
+        }
     }
     let kept = tokio::task::spawn_blocking(move || incoming.keep(None)).await;
     let (name, size) = kept.map_err(|e| io(e.to_string()))?.map_err(io)?;
@@ -653,7 +684,7 @@ pub async fn put(
     let what = vec![format!("Blob/{namespace}/{name}")];
     let said = applied.as_ref().map(drop).map_err(|e| e.to_string());
     shared.audit.record(&caller, "apply", what, said);
-    applied.map_err(|e| io(e.to_string()))?;
+    applied.map_err(ApiError::Store)?;
     Ok(Json(json!({ "name": name, "namespace": namespace, "size": size })))
 }
 
@@ -784,6 +815,89 @@ mod tests {
         let mut incoming = Incoming::new(dir).unwrap();
         incoming.write(bytes).unwrap();
         incoming.keep(expected)
+    }
+
+    async fn upload(shared: &Arc<Shared>, ns: &str, body: Body) -> Result<Value, String> {
+        super::put(
+            State(shared.clone()),
+            Extension(Caller::Admin),
+            Query(Put {
+                namespace: Some(ns.into()),
+                copies: None,
+            }),
+            body,
+        )
+        .await
+        .map(|Json(value)| value)
+        .map_err(|e| match e {
+            ApiError::Store(Error::Invalid(msg)) => msg,
+            ApiError::Store(other) => format!("unexpected error {other:?}"),
+            _ => "authorization failed".into(),
+        })
+    }
+
+    async fn with_quota(tag: &str) -> (Arc<Shared>, crate::scratch::Scratch) {
+        let (shared, dir) = shared_with_blobs(tag, &[]).await;
+        let ns = serde_json::from_value(json!({"apiVersion":"kith.dev/v1","kind":"Namespace",
+            "metadata":{"name":"team"},"spec":{"blobs":"5"}}))
+        .unwrap();
+        shared.store.lock().unwrap().store.put(ns);
+        (shared, dir)
+    }
+
+    #[tokio::test]
+    async fn blobs_put_past_the_namespace_quota_stops_reading_and_leaves_no_file() {
+        let (shared, _dir) = with_quota("quota").await;
+        let parts = futures_util::stream::iter([
+            Ok::<_, std::io::Error>("abc"),
+            Ok("def"),
+            Err(std::io::Error::other("read past quota")),
+        ]);
+        let refused = upload(&shared, "team", Body::from_stream(parts)).await.unwrap_err();
+        assert!(
+            refused.contains("quota")
+                && refused.contains("team")
+                && refused.contains("5")
+                && !refused.contains("read past"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_dir(dir(&shared)).unwrap().count(), 0);
+        let first = upload(&shared, "team", Body::from("abcde")).await.unwrap();
+        assert_eq!(
+            upload(&shared, "team", Body::from("abcde")).await.unwrap()["name"],
+            first["name"]
+        );
+        let refused = upload(&shared, "team", Body::from("other")).await.unwrap_err();
+        assert!(refused.contains("quota") && refused.contains("team"), "{refused}");
+        assert_eq!(std::fs::read_dir(dir(&shared)).unwrap().count(), 1);
+        assert!(upload(&shared, "other", Body::from("longer")).await.is_ok());
+        let _ = shared.raft.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn blobs_put_past_the_namespace_quota_cannot_race_another_upload() {
+        let (shared, _dir) = with_quota("quota-race").await;
+        let wait = Arc::new(tokio::sync::Barrier::new(2));
+        // Both handlers have read the same initial allowance before either body completes.
+        let chunk = |bytes: &'static str| {
+            let wait = wait.clone();
+            Body::from_stream(futures_util::stream::once(async move {
+                wait.wait().await;
+                Ok::<_, std::io::Error>(bytes)
+            }))
+        };
+        let (a, b) = tokio::join!(
+            upload(&shared, "team", chunk("abc")),
+            upload(&shared, "team", chunk("def"))
+        );
+        assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+        let refusal = a.err().or_else(|| b.err()).unwrap();
+        assert!(
+            refusal.contains("quota") && !refusal.contains("unexpected"),
+            "{refusal}"
+        );
+        assert_eq!(shared.store.lock().unwrap().store.list(Some("Blob")).count(), 1);
+        let _ = shared.raft.shutdown().await;
     }
 
     #[test]

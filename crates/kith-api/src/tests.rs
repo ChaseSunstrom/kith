@@ -2908,3 +2908,58 @@ fn device_path_and_extra_nodes_are_plain_names_under_dev() {
         }
     }
 }
+
+#[test]
+fn namespace_blob_quota_is_an_optional_positive_whole_byte_quantity() {
+    let ns = |amount: &str| {
+        format!("apiVersion: kith.dev/v1\nkind: Namespace\nmetadata: {{ name: team }}\nspec: {{ blobs: '{amount}' }}\n")
+    };
+    assert_eq!(one(&ns("10Gi")).spec["blobs"], "10Gi");
+    for size in ["0", "1.5", "500m", "9007199254740992"] {
+        assert!(err(&ns(size)).2.contains("blobs"), "{size}");
+    }
+}
+
+#[test]
+fn namespace_blob_quota_checked_in_order_credits_existing_content_and_releases_on_delete() {
+    let mut store = Store::default();
+    let ns = one("apiVersion: kith.dev/v1\nkind: Namespace\nmetadata: { name: team }\nspec: { blobs: '5' }\n");
+    store.apply(ns).unwrap();
+    let blob = |namespace: &str, name: &str, size: u64| {
+        one(&format!(
+            "apiVersion: kith.dev/v1\nkind: Blob\nmetadata: {{ name: {name}, namespace: {namespace} }}\nspec: {{ size: {size} }}\n"
+        ))
+    };
+    let a = blob("team", "a", 3);
+    let b = blob("team", "b", 3);
+    assert!(store.plan(a.clone()).is_ok() && store.plan(b.clone()).is_ok());
+    let err = store.apply_all(vec![a.clone(), b.clone()]).unwrap_err().to_string();
+    assert!(err.contains("quota") && err.contains("team"), "{err}");
+    assert!(store.get(&a.key()).is_none(), "batch failed as a whole");
+    store.apply(a.clone()).unwrap();
+    assert!(store.apply(b.clone()).is_err(), "a stale plan cannot overcommit");
+    let mut stale = b.clone();
+    stale.metadata.revision = Some(1);
+    assert!(matches!(store.plan(stale), Err(store::Error::Conflict(_))));
+    store.apply(blob("team", "c", 2)).unwrap();
+    store.apply(blob("other", "b", u64::MAX)).unwrap();
+    let mut more = a.clone();
+    more.spec["copies"] = json!(3);
+    store.apply(more).unwrap();
+    assert!(
+        store.apply(blob("team", "a", 1)).is_err(),
+        "size belongs to the content"
+    );
+    store.delete(&a.key()).unwrap();
+    store.apply(b).unwrap();
+    // Backup and Image writers can still publish their generated content.
+    for maker in ["backup", "image"] {
+        let mut automatic = blob("team", maker, 5);
+        automatic
+            .metadata
+            .annotations
+            .insert("kith.dev/made-by".into(), maker.into());
+        store.apply(automatic).unwrap();
+    }
+    assert!(store.apply(blob("team", "d", 1)).is_err());
+}

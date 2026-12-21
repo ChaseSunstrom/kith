@@ -159,6 +159,35 @@ fn kind_of(key: &str) -> &str {
     key.split('/').next().unwrap_or(key)
 }
 
+/// A snapshot for one upload. The store checks again in the log's order before
+/// admitting a new Blob. The number of replicas does not change its charge.
+pub struct BlobQuota {
+    limit: u64,
+    used: u64,
+    largest: u64,
+}
+
+impl BlobQuota {
+    /// Until we have the digest, a file no larger than the largest held blob
+    /// might turn out to be a duplicate even in a full namespace.
+    pub fn check_stream(&self, namespace: &str, size: u64) -> Result<(), Error> {
+        if size <= self.largest {
+            return Ok(());
+        }
+        self.check_new(namespace, size)
+    }
+
+    pub fn check_new(&self, namespace: &str, size: u64) -> Result<(), Error> {
+        if size > self.limit.saturating_sub(self.used) {
+            return Err(Error::Invalid(format!(
+                "Namespace/{namespace}: blob quota is {} bytes, already holding {} bytes, cannot add {size} bytes",
+                self.limit, self.used
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     /// How many times `kind` has changed here: an apply that changes a resource of it, a delete,
     /// a status write that changes one, a put or a removal. A write that changes nothing moves none.
@@ -188,6 +217,73 @@ impl Store {
         self.changes.extend(counts);
     }
 
+    /// Skip the scan for namespaces without an upload limit.
+    pub fn blob_quota(&self, namespace: &str) -> Result<Option<BlobQuota>, Error> {
+        let Some(raw) = self
+            .get(&format!("Namespace/{namespace}"))
+            .and_then(|ns| ns.spec.get("blobs"))
+        else {
+            return Ok(None);
+        };
+        let limit = raw
+            .as_str()
+            .and_then(|s| crate::kinds::Quantity::try_from(s.to_string()).ok())
+            .and_then(|q| q.bytes())
+            .ok_or_else(|| Error::Invalid(format!("Namespace/{namespace}: invalid blob quota")))?;
+        let mut quota = BlobQuota {
+            limit,
+            used: 0,
+            largest: 0,
+        };
+        // The store is ordered by resource key. Visit just this namespace's Blobs.
+        let prefix = format!("Blob/{namespace}/");
+        for (key, history) in self.resources.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let Some(blob) = history.last().map(|revision| &revision.resource) else {
+                continue;
+            };
+            let size = blob.spec["size"]
+                .as_u64()
+                .ok_or_else(|| Error::Invalid(format!("{}: missing blob size", blob.key())))?;
+            quota.used = quota.used.saturating_add(size);
+            quota.largest = quota.largest.max(size);
+        }
+        Ok(Some(quota))
+    }
+
+    fn admit_blob(&self, blob: &Resource, before: Option<&Resource>) -> Result<(), Error> {
+        let namespace = blob.metadata.namespace.as_deref().unwrap_or(crate::DEFAULT_NAMESPACE);
+        if let Some(live) = before {
+            // Editing copies never changes the content or frees space.
+            if live.spec["size"] != blob.spec["size"] && self.blob_quota(namespace)?.is_some() {
+                return Err(Error::Invalid(format!(
+                    "{}: a blob's size belongs to its content",
+                    blob.key()
+                )));
+            }
+            return Ok(());
+        }
+        // The public apply path refuses new Blobs. Generated image layers and
+        // backup archives count toward usage but do not consume an upload permit.
+        if matches!(
+            blob.metadata.annotations.get("kith.dev/made-by").map(String::as_str),
+            Some("backup" | "image")
+        ) {
+            return Ok(());
+        }
+        if let Some(quota) = self.blob_quota(namespace)? {
+            quota.check_new(
+                namespace,
+                blob.spec["size"]
+                    .as_u64()
+                    .ok_or_else(|| Error::Invalid("missing blob size".into()))?,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Validate `desired` and work out what applying it would change.
     /// `apply` owns labels, annotations and spec; status stays with the controllers,
     /// so a `status` in `desired` is ignored.
@@ -205,6 +301,9 @@ impl Store {
             return Err(Error::Conflict(format!(
                 "{key} is at revision {live_revision}, but this edit is based on revision {based_on}; fetch it again or drop metadata.revision"
             )));
+        }
+        if after.kind == "Blob" {
+            self.admit_blob(&after, before.as_ref())?;
         }
         after.status = before.as_ref().and_then(|b| b.status.clone());
         after.metadata.revision = Some(live_revision);

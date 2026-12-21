@@ -249,6 +249,18 @@ kith blob get NAME -o backup.tar  # from any node, whichever nodes hold them
   does not hash to its name is thrown away; a holder not heard from for a minute is replaced.
 - Reading needs `get` on `Blob` in its namespace, putting needs `apply`; a Blob cannot be made
   with `kith apply`, so knowing a name lets no other namespace read it.
+- Set `spec.blobs` on a Namespace to limit new uploads. For example, `blobs: 10Gi`
+  allows 10 GiB of distinct content in that namespace. Leave it unset for no limit.
+  Use a positive whole number of bytes. Each Blob counts once, regardless of how
+  many nodes have a copy. Repeating a put of the same content costs no extra space.
+  Another namespace has its own count.
+- The quota counts the sizes of the namespace’s Blob resources. Deleting one
+  releases its allowance immediately. Removing the underlying file can take longer.
+  Lowering the limit keeps existing content. Backups and image builds can still
+  produce Blobs, whose sizes count toward subsequent uploads.
+- The store checks the limit again when it records the upload. If two writers
+  compete for the last space, one may finish sending before receiving a quota error.
+  Leave room on disk for temporary files, other namespaces and replicas.
 - The CLI streams uploads and downloads. When the cluster requires the admin’s signature,
   a local upload must fit in memory so the CLI can sign it before sending. The limit for that
   upload is 64 MiB. Larger uploads stop before any blob bytes are sent.

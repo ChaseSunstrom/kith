@@ -2938,6 +2938,17 @@
             }
           ]
         },
+        "blobs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Quantity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum bytes of Blob content in this namespace for new uploads."
+        },
         "values": {
           "type": "object",
           "additionalProperties": true,

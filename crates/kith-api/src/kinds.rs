@@ -383,6 +383,9 @@ spec! {
     pub struct NamespaceSpec {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub quota: Option<Resources>,
+        /// Maximum bytes of Blob content in this namespace for new uploads.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub blobs: Option<Quantity>,
         /// Namespace-wide package values.
         #[serde(default, skip_serializing_if = "Values::is_empty")]
         pub values: Values,
@@ -2963,6 +2966,9 @@ fn header_refused(name: &str, value: &str) -> Option<String> {
 impl Spec for NamespaceSpec {
     fn check(&self) -> Result<(), String> {
         storage_unread("quota", &self.quota)?;
+        if self.blobs.as_ref().is_some_and(|q| q.bytes().is_none()) {
+            return Err("blobs: expected a positive whole number of bytes, for example 10Gi".into());
+        }
         for host in &self.hosts {
             let name = host.strip_prefix("*.").unwrap_or(host);
             if !dns_name(name) {
