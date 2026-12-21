@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 
 function board_draws_without_error(page, count) {
   assert.equal(page.link.className, 'link ok', page.link.textContent);
+  assert.equal(page.dash.hidden, false, 'the dashboard containing Pulse must be visible');
   assert.match(page.updated.textContent, /^updated /);
   const summary = count === 0 ? 'no nodes or replicas to show' :
     count + ' of ' + count + ' nodes up, 2 of 3 replicas ready';
@@ -28,8 +29,14 @@ function pulse_draws_a_circle_per_node(pulse, count, capacity) {
     .filter((child) => child.tag === 'circle' && child.attrs.class.startsWith('lamp '));
   assert.equal(lamps.length, count === 0 ? 0 : 3);
   assert.equal(lamps.filter((lamp) => lamp.attrs.class === 'lamp ok').length, count === 0 ? 0 : 2);
-  const extra = pulse.children.filter((child) => child.tag === 'text').map((label) => label.children[0]);
-  assert.deepEqual(extra, count > capacity ? ['+' + (count - capacity) + ' nodes'] : []);
+  const extra = pulse.children.filter((child) => child.tag === 'text');
+  if (extra.length) {
+    const hub = pulse.children.find((child) => child.attrs.class === 'hub');
+    const label = extra[0].attrs;
+    assert.ok(+label.x <= +hub.attrs.cx && +label.y > +hub.attrs.cy, 'keep the count under the hub, clear of node names');
+    assert.equal(label['text-anchor'] ?? 'start', 'start');
+  }
+  assert.deepEqual(extra.map((label) => label.children[0]), count > capacity ? ['+' + (count - capacity) + ' nodes'] : []);
 }
 
 // Record the actual element tree and attributes. Use the ids in the served page,
@@ -60,7 +67,7 @@ async function board(count) {
     querySelector: (selector) => selector === '.board' ? panel : null,
   };
   globalThis.window = { addEventListener() {}, clearTimeout };
-  globalThis.location = { hash: '#/Node' };
+  globalThis.location = { hash: '#/' };
   globalThis.matchMedia = () => ({ matches: true });
   globalThis.ResizeObserver = class {
     constructor(draw) { this.draw = draw; }
@@ -76,6 +83,8 @@ async function board(count) {
   }
   let polling = false;
   globalThis.fetch = async (url) => {
+    // Leave the independent history requests outstanding while testing the live board.
+    if (url.startsWith('../v1/metrics?') || url.startsWith('../v1/audit?')) return new Promise(() => {});
     if (url === '../v1/watch?after=1') {
       polling = true;
       return new Promise(() => {});

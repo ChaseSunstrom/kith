@@ -245,7 +245,8 @@ function drawPulse() {
       h('text', { class: 'name', x, y: y < hub[1] ? y - 17 : y + 29, 'text-anchor': 'middle' }, node.metadata.name.slice(0, 12)),
     ));
   });
-  if (nodes.length > shown.length) drawn.push(h('text', { x: span - 8, y: 144, 'text-anchor': 'end' }, `+${nodes.length - shown.length} nodes`));
+  // Below the hub, clear of the last stop’s name even when it sits below the trunk.
+  if (nodes.length > shown.length) drawn.push(h('text', { x: 8, y: 133 }, `+${nodes.length - shown.length} nodes`));
   // The lamps: a short line per thing that runs, a stop on it per replica.
   rows.forEach((entry, i) => {
     const [left, top] = [(wide ? span + 48 : 8) + Math.floor(i / perColumn) * 230, (wide ? 30 : 166) + (i % perColumn) * 28];
