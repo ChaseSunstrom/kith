@@ -389,26 +389,26 @@ spec:
   logs Workload/windows --unit machine`. `hypervisor: qemu` (default, with KVM) or
   `cloudHypervisor`; the node needs `qemu-system-x86_64` (`-aarch64` on arm64) or
   `cloud-hypervisor` on its PATH, and `/dev/kvm`.
-- **Passing a device through (VFIO).** A PCI device bound to `vfio-pci` is a `Device` of class
-  `pci` (`desk-pci-0000-01-00.0`; labels `driver: vfio-pci`, `vendor`, `model` and `function`:
-  `gpu`, `audio`, `usb` or `other`). It is not in the node's seat and `class: gpu` never selects
-  it: claim it by name, or by `class: pci` and its `function`. A `vms` unit gets every such
-  Device its template claims; a container never does. The owner binds it before kithd starts
-  (`vfio-pci.ids=10de:2684,10de:22ba`, IOMMU on).
+- **Passing a device through (VFIO).** When a template with `vms` requests devices and its
+  claims supply no PCI address on the assigned node, `status.notes` explains that the VM
+  gets no PCI device. This note does not stop the VM. A VM with no claims needs no passthrough.
+  The scanner can find a card bound to `vfio-pci`, but the Device API currently accepts device
+  nodes under `/dev/`. It cannot grant the card's PCI address under `/sys/bus/pci/devices/`.
 - Not yet: Firecracker; a network beyond QEMU's own NAT (the machine reaches out, nothing
   reaches it); live migration of a machine with a Volume disk; kithd binding `vfio-pci`; `vms` on kith OS. Tested: a Job
   boots a kernel under KVM. Not tested: cloud-hypervisor, a real GPU passed through.
 
 ### Switching one GPU
 
-A desktop and a machine can take turns on one GPU of a node, with no reboot. It needs an IOMMU
-on, `vfio-pci` in the node's kernel (on kith OS the [`vfio` spec](os.md#a-node-that-needs-more-a-spec) prepares the kernel with both; the rest, `vms` on kith OS, is not there yet) and the card bound
-to `vfio-pci` by its owner (kithd never binds or unbinds a driver). The session and the machine
-each name one exclusive `DeviceClaim` for it:
+The switch command transfers an exclusive DeviceClaim between workloads. Switching a real
+GPU between a desktop and a VM still needs PCI grants, an IOMMU and a driver handoff. The
+[`vfio` spec](os.md#a-node-that-needs-more-a-spec) prepares the kernel. The owner would
+have to bind the card to `vfio-pci` because kithd does not change drivers. To switch the
+holder of an existing claim named `gpu` between workloads named `windows` and `desktop`:
 
 ```sh
-kith switch gpu windows   # the machine takes the card
-kith switch gpu desktop   # the session takes it back
+kith switch gpu windows   # give the machine the claim
+kith switch gpu desktop   # return the claim to the session
 ```
 
 - A claim's `holder` (exclusive claims only) is the workload that takes the Device ahead of

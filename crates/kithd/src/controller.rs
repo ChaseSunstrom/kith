@@ -1598,11 +1598,8 @@ impl Controller {
             // What this node's own policy refuses of it is not run here, whoever wrote it and
             // whatever the store says (docs/adr-privilege.md): said where a replica is this
             // node's to run.
-            let mut refused = node_policy.refuses(
-                &template,
-                !crate::vm::pci(&devices).is_empty(),
-                resource.kind == "NodeWorkload",
-            );
+            let pci = crate::vm::pci(&devices);
+            let mut refused = node_policy.refuses(&template, !pci.is_empty(), resource.kind == "NodeWorkload");
             // A Device node that is not there or may not be given: not run without it, and said.
             refused.extend(unusable);
             let kept = |(name, class): &&(String, kith_api::kinds::DeviceClass)| {
@@ -1619,6 +1616,9 @@ impl Controller {
             let nodes = resource.status.as_ref().and_then(|status| status["nodes"].as_object());
             if me.is_none_or(|me| nodes.is_some_and(|nodes| nodes.values().any(|node| node == me))) {
                 note.extend(refused);
+                if let Some(why) = crate::vm::no_pci_note(template.vms.len(), claimed, &pci) {
+                    note.push(why.into());
+                }
             }
             if claimed && resource.kind == "NodeWorkload" {
                 note.push("a NodeWorkload cannot hold DeviceClaims: it runs nothing (use a Workload)".into());

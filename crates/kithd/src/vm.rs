@@ -58,6 +58,12 @@ pub fn pci(devices: &[PathBuf]) -> Vec<String> {
     devices.iter().filter_map(address).collect()
 }
 
+/// Claims can name ordinary device nodes. Only a PCI address reaches the hypervisor.
+pub fn no_pci_note(vms: usize, claimed: bool, addresses: &[String]) -> Option<&'static str> {
+    (vms != 0 && claimed && addresses.is_empty())
+        .then_some("The DeviceClaims supplied no PCI address on this node. No PCI device is passed through to the VM.")
+}
+
 /// What keeps a guest's memory encrypted, out of reach of the node it runs on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Guard {
@@ -428,6 +434,25 @@ mod tests {
             None,
         );
         assert!(disk.windows(2).any(|at| at == ["-bios", "/fw/OVMF.fd"]) && !disk.contains(&"-kernel".to_string()));
+    }
+
+    #[test]
+    fn vm_claim_without_pci_says_so() {
+        let paths = [PathBuf::from("/dev/dri/card0")];
+        let note = no_pci_note(2, true, &pci(&paths)).expect("claimed devices include no PCI address");
+        assert!(note.contains("DeviceClaim") && note.contains("PCI"));
+        assert!(no_pci_note(0, true, &[]).is_none());
+    }
+
+    #[test]
+    fn vm_with_pci_has_no_note() {
+        let paths = [PathBuf::from("/sys/bus/pci/devices/0000:01:00.0")];
+        assert!(no_pci_note(1, true, &pci(&paths)).is_none());
+    }
+
+    #[test]
+    fn vm_without_claims_has_no_note() {
+        assert!(no_pci_note(1, false, &[]).is_none());
     }
 
     /// Only a Device that is a PCI device (bound to vfio-pci) is passed through, by its
