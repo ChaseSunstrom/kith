@@ -4,7 +4,7 @@
 //
 // What is shown is other people's text (names, messages, logs): it goes into the page as
 // text nodes only, and the page's policy allows no script or style but its own files.
-import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, resourceOf, scanPane, shape, summary, written } from './forms.js';
+import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, resourceOf, scanPane, secretValue, shape, summary, written } from './forms.js';
 import { installPart } from './install.js';
 import { dashPart } from './dash.js';
 import { PROTOCOL, shellPart, socketUrl } from './shell.js';
@@ -323,7 +323,7 @@ function drawTable() {
 let ids = 0;
 
 /** The control for one value of `node`'s shape; `change(value)` whenever it is edited (`undefined`: not set). */
-function control(node, root, value, change, { required = false, id, label } = {}) {
+function control(node, root, value, change, { required = false, id, label, secret = false } = {}) {
   const { kind, schema } = shape(node, root);
   const named = { id, 'aria-label': id ? null : label };
   const choice = (options, current) => {
@@ -396,8 +396,11 @@ function control(node, root, value, change, { required = false, id, label } = {}
         ...entries.map((entry, i) => {
           const key = h('input', { type: 'text', class: 'key', 'aria-label': `${one} ${i + 1}: its name`, spellcheck: 'false', autocomplete: 'off',
             value: entry[0], oninput: () => { entry[0] = key.value; emit(); mark(); } });
+          const set = (next) => { entry[1] = next; emit(); };
+          const name = `${one} ${i + 1}: its value`;
           return h('div', { class: 'item' }, key,
-            control(schema.additionalProperties, root, entry[1], (next) => { entry[1] = next; emit(); }, { required: true, label: `${one} ${i + 1}: its value` }),
+            secret ? secretValue(h, name, entry[1], set)
+              : control(schema.additionalProperties, root, entry[1], set, { required: true, label: name }),
             h('button', { type: 'button', class: 'small', 'aria-label': `Remove ${one} ${i + 1}`, onclick: () => { entries.splice(i, 1); emit(); draw(); } }, '×'),
           );
         }),
@@ -448,7 +451,9 @@ function fields(schema, root, value, change, skip = []) {
     const fill = () => {
       if (group.dataset.drawn) return;
       group.dataset.drawn = 'yes';
-      group.append(control(node, root, held[key], set(key), { required: must, label: key.replace(/s$/, '') }));
+      group.append(control(node, root, held[key], set(key), {
+        required: must, label: key.replace(/s$/, ''), secret: state.kind === 'Secret' && key === 'data',
+      }));
     };
     group.addEventListener('toggle', fill);
     if (group.open) fill();
@@ -461,6 +466,12 @@ function formPane() {
   const kind = kindNamed(state.kind);
   const [root, draft] = [kind.schema, state.draft];
   const doc = draft.doc;
+  // A reader normally opens YAML directly. For a Secret, start on the masked rows too.
+  if (state.kind === 'Secret' && !may('apply')) {
+    return h('div', { class: 'items' }, Object.entries(doc.spec.data ?? {}).map(([key, value]) =>
+      h('div', { class: 'item' }, h('input', { class: 'key', value: key, readOnly: true, 'aria-label': 'Key' }),
+        secretValue(h, key, value))));
+  }
   const edited = (part) => (next) => {
     doc[part] = next ?? {};
     touched();
@@ -667,7 +678,7 @@ function logsPane() {
 }
 
 const TABS = [
-  ['form', 'Form', () => may('apply')],
+  ['form', 'Form', () => may('apply') || state.kind === 'Secret'],
   ['yaml', 'YAML', () => true],
   ['status', 'Status', () => state.key !== '+'],
   ['history', 'History', () => state.key !== '+'],
@@ -759,7 +770,7 @@ function open(key) {
     const doc = base ? written(base) : blank(kind);
     state.draft = { base, doc: { ...doc, metadata: doc.metadata ?? {}, spec: doc.spec ?? {} }, yaml: '', mode: 'form', dirty: false };
     state.tab = 'form';
-    if (!may('apply')) {
+    if (!may('apply') && state.kind !== 'Secret') {
       // (Who may only look gets the YAML, to read.)
       state.tab = 'status';
       if (!base?.status) return show('yaml');

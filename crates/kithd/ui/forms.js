@@ -1,6 +1,32 @@
 // What a form needs from a kind's JSON Schema, as plain functions: no DOM here, so that
 // `node test.mjs` can run them over every kind's schema.
 
+/** The value and Show button of one Secret data row. A password input drops
+ * line breaks, so a multiline value lives in an editor only while shown. */
+export function secretValue(h, label, value, change) {
+  let shown = false;
+  const multiline = /[\r\n]/.test(value ?? '');
+  const field = () => h(multiline && shown ? 'textarea' : 'input', {
+    'aria-label': label, autocomplete: 'off', spellcheck: 'false', readOnly: !change || (multiline && !shown),
+    type: !shown ? 'password' : multiline ? null : 'text',
+    value: multiline && !shown ? '' : (value ?? ''),
+    placeholder: multiline && !shown ? '••••••' : null,
+    oninput: () => { value = input.value; change?.(value); },
+  });
+  let input = field();
+  const toggle = h('button', { type: 'button', class: 'small', onclick: () => {
+    shown = !shown;
+    if (multiline) {
+      const next = field();
+      input.replaceWith(next);
+      input = next;
+    } else input.type = shown ? 'text' : 'password';
+    toggle.textContent = shown ? 'Hide' : 'Show';
+    toggle.setAttribute('aria-label', toggle.textContent + ' ' + label);
+  }, 'aria-label': 'Show ' + label }, 'Show');
+  return [input, toggle];
+}
+
 /** `schema` with its `$ref` followed and "or null" taken off: `{ schema, nullable }`. */
 export function resolve(schema, root) {
   let nullable = false;

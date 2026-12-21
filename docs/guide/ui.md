@@ -49,6 +49,29 @@ browser), `ca.crt` trusted, and the name `kith` pointing at a node (a line in `/
   memory, as arrays oldest first (`null` where nothing was sampled), the last point at `end`
   and `step` seconds apart. It takes the right to list Nodes. A node that does not answer in
   3 seconds, or has no address yet, is `"missing": true` and the rest comes back. A Workload's series show only for
-  the namespaces you may list or get Workloads in. The page itself that draws them is not here
-  yet.
-- Not yet: logging in without a certificate (OIDC), secrets hidden until asked for.
+  the namespaces you may list or get Workloads in. The Overview plots those measurements.
+- Login without a certificate (OIDC) is still to come.
+
+## Opening a Secret
+
+The Form tab lists the keys in a Secret and masks their values, including for readers
+who cannot edit it. Choose **Show** beside one key to see its value and **Hide** to
+mask it again. Choose **Show** before editing a value that spans several lines.
+Opening the form again hides every value.
+
+This keeps values out of sight when sharing a screen. The browser still receives them.
+YAML and the changes shown for review can contain the values in full.
+
+## Colours and sizes
+
+The page uses CSS variables in `app.css`. You can override them temporarily in your
+browser’s developer tools. Select the root element and set a variable such as
+`--base` to `18px`. Reloading restores the page defaults.
+
+- Backgrounds and text use `--bg`, `--sunken`, `--text`, `--dim` and `--hair`.
+- Highlights and warnings use `--accent`, `--accent-text`, `--on-accent`, `--warn` and `--bad`.
+- Chart lines use `--s1`, `--s2`, `--s3`, `--s4`, `--s5` and `--s6`. Each series sets its own `--hue`.
+- Type uses `--sans`, `--mono`, `--small`, `--base` and `--large`.
+- Lines, spacing, rails and rows use `--stroke`, `--unit`, `--rail` and `--row`.
+- Motion uses `--quick`, `--arrive`, `--enter`, `--pop`, `--flash`, `--grow`, `--breath`,
+  `--blink`, `--step` and `--ease`.

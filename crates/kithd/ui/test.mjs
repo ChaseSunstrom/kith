@@ -5,13 +5,63 @@
 //    (the Rust test `ui_forms` writes that file from the real schemas and runs this).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, prune, resolve, resourceOf, scanPane, shape, summary, written } from './forms.js';
+import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, prune, resolve, resourceOf, scanPane, secretValue, shape, summary, written } from './forms.js';
 import { installPart } from './install.js';
 import { MOST, draw as drawCode, qr } from './qr.js';
 import { PANELS, RANGES, busiest, dashPart, format, hues, line, rangeOf, scale, tiles, times } from './dash.js';
 import { STEPS, fixture } from './fixture.mjs';
 // The Terminal and Files tabs have a file of their own: it runs as it is loaded.
 import './shell.test.mjs';
+
+// The same fields as a Secret data map, with one independent control per row.
+function secret_values_hidden_until_show() {
+  const h = (tag, props, ...children) => ({ tag, ...props, textContent: children.join(''),
+    setAttribute(key, value) { this[key] = value; }, replaceWith(next) { this.replaced = next; } });
+  const data = { one: 'sample', two: 'first\nsecond\n' };
+  const row = (key, edit) => secretValue(h, key, data[key], edit);
+  const [input, toggle] = row('one', (value) => { data.one = value; });
+  const [mask, read] = row('two');
+  assert.equal(input.type, 'password');
+  assert.equal(input.textContent, '');
+  assert.equal(toggle.textContent, 'Show');
+  assert.equal(toggle.type, 'button');
+  toggle.onclick();
+  assert.equal(input.type, 'text');
+  assert.equal(input.value, data.one);
+  assert.equal(mask.type, 'password');
+  input.value = 'changed';
+  input.oninput();
+  toggle.onclick();
+  assert.equal(toggle.textContent, 'Show');
+  assert.equal(input.type, 'password');
+  assert.equal(data.one, 'changed');
+  read.onclick();
+  assert.equal(mask.replaced.tag, 'textarea');
+  assert.equal(mask.replaced.value, data.two);
+  assert.equal(mask.replaced.readOnly, true);
+  read.onclick();
+  assert.equal(mask.replaced.replaced.type, 'password');
+  assert.equal(mask.replaced.replaced.value, '');
+  const [multi, reveal] = row('two', (value) => { data.two = value; });
+  reveal.onclick();
+  multi.replaced.value = 'changed\nagain\n';
+  multi.replaced.oninput();
+  reveal.onclick();
+  reveal.onclick();
+  assert.equal(data.two, 'changed\nagain\n');
+  assert.equal(multi.replaced.replaced.replaced.value, data.two);
+}
+
+function ui_guide_lists_css_variables() {
+  const css = readFileSync(new URL('./app.css', import.meta.url), 'utf8');
+  const guide = readFileSync(new URL('../../../docs/guide/ui.md', import.meta.url), 'utf8');
+  const variables = new Set(Array.from(css.matchAll(/(--[\w-]+)\s*:/g), (m) => m[1]));
+  assert.ok(variables.size > 0);
+  for (const name of variables) assert.ok(guide.includes('`' + name + '`'), 'missing ' + name);
+  assert.match(guide, /overrid/i);
+}
+secret_values_hidden_until_show();
+ui_guide_lists_css_variables();
 
 // ── The QR code: the matrix a reference encoder makes ─────────────────────────────────
 // Each fixture is `qrencode -8 -l L -m 0` (qrencode 4.1, ISO 18004 byte mode, the lowest
