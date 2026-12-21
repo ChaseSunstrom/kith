@@ -156,6 +156,50 @@ fn alone_shape(key: &str, alone: &Value) -> Result<(), String> {
     }
 }
 
+/// The two advisory reports sent alongside serves and policy. Each may
+/// be null before the first check, or on a node that does not run it.
+fn report_text(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+}
+
+fn clock_shape(clock: &Value) -> bool {
+    let Some(fields) = clock.as_object() else {
+        return clock.is_null();
+    };
+    if !clock["checked"].is_i64() {
+        return false;
+    }
+    if fields.len() == 2 {
+        return report_text(&clock["error"]);
+    }
+    report_text(&clock["server"])
+        && clock["offsetMs"].is_i64()
+        && clock["delayMs"].is_i64()
+        && clock["stepped"].is_boolean()
+        && fields.iter().all(|(name, value)| match name.as_str() {
+            "error" | "rtcError" => report_text(value),
+            "server" | "offsetMs" | "delayMs" | "stepped" | "checked" => true,
+            _ => false,
+        })
+}
+
+fn modules_shape(modules: &Value) -> bool {
+    let Some(fields) = modules.as_object() else {
+        return modules.is_null();
+    };
+    match fields.len() {
+        1 => report_text(&modules["error"]),
+        2 | 3 => {
+            report_text(&modules["image"])
+                && modules["loaded"].is_u64()
+                && (fields.len() == 2 || report_text(&modules["note"]))
+        }
+        _ => false,
+    }
+}
+
 /// What a node says it serves (`status.serves`): null, or `dns` a port and `ingress` true, and nothing else.
 fn serving_shape(key: &str, serves: &Value) -> Result<(), String> {
     let fields = match serves {
@@ -306,6 +350,8 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
                     "os",
                     "mesh",
                     "serves",
+                    "clock",
+                    "modules",
                     "policy",
                     "thumbprint",
                     "people",
@@ -387,6 +433,12 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
                         .is_some_and(|print| print.len() <= 64 && crate::acme::token_like(print))
             }) {
                 return Err(refused(key, "`thumbprint` is a thumbprint or null"));
+            }
+            if !fields.get("clock").is_none_or(clock_shape) {
+                return Err(refused(key, "`clock` is a clock check or null"));
+            }
+            if !fields.get("modules").is_none_or(modules_shape) {
+                return Err(refused(key, "`modules` is a module loading report or null"));
             }
             if let Some(serves) = fields.get("serves") {
                 serving_shape(key, serves)?;
@@ -1160,6 +1212,44 @@ spec: { volume: there, every: 1d }
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn worker_reports_its_clock_and_modules() {
+        let store = store();
+        let report = |clock: Value, modules: Value| {
+            patch_of(
+                "Node/w",
+                json!({
+                    "serves": { "dns": 53 }, "policy": null, "clock": clock, "modules": modules,
+                }),
+            )
+        };
+        let sample = json!({
+            "server": "time.example", "offsetMs": -1, "delayMs": 2, "stepped": false,
+            "checked": 10, "error": "cannot set time", "rtcError": "no rtc"
+        });
+        let loaded = json!({"image": "os/modules-a.img", "loaded": 1});
+        for (clock, modules) in [
+            (Value::Null, Value::Null),
+            (sample.clone(), loaded.clone()),
+            (json!({"error":"no response","checked":5}), json!({"error":"missing"})),
+            (
+                Value::Null,
+                json!({"image":"os/modules-a.img","loaded":0,"note":"none needed"}),
+            ),
+        ] {
+            try_as(&store, "w", report(clock, modules)).unwrap();
+        }
+        for bad in [
+            report(json!({"checked": 1, "error": true}), Value::Null),
+            report(json!({"checked": 1, "error": "x".repeat(4097)}), Value::Null),
+            report(sample.clone(), json!({"image":"x","loaded":-1})),
+            report(sample.clone(), json!({"error":"x","state":"other"})),
+            patch_of("Node/a", json!({"clock": sample, "modules": loaded})),
+        ] {
+            assert!(try_as(&store, "w", bad).is_err());
+        }
     }
 
     #[test]
