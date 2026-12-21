@@ -12,12 +12,12 @@ network's answer, the state partition), which needs root and a machine of its ow
 container's start (it forks, and this tracer follows threads); and an image pulled (it
 needs a registry).
 
-    python3 ci/order.py           build kithd (ci/musl.sh), run it, write the file
+    python3 ci/order.py           build kithd (ci/musl.sh), trace twice, write the union
     python3 ci/order.py --check   how many of the file's names the built kithd still has, and
                                   has together where its code starts: exit 1 under 95 in 100
                                   of the names, or four fifths of those together
     python3 ci/order.py --stale   trace twice and write nothing: exit 1 when more than a few
-                                  functions that ran, in the worse trace, are not in the file (code written since
+                                  functions that ran in both traces are missing (code written since
                                   that runs at start or idle: write the file again)
     python3 ci/order.py --self-test   what a name keeps through an ordinary change
 
@@ -273,17 +273,31 @@ def unnamed(ran, names):
 
 
 def stalest(orders, names):
-    """The most unnamed patterns any one of the traces `orders` ran (the first, on a tie)."""
-    return max((unnamed(ran, names) for ran in orders), key=len)
+    """Patterns missing on every run, in first-run order."""
+    first, *rest = orders
+    common = set(first).intersection(*rest)
+    return [name for name in unnamed(first, names) if name in common]
+
+
+def combined(first, second):
+    """Keep first-run order and append the paths observed only on the second run."""
+    return first + unnamed(second, first)
 
 
 def self_test():
     """What a name keeps through an ordinary change, and what it does not."""
     assert unnamed(["a", "b", "c"], ["c", "a"]) == ["b"] and unnamed([], ["a"]) == []
-    # The count wanders between runs (5 at one, 11 at the next): the gate reads the larger.
-    five, eleven = [f"n{i}" for i in range(5)], [f"n{i}" for i in range(11)]
-    assert len(stalest([["x"] + five, ["x"] + eleven], ["x"])) == 11
-    assert len(stalest([["x"] + eleven, ["x"] + five], ["x"])) == 11 and stalest([["x"]], ["x"]) == []
+    # A scheduled branch can appear on just one run. New code that runs every time counts.
+    first = ["held", "b", "one", "a"]
+    second = ["a", "two", "held", "b"]
+    assert stalest([first, second], ["held"]) == ["b", "a"]
+    assert stalest([second, first], ["held"]) == ["a", "b"]
+    assert stalest([first, []], []) == []
+    assert stalest([first], ["held"]) == ["b", "one", "a"]
+    assert stalest([first, second, ["b", "one"]], ["held"]) == ["b"]
+    assert stalest([first, second], ["held", "a", "b"]) == []
+    assert combined(first, second) == first + ["two"]
+    assert combined([], first) == first and combined(first, first) == first
     # A crate's hash, an impl's number in its module, and the number the compiler gives a copy.
     was = "_RNvMs0_NtCshUCiHv8I5f8_5alloc5allocNtB5_6Global18alloc_impl_runtime.7057"
     now = "_RNvMs1_NtCs1gUZZmupoa8_5alloc5allocNtB5_6Global18alloc_impl_runtime.4840"
@@ -335,15 +349,16 @@ def main():
             sys.exit(f"the traced kithd ran no function of {', '.join(missing)}: nothing written")
         return order
 
-    order = trace()
+    first, second = trace(), trace()
     if args.stale:
         with open(ORDER) as file:
             names = file.read().split()
-        # The count wanders between runs (8 or under at one, 11 to 14 at the next): judge the larger of two.
-        orders = [order, trace()]
-        new = stalest(orders, names)
-        print(f"{' and '.join(str(len(unnamed(ran, names))) for ran in orders)} of the {len(order)} functions that ran are not in kithd.order, the larger judged (at most {STALE}): {' '.join(new[:8])}")
+        # Report both raw counts so a large one-off change remains visible.
+        new = stalest([first, second], names)
+        print(f"{len(unnamed(first, names))} and {len(unnamed(second, names))} functions missing from kithd.order, "
+              f"{len(new)} in both traces (at most {STALE}): {' '.join(new[:8])}")
         sys.exit(0 if len(new) <= STALE else "kithd.order is stale: write it again (python3 ci/order.py) and build")
+    order = combined(first, second)
     with open(ORDER, "w") as file:
         file.write("".join(name + "\n" for name in order))
     print(f"{len(order)} of {sum(map(len, known.values()))} functions ran; build again (sh ci/musl.sh) to link them in this order")
