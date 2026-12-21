@@ -1647,6 +1647,16 @@ async fn fetch(
     }
 }
 
+/// A fresh boot still awaiting confirmation is retried without reporting a failed release.
+async fn wait_for_slot(state: &Path, why: &str) -> bool {
+    if why != crate::os::TOO_EARLY {
+        return false;
+    }
+    let _ = forget(state);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    true
+}
+
 /// A kith OS node's part: say what it runs, and when a plan says so, become the release.
 pub async fn node(
     shared: Arc<Shared>,
@@ -1801,13 +1811,10 @@ pub async fn node(
                     shared.stop.send_replace(true);
                     return;
                 }
-                // (It started moments ago and has not called its own slot good yet: soon.)
-                Err(why) if why == crate::os::TOO_EARLY => {
-                    let _ = forget(&state);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
                 Err(why) => {
+                    if wait_for_slot(&state, &why).await {
+                        continue;
+                    }
                     eprintln!("kithd: no update to kith OS {wanted}: {why}");
                     trying.why = why;
                     // (A note that cannot be kept is an update tried again: not at once.)
@@ -2542,6 +2549,46 @@ mod tests {
     }
 
     const NO_SLOT: &str = "no partition is labelled";
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_before_the_slot_is_good_waits() {
+        let dir = scratch("slot-wait");
+        let marker = tried(&dir);
+        std::fs::write(&marker, b"attempt").unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(!wait_for_slot(&dir, "failed to write slot").await);
+        assert!(marker.exists());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(wait_for_slot(&dir, crate::os::TOO_EARLY).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_leaves_no_marker() {
+        locally(async {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let url = format!("http://{}/kith-os.update", tcp.local_addr().unwrap());
+            let seen = serving(tcp, |_| {
+                "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            });
+            let dir = scratch("failed-fetch");
+            let keys = Keys::new(vec!["aa11".into()], &dir);
+            let release = json!({ "publicKey": "aa11", "signature": "00" });
+            crate::sources::LOOPBACK_IS_OUTSIDE.set(true);
+            let result = fetch(&url, "2".into(), &release, 'a', &keys, "1", true, false).await;
+            crate::sources::LOOPBACK_IS_OUTSIDE.set(false);
+            assert_eq!(&*seen.borrow(), &["/kith-os.update"]);
+            assert!(result.unwrap_err().contains("503"));
+            // fetch itself must leave no pending key, staged header or boot marker.
+            // The agent separately records its attempt and the reason it failed.
+            assert!(std::fs::read_dir(&*dir).unwrap().next().is_none());
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn redirect_is_followed_to_the_image() {

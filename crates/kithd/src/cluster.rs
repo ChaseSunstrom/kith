@@ -1910,6 +1910,30 @@ pub(crate) mod pinned_peer {
     }
 
     #[tokio::test]
+    async fn a_node_certificate_is_refused_on_tokens() {
+        let ca = pki::Ca::create().unwrap();
+        let (a, b) = (node(&ca, "a"), node(&ca, "b"));
+        let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = listen(tcp, pki::server_config(&a).unwrap()).unwrap();
+        let server = at("a", &address, Some(pki::print_of(&a.cert).unwrap()));
+        let member = at("b", "", Some(pki::print_of(&b.cert).unwrap()));
+        let shared = shared_of("node-token", Cluster::new(a, Some(ca)).unwrap(), &[member]).await;
+        let app = node_router(shared).into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+
+        let client = Cluster::new(b, None).unwrap().to(&server).unwrap();
+        let answer = client
+            .post(format!("https://{address}/v1/tokens"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        assert_eq!(answer.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+        assert!(answer.text().await.unwrap().contains("a node may not make join tokens"));
+    }
+
+    #[tokio::test]
     async fn pinned_peer_is_the_node_named_and_no_other() {
         let ca = pki::Ca::create().unwrap();
         let (a, b, x) = (node(&ca, "a"), node(&ca, "b"), node(&ca, "x"));
