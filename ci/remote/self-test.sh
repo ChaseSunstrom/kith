@@ -4,6 +4,7 @@
 # --vm's Device, claim, Job, schedule and script.
 self_test() {
     t=$(mktemp -d)
+    repo=file://$t/gh.git
     trap 'rm -rf "$t"' EXIT
     ok() { echo "ok: $1"; }
     die() { echo "FAIL: $1" >&2; exit 1; }
@@ -42,11 +43,13 @@ self_test() {
     # --tree: the working tree as a commit on HEAD, a changed file and an untracked one with it,
     # and neither the index nor the files touched
     echo four >"$t/w/f" && echo new >"$t/w/h" && echo staged >"$t/w/g" && git -C "$t/w" add g && echo secret >"$t/w/id.key" && echo secret >"$t/w/.env"
+    mkdir "$t/w/sub" && echo private >"$t/w/sub/staged.key" && echo private >"$t/w/sub/.env.test"
+    git -C "$t/w" add sub
     before=$(git -C "$t/w" status --porcelain)
     w=$(cd "$t/w" && tree_commit) || die "--tree made no commit"
     [ "$(git -C "$t/w" rev-parse "$w^")" = "$c" ] || die "the tree's commit is not on HEAD"
     [ "$(git -C "$t/w" show "$w:f")$(git -C "$t/w" show "$w:h")$(git -C "$t/w" show "$w:g")" = fournewstaged ] || die "the tree's commit lacks a changed, untracked or staged file"
-    [ "$(git -C "$t/w" ls-tree --name-only "$w" -- id.key .env)" = "" ] || die "--tree sends a key or an .env file to the nodes"
+    [ "$(git -C "$t/w" ls-tree -r --name-only "$w" -- id.key .env sub)" = "" ] || die "--tree sends a key or an .env file to the nodes"
     [ "$(git -C "$t/w" status --porcelain)" = "$before" ] || die "--tree changed the index or the files: $(git -C "$t/w" status --porcelain)"
     git -C "$t/w" checkout -q -- f g && git -C "$t/w" reset -q && rm "$t/w/h" "$t/w/id.key" "$t/w/.env" && echo x >"$t/w/g"
     ok "--tree: the working tree, untracked files too (no key or .env), as a commit on HEAD; index and files left as they were"
@@ -250,6 +253,29 @@ EOF
     done
     chmod +x "$t/bin/unshare" "$t/bin/chroot" "$t/bin/mount" "$t/bin/apt-get" "$t/bin/rustup"
     mkdir -p "$t/from/etc" "$t/from/usr" "$t/vm"
+    # The two real Job scripts must work from a snapshot with no upstream or prior checkout.
+    # shellcheck disable=SC2030,SC2031,SC2034 # local to this run
+    (
+        cd "$t/w" || exit 1
+        git update-ref -d refs/remotes/origin/main
+        repo=bundle
+        start "$w"
+        [ -z "$bases" ] || die "a snapshot needs a fetch"
+        [ "$(git rev-list --count "$commit")" = 1 ] || die "the snapshot includes history"
+        export REPO="$repo" COMMIT="$commit" BASES="$bases" PATH="$t/bin:$PATH" CAP_MB=100
+        export FAKE_LIST="$t/list" FAKE_RAN="$t/ran" PART="$part" IDX=0 N=1 ARGS=--workspace
+        export FROM="$t/from" TEST=alone SCRIPT="$vm_script" PKGS=qemu
+        for mode in fan vm; do
+            export CACHE="$t/cold-$mode" WORK="$t/work-$mode"
+            mkdir -p "$CACHE" && cp -R "$dir/in" "$CACHE/"
+            case $mode in
+                fan) sh -c "$job_script" ;;
+                vm) sh -c "$vm_script" ;;
+            esac || die "$mode could not use a standalone bundle"
+            [ "$(git -C "$CACHE/src" rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$w^{tree}")" ] || die "$mode checked out a different tree"
+        done
+    )
+    ok "both Job scripts check out the exact snapshot on cold workers without fetching source"
     : >"$t/ran" && : >"$t/vm/failures.txt"
     # (a target folder of 2 MB, over the cap of 1 MB the first run gives: gone before the test runs)
     mkdir -p "$t/vc/target" && head -c 2097152 /dev/zero >"$t/vc/target/big"

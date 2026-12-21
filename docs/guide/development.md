@@ -45,9 +45,12 @@ that is not pushed:
 and untracked files too, but no key, certificate or `.env` file; the arguments are `cargo test`'s and `--workspace` unless given), with
 DIR holding the cluster's `ca.crt` and a client's `root.crt` and `root.key`.
 
-- **What is sent.** Only what GitHub lacks: a `git bundle` of `origin/main..COMMIT`, put into the
-  node's Volume `ci-NODE` (made if it is not there). The node fetches the commits the bundle
-  builds on from GitHub, shallow, so a push is never needed.
+- **What is sent.** By default, a `git bundle` of `origin/main..COMMIT` goes into the node's
+  Volume `ci-NODE`. The node fetches the base commits from GitHub. Set
+  `KITH_REMOTE_REPO=bundle` for a cluster without access to the source repository. Both
+  `--fan` and `--vm` then send a snapshot of the entire source tree in a single new commit
+  without its history. Workers can check it out with an empty cache. Dependencies and
+  VM tools may still need network access.
 - **The cache.** The same Volume keeps the node's cargo registry, its target folder and the
   checkout, so only what changed builds on a second run. A node whose target folder is over
   `KITH_REMOTE_CACHE_MB` (30000) drops it at the start of a run. The Volume stays; its folder

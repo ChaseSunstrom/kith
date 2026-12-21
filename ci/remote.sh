@@ -9,7 +9,9 @@
 # DIR holds ca.crt, root.crt and root.key: the cluster's CA and a client allowed to apply Volumes
 # and Jobs and to put files into a Volume. COMMIT is HEAD unless named; --tree in its place is
 # the working tree as it is (a lane's uncommitted and untracked files too; not ignored ones, nor
-# keys, certificates or .env files). Only what GitHub lacks is sent: a git bundle of origin/main..COMMIT, put into the node's Volume ci-NODE, which also keeps
+# keys, certificates or .env files). By default a git bundle of origin/main..COMMIT goes
+# into the node's Volume ci-NODE. Set KITH_REMOTE_REPO=bundle to send the whole source tree
+# without history instead. Neither Job then fetches source. The Volume also keeps
 # the node's cargo registry and target folder, so a second run is warm. Each node lists the
 # workspace's tests, keeps those whose name hashes to its place among the nodes and runs them
 # (cargo test --no-fail-fast ARGS -- --exact NAMES), as a user who is not root, in a pod that
@@ -18,7 +20,7 @@
 # test passed, else as cargo test did (101), or 2 when a node's Job did not run to its end.
 # With KITH_REMOTE unset, or no node answering, it runs `cargo test ARGS` here instead and exits
 # as it does (ARGS is `--workspace` unless given; COMMIT is then the working tree, not named).
-# KITH_REMOTE_REPO (the GitHub clone URL), KITH_REMOTE_TIMEOUT (a Job's seconds, 3600) and
+# KITH_REMOTE_REPO (a clone URL or bundle), KITH_REMOTE_TIMEOUT (a Job's seconds, 3600) and
 # KITH_REMOTE_CACHE_MB (the size at which a node's target folder is dropped, 30000) are settable.
 # --vm runs each named test of ci/vm.sh (sh ci/vm.sh --test TEST) in a Job of its own, one at a
 # time on each node, with the node's /dev/kvm: a Device ci-kvm-NODE of it, granted to namespace ci
@@ -65,7 +67,7 @@ mb=$(du -sm target 2>/dev/null | cut -f1); [ "${mb:-0}" -lt "$CAP_MB" ] || { rm 
 export CARGO_HOME=$cache/cargo CARGO_TARGET_DIR=$cache/target HOME=$work
 t0=$(date +%s)
 cd src && { [ -d .git ] || git init -q; }
-git fetch -q --depth 1 "$REPO" $BASES || { echo "SUMMARY exit=2 why=fetch"; exit 2; }
+[ "$REPO" = bundle ] || git fetch -q --depth 1 "$REPO" $BASES || { echo "SUMMARY exit=2 why=fetch"; exit 2; }
 [ ! -f "../in/$COMMIT.bundle" ] || git bundle unbundle "../in/$COMMIT.bundle" >/dev/null || { echo "SUMMARY exit=2 why=bundle"; exit 2; }
 git checkout -q -f --detach "$COMMIT" && git clean -fdxq || { echo "SUMMARY exit=2 why=checkout"; exit 2; }
 if ! cargo test $ARGS -- --list --format terse >"$work/raw.txt" 2>"$work/err.txt"; then
@@ -138,21 +140,26 @@ vm_job_json() {
 }
 
 # bundle COMMIT DIR: DIR/in/COMMIT.bundle holds what GitHub lacks (origin/main..COMMIT), unless
-# nothing; prints BASES, the commits of GitHub it builds on (or COMMIT, when there is no bundle).
-bundle() {
+# nothing; prints BASES, the commits it builds on (empty for a standalone snapshot).
+bundle() (
     ref=refs/ci-remote/$$
-    git update-ref "$ref" "$1"
-    if [ "$(git rev-list --count "origin/main..$1")" = 0 ]; then
-        git update-ref -d "$ref"
-        echo "$1"
-        return
+    tip=$1 out=$2/in
+    shift 2
+    if [ "$repo" != bundle ]; then
+        if git merge-base --is-ancestor "$tip" origin/main; then
+            echo "$tip"
+            return
+        fi
+        set -- ^origin/main
     fi
-    mkdir -p "$2/in"
-    git bundle create -q "$2/in/$1.bundle" "$ref" "^origin/main" || { git update-ref -d "$ref"; return 1; }
-    git update-ref -d "$ref"
+    mkdir -p "$out"
+    git update-ref "$ref" "$tip" || return 1
+    trap 'git update-ref -d "$ref" "$tip"' EXIT
+    git bundle create -q "$out/$tip.bundle" "$ref" "$@" || return 1
+    [ "$repo" != bundle ] || return 0
     # (Every commit just outside the range: a shallow clone of each lets the bundle unpack.)
-    git rev-list --boundary "origin/main..$1" | sed -n 's/^-//p' | paste -sd' ' -
-}
+    git rev-list --boundary "origin/main..$tip" | sed -n 's/^-//p' | paste -sd' ' -
+)
 
 # tree_commit: a commit of the working tree as it is (changed, staged and untracked files; not
 # the ignored ones, nor a key, certificate or .env file: they would go to the nodes) on HEAD,
@@ -160,7 +167,8 @@ bundle() {
 tree_commit() {
     idx=$(mktemp)
     if cp "$(git rev-parse --git-path index)" "$idx" &&
-        GIT_INDEX_FILE=$idx git add -A -- . ':!*.key' ':!*.pem' ':!*.p12' ':!.env*' ':!*/.env*' &&
+        GIT_INDEX_FILE=$idx git add -A -- . ':!*.key' ':!*.pem' ':!*.p12' ':!*.crt' ':!*.pfx' ':!.env*' ':!*/.env*' &&
+        GIT_INDEX_FILE=$idx git rm -q -f --cached --ignore-unmatch -- '*.key' '*.pem' '*.p12' '*.crt' '*.pfx' '.env*' '*/.env*' &&
         tree=$(GIT_INDEX_FILE=$idx git write-tree); then
         rm -f "$idx"
         git commit-tree "$tree" -p HEAD -m "ci/remote.sh --tree"
@@ -273,7 +281,12 @@ start() {
     trap 'for j in $(cat "$dir/jobs" 2>/dev/null); do api "resources/Job/$ns/$j" -X DELETE >/dev/null 2>&1 || true; done; rm -rf "$dir"' EXIT
     trap 'exit 130' INT TERM
     : >"$dir/failures.txt"
-    bases=$(bundle "$1" "$dir")
+    commit=$1
+    if [ "$repo" = bundle ]; then
+        # A root commit keeps the exact tree and leaves unrelated history on this machine.
+        commit=$(git -c user.name=kith -c user.email=ci@localhost commit-tree "$1^{tree}" -m "ci snapshot $1")
+    fi
+    bases=$(bundle "$commit" "$dir")
 }
 
 fan() {

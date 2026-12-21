@@ -70,7 +70,7 @@ find in -type f -mtime +1 -delete
 case ${CAP_MB:-30000} in '' | *[!0-9]*) end 2 why=CAP_MB ;; esac
 mb=$(du -sm target 2>/dev/null | cut -f1); [ "${mb:-0}" -lt "${CAP_MB:-30000}" ] || rm -rf target
 cd src && { [ -d .git ] || git init -q; }
-git fetch -q --depth 1 "$REPO" $BASES || end 2 why=fetch
+[ "$REPO" = bundle ] || git fetch -q --depth 1 "$REPO" $BASES || end 2 why=fetch
 [ ! -f "../in/$COMMIT.bundle" ] || git bundle unbundle "../in/$COMMIT.bundle" >/dev/null || end 2 why=bundle
 { git checkout -q -f --detach "$COMMIT" && git clean -fdq; } || end 2 why=checkout
 want="$(cat /etc/debian_version 2>/dev/null) $(rustc --version 2>/dev/null) $PKGS"
