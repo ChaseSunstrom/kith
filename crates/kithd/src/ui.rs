@@ -25,13 +25,14 @@ use std::sync::Arc;
 
 // A single allowlist for the shipped files and the uncompressed originals in tests.
 // The font is already compressed. Its copyright and licence are in docs/fonts/OFL.txt.
-type Files = [(&'static str, &'static str, &'static [u8]); 9];
+type Files = [(&'static str, &'static str, &'static [u8]); 10];
 macro_rules! files {
     ($text:ident) => {
         [
             ("", "text/html; charset=utf-8", $text!("index.html")),
             ("app.css", "text/css; charset=utf-8", $text!("app.css")),
             ("app.js", "text/javascript; charset=utf-8", $text!("app.js")),
+            ("views.js", "text/javascript; charset=utf-8", $text!("views.js")),
             ("forms.js", "text/javascript; charset=utf-8", $text!("forms.js")),
             ("install.js", "text/javascript; charset=utf-8", $text!("install.js")),
             ("qr.js", "text/javascript; charset=utf-8", $text!("qr.js")),
@@ -382,6 +383,7 @@ mod tests {
         // Every script the page loads is one node could read.
         for script in [
             "app.js",
+            "views.js",
             "forms.js",
             "install.js",
             "qr.js",

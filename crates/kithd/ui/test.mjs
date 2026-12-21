@@ -13,6 +13,67 @@ import { STEPS, fixture } from './fixture.mjs';
 // The Terminal and Files tabs have a file of their own: it runs as it is loaded.
 import './shell.test.mjs';
 
+import { packagesView, versionsView, rolloutView } from './views.js';
+
+const element = (tag, props, ...children) => ({
+  tag, props, children: children.flat(3).filter((child) => child != null && child !== false),
+});
+const content = (node) => node?.children ? node.children.map(content).join(' ') : String(node);
+const findTags = (node, tag) => [
+  ...(node?.tag === tag ? [node] : []), ...(node?.children ?? []).flatMap((child) => findTags(child, tag)),
+];
+
+function packages_view_lists_versions_and_release_status() {
+  const packages = ['2.1.0', '2.0.0'].map((version) => ({
+    kind: 'Package', metadata: { name: 'my-app-' + version }, spec: { version },
+  }));
+  const release = (name, pkg, version) => ({
+    kind: 'Release', metadata: { name, namespace: 'lab' }, spec: { package: { name: pkg } },
+    status: { version, state: 'installed' },
+  });
+  const releases = [release('east', 'my-app', '2.0.0'), release('west', 'gone', '1.0.0')];
+  const view = packagesView({ h: element, packages, releases });
+  const rows = findTags(view, 'tr').map(content);
+  assert.ok(rows.some((row) => row.includes('my-app') && row.includes('2.0.0') && row.includes('lab/east') && row.includes('installed')));
+  assert.ok(rows.some((row) => row.includes('2.1.0') && !row.includes('lab/east')));
+  assert.ok(rows.some((row) => row.includes('gone') && row.includes('lab/west') && row.includes('1.0.0')));
+  assert.ok(findTags(view, 'a').some((link) => link.props.href === '#/Release/lab/east'));
+  assert.ok(findTags(view, 'a').some((link) => link.props.href === '#/Package/my-app-2.0.0'));
+  assert.match(content(packagesView({ h: element, packages: [], releases: [] })), /no packages/i);
+  // A repository Release with the same name and version is not a local installation.
+  releases[0].spec.package.repo = 'public';
+  const fromRepo = packagesView({ h: element, packages, releases });
+  assert.ok(findTags(fromRepo, 'tr').map(content).some((row) => row.includes('lab/east') && row.includes('public')));
+  assert.ok(!findTags(fromRepo, 'tr').some((row) => content(row).includes('lab/east')
+    && findTags(row, 'a').some((link) => link.props.href.startsWith('#/Package/'))));
+}
+
+function release_history_drawn_as_versions() {
+  const history = ['1.0.0', '2.0.0', '1.0.0'].map((version, i) => ({ version, revision: i + 1, at: 1700000000 + i }));
+  const release = { status: { version: '1.0.0', history } };
+  const view = versionsView({ h: element, release });
+  const rows = findTags(view, 'tr').slice(1).map(content);
+  assert.equal(rows.length, 3);
+  assert.match(rows[0], /1\.0\.0.*current/i);
+  assert.match(rows[1], /2\.0\.0/);
+  assert.doesNotMatch(rows[2], /current/i);
+  assert.equal(findTags(view, 'time')[0].props.datetime, new Date(1700000002000).toISOString());
+  assert.deepEqual(history.map((entry) => entry.revision), [1, 2, 3]);
+  assert.match(content(versionsView({ h: element, release: {} })), /nothing reported/i);
+}
+
+function updateplan_rollout_drawn_per_node() {
+  const status = { phase: 'Draining', nodes: { b: 'draining', a: 'done', c: 'waiting for space' } };
+  const view = rolloutView({ h: element, plan: { status } });
+  assert.match(content(view), /Draining/);
+  assert.deepEqual(findTags(view, 'tr').slice(1).map(content), ['a done', 'b draining', 'c waiting for space']);
+  assert.match(content(rolloutView({ h: element, plan: { status: { phase: 'Pending', nodes: {} } } })), /Pending.*nothing reported/i);
+  assert.match(content(rolloutView({ h: element, plan: {} })), /nothing reported/i);
+}
+packages_view_lists_versions_and_release_status();
+release_history_drawn_as_versions();
+updateplan_rollout_drawn_per_node();
+
 // The same fields as a Secret data map, with one independent control per row.
 function secret_values_hidden_until_show() {
   const h = (tag, props, ...children) => ({ tag, ...props, textContent: children.join(''),

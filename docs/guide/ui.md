@@ -4,6 +4,11 @@ Every node serves a page that shows the cluster and changes it: what is running 
 for every kind (drawn from its schema, your own kinds included), the YAML beside it, status,
 history with rollback, and output. An apply or a rollback shows its diff first; a delete asks.
 
+Open **Packages** to see available versions and the releases using them. An unlisted package
+is one you cannot see or that is no longer present. On a Release, **Versions** lists the last
+ten installed versions, newest first. **History** still shows edits and offers rollback.
+On an UpdatePlan, **Rollout** shows the current phase and each node's reported state.
+
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/ui-review-dark.png"><img src="../../docs/assets/screens/ui-review-light.png" alt="The web UI asking before it applies: 'Apply 1 change?' over the diff of Workload/default/web, replicas 3 struck out in red and replicas 5 added in blue, with Cancel and Apply" width="70%"></picture>
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/ui-phone-dark.png"><img src="../../docs/assets/screens/ui-phone-light.png" alt="The web UI at a phone's width: three nodes as stops on lines, mail with 0 of 2 replicas ready and web with 3 of 3, the list of Workloads under them, and the form of the one that is open" width="24%"></picture>
 

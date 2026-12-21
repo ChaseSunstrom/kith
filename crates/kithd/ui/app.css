@@ -342,6 +342,11 @@ th { position: sticky; top: 0; z-index: 1; background: var(--bg); color: var(--d
 td { max-width: 42ch; overflow: hidden; text-overflow: ellipsis; }
 td a { font-family: var(--sans); font-size: var(--base); font-weight: 700; text-decoration: none; transition: color var(--quick); }
 td a:hover { color: var(--accent-text); text-decoration: underline; }
+/* Names and reported states stay readable in a narrow detail pane. */
+.records { table-layout: fixed; }
+.records :is(th, td) { padding: calc(var(--unit) * 2); white-space: normal; overflow-wrap: anywhere; }
+.records strong { color: var(--accent-text); }
+.records time { font-variant-numeric: tabular-nums; }
 .num { text-align: right; }
 tbody tr { transition: background var(--quick); }
 /* (The open resource's row carries the blue line; its name is the heavy one.) */
@@ -394,7 +399,7 @@ button.small { min-height: 28px; min-width: 28px; padding: 0 calc(var(--unit) * 
 #filter { width: 20ch; }
 
 /* 04 */
-.tabs { display: flex; gap: calc(var(--unit) * 5); border-bottom: 1px solid var(--hair); }
+.tabs { display: flex; flex-wrap: wrap; gap: 0 calc(var(--unit) * 5); border-bottom: 1px solid var(--hair); }
 .tabs button { position: relative; border: 0; padding: 0; color: var(--dim); }
 .tabs button:not(:disabled):hover { background: none; color: var(--text); }
 .tabs button::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: var(--stroke); background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform var(--arrive) var(--ease); }

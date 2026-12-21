@@ -6,6 +6,7 @@
 // text nodes only, and the page's policy allows no script or style but its own files.
 import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, resourceOf, scanPane, secretValue, shape, summary, written } from './forms.js';
 import { installPart } from './install.js';
+import { packagesView, versionsView, rolloutView } from './views.js';
 import { dashPart } from './dash.js';
 import { PROTOCOL, shellPart, socketUrl } from './shell.js';
 
@@ -31,7 +32,7 @@ const state = {
   kinds: [],
   resources: [],
   generation: null,
-  /** What is in view: 'dash' (the overview), 'events', 'install' or 'board' (a kind's resources). */
+  /** What is in view: 'dash' (the overview), 'events', 'packages', 'install' or 'board' (a kind's resources). */
   view: 'dash',
   /** The kind listed in panel 03. */
   kind: null,
@@ -173,11 +174,18 @@ function drawKinds() {
   };
   $('kinds').replaceChildren(...[
     top('dash', '#/', 'Overview'),
+    (kindNamed('Package') || kindNamed('Release')) && top('packages', '#/packages', 'Packages'),
     GROUPS.map(group),
     state.kinds.length === 0 && h('p', { class: 'dim' }, 'No kind is yours to see: no Role is bound to you.'),
     top('events', '#/events', 'Events'),
   ].flat(2).filter(Boolean));
   $('kinds').querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' });
+}
+
+function drawPackages() {
+  if (state.view !== 'packages') return;
+  const of = (kind) => state.resources.filter((r) => r.kind === kind);
+  $('package-list').replaceChildren(packagesView({ h, packages: of('Package'), releases: of('Release') }));
 }
 
 // ── Panel 02: pulse ─────────────────────────────────────────────────────────────────
@@ -681,6 +689,8 @@ const TABS = [
   ['form', 'Form', () => may('apply') || state.kind === 'Secret'],
   ['yaml', 'YAML', () => true],
   ['status', 'Status', () => state.key !== '+'],
+  ['versions', 'Versions', () => state.kind === 'Release' && state.key !== '+'],
+  ['rollout', 'Rollout', () => state.kind === 'UpdatePlan' && state.key !== '+'],
   ['history', 'History', () => state.key !== '+'],
   ['logs', 'Logs', () => lamps(live(state.key) ?? {}).length > 0],
   // (A shell takes the Exec right on what runs the pod, and on Node besides for a NodeWorkload; kithd asks it again.)
@@ -740,6 +750,8 @@ function drawDetail() {
   const failed = (error) => fill(h('p', { class: 'bad' }, error.message));
   if (state.tab === 'form') fill(formPane());
   else if (state.tab === 'yaml') fill(yamlPane());
+  else if (state.tab === 'versions') fill(versionsView({ h, release: live(state.key) }));
+  else if (state.tab === 'rollout') fill(rolloutView({ h, plan: live(state.key) }));
   else if (state.tab === 'logs') fill(logsPane());
   else if (state.tab === 'terminal') fill(shell.terminalPane(live(state.key)));
   else if (state.tab === 'files') fill(shell.filesPane(live(state.key)));
@@ -785,14 +797,15 @@ async function route() {
   let asked = '';
   try { asked = decodeURIComponent(location.hash.replace(/^#\/?/, '')); } catch { /* a hash that is no address: the start */ }
   const [name, ...rest] = asked.split('/');
-  // (The overview is the start; it, what was done and Install are views of their own, not
-  // kinds: the board is out of sight while one is in. A draft on the board waits there.)
-  const view = ['', 'events', 'install'].includes(name) ? name || 'dash' : 'board';
+  // A draft stays on the board while another view is open.
+  const view = ['', 'events', 'install', 'packages'].includes(name) ? name || 'dash' : 'board';
   state.view = view;
   if (view !== 'board') shell.end();
   install.show(view === 'install');
   $('dash').hidden = view !== 'dash';
   $('events').hidden = view !== 'events';
+  $('packages').hidden = view !== 'packages';
+  drawPackages();
   document.querySelector('.board').hidden = view !== 'board';
   dash.show(view === 'dash' || view === 'events' ? view : false);
   if (view !== 'board') return drawKinds();
@@ -853,9 +866,10 @@ async function watch() {
         drawn = true;
       } else {
         drawKinds();
+        drawPackages();
         drawTable();
         stale();
-        if (state.tab === 'status' && state.draft) drawDetail();
+        if (['status', 'versions', 'rollout'].includes(state.tab) && state.draft) drawDetail();
         if (!state.draft && state.key && state.key !== '+' && live(state.key)) open(state.key);
       }
       // (When the page last drew what kithd said; the generation, for whoever asks, under it.)
