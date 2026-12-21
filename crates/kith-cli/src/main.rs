@@ -2552,7 +2552,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             // (And the kinds the cluster's KindDefinitions make, when there is a cluster to ask.)
             let defined = backend()
                 .and_then(|backend| backend.list(Some("KindDefinition")))
-                .unwrap_or_default();
+                .unwrap_or_else(|why| {
+                    eprintln!("kith: could not list KindDefinitions ({why}), showing built-in kinds only");
+                    Vec::new()
+                });
             let made = defined.iter().map(|d| {
                 let text = |field: &str| d.spec[field].as_str().unwrap_or_default().replace(char::is_control, "");
                 let scope = if d.spec["namespaced"] == false {

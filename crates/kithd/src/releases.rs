@@ -164,7 +164,8 @@ struct Inputs {
     package: (String, Stamp),
     cluster: Stamp,
     namespace: Stamp,
-    /// (A kind made since is a reason to render again what failed for want of it.)
+    /// All available custom kinds for a job or a failed render. Only the
+    /// kinds in the output for a successful render.
     kinds: BTreeMap<String, bool>,
     /// What a render looked up (`lookup` in a template), as it was when the render began: it
     /// stands until one of these changes ([`fresh`]). Empty until [`pending`] makes the job.
@@ -176,17 +177,18 @@ struct Inputs {
 
 /// Is a render made from `had` still what `now` (what [`inputs`] says) asks for, with
 /// `store` as it is: nothing it was made from, nor looked up, nor read by, has changed?
-fn fresh(store: &Store, release: &Resource, had: &Inputs, now: &Inputs) -> bool {
+fn fresh(store: &Store, release: &Resource, (had, result): &Render, now: &Inputs) -> bool {
     let looked = |(key, stamped): (&String, &Stamp)| {
         let live = store.get(key).and_then(|resource| stamp(store, resource));
         live == *stamped
     };
-    let alike = Inputs {
-        looked: BTreeMap::new(),
-        rights: None,
-        ..had.clone()
-    };
-    alike == *now
+    had.release == now.release
+        && had.package == now.package
+        && had.cluster == now.cluster
+        && had.namespace == now.namespace
+        // A previously unknown kind can repair a failed render.
+        && (result.is_ok() || had.kinds.len() == now.kinds.len())
+        && had.kinds.iter().all(|(kind, scope)| now.kinds.get(kind) == Some(scope))
         && had.looked.iter().all(looked)
         && had.rights.is_none_or(|rights| {
             let package = store.get(&now.package.0);
@@ -199,6 +201,12 @@ fn fresh(store: &Store, release: &Resource, had: &Inputs, now: &Inputs) -> bool 
 /// what it looked up that the job did not have (absent then).
 fn learned(mut inputs: Inputs, result: Result<Output, String>) -> (Inputs, Result<Output, String>) {
     if let Ok(output) = &result {
+        // Only resources in the output needed a scope from the job's kind map.
+        inputs.kinds = output
+            .resources
+            .iter()
+            .filter_map(|resource| inputs.kinds.remove_entry(&resource.kind))
+            .collect();
         inputs.looked.retain(|key, _| output.looked.contains(key));
         for key in &output.looked {
             inputs.looked.entry(key.clone()).or_insert(None);
@@ -236,7 +244,8 @@ struct Output {
     looked: BTreeSet<String>,
 }
 
-type Renders = BTreeMap<String, (Inputs, Result<Output, String>)>;
+type Render = (Inputs, Result<Output, String>);
+type Renders = BTreeMap<String, Render>;
 
 /// What to do for one Release, in this order; the status only if the rest went well.
 #[derive(Debug, PartialEq)]
@@ -677,7 +686,7 @@ fn jobs(store: &Store, renders: &Renders, upgrade: Option<&Newer>) -> Vec<(Strin
         };
         if renders
             .get(&key)
-            .is_some_and(|(had, _)| fresh(store, release, had, inputs))
+            .is_some_and(|render| fresh(store, release, render, inputs))
         {
             continue;
         }
@@ -777,8 +786,8 @@ fn upgrade_of<'a>(
     let Some((now, package, _)) = newer.get(&release.key()) else {
         return Some(Value::Null);
     };
-    let (had, rendered) = upgrades.get(&release.key())?;
-    if !fresh(store, release, had, now) {
+    let render @ (_, rendered) = upgrades.get(&release.key())?;
+    if !fresh(store, release, render, now) {
         return None;
     }
     let version = &package.spec["version"];
@@ -969,7 +978,7 @@ fn plan(store: &Store, renders: &Renders, upgrades: &Renders, newer: &Newer, now
         let (output, package) = match inputs(store, release, false) {
             Err(e) => (Err(e), None),
             Ok((now, package, _)) => match renders.get(&key) {
-                Some((had, output)) if fresh(store, release, had, &now) => (output.clone(), Some(package)),
+                Some(render @ (_, output)) if fresh(store, release, render, &now) => (output.clone(), Some(package)),
                 // (Not rendered yet: next time.)
                 _ => continue,
             },
@@ -1428,6 +1437,36 @@ mod tests {
     const RELEASE: &str = "apiVersion: kith.dev/v1\nkind: Release\n\
                            metadata: { name: mine, namespace: shop, annotations: { 'kith.dev/written-by': 'local socket' } }\n\
                            spec: { package: { name: maps }, autoUpgrade: true, values: { extra: true } }\n";
+
+    #[test]
+    fn a_kind_made_that_a_render_did_not_touch_leaves_it_fresh() {
+        const KIND: &str = "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: gameserver }\nspec: { group: games.example.com, version: v1, kind: GameServer, schema: { type: object } }\n";
+        const OBJECT: &str = "apiVersion: games.example.com/v1\nkind: GameServer\nmetadata: { name: mine }\nspec: {}\n";
+        let mut store = Store::default();
+        store.apply(package("1.0.0", &[("game.yaml", OBJECT)])).unwrap();
+        apply(&mut store, RELEASE);
+        let mut renders = Renders::new();
+        let render_pending = |store: &Store, renders: &mut Renders| {
+            let mut jobs = pending(store, renders);
+            assert_eq!(jobs.len(), 1);
+            let (key, inputs, job) = jobs.pop().unwrap();
+            let answer = render(&job);
+            let ok = answer.is_ok();
+            renders.insert(key, learned(inputs, answer));
+            ok
+        };
+        assert!(!render_pending(&store, &mut renders));
+        assert!(pending(&store, &renders).is_empty());
+        apply(&mut store, KIND);
+        assert!(render_pending(&store, &mut renders));
+        let other = KIND.replace("gameserver", "arena").replace("GameServer", "Arena");
+        apply(&mut store, &other);
+        assert!(pending(&store, &renders).is_empty());
+        store.delete("KindDefinition/arena").unwrap();
+        assert!(pending(&store, &renders).is_empty());
+        store.delete("KindDefinition/gameserver").unwrap();
+        assert!(!render_pending(&store, &mut renders));
+    }
 
     /// Render what is pending and carry the plan out, until there is nothing to do.
     fn settle(store: &mut Store, renders: &mut Renders) -> usize {

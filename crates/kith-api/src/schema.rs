@@ -49,7 +49,8 @@ pub fn unknown_keywords(schema: &Value, at: &str, found: &mut Vec<String>) {
                     unknown_keywords(property, &format!("{at}.{name}"), found);
                 }
             }
-            ("items" | "additionalProperties", inside) => unknown_keywords(inside, &format!("{at}[]"), found),
+            ("items", inside) => unknown_keywords(inside, &format!("{at}[]"), found),
+            ("additionalProperties", inside) => unknown_keywords(inside, &format!("{at}.*"), found),
             _ => {}
         }
     }
@@ -134,4 +135,17 @@ pub fn check(schema: &Value, value: &Value, at: &str, wrong: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+#[test]
+fn unknown_keyword_under_additional_properties() {
+    let schema = serde_json::json!({"properties": {
+        "mapping": {"additionalProperties": {"wrong": 1}},
+        "array": {"items": {"wrong": 2}},
+    }});
+    let mut errors = Vec::new();
+    unknown_keywords(&schema, "spec", &mut errors);
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().any(|s| s.starts_with("spec.mapping.*:")), "{errors:?}");
+    assert!(errors.iter().any(|s| s.starts_with("spec.array[]:")), "{errors:?}");
 }

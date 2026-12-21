@@ -262,6 +262,19 @@ fn bad_yaml_points_at_file_and_line() {
 }
 
 #[test]
+fn schema_says_when_the_cluster_query_failed() {
+    let sb = Sandbox::new("schema-failed");
+    std::fs::create_dir_all(sb.path().join("store")).unwrap();
+    sb.write("store/store.json", "not json");
+    let (code, table, err) = sb.kith(&["schema"]);
+    assert_eq!(code, 0);
+    assert!(table.contains("Workload"));
+    assert!(err.contains("KindDefinition") && err.contains("store.json"), "{err}");
+    let (code, _, err) = sb.kith(&["schema", "Workload"]);
+    assert_eq!((code, err.as_str()), (0, ""));
+}
+
+#[test]
 fn examples_and_schemas() {
     let sb = Sandbox::new("examples");
     let examples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
