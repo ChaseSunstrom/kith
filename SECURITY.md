@@ -1194,13 +1194,25 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     See the [upgrade precautions](docs/guide/storage.md#encrypted-volumes) before
     replacing or rolling back a holder.
 
-    **A Volume gone from the store for a day has its key copies and its file erased,
-    and that cannot be undone:** the Volume's own node closes it if it is open (unmounts it and
-    removes its mapping; one still in use is left and tried again), then unlinks the file; a
-    node that keeps a key copy waits until that node says (its Node's `encrypted`, `[]` for
-    none) it holds no file of it, and a day more, so an owner that still mounts the file, or
-    that restarted, keeps its keys; a node that has said nothing of its files keeps them too.
-    A node's word that it holds a file can keep a key copy longer, and never erase one. Of a worker's word about which nodes are there, only what it says of itself
+    **Deletion of an encrypted Volume can become permanent after one day.**
+    The owner unmounts the file system, removes its mapping and unlinks the file.
+    An in-use volume stays until the owner can close it. Other control nodes keep
+    the key for another day after the owner reports the file gone. A live owner
+    that reports it still holds the file, or has yet to publish a complete list,
+    keeps the key available. A full day of lost contact with that owner can also
+    expire the copy while the Volume is absent. An incomplete scan or one with
+    more than 1024 files leaves the previous report in place.
+
+    Nodes record deletion times by file identity in `volume-gone.json`. A missing
+    or unreadable journal restarts the wait. Restarts count downtime according to
+    the system clock. Nodes wait for a plausible clock and a known leader, then
+    recheck the file and store before erasing. A returning Volume cancels a timer
+    when the node observes it. This is a local observation, so a node can miss a
+    reapply followed by another deletion while it is offline. The daemon clears
+    its owned volume key buffers on drop. TLS and operating system buffering can
+    still hold copies.
+
+    Of a worker's word about which nodes are there, only what it says of itself
     is taken. A worker's replica takes over a lost Volume only when no control node
     has one, whatever time it says it synced. A worker's `status.serves` (the DNS port
     it says it answers, and ingress) is its own word and nothing more: a control node

@@ -8,8 +8,8 @@
 //! ([`SEED`]) and is grown to the file's size where it is mounted. A node that is not kith OS has
 //! no seed: its file system is made by the `mkfs.ext4` on its PATH, with mkfs's own sizing.
 //!
-//! The key is made by the volume's node and never written there. Every other node keeps it,
-//! in a file of its own state (`volume-keys/NS/NAME`), and hands it to the volume's node
+//! The key is made by the volume's node and never written there. Other control nodes keep it
+//! in files of their own state (`volume-keys/NODE/NS/NAME`) and hand it to the volume's node
 //! alone, over the cluster's mutual TLS, each time that node has to open the volume. A disk
 //! taken from the node has the volume's file and no key; `kith node lock` has the others
 //! refuse. A key is made only while the volume has no file, and another node has it before
@@ -26,14 +26,14 @@
 // seed keeps the seed's journal (4 MiB) and its one inode for 32 KiB however big it grows; one made by mkfs
 // has mkfs's journal and inode sizing for its size,
 // and a volume is as big as it was made: `size` is read once. A Volume that has been gone
-// from the store for a day (`GONE`, seen by each node on its own, only while it sees a leader,
-// and counted again after a restart) has its key copies erased where they are held (zeros,
+// from the store for a day (`GONE`, tracked on each node across restarts and leader gaps)
+// has its key copies erased where they are held (zeros,
 // then unlinked) and its file unlinked (not shredded: the blocks are the disk's), closed first
 // if it is open (unmounted, then its mapping removed: a mount in use is left, and tried again at
 // the next round); a Volume of the name in the store keeps both, whatever it says. A node keeps
 // the copy it holds for another's volume until that node's Node says (`status.encrypted`, a list,
-// `[]` for none) it holds no file of it, and a day more: a Node that has said no list is not
-// known to hold none, and its copies stay. While a volume is open its key is in kithd's memory on its node (as it is
+// `[]` for none) it holds no file of it, and a day more. Once the Volume is gone, a full day
+// without contact with its owner also expires a copy. While a volume is open its key is in kithd's memory on its node (as it is
 // in the kernel's), for the nodes that join later. Each is left for later; the first to
 // come is a key sealed to each holder's TPM.
 
@@ -54,6 +54,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+type VolumeKey = Zeroizing<Vec<u8>>;
+
+/// Plain legacy files must be wiped on drop too, including on an error path.
+fn read_copy(path: &Path) -> std::io::Result<VolumeKey> {
+    std::fs::read(path).map(Zeroizing::new)
+}
 
 /// The file system every encrypted volume starts as: ext4, 8 MiB, made when kith OS is
 /// built (os/build.sh).
@@ -190,7 +198,7 @@ fn stage(new: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// same key (kept before) is rewritten wrapped, atomically; a bare one of another key is refused.
 fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Result<(), String> {
     let path = kept(state, dir);
-    let stored = match secret {
+    let stored = Zeroizing::new(match secret {
         Some(secret) => stamped(&crate::crypt::wrap_bound(
             secret,
             &bound(&dir.node, &dir.namespace, &dir.name),
@@ -199,20 +207,20 @@ fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Res
         // (A bare key that begins with the stamp would be read as a wrapped copy: not kept.)
         None if key.starts_with(STAMP) => return Err("a key that begins like a wrapped copy is not kept bare".into()),
         None => key.to_vec(),
-    };
+    });
     let failed = |e: std::io::Error| format!("keeping the key: {e}");
     let parent = path.parent().unwrap_or(state);
     let mut made = std::fs::DirBuilder::new();
     made.recursive(true).mode(0o700).create(parent).map_err(failed)?;
     let folder = lock_copies(parent).map_err(failed)?;
     // Zeros are an erase cut short (forget writes them, then unlinks): no key, so it goes.
-    if std::fs::read(&path).is_ok_and(|held| held.iter().all(|&b| b == 0)) {
+    if read_copy(&path).is_ok_and(|held| held.iter().all(|&b| b == 0)) {
         std::fs::remove_file(&path).map_err(failed)?;
     }
     // Whole under another name first, then given its name only if nothing has it: a key is
     // there entirely or not at all, and never in place of another.
     let new = parent.join(format!(".{}.new", dir.name));
-    let bare_here = secret.is_some() && std::fs::read(&path).is_ok_and(|bare| bare == key);
+    let bare_here = secret.is_some() && read_copy(&path).is_ok_and(|bare| bare.as_slice() == key);
     let named = stage(&new, &stored).and_then(|()| {
         if bare_here {
             std::fs::rename(&new, &path)
@@ -227,7 +235,7 @@ fn keep_under(state: &Path, dir: &Dir, key: &[u8], secret: Option<&[u8]>) -> Res
         // (A bare copy that did not get its wrap is still no wrapped copy: not kept, so not "Ok".)
         Err(_) if bare_here => Err("the key copy kept here is not wrapped under this node's lock secret".into()),
         Err(e) => match held_under(state, dir, secret) {
-            Ok(Some(held)) if held == key => Ok(()),
+            Ok(Some(held)) if held.as_slice() == key => Ok(()),
             Ok(Some(_)) => Err("this node keeps another key for a volume of that name".into()),
             Ok(None) => Err(failed(e)),
             Err(why) => Err(why.to_string()),
@@ -253,7 +261,7 @@ fn wrapped_kept(state: &Path) -> bool {
 
 /// Whether a named copy is wrapped (format 2): a `.NAME.new` a put or a seal cut short left is no copy.
 fn wrapped_copy(copy: &Found) -> bool {
-    named(copy) && std::fs::read(&copy.path).is_ok_and(|bytes| bytes.starts_with(STAMP))
+    named(copy) && read_copy(&copy.path).is_ok_and(|bytes| bytes.starts_with(STAMP))
 }
 
 /// Wrap every bare copy under `volume-keys` with `secret`, once: the copies kept before this build
@@ -281,7 +289,7 @@ fn seal_bare(state: &Path, secret: &[u8]) {
                 continue;
             }
         };
-        let Ok(bare) = std::fs::read(&copy.path) else { continue };
+        let Ok(bare) = read_copy(&copy.path) else { continue };
         if file.to_string_lossy().starts_with('.')
             || bare.len() != KEY
             || bare.starts_with(STAMP)
@@ -339,7 +347,7 @@ impl std::fmt::Display for CopyError {
 
 /// The key this node keeps for the volume. A file of a format newer than this build reads is
 /// refused, not taken for no key (T-0219).
-fn held(state: &Path, dir: &Dir) -> Result<Option<Vec<u8>>, CopyError> {
+fn held(state: &Path, dir: &Dir) -> Result<Option<VolumeKey>, CopyError> {
     held_under(state, dir, crate::crypt::holder())
 }
 
@@ -348,10 +356,10 @@ fn held(state: &Path, dir: &Dir) -> Result<Option<Vec<u8>>, CopyError> {
 /// no key: a volume's node would make a new one). A bare copy is read with no secret, and with one
 /// only while no wrapped copy is kept anywhere in the state (`wrapped_kept`): once one is, a bare one
 /// is no copy this node wrote, and is refused.
-fn held_under(state: &Path, dir: &Dir, secret: Option<&[u8]>) -> Result<Option<Vec<u8>>, CopyError> {
+fn held_under(state: &Path, dir: &Dir, secret: Option<&[u8]>) -> Result<Option<VolumeKey>, CopyError> {
     let path = kept(state, dir);
     // (A file that is there and not read is not "keeps none": the volume's node would make a new key.)
-    let file = match std::fs::read(&path) {
+    let file = match read_copy(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(CopyError::Unreadable(format!("its key copy is not read: {}", e.kind()))),
@@ -377,12 +385,9 @@ fn held_under(state: &Path, dir: &Dir, secret: Option<&[u8]>) -> Result<Option<V
         let opened = secret.and_then(|secret| {
             crate::crypt::unwrap_bound(secret, &bound(&dir.node, &dir.namespace, &dir.name), wrapped)
         });
-        return opened
-            .filter(|key| key.len() == KEY)
-            .map(|key| Some(key.to_vec()))
-            .ok_or_else(|| {
-                CopyError::Unreadable("its key copy is not one this node's lock secret wrapped for this volume".into())
-            });
+        return opened.filter(|key| key.len() == KEY).map(Some).ok_or_else(|| {
+            CopyError::Unreadable("its key copy is not one this node's lock secret wrapped for this volume".into())
+        });
     }
     // (Zeros are an erase cut short, no key: forget writes them, then unlinks. Not served, and a key sent again takes its place.)
     if file.len() == KEY && file.iter().all(|&b| b == 0) {
@@ -442,9 +447,9 @@ pub async fn get(
 
 /// What a peer that asks for its volume's key is answered: the key; 204 when this node keeps none;
 /// for a copy it cannot read, a 500 (never 204: that says none is kept) and a body in brief.
-fn held_answer(held: Result<Option<Vec<u8>>, CopyError>) -> Response {
+fn held_answer(held: Result<Option<VolumeKey>, CopyError>) -> Response {
     match held {
-        Ok(Some(key)) => key.into_response(),
+        Ok(Some(key)) => axum::body::Bytes::from_owner(key).into_response(),
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(why) => {
             let body = match why {
@@ -481,7 +486,7 @@ pub async fn put(
 /// (no answer, or a refusal).
 #[derive(Debug, Clone, PartialEq)]
 enum Said {
-    Key(Vec<u8>),
+    Key(VolumeKey),
     None,
     Nothing,
 }
@@ -490,7 +495,7 @@ enum Said {
 #[derive(Debug, PartialEq)]
 enum Plan {
     /// Open it with one of these keys (more than one only after a volume of the same name).
-    Open(Vec<Vec<u8>>),
+    Open(Vec<VolumeKey>),
     /// Make a key and the volume.
     Make,
     Wait(&'static str),
@@ -504,7 +509,7 @@ fn plan(exists: bool, said: &[Said]) -> Plan {
         _ => None,
     };
     let mut keys: Vec<_> = said.iter().filter_map(key).collect();
-    keys.sort();
+    keys.sort_unstable_by(|a, b| a.as_slice().cmp(b.as_slice()));
     keys.dedup();
     match (keys.is_empty(), exists, said.contains(&Said::None)) {
         (false, ..) => Plan::Open(keys),
@@ -524,7 +529,7 @@ async fn ask(client: &reqwest::Client, address: &str, dir: &Dir) -> Said {
     };
     match answer.status() {
         StatusCode::OK => match tokio::time::timeout(QUIET, answer.bytes()).await {
-            Ok(Ok(key)) if key.len() == KEY => Said::Key(key.to_vec()),
+            Ok(Ok(key)) if key.len() == KEY => Said::Key(Zeroizing::new(key.to_vec())),
             _ => Said::Nothing,
         },
         StatusCode::NO_CONTENT => Said::None,
@@ -534,7 +539,8 @@ async fn ask(client: &reqwest::Client, address: &str, dir: &Dir) -> Said {
 
 /// Whether the node at `address` keeps `key` now.
 async fn give(client: &reqwest::Client, address: &str, dir: &Dir, key: &[u8]) -> bool {
-    let sent = client.put(url(address, dir)).body(key.to_vec()).send();
+    let body = axum::body::Bytes::from_owner(Zeroizing::new(key.to_vec()));
+    let sent = client.put(url(address, dir)).body(body).send();
     matches!(tokio::time::timeout(QUIET, sent).await, Ok(Ok(answer)) if answer.status().is_success())
 }
 
@@ -704,7 +710,7 @@ async fn tend(
     peers: &[Upstream],
     state: &Path,
     (dir, size): (&Dir, u64),
-    key: &mut Option<Vec<u8>>,
+    key: &mut Option<VolumeKey>,
     spread: bool,
 ) -> Result<Option<&'static str>, String> {
     let is_open = open(&root(state, &dir.namespace, &dir.name));
@@ -751,7 +757,7 @@ async fn tend(
         Plan::Wait(why) => return Err(why.into()),
         Plan::Open(keys) => (keys, "opened"),
         Plan::Make => {
-            let mut new = vec![0; KEY];
+            let mut new = Zeroizing::new(vec![0; KEY]);
             let filled = ring::rand::SystemRandom::new().fill(&mut new);
             filled.expect("the kernel gives random bytes");
             let mut keepers = 0;
@@ -827,9 +833,14 @@ fn inside(path: &Path, strays: bool) -> Vec<(String, PathBuf)> {
 }
 
 /// The regular files in `path` (a link is none).
-fn files(path: &Path, strays: bool) -> Vec<(String, PathBuf)> {
-    let regular = |(_, path): &(String, PathBuf)| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
-    inside(path, strays).into_iter().filter(regular).collect()
+fn files(path: &Path, strays: bool) -> Vec<(String, PathBuf, (u64, u64))> {
+    inside(path, strays)
+        .into_iter()
+        .filter_map(|(name, path)| {
+            let m = std::fs::symlink_metadata(&path).ok()?;
+            m.is_file().then(|| (name, path, (m.dev(), m.ino())))
+        })
+        .collect()
 }
 
 /// The folders in `path` (a link is none).
@@ -844,19 +855,39 @@ pub(crate) const HELD: usize = 1024;
 /// The Volumes (`NAMESPACE/NAME`) whose files this node holds, in order: a Volume that is gone
 /// from the store and not open has its file erased after [`GONE`], and the node's keepers keep
 /// their copies of its key until it says it does not hold the file.
-fn files_held(state: &Path) -> Vec<String> {
+fn files_held(state: &Path) -> Option<Vec<String>> {
+    // Only a missing top-level directory means there have been no files.
+    // If a subdirectory disappears during the scan, wait for the next round.
+    let root = state.join("encrypted");
+    let folders = match std::fs::symlink_metadata(&root) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(&root).ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && state.is_dir() => return Some(Vec::new()),
+        _ => return None,
+    };
     let mut names = Vec::new();
-    for (namespace, folder) in folders(&state.join("encrypted")) {
-        names.extend(
-            files(&folder, false)
-                .into_iter()
-                .map(|(name, _)| format!("{namespace}/{name}")),
-        );
+    for folder in folders {
+        let folder = folder.ok()?;
+        let namespace = folder.file_name().into_string().ok()?;
+        if namespace.starts_with('.') {
+            continue;
+        }
+        if !folder.file_type().ok()?.is_dir() {
+            return None;
+        }
+        for entry in std::fs::read_dir(folder.path()).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                continue;
+            }
+            if !entry.file_type().ok()?.is_file() || names.len() == HELD {
+                return None;
+            }
+            names.push(format!("{namespace}/{name}"));
+        }
     }
-    names.sort();
-    // (A node with more says no more: the copies of the rest are erased as they would be.)
-    names.truncate(HELD);
-    names
+    names.sort_unstable();
+    Some(names)
 }
 
 /// What to write in `me`'s own Node so that it says which files it holds (`status.encrypted`:
@@ -892,6 +923,7 @@ fn news(said: &mut BTreeMap<String, String>, at: &str, what: Option<&str>) -> bo
 
 /// A file this node keeps for a Volume, as it is found on the disk.
 struct Found {
+    file: (u64, u64),
     namespace: String,
     name: String,
     path: PathBuf,
@@ -899,7 +931,7 @@ struct Found {
     owner: Option<String>,
 }
 
-/// What [`due`] looks at: the keys this node holds for other nodes' volumes
+/// What [`Timers::due`] looks at: the keys this node holds for other nodes' volumes
 /// (`volume-keys/NODE/NS/NAME`, and the `.NAME.new` of a `keep` that was cut short, which holds
 /// one too) and the files of its own (`encrypted/NS/NAME`). It reads the disk and nothing else:
 /// not under the store's lock.
@@ -907,7 +939,7 @@ fn found(state: &Path) -> Vec<Found> {
     let mut all = Vec::new();
     for (owner, node) in folders(&state.join("volume-keys")) {
         for (namespace, folder) in folders(&node) {
-            for (file, path) in files(&folder, true) {
+            for (file, path, identity) in files(&folder, true) {
                 // (Another name that starts with a `.` is none of ours.)
                 let name = match file.strip_prefix('.') {
                     Some(rest) => rest.strip_suffix(".new").map(str::to_string),
@@ -915,6 +947,7 @@ fn found(state: &Path) -> Vec<Found> {
                 };
                 let owner = Some(owner.clone());
                 all.extend(name.map(|name| Found {
+                    file: identity,
                     namespace: namespace.clone(),
                     name,
                     path,
@@ -925,7 +958,8 @@ fn found(state: &Path) -> Vec<Found> {
     }
     for (namespace, folder) in folders(&state.join("encrypted")) {
         let own = files(&folder, false).into_iter();
-        all.extend(own.map(|(name, path)| Found {
+        all.extend(own.map(|(name, path, file)| Found {
+            file,
             namespace: namespace.clone(),
             name,
             path,
@@ -935,39 +969,114 @@ fn found(state: &Path) -> Vec<Found> {
     all
 }
 
-/// The files of `found` that are for Volumes that have been gone from `store` for [`GONE`]
-/// seconds (`now` and `seen` are in seconds: when each was first seen gone), by what the store
-/// says and nothing on the disk. A Volume of the name that is in the store, whatever it says or
-/// where it is, keeps them: this is only for what nothing names any more. One of this node's own
-/// files that is open is listed too: [`forget`] closes it.
-fn due(store: &Store, found: Vec<Found>, seen: &mut BTreeMap<PathBuf, u64>, now: u64) -> Vec<PathBuf> {
-    // Whether the node a key copy is for may hold the Volume's file: it may be running it. One
-    // that says nothing of it (it never said, say, or has not yet) is not known to hold none.
-    let held = |owner: &str, volume: &str| match store.get(&format!("Node/{owner}")) {
-        // (A node that is not in the store holds nothing.)
-        None => false,
-        Some(node) => match node.status.as_ref().and_then(|status| status["encrypted"].as_array()) {
-            Some(files) => files.iter().any(|file| file == volume),
-            None => true,
-        },
-    };
-    let mut gone = Vec::new();
-    for Found {
-        namespace,
-        name,
-        path,
-        owner,
-    } in found
-    {
-        let there = store.get(&format!("Volume/{namespace}/{name}")).is_some();
-        let kept = owner.is_some_and(|owner| held(&owner, &format!("{namespace}/{name}")));
-        if !there && !kept {
-            gone.push(path);
+/// Only the first plausible wall time anchors the journal. Clock steps while
+/// this daemon is running cannot spend the remaining grace period.
+#[derive(Default)]
+struct RetentionClock(Option<(std::time::Instant, u64)>);
+
+impl RetentionClock {
+    fn seconds(&mut self, now: std::time::Instant, wall_us: i64) -> Option<u64> {
+        if self.0.is_none() && wall_us >= crate::clock::FLOOR_US {
+            self.0 = Some((now, wall_us as u64 / 1_000_000));
         }
+        let (start, epoch) = self.0?;
+        Some(epoch.saturating_add(now.saturating_duration_since(start).as_secs()))
     }
-    seen.retain(|path, _| gone.contains(path));
-    gone.retain(|path| now.saturating_sub(*seen.entry(path.clone()).or_insert(now)) >= GONE);
-    gone
+}
+
+/// The time this file became eligible. The journal can supply only a time,
+/// never a path to erase. A new file at the same path gets a new day.
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Missing {
+    file: (u64, u64),
+    since: u64,
+}
+
+#[derive(Default)]
+struct Timers {
+    seen: BTreeMap<PathBuf, Missing>,
+    dirty: bool,
+}
+
+impl Found {
+    /// None until we know whether the owner is still in contact. A live
+    /// owner gets to finish using its volume even after deletion.
+    fn absent(&self, store: &Store, lost: impl Fn(&str) -> Option<Duration>) -> Option<bool> {
+        let volume = format!("{}/{}", self.namespace, self.name);
+        if store.get(&format!("Volume/{volume}")).is_some() {
+            return Some(false);
+        }
+        let Some(owner) = &self.owner else { return Some(true) };
+        let Some(node) = store.get(&format!("Node/{owner}")) else {
+            return Some(true);
+        };
+        let files = node.status.as_ref().and_then(|s| s["encrypted"].as_array());
+        if files.is_some_and(|files| !files.iter().any(|file| file == &volume)) {
+            return Some(true);
+        }
+        // The timer runs only while both the Volume and contact with the
+        // owner are absent. A fresh report resets the whole day.
+        lost(owner).map(|elapsed| elapsed >= crate::members::GRACE)
+    }
+
+    fn unchanged(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == self.file)
+    }
+}
+
+impl Timers {
+    fn load(state: &Path) -> Self {
+        let path = state.join("volume-gone.json");
+        let seen = std::fs::read(path)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        Self { seen, dirty: false }
+    }
+
+    fn save(&mut self, state: &Path) -> std::io::Result<()> {
+        if self.dirty {
+            let bytes = serde_json::to_vec(&self.seen)?;
+            crate::pki::write_whole(&state.join("volume-gone.json"), &bytes)?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    fn due(
+        &mut self,
+        store: Option<&Store>,
+        found: Vec<Found>,
+        now: u64,
+        lost: impl Fn(&str) -> Option<Duration>,
+    ) -> Vec<Found> {
+        let Some(store) = store else { return Vec::new() };
+        let mut next = BTreeMap::new();
+        let mut due = Vec::new();
+        for copy in found {
+            let previous = self
+                .seen
+                .get(&copy.path)
+                .filter(|m| m.file == copy.file && m.since <= now);
+            let absent = copy.absent(store, &lost);
+            match absent {
+                Some(false) => continue,
+                None if previous.is_none() => continue,
+                _ => {}
+            }
+            let mark = previous.copied().unwrap_or(Missing {
+                file: copy.file,
+                since: now,
+            });
+            next.insert(copy.path.clone(), mark);
+            if absent == Some(true) && now.saturating_sub(mark.since) >= GONE {
+                due.push(copy);
+            }
+        }
+        self.dirty |= self.seen != next;
+        self.seen = next;
+        due
+    }
 }
 
 /// Erase a key kept in `path`: written over with zeros, then unlinked. One that is not there
@@ -987,7 +1096,7 @@ fn erase(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Erase what [`due`] listed: a key kept under `state`'s `volume-keys` is written over and
+/// Erase what [`Timers::due`] listed: a key kept under `state`'s `volume-keys` is written over and
 /// unlinked; a volume's file (as big as the volume) is only unlinked, after it is closed: its
 /// root unmounted if that is mounted, and its mapping removed if there is one (whether or not
 /// the root is mounted: an unmount that went through and a removal that did not leave a mapping
@@ -1035,15 +1144,14 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
     let me = shared.members.me().to_string();
     // The keys of the volumes that are open (for the nodes that join later), and what was
     // last said of each that is not, so that it is said once.
-    let mut keys: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    let mut keys: BTreeMap<String, Option<VolumeKey>> = BTreeMap::new();
     let mut said: BTreeMap<String, String> = BTreeMap::new();
     // What failed to be erased or written, by path or key, said once like `said`.
     let mut unsaid: BTreeMap<String, String> = BTreeMap::new();
     let mut round = 0u32;
-    // When each file of a Volume that is not in the store was first seen so, in seconds since
-    // kithd started: a start again counts from nothing, and so does a time with no leader (a
-    // store that is not current says a Volume is gone that is not).
-    let (mut seen, started) = (BTreeMap::new(), std::time::Instant::now());
+    // Carry time across restarts, but use elapsed time within this process.
+    let mut timers = Timers::load(&state);
+    let mut clock = RetentionClock::default();
     // The copies kept before this node had a secret to wrap them with, wrapped now (once), before the first round.
     if let Some(secret) = crate::crypt::holder() {
         let at = state.clone();
@@ -1074,12 +1182,13 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                     eprintln!("kithd: this node is a worker: the volume keys it kept are deleted");
                 }
             }
-            let forgot = match led {
-                true => due(&held.store, on_disk, &mut seen, started.elapsed().as_secs()),
-                false => {
-                    seen.clear();
-                    Vec::new()
-                }
+            let now = std::time::Instant::now();
+            let leader = led && shared.raft.metrics().borrow().current_leader.is_some();
+            let forgot = match clock.seconds(now, crate::clock::now_us()) {
+                Some(epoch) => timers.due(leader.then_some(&held.store), on_disk, epoch, |owner| {
+                    shared.members.lost_for(owner, now)
+                }),
+                None => Vec::new(),
             };
             (
                 crate::volumes::encrypted(&held.store, &me),
@@ -1087,12 +1196,44 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 forgot,
             )
         };
-        if !forgot.is_empty() {
+        if timers.dirty {
             let at = state.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                let result = timers.save(&at);
+                (timers, result)
+            })
+            .await;
+            let Ok((current, result)) = saved else {
+                timers = Timers::default();
+                continue;
+            };
+            timers = current;
+            if news(
+                &mut unsaid,
+                "volume-gone.json",
+                result.err().map(|e| e.to_string()).as_deref(),
+            ) {
+                eprintln!("kithd: could not persist volume deletion times, retrying");
+            }
+        }
+        if !forgot.is_empty() && !timers.dirty {
+            let at = state.clone();
+            let current = shared.clone();
             let erased = tokio::task::spawn_blocking(move || {
                 forgot
                     .into_iter()
-                    .map(|path| (forget(&at, &path), path))
+                    .filter_map(|copy| {
+                        if !copy.unchanged() || current.raft.metrics().borrow().current_leader.is_none() {
+                            return None;
+                        }
+                        let absent = {
+                            let held = current.store.lock().expect("a handler panicked holding the store");
+                            copy.absent(&held.store, |owner| {
+                                current.members.lost_for(owner, std::time::Instant::now())
+                            })
+                        };
+                        (absent == Some(true)).then(|| (forget(&at, &copy.path), copy.path))
+                    })
                     .collect::<Vec<_>>()
             });
             for (done, path) in erased.await.unwrap_or_default() {
@@ -1118,11 +1259,10 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             }
         }
         // Which files it holds, in its own Node: its keepers erase their copies of a key only when it lets go.
-        let files = files_held(&state);
-        let write = {
+        let write = files_held(&state).and_then(|files| {
             let held = shared.store.lock().expect("a handler panicked holding the store");
             held_write(&held.store, &me, &files)
-        };
+        });
         if let Some((key, fields)) = write {
             let statuses = vec![(key.clone(), fields)];
             let done = shared.submit(kith_store::Command::Patch { statuses }).await;
@@ -1196,7 +1336,10 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let key = [7u8; KEY];
         std::fs::write(&file, key).unwrap();
-        assert_eq!(held(&state, &dir).unwrap().as_deref(), Some(&key[..]));
+        assert_eq!(
+            held(&state, &dir).unwrap().as_deref().map(Vec::as_slice),
+            Some(&key[..])
+        );
         let newer = KEY_FORMAT + 1;
         std::fs::write(
             &file,
@@ -1267,7 +1410,11 @@ mod tests {
         keep(&state, &dir, &[7; KEY]).unwrap();
         let stored = std::fs::read(kept(&state, &dir)).unwrap();
         assert!(stored.starts_with(STAMP));
-        assert!(held(&state, &dir).unwrap().is_some_and(|key| key == [7; KEY]));
+        assert!(
+            held(&state, &dir)
+                .unwrap()
+                .is_some_and(|key| key.as_slice() == [7; KEY])
+        );
     }
 
     #[test]
@@ -1310,7 +1457,10 @@ mod tests {
         // (A kithd of the release before this one reads a wrapped copy as keeping none: a mixed upgrade only.)
         assert!(file.starts_with(b"kith-volume-key format 2\n"));
         assert_eq!(
-            held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
+            held_under(&state, &dir, Some(&secret))
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
             Some(&key[..])
         );
         // Only that disk's secret reads it: not the state alone, and not another disk's.
@@ -1321,7 +1471,10 @@ mod tests {
         let other = keep_under(&state, &dir, &[9u8; KEY], Some(&secret));
         assert!(other.unwrap_err().contains("keeps another key"));
         assert_eq!(
-            held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
+            held_under(&state, &dir, Some(&secret))
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
             Some(&key[..])
         );
         // A node with no lock record keeps it plain, as before.
@@ -1331,7 +1484,10 @@ mod tests {
         };
         keep_under(&state, &bare, &key, None).unwrap();
         assert_eq!(std::fs::read(kept(&state, &bare)).unwrap(), key);
-        assert_eq!(held_under(&state, &bare, None).unwrap().as_deref(), Some(&key[..]));
+        assert_eq!(
+            held_under(&state, &bare, None).unwrap().as_deref().map(Vec::as_slice),
+            Some(&key[..])
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 
@@ -1346,7 +1502,10 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, [1u8; KEY]).unwrap();
         assert_eq!(
-            held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
+            held_under(&state, &dir, Some(&secret))
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
             Some(&[1u8; KEY][..])
         );
         let other = keep_under(&state, &dir, &key, Some(&secret));
@@ -1355,7 +1514,10 @@ mod tests {
         // The same key as the plain one: it is wrapped now, whole, by a rename.
         keep_under(&state, &dir, &[1u8; KEY], Some(&secret)).unwrap();
         assert_eq!(
-            held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
+            held_under(&state, &dir, Some(&secret))
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
             Some(&[1u8; KEY][..])
         );
         assert!(std::fs::read(&file).unwrap().starts_with(b"kith-volume-key format 2\n"));
@@ -1444,7 +1606,10 @@ mod tests {
         let file = std::fs::read(kept(&state, &dir)).unwrap();
         assert!(file.starts_with(b"kith-volume-key format 2\n"));
         assert_eq!(
-            held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
+            held_under(&state, &dir, Some(&secret))
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
             Some(&key[..])
         );
         assert_eq!(std::fs::read(&stray).unwrap(), [3u8; KEY]);
@@ -1462,7 +1627,10 @@ mod tests {
             assert!(said.contains("not wrapped"), "{said}");
             // (With no secret it is still read: the copy the state's own reader has.)
             assert_eq!(
-                held_under(&state, &planted, None).unwrap().as_deref(),
+                held_under(&state, &planted, None)
+                    .unwrap()
+                    .as_deref()
+                    .map(Vec::as_slice),
                 Some(&[1u8; KEY][..])
             );
         }
@@ -1497,7 +1665,10 @@ mod tests {
         let file = std::fs::read(kept(&state, &dir)).unwrap();
         assert!(file.starts_with(b"kith-volume-key format 2\n"));
         assert_eq!(
-            held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
+            held_under(&state, &dir, Some(&secret))
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
             Some(&key[..])
         );
         let _ = std::fs::remove_dir_all(&state);
@@ -1514,7 +1685,10 @@ mod tests {
         let file = std::fs::read(kept(&state, &dir)).unwrap();
         assert!(file.starts_with(b"kith-volume-key format 2\n"));
         assert_eq!(
-            held_under(&state, &dir, Some(&secret)).unwrap().as_deref(),
+            held_under(&state, &dir, Some(&secret))
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
             Some(&key[..])
         );
         let plain = Dir {
@@ -1544,7 +1718,10 @@ mod tests {
     #[test]
     fn encrypted_key_copy_answer_to_a_peer() {
         assert_eq!(held_answer(Ok(None)).status(), StatusCode::NO_CONTENT);
-        assert_eq!(held_answer(Ok(Some(vec![1; KEY]))).status(), StatusCode::OK);
+        assert_eq!(
+            held_answer(Ok(Some(Zeroizing::new(vec![1; KEY])))).status(),
+            StatusCode::OK
+        );
         // A copy this kithd cannot read (a format newer than it reads) is an error answer, from the real reader.
         let dir = vault();
         let state = state("key-answer");
@@ -1696,9 +1873,15 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         store
     }
 
-    /// What [`due`] lists for what is on the disk under `state`.
-    fn forgotten(store: &Store, state: &Path, seen: &mut BTreeMap<PathBuf, u64>, now: u64) -> Vec<PathBuf> {
-        due(store, found(state), seen, now)
+    /// What [`Timers::due`] lists for what is on the disk under `state`.
+    fn forgotten(store: &Store, state: &Path, seen: &mut BTreeMap<PathBuf, Missing>, now: u64) -> Vec<PathBuf> {
+        let mut timers = Timers {
+            seen: std::mem::take(seen),
+            dirty: false,
+        };
+        let due = timers.due(Some(store), found(state), now, |_| Some(Duration::ZERO));
+        *seen = timers.seen;
+        due.into_iter().map(|copy| copy.path).collect()
     }
 
     /// Another node keeps the key for the volume's node and nobody else, keeps the first
@@ -1778,11 +1961,17 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         let (first, other) = ([7u8; KEY], [9u8; KEY]);
         assert_eq!(held(&state, &dir).unwrap(), None);
         keep(&state, &dir, &first).unwrap();
-        assert_eq!(held(&state, &dir).unwrap().as_deref(), Some(&first[..]));
+        assert_eq!(
+            held(&state, &dir).unwrap().as_deref().map(Vec::as_slice),
+            Some(&first[..])
+        );
         // The same again is kept already; another is refused, and the first stays.
         keep(&state, &dir, &first).unwrap();
         assert!(keep(&state, &dir, &other).unwrap_err().contains("keeps another key"));
-        assert_eq!(held(&state, &dir).unwrap().as_deref(), Some(&first[..]));
+        assert_eq!(
+            held(&state, &dir).unwrap().as_deref().map(Vec::as_slice),
+            Some(&first[..])
+        );
         // For this node's kithd alone to read, and nothing left beside it.
         let file = state.join("volume-keys/a/default/vault");
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
@@ -1792,7 +1981,10 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         std::fs::write(&file, [0u8; KEY]).unwrap();
         assert_eq!(held(&state, &dir).unwrap(), None);
         keep(&state, &dir, &other).unwrap();
-        assert_eq!(held(&state, &dir).unwrap().as_deref(), Some(&other[..]));
+        assert_eq!(
+            held(&state, &dir).unwrap().as_deref().map(Vec::as_slice),
+            Some(&other[..])
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 
@@ -1800,7 +1992,10 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
     /// that could keep it says it keeps none; with a file there it waits for the key.
     #[test]
     fn encrypted_volume_is_made_only_where_there_was_none_and_a_node_can_keep_its_key() {
-        let (one, two) = (Said::Key(vec![1; KEY]), Said::Key(vec![2; KEY]));
+        let (one, two) = (
+            Said::Key(Zeroizing::new(vec![1; KEY])),
+            Said::Key(Zeroizing::new(vec![2; KEY])),
+        );
         assert_eq!(plan(false, &[Said::None, Said::Nothing]), Plan::Make);
         // Alone, or with nobody answering: no key is made that nobody keeps.
         assert!(matches!(plan(false, &[]), Plan::Wait(why) if why.contains("none answers")));
@@ -1811,13 +2006,16 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         // A key that is kept is the key, file or none (a start that ended before the file was whole).
         assert_eq!(
             plan(true, &[Said::None, one.clone(), one.clone()]),
-            Plan::Open(vec![vec![1; KEY]])
+            Plan::Open(vec![Zeroizing::new(vec![1; KEY])])
         );
         assert_eq!(
             plan(false, &[one.clone(), Said::Nothing]),
-            Plan::Open(vec![vec![1; KEY]])
+            Plan::Open(vec![Zeroizing::new(vec![1; KEY])])
         );
-        assert_eq!(plan(true, &[two, one]), Plan::Open(vec![vec![1; KEY], vec![2; KEY]]));
+        assert_eq!(
+            plan(true, &[two, one]),
+            Plan::Open(vec![Zeroizing::new(vec![1; KEY]), Zeroizing::new(vec![2; KEY])])
+        );
     }
 
     /// Closed, an encrypted volume has no directory for a workload: nothing is made there in
@@ -1918,12 +2116,169 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         assert!(patch("a", serde_json::json!({ "reason": "no\u{1b}[2Jseed" })).is_err());
     }
 
+    #[test]
+    fn encrypted_incomplete_inventory_is_never_published() {
+        let state = state("incomplete");
+        let root = state.join("encrypted");
+        std::fs::write(&root, b"not a directory").unwrap();
+        assert!(files_held(&state).is_none());
+        std::fs::remove_file(&root).unwrap();
+        let folder = root.join("default");
+        std::fs::create_dir_all(&folder).unwrap();
+        for i in 0..HELD {
+            File::create(folder.join(i.to_string())).unwrap();
+        }
+        assert_eq!(files_held(&state).unwrap().len(), HELD);
+        File::create(folder.join("overflow")).unwrap();
+        assert!(files_held(&state).is_none());
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn encrypted_key_buffers_are_wiped_on_drop() {
+        let state = state("key-buffer");
+        let dir = vault();
+        keep_under(&state, &dir, &[7; KEY], None).unwrap();
+        let copy: zeroize::Zeroizing<Vec<u8>> = held_under(&state, &dir, None).unwrap().unwrap();
+        let Plan::Open(keys) = plan(true, &[Said::Key(copy)]) else {
+            panic!("no key")
+        };
+        let _: &zeroize::Zeroizing<Vec<u8>> = &keys[0];
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn encrypted_retention_survives_restart_and_lost_leadership() {
+        let state = state("key-restart");
+        let ghost = Dir {
+            name: "ghost".into(),
+            ..vault()
+        };
+        keep_under(&state, &ghost, &[7; KEY], None).unwrap();
+        let path = kept(&state, &ghost);
+        let store = quiet("");
+        let now = 1_000_000;
+        let mut timers = Timers::load(&state);
+        let live = |_: &str| Some(Duration::ZERO);
+        assert!(timers.due(Some(&store), found(&state), now, live).is_empty());
+        timers.save(&state).unwrap();
+        let mut timers = Timers::load(&state);
+        assert!(timers.due(None, vec![], now + GONE, live).is_empty());
+        assert!(timers.due(Some(&store), found(&state), now + GONE - 1, live).is_empty());
+        let due = timers.due(Some(&store), found(&state), now + GONE, live);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].path, path);
+        let restored = quiet(
+            "---\napiVersion: kith.dev/v1\nkind: Volume\nmetadata: { name: ghost }\nspec: { node: a, path: d, size: 1Gi, encrypted: true }\n",
+        );
+        assert!(timers.due(Some(&restored), found(&state), now + GONE, live).is_empty());
+        timers.save(&state).unwrap();
+        assert!(Timers::load(&state).seen.is_empty());
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn encrypted_retention_rechecks_file_and_recovers_from_a_failed_save() {
+        let state = state("key-replace");
+        let ghost = Dir {
+            name: "ghost".into(),
+            ..vault()
+        };
+        keep_under(&state, &ghost, &[7; KEY], None).unwrap();
+        let path = kept(&state, &ghost);
+        let store = quiet("");
+        let mut timers = Timers::default();
+        let live = |_: &str| Some(Duration::ZERO);
+        let now = 1_000_000;
+        let journal = state.join("volume-gone.json");
+        assert!(timers.due(Some(&store), found(&state), now, live).is_empty());
+        std::fs::create_dir(&journal).unwrap();
+        assert!(timers.save(&state).is_err());
+        assert!(timers.dirty);
+        std::fs::remove_dir(&journal).unwrap();
+        timers.save(&state).unwrap();
+        assert!(!timers.dirty);
+        let mut timers = Timers::load(&state);
+        let due = timers.due(Some(&store), found(&state), now + GONE, live);
+        assert_eq!(due.len(), 1);
+        assert!(due[0].unchanged());
+        std::fs::rename(&path, state.join("previous")).unwrap();
+        keep_under(&state, &ghost, &[8; KEY], None).unwrap();
+        assert!(!due[0].unchanged());
+        assert!(timers.due(Some(&store), found(&state), now + GONE, live).is_empty());
+        assert!(timers.dirty);
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn encrypted_inventory_refuses_unexpected_namespace_entries() {
+        let state = state("key-inventory");
+        let root = state.join("encrypted");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(state.join("missing"), root.join("default")).unwrap();
+        assert!(files_held(&state).is_none());
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn encrypted_retention_waits_for_a_set_clock_and_ignores_steps() {
+        let mut clock = RetentionClock::default();
+        let now = std::time::Instant::now();
+        assert_eq!(clock.seconds(now, 0), None);
+        let wall = 1_795_089_600_000_000;
+        assert_eq!(clock.seconds(now, wall), Some(1_795_089_600));
+        assert_eq!(
+            clock.seconds(now + ROUND, wall + 2 * 86_400_000_000),
+            Some(1_795_089_610)
+        );
+    }
+
+    #[test]
+    fn encrypted_retention_stale_owner_and_corrupt_journal() {
+        let state = state("key-lost-owner");
+        let ghost = Dir {
+            name: "ghost".into(),
+            ..vault()
+        };
+        keep_under(&state, &ghost, &[7; KEY], None).unwrap();
+        let mut store = store("");
+        store
+            .set_status("Node/a", Some(serde_json::json!({"encrypted": ["default/ghost"]})))
+            .unwrap();
+        std::fs::write(state.join("volume-gone.json"), b"{").unwrap();
+        let mut timers = Timers::load(&state);
+        let now = 1_000_000;
+        let silent = |_: &str| Some(Duration::from_secs(GONE));
+        assert!(timers.due(Some(&store), found(&state), now, silent).is_empty());
+        assert!(
+            timers
+                .due(Some(&store), found(&state), now + GONE - 1, silent)
+                .is_empty()
+        );
+        // A keeper starting again waits for membership information before acting.
+        assert!(timers.due(Some(&store), found(&state), now + GONE, |_| None).is_empty());
+        assert_eq!(timers.due(Some(&store), found(&state), now + GONE, silent).len(), 1);
+        assert!(
+            timers
+                .due(Some(&store), found(&state), now + GONE, |_| Some(Duration::ZERO))
+                .is_empty()
+        );
+        assert!(timers.seen.is_empty());
+        assert!(
+            timers
+                .due(Some(&store), found(&state), now + GONE + 1, silent)
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(state);
+    }
+
     /// A node says which volume files it holds (`status.encrypted` of its own Node): the shape of
     /// a short list of names, from that node only.
     #[test]
     fn encrypted_node_says_which_files_it_holds() {
         let state = state("held");
-        assert!(files_held(&state).is_empty());
+        assert!(files_held(&state).unwrap().is_empty());
         for (namespace, name) in [("default", "vault"), ("kith-system", "anywhere")] {
             let path = backing(&state, namespace, name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1931,7 +2286,7 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         }
         // (A partial file of a start that got no further is no volume's.)
         std::fs::write(state.join("encrypted/default/.vault.new"), b"half").unwrap();
-        let files = files_held(&state);
+        let files = files_held(&state).unwrap();
         assert_eq!(files, ["default/vault", "kith-system/anywhere"]);
         let mut store = store("");
         // Said once: nothing more to write when the Node says it.

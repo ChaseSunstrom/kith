@@ -63,7 +63,7 @@ const AGREE_US: i64 = 1_000_000;
 const ONE_SOURCE_US: i64 = 10_000_000;
 /// 2026-01-01: a clock before it was never set (a machine that starts in 1970), one after it
 /// was, and a network's word alone does not move it by years. Stale in time, never wrong.
-const FLOOR_US: i64 = 1_767_225_600_000_000;
+pub(crate) const FLOOR_US: i64 = 1_767_225_600_000_000;
 /// Servers of a DHCP lease asked (a lease names few; more is a flood).
 const NETWORK_SERVERS: usize = 4;
 

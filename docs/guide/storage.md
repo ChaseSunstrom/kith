@@ -216,12 +216,16 @@ spec:
   volume.
 - While it is not open, `status.reason` says why (no node has handed over the key, or the key
   the cluster keeps does not open the file), and `kith get volumes` shows it beside the state.
-- **A Volume gone from the store for a day has its key copies and its file erased, and that
-  cannot be undone.** The volume's node closes it if it is open (unmounts it and removes its
-  mapping; one still in use is left and tried again) and unlinks its file. A node that keeps the
-  key waits for the volume's node to say it no longer holds the file (a node that has said
-  nothing of its files keeps the copy), and a day more. Apply the Volume again inside that day
-  and it is as it was.
+- **Reapply a deleted Volume within a day to recover it. After that, deletion can be
+  permanent.** Once the volume has been absent for a day, its node closes and unlinks
+  the file. If it is still in use, the node retries later.
+- Other control nodes keep the key while the owner reports the file and stays in contact.
+  They erase their copies after the owner reports the file gone for a day. A full day
+  without contact with the owner can also expire a copy while the Volume is absent.
+  This includes a node that is powered off or isolated from the cluster.
+- The timer survives restarts. A node without a known leader defers deletion. Keep the
+  system clock accurate across restarts because elapsed downtime counts toward the day.
+  Reapplying a Volume cancels deletion once the node sees it.
 - A Backup or an Image of the volume is unencrypted. An encrypted volume has a fixed size.
   It cannot be `shared`, have `replicas`, or be in `kith-system`.
 - kith OS provides a seed file system. Without the seed, kithd looks for `mkfs.ext4` in
