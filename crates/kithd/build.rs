@@ -52,6 +52,8 @@ fn main() {
             // under the names the linker knows them by: the ones the order file must have.
             arg(format!("-Wl,-Map={}", out.join("kithd.map").display()));
             arg("-Wl,--no-demangle".into());
+            // Let lld share string suffixes and remove redundant jumps between sections.
+            arg("-Wl,-O2".into());
         }
         None => {
             println!("cargo::warning=no lld in this toolchain: kithd is linked in the compiler's order");
