@@ -2833,6 +2833,20 @@
       ],
       "description": "What the Kubernetes API's paths keep of an object kith has no kind for (a\nServiceAccount, a Kubernetes Role): given back as it was sent, and read by nothing."
     },
+    "Lan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The `NAME` of `NAME.kith.local`: one DNS label (a-z, 0-9 and `-`). Defaults to the\nService's name, with any `.` in it made `-`. Two Services cannot have one."
+        }
+      },
+      "description": "A Service's name on the LAN."
+    },
     "MeshSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -3923,6 +3937,17 @@
             "null"
           ],
           "description": "No address of its own: its name (`<service>.<namespace>.kith`, and under\n`svc.cluster.local`) answers the addresses of its ready replicas, as a headless\nKubernetes Service does. Off unless true."
+        },
+        "lan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Lan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Also answered on the local network, as `NAME.kith.local`, by the nodes that run\nkithd with `--mdns` and `--ingress`. Use `kith ca export --mdns` for the HTTPS\nroot restricted to names under `kith.local`. Off unless set."
         },
         "scaleToZero": {
           "anyOf": [

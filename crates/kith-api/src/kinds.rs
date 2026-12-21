@@ -813,11 +813,24 @@ spec! {
         /// Kubernetes Service does. Off unless true.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub headless: Option<bool>,
+        /// Also answered on the local network, as `NAME.kith.local`, by the nodes that run
+        /// kithd with `--mdns` and `--ingress`. Use `kith ca export --mdns` for the HTTPS
+        /// root restricted to names under `kith.local`. Off unless set.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub lan: Option<Lan>,
         /// Sleep the Workloads behind this Service (their `replicas` stay) after no
         /// connection to it for `idle`; kithd holds the first TCP connection to a sleeping
         /// one while a replica starts. Off unless set. TCP only: a datagram wakes nothing.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub scale_to_zero: Option<ScaleToZero>,
+    }
+
+    /// A Service's name on the LAN.
+    pub struct Lan {
+        /// The `NAME` of `NAME.kith.local`: one DNS label (a-z, 0-9 and `-`). Defaults to the
+        /// Service's name, with any `.` in it made `-`. Two Services cannot have one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
     }
 
     pub struct ScaleToZero {
@@ -2777,10 +2790,45 @@ impl Spec for CronJobSpec {
     }
 }
 
+/// What a LAN name ends in: the one name the LAN CA may vouch for.
+pub const LAN_SUFFIX: &str = ".kith.local";
+
+/// Is `name` one DNS label as a LAN name is: 1 to 63 of a-z, 0-9 and `-`, not starting or ending with `-`?
+pub fn lan_label(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+impl ServiceSpec {
+    /// The `NAME` of `NAME.kith.local` for the Service called `service`, if it opted in (`lan`).
+    pub fn lan_name(&self, service: &str) -> Option<String> {
+        let lan = self.lan.as_ref()?;
+        Some(lan.name.clone().unwrap_or_else(|| service.replace('.', "-")))
+    }
+}
+
 impl Spec for ServiceSpec {
     fn check(&self) -> Result<(), String> {
         if self.ports.is_empty() {
             return Err("ports: needs at least one port".into());
+        }
+        if let Some(name) = self.lan.as_ref().and_then(|lan| lan.name.as_deref())
+            && !lan_label(name)
+        {
+            return Err(format!(
+                "lan.name: `{name}` is not one DNS label (1 to 63 of a-z, 0-9 and `-`, not starting or ending with `-`): it is the NAME of NAME.kith.local"
+            ));
+        }
+        if self.headless == Some(true) && self.lan.is_some() {
+            return Err("lan: a headless Service has no address to answer with: its name answers its replicas".into());
+        }
+        // (The LAN name is served over https at 443: a Service with no TCP port has nothing to serve it.)
+        if self.lan.is_some() && self.ports.iter().all(|p| p.protocol == Some(Protocol::Udp)) {
+            return Err("lan: needs a TCP port: the name is served over https, and a udp port serves none".into());
         }
         // (A headless one has no address for a host to go to: refused, not left unserved.)
         if self.headless == Some(true) && self.expose.is_some() {
@@ -2925,7 +2973,7 @@ impl Spec for NamespaceSpec {
                 ));
             }
             if let Some(refused) = expose_host_refused(name) {
-                return Err(format!("hosts: {refused}"));
+                return Err(format!("hosts: `{host}` is invalid. {refused}"));
             }
         }
         Ok(())
@@ -2948,11 +2996,16 @@ impl NamespaceSpec {
 /// Why a certificate authority would not issue for `host` (a name that passes
 /// `dns_name`), if it would not: an IP address (a last label of digits only, which no
 /// top-level domain is), a label that starts or ends with `-`, or a `_` anywhere.
+/// Case does not count: `*.KITH.LOCAL` is `*.kith.local` (every caller routes through here).
 pub fn expose_host_refused(host: &str) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    let host = host.as_str();
     let numeric = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit());
     let dashed = |label: &str| label.starts_with('-') || label.ends_with('-');
     let why = if host.rsplit('.').next().is_some_and(numeric) {
         "an IP address (or a number), not a name"
+    } else if host == "kith.local" || host.ends_with(LAN_SUFFIX) {
+        "under `kith.local`, the LAN's own (a Service's `lan` gives one)"
     } else if host.split('.').any(dashed) {
         "a label that starts or ends with `-`"
     } else if host.contains('_') {

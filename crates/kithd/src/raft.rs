@@ -878,6 +878,7 @@ impl Shared {
             let state = self.store.lock().expect("a handler panicked holding the store");
             let asked = crate::blobs::put_first(&state.store, resources)
                 .and_then(|()| crate::exits::admitted(&state.store, resources))
+                .and_then(|()| crate::ingress::lan_admitted(&state.store, resources))
                 .and_then(|()| crate::pods::unshared(&state.store, resources))
                 .and_then(|()| crate::access::runs_as(&state.store, resources))
                 .and_then(|()| {

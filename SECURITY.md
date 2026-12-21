@@ -983,6 +983,32 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   is each node's own word (`status.serves`, and the address it joined from): an ingress worker (its
   Node says `ingress`, below) or a worker that is sent the whole store can say it serves ingress and is
   then answered beside the others; any other worker cannot.
+- **LAN names (`spec.lan`, `--mdns`): a UDP listener that answers for a Service's `kith.local` name.**
+  A Service with `lan` is served on 443 as `NAME.kith.local`, and with `--mdns` (off unless given;
+  needs `--ingress`) the node answers an mDNS query for that name on UDP 5353 with its own IPv4 address
+  on the interface the query came in on. Whoever may write a Service decides which `kith.local` names
+  there are and so which are answered (the first Service to have a name keeps it, as with a host).
+  A separate mDNS root signs these names. On the CA holder, `kith ca export --mdns` writes its
+  public certificate. Clients that enforce its name constraints accept only DNS names below
+  `.kith.local` and reject IP addresses. The regular LAN root has its own key and trust scope.
+  Ingress verifies leaves against the root in ConfigMap `kith-system/mdns-ca`. Restrict writes
+  to that ConfigMap. Each leaf key is a Secret in the Service namespace. A reader can keep a
+  copy until the certificate expires, up to 90 days, even after the Service is deleted.
+  Removing a Service leaves the Secret in place.
+  - *The listener.* Off by default. IPv4 `A` only. It reads a datagram only if it was sent to the mDNS
+    group, from source port 5353, by a host on the link it came in on, and no bigger than one frame with at
+    most 16 questions; a query from any other port (which asks for a unicast reply) is not answered, so
+    it cannot be aimed at a third party, and every reply goes to the group. At most 20 replies a second in
+    all and 4 to any one host; what it would not answer costs none of that. By default it answers on every
+    up, multicast, non-tunnel interface with an IPv4 address; `--mdns-interface NAMES` narrows it to the
+    named ones (a laptop's guest network, say). It does **not** check that a query's IP TTL is 255 (RFC
+    6762's guard against a routed-in packet): the `nix` in use has no safe way to read it and the
+    workspace forbids `unsafe`; the on-link source check covers a source that is not spoofed, the
+    rates bound the rest (a follow-up when a safe form exists). It does not probe or defend a name: a host on the
+    LAN that answers for the same name wins or loses with the client's cache, and an attacker on the
+    LAN can answer `NAME.kith.local` with another address for a client that does not check the
+    certificate (a client that does, checks it against the mDNS root, which that attacker cannot make
+    a certificate under). It leaks which `NAME.kith.local` names exist to anyone on the link that asks.
 - **`expose.issuer: cluster` has a LAN CA sign a host's certificate, and a device that trusts it takes
   what it signs.** The LAN CA is apart from the cluster's root: its own key, kept beside the CA key on
   the CA node and never leaving it, and a self-signed certificate with X.509 name constraints that

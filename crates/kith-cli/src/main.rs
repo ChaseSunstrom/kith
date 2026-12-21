@@ -366,7 +366,12 @@ enum CaCommand {
     /// node that holds the CA. It vouches only for the cluster's LAN names (`spec.lanDomains`), so
     /// trust it once on a device and the hosts that say `expose.issuer: cluster` open there
     /// without a warning, and no other name does
-    Export { file: Option<PathBuf> },
+    Export {
+        /// Export the separate root for NAME.kith.local services
+        #[arg(long)]
+        mdns: bool,
+        file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2212,7 +2217,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             println!("It may do what Roles bound to it allow: nothing, until a RoleBinding names it.");
         }
         Command::Ca {
-            command: CaCommand::Export { file },
+            command: CaCommand::Export { file, mdns },
         } => {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("the CA is kithd's: leave out --store");
@@ -2221,7 +2226,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             if matches!(kithd.route, Route::Node { .. }) {
                 return fail(format!("error: {on_the_node}"));
             }
-            let reply = raw(&kithd, "GET", "/v1/ca/lan", b"").map_err(|e| format!("{e}\n(note: {on_the_node})"))?;
+            let path = if mdns { "/v1/ca/mdns" } else { "/v1/ca/lan" };
+            let reply = raw(&kithd, "GET", path, b"").map_err(|e| format!("{e}\n(note: {on_the_node})"))?;
             let pem = String::from_utf8(reply).map_err(|_| "error: kithd's reply is not text".to_string())?;
             // (A certificate and nothing else: what is written for the world to trust holds no key.)
             if pem.contains("PRIVATE KEY") || !pem.contains("BEGIN CERTIFICATE") {
@@ -2230,10 +2236,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             match file {
                 Some(file) => {
                     std::fs::write(&file, &pem).map_err(|e| format!("error: writing {}: {e}", file.display()))?;
-                    println!(
-                        "The LAN CA's certificate is in {}: trust it once on each device (it vouches only for the cluster's LAN names)",
-                        file.display()
-                    );
+                    let scope = if mdns {
+                        "NAME.kith.local"
+                    } else {
+                        "the cluster's LAN domains"
+                    };
+                    println!("Wrote the public CA certificate for {scope} to {}", file.display());
                 }
                 None => print!("{pem}"),
             }

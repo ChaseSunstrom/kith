@@ -460,6 +460,55 @@ and drops what a client claims about its origin (`Forwarded`, other `X-Forwarded
 `X-Real-IP`, headers with `_`). Ambiguous framing gets 400; a head is at most 100 headers, ~64
 KiB, 30 seconds. WebSocket is the only upgrade; no HTTP/2, and no `proxyProtocol`.
 
+### A name on the LAN with `NAME.kith.local`
+
+Give a Service a name that devices on your network can find with mDNS. Start the ingress
+nodes with both `--ingress` and `--mdns`. The multicast listener is off by default.
+
+```yaml
+apiVersion: kith.dev/v1
+kind: Service
+metadata: { name: web }
+spec:
+  selector: { app: web }
+  ports: [{ port: 80 }]
+  lan: {}                # web.kith.local
+```
+
+To choose a different name, use `lan: { name: wiki }`. Use one DNS label of up to 63 lower-case
+letters, digits and hyphens. By default kith uses the Service name with dots replaced by hyphens.
+The first Service to claim a name keeps it. A second claim fails at apply. The Service needs an
+address and a TCP port. The first TCP port receives the requests. Namespace host rules apply,
+and `expose.host` cannot claim names under `.kith.local`.
+
+**Trust the service.** On the node that holds the CA key, export the public mDNS root.
+
+```sh
+kith ca export --mdns mdns-ca.crt
+```
+
+Copy the certificate to a client over a trusted channel. Try
+`curl --cacert mdns-ca.crt https://web.kith.local/` or install it in the client's trust store.
+On clients that enforce its name constraints, this root can certify only DNS names under
+`.kith.local`. IP addresses are excluded. Plain `kith ca export` still gives the separate LAN
+root used by `expose.issuer: cluster`. Neither command exports a private key or the node CA.
+
+**Discovery.** Each node replies to IPv4 A queries on UDP 5353 with its address on the receiving
+interface and a TTL of 120 seconds. It sends at most 20 replies per second and four per source.
+By default it uses multicast interfaces that are up, have IPv4 and are outside tunnels.
+Limit these with `--mdns-interface enp3s0,wlan0`. There are no unicast replies, AAAA records or
+DNS-SD service listings. If multicast cannot reach a device, add the name to its hosts file.
+
+**Renewal.** The CA holder stores the public certificate in ConfigMap `kith-system/mdns-ca`
+and each 90-day leaf and key in Secret `tls-NAME.kith.local` beside the Service. It renews leaves
+in the last third of their lifetime. Removing a Service leaves its Secret behind. Remove that
+Secret when retiring a name. An existing copy of its key and certificate can still work until expiry.
+
+The root lasts five years. The CA holder logs a warning on startup during the last 180 days.
+It cannot issue a leaf that would outlive the root. For a planned rotation, stop the CA holder,
+move both `lan.key` and `lan.crt` to secure offline storage and restart it. The CA holder issues
+fresh leaves under the new root. Export it again and replace the old trust entry on each client.
+
 ### One address for the house
 
 A router can name one address for the whole cluster (as its DHCP server's DNS server, option 6,

@@ -822,6 +822,46 @@ fn a_headless_service_has_no_expose() {
     assert!(said.contains("headless") && said.contains("expose"), "{said}");
 }
 
+/// `lan` opts a Service in to `NAME.kith.local` on the LAN (T-1213): NAME is one DNS label, by
+/// default the Service's name made one; a headless Service has no address to answer with.
+#[test]
+fn a_service_lan_name_is_one_dns_label() {
+    let read = |name: &str, spec: &str| {
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: {name} }}\nspec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], {spec} }}\n"
+        );
+        let read = Resource::from_source(&text).and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>());
+        read.map(|docs| docs.into_iter().next().unwrap()).map_err(|e| e.msg)
+    };
+    let lan = |name: &str, spec: &str| {
+        let service = read(name, spec).unwrap();
+        let spec: kinds::ServiceSpec = serde_json::from_value(service.spec).unwrap();
+        spec.lan_name(name)
+    };
+    assert_eq!(lan("web", "lan: {}"), Some("web".into()));
+    assert_eq!(lan("web", "lan: { name: shop }"), Some("shop".into()));
+    assert_eq!(
+        lan("a.b", "lan: {}"),
+        Some("a-b".into()),
+        "a Service's name with a dot is made one label"
+    );
+    assert_eq!(lan("web", "headless: false"), None, "not opted in");
+    for bad in ["Shop", "a.b", "shop.kith.local", "-x", "x-", "''", "a_b", "shop name"] {
+        let said = read("web", &format!("lan: {{ name: {bad} }}")).unwrap_err();
+        assert!(said.contains("lan.name"), "{bad}: {said}");
+    }
+    let said = read("web", "headless: true, lan: {}").unwrap_err();
+    assert!(said.contains("headless") && said.contains("lan"), "{said}");
+    // The name is served over https: a Service with only a udp port has nothing to serve it.
+    let udp = "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: dns }\n\
+               spec: { selector: { app: dns }, ports: [{ port: 53, protocol: udp }], lan: {} }\n";
+    let said = Resource::from_source(udp)
+        .and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>())
+        .map_err(|e| e.msg)
+        .unwrap_err();
+    assert!(said.contains("lan") && said.contains("TCP"), "{said}");
+}
+
 /// `scaleToZero` is two durations, on a Service that has an address and only TCP ports: the rest
 /// is refused at apply, not left to sleep a Workload nothing can wake.
 #[test]
@@ -869,6 +909,8 @@ fn expose_host_is_one_a_certificate_authority_issues_for() {
         "shop-.example.org",
         "shop.-a.org",
         "my_shop.example.org",
+        "web.kith.local",
+        "kith.local",
     ] {
         let spec =
             format!("selector: {{ app: web }}\n  ports: [{{ port: 80 }}]\n  expose: {{ host: '{bad}', via: edge }}");
@@ -878,6 +920,24 @@ fn expose_host_is_one_a_certificate_authority_issues_for() {
     }
     assert_eq!(crate::kinds::expose_host_refused("shop.example.org"), None);
     assert_eq!(crate::kinds::expose_host_refused("a-b.c1.org"), None);
+    // Case does not change the answer: a name under kith.local is refused in any case.
+    assert!(crate::kinds::expose_host_refused("WEB.KITH.LOCAL").is_some());
+    assert!(crate::kinds::expose_host_refused("Kith.Local").is_some());
+    assert_eq!(crate::kinds::expose_host_refused("Shop.Example.ORG"), None);
+}
+
+#[test]
+fn namespace_hosts_refuse_kith_local_in_any_case() {
+    for bad in ["*.kith.local", "*.KITH.LOCAL", "web.Kith.Local", "kith.local"] {
+        let yaml = format!(
+            "apiVersion: kith.dev/v1\nkind: Namespace\nmetadata: {{ name: shop }}\nspec: {{ hosts: ['{bad}'] }}\n"
+        );
+        let said = Resource::from_source(&yaml).unwrap().remove(0).unwrap_err().msg;
+        assert!(
+            said.contains("hosts") && said.to_ascii_lowercase().contains(&bad.to_ascii_lowercase()),
+            "{bad}: {said}"
+        );
+    }
 }
 
 #[test]

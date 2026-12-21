@@ -1436,6 +1436,11 @@ fn ca_export_writes_the_lan_ca_certificate_only() {
     let (code, out, said) = kith_at(&socket, &["ca", "export"]);
     assert!(code == 0 && out == pem, "{code}: {out} {said}");
 
+    // A distinct endpoint keeps an older daemon from returning the wrong root.
+    let (code, out, said) = kith_at(&socket, &["ca", "export", "--mdns"]);
+    assert!(code == 0 && out == pem, "{code}: {said}");
+    assert_eq!(seen.lock().unwrap().last().unwrap(), "GET /v1/ca/mdns ");
+
     let leaky = format!("{pem}-----BEGIN PRIVATE KEY-----\nMIIsecret\n-----END PRIVATE KEY-----\n");
     let sb = Sandbox::new("ca-export-leak");
     let (socket, _) = fake_kithd(&sb, move |_, _, _| leaky.clone());

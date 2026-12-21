@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! GET  /v1/ca                          -> the CA certificate (PEM)     no certificate needed
+//! GET  /v1/ca/mdns                     -> the .kith.local root (PEM)   local socket only (`kith ca export --mdns`)
 //! GET  /v1/ca/lan                      -> the LAN CA certificate (PEM)   local socket only (`kith ca export`)
 //! POST /v1/join {token, name, port}    -> {ca, cert, key}              no certificate needed
 //! POST /v1/claim {token, name}         -> {ca, cert, key}              no certificate needed
@@ -953,10 +954,21 @@ pub fn node_router(shared: Arc<Shared>) -> Router {
 /// What only the local socket serves.
 pub fn admin_router(shared: Arc<Shared>) -> Router {
     let admin = Router::new().route("/v1/identities/{name}/certificate", post(certificate));
-    // (The LAN CA's certificate is public, and is all `kith ca export` hands out: not the cluster
-    // CA's, which every node and Workload trusts.)
-    let admin = admin.route("/v1/ca/lan", get(lan_ca));
+    // The two public roots are distinct. The cluster identity CA is never exported here.
+    let admin = admin
+        .route("/v1/ca/lan", get(lan_ca))
+        .route("/v1/ca/mdns", get(mdns_ca));
     admin.route("/v1/cluster", get(status)).with_state(shared)
+}
+
+/// Only the public root for Services that opt in to NAME.kith.local.
+async fn mdns_ca(State(shared): State<Arc<Shared>>) -> Result<String, Refusal> {
+    let Some(ca) = &cluster(&shared)?.ca else {
+        return Err(refuse(StatusCode::CONFLICT, CA_ELSEWHERE));
+    };
+    ca.lan_root()
+        .map(|root| root.cert.clone())
+        .map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))
 }
 
 /// The certificate of the LAN CA, made on first asking (`kith ca export`). Only the node that
@@ -1861,6 +1873,35 @@ pub(crate) mod pinned_peer {
             state.store.set_status(&key, Some(status)).unwrap();
         }
         shared
+    }
+
+    #[tokio::test]
+    async fn ca_export_mdns_selects_only_the_root_of_the_service() {
+        use hyper::service::Service;
+        use hyper_util::service::TowerToHyperService;
+
+        let ca = pki::Ca::create().unwrap();
+        let control = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let shared = shared_of("mdns-export", control, &[]).await;
+        let ca = shared.cluster.as_ref().unwrap().ca.as_ref().unwrap();
+        let mdns = ca.lan_root().unwrap();
+        let lan = ca.lan(&[]).unwrap();
+        assert_ne!(mdns.cert, lan.cert);
+        assert_ne!(mdns.cert, ca.cert);
+        let (leaf, _) = mdns.issue("web").unwrap();
+        let service = TowerToHyperService::new(admin_router(shared.clone()));
+        for (path, expected) in [("/v1/ca/mdns", &mdns.cert), ("/v1/ca/lan", &lan.cert)] {
+            let request = hyper::Request::get(path).body(axum::body::Body::empty()).unwrap();
+            let reply = service.call(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+            assert_eq!(body.as_ref(), expected.as_bytes());
+            let pem = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                pki::lan::verified_under(pem, &leaf, "web.kith.local"),
+                path == "/v1/ca/mdns"
+            );
+        }
     }
 
     #[tokio::test]

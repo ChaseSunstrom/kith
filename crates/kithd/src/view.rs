@@ -103,6 +103,9 @@ pub fn named(store: &Store, node: &str) -> BTreeSet<String> {
     if serves_ingress(store, node) {
         let hosts = crate::ingress::exposed(store, std::net::Ipv6Addr::UNSPECIFIED).0;
         secrets.extend(hosts.iter().map(|(host, of)| crate::ingress::tls_secret(host, of)));
+        if hosts.keys().any(|host| host.ends_with(kith_api::kinds::LAN_SUFFIX)) {
+            named.insert(crate::ingress::LAN_CA.to_string());
+        }
         named.insert(format!("ConfigMap/{}", crate::ingress::THUMBPRINT));
     }
     let for_control = |key: &String| store.get(key).is_some_and(|secret| secret.spec["trust"] == "control");
@@ -975,6 +978,29 @@ spec: {}
         // Further behind than the store remembers: everything again.
         let whole = round_of(&store, 12, |_| None, "w", &mut last);
         assert!(matches!(whole, Some(Sent::Whole { at: 12, .. })));
+    }
+
+    #[test]
+    fn mdns_root_is_sent_only_with_ingress_services() {
+        let mut store = store();
+        let root = "ConfigMap/kith-system/mdns-ca";
+        let source = "apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: i }
+spec: { trust: worker, ingress: true }
+---
+apiVersion: kith.dev/v1
+kind: Service
+metadata: { name: web }
+spec: { selector: { app: web }, ports: [{ port: 80 }], lan: {} }
+";
+        let mut resources = Resource::from_source(source).unwrap().into_iter();
+        store.apply(resources.next().unwrap().unwrap()).unwrap();
+        assert!(!named(&store, "i").contains(root));
+        store.apply(resources.next().unwrap().unwrap()).unwrap();
+        assert!(named(&store, "i").contains(root));
+        assert!(!named(&store, "w").contains(root));
+        assert!(!named(&store, "i").contains("Secret/kith-system/lan-ca"));
     }
 
     /// An ingress worker `i` (its Node says `ingress`, as its join wrote it): the Secret of each
