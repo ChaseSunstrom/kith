@@ -1778,20 +1778,31 @@ fn pidfd(pid: i32) -> Result<OwnedFd> {
 }
 
 /// An exited process makes its descriptor readable. The caller still reaps it
-/// with waitpid, and checks the original deadline after an interrupted poll.
-fn exit_ready(fd: BorrowedFd<'_>, left: std::time::Duration) -> Result<bool> {
+/// with waitpid. Retry interrupted polls only up to the original deadline.
+fn exit_ready(fd: BorrowedFd<'_>, until: std::time::Instant) -> Result<bool> {
     let mut poll = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    let ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
-    // SAFETY: one writable pollfd for a descriptor held until poll returns.
-    match unsafe { libc::poll(&mut poll, 1, ms) } {
-        -1 => Err(Error::last_os_error()),
-        0 => Ok(false),
-        _ if poll.revents & libc::POLLIN != 0 => Ok(true),
-        _ => Err(Error::other("unexpected event on a process descriptor")),
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        // SAFETY: one writable pollfd for a descriptor held until poll returns.
+        match unsafe { libc::poll(&mut poll, 1, ms) } {
+            -1 => {
+                let error = Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+                if std::time::Instant::now() >= until {
+                    return Ok(false);
+                }
+            }
+            0 => return Ok(false),
+            _ if poll.revents & libc::POLLIN != 0 => return Ok(true),
+            _ => return Err(Error::other("unexpected event on a process descriptor")),
+        }
     }
 }
 
@@ -1937,15 +1948,14 @@ impl Forked {
                     ),
                 ));
             }
-            let left = until.saturating_duration_since(std::time::Instant::now());
             if let Some(fd) = &held {
-                match exit_ready(fd.as_fd(), left) {
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => held = None,
+                if exit_ready(fd.as_fd(), until).is_ok() {
+                    continue;
                 }
+                held = None;
             }
             // Older kernels, filters denying poll or pidfd_open, or a full descriptor table.
+            let left = until.saturating_duration_since(std::time::Instant::now());
             std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
         }
         let mut got = Vec::new();
@@ -2552,10 +2562,16 @@ mod tests {
             Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOSYS)) => return,
             Err(e) => panic!("{e}"),
         };
-        assert!(!exit_ready(me.as_fd(), Duration::ZERO).unwrap());
+        assert!(!exit_ready(me.as_fd(), std::time::Instant::now()).unwrap());
+        {
+            let _pester = pester();
+            let started = std::time::Instant::now();
+            assert!(!exit_ready(me.as_fd(), started + Duration::from_millis(170)).unwrap());
+            assert!(started.elapsed() >= Duration::from_millis(160));
+        }
         let child = fork_start(|| b"finished".to_vec()).unwrap();
         let held = pidfd(child.pid()).unwrap();
-        let ready = exit_ready(held.as_fd(), Duration::from_secs(10));
+        let ready = exit_ready(held.as_fd(), std::time::Instant::now() + Duration::from_secs(10));
         assert_eq!(child.collect(Duration::from_secs(10)).unwrap(), b"finished");
         assert!(ready.unwrap());
     }
