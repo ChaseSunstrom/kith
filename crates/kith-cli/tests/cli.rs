@@ -1480,6 +1480,37 @@ fn kith_at(socket: &Path, args: &[&str]) -> (i32, String, String) {
     (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
 }
 
+/// Check the requests from the binary so every dispatch arm keeps the name in one segment.
+#[test]
+fn node_lock_escapes_the_name_on_the_wire() {
+    let sb = Sandbox::short("lock-urls");
+    let (socket, seen) = fake_kithd(&sb, |_, _, _| "{}".into());
+    let name = "rack/2?east";
+    for (verb, options, suffix) in [
+        ("lock", &[][..], "?do=lock"),
+        ("unlock", &[], "?do=unlock"),
+        ("seal", &[], "?do=seal"),
+        ("seal", &["--off"], "?do=unseal"),
+        ("wipe", &["--erase", name], "?do=wipe"),
+        ("duress", &["--off"], "?do=no-duress"),
+        ("recovery", &[], "/recovery"),
+        ("encrypt", &["--cancel"], "/encrypt"),
+        ("pin", &["--off"], "/pin"),
+    ] {
+        let mut args = vec!["node", verb, name];
+        args.extend_from_slice(options);
+        let (code, _, err) = kith_at(&socket.0, &args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        let mut requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{args:?}");
+        let request = requests.pop().unwrap();
+        assert!(
+            request.starts_with(&format!("POST /v1/lock/rack%2F2%3Feast{suffix} ")),
+            "{request}"
+        );
+    }
+}
+
 fn bare(
     kind: &str,
     namespace: &str,
