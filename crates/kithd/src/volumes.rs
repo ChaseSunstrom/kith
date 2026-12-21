@@ -131,65 +131,81 @@ fn parts(key: &str) -> (&str, &str) {
     (parts.next().unwrap_or_default(), parts.next().unwrap_or_default())
 }
 
-fn volumes(store: &Store) -> BTreeMap<String, Vol> {
-    let read = |volume: &Resource| {
-        let key = volume.key();
-        let (namespace, name) = parts(&key);
-        let mut dir = Dir {
-            namespace: namespace.into(),
-            name: name.into(),
-            path: String::new(),
-            node: String::new(),
-            encrypted: false,
-        };
-        let made = volume.metadata.annotations.contains_key(MADE_FOR_CLAIM);
-        let retain = volume.metadata.annotations.get(RECLAIM).is_some_and(|v| v == RETAIN);
-        let vol = match serde_json::from_value::<VolumeSpec>(volume.spec.clone()) {
-            Ok(spec) => {
-                dir.path = spec.path;
-                dir.encrypted = spec.encrypted == Some(true);
-                let replicas = spec.replicas.unwrap_or(1);
-                // A volume that had replicas is where its status says: on the node that took
-                // over when the one it was made on was lost (and stays there with `replicas`
-                // lowered again, until `node` names that node: never back to the old copy).
-                let primary = volume.status.as_ref().and_then(|status| status["primary"].as_str());
-                dir.node = primary.map_or(spec.node, String::from);
-                let shared = spec.shared == Some(true);
-                // ponytail: what a node serves to the others is under its state directory only
-                // (`crate::share`); a path anywhere on the host is not. Lift it by serving each
-                // such path from a root of its own.
-                let anywhere = (shared && namespace == SYSTEM)
-                    .then(|| format!("a shared volume cannot be in {SYSTEM}: its path is anywhere on the host"));
-                // ponytail: one served to the others, or anywhere on a host, has no copies yet:
-                // the nodes that mount it would have to follow it, and a host path is one node's.
-                let alone = (replicas > 1 && (shared || namespace == SYSTEM))
-                    .then(|| format!("a volume with replicas cannot be shared or in {SYSTEM} yet"));
-                // (A path anywhere on the host is not a file of this node's state.)
-                let sealed = (dir.encrypted && namespace == SYSTEM)
-                    .then(|| format!("an encrypted volume cannot be in {SYSTEM}: its path is anywhere on the host"));
-                Vol {
-                    refused: check_path(namespace, &dir.path).err().or(anywhere).or(alone).or(sealed),
-                    replicas,
-                    dir,
-                    size: spec.size.map(|size| size.value()),
-                    shared,
-                    made,
-                    retain,
-                }
-            }
-            Err(e) => Vol {
+/// All readers must agree on the effective primary and the path checks.
+fn read_volume(volume: &Resource) -> (String, Vol) {
+    let key = volume.key();
+    let (namespace, name) = parts(&key);
+    let mut dir = Dir {
+        namespace: namespace.into(),
+        name: name.into(),
+        path: String::new(),
+        node: String::new(),
+        encrypted: false,
+    };
+    let made = volume.metadata.annotations.contains_key(MADE_FOR_CLAIM);
+    let retain = volume.metadata.annotations.get(RECLAIM).is_some_and(|v| v == RETAIN);
+    let vol = match serde_json::from_value::<VolumeSpec>(volume.spec.clone()) {
+        Ok(spec) => {
+            dir.path = spec.path;
+            dir.encrypted = spec.encrypted == Some(true);
+            let replicas = spec.replicas.unwrap_or(1);
+            // A volume that had replicas is where its status says: on the node that took
+            // over when the one it was made on was lost (and stays there with `replicas`
+            // lowered again, until `node` names that node: never back to the old copy).
+            let primary = volume.status.as_ref().and_then(|status| status["primary"].as_str());
+            dir.node = primary.map_or(spec.node, String::from);
+            let shared = spec.shared == Some(true);
+            // ponytail: what a node serves to the others is under its state directory only
+            // (`crate::share`); a path anywhere on the host is not. Lift it by serving each
+            // such path from a root of its own.
+            let anywhere = (shared && namespace == SYSTEM)
+                .then(|| format!("a shared volume cannot be in {SYSTEM}: its path is anywhere on the host"));
+            // ponytail: one served to the others, or anywhere on a host, has no copies yet:
+            // the nodes that mount it would have to follow it, and a host path is one node's.
+            let alone = (replicas > 1 && (shared || namespace == SYSTEM))
+                .then(|| format!("a volume with replicas cannot be shared or in {SYSTEM} yet"));
+            // (A path anywhere on the host is not a file of this node's state.)
+            let sealed = (dir.encrypted && namespace == SYSTEM)
+                .then(|| format!("an encrypted volume cannot be in {SYSTEM}: its path is anywhere on the host"));
+            Vol {
+                refused: check_path(namespace, &dir.path).err().or(anywhere).or(alone).or(sealed),
+                replicas,
                 dir,
-                replicas: 1,
-                size: None,
-                shared: false,
+                size: spec.size.map(|size| size.value()),
+                shared,
                 made,
                 retain,
-                refused: Some(e.to_string()),
-            },
-        };
-        (key.clone(), vol)
+            }
+        }
+        Err(e) => Vol {
+            dir,
+            replicas: 1,
+            size: None,
+            shared: false,
+            made,
+            retain,
+            refused: Some(e.to_string()),
+        },
     };
-    store.list(Some("Volume")).map(read).collect()
+    (key, vol)
+}
+
+/// The store already lists live resources in key order.
+fn each_volume(store: &Store) -> impl Iterator<Item = (String, Vol)> + '_ {
+    store.list(Some("Volume")).map(read_volume)
+}
+
+/// Binding needs random access to every volume. A single lookup goes directly
+/// to the store and enumeration can stream the entries.
+fn volumes(store: &Store) -> BTreeMap<String, Vol> {
+    let mut all = BTreeMap::new();
+    all.extend(each_volume(store));
+    all
+}
+
+fn volume(store: &Store, namespace: &str, name: &str) -> Option<Vol> {
+    let resource = store.get(&format!("Volume/{namespace}/{name}"))?;
+    Some(read_volume(resource).1)
 }
 
 /// A Node's labels.
@@ -379,8 +395,7 @@ pub fn provision(store: &Store, ready: &dyn Fn(&str) -> bool) -> (Vec<Resource>,
     // (it is not in the cluster, or the Volume is encrypted, replicated or refused), the Volume
     // goes at once; if not, its node removes the data first ([`wipes`]) and then deletes it.
     // ponytail: a node that never comes back keeps its made Volumes: delete them by hand.
-    let gone = volumes(store)
-        .into_iter()
+    let gone = each_volume(store)
         .filter(|(key, vol)| vol.made && !there("VolumeClaim", parts(key).0, parts(key).1) && !wipeable(store, vol));
     (make, gone.map(|(key, _)| key).collect())
 }
@@ -401,7 +416,7 @@ fn wipeable(store: &Store, vol: &Vol) -> bool {
 /// The Volumes made for a claim that is gone, with their data on `me`, that `me` is to remove:
 /// the data first, then the Volume ([`wipe`]). One applied by hand is never in it.
 pub fn wipes(store: &Store, me: &str) -> Vec<Dir> {
-    let mine = volumes(store).into_iter().filter(|(key, vol)| {
+    let mine = each_volume(store).filter(|(key, vol)| {
         let claimed = store.get(&format!("VolumeClaim/{}", &key["Volume/".len()..])).is_some();
         vol.made && !claimed && wipeable(store, vol) && vol.dir.node == me
     });
@@ -724,18 +739,18 @@ pub fn mounts(store: &Store, me: &str) -> BTreeMap<String, BTreeMap<String, Dir>
 pub fn replicated(store: &Store) -> Vec<(String, Dir, u32)> {
     let kept =
         |(key, vol): (String, Vol)| (vol.replicas > 1 && vol.refused.is_none()).then_some((key, vol.dir, vol.replicas));
-    volumes(store).into_iter().filter_map(kept).collect()
+    each_volume(store).filter_map(kept).collect()
 }
 
 /// Where the Volume `name` of `namespace` is, if there is one that is not refused.
 pub fn dir(store: &Store, namespace: &str, name: &str) -> Option<Dir> {
-    let vol = volumes(store).remove(&format!("Volume/{namespace}/{name}"))?;
+    let vol = volume(store, namespace, name)?;
     vol.refused.is_none().then_some(vol.dir)
 }
 
 /// How many bytes the Volume `name` of `namespace` says it holds, if it says.
 pub fn size(store: &Store, namespace: &str, name: &str) -> Option<u64> {
-    let vol = volumes(store).remove(&format!("Volume/{namespace}/{name}"))?;
+    let vol = volume(store, namespace, name)?;
     vol.size.map(|size| size as u64)
 }
 
@@ -756,13 +771,13 @@ pub fn encrypted(store: &Store, me: &str) -> Vec<(Dir, u64)> {
         let kept = vol.dir.encrypted && vol.refused.is_none() && vol.dir.node == me;
         kept.then(|| (vol.dir, vol.size.unwrap_or(0.0) as u64))
     };
-    volumes(store).into_values().filter_map(mine).collect()
+    each_volume(store).filter_map(|(_, vol)| mine(vol)).collect()
 }
 
 /// The shared Volumes whose data is on `me`: what it serves to the other nodes.
 pub fn served(store: &Store, me: &str) -> Vec<Dir> {
     let mine = |vol: Vol| (vol.shared && vol.refused.is_none() && vol.dir.node == me).then_some(vol.dir);
-    volumes(store).into_values().filter_map(mine).collect()
+    each_volume(store).filter_map(|(_, vol)| mine(vol)).collect()
 }
 
 /// A directory on this node that a Volume names, held open. Its descriptor is the directory: a
@@ -922,6 +937,31 @@ spec: { node: a, path: tiny, size: 1Gi }
             store.apply(resource.unwrap()).unwrap();
         }
         store
+    }
+
+    #[test]
+    fn volume_lookup_uses_live_primary_size_and_path_rules_in_its_namespace() {
+        let mut store = store(
+            "apiVersion: kith.dev/v1\nkind: Volume\nmetadata: {name: fast, namespace: team}\nspec: {node: a, path: data, replicas: 2, size: 2Mi}\n",
+        );
+        let location = |s: &Store, ns| super::dir(s, ns, "fast").unwrap().node;
+        assert_eq!(location(&store, "team"), "a");
+        store
+            .set_status("Volume/team/fast", Some(json!({"primary":"b"})))
+            .unwrap();
+        assert_eq!(location(&store, "team"), "b");
+        assert_eq!(location(&store, "default"), "a");
+        assert_eq!(size(&store, "team", "fast"), Some(2 * 1024 * 1024));
+        assert_eq!(size(&store, "default", "fast"), Some(100 * 1024 * 1024 * 1024));
+        assert_eq!(size(&store, "other", "fast"), None);
+        let mut bad = store.get("Volume/team/fast").unwrap().clone();
+        bad.spec["path"] = json!("/elsewhere");
+        store.apply(bad).unwrap();
+        assert!(super::dir(&store, "team", "fast").is_none());
+        assert_eq!(size(&store, "team", "fast"), Some(2 * 1024 * 1024));
+        store.delete("Volume/team/fast").unwrap();
+        assert_eq!(size(&store, "team", "fast"), None);
+        assert!(super::dir(&store, "team", "fast").is_none());
     }
 
     fn res(kind: &str, namespace: &str, name: &str, spec: &str) -> String {
