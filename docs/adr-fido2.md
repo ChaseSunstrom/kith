@@ -207,8 +207,10 @@ and a node can do, and no part of it needs a typed line at a console that is not
    was, or whole with the new lines; no old line goes at any point.
 5. **Status** says "FIDO2: 2 keys"; a key's credential id is not secret and is shown by its first
    8 hex digits, so two keys can be told apart.
-6. **Remove**: `kith node key remove NAME` removes both lines (one alone is refused: a node with one
-   key is the state the request guards against), after the recovery key has been shown once
+6. **Remove**: `kith node key remove NAME` removes both lines (the verb asks for none or two:
+   asking to remove one key is refused, as a node with one key is the state the request guards
+   against; a record that already holds a lone line, as a cut write or an older node leaves,
+   gives it up whole), after the recovery key has been shown once
    (`seen`, in `Record`), so the record is never left with a way in only a lost key held.
    Replacing a lost key is `remove` then `add` with two keys, which needs the node running and one
    other way in; swapping one key of two is open (section 8).
@@ -236,9 +238,45 @@ would not fit. T-0956 has a test with a record that has every other line.
 (in `pass`), since it needs the cluster to say who the node is. The key verbs have the
 same route and the same permit, so **on a node with no cluster they are refused the same way**
 over the API. This record does not check whether the tree has a local, owner-only route a verb
-could use instead (unverified). **T-0956 decides:** either the verb has a local route for such
-a node, with the same two-touch flow, or a node in no cluster cannot enrol a key and the verb
-says so in those words; either way it has a test on a node with no cluster.
+could use instead (unverified). **T-0976 decided: the second.** A node in no cluster cannot
+enrol or remove a key, and `kith node key add|remove` says so in `pass`'s words; the test is
+`crypt::tests::key_verb_is_refused_on_a_node_in_no_cluster`.
+
+**As built (T-0976).** `kith node key add NAME` is `POST /v1/lock/NAME/fido2 {"keys": 2}`
+and `remove` is `{"keys": 0}` (any other number is refused); the route is passed on to NAME with
+`passphrase` and `recovery` (`kith_api::passed_on`), and the verb is in `crypt::fido2`. The
+touches happen in a blocking task of that handler (`enrol_keys`, 120 s to wait for each key and
+360 s in all: two waits and 120 s for the four touches; the forwarding node waits 30 s more and
+the CLI 420 s), never in `keep`, which stays the record's only
+writer: the secrets go to it as `Zeroizing` values in a `Change`, and `keep` wraps the state's
+key, writes the record copy-first (`fido2_added`: `tried` writes, reads back and runs
+`fido2_proves`, and puts the old record back on any failure) and answers. Only one enrolment
+runs at a time at a node (`Enrolling`). A node that already holds keys is refused before any
+key is asked (`fido2_ready`), as is one the cluster locked or forgot. The same key twice is
+refused by the credential's own `CREDENTIAL_EXCLUDED`, in words that say it is one key, with
+nothing kept. `remove` takes every fido2 line of the record (`fido2_removed`; a record with no
+fido2 line, and one whose recovery key was not shown, are refused) and **its answer says the
+state's key was not rotated** (section 8). The verb runs as a task of its own, so its audit
+entry (the verb, the outcome, never a secret) is written when the person's request has gone
+(a CLI that timed out) and when the wait failed, as when it is answered. A request that is
+dropped is **cancelled**, not finished: the handler holds the stop (`StopKeys`), so the wait at
+the hardware ends, a forwarded request is let go of, nothing is sent to `keep` for a touch
+after the check of the stop that comes before the send, and the audit entry says it was
+cancelled (`key_add_dropped_mid_wait_stops_the_keys_and_is_audited_as_cancelled`). A drop
+between that check and the send still rewrites the record, and is audited as done. A request
+forwarded to another node was sent already: the local entry says "cancelled here: node X may
+have applied it, see its audit log", never that nothing was changed
+(`key_add_forwarded_then_dropped_says_the_node_may_have_applied_it`). The asking is said on
+kithd's console, which is its log: a person at a node reads it there, or the CLI prints that
+kithd asks in it. The VM test
+(`ci/vm/fido2.sh`, `crypt::vm_keys` driven from `fido2_test`) runs the verbs' own steps on a disk
+file with four stand-ins: the same key twice is refused, two are enrolled, each opens the state
+alone while the other is lost (left out of what the finder returns, by its hidraw name: it
+stays plugged in), a third (never enrolled) opens nothing and the node refuses a third key as
+it holds two, and the removal takes both lines from the disk file (read before and after) and
+no other, with the recovery key still opening the state. **It does not cover** the route's
+handler, its permit, the `keep` loop's arms and the CLI: unit tests do (`key_verb_*`,
+`key_remove`, `key_dup`), and no test ran the whole verb on a real node with a key.
 
 ## 5. kithd's size against the budget
 

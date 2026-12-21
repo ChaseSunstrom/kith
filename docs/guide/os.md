@@ -890,6 +890,20 @@ and the node, if it still runs, erases what it would need to ask for it and powe
 control node then snapshots the store and drops its log up to the wipe (SECURITY.md says what
 stays).
 
+**FIDO2 security keys.** On a running cluster node, enrol two different keys
+together. Follow the prompts on the node’s console. Plug in each key in turn and
+touch it twice. If either fails, neither is enrolled.
+
+```sh
+kith node key add beta
+```
+
+When the cluster cannot answer at startup, either key can unlock the state at the
+console. To remove both keys, run `kith node key remove beta`. Removal leaves the
+state key unchanged. A lost key can still unlock a copy of the disk made before
+removal. Kith’s [FIDO2 tests](../adr-fido2.md) use software stand-ins. Keep a
+recovery key available when trying physical keys.
+
 **The recovery key.** The installer shows it once, at the console, when it is done (32 digits in
 groups of four): write it down. Typed at a waiting machine's console, it opens the state where
 no cluster answers: a laptop away from home, or a cluster whose nodes were all off at once. It

@@ -663,6 +663,11 @@ enum NodeCommand {
         #[arg(long)]
         off: bool,
     },
+    /// Manage the FIDO2 keys that unlock NAME at its console
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
     /// Forget the key of NAME's encrypted state for good: what its disk holds can no longer be read
     Wipe {
         name: String,
@@ -832,6 +837,16 @@ fn disks_said(said: &serde_json::Value) -> String {
         }
     }
     out
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// Enrol two different keys at NAME, both or neither. Follow the console prompts
+    /// to plug in each key and touch it twice
+    Add { name: String },
+    /// Remove both keys. The state key stays the same, so a lost key can still
+    /// open a copy of the disk made before removal
+    Remove { name: String },
 }
 
 #[derive(Args)]
@@ -2272,6 +2287,31 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     "{name} opens its state with its TPM and that PIN, typed at its console when it starts, or with the cluster's key as before; its TPM alone no longer does. {lockout}. Take it away with --off"
                 ),
                 None => println!("{name} has no PIN: it asks the cluster for the key of its state"),
+            }
+        }
+        Command::Node {
+            command: NodeCommand::Key { command },
+        } => {
+            let Backend::Daemon(mut kithd) = backend()? else {
+                return fail("keys are held by kithd: leave out --store");
+            };
+            let (name, body) = match &command {
+                KeyCommand::Add { name } => {
+                    kithd.timeout = kithd.timeout.max(kith_api::KEY_ENROL_CLIENT);
+                    eprintln!("Follow the prompts on {name}. Plug in each key in turn and touch it twice.");
+                    (name, br#"{"keys":2}"#)
+                }
+                KeyCommand::Remove { name } => (name, br#"{"keys":0}"#),
+            };
+            let said: serde_json::Value = request(&kithd, "POST", &lock_verb_path(name, "fido2"), body)?;
+            match command {
+                KeyCommand::Add { .. } => println!(
+                    "Either key can unlock {name} at its console when no node answers. Other unlock methods still work. Remove both with `kith node key remove {name}`."
+                ),
+                KeyCommand::Remove { .. } => println!(
+                    "{name} has no security keys. {}",
+                    said["note"].as_str().unwrap_or_default()
+                ),
             }
         }
         Command::Admin {

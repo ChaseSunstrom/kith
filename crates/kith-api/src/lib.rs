@@ -16,8 +16,16 @@ use std::collections::BTreeMap;
 pub const API_VERSION: &str = "kith.dev/v1";
 pub const DEFAULT_NAMESPACE: &str = "default";
 
+/// Allow two keys to be plugged in, then four touches. Each outer request gets
+/// another 30 seconds so the inner request can report its own timeout first.
+pub const KEY_ENROL_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+pub const KEY_ENROL_TOTAL: std::time::Duration = std::time::Duration::from_secs(2 * KEY_ENROL_WAIT.as_secs() + 120);
+pub const KEY_ENROL_FORWARD: std::time::Duration = std::time::Duration::from_secs(KEY_ENROL_TOTAL.as_secs() + 30);
+pub const KEY_ENROL_CLIENT: std::time::Duration = std::time::Duration::from_secs(KEY_ENROL_FORWARD.as_secs() + 30);
+
 /// Is `method` `path` a request one node passes on to another for whoever asked it: a unit's logs,
-/// a Volume's files, an image's scan on a node, a node's passphrase, new recovery key or encryption, a backup's restore, a replica's
+/// a Volume's files, an image's scan on a node, a node's passphrase, new recovery key, encryption or
+/// security keys, a backup's restore, a replica's
 /// restart (a `kubectl delete pod`), and a change to
 /// the store a control node that is not the leader passes on as it came (an apply, a delete, a
 /// rollback). kithd reads the signer of such a request from the node that passed it on (`FOR`);
@@ -32,7 +40,7 @@ pub fn passed_on(method: &str, path: &str) -> bool {
         ["logs", _, ..]
         | ["scan", _]
         | ["volumes", _, _, "files"]
-        | ["lock", _, "passphrase" | "recovery" | "encrypt"]
+        | ["lock", _, "passphrase" | "recovery" | "encrypt" | "fido2"]
         | ["backups", _, _, "restore"] => true,
         ["apply"] => method == "POST",
         ["resources", ..] => method == "DELETE",

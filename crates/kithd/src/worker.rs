@@ -597,6 +597,7 @@ pub(crate) fn status(store: &Store, who: &Worker, key: &str, said: Option<&Value
                 "message",
                 "passphrase",
                 "pin",
+                "fido2",
                 "recoverySeen",
                 "duress",
                 "duressAll",

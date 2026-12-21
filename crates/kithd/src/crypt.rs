@@ -717,10 +717,6 @@ impl Record {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "the record's half of fido2 (T-0971): the verbs call it next (docs/adr-fido2.md section 6)"
-)]
 impl Record {
     /// This record with `new` (a credential id, its salt and the secret the key gave for it)
     /// as its two fido2 keys, the state's `key` wrapped under each secret. Two keys or none;
@@ -766,7 +762,8 @@ impl Record {
         Ok(with)
     }
 
-    /// This record without its fido2 keys, both: one alone is not removed. Refused until the
+    /// This record without its fido2 keys, all of them (the verb asks for none or two: a record
+    /// that holds one line, as a cut write or an older node leaves, gives it up whole). Refused until the
     /// recovery key was shown, so the record is never left with only a lost key's way in.
     fn without_fido2(&self) -> Result<Record, String> {
         if self.fido2.is_empty() {
@@ -1271,25 +1268,130 @@ const RETRY_GAP: Duration = Duration::from_secs(5);
 /// A [`Touch`] for the node's record: none without `fido2:` lines, so a node that has no
 /// key never looks for one; the keys are those on this machine's hidraw devices.
 fn touch_of(record: &Record) -> Option<Arc<std::sync::Mutex<Touch>>> {
+    let present = Box::new(|| TYPED.notify_one());
+    let lines = record.fido2.clone();
+    (!lines.is_empty()).then(|| {
+        Arc::new(std::sync::Mutex::new(Touch {
+            lines,
+            plugged: hidraw_finder(),
+            present,
+            retry: Vec::new(),
+        }))
+    })
+}
+
+/// The keys on this machine's hidraw devices, each handed out once.
+fn hidraw_finder() -> Finder {
     let mut tried = std::collections::HashSet::new();
-    let plugged = Box::new(move |again: &[String]| {
+    Box::new(move |again: &[String]| {
         // (A key to be tried again is one that is not tried: it is handed out again.)
         tried.retain(|name| !again.contains(name));
         let keys = crate::fido2::hidraw::plugged_in(Path::new("/sys/class/hidraw"), Path::new("/dev"), &mut tried);
         keys.into_iter()
             .map(|(name, key)| (name, Box::new(key) as SecurityKey))
             .collect()
-    });
-    let present = Box::new(|| TYPED.notify_one());
-    let lines = record.fido2.clone();
-    (!lines.is_empty()).then(|| {
-        Arc::new(std::sync::Mutex::new(Touch {
-            lines,
-            plugged,
-            present,
-            retry: Vec::new(),
-        }))
     })
+}
+
+/// A credential id, its salt, and the `hmac-secret` the key gave for them: one enrolled key.
+type Enrolled = (Vec<u8>, [u8; 32], zeroize::Zeroizing<[u8; 32]>);
+
+use kith_api::{KEY_ENROL_TOTAL as ENROL_TOTAL, KEY_ENROL_WAIT as ENROL_WAIT};
+
+/// Whose enrolment is on: one at a time, as two would fight for the keys that are plugged in.
+static ENROLLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Held while keys are enrolled; let go of when dropped.
+struct Enrolling;
+
+impl Enrolling {
+    fn take() -> Result<Enrolling, String> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let taken = ENROLLING.compare_exchange(false, true, AcqRel, Acquire);
+        taken.map(|_| Enrolling).map_err(|_| {
+            "keys are already being enrolled at this node: wait for that to end, or for it to give up".to_string()
+        })
+    }
+}
+
+impl Drop for Enrolling {
+    fn drop(&mut self) {
+        ENROLLING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Two keys enrolled in turn (docs/adr-fido2.md section 4, items 2 and 3): each is waited for
+/// until `wait` (and `stop`), made a credential for [`flow::RP_ID`] on its touch, and asked
+/// for its `hmac-secret` under a fresh salt on a second touch; the second with the first's
+/// credential in its `excludeList`, so the same key answers CREDENTIAL_EXCLUDED and is refused
+/// by name. `say` is told what to do (the console, where the person is): never a secret.
+/// Two keys or none: a failure of either is the failure of both, with nothing kept.
+/// (Blocking: off the threads that serve.)
+fn enrol_keys(
+    found: &mut Finder,
+    stop: &std::sync::atomic::AtomicBool,
+    wait: Duration,
+    say: &dyn Fn(&str),
+) -> Result<Vec<Enrolled>, String> {
+    use crate::fido2::{flow, frame};
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut waiting = std::collections::VecDeque::<FoundKey>::new();
+    let mut made: Vec<Enrolled> = Vec::new();
+    for n in 1..=FIDO2_KEYS {
+        say(&format!(
+            "kithd: key: touch key {n} of {FIDO2_KEYS}: plug it in, and touch it twice"
+        ));
+        let until = Instant::now() + wait;
+        let (name, mut key) = loop {
+            if stop.load(Relaxed) {
+                return Err("enrolling was stopped (whoever asked has gone)".into());
+            }
+            if let Some(key) = waiting.pop_front() {
+                break key;
+            }
+            waiting.extend(found(&[]));
+            if waiting.is_empty() {
+                if Instant::now() >= until {
+                    let others = if n > 1 {
+                        " (the key already touched is not enrolled: none is)"
+                    } else {
+                        ""
+                    };
+                    return Err(format!(
+                        "no key was plugged in for key {n} of {FIDO2_KEYS} within {} seconds{others}",
+                        wait.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let mut key = Stopping(&mut *key, stop);
+        let failed = |what: &str, why: String| -> String {
+            if why.contains(frame::PIN_REQUIRED) {
+                return format!(
+                    "the security key {name} has a PIN set, which kith does not ask for: use a key with none, or another way in"
+                );
+            }
+            if why.contains(frame::CREDENTIAL_EXCLUDED) {
+                return format!(
+                    "that is the same key as key {} of {FIDO2_KEYS} ({}): two different keys are enrolled together, not one twice; none is enrolled now",
+                    n - 1,
+                    frame::CREDENTIAL_EXCLUDED
+                );
+            }
+            format!("key {n} of {FIDO2_KEYS} ({name}): {what}: {why}")
+        };
+        let channel = frame::init(&mut key, random()).map_err(|why| failed("it did not answer", why))?;
+        let exclude: Vec<Vec<u8>> = made.iter().map(|(id, ..)| id.clone()).collect();
+        let id = flow::make_credential(&mut key, channel.cid, flow::RP_ID, &exclude)
+            .map_err(|why| failed("making its credential failed", why))?;
+        let salt: [u8; 32] = random();
+        let secret = flow::get_assertion(&mut key, channel.cid, flow::RP_ID, &id, &salt)
+            .map_err(|why| failed("asking it for its secret failed", why))?;
+        // (A key that made a credential and gave the same secret is refused by `with_fido2`.)
+        made.push((id, salt, secret));
+    }
+    Ok(made)
 }
 
 /// A security key that reads and writes until `stop` is set (the console is done with it).
@@ -1852,6 +1954,12 @@ fn sealed_status(record: &Record, fits: bool, unsealed: Option<&(Instant, String
             status[name] = true.into();
         }
     }
+    // (The keys a node holds, by the first 8 hex digits of each credential id, which are not
+    // secret: two keys can be told apart. docs/adr-fido2.md section 4.)
+    if !record.fido2.is_empty() {
+        let ids = record.fido2.iter().map(|line| hex(&line.id[..line.id.len().min(4)]));
+        status["fido2"] = ids.collect::<Vec<_>>().into();
+    }
     status
 }
 
@@ -1943,12 +2051,223 @@ fn tried(
     };
     match record.write(&disk, AT) {
         Ok(()) => Err(format!(
-            "the new seal did not open as written ({why}): the old one stays"
+            "the new record did not open as written ({why}): the old one stays"
         )),
         Err(e) => Err(format!(
-            "the new seal did not open as written ({why}), and the old record could not be put back ({e})"
+            "the new record did not open as written ({why}), and the old record could not be put back ({e})"
         )),
     }
+}
+
+/// What a removal of fido2 keys says it did not do (docs/adr-fido2.md section 8).
+const NOT_ROTATED: &str = "the fido2 keys are removed from this node's lock record, and this does not change the key of the state: a copy of the config partition made before (a backup, a disk image) and a key that was lost still open it; treat a lost key as that until the state's key is changed, which no verb of kith does yet";
+
+/// Whether a body's `keys` asks to enrol (2) or to remove (0); one key alone is neither: a node
+/// with one key is the state that two keys guard against (docs/adr-fido2.md section 4).
+fn fido2_asked(keys: u64) -> Result<bool, String> {
+    match keys {
+        2 => Ok(true),
+        0 => Ok(false),
+        _ => Err("fido2 keys are enrolled two keys at once (\"keys\": 2) and removed both at once (\"keys\": 0): one key alone is not a spare".into()),
+    }
+}
+
+/// Whether keys may be enrolled at this record now, as it is, before any key is asked to
+/// be touched: a node the cluster locked or forgot hands its key out to nothing, and a node
+/// that holds keys is not given others.
+fn fido2_ready(record: &Record, shut: bool) -> Result<(), String> {
+    if shut {
+        return Err("the cluster does not hand this node's key out (locked, or forgotten): unlock it first".into());
+    }
+    if !record.fido2.is_empty() {
+        return Err(
+            "this node already holds fido2 keys: remove them (kith node key remove) before others are enrolled".into(),
+        );
+    }
+    Ok(())
+}
+
+/// `record` with the two keys of `new` enrolled for `opened`: written (the copy first),
+/// read back, and each secret still in memory shown to open its line to `opened`. The record as
+/// it now is; where a step fails, it is put back as it was.
+fn fido2_added(record: &Record, opened: &[u8], new: &[Enrolled], config: &Path) -> Result<Record, String> {
+    let given: Vec<(&[u8], &[u8], &[u8])> = new
+        .iter()
+        .map(|(id, salt, secret)| (&id[..], &salt[..], &secret[..]))
+        .collect();
+    let secrets: Vec<&[u8]> = given.iter().map(|(.., secret)| *secret).collect();
+    let with = record.with_fido2(opened, &given)?;
+    tried(record, &with, config, |back| {
+        back.fido2_proves(opened, &secrets)
+            .then_some(())
+            .ok_or("a key's line did not open to the state's key".into())
+    })
+}
+
+/// `record` without its fido2 keys, both, written and read back.
+fn fido2_removed(record: &Record, config: &Path) -> Result<Record, String> {
+    let with = record.without_fido2()?;
+    tried(record, &with, config, |back| {
+        back.fido2
+            .is_empty()
+            .then_some(())
+            .ok_or("a fido2 line is still there".into())
+    })
+}
+
+/// The owner checks the current lock state again after enrollment. Removing a
+/// pair only takes away access, so it remains available while the node is shut.
+fn change_keys(
+    record: &mut Record,
+    opened: &[u8],
+    new: Option<&[Enrolled]>,
+    config: &Path,
+    shut: bool,
+) -> Result<Option<String>, String> {
+    if let Some(keys) = new {
+        fido2_ready(record, shut)?;
+        *record = fido2_added(record, opened, keys, config)?;
+        eprintln!("kithd: two fido2 keys open this node's state: they are touched at its console");
+        Ok(None)
+    } else {
+        *record = fido2_removed(record, config)?;
+        eprintln!("kithd: this node's fido2 keys no longer open its state");
+        Ok(Some(NOT_ROTATED.to_string()))
+    }
+}
+
+/// The VM test of two keys (ci/vm/fido2.sh, docs/adr-fido2.md section 4): the verbs' own
+/// steps, through the kernel's uhid and hidraw and the client's real device, on a disk file at
+/// `disk` and not a disk. `nodes` are the hidraw names of four stand-ins: seed 4, seed 5,
+/// seed 6, and seed 4 again (the same key plugged in twice). The same key twice is refused;
+/// two keys are enrolled and read back; either opens the state while the other is lost (left
+/// out of what the finder returns, by its name: it stays plugged in); a third is refused, as a
+/// key that was never enrolled; both lines are removed from the disk file and no other, which is
+/// read before and after. Not covered: the route's handler, its permit, the node's `keep` loop
+/// and the CLI (their unit tests are). Each step is said
+/// (`kithd: fido2-test: keys: ...`), never a secret; the first thing that is not as it must be is
+/// the error.
+#[cfg(feature = "fido2-test")]
+pub(crate) fn vm_keys(nodes: &[String; 4], disk: &Path) -> Result<(), String> {
+    use crate::fido2::frame;
+    let say = |line: &str| eprintln!("kithd: fido2-test: keys: {line}");
+    let [a, b, c, d] = nodes;
+    // (Only these, of the keys the machine has: the stand-ins of the other checks are plugged in too.)
+    let only = |names: &[&String]| -> Finder {
+        let (mut all, names) = (hidraw_finder(), names.iter().map(|n| (*n).clone()).collect::<Vec<_>>());
+        Box::new(move |again: &[String]| {
+            all(again)
+                .into_iter()
+                .filter(|(name, _)| names.contains(name))
+                .collect()
+        })
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let wait = Duration::from_secs(20);
+    std::fs::write(disk, vec![0u8; AT as usize + 2 * ROOM]).map_err(|e| format!("making the disk file: {e}"))?;
+    let (state, recovery): ([u8; 64], [u8; 16]) = (random(), random());
+    let base = Record {
+        secret: random::<32>().to_vec(),
+        recovery: wrap(&recovery, &state),
+        seen: true,
+        ..Record::default()
+    };
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(disk)
+        .map_err(|e| format!("opening the disk file: {e}"))?;
+    base.write(&file, AT)?;
+    // One key plugged in twice is one key: the second answers CREDENTIAL_EXCLUDED, and nothing is kept.
+    match enrol_keys(&mut only(&[a, d]), &stop, wait, &|_| {}) {
+        Err(why) if why.contains("same key") && why.contains(frame::CREDENTIAL_EXCLUDED) => {
+            say(&format!("the same key twice is refused: {why}"));
+        }
+        Err(why) => {
+            return Err(format!(
+                "the same key twice was refused, but not by its credential: {why}"
+            ));
+        }
+        Ok(_) => return Err("the same key twice was enrolled".into()),
+    }
+    if Record::read(disk)?.is_none_or(|read| !read.fido2.is_empty()) {
+        return Err("the same key twice left a line on the disk".into());
+    }
+    let made = enrol_keys(&mut only(&[a, b]), &stop, wait, &say)?;
+    let held = fido2_added(&base, &state, &made, disk)?;
+    let ids: Vec<String> = held.fido2.iter().map(|line| hex(&line.id)).collect();
+    say(&format!(
+        "enrolled {} keys, read back from the disk file: ids {}",
+        held.fido2.len(),
+        ids.join(" ")
+    ));
+    // (Each secret is shown to open its line, and nothing else, by `fido2_added`.)
+    let opens = |lines: &[Fido2], plugged: &[&String]| -> Option<Typed> {
+        let present = Box::new(|| {});
+        touched(
+            &mut Touch {
+                lines: lines.to_vec(),
+                plugged: only(plugged),
+                present,
+                retry: Vec::new(),
+            },
+            &stop,
+        )
+    };
+    for (n, key, other) in [(1, a, 2), (2, b, 1)] {
+        match opens(&held.fido2, &[key]) {
+            Some(Typed::Opens(opened, By::Key)) if opened[..] == state[..] => {
+                say(&format!(
+                    "key {n} opens the state, key {other} lost (left out of what is found, by its name)"
+                ));
+            }
+            _ => return Err(format!("key {n} did not open the state with key {other} lost")),
+        }
+    }
+    match fido2_ready(&held, false) {
+        Err(why) => say(&format!("a third key is refused, two are held: {why}")),
+        Ok(()) => return Err("a third key was asked for, with two held".into()),
+    }
+    match opens(&held.fido2, &[c]) {
+        Some(Typed::Wrong) => say("key 3, never enrolled, opens nothing"),
+        _ => return Err("a key that was never enrolled opened the state, or was not asked".into()),
+    }
+    // (The disk file is read here, as a restart would: what is on it before, and after.)
+    let before = Record::read(disk)?.ok_or("the disk file holds no record before the removal")?;
+    if before.fido2.len() != FIDO2_KEYS {
+        return Err(format!(
+            "{} fido2 lines on the disk file before the removal",
+            before.fido2.len()
+        ));
+    }
+    fido2_removed(&held, disk)?;
+    let after = Record::read(disk)?.ok_or("the disk file holds no record after the removal")?;
+    if !after.fido2.is_empty() {
+        return Err(format!(
+            "{} fido2 lines are still on the disk file after the removal",
+            after.fido2.len()
+        ));
+    }
+    // Every other line is as it was, so the state's key is the same (it is not rotated): the
+    // recovery key still opens it.
+    if after
+        != (Record {
+            fido2: Vec::new(),
+            ..before
+        })
+    {
+        return Err("the removal changed a line that is not a fido2 line".into());
+    }
+    if unwrap(&recovery, &after.recovery).as_deref() != Some(&state[..]) {
+        return Err("the recovery key no longer opens the state after the removal".into());
+    }
+    say(&format!(
+        "both keys removed: {} lines on the disk file before, {} after, every other line as it was and the state's key unchanged",
+        held.fido2.len(),
+        after.fido2.len()
+    ));
+    let _ = std::fs::remove_file(disk);
+    Ok(())
 }
 
 /// Where kithd keeps the TPM's lockout authorization, once it set it: in the state, which
@@ -2032,6 +2351,11 @@ enum Change {
     Pin(Option<zeroize::Zeroizing<String>>),
     Recovery,
     Ahead(crate::os::Boots),
+    /// Whether two fido2 keys may be enrolled now, asked before any key is asked for a touch.
+    Fido2Ready,
+    /// Two fido2 keys, as they were enrolled, to be wrapped for (the state's key is here, not
+    /// at whoever touched them); none: both removed.
+    Fido2(Option<Vec<Enrolled>>),
 }
 
 /// The PCR 4 and PCR 9 values the system `boots.new` will start with, as an override for
@@ -2260,6 +2584,9 @@ pub async fn ahead(boots: crate::os::Boots) -> Result<Option<String>, String> {
 /// [`pass`] and [`recovery`] to [`keep`], which alone writes the record.
 type Chosen = (Change, tokio::sync::oneshot::Sender<Result<Option<String>, String>>);
 static CHOSEN: std::sync::OnceLock<tokio::sync::mpsc::Sender<Chosen>> = std::sync::OnceLock::new();
+/// Each test can stand in for [`keep`] under its own node name.
+#[cfg(test)]
+static STOOD_IN: std::sync::Mutex<Vec<(String, tokio::sync::mpsc::Sender<Chosen>)>> = std::sync::Mutex::new(Vec::new());
 
 /// How long a seal that [`again`] refused waits before it is tried again.
 const UNSEALED_RETRY: Duration = Duration::from_secs(300);
@@ -2593,6 +2920,14 @@ pub async fn keep(
                 Change::Pin(Some(_)) if shut => {
                     let _ = done.send(Err("the cluster does not hand this node's key out (locked, or forgotten): unlock it first".into()));
                 }
+                Change::Fido2Ready => {
+                    let _ = done.send(fido2_ready(&record, shut).map(|()| None));
+                }
+                // (Checked again: the record, or the cluster's word, may have changed while the
+                // keys were touched. Written in the record's order, read back, proven.)
+                Change::Fido2(new) => {
+                    let _ = done.send(change_keys(&mut record, &opened, new.as_deref(), &config, shut));
+                }
                 Change::Ahead(_) if record.tpm.is_none() && record.pin.is_none() => {
                     let _ = done.send(Ok(None));
                 }
@@ -2800,7 +3135,13 @@ async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body:
     // (Only the node named is sent it: not another of the cluster at its address.)
     let ask = cluster.to(&there)?;
     let ask = ask.post(format!("https://{}/v1/lock/{name}/{what}", there.address));
-    let ask = ask.timeout(Duration::from_secs(60)).json(&body);
+    // (Keys enrolled wait for two plugs and four touches of a person: the node's own bound, and some.)
+    let wait = if what == "fido2" {
+        kith_api::KEY_ENROL_FORWARD
+    } else {
+        Duration::from_secs(60)
+    };
+    let ask = ask.timeout(wait).json(&body);
     // (For whoever asked this node: the node the record is of asks what they may.)
     let ask = crate::access_sign::pass_on(ask.header(crate::access::FOR, caller.to_string()));
     let unreached = |e: reqwest::Error| {
@@ -2818,7 +3159,16 @@ async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body:
 
 /// Have [`keep`] make a change to this node's (`name`'s) record, and what came of it.
 async fn changed(name: &str, change: Change) -> Result<Option<String>, String> {
-    let here = CHOSEN.get().ok_or(format!("{name}'s state is not encrypted"))?;
+    let here = CHOSEN.get().cloned();
+    #[cfg(test)]
+    let here = STOOD_IN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(node, _)| node == name)
+        .map(|(_, sender)| sender.clone())
+        .or(here);
+    let here = here.ok_or_else(|| format!("{name}'s state is not encrypted"))?;
     let (done, said) = tokio::sync::oneshot::channel();
     let gone = format!("{name} is stopping");
     here.send((change, done)).await.map_err(|_| gone.clone())?;
@@ -3185,6 +3535,123 @@ pub async fn pass(
         Ok(()) => Json(json!({ "node": name, "passphrase": passphrase.is_some() })).into_response(),
         Err(why) => refuse(StatusCode::CONFLICT, why).into_response(),
     }
+}
+
+#[derive(serde::Deserialize)]
+pub struct Fido2Given {
+    /// 2 to enrol two keys, 0 to remove both: see [`fido2_asked`].
+    keys: u64,
+}
+
+/// `POST /v1/lock/NAME/fido2 {keys}` (`kith node key add` and `remove`): with 2, NAME
+/// enrols two security keys in turn (it asks on kithd's console, its log), two touches each, and its state opens
+/// by either from then on; with 0, both are removed (docs/adr-fido2.md section 4). For who
+/// may apply NodeKeys, by `pass`'s route and permit: NAME answers it alone (another node asks
+/// it as itself, having checked the caller), a node in no cluster refuses it as `pass` does,
+/// and the audit log records that it was done, never a secret. No secret leaves this
+/// function: the keys' secrets go to [`keep`], which wraps the state's key under them.
+pub async fn fido2(
+    State(shared): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    Named(name): Named<String>,
+    Json(given): Json<Fido2Given>,
+) -> Response {
+    let kind = |_: &_| vec![("NodeKey".to_string(), None)];
+    if let Err(refused) = crate::api::permit(&shared, &caller, kith_api::kinds::Verb::Apply, kind) {
+        return crate::cluster::no_store(refused.into_response());
+    }
+    let asked = fido2_asked(given.keys);
+    let what = if asked == Ok(false) { "no fido2" } else { "fido2" };
+    // (A task of its own, which ends and says what it did whether or not whoever asked is still
+    // there: a record rewritten, a wait that failed or timed out, and a request that was given
+    // up, are in the audit log. The stop is the requester's: set when this future is dropped
+    // (the client went away) or ends, so no touch after that enrols or removes anything.)
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stops = StopKeys(Arc::clone(&stop));
+    let task = tokio::spawn(fido2_done(shared, caller, name, given.keys, asked, what, stop));
+    let done = task
+        .await
+        .unwrap_or_else(|_| Err("enrolling the keys failed".to_string()));
+    match done {
+        Ok(said) => Json(said).into_response(),
+        Err(why) => refuse(StatusCode::CONFLICT, why).into_response(),
+    }
+}
+
+/// What a request that was given up (`stop` set by [`fido2`]'s end) is recorded as.
+const CANCELLED: &str = "cancelled: whoever asked went away, and nothing was changed";
+
+/// Ends when `stop` is set.
+async fn stopped(stop: &std::sync::atomic::AtomicBool) {
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// What [`fido2`] does, and the audit entry of how it ended (never a secret). `stop` is set
+/// when whoever asked has gone: the hardware wait ends, a forwarded request is let go of, and
+/// nothing is sent to [`keep`] after the check of `stop` that comes before it (a drop between
+/// that check and the send still rewrites the record, and is audited as done).
+async fn fido2_done(
+    shared: Arc<Shared>,
+    caller: Caller,
+    name: String,
+    keys: u64,
+    asked: Result<bool, String>,
+    what: &'static str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Value, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cancelled = || stop.load(Relaxed).then_some(CANCELLED.to_string());
+    let done = async {
+        let add = asked?;
+        let cluster = shared.cluster.as_ref();
+        let cluster = cluster.ok_or("this node is in no cluster: the key of its state is its own to keep")?;
+        if let Some(why) = cancelled() {
+            return Err(why);
+        }
+        if name != cluster.me.name {
+            let forwarded = at_node(&shared, &caller, &name, "fido2", json!({ "keys": keys }));
+            return tokio::select! {
+                said = forwarded => said,
+                // (Sent already: the node may have applied it, so this does not say nothing changed.)
+                () = stopped(&stop) => Err(format!(
+                    "cancelled here: node {name} may have applied it, see its audit log"
+                )),
+            };
+        }
+        if !add {
+            let note = changed(&name, Change::Fido2(None)).await?;
+            return Ok(json!({ "node": name, "keys": 0, "note": note }));
+        }
+        // (Before any key is asked for a touch: a node that cannot keep them is not asked.)
+        changed(&name, Change::Fido2Ready).await?;
+        let busy = Enrolling::take()?;
+        let wait = Arc::clone(&stop);
+        let made = tokio::task::spawn_blocking(move || {
+            let _busy = busy;
+            enrol_keys(&mut hidraw_finder(), &wait, ENROL_WAIT, &|line| eprintln!("{line}"))
+        });
+        let made = tokio::time::timeout(ENROL_TOTAL, made).await;
+        if made.is_err() {
+            // (So the hardware wait that outlived the total ends too.)
+            stop.store(true, Relaxed);
+        }
+        let made = made.map_err(|_| format!("the keys were not enrolled within {} seconds", ENROL_TOTAL.as_secs()))?;
+        // (Touched after whoever asked went: not kept, whatever the keys gave.)
+        if let Some(why) = cancelled() {
+            return Err(why);
+        }
+        let made = made.map_err(|_| "enrolling the keys failed".to_string())??;
+        changed(&name, Change::Fido2(Some(made))).await?;
+        Ok(json!({ "node": name, "keys": FIDO2_KEYS }))
+    }
+    .await;
+    let said = done.as_ref().map(drop).map_err(String::clone);
+    shared
+        .audit
+        .record(&caller, what, vec![format!("NodeKey/{name}")], said);
+    done
 }
 
 #[derive(serde::Deserialize)]
@@ -4159,6 +4626,196 @@ mod tests {
         let status = answer.status();
         let body = axum::body::to_bytes(answer.into_body(), 1 << 16).await.unwrap();
         (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    async fn fido2_route(shared: Arc<Shared>, name: &str, keys: u64) -> (StatusCode, String) {
+        let given = Json(Fido2Given { keys });
+        let answer = fido2(State(shared), Extension(Caller::Admin), Named(name.into()), given).await;
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 16).await.unwrap();
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    /// `kith node key add` and `remove` on a node in no cluster are refused as the passphrase's
+    /// are (docs/adr-fido2.md section 4): the key of its state is its own to keep, and no
+    /// touch is asked for. What is not two keys or none is refused first, and the audit log
+    /// says the verb was asked of the node, never a key.
+    #[tokio::test]
+    async fn key_verb_is_refused_on_a_node_in_no_cluster() {
+        let dir = crate::scratch::Scratch::new("kithd-key-verb");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        for keys in [2, 0] {
+            let (status, said) = fido2_route(shared.clone(), "a", keys).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{said}");
+            assert!(said.contains("this node is in no cluster"), "{said}");
+        }
+        let (status, said) = fido2_route(shared.clone(), "a", 1).await;
+        assert!(
+            status == StatusCode::CONFLICT && said.contains("one key alone is not a spare"),
+            "{said}"
+        );
+        let audit = serde_json::to_string(&shared.audit.tail(100).unwrap()).unwrap();
+        assert!(
+            audit.contains("\"fido2\"") && audit.contains("\"no fido2\"") && audit.contains("NodeKey/a"),
+            "{audit}"
+        );
+    }
+
+    /// Another node's keys are asked of that node, as `pass` does, never enrolled here: the
+    /// node that is not the one named and does not answer as it is refused, and no touch is
+    /// asked at this one. A node that is this one, and is not encrypted, says so.
+    #[tokio::test]
+    async fn key_verb_is_asked_of_the_node_itself() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let (a, b, x) = (node(&ca, "a"), node(&ca, "b"), node(&ca, "x"));
+        let (taken, to_x) = answering_as(&x).await;
+        let there = at("b", &taken, Some(crate::pki::print_of(&b.cert).unwrap()));
+        let shared = shared_with("key-verb", a, &[there]).await;
+        let (status, said) = fido2_route(shared.clone(), "b", 2).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        assert_eq!(to_x.load(Ordering::SeqCst), 0, "x was sent the verb");
+        let (status, said) = fido2_route(shared.clone(), "a", 0).await;
+        assert!(
+            status == StatusCode::CONFLICT && said.contains("not encrypted"),
+            "{said}"
+        );
+        let (status, said) = fido2_route(shared, "a", 2).await;
+        assert!(
+            status == StatusCode::CONFLICT && said.contains("not encrypted"),
+            "{said}"
+        );
+    }
+
+    /// The enrolment runs on its own task, so the audit entry is written when the person's
+    /// request is gone (a CLI that timed out, a dropped connection) as when it is answered: a
+    /// verb that changed or tried to change a node's keys is never unrecorded.
+    #[tokio::test]
+    async fn key_verb_is_audited_when_the_request_is_dropped() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("key-verb-drop", node(&ca, "a"), &[]).await;
+        let given = Json(Fido2Given { keys: 0 });
+        let asked = fido2(
+            State(shared.clone()),
+            Extension(Caller::Admin),
+            Named("a".into()),
+            given,
+        );
+        // Polled once, then dropped, as a caller that went away.
+        tokio::select! {
+            biased;
+            said = asked => panic!("answered before the task could run: {}", said.status()),
+            () = std::future::ready(()) => {}
+        }
+        let mut audit = String::new();
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            audit = serde_json::to_string(&shared.audit.tail(100).unwrap()).unwrap();
+            if audit.contains("NodeKey/a") {
+                break;
+            }
+        }
+        assert!(audit.contains("\"no fido2\"") && audit.contains("NodeKey/a"), "{audit}");
+    }
+
+    /// A forwarded request that is dropped is let go of, and the audit entry does not say that
+    /// nothing was changed: the node it was sent to may have applied it.
+    #[tokio::test]
+    async fn key_add_forwarded_then_dropped_says_the_node_may_have_applied_it() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let (a, x) = (node(&ca, "a"), node(&ca, "x"));
+        // A node that accepts the connection and never answers.
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = at(
+            "x",
+            &tcp.local_addr().unwrap().to_string(),
+            Some(crate::pki::print_of(&x.cert).unwrap()),
+        );
+        let shared = shared_with("key-fwd-cancel", a, &[there]).await;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked = fido2_done(
+            shared.clone(),
+            Caller::Admin,
+            "x".into(),
+            2,
+            Ok(true),
+            "fido2",
+            Arc::clone(&stop),
+        );
+        let request = tokio::spawn(asked);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!request.is_finished(), "the forwarded request ended by itself");
+        stop.store(true, Ordering::SeqCst);
+        let said = request.await.unwrap().unwrap_err();
+        assert!(
+            said.contains("may have applied it") && said.contains("node x"),
+            "{said}"
+        );
+        let audit = serde_json::to_string(&shared.audit.tail(100).unwrap()).unwrap();
+        assert!(
+            audit.contains("may have applied it") && !audit.contains("nothing was changed"),
+            "{audit}"
+        );
+        drop(tcp);
+    }
+
+    /// A request that is dropped while the keys are waited for (the client went away) ends the
+    /// wait at the hardware, rewrites no record whatever is touched after, and is one audit
+    /// entry that says it was cancelled.
+    #[tokio::test]
+    async fn key_add_dropped_mid_wait_stops_the_keys_and_is_audited_as_cancelled() {
+        let _alone = super::enrolling_tests::ONE.lock().await;
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("key-add-cancel", node(&ca, "cancel-me"), &[]).await;
+        // `keep`'s place: it answers that the node is ready, and counts every record it is asked to write.
+        let (chosen, mut asked) = tokio::sync::mpsc::channel::<Chosen>(1);
+        STOOD_IN.lock().unwrap().push(("cancel-me".into(), chosen));
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&written);
+        tokio::spawn(async move {
+            while let Some((change, done)) = asked.recv().await {
+                let said = match change {
+                    Change::Fido2Ready => Ok(None),
+                    _ => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        Err("not asked for".to_string())
+                    }
+                };
+                let _ = done.send(said);
+            }
+        });
+        let given = Json(Fido2Given { keys: 2 });
+        let request = tokio::spawn(fido2(
+            State(shared.clone()),
+            Extension(Caller::Admin),
+            Named("cancel-me".into()),
+            given,
+        ));
+        // Mid-wait: the keys are waited for (one enrolment at a time is held), and nothing has ended.
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if Enrolling::take().is_err() {
+                break;
+            }
+        }
+        assert!(Enrolling::take().is_err(), "the keys were not being waited for");
+        // The client goes: the request's future is dropped.
+        request.abort();
+        let mut audit = String::new();
+        for _ in 0..250 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            audit = serde_json::to_string(&shared.audit.tail(100).unwrap()).unwrap();
+            if audit.contains("NodeKey/cancel-me") && Enrolling::take().is_ok() {
+                break;
+            }
+        }
+        // The wait at the hardware ended (the enrolment is let go of), well before its own limit.
+        assert!(
+            Enrolling::take().is_ok(),
+            "the keys are still waited for after the request went"
+        );
+        assert_eq!(audit.matches("NodeKey/cancel-me").count(), 1, "{audit}");
+        assert!(audit.contains("\"fido2\"") && audit.contains("cancelled"), "{audit}");
+        assert_eq!(written.load(Ordering::SeqCst), 0, "a record was asked to be written");
     }
 
     /// A record that would not fit its room is refused, naming the line that would be cut;
@@ -6267,5 +6924,291 @@ mod encrypt_verb {
         cancel_encrypt(&path).unwrap();
         assert!(matches!(Record::read(&path), Ok(None)));
         assert!(!crate::in_place::marked(&File::open(&path).unwrap()).unwrap());
+    }
+}
+
+/// What the verbs `kith node key add` and `remove` share (docs/adr-fido2.md section 4): a
+/// config partition as a file, and keys plugged in as a finder hands them out.
+#[cfg(test)]
+mod key_fixture {
+    use super::touch_fixture::*;
+    use super::*;
+    use crate::fido2_test::auth::Key;
+
+    /// A disk file holding `record` where the config partition does, and its path.
+    pub fn disk(name: &str, record: &Record) -> (crate::scratch::Scratch, PathBuf) {
+        let dir = crate::scratch::Scratch::new("kith-key");
+        let path = dir.join(name);
+        std::fs::write(&path, vec![0; AT as usize + 2 * ROOM]).unwrap();
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        record.write(&file, AT).unwrap();
+        (dir, path)
+    }
+
+    /// Every key of `keys` handed out at the first look, as keys already plugged in are.
+    pub fn plugged(keys: Vec<Key>) -> Finder {
+        let mut slot = Some(keys);
+        Box::new(move |_| {
+            let keys = slot.take().unwrap_or_default();
+            let keys = keys.into_iter().enumerate();
+            keys.map(|(n, key)| (format!("hidraw{n}"), Box::new(key) as SecurityKey))
+                .collect()
+        })
+    }
+
+    pub fn key_n(seed: u8) -> Key {
+        let mut key = Key::new();
+        key.seed = seed;
+        key
+    }
+
+    /// A node that holds no fido2 keys, whose recovery key was shown.
+    pub fn bare() -> Record {
+        Record {
+            seen: true,
+            fido2: Vec::new(),
+            ..enrolled().0
+        }
+    }
+
+    pub fn stop() -> std::sync::atomic::AtomicBool {
+        std::sync::atomic::AtomicBool::new(false)
+    }
+
+    pub const WAIT: Duration = Duration::from_millis(300);
+}
+
+/// `remove` takes every fido2 line of the record and no other; the verb asks for none or two,
+/// never one (section 4, item 6), and a record that holds a lone line gives it up whole; the
+/// state's key is not rotated, and the answer says so (section 8).
+#[cfg(test)]
+mod key_remove {
+    use super::key_fixture::*;
+    use super::touch_fixture::*;
+    use super::*;
+
+    #[test]
+    fn key_remove_takes_both_lines_and_every_other_line_stays() {
+        let (record, ..) = enrolled();
+        let held = Record { seen: true, ..record };
+        assert_eq!(held.fido2.len(), 2);
+        let (_dir, path) = disk("remove", &held);
+        let gone = fido2_removed(&held, &path).unwrap();
+        let read = Record::read(&path).unwrap().unwrap();
+        assert!(gone.fido2.is_empty() && read.fido2.is_empty());
+        assert_eq!(
+            read,
+            Record {
+                fido2: Vec::new(),
+                ..held.clone()
+            }
+        );
+        // The state's key is the same one: the passphrase line still opens it.
+        let pass = read.pass.as_ref().unwrap();
+        assert_eq!(pass.open(PASS).map(|key| key.to_vec()), Some(STATE.to_vec()));
+    }
+
+    #[test]
+    fn key_remove_asked_for_one_key_is_refused_and_a_lone_line_goes_whole() {
+        // The verb's body says how many keys: 2 enrol, 0 remove, and nothing between or above.
+        assert_eq!(fido2_asked(2), Ok(true));
+        assert_eq!(fido2_asked(0), Ok(false));
+        for keys in [1, 3, 4, u64::MAX] {
+            let refused = fido2_asked(keys).unwrap_err();
+            assert!(refused.contains("two keys") || refused.contains("2 keys"), "{refused}");
+        }
+        // And a record that holds one line (an older node's) gives up that one with the rest:
+        // never one line of a key left, and never a lone key in a record that held two.
+        let (held, ..) = enrolled();
+        let one = Record {
+            seen: true,
+            fido2: held.fido2[..1].to_vec(),
+            ..held
+        };
+        let (_dir, path) = disk("remove-one", &one);
+        assert!(fido2_removed(&one, &path).unwrap().fido2.is_empty());
+    }
+
+    #[test]
+    fn key_remove_is_refused_with_no_keys_or_before_the_recovery_key_was_shown() {
+        let bare = bare();
+        let (_dir, path) = disk("remove-refused", &bare);
+        let none = fido2_removed(&bare, &path).unwrap_err();
+        assert!(none.contains("no fido2 keys"), "{none}");
+        let (held, ..) = enrolled();
+        assert!(!held.seen);
+        let unseen = fido2_removed(&held, &path).unwrap_err();
+        assert!(unseen.contains("recovery key"), "{unseen}");
+        // Nothing was written: the disk still holds what it did.
+        assert_eq!(Record::read(&path).unwrap().unwrap(), bare);
+    }
+
+    #[test]
+    fn key_remove_that_cannot_be_written_leaves_the_record_as_it_was() {
+        let (held, ..) = enrolled();
+        let held = Record { seen: true, ..held };
+        let dir = crate::scratch::Scratch::new("kith-key");
+        let missing = dir.join("missing");
+        let refused = fido2_removed(&held, &missing).unwrap_err();
+        assert!(refused.contains("lock record"), "{refused}");
+    }
+
+    #[test]
+    fn key_remove_answer_says_the_state_key_was_not_changed() {
+        assert!(
+            NOT_ROTATED.contains("does not change the key of the state"),
+            "{NOT_ROTATED}"
+        );
+        assert!(
+            NOT_ROTATED.contains("backup") || NOT_ROTATED.contains("copy"),
+            "{NOT_ROTATED}"
+        );
+    }
+
+    #[test]
+    fn key_remove_while_shut_takes_away_both_keys_and_refuses_add() {
+        let mut held = Record {
+            seen: true,
+            ..enrolled().0
+        };
+        let (_dir, path) = disk("remove-shut", &held);
+        assert!(fido2_ready(&held, false).unwrap_err().contains("already holds"));
+        let note = change_keys(&mut held, &STATE, None, &path, true).unwrap();
+        assert_eq!(note.as_deref(), Some(NOT_ROTATED));
+        assert!(held.fido2.is_empty());
+        assert!(fido2_ready(&held, false).is_ok());
+        let refused = change_keys(&mut held, &STATE, Some(&[]), &path, true).unwrap_err();
+        assert!(refused.contains("locked"), "{refused}");
+        assert_eq!(Record::read(&path).unwrap().unwrap(), held);
+    }
+}
+
+/// The lock of the tests that take or read the process-wide [`Enrolling`] flag, which tests
+/// run in parallel would otherwise find held by one another.
+#[cfg(test)]
+mod enrolling_tests {
+    pub static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+}
+
+/// The same key twice answers CREDENTIAL_EXCLUDED and is refused, with its own words; two
+/// keys are enrolled as one pair or not at all (section 4, items 2 to 4).
+#[cfg(test)]
+mod key_dup {
+    use super::key_fixture::*;
+    use super::touch_fixture::*;
+    use super::*;
+    use crate::fido2::{flow, frame};
+
+    #[test]
+    fn key_dup_the_same_key_answers_credential_excluded_and_is_refused() {
+        // The device's own answer, which the refusal rests on.
+        let mut key = key_n(1);
+        let cid = frame::init(&mut key, [1; 8]).unwrap().cid;
+        let id = flow::make_credential(&mut key, cid, flow::RP_ID, &[]).unwrap();
+        let again = flow::make_credential(&mut key, cid, flow::RP_ID, std::slice::from_ref(&id));
+        assert!(again.unwrap_err().contains(frame::CREDENTIAL_EXCLUDED));
+        // The verb's: one key plugged in twice, as a key plugged in again is.
+        let said = std::sync::Mutex::new(Vec::<String>::new());
+        let mut found = plugged(vec![key_n(1), key_n(1)]);
+        let refused = enrol_keys(&mut found, &stop(), WAIT, &|line| {
+            said.lock().unwrap().push(line.into())
+        });
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("same key"), "{refused}");
+        assert!(refused.contains("two different"), "says what to do: {refused}");
+        // Told to touch key 1 of 2 and key 2 of 2; no secret in what was said.
+        let said = said.lock().unwrap().join("\n");
+        assert!(said.contains("key 1 of 2") && said.contains("key 2 of 2"), "{said}");
+    }
+
+    #[test]
+    fn key_dup_two_different_keys_are_enrolled_and_either_opens_the_state() {
+        let mut found = plugged(vec![key_n(1), key_n(2)]);
+        let new = enrol_keys(&mut found, &stop(), WAIT, &|_| ()).unwrap();
+        assert_eq!(new.len(), 2);
+        assert_ne!(new[0].0, new[1].0);
+        assert_ne!(new[0].2[..], new[1].2[..]);
+        let record = bare();
+        let (_dir, path) = disk("dup-two", &record);
+        let with = fido2_added(&record, &STATE, &new, &path).unwrap();
+        let read = Record::read(&path).unwrap().unwrap();
+        assert_eq!(read.fido2, with.fido2);
+        assert_eq!(read.fido2.len(), 2);
+        for (line, (_, _, secret)) in read.fido2.iter().zip(&new) {
+            assert_eq!(line.open(&secret[..]).map(|key| key.to_vec()), Some(STATE.to_vec()));
+        }
+        // A third is refused: two are held already.
+        let third = fido2_ready(&read, false).unwrap_err();
+        assert!(third.contains("already holds"), "{third}");
+        // And what was enrolled is in no line in the clear.
+        let text = read.text();
+        assert!(!text.contains(&hex(&new[0].2[..])) && !text.contains(&hex(&STATE)));
+    }
+
+    #[test]
+    fn key_dup_keys_plugged_one_at_a_time_are_each_asked_once() {
+        let mut slot = vec![key_n(2), key_n(1)];
+        let mut found: Finder = Box::new(move |_| {
+            slot.pop()
+                .map(|key| vec![("hidrawN".to_string(), Box::new(key) as SecurityKey)])
+                .unwrap_or_default()
+        });
+        let new = enrol_keys(&mut found, &stop(), Duration::from_secs(5), &|_| ()).unwrap();
+        assert_eq!(new.len(), 2);
+    }
+
+    #[test]
+    fn key_dup_waits_a_bounded_time_and_says_which_key_was_missing() {
+        let refused = enrol_keys(&mut plugged(vec![key_n(1)]), &stop(), WAIT, &|_| ()).unwrap_err();
+        assert!(
+            refused.contains("key 2 of 2") && refused.contains("no key"),
+            "{refused}"
+        );
+        let refused = enrol_keys(&mut plugged(Vec::new()), &stop(), WAIT, &|_| ()).unwrap_err();
+        assert!(refused.contains("key 1 of 2"), "{refused}");
+        // Stopped (whoever asked has gone): ends at once.
+        let gone = std::sync::atomic::AtomicBool::new(true);
+        let refused = enrol_keys(&mut plugged(Vec::new()), &gone, Duration::from_secs(60), &|_| ()).unwrap_err();
+        assert!(refused.contains("stopped"), "{refused}");
+    }
+
+    #[test]
+    fn key_dup_a_key_with_a_pin_is_refused_by_name_and_nothing_is_enrolled() {
+        let mut pinned = key_n(1);
+        pinned.pin = true;
+        let refused = enrol_keys(&mut plugged(vec![pinned]), &stop(), WAIT, &|_| ()).unwrap_err();
+        assert!(refused.contains("PIN"), "{refused}");
+    }
+
+    #[test]
+    fn key_dup_one_enrolment_runs_at_a_time() {
+        let _alone = super::enrolling_tests::ONE.blocking_lock();
+        let first = Enrolling::take().unwrap();
+        let second = Enrolling::take();
+        assert!(second.err().unwrap().contains("already"), "one at a time");
+        drop(first);
+        drop(Enrolling::take().unwrap());
+    }
+
+    #[test]
+    fn key_dup_that_cannot_be_read_back_leaves_the_record_as_it_was() {
+        let (with, ..) = enrolled();
+        let record = Record {
+            fido2: Vec::new(),
+            ..with.clone()
+        };
+        let (_dir, path) = disk("dup-proof", &record);
+        // Refuse only after both lines have been persisted and read back.
+        let refused = tried(&record, &with, &path, |back| {
+            assert_eq!(back.fido2.len(), 2);
+            assert_eq!(&Record::read(&path).unwrap().unwrap(), back);
+            Err("test refused the read-back".into())
+        })
+        .unwrap_err();
+        assert!(
+            refused.contains("test refused the read-back") && refused.contains("the old one stays"),
+            "{refused}"
+        );
+        assert_eq!(Record::read(&path).unwrap().unwrap(), record);
     }
 }

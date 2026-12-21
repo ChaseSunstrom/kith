@@ -1010,6 +1010,7 @@ spec: {role: canary-only, subjects: [agent]}
             "/v1/logs/Workload/default/a",
             "/v1/volumes/default/a/files",
             "/v1/lock/n2/passphrase",
+            "/v1/lock/n2/fido2",
             "/v1/backups/default/a/restore",
         ] {
             assert_eq!(

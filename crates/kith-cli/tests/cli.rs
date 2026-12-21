@@ -1480,6 +1480,24 @@ fn kith_at(socket: &Path, args: &[&str]) -> (i32, String, String) {
     (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
 }
 
+#[test]
+fn node_key_sends_the_pair_or_removes_both_on_the_named_node() {
+    let sb = Sandbox::short("node-keys");
+    let (socket, seen) = fake_kithd(&sb, |_, _, _| r#"{"note":"state key unchanged"}"#.into());
+    for (verb, count) in [("add", 2), ("remove", 0)] {
+        let (code, out, err) = kith_at(&socket.0, &["node", "key", verb, "rack/2?east"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap(),
+            format!(r#"POST /v1/lock/rack%2F2%3Feast/fido2 {{"keys":{count}}}"#)
+        );
+        assert_eq!(out.contains("state key unchanged"), count == 0);
+    }
+    let (code, _, _) = kith_at(&socket.0, &["node", "key", "replace", "node"]);
+    assert_ne!(code, 0);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 /// Check the requests from the binary so every dispatch arm keeps the name in one segment.
 #[test]
 fn node_lock_escapes_the_name_on_the_wire() {
