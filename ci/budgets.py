@@ -6,9 +6,9 @@ The plan's ceiling for kithd is 40 MB idle on a 3-node cluster; one idle node
 in agent mode sits far below that, and its budget is set near what it measures
 so that creep shows up long before the ceiling does.
 
-Time budgets are ceilings for a regression, not claims of speed. They are measured
-on the CI runner and set at twice the slowest of three of its runs on main; a path
-with no budget (None) would be printed and not fail.
+Time budgets guard against regressions. The starting point is twice the slowest
+of three CI runs on main. TIME_BUDGETS records adjustments and the provisional
+local measurement for container starts. A path without a budget only prints its time.
 
     python3 ci/budgets.py            # sizes, RSS and times, each with its budget
     python3 ci/budgets.py --times    # the times only: medians of five runs each
@@ -104,7 +104,7 @@ SIZE_BUDGETS = {"kith": int(3.20 * MB), "kith-remote": int(3.95 * MB), "kithd": 
 RSS_BUDGETS = {"kith apply": (["apply", "-f", "examples"], 4 * MB)}
 
 # Seconds, one per timed path: twice the slowest of three runs (each a median of RUNS) on main on the CI runner
-# (apply 85.3, 88.1, 78.3 ms before T-1207, whose budget is its expected CI median doubled, not
+# (apply 85.3, 88.1, 78.3 ms before T-1207, whose budget is based on local comparisons, not
 # yet retaken; status 4.7, 4.8, 4.8 ms; DNS 2.9, 3.1, 3.5 ms), rounded up.
 # A ceiling for a regression, not a claim of speed. None would mean no budget (printed only).
 # Each is scaled by the host's load, measured once before the timed runs: the 1-minute load over
@@ -115,11 +115,10 @@ RSS_BUDGETS = {"kith apply": (["apply", "-f", "examples"], 4 * MB)}
 # gate read medians of 33 ms against 10 ms and 38 ms against 7), and the fastest run waited least.
 # A regression in kith slows every run, the fastest too; CI's quiet runner judges the median.
 TIME_BUDGETS = {
-    # LOWERED 180 -> 160 ms (T-1207): the first image reference parse starts, on its own thread, at
-    # the apply, not at the start's turn (a 35 ms regex compile): 90.5 -> 83.6 ms on the dev PC at
-    # load 6.3 (`--phases` has each phase). Not three CI medians: twice the CI median expected after
-    # the change (about 81 ms), so retake three on main and tighten it (T-0269).
-    "apply to a running container": 0.160,
+    # T-1207: 160 -> 40 ms. The local median of 20 went from 62.93 to 16.32 ms
+    # and from 64.90 to 17.44 ms. Round up twice the slower result. Remeasure
+    # on three CI runs on main (T-0269). The separate performance goal is 20 ms.
+    "apply to a running container": 0.040,
     # RAISED 10 -> 20 ms (T-1096): under a 25+ load it read 16.1 and 18.0 ms and refused closes and prechecks;
     # RAISED 20 -> 25 ms (T-1221): at load 30-35 it read 36.2, 36.3 and 32.9 ms (fastest of 5) and refused
     # T-1188's gate and the T-1171 and T-1052 closes; bring it back to 10 ms once the host is quiet (T-0269).

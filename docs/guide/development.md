@@ -153,44 +153,47 @@ budget.
 
 | Time | On the CI runner: the median of five, on three runs on main | Budget |
 |---|---|---|
-| apply to a running container | 85.3, 88.1, 78.3 ms (before T-1207; not retaken since) | 160 ms |
-| a status change reaching a second kithd | 4.7, 4.8, 4.8 ms | 10 ms |
-| one DNS answer from kithd | 2.9, 3.1, 3.5 ms | 7 ms |
-| boot to ready | 2.5 to 3.7 s to `kithd` answering, in a VM (`boot` in [ci/compare.txt](../../ci/compare.txt)) | not budgeted: no VM runs in CI |
+| apply to a running container | 85.3, 88.1, 78.3 ms (before the changes below) | 40 ms |
+| a status change reaching a second kithd | 4.7, 4.8, 4.8 ms | 25 ms |
+| one DNS answer from kithd | 2.9, 3.1, 3.5 ms | 15 ms |
+| boot to ready | 2.5 to 3.7 s to `kithd` answering, in a VM (see `boot` in [ci/compare.txt](../../ci/compare.txt)) | no VM runs in CI |
 
-Where the apply to a running container goes: `python3 ci/budgets.py --phases` starts a kithd with
-`KITH_TIMELINE` set (off otherwise: no mark is written), applies a Workload whose image is on the
-node 20 times, and prints the median of each phase, the time since the mark before it. Each mark
-is a line `kith-timeline NAME NANOS` (CLOCK_MONOTONIC) on kithd's log. On the dev PC (16 CPUs,
-load 6.4, the median of 20):
+Run `python3 ci/budgets.py --phases` to time 20 starts with the image already on the node.
+The script enables `KITH_TIMELINE` for each daemon. Each mark writes `kith-timeline NAME NANOS`
+to the log using CLOCK_MONOTONIC. With the variable unset, kithd writes no timing marks.
 
-| Step | Time |
-|---|---|
-| the CLI and the request reaching the handler | 5.8 ms |
-| store write (a raft commit, one fsync) | 7.7 ms |
-| schedule (the controller wakes, begins the start) | 0.5 ms |
-| the unit made ready, its image reference parsed (waits for the regex compile, below) | 28.4 ms |
-| the image found on the node | 0.2 ms |
-| runtime create: the bundle and spec written and synced (two fsyncs) | 10.4 ms |
-| fork of the build helper | 0.4 ms |
-| clone3, cgroup and mounts (libcontainer's build in the forked helper; its steps cannot be marked from outside, so one phase) | 15.1 ms |
-| the parent collecting the helper, the container loaded, its cgroup set | 5.1 ms |
-| start (the init process released) | 0.6 ms |
-| its status committed (a second raft commit) | 7.8 ms |
-| `kith get` polling (every 5 ms) seeing it | 0.6 ms |
-| total | 83.6 ms (90.5 ms before T-1207, the same load) |
+On the 16-CPU development PC the median time from applying the Workload to seeing it
+running fell from **62.93 ms to 16.32 ms**. Repeating the comparison in reverse order gave
+17.44 ms for the new build and 64.90 ms for the old one. Each number covers 20 runs of the
+static release binaries. The first comparison had a one-minute load of 10.3 for both builds.
+The phase medians below are measured independently, so they need not add up to the total.
 
-The largest phase is not the runtime's: oci-spec compiles a large regex at the first image
-reference it parses, about 35 ms and 8 MB of heap, and a kithd paid it at its first start.
-`kith_runtime::warm_reference` now parses one on a thread of its own when a Workload,
-NodeWorkload or Job is applied, so the compile overlaps the store write; most of it is still
-waited for. Parsing at start-up hid all of it (150 to 64 ms at load 29) but took kithd's idle
-RSS from 5.4 to 16.2 MB, over its 9 MB budget, so it was not kept. What is left is mostly disk
-and the kernel: four fsyncs (two raft commits, and two for the spec, which stay: a config.json
-torn by a power cut gives no range to any container) and libcontainer's build. The goal is
-under 20 ms on a quiet run; it was not reached or measurable here (the quietest load was 6). The
-160 ms budget is twice the CI median expected after the change (about 81 ms, from the dev PC's
-ratio, not three CI medians): retake three on main and tighten it (T-0269).
+| Step | Before | After |
+|---|---|---|
+| CLI and request reaching the handler | 1.66 ms | 1.50 ms |
+| Store write (Raft commit and fsync) | 0.42 ms | 0.27 ms |
+| Schedule the start | 0.29 ms | 0.18 ms |
+| Prepare the unit and parse its image reference | 34.16 ms | 0.02 ms |
+| Find the image on the node | 0.22 ms | 0.06 ms |
+| Hand off to the runtime | 0.17 ms | 0.03 ms |
+| Write and sync the bundle and spec | 0.26 ms | 0.18 ms |
+| Fork the build helper | 0.33 ms | 0.12 ms |
+| Build with libcontainer (clone3, cgroup and mounts) | 12.75 ms | 9.74 ms |
+| Collect the helper | 6.13 ms | 0.11 ms |
+| Load container state and set the cgroup | 0.09 ms | 0.07 ms |
+| Return to kithd | 0.09 ms | 0.05 ms |
+| Start the init process | 0.08 ms | 0.07 ms |
+| Commit the status | 0.54 ms | 0.40 ms |
+| Observe it with `kith get` polling every 5 ms | 4.94 ms | 3.79 ms |
+
+Common image names and tags take a short path that avoids compiling a regular expression.
+Digests and other names outside that subset still use the full OCI parser. The runtime waits
+for the helper's process descriptor to become readable and then reaps it. If the kernel
+cannot provide or poll that descriptor, the runtime checks for exit every 10 ms. Both paths
+keep the same deadline, cleanup and disk syncs.
+
+The local goal is a median under 20 ms. The 40 ms regression budget rounds up twice the
+slower local median while we wait for three fresh CI measurements on main (T-0269).
 
 Release binaries are static musl builds: `ring` (C) needs `musl-tools` (Debian/Ubuntu) or
 `CC_x86_64_unknown_linux_musl` set to a `zig cc -target x86_64-linux-musl` wrapper.

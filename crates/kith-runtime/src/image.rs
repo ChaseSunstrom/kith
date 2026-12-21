@@ -157,7 +157,7 @@ pub struct Local {
 /// happens to reach the same machine (an address, an alias in DNS) stays another registry.
 /// None for what is no reference.
 pub fn repository(reference: &str) -> Option<String> {
-    let reference: Reference = reference.parse().ok()?;
+    let reference = parse_reference(reference).ok()?;
     Some(format!("{}/{}", registry(reference.registry()), reference.repository()))
 }
 
@@ -186,7 +186,7 @@ impl Local {
     /// The namespace of the cluster Image `reference` names, if it names one of this
     /// registry's (`localhost:PORT/NAMESPACE/NAME`).
     pub fn namespace(&self, reference: &str) -> Option<String> {
-        let reference: Reference = reference.parse().ok()?;
+        let reference = parse_reference(reference).ok()?;
         let (namespace, _) = reference.repository().split_once('/')?;
         self.is(reference.registry()).then(|| namespace.to_string())
     }
@@ -239,11 +239,59 @@ pub fn sha256_hex(digest: &str) -> Result<&str> {
     }
 }
 
-/// Parse one image reference on a thread of its own, once per process: oci-spec compiles the
-/// regex of a reference at the first it parses, 40 to 60 ms of the first container start
-/// (T-1207). Asked when a resource that runs containers is applied, not at start-up: a kithd
-/// that never runs one keeps the memory (kithd idle is budgeted). A refused thread is no
-/// failure: the first start then pays the compile, as before.
+/// Recognize a conservative subset of tagged references without initializing
+/// oci-spec's regex. Never reject a name here. Digests, unusual separators,
+/// non-ASCII tags and everything else go through the full parser.
+fn simple_reference(raw: &str) -> Option<Reference> {
+    fn word(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    }
+
+    let (registry, rest) = match raw.split_once('/') {
+        Some((host, path)) if host.contains(['.', ':']) || host == "localhost" => {
+            let domain = match host.split_once(':') {
+                Some((domain, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => domain,
+                Some(_) => return None,
+                None => host,
+            };
+            if !domain.split(['.', '-']).all(word) {
+                return None;
+            }
+            (if host == "index.docker.io" { "docker.io" } else { host }, path)
+        }
+        _ => ("docker.io", raw),
+    };
+    let (path, tag) = rest.split_once(':').unwrap_or((rest, "latest"));
+    if tag.is_empty()
+        || tag.len() > 128
+        || tag.starts_with(['.', '-'])
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || !path.split(['/', '.', '_', '-']).all(word)
+    {
+        return None;
+    }
+    let repository = if registry == "docker.io" && !path.contains('/') {
+        format!("library/{path}")
+    } else {
+        path.to_owned()
+    };
+    if repository.len() > 255 {
+        return None;
+    }
+    Some(Reference::with_tag(registry.to_owned(), repository, tag.to_owned()))
+}
+
+fn parse_reference(raw: &str) -> std::result::Result<Reference, oci_client::ParseError> {
+    match simple_reference(raw) {
+        Some(reference) => Ok(reference),
+        None => raw.parse(),
+    }
+}
+
+/// Optionally precompile the full parser for callers expecting uncommon references.
+/// Kithd leaves it cold until such a reference is actually used.
 pub fn warm_reference() {
     static WARM: std::sync::Once = std::sync::Once::new();
     WARM.call_once(|| {
@@ -377,8 +425,7 @@ impl ImageStore {
         }
         let mut kept = std::collections::BTreeSet::new();
         for reference in keep {
-            if let Some(hex) = reference
-                .parse()
+            if let Some(hex) = parse_reference(reference)
                 .ok()
                 .map(|reference| self.noted(&reference))
                 .transpose()?
@@ -662,7 +709,7 @@ impl ImageStore {
     /// The image last resolved here, with no pull, network or writes. A pull reports why
     /// a note in a newer format cannot be read.
     pub fn here(&self, reference: &str) -> Option<Image> {
-        self.cached(&reference.parse().ok()?).ok().flatten()
+        self.cached(&parse_reference(reference).ok()?).ok().flatten()
     }
 
     fn cached(&self, reference: &Reference) -> Result<Option<Image>> {
@@ -730,7 +777,7 @@ impl ImageStore {
         unpack: &(dyn Fn(String, String, Vec<File>) -> Unpacking + Sync),
     ) -> Result<Image> {
         let asked = reference.to_string();
-        let reference: Reference = reference.parse().ctx(format!("image reference `{reference}`"))?;
+        let reference = parse_reference(reference).ctx(format!("image reference `{reference}`"))?;
         let keys: Vec<crate::signed::Key> = signed_by
             .iter()
             .map(|key| crate::signed::key(key))
@@ -1554,6 +1601,79 @@ mod tests {
         // Written by a kithd from before a container ran as its image's user: taking it
         // for an image that names none would run it as nobody.
         assert_eq!(noted(""), None);
+    }
+
+    #[test]
+    fn common_references_skip_the_regex_and_agree_with_oci() {
+        for raw in [
+            "busybox",
+            "busybox:latest",
+            "org/widget:1.2-rc",
+            "docker.io/redis",
+            "index.docker.io/library/alpine",
+            "localhost:5000/dev/shell:v2",
+            "127.0.0.1:5000/repo:tag",
+            "ghcr.io/org/app_name:Demo_1",
+            "registry-1.docker.io/library/test",
+            "local.test/timing:1",
+        ] {
+            assert_eq!(
+                simple_reference(raw).as_ref(),
+                Some(&raw.parse::<Reference>().unwrap()),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn reference_parsing_preserves_oci_boundaries_and_errors() {
+        // The same names go through signature matching, local image ownership and a pull.
+        for host in [
+            "",
+            "user/",
+            "localhost/",
+            "docker.io/",
+            "a.b/",
+            "a:9/",
+            "a:/",
+            "a_b.c/",
+            "a..b/",
+            "a./",
+            "A/",
+            "example.io:443/",
+        ] {
+            for repo in [
+                "", "a", "a/b", "a_b", "a__b", "a--b", "a.b", "a..b", "-a", "a-", ".", "../a", "a//b", "A", "a b", "é",
+            ] {
+                for tag in [
+                    "",
+                    ":",
+                    ":1",
+                    ":-1",
+                    ":.x",
+                    ":_x",
+                    ":é",
+                    ":1.2",
+                    ":x:y",
+                    "@sha256:abc",
+                    ":1/other",
+                ] {
+                    let name = format!("{host}{repo}{tag}");
+                    assert_eq!(parse_reference(&name), name.parse::<Reference>(), "{name}");
+                }
+            }
+        }
+        for n in [64, 127, 128, 129, 247, 248, 255, 256] {
+            let s = "a".repeat(n);
+            for name in [
+                s.clone(),
+                format!("r.test/{s}"),
+                format!("repo:{s}"),
+                format!("repo@sha256:{s}"),
+            ] {
+                assert_eq!(parse_reference(&name), name.parse::<Reference>(), "{name}");
+            }
+        }
     }
 
     #[test]

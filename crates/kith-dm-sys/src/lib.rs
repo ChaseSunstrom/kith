@@ -1579,10 +1579,7 @@ pub fn user_namespace(from: u32, count: u32) -> Result<OwnedFd> {
     // The child by descriptor, taken while it lives (it waits for `go`): whoever collects
     // this process's children may collect it first, and its number may be another child's
     // by the time it is waited for here.
-    // SAFETY: pidfd_open takes a process id and flags, and gives a descriptor or -1.
-    let held = unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0) };
-    // SAFETY: a descriptor the kernel just made for this process, and nobody else's.
-    let held = (held >= 0).then(|| unsafe { OwnedFd::from_raw_fd(held as libc::c_int) });
+    let held = pidfd(child).ok();
     let mut errno = [0u8; 4];
     let users = made
         .read_exact(&mut errno)
@@ -1769,6 +1766,35 @@ fn stopped_within(pid: i32, limit: std::time::Duration) {
     }
 }
 
+/// Open a process descriptor without changing who may reap the process.
+fn pidfd(pid: i32) -> Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a process id and flags, and gives a descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: a descriptor the kernel just made for this process, and nobody else's.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+/// An exited process makes its descriptor readable. The caller still reaps it
+/// with waitpid, and checks the original deadline after an interrupted poll.
+fn exit_ready(fd: BorrowedFd<'_>, left: std::time::Duration) -> Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+    // SAFETY: one writable pollfd for a descriptor held until poll returns.
+    match unsafe { libc::poll(&mut poll, 1, ms) } {
+        -1 => Err(Error::last_os_error()),
+        0 => Ok(false),
+        _ if poll.revents & libc::POLLIN != 0 => Ok(true),
+        _ => Err(Error::other("unexpected event on a process descriptor")),
+    }
+}
+
 /// A process to kill, held by descriptor: it names that process for as long as it is held,
 /// whatever its number becomes.
 struct Victim {
@@ -1781,18 +1807,11 @@ impl Victim {
     /// the descriptor names. No descriptor (no file left, a kernel before 5.3, a sandbox) is an
     /// error, not a kill by number: a number may be another process's by then.
     fn pin(pid: i32, parent: i32) -> Result<Option<Victim>> {
-        // SAFETY: pidfd_open takes a process id and flags, and gives a descriptor or -1.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            let e = Error::last_os_error();
-            return if e.raw_os_error() == Some(libc::ESRCH) {
-                Ok(None)
-            } else {
-                Err(e)
-            };
-        }
-        // SAFETY: a descriptor the kernel just made for this process, and nobody else's.
-        let held = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+        let held = match pidfd(pid) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         Ok((parent_of(pid) == Some(parent)).then_some(Victim { held }))
     }
 
@@ -1872,6 +1891,7 @@ impl Forked {
     pub fn collect(self, deadline: std::time::Duration) -> Result<Vec<u8>> {
         use std::io::Read;
         let until = std::time::Instant::now() + deadline;
+        let mut held = pidfd(self.pid).ok();
         loop {
             // SAFETY: waitpid on this process's own child, with no status wanted.
             let said = unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), libc::WNOHANG) };
@@ -1917,8 +1937,16 @@ impl Forked {
                     ),
                 ));
             }
-            // ponytail: a poll every 10 ms; a create takes tens, so the cost is the wait's own.
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if let Some(fd) = &held {
+                match exit_ready(fd.as_fd(), left) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => held = None,
+                }
+            }
+            // Older kernels, filters denying poll or pidfd_open, or a full descriptor table.
+            std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
         }
         let mut got = Vec::new();
         // (Nonblocking: where nothing is left, or the child wrote none, it says so and stops.)
@@ -2514,6 +2542,34 @@ mod tests {
         let (n, fds) = recv_fds(socket.as_fd(), &mut buf, 0).unwrap();
         assert_eq!((&buf[..n], fds.len()), (&b"late"[..], 0));
         sender.join().unwrap();
+    }
+
+    #[test]
+    fn forked_exit_wakes_the_waiter_without_reaping_the_child() {
+        let _children = children();
+        let me = match pidfd(std::process::id() as i32) {
+            Ok(fd) => fd,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOSYS)) => return,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(!exit_ready(me.as_fd(), Duration::ZERO).unwrap());
+        let child = fork_start(|| b"finished".to_vec()).unwrap();
+        let held = pidfd(child.pid()).unwrap();
+        let ready = exit_ready(held.as_fd(), Duration::from_secs(10));
+        assert_eq!(child.collect(Duration::from_secs(10)).unwrap(), b"finished");
+        assert!(ready.unwrap());
+    }
+
+    #[test]
+    fn forked_collect_keeps_waiting_through_signals() {
+        let _children = children();
+        let child = fork_start(|| {
+            std::thread::sleep(Duration::from_millis(170));
+            b"finished".to_vec()
+        })
+        .unwrap();
+        let _pester = pester();
+        assert_eq!(child.collect(Duration::from_secs(10)).unwrap(), b"finished");
     }
 
     #[test]
