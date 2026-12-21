@@ -389,24 +389,15 @@ impl Qmp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::thread::JoinHandle;
 
     /// A directory of its own in TMPDIR, mode 0700, as a replica's is.
-    fn dir(name: &str) -> PathBuf {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "kith-qmp-{}-{}-{name}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
-        dir
+    fn dir(name: &str) -> Scratch {
+        Scratch::new(&format!("kith-qmp-{name}"))
     }
 
     const GREETING: &str = r#"{"QMP":{"version":{"qemu":{"major":9,"minor":0,"micro":0}},"capabilities":["oob"]}}"#;
@@ -414,9 +405,11 @@ mod tests {
     /// A fake QEMU on a socket in a directory of its own: greets, then `play` has the
     /// connection (given the lines it reads).
     fn fake(name: &str, play: impl FnOnce(UnixStream) + Send + 'static) -> (PathBuf, JoinHandle<()>) {
-        let path = dir(name).join("qmp.sock");
+        let root = dir(name);
+        let path = root.join("qmp.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let server = std::thread::spawn(move || {
+            let _root = root;
             let (mut stream, _) = listener.accept().unwrap();
             writeln!(stream, "{GREETING}").unwrap();
             play(stream);
@@ -647,7 +640,8 @@ mod tests {
         }
         server.join().unwrap();
 
-        let path = dir("nogreeting").join("qmp.sock");
+        let root = dir("nogreeting");
+        let path = root.join("qmp.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -732,7 +726,8 @@ mod tests {
     /// `connect` waits for QEMU to make its socket (it is made as QEMU starts), and not past its time.
     #[test]
     fn qmp_connect_waits_for_the_socket() {
-        let path = dir("late").join("qmp.sock");
+        let root = dir("late");
+        let path = root.join("qmp.sock");
         let at = path.clone();
         let server = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
@@ -746,7 +741,8 @@ mod tests {
         server.join().unwrap();
 
         let start = Instant::now();
-        let missing = dir("never").join("qmp.sock");
+        let root = dir("never");
+        let missing = root.join("qmp.sock");
         assert!(matches!(
             Qmp::connect(&missing, Duration::from_millis(200), SECOND),
             Err(Error::Timeout)
@@ -872,7 +868,7 @@ mod tests {
         }
         // (A socket's path is at most 107 bytes: a long TMPDIR cannot hold one.)
         let longest = std::env::temp_dir()
-            .join("kith-qmp-4294967295-999-real-incoming")
+            .join("kith-qmp-real-incoming-4294967295-999")
             .join(crate::vm::CONTROL);
         if longest.as_os_str().len() > 100 {
             println!("skipped: TMPDIR is too long for a socket path ({})", longest.display());

@@ -1929,7 +1929,7 @@ spec: {}
     /// applied by hand, even by the local socket, or dry-run, it is refused (T-0550).
     #[tokio::test]
     async fn package_origin_a_client_cannot_say_a_repository_sent_a_package() {
-        let dir = std::env::temp_dir().join(format!("kithd-package-origin-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-package-origin");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -1961,7 +1961,7 @@ spec: {}
 
     #[tokio::test]
     async fn a_new_dotted_service_is_refused_at_apply_and_at_plan() {
-        let dir = std::env::temp_dir().join(format!("kithd-dotted-service-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-dotted-service");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -2003,7 +2003,7 @@ spec: {}
     /// and at plan (T-1118).
     #[tokio::test]
     async fn idle_class_priority_is_kept_through_apply_and_a_bad_value_is_refused() {
-        let dir = std::env::temp_dir().join(format!("kithd-idle-class-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-idle-class");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();

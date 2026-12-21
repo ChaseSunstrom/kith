@@ -12,11 +12,25 @@ pub struct Scratch(PathBuf);
 impl Scratch {
     pub fn new(prefix: &str) -> Scratch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
+        let base = std::env::temp_dir();
+        for _ in 0..100 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("{prefix}-{}-{n}", std::process::id()));
+            if let Some(guard) = Self::create(dir) {
+                return guard;
+            }
+        }
+        panic!("no free scratch directory for {prefix}");
+    }
+
+    // Only the creator owns cleanup. Another test run can have used the same pid.
+    fn create(dir: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => Some(Scratch(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(e) => panic!("cannot create {dir:?}: {e}"),
+        }
     }
 }
 
@@ -66,6 +80,20 @@ mod tests {
         assert!(result.is_err());
         let dir = seen.lock().unwrap().take().unwrap();
         assert!(!dir.exists(), "{dir:?} was left behind");
+    }
+
+    #[test]
+    fn scratch_guard_leaves_an_existing_directory_to_its_owner() {
+        let owner = Scratch::new("kithd-scratch-existing");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(owner.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let marker = owner.join("kept");
+        std::fs::write(&marker, b"original").unwrap();
+        assert!(
+            Scratch::create(owner.to_path_buf()).is_none(),
+            "reused a taken directory"
+        );
+        assert_eq!(std::fs::read(marker).unwrap(), b"original");
     }
 
     #[test]

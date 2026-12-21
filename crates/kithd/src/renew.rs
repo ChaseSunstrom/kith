@@ -179,7 +179,7 @@ mod tests {
 
     /// A node `b` whose certificate ends `left` seconds after `now` (the test's own, so a second that
     /// ticks between the two reads cannot move it), from an hour before, in a directory.
-    fn node(ca: &Ca, now: u64, left: u64) -> (Identity, Vec<u8>, std::path::PathBuf) {
+    fn node(ca: &Ca, now: u64, left: u64) -> (Identity, Vec<u8>, crate::scratch::Scratch) {
         let (cert, key) = ca.issue("b").unwrap();
         let der = rustls::pki_types::CertificateDer::from_pem_slice(cert.as_bytes()).unwrap();
         let Some(Subject::Node(_, public, _)) = pki::subject_of(&der) else {
@@ -188,8 +188,7 @@ mod tests {
         let short = ca
             .renew_node("b", None, &public, now - 3600, Duration::from_secs(3600 + left))
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("kith-renew-{}-{left}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new(&format!("kith-renew-{left}"));
         pki::write_whole(&dir.join("node.crt"), short.as_bytes()).unwrap();
         let me = Identity {
             name: "b".into(),

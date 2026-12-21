@@ -1829,8 +1829,7 @@ mod tests {
     #[test]
     fn write_whole_makes_a_private_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("kithd-whole-mode-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kithd-whole-mode");
         let path = dir.join("node.crt");
         write_whole(&path, b"x").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);

@@ -410,10 +410,8 @@ mod tests {
         assert_eq!(mapping("vdb"), "kith-disk-vdb");
     }
 
-    fn scratch(tag: &str) -> (std::path::PathBuf, File) {
-        let dir = std::env::temp_dir().join(format!("kith-seed-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn scratch(tag: &str) -> (crate::scratch::Scratch, File) {
+        let dir = crate::scratch::Scratch::new(&format!("kith-seed-{tag}"));
         let file = File::options()
             .read(true)
             .write(true)
@@ -426,7 +424,7 @@ mod tests {
 
     #[test]
     fn the_seed_is_written_to_the_start_of_the_mapping_and_one_too_big_is_refused() {
-        let (dir, device) = scratch("copy");
+        let (_first, device) = scratch("copy");
         device.set_len(16384).unwrap();
         let mut seed = io::Cursor::new(vec![7u8; 8192]);
         copy_seed(&mut seed, &device, 16384).unwrap();
@@ -434,7 +432,7 @@ mod tests {
         device.read_exact_at(&mut back, 0).unwrap();
         assert!(back[..8192].iter().all(|&b| b == 7) && back[8192..].iter().all(|&b| b == 0));
         // One that fills the room is fine; one byte more is not, and nothing of it is written.
-        let (_, device) = scratch("copy2");
+        let (_second, device) = scratch("copy2");
         device.set_len(100).unwrap();
         assert!(copy_seed(&mut io::Cursor::new(vec![1u8; 100]), &device, 100).is_ok());
         let err = copy_seed(&mut io::Cursor::new(vec![9u8; 101]), &device, 100).unwrap_err();
@@ -442,7 +440,6 @@ mod tests {
         let mut first = [0u8; 1];
         device.read_exact_at(&mut first, 0).unwrap();
         assert_eq!(first, [1], "the refused seed was not written over it");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

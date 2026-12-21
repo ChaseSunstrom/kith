@@ -746,7 +746,8 @@ spec: {role: other-jobber, subjects: [carol]}
 
     impl World {
         pub(crate) async fn new(tag: &str) -> World {
-            let dir = crate::scratch::Scratch::new(&format!("kithd-run-on-{tag}"));
+            // Leave room for migration sockets under each node's replica directory.
+            let dir = crate::scratch::Scratch::new(&format!("run-{tag}"));
             let ca = Ca::create().unwrap();
             let mut nodes = Vec::new();
             for name in ["a", "b"] {

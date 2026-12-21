@@ -819,8 +819,7 @@ mod tests {
     /// read before that.
     #[tokio::test]
     async fn the_handlers_of_a_node_with_no_cluster_let_its_admin_in_and_nobody_else() {
-        let dir = std::env::temp_dir().join(format!("kithd-disk-verbs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kithd-disk-verbs");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();

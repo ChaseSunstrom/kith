@@ -4735,9 +4735,8 @@ mod tests {
     }
 
     /// A cluster holding `NodeKey/n` with this spec, as a node's key is kept.
-    async fn holding(tag: &str, spec: Value) -> Arc<Shared> {
-        let dir = std::env::temp_dir().join(format!("kithd-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    async fn holding(tag: &str, spec: Value) -> (crate::scratch::Scratch, Arc<Shared>) {
+        let dir = crate::scratch::Scratch::new(&format!("kithd-{tag}"));
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         shared
             .store
@@ -4746,7 +4745,7 @@ mod tests {
             .store
             .apply(node_key("n", spec, json!({})))
             .unwrap();
-        shared
+        (dir, shared)
     }
 
     fn spec_of(shared: &Arc<Shared>) -> Value {
@@ -4767,7 +4766,7 @@ mod tests {
     #[tokio::test]
     async fn no_duress_on_a_forgotten_key() {
         let forgotten = json!({ "id": "aa", "forgotten": true, "duress": "d1", "duressAll": "d2" });
-        let shared = holding("no-duress-forgotten", forgotten.clone()).await;
+        let (_dir, shared) = holding("no-duress-forgotten", forgotten.clone()).await;
         let (status, said) = locked(&shared, "no-duress").await;
         assert_eq!(status, StatusCode::OK, "{said}");
         assert_eq!(
@@ -4786,13 +4785,13 @@ mod tests {
         }
         assert_eq!(spec_of(&shared), after);
         // Wiped: no code is there to take, and it is refused as a wiped key is.
-        let wiped = holding("no-duress-wiped", json!({ "id": "aa", "wiped": true, "duress": "d1" })).await;
+        let (_dir, wiped) = holding("no-duress-wiped", json!({ "id": "aa", "wiped": true, "duress": "d1" })).await;
         let (status, said) = locked(&wiped, "no-duress").await;
         assert_eq!(status, StatusCode::CONFLICT, "{said}");
         assert!(said.contains("was wiped"), "{said}");
         assert_eq!(spec_of(&wiped)["duress"], "d1");
         // A key not forgotten takes it as it did.
-        let held = holding("no-duress-held", json!({ "id": "aa", "wrapped": "00", "duress": "d1" })).await;
+        let (_dir, held) = holding("no-duress-held", json!({ "id": "aa", "wrapped": "00", "duress": "d1" })).await;
         assert_eq!(locked(&held, "no-duress").await.0, StatusCode::OK);
         assert!(spec_of(&held).get("duress").is_none());
     }
@@ -4804,7 +4803,7 @@ mod tests {
         let (_, own, own_public) = code();
         let (_, all, all_public) = code();
         let spec = json!({ "id": "aa", "forgotten": true, "duress": own_public, "duressAll": all_public });
-        let shared = holding("revoked-duress", spec).await;
+        let (_dir, shared) = holding("revoked-duress", spec).await;
         let nonce = [5; 32];
         let typed = |pair: &ring::signature::Ed25519KeyPair| {
             let signature = pair.sign(&forget_text("aa", &nonce));

@@ -1794,7 +1794,8 @@ spec: { node: a, path: tiny, size: 1Gi }
     #[test]
     fn a_volume_root_that_is_a_mount_is_entered_and_nothing_below_it() {
         use nix::mount::{MntFlags, MsFlags, mount, umount2};
-        let state = state("mount-root");
+        let guard = crate::scratch::Scratch::new("kith-volumes-mount-root");
+        let state = guard.canonicalize().unwrap();
         let root = state.join("volumes/shop/data");
         std::fs::create_dir_all(&root).unwrap();
         if let Err(e) = mount(Some("tmpfs"), &root, Some("tmpfs"), MsFlags::empty(), None::<&str>) {
@@ -1811,7 +1812,6 @@ spec: { node: a, path: tiny, size: 1Gi }
         let entered = entered.expect("a Volume whose root is a mount is entered");
         assert!(entered.real().starts_with(&root), "{}", entered.real().display());
         assert!(below.is_err(), "a mount below the root was entered");
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A kith-system path that is a link is refused, not followed to whatever it points at.

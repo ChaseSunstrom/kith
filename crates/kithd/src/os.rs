@@ -188,6 +188,8 @@ pub struct Places {
     pub verity: PathBuf,
     pub esp: PathBuf,
     pub state: PathBuf,
+    #[cfg(test)]
+    _guard: Option<crate::scratch::Scratch>,
 }
 
 /// The state partition's files of the modules image of `slot`: the image and its verity tree
@@ -628,6 +630,8 @@ pub fn into_slot(
             verity,
             esp: esp.into(),
             state: crate::init::STATE.into(),
+            #[cfg(test)]
+            _guard: None,
         };
         let mut block = Vec::new();
         let version = install(from, running, into, &places, |header| {
@@ -787,9 +791,7 @@ mod tests {
     /// header kept, is no.
     #[test]
     fn seals_again_the_signed_header_is_kept_per_slot_and_bound_to_its_image() {
-        let dir = std::env::temp_dir().join(format!("kithd-os-signed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kithd-os-signed");
         let running = b"the kernel image that runs".to_vec();
         let all = packed(
             &[("root", b""), ("verity", b""), ("a", b""), ("b", &running)],
@@ -808,7 +810,6 @@ mod tests {
         assert!(piece_of(&block, 'b', b"another image").is_err());
         assert!(piece_of(&block, 'a', &running).is_err());
         assert_eq!((other('a'), other('b')), ('b', 'a'));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An update as os/update.sh packs it.
@@ -837,8 +838,7 @@ mod tests {
 
     /// A slot's places as files: partitions of 64 bytes, and an ESP with slot a in it.
     fn places(test: &str) -> Places {
-        let dir = std::env::temp_dir().join(format!("kith-os-{}-{test}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new(&format!("kith-os-{test}"));
         let esp = dir.join("esp");
         std::fs::create_dir_all(&esp).unwrap();
         for partition in ["root", "verity"] {
@@ -852,7 +852,17 @@ mod tests {
             verity: dir.join("verity"),
             esp,
             state,
+            _guard: Some(dir),
         }
+    }
+
+    #[test]
+    fn scratch_guard_places_leave_no_dir_behind() {
+        let places = places("guard");
+        let dir = places.esp.parent().unwrap().to_path_buf();
+        assert!(dir.is_dir());
+        drop(places);
+        assert!(!dir.exists(), "{dir:?} was left behind");
     }
 
     fn names(esp: &Path) -> Vec<String> {
@@ -1234,7 +1244,8 @@ mod tests {
         let (secret, public) = kith_packages::artifact::keygen().unwrap();
         let update = packed(&PIECES, HASH);
         let stick = stick(&update, Some(&sign(&secret, &update)));
-        let floor = places("stick-floor").root.with_file_name("floor");
+        let held = places("stick-floor");
+        let floor = held.root.with_file_name("floor");
         std::fs::write(&floor, "10.0\n").unwrap();
         let keys = [public];
         let mut from = std::io::Cursor::new(&stick);
@@ -1362,23 +1373,24 @@ mod tests {
 
     static UNMOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+    type Firmware = (crate::scratch::Scratch, PathBuf, Result<(), String>);
+
     /// A small linux-firmware tarball of this test's own (a top directory, a WHENCE with `Link:`
     /// lines, files) and a directory to extract into, and what `sh os/firmware.sh` says of `globs`
     /// (os/build.sh's built-in firmware): its exit status's success and its stderr.
     /// None when there is no tar or xz here.
-    fn firmware(name: &str, globs: &[&str]) -> Option<(PathBuf, Result<(), String>)> {
+    fn firmware(name: &str, globs: &[&str]) -> Option<Firmware> {
         firmware_with(name, globs, None)
     }
 
     /// `firmware`, with `path` (a directory of stand-in programs) first in the script's PATH.
-    fn firmware_with(name: &str, globs: &[&str], path: Option<&str>) -> Option<(PathBuf, Result<(), String>)> {
+    fn firmware_with(name: &str, globs: &[&str], path: Option<&str>) -> Option<Firmware> {
         let sh = |script: &str| std::process::Command::new("sh").args(["-c", script]).output().unwrap();
         if !(sh("command -v tar && command -v xz").status.success()) {
             eprintln!("skipped: no tar or xz here");
             return None;
         }
-        let base = std::env::temp_dir().join(format!("kithd-firmware-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::scratch::Scratch::new(&format!("kithd-firmware-{name}"));
         let top = base.join("linux-firmware-1");
         let put = |file: &str, text: &str| {
             let path = top.join(file);
@@ -1425,7 +1437,7 @@ mod tests {
         }
         let ran = cmd.output().unwrap();
         let said = String::from_utf8_lossy(&ran.stderr).to_string();
-        Some((dir, if ran.status.success() { Ok(()) } else { Err(said) }))
+        Some((base, dir, if ran.status.success() { Ok(()) } else { Err(said) }))
     }
 
     /// What a link in `dir` points at as written, none if `name` is no link.
@@ -1455,7 +1467,7 @@ mod tests {
     /// a file the glob names is taken; what no glob names is not.
     #[test]
     fn built_in_firmware_makes_the_links_a_glob_names_and_takes_their_targets() {
-        let Some((dir, said)) = firmware("links", &["a/*"]) else {
+        let Some((_base, dir, said)) = firmware("links", &["a/*"]) else {
             return;
         };
         assert_eq!(said, Ok(()));
@@ -1471,7 +1483,7 @@ mod tests {
     /// A glob that names only links (no file of linux-firmware's own) works, not a tar "not found".
     #[test]
     fn built_in_firmware_takes_a_glob_that_names_only_links() {
-        let Some((dir, said)) = firmware("only-links", &["c/*"]) else {
+        let Some((_base, dir, said)) = firmware("only-links", &["c/*"]) else {
             return;
         };
         assert_eq!(said, Ok(()));
@@ -1482,7 +1494,7 @@ mod tests {
     /// A glob that names neither a file nor a link is an error, and says which.
     #[test]
     fn built_in_firmware_dies_for_a_glob_that_matches_nothing() {
-        let Some((_, said)) = firmware("nothing", &["a/*", "zz/*"]) else {
+        let Some((_base, _, said)) = firmware("nothing", &["a/*", "zz/*"]) else {
             return;
         };
         let said = said.unwrap_err();
@@ -1492,7 +1504,7 @@ mod tests {
     /// Links that point at each other stop with an error, not a loop that never ends.
     #[test]
     fn built_in_firmware_stops_a_cycle_of_links() {
-        let Some((_, said)) = firmware("cycle", &["loop/*"]) else {
+        let Some((_base, _, said)) = firmware("cycle", &["loop/*"]) else {
             return;
         };
         assert!(said.unwrap_err().contains("cycle"));
@@ -1509,7 +1521,7 @@ mod tests {
             ("long/*", "out of"),
             ("dangling/*", "lacks"),
         ] {
-            let Some((dir, said)) = firmware("out-of-tree", &[glob]) else {
+            let Some((_base, dir, said)) = firmware("out-of-tree", &[glob]) else {
                 return;
             };
             let said = said.unwrap_err();
@@ -1532,7 +1544,7 @@ mod tests {
     /// where the lexical walk does not say, so it is refused.
     #[test]
     fn built_in_firmware_refuses_a_link_whose_directory_is_a_link() {
-        let Some((_, said)) = firmware("dirlink", &["dirlink/*"]) else {
+        let Some((_base, _, said)) = firmware("dirlink", &["dirlink/*"]) else {
             return;
         };
         assert!(said.unwrap_err().contains("directory that is a link"));
@@ -1542,7 +1554,7 @@ mod tests {
     /// says so, not an empty directory and a build without its firmware.
     #[test]
     fn built_in_firmware_dies_for_a_glob_that_names_only_directories() {
-        let Some((_, said)) = firmware("dirs", &["e/*"]) else {
+        let Some((_base, _, said)) = firmware("dirs", &["e/*"]) else {
             return;
         };
         let said = said.unwrap_err();
@@ -1552,13 +1564,12 @@ mod tests {
     /// An awk that fails is a build that stops, not one without its links.
     #[test]
     fn built_in_firmware_stops_when_awk_fails() {
-        let fake = std::env::temp_dir().join(format!("kithd-fake-awk-{}", std::process::id()));
-        std::fs::create_dir_all(&fake).unwrap();
+        let fake = crate::scratch::Scratch::new("kithd-fake-awk");
         std::fs::write(fake.join("awk"), "#!/bin/sh\nexit 2\n").unwrap();
         let mut mode = std::fs::metadata(fake.join("awk")).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
         std::fs::set_permissions(fake.join("awk"), mode).unwrap();
-        let Some((_, said)) = firmware_with("awk-fails", &["a/*"], fake.to_str()) else {
+        let Some((_base, _, said)) = firmware_with("awk-fails", &["a/*"], fake.to_str()) else {
             return;
         };
         assert!(said.is_err(), "an awk that failed was not noticed");
@@ -1568,12 +1579,12 @@ mod tests {
     /// file deeper, and `e/*/*` goes down two.
     #[test]
     fn built_in_firmware_star_does_not_cross_a_slash() {
-        let Some((dir, said)) = firmware("star", &["d/*"]) else {
+        let Some((_base, dir, said)) = firmware("star", &["d/*"]) else {
             return;
         };
         assert_eq!(said, Ok(()));
         assert_eq!(found(&dir), ["d/f"]);
-        let Some((dir, said)) = firmware("star-down", &["e/*/*", "d/*/*"]) else {
+        let Some((_base, dir, said)) = firmware("star-down", &["e/*/*", "d/*/*"]) else {
             return;
         };
         assert_eq!(said, Ok(()));

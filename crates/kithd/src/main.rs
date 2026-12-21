@@ -1864,7 +1864,7 @@ mod tests {
 
     #[test]
     fn unreachable_listen_ends_the_start_before_a_cluster_is_made_or_a_port_is_bound() {
-        let dir = std::env::temp_dir().join(format!("kith-unreachable-listen-{}", std::process::id()));
+        let dir = scratch::Scratch::new("kith-unreachable-listen");
         let state = dir.join("state");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1880,7 +1880,6 @@ mod tests {
         assert!(!state.join("pki").exists(), "no cluster was made");
         let said = args(&["0.0.0.0:0", "--advertise", "10.0.0.5:7443"]).unwrap();
         assert!(rt.block_on(membership(&said, &state)).is_ok());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1996,11 +1995,18 @@ spec: {}
         old.to_string()
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kithd-imported-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> scratch::Scratch {
+        scratch::Scratch::new(&format!("kithd-imported-{name}"))
+    }
+
+    /// The imported test's directory is the guard's: dropping it removes the directory from TMPDIR.
+    #[test]
+    fn scratch_guard_imported_dir_is_removed_with_the_test() {
+        let dir = scratch("guard");
+        let path = dir.to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists(), "{path:?} was left behind");
     }
 
     /// What the kept file holds is the store as it was, less every NodeKey and its history.
