@@ -288,9 +288,7 @@ mod tests {
     #[test]
     fn the_lan_root_is_kept_beside_the_ca_key_and_read_back_by_a_restart() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("kithd-lan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kithd-lan");
         let ca = Ca::create().unwrap().keep_in(&dir);
         let first = ca.lan_root().unwrap();
         let mode = std::fs::metadata(dir.join("lan.key")).unwrap().permissions().mode();
@@ -308,6 +306,5 @@ mod tests {
         let partial = Ca::create().unwrap().keep_in(&dir);
         assert!(partial.lan_root().is_err());
         assert!(dir.join("lan.key").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
