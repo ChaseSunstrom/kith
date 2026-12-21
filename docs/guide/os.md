@@ -202,11 +202,12 @@ of paths there (`amdgpu/*`) is those files, and in both cases the files each mod
   `iwlwifi-cc-a0-77.ucode`, the file is `intel/iwlwifi/`) are in the squashfs under dm-verity,
   block by block like the rest. The ESP stays 64 MB; the root slots grow with the root, so a
   node installed from a plain image has slots too small to be updated to this one.
-- **Sizes** (the plain image is 295,715,328 bytes, as before, and its kernel the same bytes):
-  kernel 13 MB; modules 109 MB (174 of them) and firmware 2,090 MB, both before compression; the
-  root 1,016 MB squashfs; the raw disk image 2,794 MB (1,039 MB as qcow2); the update file
-  1,051 MB. `build.sh --check` allows the `all` image 4 GB, not the plain 300 MB. The
-  installer's memory disk carries the payload and not the modules.
+- **Image sizes.** The plain image still takes 295,715,328 bytes. In a build with
+  kernel 6.18.63, the `all` kernel took 13 MiB. Before compression, the 174 modules
+  took 109 MiB and the firmware took 2,090 MiB. The squashfs root took 1,017 MiB.
+  The disk image took 2,796 MiB raw or 1,040 MiB as qcow2. The update took 1,052 MiB.
+  `build.sh --check` allows 4 GiB for the `all` image and 300 MiB for the plain image.
+  The installer's memory disk carries the payload and leaves out the modules.
 - **NVIDIA's open modules.** `nvidia`, `nvidia-modeset`, `nvidia-uvm` and `nvidia-drm` (not
   `nvidia-peermem`) are built out of tree in the same build, against this kernel, from NVIDIA's
   `open-gpu-kernel-modules` at a version pinned in `build.sh` with its sha256 (a file that is
