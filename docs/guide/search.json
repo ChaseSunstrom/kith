@@ -188,6 +188,7 @@
 {"u":"adr-second-disk.html#6-what-it-leaves-open","t":"A second disk for a node's data, under the state's key","h":"6. What it leaves open"},
 {"u":"adr-second-disk.html#review","t":"A second disk for a node's data, under the state's key","h":"Review"},
 {"u":"adr-taken-node.html","t":"A taken control node is not the cluster taken","h":""},
+{"u":"adr-taken-node.html#what-ships-today","t":"A taken control node is not the cluster taken","h":"What ships today"},
 {"u":"adr-taken-node.html#the-problem","t":"A taken control node is not the cluster taken","h":"The problem"},
 {"u":"adr-taken-node.html#what-a-taken-control-node-can-do-today","t":"A taken control node is not the cluster taken","h":"What a taken control node can do today"},
 {"u":"adr-taken-node.html#three-layers","t":"A taken control node is not the cluster taken","h":"Three layers"},

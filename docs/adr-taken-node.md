@@ -1,9 +1,35 @@
 # A taken control node is not the cluster taken
 
-Status: decided, not built (T-0737). This is a design record. No code changes with it.
-Layers 1 and 2 are the build that follows it. Layer 3 is its own task (captured as
-T-0742). Where this record names today's code, the line was read from the code when it was
-written.
+## What ships today
+
+Kith checks signed requests at the receiving node, limits the writes a node can make
+for itself and checks replicated commands on each member. The CLI can sign a request.
+The cluster defaults to `open`. For enforcement, update all members to a release with
+the same checks, confirm the store has reached format 4 and set `spec.signing: required`.
+
+**Format 4.** A bare command has no `Signed` envelope. With signing required,
+`access_sign::bare` enforces the full set of refusals from T-0825, T-0849 and T-0850.
+
+- Every `Apply`, `Delete` and `Rollback` needs a signature, for every resource kind.
+  This includes the access rules and the resources that controllers manage.
+- A bare `Import` is refused.
+- A bare `Patch` cannot name a Node’s `certificate` or `raftId`. A bare `Status`
+  or `Report` cannot change either value, including by removing it. Other status
+  updates can still travel without a signature.
+
+When a node signs its own work, each member also checks what that node may write.
+Every control node can still read the store, including Secrets. The command checks
+do not authenticate an installed snapshot or decide who joins the Raft group.
+
+**Compatibility rule.** Widening the set of commands refused at apply requires a new store format.
+Keep the old decision until every member supports the new rule and the replicated
+format mark takes effect. During a rolling update, members running different binaries
+must reach the same decision on each log entry. Otherwise replay can produce different
+stores from one log. The three changes above already share format 4.
+
+The original proposal below records the threat model, alternatives and estimates
+at the time of T-0737. The implementation notes under Slices describe how the checks
+evolved. The current limits are collected under What stays open.
 
 ## The problem
 
@@ -20,6 +46,9 @@ not its own to write, and cannot get a forged entry applied on the other nodes. 
 still reads (every Secret) and what the CA node still mints stays open, and is said so below.
 
 ## What a taken control node can do today
+
+This section describes the original threat model before signing. See What ships today
+for the checks that now limit these actions.
 
 Each door, with where it is.
 
@@ -280,23 +309,17 @@ machine, and a snapshot is the leader's word for the whole store: both stay open
 
 ## Rolling updates
 
-A cluster is updated one node at a time, so old and new kithd meet.
+Update one member at a time. Format 3 (`MarkSigned`) introduced storage for signed
+entries. Format 4 (`MarkChecked`) lets each member check them at apply. The leader
+checks the store format before proposing a signed entry.
 
-- **An older node sent a signed request** does not know the header and ignores it. It
-  takes the hop as today: "local socket" or `x-kith-for` by name. Nothing breaks, and
-  nothing is gained on that node until it is updated.
-- **A newer node sent an unsigned request** takes it as today while the cluster is `open`.
-  Under `required` it refuses it, in words that name the reason: "refused: an unsigned
-  caller passed on by node n2; this cluster requires a signed one (spec.signing:
-  required), so update kith on n2".
-- `required` cannot be set while any node reports an older kithd: the write is refused,
-  naming the nodes. So a newer node meets an unsigned hop only from a node that is taken
-  or was put back to an older kithd by hand, which is what the refusal is for.
-- Layer 3's `Signed` entry waits for FORMAT 3 on every node, as `Mark` did.
+Some early builds knew format 4 before all of its refusals shipped. Check the releases
+on **all** members before requiring signatures. A format number alone cannot tell
+those builds apart. The setting itself does not check the installed binaries.
 
 ## Slices
 
-Sizes are against the kithd budget of 13.00 MB (ci/budgets.py:44); kithd is about 11.4 MB.
+These are the original estimates. At the time kithd used about 11.4 MB of the 13.00 MB budget.
 ring is linked already (crates/kithd/Cargo.toml: `ring = "0.17"`; ECDSA in
 crates/kithd/src/acme.rs:11-12), so Ed25519, PBKDF2 and SHA-256 cost only the code that
 calls them.
@@ -355,7 +378,7 @@ has the route or that line in it, `os/build.sh` refuses `KITHD_FEATURES` outside
 kithd checks the header (crates/kithd/src/access_sign.rs: `verify` is the pure check) on
 every request a node passes on with `x-kith-for`, on `kith run`'s hop, on a write passed
 to the leader for an Identity, and at the local socket; each sender passes the header it
-was sent on unchanged. The CLI signer is the next slice. Where the code differs from the
+was sent on unchanged. The CLI signer followed in T-0744. Where the code differs from the
 text above, the safe way was taken, and each is said here:
 
 - **A signed change is passed on as it came, or refused.** A signed apply (a Release,
@@ -432,7 +455,7 @@ Slice 2 makes the entry mean something:
   - A definition or a key that changes between the write and its apply can refuse a
     write the leader took. The signer sends it again.
   - A refused entry replayed from the log is audited again.
-  - The controllers' entries (the table above) are not signed yet.
+  - Controller entries gained signatures in slices 5 and 6.
 
 ### Layer 3 as built: slice 3 (T-0825)
 
@@ -481,7 +504,7 @@ nodes too, and a replay decides alike.
   Report below: a Patch has no reason to name either), so a taken node cannot take another's
   identity; so is a bare
   `Status` or `Report` on a Node that leaves either different from what the store holds
-  (both replace the status, and `own_writes` reads a node's signing key from
+  (a Status replaces the status, a Report merges it, and `own_writes` reads the node’s signing key from
   `status.certificate`), where one that leaves them as they are is a normal status and is
   kept. No HTTP route builds a Status or Report for a Node (a worker's is checked by
   `worker::checked`, which refuses one); the guard is for a taken leader's append. Without
@@ -562,9 +585,8 @@ nodes too, and a replay decides alike.
   (`Import`), a kubectl or curl apply, a registry push and an API Blob put are refused under
   `required`; sign them as a change, or set `open` first. A worker node cannot sign, so the
   spec writes a worker makes for itself (its device, image and backup records) are refused
-  under `required` too. A rolling upgrade from slice 2 can part: a slice 2 node takes a bare
-  access write at format 4 that a slice 3 node refuses, so update every node before
-  `required`. The cordon is checked against the Node as it is (only `unschedulable` and its
+  under `required` too. See Rolling updates for the upgrade order.
+  The cordon is checked against the Node as it is (only `unschedulable` and its
   taint change), not by `writer_may`, because a Node carries no writer. The package-pusher
   check is made where the leader fetches, not again at apply.
 - **What a taken control node can still do:** a control node the admin set `spec.ingress` on
@@ -596,7 +618,6 @@ They were weighed and are not part of this:
 
 ## What stays open
 
-- **A taken node that leads,** until layer 3 is built (captured as T-0742).
 - **The CA node mints.** Whoever takes the node with the CA key
   (crates/kithd/src/pki.rs:261-266, crates/kithd/src/pki.rs:275) can issue any certificate
   (crates/kithd/src/pki.rs:125-160). With layer 3 a new node certificate still needs a Node

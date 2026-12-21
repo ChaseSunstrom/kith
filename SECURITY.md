@@ -1104,9 +1104,8 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   one whose Node is gone, was only made by hand (it never joined), or names another
   key (the name joined again); the mesh drops its key in the same moment. What that
   does not undo:
-  - Until its Node is deleted it can do everything: it can name the local socket as the
-    one who asked on what nodes pass on to each other, and the node that leads writes to
-    the store whatever a node of the cluster sends it to write, unasked.
+  - The default `open` policy trusts the caller a control node names on a forwarded
+    request. Removing a Node cannot undo writes already accepted.
   - **Under the Cluster's `spec.signing: required` a node's word for who asked stands only
     with their signature** (docs/adr-taken-node.md, layer 1). The admin's Ed25519 key is
     the Cluster's `spec.adminKey`; a caller's `x-kith-signed` header binds the cluster,
@@ -1117,21 +1116,19 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     it, and written in the audit log; the local socket unsigned is the node itself, which
     reads, and writes nothing. `spec.adminKey`, once set, and `spec.signing` change only by
     a write the admin signed; the first key is written unsigned (trust on first use), and
-    `open`, the default, takes everything as before. What it does not close: a taken
-    control node still writes into the log as itself (its own writes are held to a list
-    in layer 2), and one that leads still appends what it likes, but for what changes
-    access: under `required` at store format 4 every node refuses, at apply, a bare Role,
-    RoleBinding, Identity, KindDefinition or Cluster write and any import, so a taken leader
-    cannot grant itself rights (layer 3, slices 2 and 3, T-0783, T-0825). Still open: its
-    bare writes of any other spec, until every node also checks a node's own writes, ACME,
-    the scheduler and cron (slice 5) and a Release's, a Source's, the registry's, an
-    update's and wasm's (slice 6, T-0850). Nonces are kept in memory: a node that starts
-    again, or a new leader, takes once more a request it took in the ten minutes before, if a
-    node that saw it pass sends it again (layer 3 keeps them in the store). One Cluster that
+    `open`, the default, takes everything as before.
+    At store format 4 with signing required, each member refuses every bare `Apply`,
+    `Delete`, `Rollback` and `Import` at apply. This covers all resource kinds. A bare
+    `Patch` cannot set a Node’s `certificate` or `raftId`, and a bare `Status` or `Report`
+    cannot change or clear them. Each member checks a node’s own signed writes against
+    the operations that node may perform. The replicated store tracks signed command
+    nonces. Request checks at the receiving node have a separate in-memory nonce
+    cache that resets on restart. See docs/adr-taken-node.md for the upgrade order
+    and the limits of these checks on snapshots and membership. One Cluster that
     says `required` makes every node require a signature, and every Cluster's `adminKey`
     signs as the admin. A key whose private half no one has (mistyped), set by a signed write
-    under `required`, leaves no one able to sign as the admin; the CLI that signs (T-0744) is
-    to set only a key it holds. Signed bodies wait for each
+    under `required`, leaves no one able to sign as the admin. The CLI derives the admin’s
+    key from the passphrase. Signed bodies wait for each
     other while they are checked (128 MiB held at once, 96 MiB the most for one), so a node
     that sends large ones with bad signatures holds no more than that. Today's hops rewrite what they pass on (a
     write is passed to the leader as a store command, a restore with its time, `kith run`
