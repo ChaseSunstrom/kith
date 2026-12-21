@@ -2151,10 +2151,10 @@ mod tests {
                         Some(config) => {
                             if let Ok(conn) = rustls::ServerConnection::new(config.clone()) {
                                 let mut tls = rustls::StreamOwned::new(conn, tcp);
-                                serve_one(&mut tls, &serve_files, &serve_asked, &serve_sent);
+                                serve_one(&mut tls, &serve_files, &serve_asked, &serve_sent, &serve_stop);
                             }
                         }
-                        None => serve_one(&mut tcp, &serve_files, &serve_asked, &serve_sent),
+                        None => serve_one(&mut tcp, &serve_files, &serve_asked, &serve_sent, &serve_stop),
                     }
                 }
             });
@@ -2272,12 +2272,30 @@ mod tests {
         format!("sha256:{hex}")
     }
 
+    #[test]
+    fn registry_stops_during_a_trickle() {
+        let mut registry = Registry::start(false);
+        registry
+            .files
+            .lock()
+            .unwrap()
+            .insert("/slow".into(), (TRICKLE.into(), vec![0; 12]));
+        let mut conn = std::net::TcpStream::connect(("127.0.0.1", registry.port)).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        conn.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        conn.read_exact(&mut [0]).unwrap(); // The server has started the reply.
+        registry.stop();
+        assert!(registry.sent() < 12, "finished a response after shutdown");
+    }
+
     /// Answers one request on `conn`, then closes it.
     fn serve_one<S: Read + Write>(
         conn: &mut S,
         files: &Files,
         asked: &std::sync::atomic::AtomicUsize,
         sent: &std::sync::atomic::AtomicUsize,
+        stop: &std::sync::atomic::AtomicBool,
     ) {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
@@ -2315,6 +2333,9 @@ mod tests {
         for chunk in body.chunks(if trickle { 1 } else { 64 << 10 }) {
             if trickle {
                 std::thread::sleep(Duration::from_millis(200));
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
             }
             if conn.write_all(chunk).is_err() {
                 break;
