@@ -1013,6 +1013,7 @@ fn answers(
 #[derive(Debug, PartialEq, Eq)]
 enum RollStep {
     Wait,
+    InProgress,
     Replace,
     Start,
 }
@@ -1021,12 +1022,16 @@ enum RollStep {
 /// discarded while its old generation still serves.
 fn roll_step(surge: Option<Option<Instant>>, ready: bool, allowed: impl FnOnce(bool) -> bool) -> RollStep {
     let serving = match surge {
-        Some(Some(_)) => return RollStep::Wait, // The old generation is draining.
-        Some(None) => false,                    // Only the pending generation would stop.
+        Some(Some(_)) => return RollStep::InProgress, // The old generation is draining.
+        Some(None) => false,                          // Only the pending generation would stop.
         None => ready,
     };
     if !allowed(serving) {
-        RollStep::Wait
+        if surge.is_some() {
+            RollStep::InProgress
+        } else {
+            RollStep::Wait
+        }
     } else if serving {
         RollStep::Start
     } else {
@@ -2170,10 +2175,11 @@ impl Controller {
                 };
                 let surge = self.surging.get(&at).map(|s| s.1);
                 match roll_step(surge, ready_pick, allowed) {
+                    RollStep::InProgress => Vec::new(),
                     RollStep::Wait => {
                         // (No note in a cluster: a status field only one node would say is
                         // rewritten by the others for ever.)
-                        if me.is_none() && surge.is_none() {
+                        if me.is_none() {
                             let note = notes.entry(owner.into()).or_default();
                             note.push(format!(
                                 "rolling update: replica {pick} is next, once the others are ready"
@@ -4157,6 +4163,18 @@ mod tests {
     }
 
     #[test]
+    fn rolling_update_does_not_report_a_draining_generation_as_waiting_to_start() {
+        let waiting = roll_step(None, true, |_| false);
+        let draining = roll_step(Some(Some(Instant::now())), true, |_| panic!("already draining"));
+        let pending = roll_step(Some(None), false, |_| false);
+        assert_ne!(
+            draining, waiting,
+            "a draining replica has already started its replacement"
+        );
+        assert_eq!(pending, draining, "neither in-flight replacement waits to start");
+    }
+
+    #[test]
     fn rolling_update_dispatch_checks_failed_and_pending_replacements() {
         use RollStep::*;
         let mut owner = rolling_owner(&json!({"nodes":{"0":"a","1":"b"},"containers":[]}));
@@ -4169,14 +4187,14 @@ mod tests {
         // a serving replica. A draining one has to finish first.
         assert_eq!(step(&owner, None, false), Replace);
         assert_eq!(step(&owner, Some(None), true), Replace);
-        assert_eq!(step(&owner, Some(Some(Instant::now())), true), Wait);
+        assert_eq!(step(&owner, Some(Some(Instant::now())), true), InProgress);
         assert_eq!(step(&owner, None, true), Wait);
         assert_eq!(roll_step(None, true, |serving| serving), Start);
 
         // The old generation may still answer here after the scheduler has moved
         // the new one away. Neither retry may go through on this node then.
         owner.status.as_mut().unwrap()["nodes"]["1"] = json!("c");
-        assert_eq!(step(&owner, Some(None), true), Wait);
+        assert_eq!(step(&owner, Some(None), true), InProgress);
         assert_eq!(step(&owner, None, false), Wait);
     }
 
