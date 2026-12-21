@@ -1620,9 +1620,8 @@ mod tests {
         let (mut store, nodes) = required(&ca, &["a", "b"]);
         let (a, b) = (&nodes[0], &nodes[1]);
         let id = pki::fingerprint(&ca.cert).unwrap();
-        let audit = std::sync::Arc::new(crate::audit::Audit::new(
-            std::env::temp_dir().join(format!("kith-own-writes-{}.log", std::process::id())),
-        ));
+        let dir = crate::scratch::Scratch::new("kith-own-writes");
+        let audit = std::sync::Arc::new(crate::audit::Audit::new(dir.join("audit.log")));
         let hook = crate::access_sign::hook(Some(id.clone()), audit);
         let claim = named(
             "VolumeClaim",

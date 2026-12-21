@@ -320,13 +320,6 @@ mod tests {
         })
     }
 
-    /// A path of this test's own, free.
-    fn scratch(name: &str) -> String {
-        let path = std::env::temp_dir().join(format!("kith-probe-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        path.to_str().unwrap().to_string()
-    }
-
     fn exec_check(argv: &[&str], timeout: u64) -> Check {
         Check {
             port: 0,
@@ -348,8 +341,9 @@ mod tests {
     /// A container is not ready until its command exits 0, and a failing one keeps it not ready.
     #[tokio::test]
     async fn exec_readiness_waits_for_the_command_to_pass() {
-        let file = scratch("ready");
-        let check = exec_check(&["test", "-f", &file], 1);
+        let dir = crate::scratch::Scratch::new("kith-probe");
+        let file = dir.join("ready");
+        let check = exec_check(&["test", "-f", file.to_str().unwrap()], 1);
         let (tx, mut health) = watch::channel(Health {
             live: true,
             ready: false,
@@ -376,8 +370,9 @@ mod tests {
     /// and one that fails before it does not.
     #[tokio::test]
     async fn exec_liveness_ends_the_container_after_a_first_pass() {
-        let file = scratch("live");
-        let check = exec_check(&["test", "-f", &file], 1);
+        let dir = crate::scratch::Scratch::new("kith-probe");
+        let file = dir.join("live");
+        let check = exec_check(&["test", "-f", file.to_str().unwrap()], 1);
         let (tx, mut health) = watch::channel(Health {
             live: true,
             ready: true,
@@ -403,14 +398,14 @@ mod tests {
     /// A command that outlasts `timeoutSeconds` counts as a failure, and its process is killed, not left.
     #[tokio::test]
     async fn exec_liveness_kills_a_command_that_outlasts_its_timeout() {
-        let (pid_file, ok_file) = (scratch("pid"), scratch("ok"));
+        let dir = crate::scratch::Scratch::new("kith-probe");
+        let (pid_file, ok_file, passed) = (dir.join("pid"), dir.join("ok"), dir.join("passed"));
         std::fs::write(&ok_file, "").unwrap();
-        // Passes while `ok_file` is there (the first pass); otherwise writes its pid and sleeps.
-        let passed = scratch("passed");
-        let script = format!(
-            "test -f {ok_file} && {{ : > {passed}; exit 0; }}; test -s {pid_file} || echo $$ > {pid_file}; exec sleep 30"
-        );
-        let check = exec_check(&["sh", "-c", &script], 1);
+        // Passes while `ok_file` is there (the first pass), otherwise writes its pid and sleeps.
+        let script = r#"test -f "$1/ok" && { : > "$1/passed"; exit 0; }
+            test -s "$1/pid" || echo $$ > "$1/pid"
+            exec sleep 30"#;
+        let check = exec_check(&["sh", "-c", script, "probe", dir.to_str().unwrap()], 1);
         let (tx, mut health) = watch::channel(Health {
             live: true,
             ready: true,
@@ -422,7 +417,7 @@ mod tests {
         let story = async {
             // (Failures count once a probe has passed: wait for that, however slow the machine is.)
             within_secs(20, async {
-                while !std::path::Path::new(&passed).exists() {
+                while !passed.exists() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             })

@@ -652,7 +652,6 @@ pub(crate) mod tests {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::sync::OnceLock;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
@@ -674,36 +673,6 @@ sys.exit(subprocess.run(args[4:], stdin=s, stdout=s).returncode)
     /// itself, then waits.
     const SILENT: &str = "#!/bin/sh\necho \"$$ $2\" > \"$0.said\"\nexec sleep 300\n";
 
-    fn installed(cell: &'static OnceLock<String>, name: &str, body: &str) -> &'static str {
-        cell.get_or_init(|| {
-            let path = std::env::temp_dir().join(format!("kith-run-on-{name}-{}", std::process::id()));
-            // Not `fs::write` on `path`: while this process holds it open for writing, another
-            // test thread that forks keeps a copy of the descriptor until its exec, and running
-            // the file meanwhile fails with ETXTBSY. `cp` is the only writer, and forks nothing.
-            let mut draft = path.clone().into_os_string();
-            draft.push(".draft");
-            std::fs::write(&draft, body).unwrap();
-            let copied = std::process::Command::new("cp")
-                .arg(&draft)
-                .arg(&path)
-                .status()
-                .unwrap();
-            assert!(copied.success(), "cp of {name}: {copied}");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path.display().to_string()
-        })
-    }
-
-    fn stand_in() -> &'static str {
-        static PATH: OnceLock<String> = OnceLock::new();
-        installed(&PATH, "stand-in", STAND_IN)
-    }
-
-    fn silent() -> &'static str {
-        static PATH: OnceLock<String> = OnceLock::new();
-        installed(&PATH, "silent", SILENT)
-    }
-
     /// Two kithds in this process, `a` and `b`, each serving the node API on a loopback
     /// port with its own certificate from one CA. Both have the Identities, Roles and Nodes,
     /// as two nodes of one store do.
@@ -714,7 +683,7 @@ sys.exit(subprocess.run(args[4:], stdin=s, stdout=s).returncode)
         pub(crate) b_port: u16,
         ca: Ca,
         /// Removed with the world.
-        _dir: crate::scratch::Scratch,
+        dir: crate::scratch::Scratch,
     }
 
     const ROLES: &str = "
@@ -745,6 +714,28 @@ spec: {role: other-jobber, subjects: [carol]}
 ";
 
     impl World {
+        fn installed(&self, name: &str, body: &str) -> String {
+            let path = self.dir.join(name);
+            // Not `fs::write` on `path`: while this process holds it open for writing, another
+            // test thread that forks keeps a copy of the descriptor until its exec, and running
+            // the file meanwhile fails with ETXTBSY. `cp` is the only writer, and forks nothing.
+            let mut draft = path.clone().into_os_string();
+            draft.push(".draft");
+            std::fs::write(&draft, body).unwrap();
+            let copied = std::process::Command::new("cp")
+                .arg(&draft)
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(copied.success(), "cp of {name}: {copied}");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        }
+
+        fn stand_in(&self) -> String {
+            self.installed("stand-in", STAND_IN)
+        }
+
         pub(crate) async fn new(tag: &str) -> World {
             // Leave room for migration sockets under each node's replica directory.
             let dir = crate::scratch::Scratch::new(&format!("run-{tag}"));
@@ -779,7 +770,7 @@ spec: {role: other-jobber, subjects: [carol]}
                 a_port,
                 b_port,
                 ca,
-                _dir: dir,
+                dir,
             };
             world.node("a", "", Some(a_port));
             world.node("b", "role: display", Some(b_port));
@@ -884,7 +875,7 @@ spec: {role: other-jobber, subjects: [carol]}
         // (The app's own pid: it stays after its input ends, so only being killed ends it.)
         let line = "echo \"$1:$$:$KITH_TEST_SOCKET\"; read line; echo \"$1:$line\"; read line; exec sleep 300";
         let argv = ["sh", "-c", line, "sh", "two words; $(touch pwned)"];
-        let spec = json!({"on": on, "via": stand_in(), "argv": argv});
+        let spec = json!({"on": on, "via": world.stand_in(), "argv": argv});
         let tunnel = tunnel(&alice, world.a_port, "/v1/run", spec).await.unwrap();
         let mut tunnel = BufReader::new(tunnel);
         let mut first = String::new();
@@ -936,7 +927,7 @@ spec: {role: other-jobber, subjects: [carol]}
     #[tokio::test]
     async fn run_on_refuses_a_caller_who_may_not_exec_on_nodes_before_anything_starts() {
         let world = World::new("refused").await;
-        let spec = json!({"on": "b", "via": stand_in(), "argv": ["true"]});
+        let spec = json!({"on": "b", "via": world.stand_in(), "argv": ["true"]});
         let bob = world.user("bob");
         let (status, why) = tunnel(&bob, world.a_port, "/v1/run", spec.clone()).await.unwrap_err();
         assert_eq!(status, 403);
@@ -975,7 +966,8 @@ spec: {role: other-jobber, subjects: [carol]}
     #[tokio::test]
     async fn run_on_the_hop_is_for_nodes_not_for_a_client_token() {
         let world = World::new("hop").await;
-        let spec = json!({"on": "b", "via": stand_in(), "argv": ["true"], "caller": "root"});
+        let via = world.stand_in();
+        let spec = json!({"on": "b", "via": via, "argv": ["true"], "caller": "root"});
         // Alice may apply Jobs, and still cannot ask the second node herself.
         let alice = world.user("alice");
         let (status, why) = tunnel(&alice, world.b_port, "/v1/run-hop", spec.clone())
@@ -994,7 +986,7 @@ spec: {role: other-jobber, subjects: [carol]}
                 .map_or(true, |entries| entries.iter().all(|e| e["verb"] != "run"))
         );
         // And the first node does not open the hop to Identities either.
-        let spec = json!({"on": "a", "via": stand_in(), "argv": ["true"], "caller": "root"});
+        let spec = json!({"on": "a", "via": via, "argv": ["true"], "caller": "root"});
         let (status, _) = tunnel(&alice, world.a_port, "/v1/run-hop", spec).await.unwrap_err();
         assert_eq!(status, 403);
     }
@@ -1156,7 +1148,7 @@ spec: {role: other-jobber, subjects: [carol]}
     async fn run_between_nodes_sets_keepalive_on_both_ends_of_the_connection() {
         let world = World::new("keepalive").await;
         let alice = world.user("alice");
-        let spec = json!({"on": "b", "via": stand_in(), "argv": ["sh", "-c", "exec sleep 300"]});
+        let spec = json!({"on": "b", "via": world.stand_in(), "argv": ["sh", "-c", "exec sleep 300"]});
         let _tunnel = tunnel(&alice, world.a_port, "/v1/run", spec).await.unwrap();
         let mut seen = Vec::new();
         for _ in 0..100 {
@@ -1179,13 +1171,11 @@ spec: {role: other-jobber, subjects: [carol]}
             eprintln!("skipped: no delegated cgroup to make one in (run in a systemd user session or scope)");
             return;
         }
-        static PATH: OnceLock<String> = OnceLock::new();
-        let fast = installed(
-            &PATH,
+        let world = World::new("cgroup-fast").await;
+        let fast = world.installed(
             "fast",
             "#!/bin/sh\ncat /proc/self/cgroup > \"$0.cgroup\"\nexec sleep 300\n",
         );
-        let world = World::new("cgroup-fast").await;
         let alice = world.user("alice");
         let spec = json!({"on": "a", "via": fast, "argv": ["true"]});
         let tunnel = tunnel(&alice, world.a_port, "/v1/run", spec).await.unwrap();
@@ -1216,7 +1206,7 @@ spec: {role: other-jobber, subjects: [carol]}
         let world = World::new("cgroup").await;
         let alice = world.user("alice");
         let line = "setsid sh -c 'echo $$; exec sleep 300' & read line; exec sleep 300";
-        let spec = json!({"on": "a", "via": stand_in(), "argv": ["sh", "-c", line]});
+        let spec = json!({"on": "a", "via": world.stand_in(), "argv": ["sh", "-c", line]});
         let tunnel = tunnel(&alice, world.a_port, "/v1/run", spec).await.unwrap();
         let mut tunnel = BufReader::new(tunnel);
         let mut first = String::new();
@@ -1326,7 +1316,7 @@ spec: {role: other-jobber, subjects: [carol]}
         let (status, why) = answered(&world, json!({"on": "a", "argv": []})).await;
         assert_eq!((status, why.contains("names no program")), (400, true), "{why}");
         for spec in [
-            json!({"on": "a", "via": stand_in(), "argv": ["tr\u{0}ue"]}),
+            json!({"on": "a", "via": world.stand_in(), "argv": ["tr\u{0}ue"]}),
             json!({"on": "a", "via": "way\u{0}pipe", "argv": ["true"]}),
         ] {
             let (status, why) = answered(&world, spec).await;
@@ -1367,13 +1357,14 @@ spec: {role: other-jobber, subjects: [carol]}
     async fn run_ends_a_tunnel_whose_program_never_connects() {
         let world = World::new("start-timeout").await;
         let alice = world.user("alice");
-        let spec = json!({"on": "a", "via": silent(), "argv": ["true"]});
+        let silent = world.installed("silent", SILENT);
+        let spec = json!({"on": "a", "via": silent, "argv": ["true"]});
         let mut tunnel = tunnel(&alice, world.a_port, "/v1/run", spec).await.unwrap();
         let mut rest = Vec::new();
         let read = tokio::time::timeout(START + Duration::from_secs(20), tunnel.read_to_end(&mut rest));
         // (Closed, whether with a goodbye or without one.)
         let _ = read.await.expect("the tunnel stays");
-        let said = std::fs::read_to_string(format!("{}.said", silent())).unwrap();
+        let said = std::fs::read_to_string(format!("{silent}.said")).unwrap();
         let (pid, socket) = said.trim().split_once(' ').unwrap();
         assert!(gone(&format!("/proc/{pid}")).await, "the program stays");
         let dir = Path::new(socket).parent().unwrap();

@@ -6008,13 +6008,12 @@ mod encrypt_verb {
     use super::*;
 
     /// A config partition as a file of `size` bytes, at a path no other test uses.
-    fn config(name: &str, size: u64) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("kith-encrypt-{name}-{}", std::process::id()));
+    fn config(dir: &Path, name: &str, size: u64) -> PathBuf {
+        let path = dir.join(name);
         let disk = File::options()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&path)
             .unwrap();
         disk.set_len(size).unwrap();
@@ -6033,7 +6032,8 @@ mod encrypt_verb {
 
     #[test]
     fn a_node_in_the_installer_or_not_drained_or_already_marked_or_encrypted_is_refused() {
-        let path = config("refuse", 8 << 20);
+        let disks = crate::scratch::Scratch::new("kith-encrypt");
+        let path = config(&disks, "refuse", 8 << 20);
         assert_eq!(may_encrypt(&path, Ok(()), false, "a"), Ok(()));
         assert!(may_encrypt(&path, Ok(()), true, "a").unwrap_err().contains("installer"));
         let not = Err("drain a first".to_string());
@@ -6062,7 +6062,8 @@ mod encrypt_verb {
     fn the_record_says_its_recovery_key_was_seen() {
         // (It is shown to the asker in the answer: a record with `seen` false would have the
         // cluster warn that nobody was shown one, and refuse `duress --all`.)
-        let path = config("seen", 8 << 20);
+        let disks = crate::scratch::Scratch::new("kith-encrypt");
+        let path = config(&disks, "seen", 8 << 20);
         begin_encrypt(&path).unwrap();
         assert!(Record::read(&path).unwrap().expect("the lock record").seen);
     }
@@ -6070,8 +6071,9 @@ mod encrypt_verb {
     #[test]
     fn a_plain_state_under_a_record_is_told_from_one_that_is_encrypted() {
         // (An ext4 magic at byte 1080 of the device and none on what the record's key maps.)
+        let disks = crate::scratch::Scratch::new("kith-encrypt");
         let magic = |name: &str, there: bool| {
-            let path = config(name, 8 << 20);
+            let path = config(&disks, name, 8 << 20);
             if there {
                 let file = File::options().write(true).open(&path).unwrap();
                 file.write_all_at(&[0x53, 0xef], 1080).unwrap();
@@ -6145,7 +6147,8 @@ mod encrypt_verb {
 
     #[tokio::test]
     async fn the_verb_shows_the_recovery_key_in_its_answer_and_in_no_audit_line() {
-        let path = config("verb-ok", 8 << 20);
+        let disks = crate::scratch::Scratch::new("kith-encrypt");
+        let path = config(&disks, "verb-ok", 8 << 20);
         let asked = ask("enc-ok", Caller::Admin, false, (true, false, false), Some(path.clone())).await;
         assert_eq!(asked.status, StatusCode::OK, "{}", why(&asked));
         let text = asked.body["recovery"].as_str().expect("the recovery key").to_string();
@@ -6163,7 +6166,11 @@ mod encrypt_verb {
 
     #[tokio::test]
     async fn the_verb_is_refused_with_the_state_as_it_was_and_no_key_in_the_audit_log() {
-        let (plain, over) = (config("verb-plain", 8 << 20), config("verb-installing", 8 << 20));
+        let disks = crate::scratch::Scratch::new("kith-encrypt");
+        let (plain, over) = (
+            config(&disks, "verb-plain", 8 << 20),
+            config(&disks, "verb-installing", 8 << 20),
+        );
         let refused = |asked: &Asked, status, says: &str| {
             assert_eq!(asked.status, status, "{}", why(asked));
             assert!(why(asked).contains(says), "{}", why(asked));
@@ -6209,7 +6216,8 @@ mod encrypt_verb {
         let said = String::from_utf8_lossy(&bytes).to_string();
         assert!(said.contains("in no cluster") && said.contains("needs one"), "{said}");
 
-        let path = config("verb-cancel", 8 << 20);
+        let disks = crate::scratch::Scratch::new("kith-encrypt");
+        let path = config(&disks, "verb-cancel", 8 << 20);
         let marked = begin_encrypt(&path).unwrap();
         let asked = ask(
             "enc-cancel",
@@ -6228,7 +6236,8 @@ mod encrypt_verb {
 
     #[test]
     fn the_record_is_written_then_marked_and_its_recovery_key_is_the_one_shown() {
-        let path = config("begin", 8 << 20);
+        let disks = crate::scratch::Scratch::new("kith-encrypt");
+        let path = config(&disks, "begin", 8 << 20);
         let text = begin_encrypt(&path).unwrap();
         let record = Record::read(&path).unwrap().expect("the lock record");
         let disk = File::open(&path).unwrap();
@@ -6241,7 +6250,8 @@ mod encrypt_verb {
     fn a_marker_that_cannot_be_put_takes_the_record_back() {
         // (A journal begun with no marker: `in_place::mark` will not put the marker over it, so
         // the record written before the marker is taken back.)
-        let path = config("short", 8 << 20);
+        let disks = crate::scratch::Scratch::new("kith-encrypt");
+        let path = config(&disks, "short", 8 << 20);
         let disk = File::options().write(true).open(&path).unwrap();
         disk.write_all_at(&[1], (128 << 10) + ROOM as u64).unwrap();
         assert!(begin_encrypt(&path).is_err());
@@ -6250,7 +6260,8 @@ mod encrypt_verb {
 
     #[test]
     fn cancel_takes_an_unstarted_marker_and_its_record_away_and_refuses_with_none() {
-        let path = config("cancel", 8 << 20);
+        let disks = crate::scratch::Scratch::new("kith-encrypt");
+        let path = config(&disks, "cancel", 8 << 20);
         assert!(cancel_encrypt(&path).unwrap_err().contains("no encryption is marked"));
         begin_encrypt(&path).unwrap();
         cancel_encrypt(&path).unwrap();

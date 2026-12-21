@@ -364,7 +364,8 @@ mod tests {
         let store = store(GAME);
         let kinds = kinds(&store, &Grants::of(&Caller::Admin, &store));
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
-        let file = std::env::temp_dir().join(format!("kith-ui-kinds-{}.json", std::process::id()));
+        let scratch = crate::scratch::Scratch::new("kith-ui-kinds");
+        let file = scratch.join("kinds.json");
         std::fs::write(&file, serde_json::to_vec(&kinds).unwrap()).unwrap();
         let run = std::process::Command::new("node")
             .arg(dir.join("test.mjs"))
