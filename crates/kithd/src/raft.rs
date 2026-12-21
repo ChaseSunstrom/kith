@@ -168,6 +168,13 @@ impl Link {
             return Err(unreachable(&why).into());
         }
         let call = client.post(format!("https://{}/v1/raft/{what}", self.address));
+        // The live store may have advanced since the snapshot was built. Use
+        // the same conservative ceiling we just required of the other end.
+        let call = if what == "snapshot" {
+            call.header(SNAPSHOT_FORMAT, format)
+        } else {
+            call
+        };
         let reply = call.timeout(option.hard_ttl()).json(rpc).send().await;
         // (Whatever it answers, it is the voter that answers: what its kithd reads is heard.)
         if let Ok(reply) = &reply {
@@ -1329,6 +1336,39 @@ fn nodes_of(store: &kith_api::store::Store) -> BTreeMap<NodeId, BasicNode> {
     store.list(Some("Node")).filter_map(member).collect()
 }
 
+/// The sender's store format on every snapshot chunk. Until this header was
+/// added, only the sender checked compatibility, so a missing header is valid.
+const SNAPSHOT_FORMAT: &str = "x-kith-snapshot-format";
+
+pub(crate) fn check_snapshot_format(
+    headers: &axum::http::HeaderMap,
+    reads: u32,
+) -> Result<(), (StatusCode, &'static str)> {
+    let mut numbers = headers.get_all(SNAPSHOT_FORMAT).iter();
+    let Some(number) = numbers.next() else {
+        return Ok(());
+    };
+    let invalid = (StatusCode::BAD_REQUEST, "invalid snapshot format number");
+    if numbers.next().is_some() || !number.as_bytes().iter().all(u8::is_ascii_digit) {
+        return Err(invalid);
+    }
+    let format = number
+        .to_str()
+        .ok()
+        .and_then(|n| n.parse::<u32>().ok())
+        .ok_or(invalid)?;
+    if format == 0 {
+        return Err(invalid);
+    }
+    if format > reads {
+        return Err((
+            StatusCode::CONFLICT,
+            "snapshot needs a newer store format than this node accepts",
+        ));
+    }
+    Ok(())
+}
+
 /// The header a node answers Raft's calls with: the newest store format its kithd reads.
 pub(crate) const READS: &str = "x-kith-store";
 /// What a node says it reads: this build's format, but on trial (its slot not yet good, so it may
@@ -2372,14 +2412,28 @@ mod tests {
     /// A marked store is sent whole to no kithd that has not said it reads one (a kithd from
     /// before would take it and drop when each resource was made); entries still go.
     #[tokio::test]
-    async fn marked_store_is_sent_as_a_snapshot_only_to_a_kithd_that_reads_it() {
-        use crate::cluster::pinned_peer::{answering_as, at, node, shared_with};
+    async fn marked_store_is_sent_as_a_snapshot_only_to_a_kithd_that_reads_it_with_snapshot_format() {
+        use crate::cluster::pinned_peer::{at, node, shared_with};
         use kith_store::openraft::error::Infallible;
-        use std::sync::atomic::Ordering;
         let ca = pki::Ca::create().unwrap();
         let (a, b) = (node(&ca, "a"), node(&ca, "b"));
-        // (Answers `{}` and says nothing of formats, as a kithd from before does.)
-        let (home, to_b) = answering_as(&b).await;
+        // Record the format on each request, but say nothing of formats in the
+        // answer, as a kithd from before does.
+        let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let home = tcp.local_addr().unwrap().to_string();
+        let listener = crate::cluster::listen(tcp, pki::server_config(&b).unwrap()).unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let record = sent.clone();
+        let app = Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            record
+                .lock()
+                .unwrap()
+                .push(headers.get("x-kith-snapshot-format").cloned());
+            std::future::ready(Json(serde_json::json!({})))
+        });
+        tokio::spawn(async move { drop(axum::serve(listener, app.into_make_service()).await) });
         let shared = shared_with("mark-snapshot", a, &[at("b", &home, None)]).await;
         // (An id no other test's link has: what is heard is kept by id.)
         let id = 7_233_001;
@@ -2406,7 +2460,7 @@ mod tests {
                 .await;
             sent.map_err(|e| e.to_string())
         };
-        let reached = || to_b.load(Ordering::SeqCst);
+        let reached = || sent.lock().unwrap().len();
         // Never heard: no snapshot. Entries go, and with their answer it is heard to read format 1.
         assert!(send("snapshot").await.unwrap_err().contains("no snapshot is sent"));
         assert_eq!(reached(), 0);
@@ -2417,7 +2471,7 @@ mod tests {
         // Updated, it says so, and is sent one.
         HEARD.lock().unwrap().insert(id, (kith_store::FORMAT, Instant::now()));
         let _ = send("snapshot").await;
-        assert_eq!(reached(), 2);
+        assert_eq!(*sent.lock().unwrap(), [None, Some(2.into())]);
     }
 
     /// What an apply is asked, every writer is asked: a Workload a Release, a Source or a

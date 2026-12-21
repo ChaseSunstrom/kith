@@ -866,19 +866,24 @@ async fn members_only(
                 return refuse(StatusCode::FORBIDDEN, why).into_response();
             }
             // (What Raft's caller hears with every answer: the store format this kithd reads.)
-            let raft = path.starts_with("/v1/raft/");
-            let mut answer = next.run(request).await;
-            if raft {
-                // (The store is locked only on trial: off it the answer is this build's format.)
-                let store = || {
-                    let state = shared.store.lock().expect("nothing panics holding the store");
-                    kith_store::format_of(&state.store)
-                };
-                let trial = crate::os::on_trial();
-                answer
-                    .headers_mut()
-                    .insert(crate::raft::READS, crate::raft::reads(store, trial).into());
+            if !path.starts_with("/v1/raft/") {
+                return next.run(request).await;
             }
+            // Only lock the store on a trial boot, when the old slot may still
+            // need to read it. Apply the same limit before decoding each chunk.
+            let store = || {
+                let state = shared.store.lock().expect("nothing panics holding the store");
+                kith_store::format_of(&state.store)
+            };
+            let reads = crate::raft::reads(store, crate::os::on_trial());
+            let mut answer = if path == "/v1/raft/snapshot"
+                && let Err((status, why)) = crate::raft::check_snapshot_format(request.headers(), reads)
+            {
+                refuse(status, why).into_response()
+            } else {
+                next.run(request).await
+            };
+            answer.headers_mut().insert(crate::raft::READS, reads.into());
             return answer;
         }
         Some(pki::Subject::Node(name, ..)) => {
@@ -2318,6 +2323,52 @@ pub(crate) mod pinned_peer {
         let app = node_router(shared).into_make_service_with_connect_info::<Peer>();
         tokio::spawn(async move { drop(axum::serve(listener, app).await) });
         address
+    }
+
+    /// A malformed body distinguishes reaching the decoder (422) from being refused
+    /// before Raft can receive even the first snapshot chunk.
+    #[tokio::test]
+    async fn snapshot_format_checked_before_reading_a_chunk() {
+        let ca = pki::Ca::create().unwrap();
+        let (a, b) = (node(&ca, "a"), node(&ca, "b"));
+        let shared = shared_with("snapshot-format", b.clone(), &[at("a", "", None)]).await;
+        let home = serving(shared, &b).await;
+        let slot = crate::os::test_slot::hold();
+        slot.set(false, false);
+        let client = client_for(&a.ca, Some(pki::Live::new(&a).unwrap()), None).unwrap();
+        let current = kith_store::FORMAT.to_string();
+        let future = (kith_store::FORMAT + 1).to_string();
+        for (formats, expected) in [
+            (vec![future.as_str()], 409),
+            (vec!["0"], 400),
+            (vec!["not-a-number"], 400),
+            (vec!["+1"], 400),
+            (vec!["4294967296"], 400),
+            (vec!["1", &future], 400),
+            (vec![], 422),
+            (vec!["1"], 422),
+            (vec![current.as_str()], 422),
+        ] {
+            let mut request = client.post(format!("https://{home}/v1/raft/snapshot"));
+            for &format in &formats {
+                request = request.header("x-kith-snapshot-format", format);
+            }
+            let answer = request.json(&serde_json::json!({})).send().await.unwrap();
+            assert_eq!(answer.status().as_u16(), expected, "{formats:?}");
+            assert_eq!(answer.headers()[crate::raft::READS], current);
+        }
+        // This binary understands format 2, but the trial slot must leave
+        // the existing format-1 store readable if the machine rolls back.
+        slot.set(true, false);
+        let answer = client
+            .post(format!("https://{home}/v1/raft/snapshot"))
+            .header("x-kith-snapshot-format", "2")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_u16(), 409);
+        assert_eq!(answer.headers()[crate::raft::READS], "1");
     }
 
     /// A call to `address` as `who`: its status, and what it said.

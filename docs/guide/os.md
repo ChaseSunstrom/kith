@@ -394,7 +394,13 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
   to an older kithd still finds the key; a later format begins `kith-volume-key format N`.
   Going back is sure only while every file is in a format that release reads: a kithd that
   refuses a file says which, and the one that wrote it, or a newer, reads it.
-- Not numbered yet: what nodes say to each other. A node that
+- The leader checks the receiving node's advertised store format before sending a marked
+  snapshot. Each chunk carries the leader's current store format in `x-kith-snapshot-format`.
+  A node refuses a chunk above its advertised limit before reading the body. On a trial boot
+  this limit stays at the local store's format so the previous slot can still read it. During
+  a rolling update a node still accepts chunks from earlier releases that omit the header.
+  The number checks compatibility. It does not authenticate the snapshot's contents.
+- Forwarded requests have no format number. A node that
   passes a request on (`kith logs` of a replica elsewhere, `kith volume put` and `get`, `kith
   node passphrase`, a restore) now says who asked, and a node told nothing refuses it: mid-update,
   ask the node that has the thing.
