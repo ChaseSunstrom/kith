@@ -66,6 +66,34 @@ fn workload(extra: &str) -> String {
 }
 
 #[test]
+fn absent_spec_matches_empty_map_for_every_kind() {
+    for info in KINDS {
+        let name = info.kind;
+        let mut doc = json!({"apiVersion": API_VERSION, "kind": name, "metadata": {"name": "web"}});
+        let absent = (info.from_json)(doc.clone());
+        doc["spec"] = Value::Null;
+        assert_eq!((info.from_json)(doc.clone()), absent, "{name} with null spec");
+        doc["spec"] = json!({});
+        // A missing spec is read after the envelope, so a missing field in that
+        // implicit map is reported against the root with the 'spec: ' prefix.
+        let empty = (info.from_json)(doc).map_err(|msg| {
+            if msg.starts_with("missing field") {
+                format!("spec: {msg}")
+            } else {
+                msg
+            }
+        });
+        assert_eq!(absent, empty, "{name} with an omitted spec");
+
+        let yaml = format!("apiVersion: {API_VERSION}\nkind: {name}\nmetadata: {{name: web}}\n");
+        match absent {
+            Ok(resource) => assert_eq!(one(&yaml), resource, "{name}"),
+            Err(msg) => assert_eq!(err(&yaml), (1, 1, msg), "{name}"),
+        }
+    }
+}
+
+#[test]
 fn metadata_validation_precedes_spec_defaults() {
     // Workload requires a template. With no spec, report a bad envelope first.
     let doc = "apiVersion: apps/v1\nkind: Workload\nmetadata:\n  name: BAD\n  namespace: BAD\n";

@@ -287,8 +287,10 @@ fn finish<S: Spec + Serialize + DeserializeOwned>(
     // A missing `spec` is fine for kinds with no required fields.
     let spec: S = match typed.spec {
         Some(spec) => spec,
-        None => serde_json::from_value(Value::Object(Default::default()))
-            .map_err(|e| at_field(node, &[], format!("spec: {e}")))?,
+        // Read the implicit empty map with the same deserializer as an explicit
+        // spec. A second reader here generates another decoder for every kind.
+        None => kith_yaml::from_json(&Value::Object(Default::default()))
+            .map_err(|e| at_field(node, &[], format!("spec: {}", e.msg)))?,
     };
     spec.check().map_err(|msg| at_field(node, &["spec"], msg))?;
     Ok(Resource {
