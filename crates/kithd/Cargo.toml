@@ -63,6 +63,8 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 # a host with paths or headers (axum's own dependencies, already built).
 hyper = { version = "1", default-features = false, features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"] }
+# Format API response dates independently of hyper's clock cache.
+httpdate = "1"
 # (In the tree already.) ACME speaks base64url.
 base64 = "0.22"
 # Controllers and admission hooks (PLAN 4.10): an interpreter, about 0.9 MB. (wasmtime, which

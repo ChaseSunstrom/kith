@@ -1239,6 +1239,7 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             .merge(cluster::admin_router(shared.clone()))
             .merge(ui::pages())
             .layer(axum::middleware::from_fn_with_state(shared.clone(), access_sign::local));
+        let local = api::with_date(local, std::time::SystemTime::now);
         let server =
             axum::serve(listener, local).with_graceful_shutdown(async move { drop(server_stop.changed().await) });
         let server = within(server, stopping.clone());
@@ -1285,7 +1286,8 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             let serving = pki::served(&cluster.me.ca, cluster.live.clone(), Some(revoked))?;
             let listener =
                 cluster::listen_on(tcp, serving, Some(mesh_me), people64).map_err(|e| fail("listening", &e))?;
-            let app = cluster::node_router(shared.clone()).into_make_service_with_connect_info::<cluster::Peer>();
+            let app = api::with_date(cluster::node_router(shared.clone()), std::time::SystemTime::now)
+                .into_make_service_with_connect_info::<cluster::Peer>();
             let mut stop = stopping.clone();
             let served = axum::serve(listener, app).with_graceful_shutdown(async move { drop(stop.changed().await) });
             let served = within(served, stopping.clone());

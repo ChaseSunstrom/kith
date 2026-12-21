@@ -49,6 +49,37 @@ use kith_store::{Command, Done};
 use serde::Deserialize;
 use std::sync::Arc;
 
+/// Hyper refreshes its cached Date only after the clock passes its next deadline.
+/// A node can step its clock backwards at boot. Reuse a header only within the same second.
+pub fn with_date(router: Router, now: impl Fn() -> std::time::SystemTime + Clone + Send + Sync + 'static) -> Router {
+    use axum::http::{HeaderValue, header::DATE};
+    use std::cell::Cell;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    thread_local! {
+        static LAST: Cell<Option<(u64, HeaderValue)>> = const { Cell::new(None) };
+    }
+    router.layer(axum::middleware::map_response(move |mut response: Response| {
+        // httpdate accepts years 1970 through 9999, even when a node's clock is not set yet.
+        let second = now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .min(253_402_300_799);
+        let date = LAST.with(|cache| {
+            let entry = cache.take().filter(|(at, _)| *at == second).unwrap_or_else(|| {
+                let date = httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(second));
+                (second, HeaderValue::from_str(&date).expect("ASCII HTTP date"))
+            });
+            let value = entry.1.clone();
+            cache.set(Some(entry));
+            value
+        });
+        response.headers_mut().insert(DATE, date);
+        std::future::ready(response)
+    }))
+}
+
 pub fn router(shared: Arc<Shared>) -> Router {
     let router = Router::new();
     // (Test only: a build with the feature `forge`, never a release's.)
@@ -1130,6 +1161,44 @@ mod tests {
     use crate::pki::Subject;
     use rustls::pki_types::pem::PemObject;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn the_date_header_is_made_per_response() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::UNIX_EPOCH;
+
+        let seconds = Arc::new(AtomicU64::new(0));
+        let clock = seconds.clone();
+        let app = with_date(
+            Router::new().route("/", get(|| async { StatusCode::NO_CONTENT })),
+            move || UNIX_EPOCH + Duration::from_secs(clock.load(Ordering::Relaxed)),
+        );
+        let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Step backwards two hours, then advance one second. Date must follow on errors too.
+        for (path, stamp, status) in [
+            ("/", 1_700_007_200, 204),
+            ("/missing", 1_700_000_000, 404),
+            ("/", 1_700_000_001, 204),
+        ] {
+            seconds.store(stamp, Ordering::Relaxed);
+            let reply = client.get(format!("http://{address}{path}")).send().await.unwrap();
+            assert_eq!(reply.status(), status);
+            let dates = reply.headers().get_all(axum::http::header::DATE);
+            assert_eq!(dates.iter().count(), 1);
+            let date = dates.iter().next().unwrap().to_str().unwrap();
+            assert_eq!(
+                httpdate::parse_http_date(date).unwrap(),
+                UNIX_EPOCH + Duration::from_secs(stamp)
+            );
+        }
+        serving.abort();
+    }
 
     /// What a resource reaches into besides itself, which whoever writes it must be allowed too.
     fn reach(shared: &Shared, caller: &Caller, resources: &[Resource]) -> Result<(), ApiError> {
