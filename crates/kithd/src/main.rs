@@ -87,6 +87,7 @@ mod share;
 mod sources;
 mod spdy;
 mod tpm;
+mod udev;
 mod ui;
 mod update;
 mod view;

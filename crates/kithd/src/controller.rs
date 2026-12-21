@@ -100,6 +100,8 @@ struct Slot {
     notes: BTreeMap<String, String>,
     /// The device nodes its DeviceClaims give it (a changed set replaces the unit, like a changed value).
     devices: Vec<PathBuf>,
+    /// The read-only input database mounted for this generation, if any.
+    input_db: Option<Box<Path>>,
     /// The dmem regions its GPU shares are a ceiling on, and the bytes of each (`claims::Granted`).
     dmem: Vec<(String, u64)>,
     /// The seat whose directory it has at `/run/seat`, and whether to read only.
@@ -772,6 +774,8 @@ async fn stop_unit(slots: &mut BTreeMap<String, Slot>, id: &str, drop: bool) {
         stop(id, &mut slot).await;
         if slot.leaving || kept_once_gone(slot.drop) {
             slots.insert(id.to_string(), slot);
+        } else if let Some(dir) = slot.input_db {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -1863,6 +1867,7 @@ impl Controller {
                             exit: template.exit.clone().filter(|_| template.pod == Some(true)),
                             notes: template.annotations.clone(),
                             devices: devices.clone(),
+                            input_db: None,
                             dmem: dmem.clone(),
                             seat: seat.clone(),
                             volumes: mounts_of(unit, &volumes, replica),
@@ -3624,6 +3629,40 @@ async fn start_or_delete<T: Send + 'static, E: Send + 'static>(
     .expect("the root part panicked starting a unit")
 }
 
+/// Only the event devices this container was given. Rolling generations may overlap.
+fn mount_input(state: &Path, sys: &Path, id: &str, slot: &mut Slot, unit: &mut Unit) -> Result<(), String> {
+    if slot.devices.is_empty()
+        || !matches!(slot.run, Run::Container(_))
+        || unit
+            .mounts
+            .iter()
+            .any(|m| Path::new(&m.container).starts_with("/run/udev"))
+    {
+        return Ok(());
+    }
+    let files = crate::udev::files(sys, &slot.devices).map_err(|e| format!("input capabilities: {e}"))?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let (pod, container) = id.rsplit_once('_').ok_or("missing input container name")?;
+    let replica = crate::files::of(state, &pod_of(&slot.owner, slot.replica)).map_err(|e| e.to_string())?;
+    let host = replica
+        .join("files")
+        .join(container)
+        .join(if pod.ends_with('b') { "udev-b" } else { "udev" });
+    crate::files::write(&host, &files, 0o444).map_err(|e| format!("input database: {e}"))?;
+    slot.input_db = Some(host.clone().into_boxed_path());
+    unit.mounts.push(kith_runtime::Mount {
+        host,
+        container: "/run/udev".into(),
+        read_only: true,
+        give: false,
+        held: None,
+        part: None,
+    });
+    Ok(())
+}
+
 /// `mesh`: the cluster's mesh and this node's name, for a volume another node serves.
 async fn prepare(
     shared: &std::sync::Arc<Shared>,
@@ -3835,6 +3874,7 @@ async fn prepare(
         unit.memory_bytes = memory.as_ref().map(|q| q.value() as u64);
         unit.cpu_millis = cpu.as_ref().map(|q| (q.value() * 1000.0).round() as u64);
     }
+    mount_input(state, Path::new("/sys"), id, slot, &mut unit)?;
     let log = |ext: &str| {
         let path = logs.join(format!("{id}.{ext}"));
         File::options()
@@ -4554,6 +4594,75 @@ mod tests {
     /// at once, whatever its restart policy says; the replica beside it is not touched, and the
     /// mark is taken once.
     #[tokio::test]
+    async fn udev_mount_lists_input_nodes_and_is_removed_with_the_slot() {
+        let root = crate::scratch::Scratch::new("udev");
+        let sys = root.join("sys");
+        for (event, minor, key) in [
+            ("event3", "67", "fffffffe"),
+            ("event4", "68", "10000 0 0 0 0"),
+            ("event5", "69", "0"),
+        ] {
+            let node = sys.join("class/input").join(event);
+            let caps = node.join("device/capabilities");
+            std::fs::create_dir_all(&caps).unwrap();
+            std::fs::write(node.join("dev"), format!("13:{minor}\n")).unwrap();
+            std::fs::write(caps.join("key"), key).unwrap();
+            std::fs::write(caps.join("ev"), "7\n").unwrap();
+            std::fs::write(caps.join("rel"), "3\n").unwrap();
+        }
+        let id = "kith-w_default_desk_0_gui";
+        let mut slot = slot_of(
+            "Workload/default/desk",
+            &["/dev/input/event3", "/dev/input/event4", "/dev/dri/card0"],
+            "gui",
+        );
+        let mut unit = Unit::default();
+        mount_input(&root, &sys, id, &mut slot, &mut unit).unwrap();
+        let [mount] = &unit.mounts[..] else {
+            panic!("expected one database")
+        };
+        assert_eq!(mount.container, "/run/udev");
+        assert!(mount.read_only && !mount.give);
+        let data = mount.host.join("data");
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 2);
+        let read = |file: &str| std::fs::read_to_string(data.join(file)).unwrap();
+        assert!(read("c13:67").contains("ID_INPUT_KEYBOARD=1"));
+        assert!(read("c13:68").contains("ID_INPUT_MOUSE=1"));
+        assert!(!data.join("c13:69").exists());
+        let next_id = "kith-w_default_desk_0b_gui";
+        let mut next = slot_of(
+            "Workload/default/desk",
+            &["/dev/input/event4", "/dev/input/event999"],
+            "gui",
+        );
+        let mut beside = Unit::default();
+        mount_input(&root, &sys, next_id, &mut next, &mut beside).unwrap();
+        let new = &beside.mounts[0].host;
+        assert!(!new.join("data/c13:67").exists());
+        assert!(data.join("c13:67").exists());
+        let mut slots = BTreeMap::from([(id.to_string(), slot), (next_id.to_string(), next)]);
+        stop_unit(&mut slots, id, true).await;
+        assert!(!mount.host.exists());
+        assert!(new.join("data/c13:68").exists());
+        stop_unit(&mut slots, next_id, true).await;
+        assert!(!new.exists());
+
+        let mut unit = Unit::default();
+        let mut slot = slot_of(
+            "Workload/default/desk",
+            &["/dev/dri/card0", "/dev/input/../event3"],
+            "gui",
+        );
+        mount_input(&root, &sys, id, &mut slot, &mut unit).unwrap();
+        assert!(unit.mounts.is_empty());
+
+        slot.devices.push("/dev/input/event3".into());
+        mount_input(&root, &sys, id, &mut slot, &mut beside).unwrap();
+        assert_eq!(beside.mounts.len(), 1, "preserve an explicit database");
+        assert!(slot.input_db.is_none());
+    }
+
+    #[tokio::test]
     async fn delete_pod_stops_the_replica_and_starts_it_again_ignoring_policy() {
         let mut slots = BTreeMap::new();
         slots.insert("a".to_string(), slot_of("Workload/default/x", &[], "main"));
@@ -4583,6 +4692,7 @@ mod tests {
             exit: None,
             notes: BTreeMap::new(),
             devices: devices.iter().map(PathBuf::from).collect(),
+            input_db: None,
             dmem: Vec::new(),
             seat: None,
             volumes: Vec::new(),
