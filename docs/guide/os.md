@@ -371,11 +371,11 @@ in that state, which is not open when the stick is read. Use the cluster's updat
 ### What an update keeps: the format of the store
 
 ```sh
-cargo test -p kith-store format        # this build reads a state written in formats 1 to 4
+cargo test -p kith-store format        # this build reads a state written in formats 1 to 5
 ```
 
 A node's copy of the cluster's resources is two files in its state, `raft/log.redb` and
-`raft/snapshot.json`, each saying its format, 1, 2, 3 or 4 (a file from before the number is 1).
+`raft/snapshot.json`, each saying its format, 1 through 5 (a file from before the number is 1).
 Format 2 keeps when each resource was first made, apart from its history (which is trimmed): it
 says which of two Services naming one host was there first. A state stays in format 1 until the
 cluster's leader marks the store with one entry in the log, once every other node that keeps the
@@ -395,13 +395,20 @@ files. So:
    says `the store keeps from now on the nonces of signed entries`. It is format 2 with a book
    of the nonces of signed writes in the log, kept so that each is run once; a kithd that
    reads format 3 refuses every such write for now, and none is written yet.
+5. In format 4, every member checks signed writes before applying them.
+6. In format 5, the leader records when it proposes each signed write. Every member
+   refuses a signature that expired more than five minutes earlier or a proposal
+   more than five minutes behind the latest accepted time. Keep the nodes' clocks
+   in sync. A node running a slot still on trial holds back the upgrade. Once the
+   leader records `MarkTimed`, rolling back requires a build that reads format 5
+   or the backup from before the upgrade.
 
 What there was at the mark counts as made at the time of its oldest revision still kept: a
 Service edited more than a hundred times before may count as newer than one that names its host.
 Where that matters, keep the host with its Namespace's `hosts` before updating.
 
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
-  `format-4` are a state as each format writes it. A build that changes what is written takes the next
+  `format-5` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.
@@ -413,6 +420,9 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
   in each `refs/` note) and the lock record (its first line, `kith-lock v1`). A file with no number
   is format 1. The volume key files are format 1: the bare key, with no stamp, so that going back
   to an older kithd still finds the key; a later format begins `kith-volume-key format N`.
+  An unpacked image tree (`images/<hex>/`) still uses file format 1. Its `config.json` marker
+  records the layers and `"unpack": 2`. This number identifies the unpacker that made the tree.
+  Older markers omit it. An update keeps existing trees, including those in use by containers.
   Going back is sure only while every file is in a format that release reads: a kithd that
   refuses a file says which, and the one that wrote it, or a newer, reads it.
 - The leader checks the receiving node's advertised store format before sending a marked
@@ -575,8 +585,9 @@ update is held to the floor too when the image holds release keys; with none, a 
 newer or older, on the word of whoever is at the machine.
 
 **The order.** The node that leads picks who goes next: nodes that do not vote on the store
-first, `maxUnavailable` at a time; then the voters, one at a time, each only while every other
-voter is up, and itself last. A node whose turn it is fetches the file, writes its other slot
+first, `maxUnavailable` at a time; then the voters, one at a time across every UpdatePlan (a
+voter another plan has updating or draining is waited for), each only while every other voter
+is up, and itself last. A node whose turn it is fetches the file, writes its other slot
 and restarts. Every node says what it runs in its Node's status (`os.version`, `os.slot`); the
 plan's status says where the rollout is:
 
@@ -650,11 +661,17 @@ The node's name (empty: one made from its network card's address)?
 Its address, as 10.0.0.5/24,10.0.0.1 (empty: ask the network)?
 Join a cluster? The address of one of its nodes, as 10.0.0.7:7443 (empty: start a new cluster)
 The join token (`kith node token` there)?
-Everything on nvme0n1 (256.1 GB, Samsung SSD 970, serial S4EWNX0R123456) will be erased. Type its name again to go on:
+Keep its state encrypted, the key held by its cluster (yes, or empty: no)?
+Everything on nvme0n1 (256.1 GB, Samsung SSD 970, serial S4EWNX0R123456) will be erased, its state NOT encrypted. Type its name again to go on:
 ```
 
+The encryption answer is `yes` or `y` (in any case) for yes, and empty, `no` or `n` for no; any
+other answer is asked again, never taken as no. The last question says whether the state is
+encrypted, so the answer is seen before the disk is written.
+
 The disk it was started from is never listed. A removable disk is installed on when named, but
-`only` never means one. The disk's size is read again just before it is written, and a disk of
+`only` never means one. A disk whose sectors are not 512 bytes (a 4Kn disk, say) is refused by
+name before anything on it is erased: kith OS does not start from one. The disk's size is read again just before it is written, and a disk of
 another size, or a disk named by serial that now gives another, writes nothing; nor does a
 name not typed twice the same. It then copies kith OS to
 the disk, reads it back to check, and powers off: take the stick out and start it.
@@ -663,14 +680,16 @@ On a screen with 32 bits a pixel (the console's framebuffer), the whole install 
 look of the [installer's page](../install.html), whatever the answers' source (typed, a file on the
 stick, a URL, or the network): each question, then the steps answered as stops on a rail, done one
 by one with what was answered at each (never the join token), the disk's write as a bar that moves
-with each percent (a sealed state's step after it), and an end screen that says the machine is
+with each percent (then, on a disk that held something past the image, "Clearing the disk past kith OS." as a bar of its own, to 100; a sealed state's step after that), and an end screen that says the machine is
 powering off (take the installer out, then start it from its disk), held a few seconds before it
 does. Paper, the site's colours and font, the stop being worked at in blue. The kernel's own
 messages are kept off the picture while it is drawn (the console's log level is turned down, and put
 back when the picture is handed back), and a failure is written as text where it can be read. With
 no such screen the install is text only, as before. The answers are still typed, one line each, as
 above, and the text stays on the serial line. An encrypted install's recovery key is shown on the screen too. When the
-answers were typed, that screen holds until a key is pressed, or for five minutes, then clears; an
+answers were typed, that screen holds until a key is pressed, or for five minutes, then clears; with no screen, the
+console says "Write this key down, then press Enter." and the install waits for that line the same
+way (five minutes at most) before it powers off; an
 install that was given its answers (from a file, a URL, or the network) does not stop for it. The
 picture is cleared from the text console when the installer hands the screen back. The key is
 written to the serial line as before, and to no log or kernel ring.
@@ -758,6 +777,7 @@ installs kith OS on its disk and joins the node's cluster. The network's DHCP ne
 ```sh
 sh os/build.sh                         # also writes kith-netboot.efi
 kith node netboot --image target/os/kith-netboot.efi --mac 52:54:00:12:34:56 --mac 52:54:00:12:34:57
+kith node netboot --image target/os/kith-netboot.efi --card enp3s0 --mac 52:54:00:12:34:56   # only on that card
 kith node netboot                      # is it on, and which machines have the installer
 kith node netboot --off
 sh ci/vm.sh --test netboot             # the same, in QEMU, on a disk that is a file
@@ -769,8 +789,12 @@ that disk is lost**, and nobody is asked at the machine: name only cards of mach
 erase. `--disk only` (the default) installs on a machine's one disk and refuses a machine with
 several. Use `--disk nvme0n1` to name the disk.
 
-Netboot turns itself off after `--minutes` (30 by default, at most 60), when the node restarts,
-or with `--off`. The timer checks both elapsed time and the wall clock. Setting the clock back
+Netboot turns itself off after `--minutes` (30 by default, at most 30: a join token lasts an
+hour, and a machine served in the last minute of the window still needs the rest of that hour
+to install and join), when the node restarts, or with `--off`. `--card NAME` (the card's name, as
+`ip link` shows it) answers on that one card only: TFTP, the HTTP file and the proxy DHCP answer
+are bound to that card, so they hear on each of its addresses and on no other card. Without it, every card with an IPv4 address answers. A card the
+node does not have is refused, and a netboot that is on stays on. The timer checks both elapsed time and the wall clock. Setting the clock back
 cannot extend the elapsed time limit. The wall clock counts time spent suspended, and setting
 it forward can end netboot early.
 
@@ -1009,8 +1033,10 @@ What is and is not protected:
   stolen machine that is not locked, started on the cluster's own network, is handed its key.
 - Until another node holds the key it stays on the node's disk: a cluster's first node is not
   protected until a second has joined.
-- Whoever may apply NodeKeys can lock and wipe, have a node make a new recovery key (and is
-  shown it), and make duress codes.
+- Whoever may apply NodeKeys (the Role that allows it) can lock and wipe, have a node make a new
+  recovery key (and is shown it), and make duress codes, through the `kith node` verbs. A NodeKey
+  applied by hand (`kith apply`) is refused for everyone, the admin included: the node writes its
+  own key, and only those verbs change the rest.
 - The config partition (name, address, the spent join token) and the system are not encrypted.
 
 Not yet: a passphrase and the TPM both asked for, the cluster's key and the TPM both asked for,

@@ -733,8 +733,9 @@ pub fn check_unit(id: &str, unit: &Unit, ground: &Ground, owns: &dyn Fn(&Path) -
     {
         return Err(refusal);
     }
-    // (`nested` lets the calls of `NESTED` back through the filter.)
-    if (unit.unconfined || unit.nested || !unit.allow.is_empty())
+    // (`nested` lets the calls of `NESTED` back through the filter; a delegated cgroup makes cgroups
+    // on the node.)
+    if (unit.unconfined || unit.nested || unit.delegated_cgroup || !unit.allow.is_empty())
         && let Some(refusal) = policy.refusal("unconfined")
     {
         return Err(refusal);
@@ -1880,7 +1881,7 @@ impl<H: Hands> Direct<'_, H> {
                     .map_err(|e| e.to_string())
             }
             Request::Packages { reference } => {
-                let image = store.here(&reference).ok_or_else(|| {
+                let image = store.here(&reference).map_err(|e| e.to_string())?.ok_or_else(|| {
                     format!("{reference} is not on this node (nothing is pulled for a scan: pull it first)")
                 })?;
                 // (The rootfs is the store's own path, derived from the image's digest.)
@@ -2380,6 +2381,8 @@ mod tests {
         loopbacks: Mutex<Vec<(BTreeSet<Ipv6Addr>, BTreeSet<Ipv4Addr>)>>,
         /// The tables put on the cgroup, each time: (IPv4 program, entries).
         tables: Mutex<Vec<(bool, Vec<Entry>)>>,
+        /// How long a mesh call takes (thirty milliseconds unless a test says otherwise).
+        took: Option<std::time::Duration>,
     }
 
     const NETNS: &str = "/proc/1/fd/3";
@@ -2406,7 +2409,7 @@ mod tests {
             self.said(what);
             let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::thread::sleep(self.took.unwrap_or(std::time::Duration::from_millis(30)));
             self.inside.fetch_sub(1, Ordering::SeqCst);
             match self.failing.lock().unwrap().contains(&what) {
                 true => Err(format!("{what} failed")),
@@ -2674,6 +2677,7 @@ mod tests {
             "unconfined": true,
             "allow": ["mount"],
             "nested": true,
+            "delegated_cgroup": true,
             "as_image": true,
             "writable": true,
             "netns": "/run/netns/p",
@@ -2702,12 +2706,14 @@ mod tests {
 
     #[test]
     fn a_unit_from_before_a_field_still_reads() {
-        // Only `namespace` has been added with a default: a unit with every older field and no
-        // namespace reads, as one with none named.
+        // `namespace` and `delegated_cgroup` have defaults: a unit with every older field and neither
+        // reads, as one with none named and none delegated (what an older kithd wrote).
         let mut old = full_unit_json();
         old.as_object_mut().unwrap().remove("namespace");
+        old.as_object_mut().unwrap().remove("delegated_cgroup");
         let unit: Unit = serde_json::from_value(old).unwrap();
         assert_eq!(unit.namespace, "");
+        assert!(!unit.delegated_cgroup);
         assert_eq!(unit.command, ["/bin/app"]);
         assert_eq!(unit.project, Some(7));
     }
@@ -3219,6 +3225,23 @@ mod tests {
         };
         let why = refused(&unit, &ground(&state, "no-unconfined")).expect("nested was made");
         assert!(why.contains("no system call filter"), "{why}");
+        assert_eq!(refused(&unit, &ground(&state, "")), None);
+        assert_eq!(refused(&unit, &ground(&state, "no-root-containers")), None);
+    }
+
+    /// The root part asks `unconfined` again of a unit with a delegated cgroup, as of a nested one.
+    #[test]
+    fn check_create_cgroup_delegation() {
+        let (_, state) = book("delegated");
+        let unit = Unit {
+            no_node_root: true,
+            delegated_cgroup: true,
+            netns: Some(NETNS.into()),
+            ..plain()
+        };
+        let why = refused(&unit, &ground(&state, "no-unconfined")).expect("delegation was made");
+        assert!(why.contains("no system call filter"), "{why}");
+        assert!(why.contains("a writable cgroup subtree"), "{why}");
         assert_eq!(refused(&unit, &ground(&state, "")), None);
         assert_eq!(refused(&unit, &ground(&state, "no-root-containers")), None);
     }
@@ -4552,6 +4575,18 @@ mod tests {
         assert!(check(&ask("a\nb")).is_err());
         assert!(root.request(ask("../../etc/passwd")).is_err());
         assert_eq!(book.crossed(Kind::Packages), 3);
+        // A note of a format this kithd does not read is said so; it is not taken for an image that
+        // is not here (that would send the caller to pull, and say nothing of why).
+        let mut newer = note.clone();
+        newer["format"] = 2.into();
+        std::fs::write(
+            store.root().join("refs/docker.io%2flibrary%2fbusybox:latest"),
+            newer.to_string(),
+        )
+        .unwrap();
+        let why = root.request(ask("busybox:latest")).unwrap_err();
+        assert!(why.contains("is in format 2"), "{why}");
+        assert!(!why.contains("is not on this node"), "{why}");
         let _ = state;
     }
 
@@ -5482,9 +5517,18 @@ mod tests {
     #[test]
     fn root_part_socket_a_request_that_waited_past_its_deadline_is_refused_unread() {
         let (book, prefix) = meshed("a cluster");
-        let root = Direct::with(Fake::default(), &book);
+        // The first call runs at once, and takes longer than the wait, so the two behind it wait past
+        // it. The wait is a generous second, not the time a loaded machine may take to start the first.
+        let took = Duration::from_millis(1500);
+        let root = Direct::with(
+            Fake {
+                took: Some(took),
+                ..Fake::default()
+            },
+            &book,
+        );
         let limits = Limits {
-            wait: Duration::from_millis(10),
+            wait: Duration::from_secs(1),
             ..Limits::default()
         };
         let up = as_call(Request::MeshUp {
@@ -5498,7 +5542,7 @@ mod tests {
             }
             (1..=3).map(|_| raw_back(&end).unwrap().0).collect::<Vec<_>>()
         });
-        // (Each takes thirty milliseconds: the second and the third waited longer than ten.)
+        // (The second and the third waited behind the first's one and a half seconds: past the second.)
         for back in &backs[1..] {
             assert!(refusal(back).contains("past its deadline"), "{back}");
         }

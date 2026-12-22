@@ -176,6 +176,26 @@ fn what_is_wrong_is_said_with_its_place() {
     assert!(Package::from_files(files).unwrap_err().contains("package.yaml:3"));
 }
 
+/// Lint says what the resource a package makes cannot be (`<name>-<version>`), not only the name and the
+/// version apart: a `+` in the version, or a long name with a version, is refused at install, so lint says it.
+#[test]
+fn lint_says_what_the_resource_name_cannot_be() {
+    let mut package = example();
+    package.meta.version = "1.2.3+build5".into();
+    assert!(package.resource().is_err());
+    let lint = package.lint().join("\n");
+    assert!(lint.contains("+build5") && lint.contains("invalid name"), "{lint}");
+    // Each part is a fine name alone; joined with the version, the name is 66 long, one over the limit.
+    let mut long = example();
+    long.meta.name = "a".repeat(60);
+    long.meta.version = "1.2.3".into();
+    assert!(long.resource().is_err());
+    // (The template that renders the resource says it too, as it does for any name it makes; the
+    // package's own line is said once.)
+    let lint = long.lint().join("\n");
+    assert_eq!(lint.matches("package.yaml: invalid name").count(), 1, "{lint}");
+}
+
 #[test]
 fn values_merge_and_toyaml() {
     let mut base = json!({ "a": { "b": 1, "c": [1, 2] }, "d": 1 });
@@ -196,6 +216,22 @@ fn values_merge_and_toyaml() {
     let rendered = Package::from_files(files).unwrap().render(SHOP, &[]).unwrap();
     assert_eq!(rendered.resources[0].spec["data"], json!({ "a": "x: y", "b": "2" }));
     assert_eq!(rendered.notes, None);
+}
+
+/// A values schema kith cannot check is linted, as a KindDefinition's is refused: a tuple `items`, a
+/// `false` property, and a type name kith does not know.
+#[test]
+fn a_values_schema_kith_cannot_check_is_linted() {
+    for schema in [
+        json!({ "items": [{ "type": "string" }] }),
+        json!({ "properties": { "a": false } }),
+        json!({ "type": "int" }),
+    ] {
+        let mut package = example();
+        package.schema = Some(schema.clone());
+        let lint = package.lint().join("\n");
+        assert!(lint.contains("values.schema.json"), "{schema} lints clean: {lint}");
+    }
 }
 
 #[test]

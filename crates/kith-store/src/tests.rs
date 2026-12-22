@@ -37,6 +37,7 @@ fn any() -> crate::Check {
 /// `command`, signed by `who` until `expires`, with the nonce `nonce` (as 32 hex).
 fn signed(who: &str, expires: u64, nonce: u8, command: Command) -> Command {
     Command::Signed {
+        proposed_at: None,
         header: format!("v1; who={who}; target=*; expires={expires}; nonce={nonce:032x}; sig=AAAA"),
         method: "POST".into(),
         path: "/v1/apply".into(),
@@ -347,9 +348,11 @@ fn fixture_2_entries() -> Vec<openraft::Entry<TypeConfig>> {
     entries
 }
 
-/// A state as format 3's builds wrote it: format 2's log, then the entry that starts the
-/// signers' book, two signed writes and a blank. Its snapshot ends after the first signed
-/// write, so both files hold what format 2 has not.
+/// A state that reads as format 3: format 2's log, then the entry that starts the signers' book,
+/// two signed writes and a blank. The two signed entries were put in by this test, not by a
+/// build: no real format-3 build applied one (a T-0779 kithd refuses every Signed entry,
+/// docs/adr-taken-node.md). Its snapshot ends after the first signed write, so both files hold
+/// what format 2 has not.
 const FIXTURE_3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/format-3");
 const SNAPSHOT_3: usize = 16;
 
@@ -396,6 +399,34 @@ fn fixture_4_entries() -> Vec<openraft::Entry<TypeConfig>> {
     entries
 }
 
+const FIXTURE_5: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/format-5");
+const SNAPSHOT_5: usize = 23;
+
+fn timed(mut command: Command, time: u64) -> Command {
+    let Command::Signed { proposed_at, .. } = &mut command else {
+        unreachable!()
+    };
+    *proposed_at = Some(time);
+    command
+}
+
+fn fixture_5_entries() -> Vec<openraft::Entry<TypeConfig>> {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let mut entries = fixture_4_entries();
+    for command in [
+        Command::MarkTimed,
+        timed(signed("local socket", 1500, 4, Command::Mark), 1300),
+        timed(signed("local socket", 1550, 5, Command::Mark), 1350),
+    ] {
+        let log_id = LogId::new(CommittedLeaderId::new(4, 7), entries.len() as u64 + 1);
+        entries.push(Entry {
+            log_id,
+            payload: EntryPayload::Normal(command),
+        });
+    }
+    entries
+}
+
 /// Every command of `entries` run in turn, each as its place in the log.
 fn whole(entries: Vec<openraft::Entry<TypeConfig>>) -> Store {
     let mut whole = Store::default();
@@ -428,19 +459,19 @@ fn formats(dir: &std::path::Path) -> (u32, u32) {
 fn format_fixture_is_written() {
     use openraft::RaftSnapshotBuilder;
     use openraft::storage::{RaftLogStorage, RaftStateMachine};
-    let dir = std::path::Path::new(FIXTURE_4);
+    let dir = std::path::Path::new(FIXTURE_5);
     std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
     std::fs::create_dir(dir).expect("this format's fixture is there already, and stays as it was written");
     let mut log = Log::open(&dir.join("log.redb")).unwrap();
     let mut machine = Machine::open(dir, Arc::new(|| {}), any()).unwrap();
-    let entries = fixture_4_entries();
+    let entries = fixture_5_entries();
     log.put(entries.clone()).unwrap();
     block(async {
         log.save_vote(&fixture_vote()).await.unwrap();
         log.save_committed(entries.last().map(|entry| entry.log_id))
             .await
             .unwrap();
-        machine.apply(entries[..SNAPSHOT_4].to_vec()).await.unwrap();
+        machine.apply(entries[..SNAPSHOT_5].to_vec()).await.unwrap();
         machine.build_snapshot().await.unwrap();
         log.purge(entries[PURGED - 1].log_id).await.unwrap();
     });
@@ -504,6 +535,13 @@ fn format_4_state_is_read_whole_by_this_build() {
     assert_eq!(book[0], 1200);
     assert!(read.checking() && read.signing());
     assert_eq!(formats(&dir.0), (4, 4));
+}
+
+#[test]
+fn format_5_entry_time_survives_the_snapshot_and_log_tail() {
+    let (read, dir) = read_whole(FIXTURE_5, fixture_5_entries(), SNAPSHOT_5);
+    assert_eq!(read.entry_time(), Some(1350));
+    assert_eq!(formats(&dir.0), (5, 5));
 }
 
 /// A copy of the state in `fixture`, opened by this build: the log reads as `entries`,
@@ -748,6 +786,37 @@ fn format_of_the_log_is_4_with_mark_checked_and_stays() {
     assert_eq!(crate::format_of(&store), 4);
 }
 
+#[test]
+fn entry_time_survives_import_and_replay_and_advances_only_with_the_nonce() {
+    let at = |time, nonce| timed(signed("ann", 2000, nonce, Command::Mark), time);
+    assert_eq!(crate::came_in(&at(2000, 1)), 5);
+    let mut store = Store::default();
+    run(&mut store, Command::MarkChecked).unwrap();
+    // A timestamp alone cannot change the format of an old store.
+    run(&mut store, at(2000, 0)).unwrap();
+    assert_eq!(store.entry_time(), None);
+    run(&mut store, Command::MarkTimed).unwrap();
+    assert_eq!(crate::format_of(&store), 5);
+    assert!(run(&mut store, signed("ann", 2000, 1, Command::Mark)).is_err());
+    run(&mut store, at(2000, 1)).unwrap();
+    assert!(run(&mut store, at(2300, 1)).is_err());
+    let mut store = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+    run(
+        &mut store,
+        Command::Import {
+            store: Store::default(),
+        },
+    )
+    .unwrap();
+    run(&mut store, Command::MarkTimed).unwrap();
+    assert!(run(&mut store, at(2000, 1)).is_err());
+    run(&mut store, at(1700, 2)).unwrap();
+    let why = run(&mut store, at(1699, 3)).unwrap_err().to_string();
+    assert!(why.contains("1699") && why.contains("2000"), "{why}");
+    assert!(run(&mut store, at(u64::MAX, 3)).is_err());
+    run(&mut store, at(2000, 3)).unwrap();
+}
+
 /// Two nodes fed one log, a signed entry in it the check at apply refuses: both stores end
 /// equal, and equal to one fed the log without that entry. The check is asked of nothing
 /// before the store is in format 3: what comes before applies as it did.
@@ -851,6 +920,7 @@ fn signed_refused_changes_no_keys() {
         signed("ann", 1000, 1, import()),
         signed("ann", 1000, 2, signed("ann", 1000, 3, import())),
         Command::Signed {
+            proposed_at: None,
             header: "v1; who=ann".into(),
             method: "POST".into(),
             path: "/v1/apply".into(),
@@ -1103,9 +1173,23 @@ fn settings_are_openrafts_but_for_ours() {
     assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
 }
 
-/// Raft between replicas in one process. A node that is not in the map is down.
+/// Raft between replicas in one process. A node that is not in the map is down. A node in the
+/// set is up, but its append and snapshot calls wait until it is let go: it keeps what it has
+/// and falls behind, as a slow follower does (`lag`).
 #[derive(Clone, Default)]
-struct Net(Arc<std::sync::Mutex<std::collections::BTreeMap<u64, crate::Raft>>>);
+struct Net(
+    Arc<std::sync::Mutex<std::collections::BTreeMap<u64, crate::Raft>>>,
+    Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
+);
+
+impl Net {
+    /// Waits while `node` is held.
+    async fn let_through(&self, node: u64) {
+        while self.1.lock().unwrap().contains(&node) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
 
 struct Link(Net, u64);
 
@@ -1133,6 +1217,7 @@ impl openraft::RaftNetwork<TypeConfig> for Link {
         rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
         _: openraft::network::RPCOption,
     ) -> Rpc<openraft::raft::AppendEntriesResponse<u64>> {
+        self.0.let_through(self.1).await;
         let answer = self.raft()?.append_entries(rpc).await;
         answer.map_err(|e| openraft::error::RemoteError::new(self.1, e).into())
     }
@@ -1142,6 +1227,7 @@ impl openraft::RaftNetwork<TypeConfig> for Link {
         rpc: openraft::raft::InstallSnapshotRequest<TypeConfig>,
         _: openraft::network::RPCOption,
     ) -> Rpc<openraft::raft::InstallSnapshotResponse<u64>, openraft::error::InstallSnapshotError> {
+        self.0.let_through(self.1).await;
         let answer = self.raft()?.install_snapshot(rpc).await;
         answer.map_err(|e| openraft::error::RemoteError::new(self.1, e).into())
     }
@@ -1318,6 +1404,81 @@ fn forgotten_key_is_in_no_snapshot_or_log_entry() {
             .history("NodeKey/n1")
             .map(<[_]>::len);
         assert_eq!(history.ok(), Some(1));
+        for replica in replicas {
+            replica.raft.shutdown().await.unwrap();
+        }
+    });
+}
+
+/// A follower that is up but behind (its append and snapshot calls held) serves what it had: a
+/// delete the leader made is not in its store until the calls get through, and then it is, as
+/// on every other replica. The leader and the other follower have the delete at once.
+#[test]
+fn a_lagging_follower_serves_what_it_had_until_the_delete_reaches_it() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dirs = [Scratch::new(), Scratch::new(), Scratch::new()];
+        let net = Net::default();
+        let start = async |id: u64| {
+            let dir = &dirs[id as usize - 1].0;
+            let replica = crate::open(dir, id, net.clone(), Arc::new(|| {}), any()).await.unwrap();
+            net.0.lock().unwrap().insert(id, replica.raft.clone());
+            replica
+        };
+        let replicas = vec![start(1).await, start(2).await, start(3).await];
+        let members = (1..=3).map(|id| (id, openraft::BasicNode::default()));
+        replicas[0]
+            .raft
+            .initialize(members.collect::<std::collections::BTreeMap<_, _>>())
+            .await
+            .unwrap();
+        let key = "ConfigMap/default/a";
+        let at = write(
+            &net,
+            Command::Apply {
+                resources: vec![config("a", "1")],
+                at: 1,
+            },
+        )
+        .await;
+        for replica in &replicas {
+            caught_up(&replica.raft, at, 0).await;
+        }
+
+        // One follower lags from here on: it has the object, and no call of the leader's gets in.
+        let leader = replicas[0].raft.metrics().borrow().current_leader.unwrap();
+        let lagging = replicas.iter().find(|replica| replica.id != leader).unwrap().id;
+        net.1.lock().unwrap().insert(lagging);
+        let gone = write(&net, Command::Delete { key: key.into() }).await;
+        for replica in replicas.iter().filter(|replica| replica.id != lagging) {
+            caught_up(&replica.raft, gone, 0).await;
+            assert!(
+                replica.state.lock().unwrap().store.get(key).is_none(),
+                "{} still serves it",
+                replica.id
+            );
+        }
+        let behind = replicas.iter().find(|replica| replica.id == lagging).unwrap();
+        let applied = behind.raft.metrics().borrow().last_applied.map(|at| at.index);
+        assert!(
+            applied.is_some_and(|at| at < gone),
+            "the lagging follower applied the delete: {applied:?}"
+        );
+        assert!(
+            behind.state.lock().unwrap().store.get(key).is_some(),
+            "the lagging follower lost the object before the delete reached it"
+        );
+
+        // Let through, it applies the delete, and no replica serves the object.
+        net.1.lock().unwrap().remove(&lagging);
+        caught_up(&behind.raft, gone, 0).await;
+        assert!(
+            behind.state.lock().unwrap().store.get(key).is_none(),
+            "the delete did not reach it"
+        );
         for replica in replicas {
             replica.raft.shutdown().await.unwrap();
         }
@@ -1673,6 +1834,7 @@ fn slot(command: &Command) -> usize {
         Command::MarkSigned => 8,
         Command::Signed { .. } => 9,
         Command::MarkChecked => 10,
+        Command::MarkTimed => 11,
     }
 }
 
@@ -1684,7 +1846,7 @@ fn every_command_has_a_format() {
     // Raise this with each variant added: `samples` and `pinned` are typed by it, so a sample or
     // a pin missing after the raise is a compile error, and the set check below fails a sample
     // whose slot is not one of 0..VARIANTS.
-    const VARIANTS: usize = 11;
+    const VARIANTS: usize = 12;
     let one = || vec![("Config/default/a".to_string(), None)];
     let samples: [Command; VARIANTS] = [
         Command::Apply {
@@ -1710,6 +1872,7 @@ fn every_command_has_a_format() {
         signed("ann", 1000, 1, Command::Mark),
         Command::MarkSigned,
         Command::MarkChecked,
+        Command::MarkTimed,
     ];
     let slots: std::collections::BTreeSet<usize> = samples.iter().map(slot).collect();
     let all: std::collections::BTreeSet<usize> = (0..VARIANTS).collect();
@@ -1722,7 +1885,7 @@ fn every_command_has_a_format() {
     );
     // The format each sample came in, written out by hand in the order of `samples`: every
     // variant is held to its own number, not only the marks (a change to `came_in` alone fails).
-    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4];
+    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5];
     for (sample, format) in samples.iter().zip(pinned) {
         assert_eq!(came_in(sample), format, "{sample:?} came in at another format");
     }
@@ -1734,10 +1897,12 @@ fn every_command_has_a_format() {
     );
     // The log's own mark for each of the marks says the same format.
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
-    for mark in samples
-        .iter()
-        .filter(|c| matches!(c, Command::Mark | Command::MarkSigned | Command::MarkChecked))
-    {
+    for mark in samples.iter().filter(|c| {
+        matches!(
+            c,
+            Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed
+        )
+    }) {
         let scratch = Scratch::new();
         std::fs::write(scratch.0.join("snapshot.json"), r#"{"format":1}"#).unwrap();
         let log = Log::open(&scratch.0.join("log.redb")).unwrap();

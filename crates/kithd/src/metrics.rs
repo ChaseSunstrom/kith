@@ -755,7 +755,7 @@ fn feed(rings: &mut Rings, at: u64, before: &Collected, now: &Collected) {
 /// in the same slots), until `stopping`.
 pub async fn run(state: PathBuf, mut stopping: watch::Receiver<bool>) {
     // (Where the runtime puts units' cgroups: ask it, not a copy of its rule.)
-    let units = kith_runtime::units_cgroup_dir();
+    let units = kith_runtime::units_cgroup_dir(&state.join("runtime"));
     let once = || {
         let (state, units) = (state.clone(), units.clone());
         async move {

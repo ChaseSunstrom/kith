@@ -202,6 +202,60 @@ fn open_unless_abandoned(
     Ok(())
 }
 
+/// Whether `text` (a `/proc/self/mountinfo`) has a mount at `at` of the device `device_of` gives for
+/// the mapping `mapping`. Its fields: the device as `maj:min` (the third), the mount point (the
+/// fifth).
+fn mounts_from(text: &str, at: &Path, device_of: impl Fn(&str) -> Option<String>, mapping: &str) -> bool {
+    let Some(device) = device_of(mapping) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some((before, _)) = line.split_once(" - ") else {
+            return false;
+        };
+        let fields: Vec<&str> = before.split_ascii_whitespace().collect();
+        fields.get(2) == Some(&device.as_str()) && fields.get(4).is_some_and(|point| Path::new(point) == at)
+    })
+}
+
+/// The `maj:min` of the device-mapper device named `mapping`, from sysfs. kith mounts the device
+/// `crypt` names (`/dev/dm-N`), so the mount is told by its device number, not by a name.
+fn dm_device(mapping: &str) -> Option<String> {
+    std::fs::read_dir("/sys/block")
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("dm-"))
+        .find(|entry| std::fs::read_to_string(entry.path().join("dm/name")).is_ok_and(|name| name.trim() == mapping))
+        .and_then(|entry| std::fs::read_to_string(entry.path().join("dev")).ok())
+        .map(|dev| dev.trim().to_string())
+}
+
+/// Whether the data disk `real` is mounted at `at` from its mapping now: a kithd that started again
+/// on the same boot finds it so, and must keep it, not map it a second time.
+fn mounted_from_mapping(real: &RealDisk, at: &Path) -> bool {
+    let mapping = seed::mapping(real.name());
+    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|text| mounts_from(&text, at, dm_device, &mapping))
+}
+
+#[cfg(test)]
+mod mountinfo_tests {
+    use super::*;
+
+    /// A restart on the same boot: the data disk's mount is in mountinfo from its mapping, and a
+    /// mount of another device at the same place is not that disk. The mount's source is `/dev/dm-0`,
+    /// the path `crypt` returns; the mapping's device is 253:0, and the mount's device number is that.
+    #[test]
+    fn data_disk_boot_a_mount_of_the_mapping_is_found_in_mountinfo() {
+        let text = "36 25 253:0 / /run/kith/data rw,relatime shared:9 - ext4 /dev/dm-0 rw\n\
+                    37 25 8:1 / /mnt/other rw - ext4 /dev/sdb1 rw\n";
+        let device = |name: &str| (name == "kith-disk-sdb1").then(|| "253:0".to_string());
+        let at = Path::new("/run/kith/data");
+        assert!(mounts_from(text, at, device, "kith-disk-sdb1"));
+        assert!(!mounts_from(text, at, device, "kith-disk-sdb2"));
+        assert!(!mounts_from(text, Path::new("/mnt/other"), device, "kith-disk-sdb1"));
+    }
+}
+
 /// The disks mounted, as (kernel name, mount point): what [`close`] lets go of.
 static OPEN_NOW: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
@@ -263,13 +317,17 @@ pub fn close() {
 }
 
 /// Look at every disk this machine has besides the one it runs from, and open the known ones.
-/// Runs once, from the storage tasks after the state is open; only as init.
+/// Runs once, from the storage tasks after the state is open. The erases a cut left are finished on
+/// every start (second review: no second remove may come for them); the scan of the disks is only as init.
 pub async fn run(state: PathBuf) {
+    // (A disk verb and this scan would race for the mappings and the state's `disks/`.)
+    let _turn = super::verbs::wait().await;
+    if let Err(e) = super::finish_erasures(&state) {
+        eprintln!("kithd: finishing an erase a cut left: {e}");
+    }
     if !crate::init::is_init() {
         return;
     }
-    // (A disk verb and this scan would race for the mappings and the state's `disks/`.)
-    let _turn = super::verbs::wait().await;
     let (verity, ours, state_disk) = crate::init::whose_disks();
     let disks = offered(verity, ours.as_deref(), state_disk.as_deref());
     let mut tasks = tokio::task::JoinSet::new();
@@ -286,6 +344,12 @@ pub async fn run(state: PathBuf) {
                 None => What::Unreadable("its name is not one".into()),
                 Some(real) => judge(&state, &real, &disk.serial, |id, key, at| {
                     claim(&claimed, id)?;
+                    // Still mounted from its mapping (kithd started again on the same boot): kept, not
+                    // mapped a second time, which the kernel refuses while it is in use.
+                    if mounted_from_mapping(&real, at) {
+                        keep(real.name(), at);
+                        return Ok(());
+                    }
                     open_unless_abandoned(
                         &late,
                         || seed::open(&real, at, key),

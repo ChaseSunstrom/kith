@@ -296,12 +296,8 @@ fn rules(
         // an older follower's relayed write ends with, a no-op, and taken (this build's is an
         // empty Patch). A signed entry is the leader's to write from the request it checked:
         // never another node's own write.
-        Command::Mark | Command::MarkSigned | Command::MarkChecked => {
-            let made = match command {
-                Command::Mark => 2,
-                Command::MarkSigned => 3,
-                _ => 4,
-            };
+        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed => {
+            let made = kith_store::came_in(&command);
             match kith_store::format_of(store) >= made {
                 true => Ok(command),
                 false => Err(refused("the store's format", "only the leader changes it")),
@@ -345,6 +341,7 @@ pub fn sign(me: &crate::pki::Identity, cluster: &str, command: &Command) -> Opti
         let base64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
         let (sig, key) = (base64(sig.as_ref()), base64(pair.public_key().as_ref()));
         Some(Command::Signed {
+            proposed_at: None,
             header: format!("v1; who={who}; target=*; expires={expires}; nonce={nonce}; sig={sig}; key={key}"),
             method: "POST".into(),
             path: OWN.into(),
@@ -758,6 +755,70 @@ mod tests {
         super::edge(shared, name, command)
     }
 
+    /// A control node's own write raises a Blob's copies by the rule a worker's does: a Blob it
+    /// made (or that an Image or Backup of its Volume lists), where an Image or a Backup of a
+    /// Volume on this node asks for the copies, whichever kind made the Blob. All four pairs of
+    /// maker and asker are admitted, and a count nobody asks for is not.
+    #[test]
+    fn a_control_node_raises_a_blobs_copies_where_an_image_or_backup_asks() {
+        let source = "apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: a }\nspec: {}\n---\n\
+            apiVersion: kith.dev/v1\nkind: Volume\nmetadata: { name: there }\nspec: { node: a, path: there }\n---\n\
+            apiVersion: kith.dev/v1\nkind: Backup\nmetadata: { name: theirs }\nspec: { volume: there, every: 1d }\n---\n\
+            apiVersion: kith.dev/v1\nkind: Image\nmetadata: { name: packed }\nspec: { volume: there }\n";
+        let fresh = || {
+            let mut store = Store::default();
+            for resource in Resource::from_source(source).unwrap() {
+                store.apply(resource.unwrap()).unwrap();
+            }
+            store
+        };
+        let askers = [
+            (
+                "Image",
+                "kind: Image\nmetadata: { name: packed }\nspec: { volume: there, copies: 3 }\n",
+            ),
+            (
+                "Backup",
+                "kind: Backup\nmetadata: { name: theirs }\nspec: { volume: there, every: 1d, copies: 3 }\n",
+            ),
+        ];
+        let made_here = |name: &str, maker: &str, copies: u64| -> Resource {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "kith.dev/v1", "kind": "Blob",
+                "metadata": { "name": name, "namespace": "default",
+                    "annotations": { crate::blobs::MADE_BY: maker, crate::worker::MADE_ON: "a" } },
+                "spec": { "size": 9, "copies": copies },
+            }))
+            .unwrap()
+        };
+        let apply = |resource: Resource| Command::Apply {
+            resources: vec![resource],
+            at: 0,
+        };
+        let nothing_held = |_: &str| false;
+        for (n, maker) in [crate::blobs::IMAGE, crate::blobs::BACKUP].into_iter().enumerate() {
+            for (asker, source) in askers {
+                let mut store = fresh();
+                let name = format!("{:062x}", 0x60 + n);
+                store.apply(made_here(&name, maker, 1)).unwrap();
+                let asking = Resource::from_source(&format!("apiVersion: kith.dev/v1\n{source}"))
+                    .unwrap()
+                    .remove(0)
+                    .unwrap();
+                store.apply(asking).unwrap();
+                let admitted = super::checked(&store, None, &nothing_held, "a", apply(made_here(&name, maker, 3)));
+                assert!(
+                    admitted.is_ok(),
+                    "made by {maker}, asked for by {asker}: {:?}",
+                    admitted.as_ref().err()
+                );
+                // Four is asked for by no one.
+                let nobody = super::checked(&store, None, &nothing_held, "a", apply(made_here(&name, maker, 4)));
+                assert!(nobody.is_err(), "four copies, asked for by no one, were admitted");
+            }
+        }
+    }
+
     /// Each kind kith knows is classified once: a new kind fails here until it is.
     #[test]
     fn every_kind_is_classified() {
@@ -916,21 +977,28 @@ mod tests {
         let ca = pki::Ca::create().unwrap();
         let shared: Arc<Shared> = shared_with("own-signed", node(&ca, "sign-c"), &[]).await;
         let signed = || Command::Signed {
+            proposed_at: None,
             header: String::new(),
             method: "POST".into(),
             path: "/v1/apply".into(),
             body: String::new(),
             command: Box::new(Command::Patch { statuses: vec![] }),
         };
-        for format in 1..=4 {
+        for format in 1..=5 {
             match format {
                 2 => shared.store.lock().unwrap().store.mark(),
                 3 => shared.store.lock().unwrap().store.sign(),
                 4 => shared.store.lock().unwrap().store.check(),
+                5 => shared.store.lock().unwrap().store.record_entry_time(0),
                 _ => {}
             }
             // A mark the store has made already is an older follower's barrier: taken, a no-op.
-            for (made, command) in [(2, Command::Mark), (3, Command::MarkSigned), (4, Command::MarkChecked)] {
+            for (made, command) in [
+                (2, Command::Mark),
+                (3, Command::MarkSigned),
+                (4, Command::MarkChecked),
+                (5, Command::MarkTimed),
+            ] {
                 match checked(&shared, "sign-c", command) {
                     Ok(_) => assert!(format >= made, "format {format}: format {made}'s mark taken"),
                     Err(said) => assert!(format < made && said.contains("only the leader changes it"), "{said}"),
@@ -1118,6 +1186,72 @@ mod tests {
         assert!(checked(&shared, "join-f", apply("join-m", serde_json::json!({}))).is_err());
     }
 
+    /// A join cut off after its Node was written leaves a Node with no status. Its CA node finishes it
+    /// with `register` alone: the Apply that would write the Node again stays refused (admits a new
+    /// name only), and the register is the CA node's to write.
+    #[tokio::test]
+    async fn own_writes_let_the_ca_node_finish_a_cut_off_join_without_writing_its_node_again() {
+        let ca = pki::Ca::create().unwrap();
+        let shared: Arc<Shared> = shared_with("own-cut-off", node(&ca, "cut-c"), &[]).await;
+        let resource = |name: &str| {
+            let node = serde_json::json!({
+                "apiVersion": kith_api::API_VERSION, "kind": "Node", "metadata": { "name": name }, "spec": {},
+            });
+            serde_json::from_value::<kith_api::Resource>(node).unwrap()
+        };
+        {
+            let store = &mut shared.store.lock().unwrap().store;
+            store.apply(resource("cut-c")).unwrap();
+            store
+                .set_status("Node/cut-c", Some(serde_json::json!({ "ca": true })))
+                .unwrap();
+            store.apply(resource("cut-j")).unwrap();
+        }
+        let apply = Command::Apply {
+            resources: vec![resource("cut-j")],
+            at: kith_api::store::now(),
+        };
+        assert!(
+            checked(&shared, "cut-c", apply).is_err(),
+            "a Node there is not made again"
+        );
+        let joined = serde_json::json!({
+            "address": "10.0.0.8:7", "raftId": kith_store::node_id("cut-j").to_string(), "certificate": "PRINT",
+        });
+        let register = Command::Patch {
+            statuses: vec![("Node/cut-j".into(), joined.as_object().unwrap().clone())],
+        };
+        assert!(
+            checked(&shared, "cut-c", register).is_ok(),
+            "the register is the CA node's to write"
+        );
+    }
+
+    /// Under `spec.signing: required` a cut-off join's register is the CA node's signed write, and
+    /// is admitted from a node that does not lead (the leader is `b`, and `a` holds the CA). The
+    /// Apply that would write the Node again is refused the same way.
+    #[test]
+    fn own_writes_signed_register_finishes_a_cut_off_join_from_a_follower() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b"]);
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        store.apply(named("Node", "j", serde_json::json!({}))).unwrap();
+        let joined = serde_json::json!({
+            "address": "[::1]:1", "raftId": kith_store::node_id("j").to_string(), "certificate": "00",
+        });
+        let register = Command::Patch {
+            statuses: vec![("Node/j".into(), joined.as_object().unwrap().clone())],
+        };
+        let again = apply(vec![named("Node", "j", serde_json::json!({}))]);
+        let leader = kith_store::node_id("b");
+        let admitted = |command: &Command| {
+            let entry = sign(&nodes[0], &id, command).unwrap();
+            crate::access_sign::admit(&store, &id, &entry, leader)
+        };
+        assert_eq!(admitted(&register), Ok(()), "the CA node's register, from a follower");
+        assert!(admitted(&again).is_err(), "a Node there is not made again");
+    }
+
     /// Through the write route: a write a node passes on for an admin (`x-kith-for: local
     /// socket`, the local socket's) is checked as the admin's and not as the node's own, so an
     /// Identity, or another node's NodeKey, that a control node could not write as itself goes
@@ -1190,6 +1324,18 @@ mod tests {
         assert!(
             said(forwarded(&key)).await.contains("Ok"),
             "an admin's lock of it, passed on, is let through"
+        );
+
+        // A node writes its own key once, with its id and its wrapped key and nothing else (worker.rs):
+        // that is the node's own write, and it is accepted (T-1339).
+        let mine = "apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: fwd-k}\nspec: {id: QUFB, wrapped: '00'}\n";
+        let mine = Command::Apply {
+            resources: vec![kith_api::Resource::from_source(mine).unwrap().remove(0).unwrap()],
+            at: kith_api::store::now(),
+        };
+        assert!(
+            said(own(&mine)).await.contains("Ok"),
+            "a node's own key, written once with its id and wrapped key, is accepted"
         );
     }
 
@@ -1505,6 +1651,7 @@ mod tests {
         };
         let swapped = apply(vec![volume("db", "b", "data")]);
         let entry = Command::Signed {
+            proposed_at: None,
             header: header.clone(),
             method: method.clone(),
             path: path.clone(),
@@ -1514,6 +1661,7 @@ mod tests {
         assert!(admitted(&store, &entry).unwrap_err().contains("signature or body"));
         let bare_key = header.split("; key=").next().unwrap().to_string();
         let entry = Command::Signed {
+            proposed_at: None,
             header: bare_key,
             method,
             path,

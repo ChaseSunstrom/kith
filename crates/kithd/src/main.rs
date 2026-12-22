@@ -129,7 +129,7 @@ struct Args {
     /// Where the store, images and logs live [default: $XDG_STATE_HOME/kith, or /var/lib/kith as root]
     #[arg(long, env = "KITH_STATE", value_name = "DIR")]
     state: Option<PathBuf>,
-    /// Socket to serve the API on [default: $XDG_RUNTIME_DIR/kith/kithd.sock]
+    /// Socket to serve the API on [default: /run/kith/kithd.sock as root, else $XDG_RUNTIME_DIR/kith/kithd.sock]
     #[arg(long, env = "KITH_SOCKET", value_name = "PATH")]
     socket: Option<PathBuf>,
     /// Bytes of output kept per unit and stream before the file is moved aside (one old copy is kept)
@@ -266,6 +266,9 @@ struct Args {
 /// The ports kithd serves on at this node, and what for: none of them is published for a pod.
 fn own_ports(args: &Args) -> Vec<(u16, &'static str)> {
     let mut own = vec![(args.listen.map_or(7443, |at| at.port()), "API")];
+    // (The pods' resolver is bound on the gateway's port 53 by `pods::names` whenever pods run: a
+    // pod's published 53 on 0.0.0.0 would collide with it, so it is refused here, always.)
+    own.push((53, "the pods' DNS"));
     own.extend(args.dns.map(|at| (at.port(), "DNS")));
     own.extend((args.registry_port != 0).then_some((args.registry_port, "registry")));
     own.extend(args.mesh.map(|port| (port, "mesh")));
@@ -354,6 +357,10 @@ pub struct Shared {
     pub restarts: Mutex<std::collections::BTreeSet<(String, u32)>>,
     /// The tunnels of the Exits this node holds.
     pub exits: Mutex<exits::Exits>,
+    /// The exec sessions open on this node, by caller: the caps are this node's.
+    pub sessions: Arc<pod_exec::Sessions>,
+    /// The Releases' and Sources' steps the store refused, by owner (`releases::carry_out`).
+    pub refused: Mutex<std::collections::BTreeMap<String, releases::Refusal>>,
     /// Dry runs (`/v1/diff`, `apply?dryRun`) at once, from asking admission to the answer:
     /// the page asks on every edit, and each asks the kinds' WASM. The rest wait their turn.
     pub dry_runs: tokio::sync::Semaphore,
@@ -365,6 +372,9 @@ pub struct Shared {
     /// On a worker that runs from a view (`view`): the index of the store its view is at.
     /// `None` on every other node, which keeps the store.
     pub view: watch::Sender<Option<u64>>,
+    /// Whether a control node has sent this worker a line of its view since this start. A worker that
+    /// runs from a view has no Raft to hold a barrier, so this is what confirms its trust (`encrypted`).
+    pub view_confirmed: std::sync::atomic::AtomicBool,
     /// On such a worker: where the control node it follows is, and the client that calls it
     /// and no other.
     pub upstream: Mutex<Option<(String, reqwest::Client)>>,
@@ -844,10 +854,13 @@ async fn replica(
         pods: Mutex::default(),
         restarts: Mutex::default(),
         exits: Mutex::default(),
+        sessions: Arc::default(),
+        refused: Mutex::default(),
         dry_runs: tokio::sync::Semaphore::new(DRY_RUNS),
         order: tokio::sync::RwLock::default(),
         nonces: access_sign::Nonces::default(),
         view: watch::channel(None).0,
+        view_confirmed: false.into(),
         upstream: Mutex::default(),
         lost_after,
         #[cfg(test)]
@@ -855,6 +868,15 @@ async fn replica(
     });
     // (Raft's links look a voter's Node up in the store; the state holds Raft, so by a weak hold.)
     let _ = reach.set(Arc::downgrade(&shared));
+    // An older version logged a KindDefinition named as a pseudo-right, and replay keeps it: say so,
+    // since it grants nothing by its name now and a role on that name is no longer the right.
+    for key in api::reserved_definitions(&shared.store.lock().expect("nothing panics holding the store").store) {
+        eprintln!(
+            "kithd: {key}: a KindDefinition named as a pseudo-right is stored (an older version logged it): \
+             a role's grant on that name no longer gives the right, and the containers that asked for it are \
+             refused. Rename it (delete it, then apply it again under another kind) to use the kind again"
+        );
+    }
     // ponytail: an empty Raft is opened and ended again, so that what reads `shared.raft`
     // (who leads, who votes) needs no second path on a worker: it leads nothing and has no members.
     if let Some((mut store, at, _)) = view {
@@ -1061,12 +1083,24 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     let socket = args
         .socket
         .clone()
-        .or_else(kith_api::default_socket)
+        .or_else(|| kith_api::default_socket(nix::unistd::getuid().is_root()))
         .ok_or("no socket path: set --socket")?;
     let fail = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
 
     if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
         return Err(format!("another kithd is already serving {}", socket.display()));
+    }
+    // A kithd started before root's socket moved may still serve the old path (review 5): do not run beside it.
+    // Only when --socket is not given: a path that is asked for is the user's own choice (second review).
+    if args.socket.is_none()
+        && let Some(old) = kith_api::previous_root_socket(nix::unistd::getuid().is_root())
+        && older_kithd_serves(&old, &socket)
+    {
+        return Err(format!(
+            "another kithd is already serving {} (root's socket moved to {}): restart that kithd, then start this one",
+            old.display(),
+            socket.display()
+        ));
     }
     if let Some(dir) = socket.parent() {
         // Owner-only: until RBAC exists, reaching the socket is the permission check.
@@ -1090,6 +1124,17 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     use std::os::unix::fs::FileTypeExt;
     if std::fs::symlink_metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()) {
         let _ = std::fs::remove_file(&socket);
+    }
+    // Nested in a container with `cgroupDelegation`, it leaves the namespace's root cgroup first, so
+    // the controllers can be enabled below it (T-1352). Nothing else is done where it is not that root.
+    match std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| e.to_string())
+        .and_then(|own| {
+            kith_runtime::leave_delegated_root(std::path::Path::new("/sys/fs/cgroup"), &own).map_err(|e| e.to_string())
+        }) {
+        Ok(true) => eprintln!("kithd: moved into a child of its delegated cgroup, and enabled its controllers"),
+        Ok(false) => {}
+        Err(e) => eprintln!("kithd: leaving the delegated cgroup root: {e}"),
     }
     let mut runtime = kith_runtime::Runtime::new(state.join("runtime"));
     let dmem = runtime.as_ref().is_ok_and(|runtime| runtime.gives_dmem());
@@ -1610,6 +1655,65 @@ async fn say_serves(shared: Arc<Shared>, mine: Vec<(&str, serde_json::Value)>, m
     }
 }
 
+/// Whether a kithd started at `new` must not start because a kithd still serves `old`, the socket root had
+/// before the move (review, K-06): only a listener that answers there counts. A socket file that nothing
+/// listens on is no kithd, and a missing file is none either.
+fn older_kithd_serves(old: &std::path::Path, new: &std::path::Path) -> bool {
+    old != new && std::os::unix::net::UnixStream::connect(old).is_ok()
+}
+
+#[cfg(test)]
+mod older_socket_tests {
+    use super::older_kithd_serves;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+
+    fn dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kithd-older-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn older_socket_with_a_live_listener_refuses() {
+        let dir = dir("live");
+        let (old, new) = (dir.join("old.sock"), dir.join("new.sock"));
+        let _listener = UnixListener::bind(&old).unwrap();
+        assert!(
+            older_kithd_serves(&old, &new),
+            "a live listener at the old path did not refuse"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_socket_file_with_no_listener_starts() {
+        let dir = dir("stale");
+        let (old, new) = (dir.join("old.sock"), dir.join("new.sock"));
+        // Bound and dropped: the file stays, and nothing listens on it.
+        drop(UnixListener::bind(&old).unwrap());
+        assert!(old.exists());
+        assert!(
+            !older_kithd_serves(&old, &new),
+            "a socket file with no listener refused the start"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_socket_missing_file_starts() {
+        let dir = dir("missing");
+        let (old, new) = (dir.join("old.sock"), dir.join("new.sock"));
+        assert!(!old.exists());
+        assert!(
+            !older_kithd_serves(&old, &new),
+            "a missing old socket refused the start"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1698,7 +1802,8 @@ mod tests {
             let args = ["kithd"].iter().chain(extra).copied();
             super::own_ports(&super::Args::try_parse_from(args).unwrap())
         };
-        assert_eq!(own(&[]), [(7443, "API"), (5000, "registry")]);
+        // (The pods' resolver is on the gateway's port 53 whenever pods run: a published 53 collides.)
+        assert_eq!(own(&[]), [(7443, "API"), (53, "the pods' DNS"), (5000, "registry")]);
         let said = own(&[
             "--listen=0.0.0.0:8443",
             "--dns=0.0.0.0:5353",
@@ -1708,7 +1813,7 @@ mod tests {
             "--ingress",
         ]);
         let ports: Vec<u16> = said.iter().map(|(port, _)| *port).collect();
-        assert_eq!(ports, [8443, 5353, 51999, 51998, 80, 443]);
+        assert_eq!(ports, [8443, 53, 5353, 51999, 51998, 80, 443]);
     }
 
     /// mDNS for LAN names is off unless `--mdns` is given, and it needs `--ingress`.

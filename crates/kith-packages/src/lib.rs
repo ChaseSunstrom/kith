@@ -475,13 +475,20 @@ impl Package {
                 "package.yaml: kithVersion `{asked}` is not a version range like >=1.2"
             ));
         }
+        // The name alone, then the resource an install makes of it, `<name>-<version>`: a version with a
+        // `+`, or a long name with a version, is refused there, so it is said here too.
         let name = json!({ "apiVersion": "kith.dev/v1", "kind": "Package", "metadata": { "name": self.meta.name }, "spec": { "version": "0.0.0" } });
         let named = serde_json::from_value::<Resource>(name).map_err(|e| e.to_string());
         if let Err(e) = named.and_then(Resource::validated) {
             wrong.push(format!("package.yaml: {e}"));
+        } else if let Err(e) = self.resource() {
+            wrong.push(format!("package.yaml: {e}"));
         }
         if let Some(schema) = &self.schema {
             unknown_keywords(schema, "values.schema.json", &mut wrong);
+            // (The shapes a KindDefinition is refused for, at the same point: a values schema that kith
+            // cannot check is not one a package may carry.)
+            kith_api::schema::malformed(schema, "values.schema.json", &mut wrong);
         }
         let release = Release {
             name: "lint",

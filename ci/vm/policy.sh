@@ -1,6 +1,5 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2154 # (names the driver and its parts share)
-# shellcheck disable=SC2086 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test policy: it runs inside the driver's shell, with its
 # variables and functions; not a script to run alone.
             # Two nodes whose policy turns off exec units, VM paths and /v1/run: nothing the
@@ -178,6 +177,7 @@ EOF
                 [ "$waited" -lt 300 ] || fail "waited for three pods of web to be ready; the Workload says: $line"
                 sleep 1
             done
+            # shellcheck disable=SC2086 # ($line is a list of addresses, a word each: split on purpose)
             [ "$(printf '%s\n' $line | grep : | sort -u | grep -c :)" = 3 ] || fail "the three pods of web do not have an address each on the mesh: $line"
             webs=$line
             job asker n2 '"image":"kith.test/pod:user","command":["/bin/pod","ask","web.default.svc.cluster.local","80"]'

@@ -17,7 +17,10 @@
 //! `remove --discard`.
 use super::boot::{self, Seen, What};
 use super::seed::{self, Real, RealDisk};
-use super::{AddError, Dev, Id, Mapper, Root, audit, dir_of, hex_id, read_entry, read_key};
+use super::{
+    AddError, Dev, ERASING, Id, Mapper, Root, audit, dir_of, hex_id, read_entry, read_entry_named,
+    read_entry_or_erasing, read_key,
+};
 use crate::Shared;
 use crate::access::Caller;
 use crate::cluster::refuse;
@@ -132,6 +135,8 @@ pub fn add<'a, D: Dev, M: Mapper>(
 /// in the state: its entry and key are forgotten, and no disk comes back (`take` is not called),
 /// unless `mounted` says kithd has the disk's data mounted at the path it is asked about: a disk
 /// mounted but not among `disks` is not taken for gone, and its key is not forgotten under a mount.
+/// An erase a cut left (the entry renamed to `entry.erasing`) is finished by the same remove, whether the
+/// disk is there or not, and the reply says so (`finished_erase`).
 pub fn remove<'a, D: Dev, M: Mapper>(
     state: &Path,
     disks: &'a [Disk],
@@ -140,7 +145,7 @@ pub fn remove<'a, D: Dev, M: Mapper>(
     take: impl FnOnce(&Disk, &Id) -> Result<(D, M), String>,
 ) -> Result<(Id, Option<&'a Disk>), String> {
     let id = hex_id(id).ok_or("a disk's id is 32 lower-case hex digits: kith node disk list shows them")?;
-    let entry = read_entry(&dir_of(state, &id)).ok_or("this node has no such disk")?;
+    let entry = read_entry_or_erasing(&dir_of(state, &id)).ok_or("this node has no such disk")?;
     let found = || disks.iter().filter(|disk| disk.serial == entry.serial);
     let disk = match (found().next(), found().nth(1)) {
         (Some(disk), None) => disk,
@@ -330,7 +335,12 @@ fn open_now(state: &Path, id: &Id, disk: &Disk, mapper: &mut Real) -> Result<(),
 
 /// The remove on this machine: [`remove`], with the mount let go of first, then forgotten here.
 /// The answer is the id and whether the disk was not there (only its entry and key were forgotten).
-fn real_remove(state: &Path, id: &str, _turn: Turn) -> Result<(Id, bool), String> {
+fn real_remove(state: &Path, id: &str, _turn: Turn) -> Result<(Id, bool, bool), String> {
+    // An erase a cut left is finished by this remove, and the reply says so.
+    let finished_erase = hex_id(id).is_some_and(|parsed| {
+        let dir = dir_of(state, &parsed);
+        read_entry(&dir).is_none() && read_entry_named(&dir, ERASING).is_some()
+    });
     let machine = Machine::find();
     let disks = machine.offered();
     let (id, disk) = remove(state, &disks, id, boot::is_mounted_at, |disk, id| {
@@ -339,13 +349,13 @@ fn real_remove(state: &Path, id: &str, _turn: Turn) -> Result<(Id, bool), String
     if let Some(disk) = disk {
         boot::forget_open(&disk.name);
     }
-    Ok((id, disk.is_none()))
+    Ok((id, disk.is_none(), finished_erase))
 }
 
 /// The serial the node kept for the disk `typed` (an id), if it is one and the node has it.
 fn serial_of(state: &Path, typed: &str) -> Option<String> {
     let id = hex_id(typed)?;
-    read_entry(&dir_of(state, &id)).map(|entry| entry.serial)
+    read_entry_or_erasing(&dir_of(state, &id)).map(|entry| entry.serial)
 }
 
 fn real_list(state: &Path) -> Value {
@@ -490,9 +500,13 @@ pub async fn remove_one(
         done
     });
     match task.await {
-        Ok(Ok((id, absent))) => {
-            Json(json!({ "id": crate::pki::hex(&id), "removed": true, "absent": absent })).into_response()
-        }
+        Ok(Ok((id, absent, finished_erase))) => Json(json!({
+            "id": crate::pki::hex(&id),
+            "removed": true,
+            "absent": absent,
+            "finished_erase": finished_erase,
+        }))
+        .into_response(),
         Ok(Err(why)) => refuse(StatusCode::CONFLICT, why).into_response(),
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("the remove stopped: {e}")).into_response(),
     }
@@ -533,6 +547,7 @@ mod tests {
             model: String::new(),
             serial: serial.into(),
             removable: false,
+            logical_block: 512,
         }
     }
 
@@ -800,6 +815,31 @@ mod tests {
         // (A second remove finds nothing: it is done.)
         let again_ = remove(&state, &disks[..1], &crate::pki::hex(&id), |_| false, took).unwrap_err();
         assert!(again_.contains("no such disk"), "{again_}");
+    }
+
+    /// Review (second): a remove cut after its entry was renamed is finished by the next remove of the id on
+    /// the unplugged path too: the key is zeroed, the folder is gone, and the id is reported as absent.
+    #[test]
+    fn a_remove_finishes_an_erase_a_cut_left_when_the_disk_is_unplugged() {
+        use std::os::unix::fs::FileExt;
+        let (_dir, file, state) = rig("verbs-remove-erasing");
+        let disks = machine();
+        let id = add(&state, true, &disks, Some(&root("sda")), "S1", (false, false), |_| {
+            Ok(again(&file))
+        })
+        .unwrap()
+        .0;
+        let dir = dir_of(&state, &id);
+        let kept = std::fs::File::open(dir.join("key")).unwrap();
+        std::fs::rename(dir.join("entry"), dir.join("entry.erasing")).unwrap();
+        let took = |_: &Disk, _: &Id| -> Result<(Fake, Map), String> { panic!("a disk that is not there was taken") };
+        let (gone, at) = remove(&state, &[], &crate::pki::hex(&id), |_| false, took).unwrap();
+        assert_eq!((gone, at.is_none()), (id, true));
+        let mut zeros = [0xffu8; 64];
+        kept.read_exact_at(&mut zeros, 0).unwrap();
+        assert_eq!(zeros, [0u8; 64], "the key was not zeroed");
+        assert!(!dir.exists(), "the folder is still there");
+        assert!(ids(&state).is_empty());
     }
 
     /// The mount point `is_mounted_at` is asked about is the one `keep` was given.

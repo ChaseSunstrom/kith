@@ -107,7 +107,7 @@ impl Dev for RealDisk {
         File::open(self.path())?.read_exact_at(&mut room, 0)?;
         Ok(room)
     }
-    fn write_first(&self, room: &[u8; ROOM]) -> io::Result<()> {
+    fn write_first(&self, room: &[u8; ROOM], _permit: super::permit::First) -> io::Result<()> {
         // (Not exclusive: the header is written with the mapping open, which holds the disk.)
         // ponytail: the path is opened again here, after the core read the disk through it: a disk
         // pulled and another put in its name between the two is written (docs/adr-second-disk.md,

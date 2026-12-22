@@ -253,6 +253,12 @@ pub(crate) fn takes(store: &Store, resources: &[Resource]) -> Vec<Right> {
     applied.chain(beyond(store, resources)).collect()
 }
 
+/// Whether `caller` may apply `resources` as [`applied`] would: the rights `takes` asks, with nothing written.
+/// (A dry run asks these too.)
+pub(crate) fn may_apply(shared: &Shared, caller: &Caller, resources: &[Resource]) -> Result<(), ApiError> {
+    allowed(shared, caller, |store| takes(store, resources))
+}
+
 /// What `resources` reach into besides themselves.
 fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
     // A claim that says `provision` has a Volume made for it on a node: whoever writes
@@ -269,7 +275,7 @@ fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
     let loose = resources
         .iter()
         .filter(|resource| unconfined(resource))
-        .map(|_| (Verb::Apply, "Unconfined".to_string(), None, None));
+        .map(|_| (Verb::Apply, kith_api::kinds::UNCONFINED.to_string(), None, None));
     // A Repository that names a Secret for a registry login has it read by kithd as its writer:
     // whoever writes one must be allowed to get that Secret (credentials() asks again when it reads).
     let logins = resources
@@ -353,14 +359,63 @@ pub(crate) fn permit_key(shared: &Shared, caller: &Caller, verb: Verb, key: &str
     allowed(shared, caller, |_| vec![right_of(verb, key)])
 }
 
+/// Whether a KindDefinition stored under the name of the pseudo-right `Unconfined` (an older binary
+/// logged it, and replay keeps it). A role's grant on that name is then not the right.
+pub(crate) fn stored_unconfined(store: &Store) -> bool {
+    store.list(Some("KindDefinition")).any(|definition| {
+        definition.spec["kind"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case(kith_api::kinds::UNCONFINED))
+    })
+}
+
+/// The keys of the stored KindDefinitions named as a pseudo-right ([`kith_api::kinds::RESERVED_RIGHTS`]):
+/// kithd says each at start, with what to do, since nothing refuses them any more.
+pub(crate) fn reserved_definitions(store: &Store) -> Vec<String> {
+    store
+        .list(Some("KindDefinition"))
+        .filter(|definition| {
+            definition.spec["kind"].as_str().is_some_and(|kind| {
+                kith_api::kinds::RESERVED_RIGHTS
+                    .iter()
+                    .any(|right| right.eq_ignore_ascii_case(kind))
+            })
+        })
+        .map(|definition| definition.key())
+        .collect()
+}
+
+/// Whether `right` is held back while a KindDefinition named `Unconfined` is stored (`stored`): the
+/// pseudo-right itself, the Apply with no namespace and no name, and no other right. The objects of
+/// that kind are the admin's to read, apply and delete, so the definition can be deleted after them.
+pub(crate) fn held_by_stored(right: &Right, stored: bool) -> bool {
+    stored
+        && matches!(right.0, Verb::Apply)
+        && right.1 == kith_api::kinds::UNCONFINED
+        && right.2.is_none()
+        && right.3.is_none()
+}
+
+/// The first of `rights` not held: one `may` does not give, or one [`held_by_stored`] holds back.
+/// This is the decision the API and a Release's writer both make (`releases::writer_may`).
+pub(crate) fn unheld(rights: Vec<Right>, store: &Store, may: impl Fn(&Right) -> bool) -> Option<Right> {
+    let stored = stored_unconfined(store);
+    rights
+        .into_iter()
+        .find(|right| held_by_stored(right, stored) || !may(right))
+}
+
 /// A refusal, with the reason, unless `caller` has each of `rights`. The refusal goes in
 /// the audit log.
 fn allowed(shared: &Shared, caller: &Caller, rights: impl FnOnce(&Store) -> Vec<Right>) -> Result<(), ApiError> {
-    let refused = {
+    let (refused, stored) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let grants = Grants::of(caller, &state.store);
-        let mut rights = rights(&state.store).into_iter();
-        rights.find(|(verb, kind, namespace, name)| !grants.may(verb, kind, namespace.as_deref(), name.as_deref()))
+        let stored = stored_unconfined(&state.store);
+        let refused = unheld(rights(&state.store), &state.store, |(verb, kind, namespace, name)| {
+            grants.may(verb, kind, namespace.as_deref(), name.as_deref())
+        });
+        (refused, stored)
     };
     let Some((verb, kind, namespace, name)) = refused else {
         return Ok(());
@@ -368,7 +423,13 @@ fn allowed(shared: &Shared, caller: &Caller, rights: impl FnOnce(&Store) -> Vec<
     let verb = word(&verb);
     let place = namespace.map_or(String::new(), |namespace| format!(" in namespace {namespace}"));
     let called = name.map_or(String::new(), |name| format!(" {name}"));
-    let why = format!("{caller} may not {verb} {kind}{called}{place}: no Role bound to it allows that");
+    let why = match stored && kind == kith_api::kinds::UNCONFINED {
+        true => format!(
+            "{caller} may not {verb} a container without its seccomp filter: a KindDefinition named `Unconfined` \
+             is stored, and no role grants that right until it is renamed or deleted"
+        ),
+        false => format!("{caller} may not {verb} {kind}{called}{place}: no Role bound to it allows that"),
+    };
     shared
         .audit
         .record(caller, &verb, vec![format!("{kind}{called}{place}")], Err(why.clone()));
@@ -507,6 +568,17 @@ fn writer(caller: &Caller) -> &Caller {
     }
 }
 
+/// The kinds acted on for their writer: `stamped` writes who applied one, and a rollback of
+/// one is an apply as whoever goes back (`rolled_back`, `access_sign.rs`).
+pub(crate) const WRITER_KINDS: [&str; 5] = ["Release", "Source", "KindDefinition", "Package", "Repository"];
+
+/// Whether `key` is of a [`WRITER_KINDS`] kind.
+pub(crate) fn writer_key(key: &str) -> bool {
+    WRITER_KINDS
+        .iter()
+        .any(|kind| key.strip_prefix(kind).is_some_and(|rest| rest.starts_with('/')))
+}
+
 /// `resources` with each Release, Source, KindDefinition (its controller acts as the writer) and
 /// Package (a Release renders it with no more than its pusher's rights) and Repository (its
 /// credentials Secret is read with no more than its writer's rights) written down as
@@ -519,10 +591,7 @@ pub(crate) fn stamped(store: &Store, caller: &Caller, mut resources: Vec<Resourc
         _ => None,
     };
     for resource in &mut resources {
-        if matches!(
-            resource.kind.as_str(),
-            "Release" | "Source" | "KindDefinition" | "Package" | "Repository"
-        ) {
+        if WRITER_KINDS.contains(&resource.kind.as_str()) {
             let annotations = &mut resource.metadata.annotations;
             annotations.insert(crate::releases::WRITER.into(), who.to_string());
             match &print {
@@ -547,6 +616,7 @@ pub(crate) async fn plan(
     resources: Vec<Resource>,
 ) -> Result<Vec<Change>, ApiError> {
     submitted(&resources)?;
+    asked_node_keys(shared, caller, &resources)?;
     let resources = stamped_by(shared, caller, resources);
     allowed(shared, caller, |store| takes(store, &resources))?;
     // (Never closed.) Waiters queue: the page's checks, one per edit, are each worth an answer.
@@ -634,6 +704,37 @@ fn submitted(resources: &[Resource]) -> Result<(), ApiError> {
     refused.map_err(|why| ApiError::Store(Error::Invalid(why)))
 }
 
+/// Why `caller` may not apply `resources`, for a NodeKey that is not its own node's. A node
+/// writes its own key through its worker (`worker.rs`), not here, and the `kith node` verbs
+/// (`crypt.rs`) decide their writes with their own asking. A person's apply, the local
+/// socket's or another node's would change the key around them (T-1339).
+pub(crate) fn node_key_refused(caller: &Caller, resources: &[Resource]) -> Option<String> {
+    resources
+        .iter()
+        .filter(|resource| resource.kind == "NodeKey")
+        .find(|key| !matches!(caller, Caller::Node(name) if *name == key.metadata.name))
+        .map(|key| {
+            format!(
+                "{caller} may not apply NodeKey/{}: `kith node lock`, `unlock`, `seal`, `wipe` and `duress` change a node's key",
+                key.metadata.name
+            )
+        })
+}
+
+/// [`node_key_refused`] as a refusal, logged as any refusal is.
+fn asked_node_keys(shared: &Shared, caller: &Caller, resources: &[Resource]) -> Result<(), ApiError> {
+    let Some(why) = node_key_refused(caller, resources) else {
+        return Ok(());
+    };
+    let keys = resources
+        .iter()
+        .filter(|resource| resource.kind == "NodeKey")
+        .map(Resource::key)
+        .collect();
+    shared.audit.record(caller, "apply", keys, Err(why.clone()));
+    Err(ApiError::Refused(why))
+}
+
 async fn apply(
     State(shared): State<Arc<Shared>>,
     Extension(caller): Extension<Caller>,
@@ -668,6 +769,7 @@ async fn applied_as(
 ) -> Result<Vec<Change>, ApiError> {
     kith_runtime::timeline::mark("api");
     submitted(&resources)?;
+    asked_node_keys(shared, caller, &resources)?;
     let resources = stamped_by(shared, caller, resources);
     // Each resource of the body is asked about: one that is not allowed refuses them all.
     allowed(shared, caller, |store| takes(store, &resources))?;
@@ -1012,11 +1114,7 @@ pub(crate) async fn rolled_back(
     // is laid over, and every build's store refuses it as a conflict if the head moved since;
     // a Rollback entry names no revision, so it cannot say that (and a new field on it is one
     // an old build would not know).
-    if base.is_some()
-        || ["Release/", "Source/", "KindDefinition/", "Package/"]
-            .iter()
-            .any(|kind| key.starts_with(kind))
-    {
+    if base.is_some() || writer_key(&key) {
         let Json(was) = read(shared, |store| {
             let history = store.history(&key)?;
             let was = history.iter().find(|was| was.resource.metadata.revision == Some(to));
@@ -1286,8 +1384,18 @@ async fn audit(
     Extension(caller): Extension<Caller>,
     Query(options): Query<AuditOptions>,
 ) -> Reply<Vec<serde_json::Value>> {
-    permit(&shared, &caller, Verb::Get, |_| vec![("Audit".into(), None)])?;
-    let entries = shared.audit.tail(options.tail.unwrap_or(100));
+    permit(&shared, &caller, Verb::Get, |_| {
+        vec![(kith_api::kinds::AUDIT.into(), None)]
+    })?;
+    let lines = options.tail.unwrap_or(100);
+    let files = shared
+        .audit
+        .open_tail()
+        .map_err(|e| ApiError::Store(Error::Io(format!("reading the audit log: {e}"))))?;
+    // (Read off this thread: a log is read whole, and the requests that come meanwhile are not held up.)
+    let entries = tokio::task::spawn_blocking(move || files.read(lines))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     entries
         .map(Json)
         .map_err(|e| ApiError::Store(Error::Io(format!("reading the audit log: {e}"))))
@@ -1918,7 +2026,7 @@ spec: {}
                  spec: {{template: {{containers: [{{name: a, image: x{seccomp}}}]}}}}\n"
             )
         };
-        let unconfined = (Verb::Apply, "Unconfined".to_string(), None, None);
+        let unconfined = (Verb::Apply, kith_api::kinds::UNCONFINED.to_string(), None, None);
         let state = shared.store.lock().unwrap();
         let takes_of = |text: &str| takes(&state.store, &one(text));
         for kind in ["Workload", "Job", "NodeWorkload"] {
@@ -2155,7 +2263,7 @@ spec: {}
             let mut state = shared.store.lock().unwrap();
             bob_is(&mut state.store, 0);
             let role = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: makers}\n\
-                        spec: {rules: [{kinds: [KindDefinition, Package], verbs: [apply]}]}\n---\n\
+                        spec: {rules: [{kinds: [KindDefinition, Package, Repository], verbs: [apply]}]}\n---\n\
                         apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-makers}\n\
                         spec: {role: makers, subjects: [bob]}\n";
             for resource in kith_api::Resource::from_source(role).unwrap() {
@@ -2180,8 +2288,23 @@ spec: {}
             let by_admin = applied(&shared, &Caller::Admin, made(files, schema));
             tokio::time::timeout(within, by_admin).await.unwrap().ok().unwrap();
         }
+        // (A Repository is acted on for its writer too: its revision 1 and 2 are the admin's.)
+        let hub = |url: &str| -> Vec<Resource> {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: Repository\nmetadata: {{name: hub}}\nspec: {{url: 'oci://{url}'}}\n"
+            );
+            Resource::from_source(&text)
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap)
+                .collect()
+        };
+        for url in ["127.0.0.1:1/a", "127.0.0.1:1/b"] {
+            let by_admin = applied(&shared, &Caller::Admin, hub(url));
+            tokio::time::timeout(within, by_admin).await.unwrap().ok().unwrap();
+        }
         let bob = Caller::Identity("bob".into());
-        for key in ["Package/maps-1.0.0", "KindDefinition/gameserver"] {
+        for key in ["Package/maps-1.0.0", "KindDefinition/gameserver", "Repository/hub"] {
             let was = |key: &str| {
                 let state = shared.store.lock().unwrap();
                 let annotations = state.store.get(key).unwrap().metadata.annotations.clone();
@@ -2199,6 +2322,66 @@ spec: {}
             assert_eq!(was(key), (Some("bob".into()), Some(bobs_key(0).1)), "{key}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A NodeKey is applied by its own node alone: the local socket's admin, a person with a
+    /// Role that allows it, and another node are refused by an apply and by a dry run, and
+    /// each refusal is logged. The `kith node` verbs decide their own writes (`crypt.rs`),
+    /// so they are not an apply here (T-1339).
+    #[tokio::test]
+    async fn a_node_key_is_applied_by_its_own_node_alone() {
+        let dir = crate::scratch::Scratch::new("kithd-node-key-apply");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        {
+            let mut state = shared.store.lock().unwrap();
+            let grant = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: keeper}\n\
+                         spec: {rules: [{kinds: [NodeKey], verbs: [apply, get]}]}\n---\n\
+                         apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-keeper}\n\
+                         spec: {role: keeper, subjects: [bob]}\n---\n\
+                         apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: bob}\nspec: {}\n";
+            for resource in Resource::from_source(grant).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let key = || -> Vec<Resource> {
+            Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n1}\nspec: {id: QUFB}\n")
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap)
+                .collect()
+        };
+        for caller in [Caller::Admin, Caller::Identity("bob".into()), Caller::Node("n2".into())] {
+            match applied(&shared, &caller, key()).await {
+                Err(ApiError::Refused(why)) => assert!(why.contains("kith node lock"), "{caller}: {why}"),
+                Ok(_) => panic!("{caller} applied a NodeKey by hand"),
+                Err(_) => panic!("{caller}: a NodeKey apply failed for another reason"),
+            }
+            match plan(&shared, &caller, key()).await {
+                Err(ApiError::Refused(_)) => {}
+                Ok(_) => panic!("{caller}: a dry run of a NodeKey apply passed"),
+                Err(_) => panic!("{caller}: a dry run of a NodeKey apply failed for another reason"),
+            }
+        }
+        // (A node's own key is written by its worker, which is not this API: a node has no grants here.)
+    }
+
+    /// The admin's DELETE of a NodeKey still passes: it is how a key is forgotten by hand (the VM
+    /// tests) and what `kith node unlock` of a forgotten key sends. Only an apply is refused (T-1339).
+    #[tokio::test]
+    async fn the_admins_delete_of_a_node_key_still_passes() {
+        let dir = crate::scratch::Scratch::new("kithd-node-key-delete");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let key =
+            Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n1}\nspec: {id: QUFB}\n")
+                .unwrap()
+                .remove(0)
+                .unwrap();
+        shared.store.lock().unwrap().store.apply(key).unwrap();
+        deleted(&shared, &Caller::Admin, "NodeKey/n1".into())
+            .await
+            .ok()
+            .expect("the admin's delete of a NodeKey");
+        assert!(shared.store.lock().unwrap().store.get("NodeKey/n1").is_none());
     }
 
     /// The print of the writer Identity's key is written beside its name, whatever the
@@ -2996,4 +3179,119 @@ async fn pull(
     package
         .map(|package| Json(package.files))
         .map_err(|e| ApiError::Store(Error::Invalid(e)))
+}
+
+#[cfg(test)]
+mod stored_pseudo_right_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn right(kind: &str) -> Right {
+        (Verb::Apply, kind.to_string(), None, None)
+    }
+
+    /// While a KindDefinition named `Unconfined` is stored, the pseudo-right itself (the Apply with no
+    /// namespace and no name) is held by no one; the objects of that kind are the admin's to read,
+    /// change and delete, so that the definition can be deleted after them.
+    #[test]
+    fn a_stored_unconfined_kind_holds_back_only_the_pseudo_right() {
+        let pseudo = right(kith_api::kinds::UNCONFINED);
+        assert!(held_by_stored(&pseudo, true), "the right itself is held back");
+        assert!(
+            !held_by_stored(&pseudo, false),
+            "nothing is held back without one stored"
+        );
+        let object = |verb: Verb| {
+            (
+                verb,
+                kith_api::kinds::UNCONFINED.to_string(),
+                Some("default".to_string()),
+                Some("x".to_string()),
+            )
+        };
+        for verb in [Verb::Get, Verb::Apply, Verb::Delete] {
+            assert!(
+                !held_by_stored(&object(verb.clone()), true),
+                "{verb:?} of an object is not the right"
+            );
+        }
+        assert!(!held_by_stored(&right("Workload"), true));
+    }
+
+    /// The first of `rights` not held: a grant `may` does not give, or the pseudo-right while one is
+    /// stored. Here nothing is granted but Workloads, so the Job is the one not held.
+    #[test]
+    fn the_first_unheld_right_is_one_the_grants_do_not_give_or_the_stored_pseudo_right() {
+        let mut store = kith_api::store::Store::default();
+        let workloads = |r: &Right| r.1 == "Workload";
+        assert_eq!(unheld(vec![right("Workload")], &store, workloads), None);
+        assert_eq!(unheld(vec![right("Job")], &store, workloads), Some(right("Job")));
+        let stored = kith_api::Resource::from_source(
+            "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: unconfined }\nspec: { group: games.example.com, version: v1, kind: Unconfined, schema: { type: object } }\n",
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        store.apply_all(vec![stored]).unwrap();
+        let everything = |_: &Right| true;
+        assert_eq!(unheld(vec![right("Workload")], &store, everything), None);
+        assert_eq!(
+            unheld(vec![right(kith_api::kinds::UNCONFINED)], &store, everything),
+            Some(right(kith_api::kinds::UNCONFINED))
+        );
+    }
+
+    /// A KindDefinition stored under a pseudo-right's name is found by `stored_unconfined` and named by
+    /// `reserved_definitions`, so an admin is told at start; an ordinary kind is neither.
+    #[test]
+    fn a_stored_pseudo_right_kind_is_found_and_named() {
+        let definition = |kind: &str| {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: {{ name: {} }}\nspec: {{ group: games.example.com, version: v1, kind: {kind}, schema: {{ type: object }} }}\n",
+                kind.to_lowercase()
+            );
+            kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap()
+        };
+        let mut store = kith_api::store::Store::default();
+        store.apply_all(vec![definition("GameServer")]).unwrap();
+        assert!(!stored_unconfined(&store));
+        assert!(reserved_definitions(&store).is_empty());
+        // Replay takes it: the check that refuses it is the submission's.
+        store.apply_all(vec![definition("Unconfined")]).unwrap();
+        assert!(stored_unconfined(&store));
+        assert_eq!(reserved_definitions(&store), ["KindDefinition/unconfined"]);
+    }
+
+    /// The upgrade path, through the handlers an admin calls: an older version logged a KindDefinition
+    /// `Unconfined` and an object of it. With both stored, the admin deletes the object, then the
+    /// definition; neither refusal is the pseudo-right's (the object's kind is no grant's).
+    #[tokio::test]
+    async fn an_admin_deletes_an_object_of_a_stored_unconfined_kind_and_then_its_definition() {
+        let dir = std::env::temp_dir().join(format!("kithd-stored-unconfined-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let logged = kith_api::Resource::from_source(
+            "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: unconfined }\nspec: { group: games.example.com, version: v1, kind: Unconfined, schema: { type: object } }\n",
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        let object = kith_api::Resource::from_source(
+            "apiVersion: games.example.com/v1\nkind: Unconfined\nmetadata: { name: x }\nspec: {}\n",
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        // Stored as an older version stored them: the submission's refusal is not on replay.
+        shared
+            .store
+            .lock()
+            .expect("nothing panics holding the store")
+            .store
+            .apply_all(vec![logged, object])
+            .unwrap();
+        let object = deleted(&shared, &Caller::Admin, "Unconfined/default/x".into()).await;
+        assert!(object.is_ok(), "the object is deleted");
+        let definition = deleted(&shared, &Caller::Admin, "KindDefinition/unconfined".into()).await;
+        assert!(definition.is_ok(), "then its definition");
+    }
 }

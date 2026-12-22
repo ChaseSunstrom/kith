@@ -511,6 +511,8 @@ pub async fn run(shared: std::sync::Arc<crate::Shared>, mut stopping: tokio::syn
                     state = State::Idle;
                     continue;
                 }
+                // (The house address is a secondary of the card's primary: the kernel takes it off with that
+                // primary, and this pass, each CONFIRM_EVERY, puts it back once a primary is there again.)
                 if let Err(e) = kith_mesh::address4_for(card.index, home.address, home.bits, seconds) {
                     eprintln!(
                         "kithd: holding the house address {} on {}: {e}",

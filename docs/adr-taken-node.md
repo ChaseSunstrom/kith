@@ -5,7 +5,11 @@
 Kith checks signed requests at the receiving node, limits the writes a node can make
 for itself and checks replicated commands on each member. The CLI can sign a request.
 The cluster defaults to `open`. For enforcement, update all members to a release with
-the same checks, confirm the store has reached format 4 and set `spec.signing: required`.
+the same checks, confirm the store has reached format 5 and set `spec.signing: required`.
+
+**Format 5.** Every replica checks how long the leader held a signed request against
+the proposal time in the log. The leader supplies that time. It is separate from the
+signer's expiry and from the time used for resource revisions.
 
 **Format 4.** A bare command has no `Signed` envelope. With signing required,
 `access_sign::bare` enforces the full set of refusals from T-0825, T-0849 and T-0850.
@@ -284,9 +288,10 @@ Every node, applying an entry, decides the same way from the entry and its own s
 3. Checks the nonce. Nonces are kept in the store, per signer, with their `expires`. A nonce
    seen is refused. An entry whose `expires` is five minutes or more before the newest
    `expires` of the same signer is refused, and nonces that old are dropped.
-4. Takes time from the envelope's `expires`. Never the clock: two nodes must decide alike.
+4. Compares the signed expiry with the leader's proposal time from format 5 onward.
+   The replicas use the stored values even on replay, so their clocks cannot change the result.
 
-Kept per signer, a forged far-future `expires` spoils only the forger's own key. A refused
+A signer's far-future `expires` affects only that signer's nonce book. A refused
 entry is applied as nothing, on every node alike, and counted in the audit log. The stores
 stay equal because every input to the decision is in the store or the entry.
 
@@ -399,7 +404,12 @@ text above, the safe way was taken, and each is said here:
   version on its Node. Set it once every node is updated.
 - **An unsigned POST that only reads** (`/v1/diff`) is refused at the local socket under
   `required`, like a write: no handler is trusted to read alone.
-- **A signed request's body is read whole**, up to 96 MiB, to be hashed.
+- **A signed request's body is read whole**, up to 96 MiB, to be hashed. While it comes it
+  holds room: one MiB where it is empty (a GET), what its `Content-Length` says, or 96 MiB
+  where it says none, given back once it is read. The TLS port's room is 128 MiB, and one
+  node may hold 96 MiB of it, so no one node fills it for the others; the admin's socket has
+  a room of its own that no peer shares. A body that stops arriving for 15 s is let go (408),
+  and a request that waits 15 s for room is answered 503 (sent again).
 - The first `adminKey` is written unsigned, while the cluster is `open`; after that the
   key and `spec.signing` change only by a write the admin signed.
 
@@ -413,13 +423,22 @@ Slice 2 makes the entry mean something:
   entry at apply; one that checks it would take it, and the stores would part in a rolling
   upgrade. So the leader proposes `MarkChecked` only once every member says it reads 4
   (as for 2 and 3), and below 4 every node refuses a Signed entry, as T-0779's does.
-- **The leader writes it.** At format 4, a signed apply, delete or rollback the leader
+- **Format 5 (`MarkTimed`).** The leader waits for every member and joining node to
+  report it can read format 5. A slot still on trial holds back the change. For each
+  signed proposal the leader supplies `proposed_at` in Unix seconds, replacing any
+  time supplied by a forwarding node. The replicas refuse a missing time, a signature
+  that expired more than 300 seconds (`SIGNED_SKEW`) before that time, or a proposal
+  more than 300 seconds behind the latest accepted time. Exactly 300 seconds is
+  allowed for each of these checks. The per-signer nonce rule still applies.
+  Taking the nonce records the larger of the previous and proposed times. Snapshots
+  keep it and importing resources cannot reset it.
+- **The leader writes it.** From format 4, a signed apply, delete or rollback the leader
   applies goes in the log as `Signed`, with the header, method, path (query included) and
   body (base64) it came with, around the command (`Shared::write_as`). Below format 4 it
   is written bare. Any other signed route (a drain, a `kith run`) stays bare, as before.
 - **Every node checks it at apply** (`access_sign::admit`, run under the store's lock by
   the hook main.rs hands the state machine), in this order, from the entry and its store
-  only: the signature holds by the store's keys (`access_sign::signature`: `verify` split,
+  only. After the time checks above, the signature holds by the store's keys (`access_sign::signature`: `verify` split,
   no clock and no nonce); the target is `*` or the node that wrote the entry; the method,
   path and body make the carried command over that store (re-derived as the route does:
   `stamped`, a release's history for its rollback; never trusted); `Grants::of` lets the
@@ -436,7 +455,7 @@ Slice 2 makes the entry mean something:
   without bound. Time is only the entries' `expires`.
 - **Only the leader moves the format and writes Signed.** `/v1/raft/write` and a control
   node's own writes (`own_writes::checked`) refuse a Signed entry from any other node, and
-  a `Mark`, `MarkSigned` or `MarkChecked` above the store's format. One at or below it is a
+  a `Mark`, `MarkSigned`, `MarkChecked` or `MarkTimed` above the store's format. One at or below it is a
   no-op and is taken: an older follower's relayed write waits on a `Mark` as its barrier.
   This build's barrier is an empty `Patch`.
 - **What slice 2 leaves:**
@@ -445,13 +464,12 @@ Slice 2 makes the entry mean something:
     other bare spec write by slice 6 (below).
   - A Signed entry's `at` is not compared on `Apply` or `Rollback`: the revision and
     `born` the leader stamps are taken as carried.
-  - A header held back can be applied late, past its `expires`, and after a newer one
-    from the same signer. Apply has no clock. Each signer's book is measured only by
-    that signer's newest `expires`, so a header stays good until the book holds one
-    expiring 300 s (`SIGNED_SKEW`) or more after it.
-  - A newest `expires` across all signers was weighed and not done. One signer, or a
-    taken leader, writing a far-future `expires` would lock every other signer out for
-    good.
+  - Through format 4 a held request can still be applied after expiry until the
+    same signer advances its nonce book. Format 5 bounds backdating once a newer
+    signed entry advances the stored time. A compromised leader that withholds all
+    newer signed entries can still claim an old time. There is no independent
+    wall clock at apply. A leader with a valid signature expiring far in the future
+    can also advance the stored time too far and prevent later signed writes.
   - A definition or a key that changes between the write and its apply can refuse a
     write the leader took. The signer sends it again.
   - A refused entry replayed from the log is audited again.
@@ -471,15 +489,25 @@ nodes too, and a replay decides alike.
   address, `ca` and `view`, is the node's own, held by layer 2). A refusal applies nothing
   and is audited as `signed`, with the keys it touched as its targets. An open cluster, and a store below format 4, take
   them as before: the hook decides nothing until `Store::checking()`.
-- **The certificate route writes its Identity Signed.** The admin signs an empty
-  `POST /v1/identities/NAME/certificate` at the CA node's local socket; the node makes the
-  key after the signature and writes the Identity (with its `publicKey`) as a Signed entry
-  around it. Every node takes it through `certified`: one `Apply` of the Identity as the
-  store has it, with only a valid P-256 `publicKey` changed. A forged or changed entry is
-  refused. The route is signed but never relayed (`Relay::signs` is the wrap predicate,
-  `Relay::carries` the relay one): the route answers only on the CA node while it leads. A
-  CA node that does not lead says so (and the leader, not holding the CA key, answers
-  `CA_ELSEWHERE`); passing the request on is a follow-up, not built here.
+- **The certificate route writes its Identity Signed.** The admin signs
+  `POST /v1/identities/NAME/certificate` at the CA node's local socket, with the body
+  `{"publicKey": PEM}`: the key the person made (`kith identity cert` makes it on the
+  person's machine, and only its public half is sent, so the CA node never sees the private
+  half; the reply has no key). The CA node signs that key and writes the Identity (with its
+  `publicKey`) as a Signed entry around the request. That entry is taken only from store format
+  7 (`KEY_SENT_FORMAT`, which the store-format batch raises FORMAT to, with its mark): a build
+  before it refuses every body there, so below 7 the route refuses the key before anything is
+  written, the leader refuses to propose it, and `certified` refuses it at apply, all with the
+  same message. The command still works with `--node-key` (the node makes the key, as before).
+  Unsigned requests are bare Applies, which every build decides alike, so they are not gated.
+  Every node takes it through `certified`:
+  one `Apply` of the Identity as the store has it, with only a valid P-256 `publicKey`
+  changed, and that key the one the admin signed. A forged or changed entry is refused. An
+  empty body is still accepted, as older clients send it: the node makes the key, and the
+  reply carries it. The route is signed and relayed as an entry, not as the request: a CA
+  node that does not lead passes the signed entry to the leader, which admits it before it
+  is logged (`admit_before_logging`, the same check every node makes at its apply), and the
+  apply decides again. The route answers only on the CA node, which holds the CA key.
 - **A signed write sent to a follower over TLS** is relayed as it came (method, path, body
   and header unchanged), and the leader writes it Signed; both nodes apply it alike. Bare,
   the follower and the local socket refuse it, as in layer 1.
@@ -595,15 +623,18 @@ nodes too, and a replay decides alike.
   A node whose `spec.ingress` the admin did not set cannot: its own status (`serves.ingress`) is
   not enough. A control node that serves ingress and orders certificates without `spec.ingress`
   set is refused under `required` (the leader's own orders are not).
-- **Not checked before the leader proposes it:** the signature of a follower's `Signed` entry is
-  checked at apply, on every node, not by the leader before it puts the entry in the log. The
-  leader's store may be a moment behind the follower's (a claim or an Ingress it has not applied),
-  and a refusal then would drop a valid write; a refused entry is audited by every node and takes
-  no nonce. The cost is a taken follower's entries in the log, bounded by what a node may write.
-- **What a taken leader can still do:** put its own `publicKey` on an Identity the admin
-  signed the route for: `certified` checks the key is a valid P-256 point and that nothing
-  else changed, but not whose it is, as the key is made after the signature (see "What
-  stays open").
+- **Checked by the leader before it proposes it:** the leader admits a node's own `Signed`
+  write before it is logged (`admit_before_logging`), on the store once it has the index the
+  node had applied (the `x-kith-applied` header, waited for up to 10 s). So a write every node
+  would refuse is refused before it is logged, and audited. Without the header, or past the
+  wait, the write is proposed as before and the apply decides, since a store that is behind
+  would refuse a valid write. The certificate route's entry is always checked: after the wait,
+  on the store as it is, caught up or not, and refused if the check fails. A refused entry
+  takes no nonce.
+- **What a taken leader can still do:** with a certificate request that has no body (an older
+  client), put its own `publicKey` on the Identity: `certified` checks the key is a valid
+  P-256 point and that nothing else changed, but not whose it is, as the key is made after the
+  signature (see "What stays open"). A request that names its key is held to that key.
 
 ## Why not short-lived node certificates
 
@@ -621,9 +652,11 @@ They were weighed and are not part of this:
 - **The CA node mints.** Whoever takes the node with the CA key
   (crates/kithd/src/pki.rs:261-266, crates/kithd/src/pki.rs:275) can issue any certificate
   (crates/kithd/src/pki.rs:125-160). With layer 3 a new node certificate still needs a Node
-  admitted by a signed write, and a new person's still needs an Identity with that key. But
-  `issue_user` makes the person's key on the CA node (crates/kithd/src/pki.rs:144), so the
-  CA node saw every key it made. Moving key making to the person's side is its own task.
+  admitted by a signed write, and a new person's still needs an Identity with that key. The
+  person's key is now made on the person's machine (`kith identity cert`, T-1407), and the CA
+  node signs only the public half it is sent. `issue_user`, which makes the key on the CA
+  node, serves the older clients that send no key (crates/kithd/src/pki.rs:144), so the CA
+  node still sees the keys those clients are given.
 - **Secrets are readable by any control node.** Every control node keeps the whole store.
   Nothing here changes that. adr-workers.md does it for workers only.
 - **A passphrase typed at a taken node.** It is the admin key, taken. Layers 1 to 3 stop a

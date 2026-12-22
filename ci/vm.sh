@@ -247,7 +247,7 @@ has said something of kithd's (a line containing "kithd"), 1 if it did not.
                    --no-filter (and holding a directory open: refused); then kithd
                    killed under a pod: started again, the pod the same process
   --test nested    instead: one node with an image that holds bash, bubblewrap and kithd; a Job in it for
-                   kith's defaults, then five variants: unconfined seccomp, userNamespaces, both, runAsUser 0;
+                   kith's defaults, then six variants: unconfined seccomp, userNamespaces, both, userNamespaces with cgroupDelegation, runAsUser 0;
                    each starts a user namespace, bubblewrap and kithd in agent mode, and
                    says what refused it, the guest kernel's settings and the smallest opening
                    that let it run. It changes no default (KITH_NESTED_OUT: where the rows go)
@@ -544,6 +544,12 @@ said_in() {
 # Machine waits match literal text, including brackets and leading hyphens.
 machine_said() { said_in "$1" "$2" F; }
 
+# said_count FILE TEXT: how many lines say TEXT (literal), a line a kernel record split counted once, as said_in reads it.
+said_count() {
+    [ -f "$1" ] || { echo 0; return; }
+    sed -z -E 's/\[ *[0-9]+\.[0-9]+\] [^\r\n]*\r?\n//g' "$1" | grep -acF -- "$2"
+}
+
 # --selftest-said: said_in on fixture logs. A kernel stack-depth record can land in the middle of a
 # line the guest writes; the line then reads as two. The match must hold for that, and must fail when
 # the line is absent. Needs sh, grep, sed and mktemp.
@@ -560,6 +566,12 @@ if [ "$selftest" = said ]; then
     printf 'kithd: init: the state partition now ends where its disk does: 4[    2.009341] EXT4-fs (vda7): mounted filesystem with ordered data mode\r\n07 MB\r\n' >"$st/ext4"
     printf 'still on its disk: no other node holds it[    1.322101] EXT4-fs (dm-1): mounted\r\n yet\r\n-[ready]\r\n' >"$st/beta"
     bad=0
+    # A loop condition (until or while) that greps a console log (a .log file) must use machine_said or
+    # said_count: a raw grep misses a line a kernel record split (T-1735). This catches only such loop
+    # conditions on one line. It does not catch a raw grep after a wait, nor a wait on a raw disk image
+    # (as worker.sh's), which is not a console log; those stay raw.
+    raw=$(grep -nE '(until|while) .*grep -a[a-zA-Z]*F.*\.log' "$(dirname "$0")"/vm/*.sh) || true
+    [ -z "$raw" ] || { echo "vm.sh: selftest: FAIL: a wait on a console log uses a raw grep, not machine_said:" >&2; echo "$raw" >&2; bad=1; }
     machine_said "$st/beta" 'still on its disk: no other node holds it yet' || { echo "vm.sh: selftest: FAIL: machine missed the state line" >&2; bad=1; }
     machine_said "$st/beta" '-[ready]' || { echo "vm.sh: selftest: FAIL: machine missed literal brackets" >&2; bad=1; }
     ! machine_said "$st/beta" 'holds it yet.' || { echo "vm.sh: selftest: FAIL: machine invented the suffix" >&2; bad=1; }
@@ -572,6 +584,8 @@ if [ "$selftest" = said ]; then
     said_in "$st/beside" 'reboot: Restarting system' || { echo "vm.sh: selftest: FAIL: a line beside a record does not match" >&2; bad=1; }
     ! said_in "$st/absent" 'reboot: Restarting system' || { echo "vm.sh: selftest: FAIL: a split line matches with its second half absent" >&2; bad=1; }
     ! said_in "$st/other" 'reboot: Restarting system' || { echo "vm.sh: selftest: FAIL: an absent line matches" >&2; bad=1; }
+    [ "$(said_count "$st/split" 'reboot: Restarting system')" = 1 ] || { echo "vm.sh: selftest: FAIL: a line split by a record is not counted once" >&2; bad=1; }
+    [ "$(said_count "$st/absent" 'reboot: Restarting system')" = 0 ] || { echo "vm.sh: selftest: FAIL: an absent line is counted" >&2; bad=1; }
     rm -rf "$st"
     [ "$bad" = 0 ] || exit 1
     echo "vm.sh: selftest ok: said matches a line a kernel record was interleaved into, and not an absent one"

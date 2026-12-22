@@ -38,9 +38,129 @@ const LIMIT: usize = 96 << 20;
 /// The MiB of signed bodies held at once before their signatures are checked: callers whose
 /// signatures do not hold (a taken node sending many large ones) wait for each other here,
 /// instead of each holding [`LIMIT`].
-static HOLDING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+const ROOM: usize = 128;
 
-/// The MiB a body takes from [`HOLDING`] while it is read: what its `Content-Length` says, or
+/// The MiB the TLS port's signed bodies may hold for one node that sends them, so that no one
+/// node fills [`ROOM`] for the others.
+const PER_NODE: usize = 96;
+
+/// How long a signed body may go without a byte of it arriving (a peer that stops sending holds
+/// its room no longer than this): the patience every other body is given (`raft.rs`).
+const BODY_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
+
+/// How long a signed body waits for its room before it is answered 503, the same as its patience.
+const ROOM_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
+
+/// The rate, in bytes a second, a signed body must at least keep up to be read whole: its whole
+/// deadline is [`BODY_PATIENCE`] plus its declared size at this rate.
+const MIN_RATE: usize = if cfg!(test) { 16 << 10 } else { 1 << 20 };
+
+/// The deadline a signed body of `most` bytes has for all of it (see [`read`]).
+fn body_deadline(most: usize) -> std::time::Duration {
+    BODY_PATIENCE + std::time::Duration::from_secs((most / MIN_RATE) as u64)
+}
+
+/// The rooms a signed body is read into: the room of the kind of request (the admin's socket's,
+/// or the TLS port's), and, on the TLS port, the share of that room its sender's node may hold.
+#[derive(Clone)]
+pub struct Rooms {
+    all: Arc<tokio::sync::Semaphore>,
+    node: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+/// The rooms of the admin's socket: a peer node holds none of them.
+static LOCAL: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(ROOM)));
+
+/// The room of the TLS port, which every peer node shares.
+static PEERS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(ROOM)));
+
+/// Each node's share of the TLS port's room, made when the node first sends.
+static SHARES: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+impl Rooms {
+    /// The admin's socket's room.
+    pub fn local() -> Rooms {
+        Rooms {
+            all: LOCAL.clone(),
+            node: None,
+        }
+    }
+
+    /// The TLS port's room, for a request `node` sent.
+    pub fn peer(node: &str) -> Rooms {
+        let mut shares = SHARES.lock().expect("nothing panics holding the shares");
+        let share = shares
+            .entry(node.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PER_NODE)));
+        Rooms {
+            all: PEERS.clone(),
+            node: Some(share.clone()),
+        }
+    }
+
+    /// `pages` MiB of this room, and of the sender's share: the share first, so that a node
+    /// waiting for its own share holds none of the room the others need. Waits [`ROOM_PATIENCE`],
+    /// then answers 503 (the request is sent again).
+    async fn hold(&self, pages: u32) -> Result<Room, (StatusCode, String)> {
+        let wait = async {
+            let node = match &self.node {
+                Some(node) => Some(
+                    node.clone()
+                        .acquire_many_owned(pages)
+                        .await
+                        .expect("the rooms are never closed"),
+                ),
+                None => None,
+            };
+            let all = self
+                .all
+                .clone()
+                .acquire_many_owned(pages)
+                .await
+                .expect("the rooms are never closed");
+            Room { all, node, pages }
+        };
+        let busy = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "this node's room for signed requests is full: send it again (none came in {} s)",
+                ROOM_PATIENCE.as_secs()
+            ),
+        );
+        tokio::time::timeout(ROOM_PATIENCE, wait).await.map_err(|_| busy)
+    }
+}
+
+/// The MiB of a room a signed body holds: taken from its kind's room, and from its sender's
+/// share, until its signature has been checked and, relayed, until the relay has answered.
+#[derive(Debug)]
+pub struct Room {
+    all: tokio::sync::OwnedSemaphorePermit,
+    node: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The MiB held.
+    pub pages: u32,
+}
+
+impl Room {
+    /// Gives back what is held past `pages` (a body that turned out smaller than the room it was
+    /// held in for), and keeps the rest.
+    fn shrink(mut self, pages: u32) -> Room {
+        if pages < self.pages {
+            let surplus = (self.pages - pages) as usize;
+            drop(self.all.split(surplus));
+            if let Some(node) = &mut self.node {
+                drop(node.split(surplus));
+            }
+            self.pages = pages;
+        }
+        self
+    }
+}
+
+/// The MiB a body takes from its room while it is read: what its `Content-Length` says, or
 /// [`LIMIT`] where it says none; and the most of it read.
 fn held(length: Option<&str>) -> (u32, usize) {
     let bytes = length
@@ -260,6 +380,9 @@ fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]
     let route = uri.path();
     let applied = |resources: Vec<Resource>| -> Result<Command, String> {
         resources.iter().try_for_each(Resource::submitted_by_node)?;
+        if let Some(why) = crate::api::node_key_refused(signer, &resources) {
+            return Err(why);
+        }
         let resources = crate::api::stamped(store, signer, resources);
         Ok(Command::Apply { resources, at: 0 })
     };
@@ -279,10 +402,7 @@ fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]
             if key.starts_with("NodeKey/") {
                 return Err("a NodeKey is not rolled back".into());
             }
-            if !["Release/", "Source/", "KindDefinition/", "Package/"]
-                .iter()
-                .any(|kind| key.starts_with(kind))
-            {
+            if !crate::api::writer_key(&key) {
                 return Ok(Command::Rollback { key, to, at: 0 });
             }
             let history = store.history(&key).map_err(|e| e.to_string())?;
@@ -342,11 +462,12 @@ pub fn certificate_of(path: &str) -> Option<&str> {
     crate::pki::valid_name(name).ok().map(|()| name)
 }
 
-/// Is `carried` what the certificate route makes for `name` (the admin's `POST` of no body)? The
-/// key is made by the node that holds the CA, after the admin has signed, so it cannot be derived:
-/// the entry is one Apply of the Identity `name` as `store` has it (or a new one), its `publicKey`
-/// a P-256 key, and no more changed. (A taken leader can still put another key there: the admin
-/// signed no key. It cannot change another Identity or another field.)
+/// Is `carried` what the certificate route makes for `name` (the admin's `POST`, with no body, or
+/// with the `publicKey` the person made in it)? The key a node makes is made by the node that holds
+/// the CA, after the admin has signed, so it cannot be derived: the entry is one Apply of the
+/// Identity `name` as `store` has it (or a new one), its `publicKey` a P-256 key, and no more
+/// changed. Where the admin sent a key, the Identity carries that key and no other. (With no body,
+/// a taken leader can still put another key there: the admin signed no key.)
 fn certified(
     store: &Store,
     signer: &Caller,
@@ -355,9 +476,51 @@ fn certified(
     body: &[u8],
     carried: &Command,
 ) -> Result<(), String> {
+    certified_at(kith_store::format_of(store), store, signer, name, method, body, carried)
+}
+
+/// The store format from which a certificate entry may carry the key the admin sent. Until then a
+/// build before it refuses every such body, so the same entry would split the members. The rule
+/// that raises FORMAT to this (with its replicated mark) is the store-format batch's.
+pub const KEY_SENT_FORMAT: u32 = 7;
+
+/// Why a certificate with a key the person made is refused at `format`: the cluster's format has to
+/// be raised first, and the command without a local key (its node's own) still works.
+pub fn key_sent_refusal(format: u32) -> String {
+    format!(
+        "a certificate for a key the person made is refused: this cluster's store format is {format}, \
+         and it has to be raised to {KEY_SENT_FORMAT} first (every member must be updated before it is); \
+         `kith identity cert NAME --node-key` makes the key on the node and still works"
+    )
+}
+
+/// [`certified`] for a store at `format`.
+fn certified_at(
+    format: u32,
+    store: &Store,
+    signer: &Caller,
+    name: &str,
+    method: &str,
+    body: &[u8],
+    carried: &Command,
+) -> Result<(), String> {
     let differs = || format!("the command it carries is not what a certificate for {name} makes");
-    if method != "POST" || !body.is_empty() || *signer != Caller::Admin {
-        return Err(format!("a certificate for {name} is the admin's POST with no body"));
+    // The admin's POST, with no body (the key is the node's own, which it carries) or with the key
+    // the person made (T-1407): the Identity must then carry that key and no other. Before
+    // KEY_SENT_FORMAT the build before this one refuses every such body, so no member takes one.
+    let sent = match body.is_empty() {
+        true => None,
+        false => {
+            if format < KEY_SENT_FORMAT {
+                return Err(key_sent_refusal(format));
+            }
+            Some(crate::cluster::certificate_key(body).map_err(|e| format!("a certificate for {name}: {e}"))?)
+        }
+    };
+    if method != "POST" || *signer != Caller::Admin {
+        return Err(format!(
+            "a certificate for {name} is the admin's POST, with no body or with its publicKey"
+        ));
     }
     let Command::Apply { resources, .. } = carried else {
         return Err(differs());
@@ -368,6 +531,11 @@ fn certified(
     let key = made.spec["publicKey"].as_str();
     if key.and_then(p256_point).is_none() {
         return Err(format!("the publicKey of Identity {name} is not a P-256 public key"));
+    }
+    if sent.as_deref().is_some_and(|sent| Some(sent) != key) {
+        return Err(format!(
+            "the publicKey of Identity {name} is not the one the admin sent"
+        ));
     }
     // Everything else is as it stands (the revision is the store's).
     let mut was = store
@@ -462,6 +630,7 @@ fn targets(command: &Command) -> Vec<String> {
 /// no clock (its time is its `expires`, as the book reads it).
 pub fn admit(store: &Store, cluster: &str, command: &Command, leader: kith_store::NodeId) -> Result<(), String> {
     let Command::Signed {
+        proposed_at,
         header,
         method,
         path,
@@ -477,6 +646,9 @@ pub fn admit(store: &Store, cluster: &str, command: &Command, leader: kith_store
         return Err("the store is not in format 4, where every member checks signed entries".into());
     }
     let said = kith_store::header(header)?;
+    store
+        .check_entry_time(*proposed_at, said.expires)
+        .map_err(|e| e.to_string())?;
     let target = said.target;
     if target != "*" && kith_store::node_id(target) != leader {
         return Err(format!("signed for {target}, not for the node that wrote it"));
@@ -561,10 +733,10 @@ pub struct Relay {
     pub body: axum::body::Bytes,
     /// Who signed it, as the FOR header names them.
     pub who: Caller,
-    /// The room this request holds in [`HOLDING`], kept while the relay is held: its body is
-    /// held with it until the leader has answered.
+    /// The room this request holds ([`Room`]), kept while the relay is held: its body is held
+    /// with it until the leader has answered.
     #[allow(dead_code, reason = "held for its drop: the room is given back when the relay is")]
-    pub room: Arc<tokio::sync::SemaphorePermit<'static>>,
+    pub room: Arc<Room>,
 }
 
 impl Relay {
@@ -599,13 +771,7 @@ impl Relay {
 
 impl Signed {
     /// This request as it came (`method`, `path`, `body`), to be passed on as it is.
-    fn relayed(
-        mut self,
-        method: &str,
-        path: &str,
-        body: &axum::body::Bytes,
-        room: tokio::sync::SemaphorePermit<'static>,
-    ) -> Signed {
+    fn relayed(mut self, method: &str, path: &str, body: &axum::body::Bytes, room: Room) -> Signed {
         self.relay = Some(Relay {
             method: method.into(),
             path: path.into(),
@@ -663,15 +829,56 @@ pub fn pass_on(call: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     }
 }
 
-/// The request back, its body read whole, and what it holds; and its room in [`HOLDING`],
-/// held until the signature has been checked.
-async fn read(request: Request) -> Result<(Request, axum::body::Bytes, tokio::sync::SemaphorePermit<'static>), String> {
+/// The request back, its body read whole, and what it holds: its room in `rooms`, held until
+/// the signature has been checked. A body with nothing in it holds one MiB; one that says its
+/// length holds that; one that says none holds [`LIMIT`] while it is read, and gives back the rest
+/// once it is. A refusal says why, by its status: 503 for a full room, 408 for a body that stopped
+/// arriving or ran past its deadline, 413 for a length limit alone, 400 for a body that broke off.
+async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::Bytes, Room), (StatusCode, String)> {
+    use futures_util::StreamExt;
+    use hyper::body::Body as _;
     let (parts, body) = request.into_parts();
     let length = parts.headers.get(axum::http::header::CONTENT_LENGTH);
-    let (room, most) = held(length.and_then(|length| length.to_str().ok()));
-    let room = HOLDING.acquire_many(room).await.expect("HOLDING is never closed");
-    let bytes = axum::body::to_bytes(body, most).await;
-    let bytes = bytes.map_err(|e| format!("a signed request's body is at most {} MiB: {e}", LIMIT >> 20))?;
+    let (pages, most) = match body.is_end_stream() {
+        true => (1, 0),
+        false => held(length.and_then(|length| length.to_str().ok())),
+    };
+    let room = rooms.hold(pages).await?;
+    let mut chunks = std::pin::pin!(body.into_data_stream());
+    let mut bytes = Vec::new();
+    // The whole body has a deadline too, scaled to what it declares by the rate it must at least
+    // keep: a peer that trickles holds its room no longer than that, though no gap is long enough
+    // to be let go by [`BODY_PATIENCE`].
+    let deadline = tokio::time::Instant::now() + body_deadline(most);
+    loop {
+        let next = tokio::time::timeout(BODY_PATIENCE, tokio::time::timeout_at(deadline, chunks.next())).await;
+        let chunk = match next {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) | Err(_) => {
+                let why = format!(
+                    "a signed request's body was not sent in time (its gaps {} s, its whole {} s), and is let go",
+                    BODY_PATIENCE.as_secs(),
+                    body_deadline(most).as_secs()
+                );
+                return Err((StatusCode::REQUEST_TIMEOUT, why));
+            }
+        };
+        // (413 is for a length limit alone: a body that breaks off is a broken request.)
+        let chunk = chunk.map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("a signed request's body is not read: {e}"),
+            )
+        })?;
+        if bytes.len() + chunk.len() > most {
+            let why = format!("a signed request's body is at most {} MiB", LIMIT >> 20);
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, why));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let bytes = axum::body::Bytes::from(bytes);
+    let room = room.shrink(bytes.len().div_ceil(1 << 20).max(1) as u32);
     Ok((Request::from_parts(parts, Body::from(bytes.clone())), bytes, room))
 }
 
@@ -732,29 +939,34 @@ pub async fn passed(
     node: &str,
     named: &Caller,
     request: Request,
-) -> (Request, Result<Option<Signed>, String>) {
+) -> (Request, Result<Option<Signed>, (StatusCode, String)>) {
     let (method, path) = (request.method().to_string(), path(&request));
     // (A write to the log may be signed for `*`: a control node passes it on to the leader.)
     let log = method != "GET";
+    // (A signature that does not hold is a refusal of the caller: 403. A body that could not be
+    // read is refused by its own status, see [`read`].)
+    let checked = |header: Option<&str>, asked: &Asked| {
+        hop(shared, node, header, asked, Some(named), log).map_err(|why| (StatusCode::FORBIDDEN, why))
+    };
     let Some(header) = header(&request) else {
         let asked = Asked {
             method: &method,
             path: &path,
             body: &[],
         };
-        return (request, hop(shared, node, None, &asked, Some(named), log));
+        return (request, checked(None, &asked));
     };
-    let (request, bytes, room) = match read(request).await {
+    let (request, bytes, room) = match read(request, &Rooms::peer(node)).await {
         Ok(read) => read,
         // (The body is gone: refused, whatever the setting.)
-        Err(why) => return (Request::new(Body::empty()), Err(why)),
+        Err(refused) => return (Request::new(Body::empty()), Err(refused)),
     };
     let asked = Asked {
         method: &method,
         path: &path,
         body: &bytes,
     };
-    let signed = hop(shared, node, Some(&header), &asked, Some(named), log);
+    let signed = checked(Some(&header), &asked);
     (
         request,
         signed.map(|signed| signed.map(|signed| signed.relayed(&method, &path, &bytes, room))),
@@ -800,9 +1012,9 @@ pub async fn local(State(shared): State<Arc<Shared>>, request: Request, next: Ne
         request.extensions_mut().insert(caller);
         return next.run(request).await;
     };
-    let (mut request, bytes, room) = match read(request).await {
+    let (mut request, bytes, room) = match read(request, &Rooms::local()).await {
         Ok(read) => read,
-        Err(why) => return refused(StatusCode::PAYLOAD_TOO_LARGE, why),
+        Err((status, why)) => return refused(status, why),
     };
     let asked = Asked {
         method: &method,
@@ -878,7 +1090,8 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::Report { .. }
         | Command::Mark
         | Command::MarkSigned
-        | Command::MarkChecked => return Ok(None),
+        | Command::MarkChecked
+        | Command::MarkTimed => return Ok(None),
     }
     Ok(Some(after))
 }
@@ -914,6 +1127,17 @@ pub fn guard(store: &Store, command: &Command, signed: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// A room of one MiB, held: what a relayed request keeps in [`Relay`].
+#[cfg(test)]
+pub(super) fn test_room() -> Room {
+    let all = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap();
+    Room {
+        all,
+        node: None,
+        pages: 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +1170,227 @@ mod tests {
             path: "/v1/logs/Workload/default/web?follow=true",
             body: b"abc",
         }
+    }
+
+    /// A request that declares `length` bytes of body and never sends them.
+    fn stalled(length: &str) -> Request {
+        let body = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+        Request::builder()
+            .method("POST")
+            .uri("/v1/apply")
+            .header(axum::http::header::CONTENT_LENGTH, length)
+            .body(Body::from_stream(body))
+            .unwrap()
+    }
+
+    /// A signed body that says it is `length` bytes and is `body`.
+    fn sent(method: &str, length: Option<&str>, body: Body) -> Request {
+        let mut request = Request::builder().method(method).uri("/v1/apply");
+        if let Some(length) = length {
+            request = request.header(axum::http::header::CONTENT_LENGTH, length);
+        }
+        request.body(body).unwrap()
+    }
+
+    /// A stalled body holds its room only until its deadline, and then it is refused as one
+    /// that was not sent: the read gives its room back and returns.
+    #[tokio::test]
+    async fn a_stalled_signed_body_is_let_go_and_its_room_given_back() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), read(stalled("100663296"), &rooms));
+        let refused = read.await.expect("a stalled body is never let go");
+        assert!(refused.is_err(), "a body that never arrives is refused");
+        assert_eq!(rooms.all.available_permits(), ROOM, "its room is given back");
+    }
+
+    /// A signed GET has no body: it holds one MiB of the room, not the [`LIMIT`] it would hold
+    /// where no length is said, so two of them do not wait for each other.
+    #[tokio::test]
+    async fn a_signed_get_with_no_body_holds_one_mib_not_the_limit() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let (_, _, room) = read(sent("GET", None, Body::empty()), &rooms).await.unwrap();
+        assert_eq!((room.pages, rooms.all.available_permits()), (1, ROOM - 1));
+    }
+
+    /// A chunked body that says no length holds the one MiB it turns out to be once it is read.
+    #[tokio::test]
+    async fn a_small_chunked_body_gives_back_the_room_it_does_not_use() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let (_, bytes, room) = read(sent("POST", None, Body::from("abc")), &rooms).await.unwrap();
+        assert_eq!(&bytes[..], b"abc");
+        assert_eq!((room.pages, rooms.all.available_permits()), (1, ROOM - 1));
+    }
+
+    /// A peer node that fills its own share of the TLS port's room (through `Rooms::peer`, the share
+    /// that node name really has) makes a second body from that node wait, while another node's
+    /// body, through its own share, and the admin's socket are served at once.
+    #[tokio::test]
+    async fn a_peer_that_fills_its_share_waits_while_another_node_is_served() {
+        // (The share is made by `Rooms::peer` for the name, before the filler runs: read it here.)
+        let share = Rooms::peer("share-test-a");
+        let share = share.node.expect("a peer has a share of the TLS room");
+        let filler = tokio::spawn(async {
+            let rooms = Rooms::peer("share-test-a");
+            read(stalled("100663296"), &rooms).await
+        });
+        let full = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while share.available_permits() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        full.expect("the stalled body of node a holds its whole share");
+        let second = tokio::spawn(async {
+            let rooms = Rooms::peer("share-test-a");
+            read(stalled("1048576"), &rooms).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!second.is_finished(), "a second body from node a waits for its share");
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read(sent("POST", Some("2"), Body::from("ab")), &Rooms::peer("share-test-b")),
+        )
+        .await;
+        assert!(other.expect("node b is not held by node a's share").is_ok());
+        let local = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read(sent("POST", Some("2"), Body::from("ab")), &Rooms::local()),
+        )
+        .await;
+        assert!(local.expect("the admin's socket is not held by node a").is_ok());
+        filler.abort();
+        second.abort();
+    }
+
+    /// The whole body has a deadline scaled to its declared size: one that trickles a byte at a time
+    /// is let go at it, though no gap between its bytes is long enough to be let go.
+    #[tokio::test]
+    async fn a_body_that_trickles_is_let_go_at_the_deadline_its_declared_size_gives_it() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let trickle = futures_util::stream::unfold(0u32, |n| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Some((
+                Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(b"x")),
+                n + 1,
+            ))
+        });
+        let started = std::time::Instant::now();
+        let read = read(sent("POST", Some("65536"), Body::from_stream(trickle)), &rooms);
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(30), read).await;
+        let (status, _) = refused.expect("a trickling body is never let go").expect_err("refused");
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(rooms.all.available_permits(), ROOM, "its room is given back");
+    }
+
+    /// An honest body of the same declared size, arriving at the minimum rate or above it, is read
+    /// whole: its deadline is not the trickler's.
+    #[tokio::test]
+    async fn a_slow_body_at_the_minimum_rate_is_read_whole() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let parts = futures_util::stream::unfold(0u32, |n| async move {
+            if n == 4 {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Some((
+                Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(vec![7u8; 16384])),
+                n + 1,
+            ))
+        });
+        let read = read(sent("POST", Some("65536"), Body::from_stream(parts)), &rooms);
+        let (_, bytes, _) = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+            .await
+            .expect("an honest body is read")
+            .unwrap();
+        assert_eq!(bytes.len(), 65536);
+    }
+
+    /// A body that breaks off is a broken request (400); 413 is for a length limit alone.
+    #[tokio::test]
+    async fn a_body_that_breaks_off_is_400_and_one_over_its_length_is_413() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let broken = futures_util::stream::iter(vec![
+            Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(b"ab")),
+            Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")),
+        ]);
+        let (status, _) = read(sent("POST", Some("10"), Body::from_stream(broken)), &rooms)
+            .await
+            .expect_err("refused");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = read(sent("POST", Some("2"), Body::from("abcde")), &rooms)
+            .await
+            .expect_err("refused");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// (Format gate) A certificate entry that carries the key the admin sent is refused where the
+    /// store is format 4, as the build before it refuses every such body, and taken where the store
+    /// is at [`KEY_SENT_FORMAT`]. (No store is at that format until its marks exist: the decision is
+    /// tested as the format it is made on.)
+    #[test]
+    fn a_certificate_entry_with_a_key_is_refused_at_format_4_and_taken_at_format_7() {
+        let theirs = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let theirs = theirs.public_key_pem();
+        let body = serde_json::json!({ "publicKey": theirs }).to_string();
+        let entry = certificate_entry(
+            "alice",
+            5,
+            body.as_bytes(),
+            body.as_bytes(),
+            certified_identity("alice", &theirs),
+        );
+        let mut at_four = required_store();
+        assert_eq!(
+            feed(&mut at_four, std::slice::from_ref(&entry)),
+            [false],
+            "refused at format 4"
+        );
+        assert!(at_four.get("Identity/alice").is_none());
+        let carried = certified_identity("alice", &theirs);
+        let store = required_store();
+        let taken = certified_at(
+            KEY_SENT_FORMAT,
+            &store,
+            &Caller::Admin,
+            "alice",
+            "POST",
+            body.as_bytes(),
+            &carried,
+        );
+        assert!(taken.is_ok(), "taken at format {KEY_SENT_FORMAT}: {taken:?}");
+        let before = certified_at(
+            KEY_SENT_FORMAT - 1,
+            &store,
+            &Caller::Admin,
+            "alice",
+            "POST",
+            body.as_bytes(),
+            &carried,
+        );
+        assert!(before.is_err(), "refused one format below it");
     }
 
     /// The header, signed by `sign` over `message` (as [`bytes`] makes it, or changed).
@@ -1396,6 +1841,7 @@ mod tests {
         let message = bytes(CLUSTER, target, &asked, who, expires, nonce);
         let sig = base64::engine::general_purpose::STANDARD.encode(sign(message.as_bytes()));
         Command::Signed {
+            proposed_at: None,
             header: format!("v1; who={who}; target={target}; expires={expires}; nonce={nonce}; sig={sig}"),
             method: "POST".into(),
             path: "/v1/apply".into(),
@@ -1424,6 +1870,33 @@ mod tests {
             admit(store, CLUSTER, command, leader).is_ok() && kith_store::run(store, command.clone()).is_ok()
         };
         log.iter().map(|command| taken(store, command)).collect()
+    }
+
+    #[test]
+    fn held_admin_request_expires_at_apply_on_every_replica() {
+        let body = maps(&["held"]);
+        let entry = by_admin_entry("*", 1000, &nonce(1), &body, &body, applies(vec![map("held")]));
+        let at = |time| {
+            let mut value = entry.clone();
+            let Command::Signed { proposed_at, .. } = &mut value else {
+                unreachable!()
+            };
+            *proposed_at = Some(time);
+            value
+        };
+        let mut a = signing_store();
+        let mut b = signing_store();
+        let leader = kith_store::node_id(LEADER);
+        // Before the mark, entries without a time still replay as before.
+        admit(&a, CLUSTER, &entry, leader).unwrap();
+        for store in [&mut a, &mut b] {
+            kith_store::run(store, Command::MarkTimed).unwrap();
+            assert!(admit(store, CLUSTER, &entry, leader).is_err());
+            let why = admit(store, CLUSTER, &at(1301), leader).unwrap_err();
+            assert!(why.contains("1000") && why.contains("1301"), "{why}");
+            assert_eq!(feed(store, &[at(1301), at(1300), at(1300)]), [false, true, false]);
+        }
+        assert_eq!(serde_json::to_value(&a).unwrap(), serde_json::to_value(&b).unwrap());
     }
 
     /// Two nodes fed one log, a forgery of each sort in it, take the same entries and end the
@@ -1778,6 +2251,7 @@ mod tests {
         let message = bytes(CLUSTER, LEADER, &asked, "local socket", NOW, &nonce(n));
         let sig = base64::engine::general_purpose::STANDARD.encode(admin().sign(message.as_bytes()));
         Command::Signed {
+            proposed_at: None,
             header: format!(
                 "v1; who=local socket; target={LEADER}; expires={NOW}; nonce={}; sig={sig}",
                 nonce(n)
@@ -1794,6 +2268,41 @@ mod tests {
         let mut identity = new_identity(name);
         identity.spec["publicKey"] = public.into();
         applies(vec![identity])
+    }
+
+    /// (T-1407) A certificate for a key the person made: the admin signs the public key as the
+    /// body, and the Identity taken must carry that key and no other. A body that is not a
+    /// P-256 key, or an Identity with another key than the body's, is refused.
+    #[test]
+    fn access_certificate_route_takes_the_key_the_body_sent_and_no_other() {
+        let theirs = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let theirs = theirs.public_key_pem();
+        let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let other = other.public_key_pem();
+        let body = serde_json::json!({ "publicKey": theirs }).to_string();
+        let good = certificate_entry(
+            "alice",
+            1,
+            body.as_bytes(),
+            body.as_bytes(),
+            certified_identity("alice", &theirs),
+        );
+        // Below KEY_SENT_FORMAT the entry is refused whatever it carries (the format gate's own test
+        // says so); the key rules are those of KEY_SENT_FORMAT, asked of it directly.
+        let mut one = required_store();
+        assert_eq!(feed(&mut one, std::slice::from_ref(&good)), [false]);
+        assert!(one.get("Identity/alice").is_none());
+        let store = required_store();
+        let carried = certified_identity("alice", &theirs);
+        let at = |carried: &Command, body: &[u8]| {
+            certified_at(KEY_SENT_FORMAT, &store, &Caller::Admin, "alice", "POST", body, carried)
+        };
+        assert!(at(&carried, body.as_bytes()).is_ok(), "the key sent is the key held");
+        // Another key in the Identity than the body's: refused.
+        assert!(at(&certified_identity("alice", &other), body.as_bytes()).is_err());
+        // A body that is not a P-256 key: refused, whatever the Identity says.
+        let junk = b"{\"publicKey\":\"not a key\"}";
+        assert!(at(&certified_identity("alice", "not a key"), junk).is_err());
     }
 
     /// The certificate route's entry, signed by the admin, is taken on every node alike and
@@ -1878,6 +2387,7 @@ mod tests {
         };
         let bob_path = "/v1/identities/bob/certificate".to_string();
         let moved = Command::Signed {
+            proposed_at: None,
             header: header.clone(),
             method: method.clone(),
             path: bob_path,
@@ -1885,6 +2395,7 @@ mod tests {
             command: command.clone(),
         };
         let forged_sig = Command::Signed {
+            proposed_at: None,
             header: header.replace("sig=", "sig=AA"),
             method,
             path: "/v1/identities/alice/certificate".into(),
@@ -1937,7 +2448,7 @@ mod tests {
             path: path.into(),
             body: axum::body::Bytes::new(),
             who: Caller::Admin,
-            room: Arc::new(HOLDING.try_acquire_many(1).unwrap()),
+            room: Arc::new(test_room()),
         };
         let cert = relay("POST", "/v1/identities/alice/certificate");
         let identity = certified_identity("alice", "k");
@@ -1991,7 +2502,7 @@ mod tests {
                     path: path.into(),
                     body: axum::body::Bytes::copy_from_slice(body),
                     who: Caller::Admin,
-                    room: Arc::new(HOLDING.try_acquire_many(1).unwrap()),
+                    room: Arc::new(test_room()),
                 }),
             }
         };
@@ -2062,6 +2573,44 @@ mod tests {
         assert!(said.contains("may not"), "{said}");
     }
 
+    /// A signed apply of a NodeKey is refused where the entry is admitted, as `/v1/apply` refuses
+    /// it: each node checks a signed entry on its own, so a control node that passes one on is not
+    /// the only check on a node's key (T-1339).
+    #[test]
+    fn signed_apply_of_a_node_key_is_refused() {
+        let key = resource("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: { name: n9 }\nspec: { id: QUFB }\n");
+        let body = serde_json::to_vec(&vec![key]).unwrap();
+        let why = derived(
+            &signing_store(),
+            &crate::access::Caller::Admin,
+            "POST",
+            "/v1/apply",
+            &body,
+        )
+        .unwrap_err();
+        assert!(why.contains("kith node lock"), "{why}");
+    }
+
+    /// A signed rollback of a Repository goes back as an apply of its earlier revision, as a
+    /// Package's does, and not as a Rollback command: `derived` and `rolled_back` name the writers'
+    /// kinds, which include a Repository (api.rs `WRITER_KINDS`).
+    #[test]
+    fn signed_repository_rollback_is_an_apply_of_its_earlier_revision() {
+        let mut store = signing_store();
+        for url in ["a", "b"] {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: Repository\nmetadata: {{ name: hub }}\nspec: {{ url: 'oci://127.0.0.1:1/{url}' }}\n"
+            );
+            store.apply(resource(&text)).unwrap();
+        }
+        let back = "/v1/rollback/Repository/hub?to=1";
+        let command = derived(&store, &crate::access::Caller::Admin, "POST", back, b"").unwrap();
+        assert!(
+            matches!(command, Command::Apply { .. }),
+            "a Repository rollback is not an apply"
+        );
+    }
+
     /// A signer's book of nonces holds at most [`SIGNED_NONCES`] at once: past that its entries
     /// are refused, nothing taken, until a later `expires` lets the old ones go.
     #[test]
@@ -2119,7 +2668,7 @@ mod tests {
                     path: "/v1/apply".into(),
                     body: axum::body::Bytes::copy_from_slice(body),
                     who: Caller::Admin,
-                    room: Arc::new(HOLDING.try_acquire_many(1).unwrap()),
+                    room: Arc::new(test_room()),
                 }),
             }
         };
@@ -2144,6 +2693,13 @@ mod tests {
         shared.write(Command::MarkChecked).await.unwrap();
         apply(2, &["b"], "b").await.unwrap();
         assert!(!book(2), "at format 4 the entry is signed, and its nonce taken");
+        assert_eq!(shared.store.lock().unwrap().store.entry_time(), None);
+        shared.write(Command::MarkTimed).await.unwrap();
+        let before = now();
+        apply(5, &["e"], "e").await.unwrap();
+        let time = shared.store.lock().unwrap().store.entry_time().unwrap();
+        assert!((before..=now()).contains(&time));
+        assert!(!book(5));
         // Its command is not what its body says: refused on every node, and written down.
         assert!(apply(3, &["c"], "x").await.is_err());
         let state = shared.store.lock().unwrap();

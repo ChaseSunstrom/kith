@@ -187,8 +187,11 @@ fn stage(from: impl Read, staged: &File, owner: (u32, u32), bound: u64, free: &d
                 let set = file.set_permissions(PermissionsExt::from_mode(mode));
                 set.and_then(|()| own(std::os::unix::fs::fchown(&file, uid, gid)))
                     .map_err(said)?;
-                if let Ok(at) = entry.header().mtime() {
-                    let _ = file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(at));
+                // (A time past the clock's range, as a tar's base-256 field can hold, is no time: `+` would panic.)
+                if let Ok(at) = entry.header().mtime()
+                    && let Some(at) = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(at))
+                {
+                    let _ = file.set_modified(at);
                 }
                 put.files += 1;
             }
@@ -486,12 +489,23 @@ fn list(root: &File, path: &str) -> Result<Value, String> {
         dir = sub(&dir, part, false).map_err(|e| format!("{}: {e}", part.to_string_lossy()))?;
     }
     let said = |e: io::Error| format!("{path}: {e}");
-    let mut found = Vec::new();
+    // Every name is read and sorted before any is looked at, so the listing is the first LISTED
+    // in name order (directories first), whatever order the disk gives them back in.
+    let mut found: Vec<(bool, OsString)> = Vec::new();
     for entry in std::fs::read_dir(within(&dir, ".".as_ref())).map_err(said)? {
-        let name = entry.map_err(said)?.file_name();
+        let entry = entry.map_err(said)?;
+        let name = entry.file_name();
         if parts.is_empty() && name == STAGING {
             continue;
         }
+        // (The entry's own kind, as the directory says it: a link is not followed to decide it.)
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        found.push((!is_dir, name));
+    }
+    found.sort();
+    let truncated = found.len() > LISTED;
+    let mut entries: Vec<Value> = Vec::new();
+    for (_, name) in found.into_iter().take(LISTED) {
         // (One that is gone since it was listed is no part of the listing.)
         let Ok(seen) = std::fs::symlink_metadata(within(&dir, &name)) else {
             continue;
@@ -510,15 +524,8 @@ fn list(root: &File, path: &str) -> Result<Value, String> {
             let to = std::fs::read_link(within(&dir, &name)).unwrap_or_default();
             shown["to"] = json!(to.to_string_lossy());
         }
-        found.push((kind != "dir", name, shown));
-        if found.len() > LISTED {
-            break;
-        }
+        entries.push(shown);
     }
-    found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let truncated = found.len() > LISTED;
-    found.truncate(LISTED);
-    let entries: Vec<Value> = found.into_iter().map(|(_, _, shown)| shown).collect();
     Ok(
         json!({ "path": parts.iter().collect::<std::path::PathBuf>().to_string_lossy(), "entries": entries, "truncated": truncated }),
     )
@@ -613,9 +620,9 @@ pub async fn get(
     }];
     let started = if dir.node == shared.members.me() {
         if at.path.is_empty() {
-            out(&shared, &dir)
+            out(&shared, &dir).await
         } else {
-            one(&shared, &dir, &at.path)
+            one(&shared, &dir, &at.path).await
         }
     } else {
         elsewhere(&shared, &caller, &dir, there, "files", &[("path", &at.path)], None)
@@ -636,12 +643,23 @@ pub async fn get(
 static PACKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(GETS);
 
 /// A get of one file of a Volume this node has: sent as it is read.
-fn one(shared: &Shared, dir: &Dir, path: &str) -> Result<Response, String> {
+async fn one(shared: &Shared, dir: &Dir, path: &str) -> Result<Response, String> {
     let busy = |_| format!("this node is packing {GETS} volumes already: ask again when one is done");
     let one = PACKING.try_acquire().map_err(busy)?;
-    let state = shared.logs.parent().ok_or("kithd has no state directory")?;
-    let from = crate::root_part::volume(state, dir)?;
-    let mut file = open_file(&File::open(from.held()).map_err(|e| e.to_string())?, path)?;
+    let state = shared
+        .logs
+        .parent()
+        .ok_or("kithd has no state directory")?
+        .to_path_buf();
+    let (dir, path) = (dir.clone(), path.to_string());
+    // (The opens are blocking: made off the executor, and an error in them is the answer.)
+    let (from, mut file) = tokio::task::spawn_blocking(move || {
+        let from = crate::root_part::volume(&state, &dir)?;
+        let file = open_file(&File::open(from.held()).map_err(|e| e.to_string())?, &path)?;
+        Ok::<_, String>((from, file))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let (to, sent) = mpsc::channel(16);
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -664,11 +682,18 @@ fn one(shared: &Shared, dir: &Dir, path: &str) -> Result<Response, String> {
 }
 
 /// A get of a Volume this node has: packed as it is read.
-fn out(shared: &Shared, dir: &Dir) -> Result<Response, String> {
+async fn out(shared: &Shared, dir: &Dir) -> Result<Response, String> {
     let busy = |_| format!("this node is packing {GETS} volumes already: ask again when one is done");
     let one = PACKING.try_acquire().map_err(busy)?;
-    let state = shared.logs.parent().ok_or("kithd has no state directory")?;
-    let from = crate::root_part::volume(state, dir)?;
+    let state = shared
+        .logs
+        .parent()
+        .ok_or("kithd has no state directory")?
+        .to_path_buf();
+    let volume = dir.clone();
+    let from = tokio::task::spawn_blocking(move || crate::root_part::volume(&state, &volume))
+        .await
+        .map_err(|e| e.to_string())??;
     let (to, packed) = mpsc::channel(16);
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -888,6 +913,30 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A file whose time is past the clock's range (all ones in a GNU header: what a tar program
+    /// writes for a time before 1970) is put in with no time set. It does not end kithd.
+    #[test]
+    fn a_file_dated_past_the_clock_is_put_in_with_no_time_set() {
+        let root = temp("clock");
+        let into = root.join("volume");
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("late").unwrap();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(2);
+        header.set_mtime(u64::MAX);
+        header.set_cksum();
+        tar.append(&header, &b"hi"[..]).unwrap();
+        let tar = tar.into_inner().unwrap();
+        let put = sent(&tar, &into).unwrap();
+        assert_eq!(
+            (put.files, std::fs::read(into.join("late")).unwrap()),
+            (1, b"hi".to_vec())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_put_stops_at_what_the_volume_holds_and_at_what_the_disk_must_keep() {
         let root = temp("bound");
@@ -1043,11 +1092,22 @@ mod tests {
     fn volume_ls_stops_at_a_most_and_says_so() {
         let root = temp("ls-most");
         let into = root.join("volume");
-        for n in 0..LISTED + 3 {
+        // Made in reverse, with a directory among them: the listing is the first LISTED in name
+        // order, directories first, whatever order the disk gives them back in.
+        std::fs::create_dir_all(into.join("a-dir")).unwrap();
+        for n in (0..LISTED + 3).rev() {
             std::fs::write(into.join(format!("f{n:05}")), b"").unwrap();
         }
         let listing = list(&File::open(&into).unwrap(), "").unwrap();
-        assert_eq!(listing["entries"].as_array().unwrap().len(), LISTED);
+        let names: Vec<&str> = listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), LISTED);
+        assert_eq!(names[0], "a-dir");
+        assert_eq!(names[LISTED - 1], format!("f{:05}", LISTED - 2));
         assert_eq!(listing["truncated"], true);
         std::fs::remove_dir_all(&root).unwrap();
     }

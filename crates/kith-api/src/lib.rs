@@ -247,22 +247,73 @@ kinds! {
     KubeObject: KubeObjectSpec, namespaced, "A Kubernetes object kept as it was sent, which nothing in kith reads";
 }
 
-/// Where kithd listens and `kith` connects: `$KITH_SOCKET`, else
-/// `/run/kith/kithd.sock` for root, else `$XDG_RUNTIME_DIR/kith/kithd.sock`.
-pub fn default_socket() -> Option<std::path::PathBuf> {
-    let env = |name: &str| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
+/// Sync the directory a file at `path` is in, so a rename of that file into it is on disk once this
+/// returns. A bare name, or one with an empty parent, is in the current directory.
+pub fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => std::path::Path::new("."),
     };
-    if let Some(path) = env("KITH_SOCKET") {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Where kithd listens and `kith` connects: `$KITH_SOCKET`, else `/run/kith/kithd.sock` for root, else
+/// `$XDG_RUNTIME_DIR/kith/kithd.sock`. `root` is whether the process runs as uid 0: the caller says so
+/// (this crate has no uid of its own), and it is the same test kithd's `memory_dir` makes.
+pub fn default_socket(root: bool) -> Option<std::path::PathBuf> {
+    let var = |name: &str| std::env::var_os(name);
+    socket_choice(
+        root,
+        var("KITH_SOCKET"),
+        var("XDG_RUNTIME_DIR"),
+        std::fs::metadata("/run").is_ok(),
+    )
+}
+
+/// [`default_socket`]'s choice, from its inputs. Root's comes before `$XDG_RUNTIME_DIR`: a root login
+/// session (pam_systemd) has that variable, a kithd run as a system service has not, and the two must
+/// agree on the socket (T-1466 audit: `kith` as root looked in root's runtime directory). An empty
+/// variable is no value.
+fn socket_choice(
+    root: bool,
+    kith_socket: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+    run_exists: bool,
+) -> Option<std::path::PathBuf> {
+    let set = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if let Some(path) = set(kith_socket) {
         return Some(path);
     }
-    // Root has no XDG_RUNTIME_DIR under systemd's system manager.
-    match env("XDG_RUNTIME_DIR") {
-        Some(dir) => Some(dir.join("kith/kithd.sock")),
-        None => std::fs::metadata("/run").ok().map(|_| "/run/kith/kithd.sock".into()),
+    if root {
+        return Some("/run/kith/kithd.sock".into());
     }
+    match set(runtime) {
+        Some(dir) => Some(dir.join("kith/kithd.sock")),
+        None => run_exists.then(|| "/run/kith/kithd.sock".into()),
+    }
+}
+
+/// The socket root had before the root rule: `$XDG_RUNTIME_DIR/kith/kithd.sock`, for root with no
+/// `KITH_SOCKET`. A kithd started before the move may still serve it (review 5): kithd does not start beside
+/// it, and `kith` names it when the new path does not answer.
+pub fn previous_root_socket(root: bool) -> Option<std::path::PathBuf> {
+    previous_choice(
+        root,
+        std::env::var_os("KITH_SOCKET"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
+fn previous_choice(
+    root: bool,
+    kith_socket: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let set = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if !root || set(kith_socket).is_some() {
+        return None;
+    }
+    set(runtime).map(|dir| dir.join("kith/kithd.sock"))
 }
 
 /// Look a kind up by name, ignoring case (`workload` finds `Workload`).
@@ -438,6 +489,11 @@ impl Resource {
                 self.kind, self.metadata.name
             ));
         }
+        if self.kind == "DNSZone"
+            && let Ok(zone) = serde_json::from_value::<kinds::DnsZoneSpec>(self.spec.clone())
+        {
+            zone.submitted()?;
+        }
         let one_label = |what: &str, name: &str| match name.contains('.') {
             true => Err(format!("{what} names are one DNS label: no `.` in `{name}`")),
             false => Ok(()),
@@ -456,23 +512,60 @@ impl Resource {
                 ));
             }
         }
+        // The refusals a new resource alone meets, kept out of `check`, which replay runs again:
+        // a stored one an older binary logged is applied as it was, and the readers are safe for it.
+        match self.kind.as_str() {
+            "Device" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::DeviceSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            "Cluster" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::ClusterSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            "KindDefinition" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::KindDefinitionSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+                if let Some(shape) = self.spec.get("schema") {
+                    let mut found = Vec::new();
+                    schema::malformed(shape, "spec.schema", &mut found);
+                    if let Some(first) = found.into_iter().next() {
+                        return Err(first);
+                    }
+                }
+            }
+            _ => {}
+        }
         self.metadata
             .namespace
             .as_deref()
             .map_or(Ok(()), |ns| one_label("namespace", ns))
     }
 
-    /// `submitted`, and a NetworkPolicy's peer cidrs can be read (`NetworkPolicySpec::submitted`).
-    /// Asked by kithd where it takes a resource (apply, plan, access sign), not by the CLI: kith
-    /// speaks to a node's kithd, which asks it, and a local store enforces no policy; the CLI
-    /// binaries (kith-remote's size is held to a budget) do not link the cidr parser for it.
+    /// `submitted`, and what a kind's spec adds for a new submission: a NetworkPolicy's peer cidrs
+    /// can be read (`NetworkPolicySpec::submitted`), a DNSZone is not one of the cluster's own,
+    /// and a Backup runs no more often than an hour (`submitted`, both). Asked by kithd where it
+    /// takes a resource (apply, plan, access sign), not by the CLI: kith speaks to a node's kithd,
+    /// which asks it, and a local store enforces no policy; the CLI binaries (kith-remote's size is
+    /// held to a budget) do not link the cidr parser for it.
     pub fn submitted_by_node(&self) -> Result<(), String> {
         self.submitted()?;
-        if self.kind == "NetworkPolicy" {
-            // (A spec that cannot be read is `validated`'s to say, not this.)
-            if let Ok(spec) = serde_json::from_value::<kinds::NetworkPolicySpec>(self.spec.clone()) {
-                spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
+        // (A spec that cannot be read is `validated`'s to say, not this.)
+        match self.kind.as_str() {
+            "NetworkPolicy" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::NetworkPolicySpec>(self.spec.clone()) {
+                    spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
+                }
             }
+            "Backup" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::BackupSpec>(self.spec.clone()) {
+                    spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -495,13 +588,14 @@ impl Resource {
 
     /// The fields of its spec that are set and that nothing acts on: kept, and no rule in
     /// force for them. Whoever reads a file says them, so that nobody takes one for a rule.
-    /// (Today a Cluster's, of which kithd reads `images`, `home` and `ntp`.)
+    /// (Today a Cluster's, of which kithd reads `images`, `home`, `ntp`, `mesh.enabled` and
+    /// `mesh.port`; `mesh.cidr` and `mesh.ipv4` are kept and nothing reads them.)
     pub fn not_acted_on(&self) -> Vec<&'static str> {
-        let cluster = ["domain", "voters", "updatePolicy", "mesh", "values"];
+        let cluster = ["domain", "voters", "updatePolicy", "mesh.cidr", "mesh.ipv4", "values"];
         match self.kind.as_str() {
             "Cluster" => cluster
                 .into_iter()
-                .filter(|field| self.spec.get(field).is_some())
+                .filter(|field| self.spec.pointer(&format!("/{}", field.replace('.', "/"))).is_some())
                 .collect(),
             _ => Vec::new(),
         }

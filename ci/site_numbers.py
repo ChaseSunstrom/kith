@@ -146,7 +146,7 @@ def differs(n):
 
 
 # How many places after the point a measured number keeps (none where not named).
-PLACES = {"apply": 2, "scale": 2, "burst": 2, "roll": 2, "crash": 2, "job": 2, "boot": 1, "ready": 1, "login": 1, "cpu": 1, "cpu2": 1, "each": 1}
+PLACES = {"apply": 2, "scale": 2, "burst": 2, "roll": 2, "crash": 2, "job": 2, "boot": 1, "ready": 1, "login": 1, "cpu": 1, "cpu2": 1, "each": 1, "loader": 2, "init": 2}
 
 
 def compared():
@@ -156,6 +156,8 @@ def compared():
         runs = {}
         for system, setting, rest in re.findall(r"^\s+(kith|k3s) (default|\d+) (.*)$", compared.read_text(), re.M):
             for what, value in (pair.split("=") for pair in rest.split()):
+                if value == "-":  # (a stamp that never came in that run: no number for it)
+                    continue
                 runs.setdefault((system, setting, what), []).append(float(value))
         for (system, setting, what), values in runs.items():
             if setting == "default" or what == "lost":

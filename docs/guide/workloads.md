@@ -6,12 +6,19 @@ directory is refused.
 
 | Setting | Flag, env | Default |
 |---|---|---|
-| Socket | `--socket`, `KITH_SOCKET` | `$XDG_RUNTIME_DIR/kith/kithd.sock` |
+| Socket | `--socket`, `KITH_SOCKET` | `/run/kith/kithd.sock` as root, else `$XDG_RUNTIME_DIR/kith/kithd.sock` |
 | State directory | `--state`, `KITH_STATE` | `~/.local/state/kith/raft` |
 | How long `kith` waits (a change that timed out may still have been applied) | `--timeout`, `KITH_TIMEOUT` (s) | 30 |
 | How long an unused image is kept | `--image-grace` (s) | a day |
 | State disk kept free | `--storage-reserve` (bytes) | as root: 5% of the disk, at most 1 GiB; else 0 |
 | Log file size before it is moved aside | `--log-cap` (bytes) | 10 MiB |
+
+**After the socket moved (root).** Root's default socket is `/run/kith/kithd.sock`, which it was not before
+(it was `$XDG_RUNTIME_DIR/kith/kithd.sock` when a root login session had that variable). A kithd that was
+started before this change and still runs keeps serving the old path: restart it, then `kith` finds it.
+`kith` names the old path when the new one does not answer, and a new kithd will not start beside a kithd
+on it, unless `--socket` is given. A kithd that root runs only inside a user namespace (`unshare -r`) and that is started without
+`--socket` or `KITH_SOCKET` needs `/run/kith` to be writable; pass `--socket` there.
 
 - **The store** is a log synced to disk before a change is answered, plus a snapshot now and then:
   the store a cluster uses, with this node as its only member. `kith --store FILE` edits a plain
@@ -221,6 +228,7 @@ spec:
         seccomp:
           allow: [ptrace]          # refused calls it may make after all [none]
         userNamespaces: true       # it may start a sandbox of its own inside [false]
+        cgroupDelegation: true     # it may make cgroups below its own [false]
 ```
 
 - **Who it is.** `runAsUser` (a number; the group the same), else the image's `User`, else nobody
@@ -252,6 +260,11 @@ spec:
   and `/sys/firmware` uncovered, and on kith OS drops the capability for ports below 1024. The
   cost: inside a user namespace a program reaches kernel code a plain user never calls, where much
   of what has made a user the node's root was found. The node's root is not started with it.
+- **Cgroups of its own inside** (a runtime for containers in a container: a nested kithd) needs
+  `cgroupDelegation: true`. Its `/sys/fs/cgroup` is then read-write and its cgroup's directory
+  and the files that make a child cgroup and move a process into it are its user's, so it can make
+  cgroups below its own, and not above. The limits stay the node's, on the container. It asks for
+  the same right as `userNamespaces` (`unconfined`), and the node's root is not started with it.
 - **Whose image it is.** With `signedBy`, the image runs only if one of those keys signed it, as
   `cosign sign --key` does: the signature (the tag `sha256-DIGEST.sig` in the image's repository)
   is checked against the manifest's digest before any layer is fetched. Keys are ECDSA P-256 or
@@ -278,7 +291,9 @@ spec:
   the log's Ed25519 key, the first line of its checkpoints, and the name a checkpoint's signature
   is by. Then a Rekor v2 entry is taken only if its inclusion proof reaches the root of a
   checkpoint that key signed for that origin, and the entry it proves is this signature; another
-  key, origin or root is refused, naming which. An identity with no `tlog` takes its entries as before.
+  key, origin or root is refused, naming which. The entry must be a `dsse` or a `hashedrekord` of
+  apiVersion 0.0.1, the kinds kith reads: another kind is refused, naming it. An identity with no
+  `tlog` takes its entries as before.
   What this proves and what it
   does not: [SECURITY.md](../../SECURITY.md#what-is-not-defended) and
   [docs/adr-keyless.md](../../docs/adr-keyless.md).
@@ -339,7 +354,9 @@ spec:
 - **A network of its own.** The replica's containers share one: any port is theirs (three replicas
   on one node each listen on port 80), and `localhost` is each other. The replica has an address
   of its own, on the cluster's mesh where there is one (`--mesh`), so every node reaches it and
-  Services send to it. Its DNS is this node's; outside names go to the node's resolvers, so the
+  Services send to it. Until the pod is made, a connection to it is refused, and never answered by
+  a port of the node's own (where kithd is not root, a pod shares the node's network, as before).
+  Its DNS is this node's; outside names go to the node's resolvers, so the
   node needs one in `/etc/resolv.conf` or `--dns-upstream`.
 - **Its address range** is `100.88.0.0/16` unless the node's kithd is given another (when its own
   network or tailnet is in it) with `--pod-range ADDRESS/BITS` or `KITH_POD_RANGE`; on kith OS
@@ -426,7 +443,10 @@ spec:
   app must listen on `0.0.0.0`, not 127.0.0.1 alone, and sees each client as the pod's own address.
   - A port belongs to the first pod of a namespace that has it; another of the same namespace
     waits, one of another namespace is refused. At most 8 ports a pod and 64 a node, none below
-    1024 or one kithd serves on (5000, 7443 and 51820).
+    1024 unless the node's policy lists it (`--node-policy low-ports=25+123`), nor one kithd serves on
+    (5000, 7443 and 51820).
+  - A NetworkPolicy's ingress rules apply to a published port: a LAN client, which is IPv4, is
+    matched by an IPv4 `cidr`, and a connection the rules refuse is closed at once.
   - A connection ends after 10 seconds with nothing sent, or 10 minutes once something has been.
 - **An Exit** is cluster-wide: whoever may write one decides which namespaces' pods leave through
   it, so a Role scoped to a namespace cannot. Only its node is sent it and its Secret. `Endpoint`
@@ -580,7 +600,8 @@ kith machine rm dev              # its Jobs and the Workload; the home Volume st
   copy takes over and the Workload follows it, as above.
 - **Yours stays yours.** `create` refuses a Workload or Volume of that name that is not a machine's,
   and a machine that exists with other settings (`rm` it first); the same settings are `unchanged`.
-  `rm --purge` leaves the home when another Workload or Job mounts it. `rm` can be run again
+  `rm --purge` leaves the home when any Workload, Job, NodeWorkload or CronJob in its namespace mounts it (a
+  container or an init container), and says which one (`kind/namespace/name`). `rm` can be run again
   to finish what stopped midway.
 - **A shell** is `kith machine shell NAME`: a process in the running machine (bash where the image
   has it, else `sh`; or the command after `--`) on a terminal of its own when kith's input and
@@ -595,14 +616,16 @@ kith machine rm dev              # its Jobs and the Workload; the home Volume st
   It is root of the machine's own user namespace and nothing more: it is refused, with
   the reason, where uid 0 there would be the node's root or the user kithd runs as (a container
   with no user namespace of its own, or a rootless kithd's). `--root` needs a machine with a user
-  namespace of its own (`userNamespaces: true`), and `kith machine create` does not make one
-  (that setting lets the calls a container is refused back), so today `--root` is refused with
-  that reason on every machine; it is not `sudo`.
+  namespace of its own (`userNamespaces: true`). `kith machine create NAME --sudo` makes one, and
+  only when asked: that setting lets the calls a container is refused back, so the node's
+  `unconfined` must allow it, and where it does not the apply is refused with the reason. A machine
+  made without `--sudo` is refused by `--root` with that reason; `--root` is not `sudo` (it is
+  root of the namespace, and a setuid program still runs with `no_new_privs`).
 - **A command in a Job** is `kith machine run`, which runs a Job of its own with the machine's
   container and mount; read it with `kith logs job NAME-run-N -f`. The machine's own container
   only sleeps.
 - **Not yet.** `sudo` does not work, since a container has `no_new_privs` and a setuid program is
-  an ordinary program; `userNamespaces: true` is not set on a machine (so no `--root`). Your real home is not mounted: an absolute host path is a
+  an ordinary program; `userNamespaces: true` is set on a machine only by `create --sudo` (so `--root` needs it). Your real home is not mounted: an absolute host path is a
   `kith-system` Volume, which cannot be replicated, so the machine's home is its own. No images
   built from a spec, no dotfile sync, no ports opened, no snapshots.
 

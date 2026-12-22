@@ -6,9 +6,9 @@
 //! GET  /v1/ca/mdns                     -> the .kith.local root (PEM)   local socket only (`kith ca export --mdns`)
 //! GET  /v1/ca/lan                      -> the LAN CA certificate (PEM)   local socket only (`kith ca export`)
 //! POST /v1/join {token, name, port}    -> {ca, cert, key}              no certificate needed
-//! POST /v1/claim {token, name}         -> {ca, cert, key}              no certificate needed
+//! POST /v1/claim {token, name, publicKey?} -> {ca, cert, key?}        no certificate needed
 //! POST /v1/tokens                      -> {token}                      local socket, or an Identity that may apply Nodes, Roles and RoleBindings
-//! POST /v1/identities/<name>/certificate -> {ca, cert, key}            local socket only
+//! POST /v1/identities/<name>/certificate {publicKey?} -> {ca, cert, key?}   local socket only
 //! GET  /v1/cluster                    -> {node, leader, voters, learners, applied, mesh}   local socket only
 //! GET  /v1/clock                       -> this node's time, microseconds since 1970   members only (`clock`)
 //! ```
@@ -995,19 +995,44 @@ async fn lan_ca(State(shared): State<Arc<Shared>>) -> Result<String, Refusal> {
 pub(crate) const CA_ELSEWHERE: &str =
     "only the node that holds the cluster CA key can do this: the one the cluster was started on";
 
-/// A certificate and key for the Identity `name`, which is made if it is not there. Its
-/// `publicKey` becomes this key: a certificate it had before stops standing for it.
+/// A certificate for the Identity `name`, which is made if it is not there. Its `publicKey`
+/// becomes the key the admin sent in the body (`{"publicKey": PEM}`: a key the person made, which
+/// never leaves them, so the reply has no key), or else a key this node makes, which the reply
+/// carries (a request with no body, as older clients make). A certificate it had before stops
+/// standing for it.
 async fn certificate(
     State(shared): State<Arc<Shared>>,
     axum::extract::Path(name): axum::extract::Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Joined>, Refusal> {
-    issue(&shared, &name, Vec::new(), crate::access::Caller::Admin, "certificate").await
+    let public = match body.is_empty() {
+        true => None,
+        false => Some(certificate_key(&body).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?),
+    };
+    let caller = crate::access::Caller::Admin;
+    issue(&shared, &name, Vec::new(), caller, "certificate", public.as_deref()).await
+}
+
+/// The `publicKey` a certificate request's body names: the one field, a string.
+pub(crate) fn certificate_key(body: &[u8]) -> Result<String, String> {
+    let said: serde_json::Value = serde_json::from_slice(body).map_err(|e| format!("the body is not JSON: {e}"))?;
+    let fields: Vec<(&String, &serde_json::Value)> = said.as_object().map_or(Vec::new(), |o| o.iter().collect());
+    match fields.as_slice() {
+        [(name, key)] if name.as_str() == "publicKey" => match key.as_str() {
+            Some(key) => Ok(key.to_string()),
+            None => Err("publicKey is not a string".into()),
+        },
+        _ => Err("the body is {\"publicKey\": PEM}, or nothing".into()),
+    }
 }
 
 #[derive(Deserialize)]
 struct ClaimRequest {
     token: String,
     name: String,
+    /// The key the claimant made (PEM), if it made one: none makes a key here.
+    #[serde(default, rename = "publicKey")]
+    public_key: Option<String>,
 }
 
 /// The cluster's first admin, on a node nobody can log in to (kith OS): whoever sends the
@@ -1021,6 +1046,11 @@ async fn claim(State(shared): State<Arc<Shared>>, Json(request): Json<ClaimReque
         return Err(refuse(StatusCode::FORBIDDEN, refused));
     }
     pki::valid_name(&request.name).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    // A key the claimant sent is checked before the token is spent: a malformed one is refused with
+    // the token still good.
+    if let Some(public) = &request.public_key {
+        pki::Ca::check_user_key(public).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    }
     // Only a cluster nobody administers yet: a token printed before the socket's admin
     // made an Identity must not give that Identity's name, or a Role, to someone else.
     if claimed(&shared) {
@@ -1040,7 +1070,8 @@ async fn claim(State(shared): State<Arc<Shared>>, Json(request): Json<ClaimReque
     ]);
     let grant = serde_json::from_value(grant).expect("a Role and a RoleBinding with valid names");
     let caller = crate::access::Caller::Identity(request.name.clone());
-    let done = issue(&shared, &request.name, grant, caller, "claim").await;
+    let public = request.public_key.as_deref();
+    let done = issue(&shared, &request.name, grant, caller, "claim", public).await;
     // (The token is spent: where nothing came of it, the console gets another.)
     let done = done.inspect_err(|_| offer_claim(&shared))?;
     eprintln!("kithd: {} claimed this cluster: it may do everything", request.name);
@@ -1071,27 +1102,78 @@ pub fn offer_claim(shared: &Shared) {
     }
 }
 
-/// A certificate for Identity `name`, applied together with `more` (what it is granted).
+/// What a certificate request answers when its entry is refused for a nonce used already, after a
+/// retry: the first try may have been logged, so it is success where the Identity holds the key that
+/// was sent, and says so where it does not. Any other refusal is said as it is.
+pub(crate) fn settled_after_retry(
+    store: &kith_api::store::Store,
+    name: &str,
+    public: &str,
+    error: &str,
+) -> Result<(), String> {
+    if !error.contains("was seen already") {
+        return Err(error.to_string());
+    }
+    let held = store
+        .get(&format!("Identity/{name}"))
+        .and_then(|identity| identity.spec["publicKey"].as_str());
+    match held == Some(public) {
+        true => Ok(()),
+        false => Err(format!(
+            "{error}: the first try may have taken effect, and {name} does not hold the key sent yet here: \
+             run the command again to see"
+        )),
+    }
+}
+
+/// A certificate for Identity `name`, applied together with `more` (what it is granted). For the
+/// key `public` (PEM) a person made, it is signed and the reply has no key; else a key is made here.
 async fn issue(
     shared: &Arc<Shared>,
     name: &str,
     more: Vec<kith_api::Resource>,
     caller: crate::access::Caller,
     what: &str,
+    public: Option<&str>,
 ) -> Result<Json<Joined>, Refusal> {
     let cluster = cluster(shared)?;
     let Some(ca) = &cluster.ca else {
         return Err(refuse(StatusCode::CONFLICT, CA_ELSEWHERE));
     };
-    let issued = ca.issue_user(name);
-    let (cert, key, public) = issued.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    // A signed request's key is an entry the members take only from KEY_SENT_FORMAT: refused here,
+    // before anything is written, while this cluster is below it. (An unsigned request is a bare
+    // Apply, which every build decides alike: it is not refused.)
+    if public.is_some() && crate::access_sign::current().is_some() {
+        let format = kith_store::format_of(&shared.store.lock().expect("a handler panicked holding the store").store);
+        if format < crate::access_sign::KEY_SENT_FORMAT {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                crate::access_sign::key_sent_refusal(format),
+            ));
+        }
+    }
+    let (cert, key, public) = match public {
+        Some(public) => {
+            let cert = ca.issue_user_key(name, public);
+            (
+                cert.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?,
+                None,
+                public.to_string(),
+            )
+        }
+        None => {
+            let issued = ca.issue_user(name);
+            let (cert, key, public) = issued.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+            (cert, Some(key), public)
+        }
+    };
     let key_of = format!("Identity/{name}");
     let identity = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         state.store.get(&key_of).cloned()
     };
     let mut identity = identity.unwrap_or_else(|| crate::access_sign::new_identity(name));
-    identity.spec["publicKey"] = public.into();
+    identity.spec["publicKey"] = public.clone().into();
     let resources = std::iter::once(identity).chain(more).collect();
     // (As the admin's, not this node's own: a control node that is not the leader passes it on,
     // and the leader holds a node's own writes to what it holds. `claim` cannot be the Identity's
@@ -1109,12 +1191,21 @@ async fn issue(
         .await;
     let said = done.as_ref().map(drop).map_err(ToString::to_string);
     shared.audit.record(&caller, what, vec![key_of], said);
-    done.map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // A nonce used already is a retry whose first try may have been logged: settled by the key the
+    // Identity holds, else said as it may be.
+    let settled = match &done {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let state = shared.store.lock().expect("a handler panicked holding the store");
+            settled_after_retry(&state.store, name, &public, &e.to_string())
+        }
+    };
+    settled.map_err(|why| refuse(StatusCode::INTERNAL_SERVER_ERROR, why))?;
     let ca = cluster.me.ca.clone();
     Ok(Json(Joined {
         ca,
         cert,
-        key,
+        key: key.unwrap_or_default(),
         peers: Vec::new(),
         view: None,
     }))
@@ -1246,7 +1337,8 @@ async fn made(
 
 /// `/v1/netboot`: GET says whether this node answers machines that start from the
 /// network; PUT turns it on (the body is the network boot file; `?macs=` the cards'
-/// addresses, with commas, `minutes=` and `disk=`); DELETE turns it off. See netboot.rs.
+/// addresses, with commas, `minutes=`, `disk=` and `card=` the one card that answers); DELETE
+/// turns it off. See netboot.rs.
 /// It makes join tokens and has machines erase their disks: for who may make tokens.
 pub async fn netboot(
     State(shared): State<Arc<Shared>>,
@@ -1296,7 +1388,11 @@ pub async fn netboot(
             let encrypt = asked.get("encrypt").is_some_and(|encrypt| encrypt == "true");
             // (Only a node started with `--mesh`: a machine given the flag could not follow the Cluster's switch.)
             let mesh = shared.mesh_flag.load(std::sync::atomic::Ordering::Relaxed);
-            netboot::on(image.to_vec(), machines, minutes, disk, encrypt, mesh, || {
+            // (`card=` names the one card netboot answers on; without it, every card with an address does.
+            // An empty name is no card: netboot refuses it, rather than answering on all of them.)
+            let card = asked.get("card").map(String::as_str);
+            let install = netboot::Install { disk, encrypt, mesh };
+            netboot::on(image.to_vec(), machines, minutes, install, card, || {
                 cluster.tokens.mint(&ca.cert, Some(&cluster.me), pki::Lets::Control)
             })
             .await
@@ -1356,6 +1452,8 @@ pub struct OnMesh {
 pub struct Joined {
     pub ca: String,
     pub cert: String,
+    /// Empty where the key was the person's own (a certificate for the key they sent): not sent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
     /// For a node that roams: the nodes on the mesh (`name`, `key`, `endpoint`), to call
     /// before it has the store.
@@ -1536,11 +1634,46 @@ fn taken_raft_id(shared: &Shared, name: &str) -> Option<String> {
     member.then(|| format!("the node `{name}` that was deleted has not left the cluster yet: try again in a moment"))
 }
 
+/// Whether `node` is one a join was cut off after: its status has no raft id and no certificate
+/// (a join writes the Node, then `register` gives them), its spec is `spec`, the one this join
+/// writes, and it has no labels or annotations (a join writes none). An empty Node made by hand
+/// is one too: the guide says a hand-made empty Node does not reserve its name.
+fn cut_off(node: &kith_api::Resource, spec: &serde_json::Value) -> bool {
+    let has = |key: &str| node.status.as_ref().is_some_and(|status| !status[key].is_null());
+    !has("raftId")
+        && !has("certificate")
+        && node.spec == *spec
+        && node.metadata.labels.is_empty()
+        && node.metadata.annotations.is_empty()
+}
+
+/// The 403 of a join whose token is no good: it is good once, and for an hour.
+const JOIN_TOKEN_WRONG: &str = "the join token is wrong, already used, or older than an hour (a join whose reply was \
+    lost has spent its token: delete its node, then ask for a new one)";
+
+/// How long a joiner waits for its join's reply: the join's two writes, each held to PATIENCE
+/// (`raft.rs`), and a margin. The joiner's own wait is longer than both.
+pub const JOIN_WAIT: Duration = Duration::from_secs(45);
+
 async fn join(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     Json(request): Json<JoinRequest>,
 ) -> Result<Json<Joined>, Refusal> {
+    // The token first, before the task waits for the joining lock: a caller with no good token
+    // waits for nothing and queues nothing. (It is checked again under the lock, where it is spent.)
+    let cluster = cluster(&shared)?;
+    if cluster.tokens.good(&request.token, false).is_none() {
+        return Err(refuse(StatusCode::FORBIDDEN, JOIN_TOKEN_WRONG));
+    }
+    // On a task of its own, as the writes are (raft.rs): a joiner that hangs up between the writes
+    // below (its own timeout) does not leave its Node without a certificate.
+    let done = tokio::spawn(join_admitted(shared, peer, request));
+    done.await
+        .unwrap_or_else(|_| Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "the join was cut off")))
+}
+
+async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) -> Result<Json<Joined>, Refusal> {
     let cluster = cluster(&shared)?;
     let Some(ca) = &cluster.ca else {
         return Err(refuse(
@@ -1552,10 +1685,7 @@ async fn join(
     let _one = cluster.joining.lock().await;
     // The token first: someone without one learns nothing about the cluster.
     let Some(lets) = cluster.tokens.good(&request.token, false) else {
-        return Err(refuse(
-            StatusCode::FORBIDDEN,
-            "the join token is wrong, already used, or older than an hour",
-        ));
+        return Err(refuse(StatusCode::FORBIDDEN, JOIN_TOKEN_WRONG));
     };
     // A worker runs from a view, and whether it serves ingress (and is sent the certificates
     // of the exposed hosts) is its token's maker's to say: the joiner has to say the same.
@@ -1579,13 +1709,30 @@ async fn join(
         return Err(refuse(StatusCode::CONFLICT, why));
     }
     pki::valid_name(&request.name).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    let taken = {
+    // The spec of the Node this join writes first (below).
+    let mut spec = match request.mesh {
+        Some(_) => serde_json::json!({ "roaming": true }),
+        None => serde_json::json!({}),
+    };
+    // (Its token's maker says so, not the node.)
+    if worker {
+        spec["trust"] = "worker".into();
+    }
+    if ingress {
+        spec["ingress"] = true.into();
+    }
+    // A Node a join was cut off after (see `cut_off`) is this join's to finish: it is there already,
+    // so it is not written again (own_writes admits a new name only), and the join goes on with it.
+    // Any other Node of the name is taken.
+    let (taken, resumed) = {
         let store = shared.store.lock().expect("a handler panicked holding the store");
-        store.store.get(&node_key(&request.name)).is_some()
+        let there = store.store.get(&node_key(&request.name));
+        (there.is_some_and(|node| !cut_off(node, &spec)), there.is_some())
     };
     if taken {
         let why = format!(
-            "a node named `{0}` is already in the cluster: pick another --name, or `kith delete node/{0}` first",
+            "a node named `{0}` is already in the cluster: pick another --name, or `kith delete node/{0}` first \
+             (and a join whose reply was lost has spent its token: then ask for a new one)",
             request.name
         );
         return Err(refuse(StatusCode::CONFLICT, why));
@@ -1609,12 +1756,13 @@ async fn join(
     if let Some(why) = taken_raft_id(&shared, &request.name) {
         return Err(refuse(StatusCode::CONFLICT, why));
     }
-    // Mesh addresses come from names: two names with the same ones cannot both be nodes.
+    // Mesh addresses come from names: two names with the same ones cannot both be nodes (the
+    // name's own cut-off Node, which this join finishes, is not another one).
     let net = |name: &str| kith_mesh::node_net(crate::mesh::prefix(&cluster.me.ca), name);
     let clash = {
         let store = shared.store.lock().expect("a handler panicked holding the store");
         let mut names = store.store.list(Some("Node")).map(|node| node.metadata.name.clone());
-        names.find(|name| net(name) == net(&request.name))
+        names.find(|name| *name != request.name && net(name) == net(&request.name))
     };
     if let Some(other) = clash {
         let why = format!(
@@ -1663,29 +1811,26 @@ async fn join(
         return Err(refuse(StatusCode::CONFLICT, why));
     }
     // Its Node first, then its certificate, which says by which index of the store the Node
-    // was there (`unheard`). The Node admits nobody until `register` gives it a status.
+    // was there (`unheard`). The Node admits nobody until `register` gives it a status. A Node
+    // that is there already is not written again: the index this store has applied is at or
+    // after the one it was made at, and that is the index it was there from.
     let unavailable = |e| refuse(StatusCode::SERVICE_UNAVAILABLE, e);
     let failed = |e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
-    let mut spec = match request.mesh {
-        Some(_) => serde_json::json!({ "roaming": true }),
-        None => serde_json::json!({}),
+    let born = match resumed {
+        true => applied(&shared),
+        false => {
+            let node = serde_json::json!({
+                "apiVersion": kith_api::API_VERSION, "kind": "Node",
+                "metadata": { "name": request.name }, "spec": spec,
+            });
+            let resources = vec![serde_json::from_value(node).expect("a Node with a valid name")];
+            let at = kith_api::store::now();
+            let (_, born) = crate::raft::as_node(shared.write_at(Command::Apply { resources, at }))
+                .await
+                .map_err(unavailable)?;
+            born
+        }
     };
-    // (Its token's maker says so, not the node.)
-    if worker {
-        spec["trust"] = "worker".into();
-    }
-    if ingress {
-        spec["ingress"] = true.into();
-    }
-    let node = serde_json::json!({
-        "apiVersion": kith_api::API_VERSION, "kind": "Node",
-        "metadata": { "name": request.name }, "spec": spec,
-    });
-    let resources = vec![serde_json::from_value(node).expect("a Node with a valid name")];
-    let at = kith_api::store::now();
-    let (_, born) = crate::raft::as_node(shared.write_at(Command::Apply { resources, at }))
-        .await
-        .map_err(unavailable)?;
     let (cert, key) = ca.issue_born(&request.name, born).map_err(failed)?;
     let print = pki::print_of(&cert).map_err(failed)?;
     // (What a roaming node says of itself on the mesh goes in with the rest: the other
@@ -1790,7 +1935,7 @@ pub async fn request_join(
     let member = client_for(&ca, None, held)?
         .post(format!("https://{address}/v1/join"))
         .json(&request);
-    let reply = member.timeout(Duration::from_secs(15)).send().await;
+    let reply = member.timeout(JOIN_WAIT).send().await;
     let reply = reply.map_err(|e| failed("joining through", e))?;
     if !reply.status().is_success() {
         let refusal: serde_json::Value = reply.json().await.unwrap_or_default();
@@ -2154,6 +2299,161 @@ pub(crate) mod pinned_peer {
         );
         let store = shared.store.lock().unwrap();
         assert!(store.store.get("Node/w-gpu").is_none() && store.store.get("Device/w-gpu-card0").is_some());
+    }
+
+    /// A join cut off after its Node was written (no status) is finished by the same name with a
+    /// good token: the Node is written again and gets its certificate. A joined name is still taken
+    /// (409, the token unspent), and so is a cut-off Node whose spec is not the one this join writes.
+    #[tokio::test]
+    async fn a_join_cut_off_after_its_node_is_finished_under_the_same_name() {
+        let ca = pki::Ca::create().unwrap();
+        let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let mint = |lets| cluster.tokens.mint(&cluster.me.ca, Some(&cluster.me), lets).unwrap();
+        let (token, other) = (mint(pki::Lets::Control), mint(pki::Lets::Control));
+        let shared = shared_of("join-cut-off", cluster, &[]).await;
+        let peer = Peer {
+            addr: "127.0.0.1:2".parse().unwrap(),
+            subject: None,
+        };
+        let apply = |text: &str| {
+            let resource = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+            shared.store.lock().unwrap().store.apply(resource).unwrap();
+        };
+        // What a join cut off after its first write leaves: a Node with the spec a join writes, no status.
+        apply("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: x}\nspec: {}\n");
+        let join = |token: &str, name: &str| {
+            let request = JoinRequest {
+                token: token.into(),
+                name: name.into(),
+                port: 7000,
+                mesh: None,
+                view: false,
+                ingress: false,
+            };
+            join(State(shared.clone()), ConnectInfo(peer.clone()), Json(request))
+        };
+        let refusal = |said: Result<Json<Joined>, Refusal>| {
+            let (status, Json(said)) = said.err().expect("refused");
+            assert_eq!(status, StatusCode::CONFLICT);
+            said["error"].as_str().unwrap().to_string()
+        };
+
+        // The same name finishes the join: its certificate and raft id are in its status.
+        let _ = join(&token, "x")
+            .await
+            .map_err(|(_, Json(said))| said)
+            .expect("a cut-off join is finished under the same name");
+        let node = shared.store.lock().unwrap().store.get("Node/x").cloned().unwrap();
+        let status = node.status.as_ref().unwrap();
+        assert!(
+            status["certificate"].is_string() && status["raftId"].is_string(),
+            "{status}"
+        );
+        assert!(
+            shared.cluster.as_ref().unwrap().tokens.good(&token, false).is_none(),
+            "the token is spent"
+        );
+
+        // A joined name is taken, and its refusal does not spend the token.
+        let said = refusal(join(&other, "x").await);
+        assert!(said.contains("already in the cluster"), "{said}");
+        assert!(shared.cluster.as_ref().unwrap().tokens.good(&other, false).is_some());
+
+        // A cut-off Node with another spec (a worker's) is taken too: it is not this join's Node.
+        apply("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: y}\nspec: {trust: worker}\n");
+        let said = refusal(join(&other, "y").await);
+        assert!(said.contains("already in the cluster"), "{said}");
+        assert!(shared.cluster.as_ref().unwrap().tokens.good(&other, false).is_some());
+    }
+
+    /// A Node with labels or annotations is not a cut-off join's (a join writes neither), so a join
+    /// under its name is refused: an empty Node made by hand with a label is the operator's.
+    #[tokio::test]
+    async fn a_node_with_labels_or_annotations_is_taken_not_finished() {
+        let ca = pki::Ca::create().unwrap();
+        let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let token = cluster
+            .tokens
+            .mint(&cluster.me.ca, Some(&cluster.me), pki::Lets::Control)
+            .unwrap();
+        let shared = shared_of("join-labelled", cluster, &[]).await;
+        for text in [
+            "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: l, labels: {owner: ops}}\nspec: {}\n",
+            "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: n, annotations: {note: hand}}\nspec: {}\n",
+        ] {
+            let resource = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+            shared.store.lock().unwrap().store.apply(resource).unwrap();
+        }
+        let peer = Peer {
+            addr: "127.0.0.1:2".parse().unwrap(),
+            subject: None,
+        };
+        for name in ["l", "n"] {
+            let request = JoinRequest {
+                token: token.clone(),
+                name: name.into(),
+                port: 7000,
+                mesh: None,
+                view: false,
+                ingress: false,
+            };
+            let refused = join(State(shared.clone()), ConnectInfo(peer.clone()), Json(request)).await;
+            let (status, Json(said)) = refused.err().expect("a Node with labels is taken");
+            assert_eq!(status, StatusCode::CONFLICT, "{said}");
+            assert!(
+                said["error"].as_str().unwrap().contains("already in the cluster"),
+                "{said}"
+            );
+        }
+        let cluster = shared.cluster.as_ref().unwrap();
+        assert!(
+            cluster.tokens.good(&token, false).is_some(),
+            "a refusal does not spend the token"
+        );
+    }
+
+    /// A caller with no good token is refused before its join waits for the joining lock: with the
+    /// lock held, the refusal still comes at once, and it says a join whose reply was lost spent
+    /// its token.
+    #[tokio::test]
+    async fn join_refuses_a_bad_token_before_it_waits_for_the_joining_lock() {
+        let ca = pki::Ca::create().unwrap();
+        let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let shared = shared_of("join-token-first", cluster, &[]).await;
+        let peer = Peer {
+            addr: "127.0.0.1:2".parse().unwrap(),
+            subject: None,
+        };
+        let request = JoinRequest {
+            token: "kith1.nope.nope".into(),
+            name: "w".into(),
+            port: 7000,
+            mesh: None,
+            view: false,
+            ingress: false,
+        };
+        let held = shared.cluster.as_ref().unwrap().joining.lock().await;
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            join(State(shared.clone()), ConnectInfo(peer), Json(request)),
+        )
+        .await
+        .expect("a refusal that waited for the joining lock");
+        drop(held);
+        let (status, Json(said)) = refused.err().expect("refused");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+        assert!(said["error"].as_str().unwrap().contains("reply was lost"), "{said}");
+    }
+
+    /// The joiner waits longer than the join's two writes (each held to PATIENCE), so a reply that
+    /// takes both is not given up on by the joiner.
+    #[test]
+    fn the_joiner_waits_longer_than_the_two_writes() {
+        assert!(
+            JOIN_WAIT > 2 * crate::raft::PATIENCE,
+            "the joiner waits {JOIN_WAIT:?}, the two writes {:?}",
+            2 * crate::raft::PATIENCE
+        );
     }
 
     /// A machine that joins over IPv4 to a socket that takes both is seen as `::ffff:a.b.c.d`:
@@ -2696,6 +2996,7 @@ spec: { role: session, subjects: [alice] }
             }
         };
         let forged = kith_store::Command::Signed {
+            proposed_at: None,
             header: "v1; who=local socket; target=*; expires=1; nonce=00; sig=AA==".into(),
             method: "POST".into(),
             path: "/v1/apply".into(),
@@ -2917,6 +3218,50 @@ mod tests {
     use crate::access::Caller;
     use axum::body::{Body, Bytes};
     use futures_util::stream;
+
+    /// (T-1407) A certificate request's body names one key: `{"publicKey": PEM}`, and nothing else
+    /// is read as one (a body with another field is refused, not taken for the key alone).
+    /// (Retry) A nonce used already, after a retry, is success where the Identity holds the key that
+    /// was sent (the first try was logged), and says the first try may have taken effect where it
+    /// does not hold it yet. Another refusal is said as it is.
+    #[test]
+    fn a_used_nonce_after_a_retry_is_success_only_where_the_key_is_held() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem();
+        let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem();
+        let quoted = serde_json::to_string(&key).unwrap();
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {{name: alice}}\nspec: {{publicKey: {quoted}}}\n"
+        );
+        let mut store = kith_api::store::Store::default();
+        store
+            .apply(kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap())
+            .unwrap();
+        let used =
+            "refused: a signed entry: the nonce 00112233445566778899aabbccddee01 of local socket was seen already";
+        assert!(
+            settled_after_retry(&store, "alice", &key, used).is_ok(),
+            "held: success"
+        );
+        let unsettled = settled_after_retry(&store, "alice", &other, used).unwrap_err();
+        assert!(unsettled.contains("may have taken effect"), "{unsettled}");
+        assert_eq!(
+            settled_after_retry(&store, "alice", &key, "not a nonce").unwrap_err(),
+            "not a nonce"
+        );
+    }
+
+    #[test]
+    fn a_certificate_request_names_exactly_its_public_key() {
+        assert_eq!(certificate_key(br#"{"publicKey":"PEM"}"#).unwrap(), "PEM");
+        assert!(certificate_key(br#"{"publicKey":"PEM","name":"mallory"}"#).is_err());
+        assert!(certificate_key(br#"{"publicKey":7}"#).is_err());
+        assert!(certificate_key(b"PEM").is_err());
+        assert!(certificate_key(br#"{"key":"PEM"}"#).is_err());
+    }
     use std::collections::BTreeMap;
     use std::convert::Infallible;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3280,6 +3625,9 @@ mod tests {
             status("dana", put, &[("minutes", "soon")]).await,
             StatusCode::BAD_REQUEST
         );
+        // The Role holder's reads and its netboot off are let through as well (netboot is off already).
+        assert_eq!(status("dana", axum::http::Method::GET, &[]).await, StatusCode::OK);
+        assert_eq!(status("dana", delete, &[]).await, StatusCode::OK);
     }
 
     /// A new recovery key, read as the web UI reads it (the answer of `POST /v1/lock/NAME/recovery`

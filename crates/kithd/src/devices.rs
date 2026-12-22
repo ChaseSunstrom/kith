@@ -48,6 +48,83 @@ fn identity(device: &Path) -> String {
     hashed(&parts.join("\0"))
 }
 
+/// Who the device of a kernel class directory's `device` link is, for a label that tells it from
+/// another at the same kernel name (a `video0`, a card): its serial where it has one, which tells it
+/// wherever it is plugged; else its place on the bus, with the bus numbers a boot may give
+/// differently taken out. Its ids go in either way. A USB device's ids and serial are its
+/// parent's, its interface being the directory the link names.
+fn identity_of(device: &Path) -> (String, String) {
+    let parent = device.join("..");
+    let serial = read(&device.join("serial")).or_else(|| read(&parent.join("serial")));
+    let place = place_of(device);
+    let parts = [
+        if serial.is_some() { String::new() } else { place.clone() },
+        serial.unwrap_or_default(),
+        read(&device.join("vendor")).unwrap_or_default(),
+        read(&device.join("device")).unwrap_or_default(),
+        read(&parent.join("idVendor")).unwrap_or_default(),
+        read(&parent.join("idProduct")).unwrap_or_default(),
+    ];
+    (hashed(&parts.join("\0")), place)
+}
+
+/// Two devices of one class that say the same serial and ids are told apart by their place, both of
+/// them: with neither's place in its identity, a swap of the two at a boot would not be seen.
+fn same_identities(found: &mut [Found], places: &BTreeMap<(&str, String), String>) {
+    let mut same: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    for (class, _, _, labels) in found.iter() {
+        if let Some((_, identity)) = labels.iter().find(|(key, _)| *key == "identity") {
+            *same.entry((*class, identity.clone())).or_default() += 1;
+        }
+    }
+    for (class, name, _, labels) in found.iter_mut() {
+        let Some((_, identity)) = labels.iter_mut().find(|(key, _)| *key == "identity") else {
+            continue;
+        };
+        if same.get(&(*class, identity.clone())).is_some_and(|n| *n > 1)
+            && let Some(place) = places.get(&(*class, name.clone()))
+        {
+            *identity = hashed(&format!("{identity}\0{place}"));
+        }
+    }
+}
+
+/// Where a device is on the bus: its real sysfs path, as [`bus_free`] makes it ("" where it has none).
+fn place_of(device: &Path) -> String {
+    std::fs::canonicalize(device)
+        .map(|real| bus_free(&real))
+        .unwrap_or_default()
+}
+
+/// A sysfs path with the USB bus numbers taken out, which a boot may give in another order. A root
+/// hub's `usbN` becomes `usb-VERSION` (its USB version, `2.00` or `3.10`, which tells the two root
+/// hubs of one controller apart; no bus number does). A device's `N-P` loses its bus `N` and keeps its
+/// port `P`, with its interface (`:1.0`). The controller's PCI address and the ports stay.
+fn bus_free(real: &Path) -> String {
+    let mut walked = std::path::PathBuf::new();
+    let mut parts = Vec::new();
+    for part in real.components() {
+        walked.push(part);
+        let std::path::Component::Normal(name) = part else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        if name
+            .strip_prefix("usb")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let version = read(&walked.join("version")).unwrap_or_default();
+            parts.push(format!("usb-{version}"));
+        } else {
+            parts.push(match name.split_once('-') {
+                Some((bus, rest)) if !bus.is_empty() && bus.bytes().all(|b| b.is_ascii_digit()) => rest.to_string(),
+                _ => name.into_owned(),
+            });
+        }
+    }
+    parts.join("/")
+}
+
 /// 16 hex of `text`'s sha256: a label that tells two apart and says neither.
 fn hashed(text: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -138,7 +215,12 @@ pub fn wants(sys: &Path) -> Vec<&'static str> {
         .map(|(name, _)| *name)
         .collect();
     if wanted.contains(&"all") {
-        wanted.retain(|name| !["gpu-amd-phoenix", "gpu-nvidia-pascal"].contains(name));
+        // (The features `all` conflicts with, as its feature file's `# conflicts:` line names them.)
+        let conflicts = OS_CONFLICTS
+            .iter()
+            .find(|(name, _)| *name == "all")
+            .map_or(&[][..], |(_, others)| *others);
+        wanted.retain(|name| !conflicts.contains(name));
     }
     wanted
 }
@@ -164,10 +246,6 @@ fn number<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 /// One piece of hardware found: its class, the kernel's name for it, its device node and its labels.
 type Found = (&'static str, String, Option<String>, Vec<(&'static str, String)>);
 
-/// What NVIDIA's driver has in `dev` for its card at `address` on the PCI bus: the card's
-/// own node (`nvidiaN`, N being the minor the driver gives it in `proc`), and the nodes all
-/// its cards share. Only those that are there: the driver makes none itself (its
-/// `nvidia-modprobe` does, or udev).
 /// Whether a name is a PCI address as the kernel writes it: `0000:01:00.0`.
 fn is_pci_address(name: &str) -> bool {
     name.len() == 12
@@ -178,6 +256,10 @@ fn is_pci_address(name: &str) -> bool {
         })
 }
 
+/// What NVIDIA's driver has in `dev` for its card at `address` on the PCI bus: the card's
+/// own node (`nvidiaN`, N being the minor the driver gives it in `proc`), and the nodes all
+/// its cards share. Only those that are there: the driver makes none itself (its
+/// `nvidia-modprobe` does, or udev).
 fn nvidia(proc: &Path, dev: &Path, address: &str) -> (Option<String>, Vec<String>) {
     let said = read(&proc.join("driver/nvidia/gpus").join(address).join("information"));
     let minor = |line: &str| line.strip_prefix("Device Minor:")?.trim().parse::<u32>().ok();
@@ -203,13 +285,17 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
     // and NVIDIA's cards that are DRM cards, by their place on the PCI bus.
     let mut also: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
     let mut drawing: Vec<String> = Vec::new();
+    // Where each device with an identity from its sysfs directory is (for [`same_identities`]).
+    let mut places: BTreeMap<(&str, String), String> = BTreeMap::new();
     let drm = sys.join("class/drm");
     for name in names(&drm) {
         let dir = drm.join(&name);
         let card = name.strip_prefix("card").unwrap_or("");
         if number(&name, "card").is_some() {
             let device = dir.join("device");
-            let mut labels = Vec::new();
+            let (identity, place) = identity_of(&device);
+            places.insert(("gpu", name.clone()), place);
+            let mut labels = vec![("identity", identity)];
             labels.extend(id(&device.join("vendor")).map(|vendor| ("vendor", vendor)));
             labels.extend(id(&device.join("device")).map(|model| ("model", model)));
             let driver = std::fs::read_link(device.join("driver")).ok();
@@ -248,7 +334,10 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
     for name in names(&sys.join("class/sound")) {
         if let Some(n) = number(&name, "card") {
             let model = read(&sys.join("class/sound").join(&name).join("id"));
-            let labels = model.map(|model| ("model", label(&model))).into_iter().collect();
+            let mut labels: Vec<(&str, String)> = model.map(|model| ("model", label(&model))).into_iter().collect();
+            let (identity, place) = identity_of(&sys.join("class/sound").join(&name).join("device"));
+            places.insert(("audio", name.clone()), place);
+            labels.push(("identity", identity));
             // Its playback PCM nodes come with it (the control node alone plays nothing): the
             // card's own, `pcmC{n}D{d}p`, not card 10's for card 1, and not a capture `…c`.
             let pcm = format!("pcmC{n}D");
@@ -266,7 +355,14 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
     }
     for name in names(&sys.join("class/video4linux")) {
         if number(&name, "video").is_some() {
-            found.push(("camera", name.clone(), Some(format!("/dev/{name}")), Vec::new()));
+            let (identity, place) = identity_of(&sys.join("class/video4linux").join(&name).join("device"));
+            places.insert(("camera", name.clone()), place);
+            found.push((
+                "camera",
+                name.clone(),
+                Some(format!("/dev/{name}")),
+                vec![("identity", identity)],
+            ));
         }
     }
     let usb = sys.join("bus/usb/devices");
@@ -303,7 +399,13 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
         // A card on NVIDIA's driver that is no DRM card (the driver loaded to compute, not
         // to draw): a GPU all the same, its node the driver's own.
         if driver == Some("nvidia") && kind.starts_with("0x03") && !drawing.contains(&name) {
-            let mut labels = vec![("driver", "nvidia".to_string()), ("pci", name.clone())];
+            let (identity, place) = identity_of(&dir);
+            places.insert(("gpu", name.clone()), place);
+            let mut labels = vec![
+                ("driver", "nvidia".to_string()),
+                ("pci", name.clone()),
+                ("identity", identity),
+            ];
             labels.extend(id(&dir.join("vendor")).map(|vendor| ("vendor", vendor)));
             labels.extend(id(&dir.join("device")).map(|model| ("model", model)));
             let (own, nodes) = nvidia(proc, dev, &name);
@@ -322,15 +424,19 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
             Some("0c03") => "usb",
             _ => "other",
         };
+        let (identity, place) = identity_of(&dir);
+        places.insert(("pci", name.clone()), place);
         let mut labels = vec![
             ("driver", "vfio-pci".to_string()),
             ("function", function.to_string()),
             ("pci", name.clone()),
+            ("identity", identity),
         ];
         labels.extend(id(&dir.join("vendor")).map(|vendor| ("vendor", vendor)));
         labels.extend(id(&dir.join("device")).map(|model| ("model", model)));
         found.push(("pci", name.clone(), Some(format!("{}/{name}", crate::vm::PCI)), labels));
     }
+    same_identities(&mut found, &places);
     let made = |kind: &str, name: String, labels: BTreeMap<String, String>, spec: Value| Resource {
         api_version: kith_api::API_VERSION.into(),
         kind: kind.into(),
@@ -504,6 +610,28 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
         }
         match store.get(&new.key()) {
             None => apply.push(new.clone()),
+            // A labelled Device keeps its restriction when another device is behind its name: it is
+            // listed again for kith-system alone (`relabelled_to_system`, the one write a worker may
+            // make of it), until an admin gives it to a namespace. Unlabelled, it is deleted below.
+            Some(live)
+                if ours(live, node)
+                    && identity_changed(live, new)
+                    && live.metadata.labels.contains_key(crate::claims::NAMESPACES) =>
+            {
+                eprintln!(
+                    "kithd: devices: {}: another device is behind this name now: it stays for kith-system alone until an admin labels it again",
+                    new.key()
+                );
+                let mut wanted = new.clone();
+                for (key, value) in admin_labels(live).filter(|(key, _)| key.as_str() != crate::claims::NAMESPACES) {
+                    wanted.metadata.labels.insert(key.clone(), value.clone());
+                }
+                wanted
+                    .metadata
+                    .labels
+                    .insert(crate::claims::NAMESPACES.into(), crate::volumes::SYSTEM.into());
+                apply.push(wanted);
+            }
             // Another device behind the same name (an input's event index, given to the next one
             // at once): deleted this pass, its grant and holder with it, and listed as new at the next.
             Some(live) if ours(live, node) && identity_changed(live, new) => {
@@ -573,8 +701,27 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
     (apply, gone, held)
 }
 
-/// Whether `live` said who it is (an input's identity, a stick's serial) and `new` says another,
-/// or nothing: a stick that keeps its serial to itself is not the one that told it.
+/// Whether `new`, written over `live` by a worker, is the one relabel discovery makes of a labelled
+/// Device whose identity changed: the grant moves to exactly `kith-system`, the identity or serial is
+/// the one that changed, and every other admin label is as it was. Nothing else: the node, the name
+/// and the rest are `worker::apply`'s to hold to their own rules (which this is an exception to).
+pub(crate) fn relabelled_to_system(live: &Resource, new: &Resource) -> bool {
+    let others = |resource: &Resource| -> BTreeMap<String, String> {
+        admin_labels(resource)
+            .filter(|(key, _)| key.as_str() != crate::claims::NAMESPACES)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    live.kind == "Device"
+        && new.kind == "Device"
+        && identity_changed(live, new)
+        && new.metadata.labels.get(crate::claims::NAMESPACES).map(String::as_str) == Some(crate::volumes::SYSTEM)
+        && others(live) == others(new)
+}
+
+/// Whether `live` said who it is (an input's or a camera's identity, a stick's serial) and `new` says
+/// another, or nothing: a stick that keeps its serial to itself is not the one that told it. A
+/// Device stored before it had the label says nothing, so it is not taken for a change.
 fn identity_changed(live: &Resource, new: &Resource) -> bool {
     ["identity", "serial"].iter().any(|label| {
         let was = live.metadata.labels.get(*label);
@@ -627,15 +774,28 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>, dmem:
                 .iter_mut()
                 .for_each(|device| drop(device.metadata.labels.remove("dmem")));
         }
-        let (resources, gone, held) = {
+        let (resources, relabels, gone, held) = {
             let state = shared.store.lock().expect("nothing panics holding the store");
-            changes(&state.store, me, &found)
+            let (resources, gone, held) = changes(&state.store, me, &found);
+            // A relabel to kith-system goes in an Apply of its own: a worker's check refuses a batch
+            // whole when one of its resources is refused, and the rest of this node's would wait with it.
+            let (relabels, resources): (Vec<Resource>, Vec<Resource>) = resources.into_iter().partition(|new| {
+                state
+                    .store
+                    .get(&new.key())
+                    .is_some_and(|live| relabelled_to_system(live, new))
+            });
+            (resources, relabels, gone, held)
         };
         drop(found);
         for line in held_lines(&mut said, held) {
             eprintln!("{line}");
         }
-        if !resources.is_empty() {
+        let batches = relabels
+            .into_iter()
+            .map(|one| vec![one])
+            .chain(std::iter::once(resources).filter(|rest| !rest.is_empty()));
+        for resources in batches {
             let at = kith_api::store::now();
             if let Err(e) = shared.submit_node(Command::Apply { resources, at }).await {
                 eprintln!("kithd: devices: listing this node's hardware: {e}");
@@ -643,9 +803,9 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>, dmem:
         }
         for key in gone {
             if let Err(e) = shared.submit_node(Command::Delete { key: key.clone() }).await {
-                // (The rest wait for the next round: each would wait out the same trouble.)
+                // (One key's refusal is about that key: the others go on.)
                 eprintln!("kithd: devices: taking {key} away: {e}");
-                break;
+                continue;
             }
             // (So that one that went can be traced: the hardware is gone, its node is, or the
             // name is another node's.)
@@ -708,6 +868,18 @@ mod tests {
             assert!(!pascal.1.contains(&("10de", id)), "{id}");
         }
         assert!(OS_FEATURES.iter().all(|(_, ids)| !ids.is_empty()));
+    }
+
+    /// `all` declares its conflicts in its feature file (`# conflicts:`), which build.rs puts in
+    /// OS_CONFLICTS: the two GPU features that share its driver, and no other feature's.
+    #[test]
+    fn os_conflicts_table_has_the_conflicts_all_declares() {
+        let all = OS_CONFLICTS
+            .iter()
+            .find(|(name, _)| *name == "all")
+            .expect("all declares conflicts");
+        assert_eq!(all.1.to_vec(), vec!["gpu-amd-phoenix", "gpu-nvidia-pascal"]);
+        assert_eq!(OS_CONFLICTS.len(), 1, "{OS_CONFLICTS:?}");
     }
 
     /// A made-up PCI bus under `root`, with a card for each (vendor, device) as sysfs shows it.
@@ -903,7 +1075,9 @@ mod tests {
             gpu.spec,
             json!({ "node": "n1", "class": "gpu", "path": "/dev/dri/card0" })
         );
-        let labels = &gpu.metadata.labels;
+        // (Its identity is a hash of its place and ids: there, and not compared here.)
+        let mut labels = gpu.metadata.labels.clone();
+        assert!(labels.remove("identity").is_some_and(|id| id.len() == 16));
         let want = [
             ("vendor", "1002"),
             ("model", "73bf"),
@@ -914,7 +1088,7 @@ mod tests {
             ("kith.dev/discovered", "true"),
         ];
         assert_eq!(
-            *labels,
+            labels,
             want.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
         );
         assert_eq!(
@@ -1022,6 +1196,8 @@ mod tests {
         }
         let found = scan(&root, "n1");
         let gpu = get(&found, "n1-pci-0000-01-00.0");
+        // (A PCI device has an identity like a card's, so a swap at its address is another one.)
+        assert!(gpu.metadata.labels.get("identity").is_some_and(|id| id.len() == 16));
         assert_eq!(
             gpu.spec,
             json!({ "node": "n1", "class": "pci", "path": "/sys/bus/pci/devices/0000:01:00.0" })
@@ -1563,6 +1739,366 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A camera, a sound card or a GPU is a Device of its kernel name too: another one at the same
+    /// name (`video0`) is told apart by its serial or its place, so it is deleted (grant and holder
+    /// with it) and listed again, not kept with the namespaces an admin gave the first. A Device
+    /// stored before it had the label is not deleted for that: nothing says it changed.
+    #[test]
+    fn a_camera_swapped_behind_its_name_is_another_device_and_an_old_one_is_kept() {
+        let root = tree("camera-swap");
+        laptop(&root);
+        put(&root, "class/video4linux/video0/device/serial", "CAM-A\n");
+        let found = scan(&root, "n1");
+        let mut store = Store::default();
+        store.apply(node("n1", "worker")).unwrap();
+        for resource in &found {
+            store.apply(resource.clone()).unwrap();
+        }
+        let camera = get(&found, "n1-camera-video0").clone();
+        let identity = camera.metadata.labels.get("identity").cloned();
+        assert!(identity.is_some(), "{:?}", camera.metadata.labels);
+        let mut granted = camera.clone();
+        granted
+            .metadata
+            .labels
+            .insert("kith.dev/namespaces".into(), "ops".into());
+        store.apply(granted.clone()).unwrap();
+        // The same camera: nothing to do, and its grant stays.
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty() && apply.is_empty(), "{gone:?} {apply:?}");
+        // Another camera at video0: its grant moves to kith-system alone, in the same listing (not a
+        // delete, which a worker may not make of a labelled Device), and the admin's other labels stay.
+        put(&root, "class/video4linux/video0/device/serial", "CAM-B\n");
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty(), "{gone:?}");
+        let relabelled = apply.iter().find(|r| r.key() == granted.key()).expect("relabelled");
+        assert_eq!(
+            relabelled
+                .metadata
+                .labels
+                .get(crate::claims::NAMESPACES)
+                .map(String::as_str),
+            Some("kith-system")
+        );
+        // The same name, and no identity label on what was stored (made before there was one): kept.
+        let mut old = camera.clone();
+        old.metadata.labels.remove("identity");
+        store.apply(old).unwrap();
+        put(&root, "class/video4linux/video0/device/serial", "CAM-C\n");
+        let (_, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty(), "{gone:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A camera taken away and another put at its name while it is marked absent is another Device:
+    /// the marked one keeps its identity label, so the change is seen and the grant goes with it.
+    #[test]
+    fn a_camera_swapped_while_absent_is_another_device() {
+        let root = tree("absent-swap");
+        laptop(&root);
+        put(&root, "class/video4linux/video0/device/serial", "CAM-A\n");
+        let mut store = Store::default();
+        store.apply(node("n1", "worker")).unwrap();
+        for resource in &scan(&root, "n1") {
+            store.apply(resource.clone()).unwrap();
+        }
+        let mut granted = get(&scan(&root, "n1"), "n1-camera-video0").clone();
+        granted
+            .metadata
+            .labels
+            .insert(crate::claims::NAMESPACES.into(), "ops".into());
+        store.apply(granted.clone()).unwrap();
+        // Taken away: kept, marked absent, with its identity.
+        std::fs::remove_dir_all(root.join("class/video4linux/video0")).unwrap();
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty(), "{gone:?}");
+        let marked = apply.iter().find(|r| r.key() == granted.key()).expect("marked absent");
+        assert!(marked.metadata.labels.contains_key(ABSENT));
+        assert_eq!(
+            marked.metadata.labels.get("identity"),
+            granted.metadata.labels.get("identity")
+        );
+        store.apply(marked.clone()).unwrap();
+        // Another camera at video0 in its place: it is another device, so its grant moves to kith-system.
+        put(&root, "class/video4linux/video0/device/serial", "CAM-B\n");
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty(), "{gone:?}");
+        let relabelled = apply.iter().find(|r| r.key() == granted.key()).expect("relabelled");
+        assert_eq!(
+            relabelled
+                .metadata
+                .labels
+                .get(crate::claims::NAMESPACES)
+                .map(String::as_str),
+            Some("kith-system")
+        );
+        assert_ne!(
+            relabelled.metadata.labels.get("identity"),
+            marked.metadata.labels.get("identity")
+        );
+    }
+
+    /// A USB camera is the same Device whichever bus its controller is numbered on at a boot: its
+    /// identity hashes its serial and ids, or its place with the bus numbers taken out.
+    #[test]
+    fn a_usb_camera_keeps_its_identity_when_its_bus_is_numbered_another_way() {
+        let root = tree("usb-bus");
+        let identity = |root: &Path| identity_of(&root.join("class/video4linux/video0/device")).0;
+        // The camera's interface, on the port `port` of the root hub `bus`, under a controller.
+        let plug = |bus: &str, port: &str| {
+            let dir = root.join(format!("devices/pci0000:00/0000:00:14.0/{bus}/{port}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("idVendor"), "046d\n").unwrap();
+            std::fs::write(dir.join("idProduct"), "0825\n").unwrap();
+            let interface = dir.join(format!("{port}:1.0"));
+            std::fs::create_dir_all(&interface).unwrap();
+            let link = root.join("class/video4linux/video0/device");
+            let _ = std::fs::remove_file(&link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&interface, &link).unwrap();
+        };
+        plug("usb1", "1-2");
+        let on_one = identity(&root);
+        plug("usb3", "3-2");
+        assert_eq!(identity(&root), on_one, "the same camera on another bus");
+        // With a serial, the place is not part of it: the serial tells it wherever it is.
+        std::fs::write(root.join("devices/pci0000:00/0000:00:14.0/usb3/3-2/serial"), "CAM-9\n").unwrap();
+        let with_serial = identity(&root);
+        plug("usb1", "1-2");
+        std::fs::write(root.join("devices/pci0000:00/0000:00:14.0/usb1/1-2/serial"), "CAM-9\n").unwrap();
+        assert_eq!(identity(&root), with_serial, "the serial tells it, wherever it is");
+        std::fs::write(root.join("devices/pci0000:00/0000:00:14.0/usb1/1-2/serial"), "CAM-8\n").unwrap();
+        assert_ne!(identity(&root), with_serial);
+    }
+
+    /// A labelled GPU whose identity changes stays restricted: it is listed again for kith-system
+    /// alone, so no workload of another namespace may claim it until an admin labels it again.
+    #[test]
+    fn a_labelled_gpu_whose_identity_changes_stays_restricted() {
+        let root = tree("gpu-restricted");
+        laptop(&root);
+        let mut store = Store::default();
+        store.apply(node("n1", "worker")).unwrap();
+        let found = scan(&root, "n1");
+        for resource in &found {
+            store.apply(resource.clone()).unwrap();
+        }
+        let mut granted = get(&found, "n1-gpu-card0").clone();
+        granted
+            .metadata
+            .labels
+            .insert(crate::claims::NAMESPACES.into(), "ops".into());
+        store.apply(granted.clone()).unwrap();
+        // Another card at card0: its model is another, so its identity is.
+        put(&root, "class/drm/card0/device/device", "0x7300\n");
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(!gone.contains(&granted.key()), "{gone:?}");
+        let listed = apply.iter().find(|r| r.key() == granted.key()).expect("listed again");
+        assert_eq!(
+            listed
+                .metadata
+                .labels
+                .get(crate::claims::NAMESPACES)
+                .map(String::as_str),
+            Some("kith-system")
+        );
+        assert!(!crate::claims::given(listed, "ops"));
+        assert!(!crate::claims::given(listed, "default"));
+        assert!(crate::claims::given(listed, "kith-system"));
+        // Unlabelled, a GPU is every namespace's: that is what a labelled one must not become.
+        assert!(listed.metadata.labels.contains_key(crate::claims::NAMESPACES));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `command` as worker `name` makes it: what a control node holds it to (`worker::checked`).
+    fn as_worker(store: &Store, name: &str, command: kith_store::Command) -> Result<kith_store::Command, String> {
+        let nothing = |_: &str| false;
+        let who = crate::worker::Worker {
+            name,
+            prefix: None,
+            held: &nothing,
+        };
+        crate::worker::checked(store, &who, command)
+    }
+
+    /// Worker `n1`, with a GPU and a camera its admin labelled `ops`, then both cards replaced: the
+    /// listing discovery writes is what the worker is held to. Returns the store and that listing.
+    fn relabelled_by_a_worker() -> (Store, Vec<Resource>, crate::scratch::Scratch) {
+        let root = tree("worker-relabel");
+        laptop(&root);
+        put(&root, "class/video4linux/video0/device/serial", "CAM-A\n");
+        let mut store = Store::default();
+        store.apply(node("n1", "worker")).unwrap();
+        let found = scan(&root, "n1");
+        for resource in &found {
+            store.apply(resource.clone()).unwrap();
+        }
+        for key in ["n1-gpu-card0", "n1-camera-video0"] {
+            let mut live = get(&found, key).clone();
+            live.metadata
+                .labels
+                .insert(crate::claims::NAMESPACES.into(), "ops".into());
+            store.apply(live).unwrap();
+        }
+        put(&root, "class/drm/card0/device/device", "0x7300\n");
+        put(&root, "class/video4linux/video0/device/serial", "CAM-B\n");
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty(), "{gone:?}");
+        (store, apply, root)
+    }
+
+    /// A worker's labelled Devices whose identity changed are listed for kith-system alone, and the
+    /// listing passes the worker's own check, resource by resource. The exception is narrow: another
+    /// node's Device, another namespace, no identity change, or another admin label moved, are refused.
+    #[test]
+    fn a_worker_relabel_to_kith_system_passes_its_checks_and_nothing_else() {
+        let (store, apply, _root) = relabelled_by_a_worker();
+        let relabelled: Vec<&Resource> = apply
+            .iter()
+            .filter(|r| r.metadata.labels.get(crate::claims::NAMESPACES).map(String::as_str) == Some("kith-system"))
+            .collect();
+        assert_eq!(relabelled.len(), 2, "{apply:?}");
+        // Each one, in an Apply of its own, passes; so does the whole listing.
+        for resource in &apply {
+            let one = kith_store::Command::Apply {
+                resources: vec![resource.clone()],
+                at: kith_api::store::now(),
+            };
+            as_worker(&store, "n1", one).unwrap_or_else(|e| panic!("{}: {e}", resource.key()));
+        }
+        let whole = kith_store::Command::Apply {
+            resources: apply.clone(),
+            at: kith_api::store::now(),
+        };
+        as_worker(&store, "n1", whole).expect("the whole listing passes, as one batch");
+        // The exception is narrow. Another namespace:
+        let mut other_ns = relabelled[0].clone();
+        other_ns
+            .metadata
+            .labels
+            .insert(crate::claims::NAMESPACES.into(), "default".into());
+        let apply_of = |r: Resource| kith_store::Command::Apply {
+            resources: vec![r],
+            at: kith_api::store::now(),
+        };
+        assert!(as_worker(&store, "n1", apply_of(other_ns)).is_err());
+        // Without an identity change (the stored Device, with its grant moved):
+        let stored = store.get(&relabelled[0].key()).unwrap().clone();
+        let mut same_identity = stored.clone();
+        same_identity
+            .metadata
+            .labels
+            .insert(crate::claims::NAMESPACES.into(), "kith-system".into());
+        assert!(as_worker(&store, "n1", apply_of(same_identity)).is_err());
+        // Another admin label moved along with it:
+        let mut more = relabelled[0].clone();
+        more.metadata.labels.insert("tier".into(), "gold".into());
+        assert!(as_worker(&store, "n1", apply_of(more)).is_err());
+        // Another node's Device, with the same change of identity:
+        let mut theirs = relabelled[0].clone();
+        theirs.metadata.name = "n2-gpu-card0".into();
+        theirs.spec["node"] = "n2".into();
+        assert!(as_worker(&store, "n1", apply_of(theirs)).is_err());
+    }
+
+    /// A labelled camera on a worker whose identity changes is not deleted (a worker's delete of a
+    /// labelled Device is refused): its grant is listed as kith-system's, so the next pass has nothing.
+    #[test]
+    fn a_labelled_camera_swapped_on_a_worker_is_relabelled_not_deleted() {
+        let (store, apply, _root) = relabelled_by_a_worker();
+        let camera = apply
+            .iter()
+            .find(|r| r.key() == "Device/n1-camera-video0")
+            .expect("listed");
+        assert_eq!(
+            camera
+                .metadata
+                .labels
+                .get(crate::claims::NAMESPACES)
+                .map(String::as_str),
+            Some("kith-system")
+        );
+        let one = kith_store::Command::Apply {
+            resources: vec![camera.clone()],
+            at: kith_api::store::now(),
+        };
+        as_worker(&store, "n1", one).expect("the worker's own relabel");
+        assert!(as_worker(&store, "n1", kith_store::Command::Delete { key: camera.key() }).is_err());
+    }
+
+    /// Two cameras of one model that say one serial and ids are told apart by their places: both carry
+    /// the place in their identity, so a swap of the two at a boot changes each one's identity.
+    #[test]
+    fn two_devices_with_one_serial_and_ids_get_their_places() {
+        let root = tree("twin-serial");
+        let devices = root.join("devices/pci0000:00/0000:00:14.0");
+        for (cam, port) in [("cam-a", "1-2"), ("cam-b", "3-2")] {
+            let dir = devices.join(cam);
+            put(
+                &root,
+                &format!("devices/pci0000:00/0000:00:14.0/{cam}/serial"),
+                "SAME\n",
+            );
+            put(
+                &root,
+                &format!("devices/pci0000:00/0000:00:14.0/{cam}/idVendor"),
+                "046d\n",
+            );
+            put(
+                &root,
+                &format!("devices/pci0000:00/0000:00:14.0/{cam}/idProduct"),
+                "0825\n",
+            );
+            let interface = dir.join(format!("{port}:1.0"));
+            std::fs::create_dir_all(&interface).unwrap();
+        }
+        let point = |video: &str, cam: &str, port: &str| {
+            let link = root.join(format!("class/video4linux/{video}/device"));
+            let _ = std::fs::remove_file(&link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(devices.join(cam).join(format!("{port}:1.0")), &link).unwrap();
+        };
+        point("video0", "cam-a", "1-2");
+        point("video1", "cam-b", "3-2");
+        let found = scan(&root, "n1");
+        let id0 = get(&found, "n1-camera-video0").metadata.labels["identity"].clone();
+        let id1 = get(&found, "n1-camera-video1").metadata.labels["identity"].clone();
+        assert_ne!(id0, id1, "one serial is not one device");
+        // Swapped at a boot: video0 is now the camera that was video1, and it keeps its own place.
+        point("video0", "cam-b", "3-2");
+        point("video1", "cam-a", "1-2");
+        let swapped = scan(&root, "n1");
+        assert_ne!(get(&swapped, "n1-camera-video0").metadata.labels["identity"], id0);
+        assert_eq!(get(&swapped, "n1-camera-video0").metadata.labels["identity"], id1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two root hubs of one controller (USB 2 and USB 3) each have port 2: a camera on each has another
+    /// identity, since the root hub's version is kept in its place. The bus numbers are not.
+    #[test]
+    fn two_root_hubs_of_one_controller_tell_their_ports_apart() {
+        let root = tree("root-hubs");
+        let controller = "devices/pci0000:00/0000:00:14.0";
+        put(&root, &format!("{controller}/usb1/version"), "2.00\n");
+        put(&root, &format!("{controller}/usb2/version"), "3.10\n");
+        let plug = |bus: &str, port: &str| {
+            let dir = root.join(format!("{controller}/{bus}/{port}"));
+            std::fs::create_dir_all(dir.join(format!("{port}:1.0"))).unwrap();
+            std::fs::write(dir.join("idVendor"), "046d\n").unwrap();
+            std::fs::write(dir.join("idProduct"), "0825\n").unwrap();
+            let link = root.join("class/video4linux/video0/device");
+            let _ = std::fs::remove_file(&link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(dir.join(format!("{port}:1.0")), &link).unwrap();
+        };
+        let identity = |root: &Path| identity_of(&root.join("class/video4linux/video0/device")).0;
+        plug("usb1", "2-2");
+        let on_two = identity(&root);
+        plug("usb2", "2-2");
+        assert_ne!(identity(&root), on_two, "port 2 of USB 2 is not port 2 of USB 3");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The kernel gives an event index to the next device plugged in at once: a Device whose
     /// identity changed behind its name is deleted, grant and holder with it, and listed again
     /// at the next pass as new; one whose identity is the same keeps its namespaces.
@@ -1586,12 +2122,21 @@ mod tests {
         // The same device: nothing to do, and its grant stays.
         let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
         assert!(gone.is_empty() && apply.is_empty(), "{gone:?} {apply:?}");
-        // A keyboard in the gamepad's place: deleted this pass, not written back with the grant.
+        // A keyboard in the gamepad's place: another device, so the grant is kith-system's alone now,
+        // listed in place (a worker may not delete a labelled Device, so it is not deleted).
         put(&root, "class/input/event3/device/name", "Some Keyboard\n");
         put(&root, "class/input/event3/device/phys", "usb-0000:00:14.0-3/input0\n");
         let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
-        assert_eq!(gone, [granted.key()]);
-        assert!(!apply.iter().any(|r| r.key() == granted.key()), "{apply:?}");
+        assert!(gone.is_empty(), "{gone:?}");
+        let relabelled = apply.iter().find(|r| r.key() == granted.key()).expect("relabelled");
+        assert_eq!(
+            relabelled
+                .metadata
+                .labels
+                .get("kith.dev/namespaces")
+                .map(String::as_str),
+            Some("kith-system")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1637,11 +2182,23 @@ mod tests {
         store.apply(granted.clone()).unwrap();
         let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
         assert!(gone.is_empty() && apply.is_empty(), "{gone:?} {apply:?}");
-        // Another stick with the same ids, in the same port: another serial, or none at all.
+        // Another stick with the same ids, in the same port: another serial, or none at all. Its
+        // labelled grant moves to kith-system alone, listed in place: not deleted, not kept for `ops`.
+        let listed_for_system = |(apply, gone, _): (Vec<Resource>, Vec<String>, Vec<Held>)| {
+            assert!(gone.is_empty(), "{gone:?}");
+            let stick = apply.iter().find(|r| r.key() == granted.key()).expect("relabelled");
+            stick.metadata.labels.get("kith.dev/namespaces").cloned()
+        };
         put(&root, "bus/usb/devices/1-2/serial", "XYZ999\n");
-        assert_eq!(changes(&store, "n1", &scan(&root, "n1")).1, [granted.key()]);
+        assert_eq!(
+            listed_for_system(changes(&store, "n1", &scan(&root, "n1"))).as_deref(),
+            Some("kith-system")
+        );
         std::fs::remove_file(root.join("bus/usb/devices/1-2/serial")).unwrap();
-        assert_eq!(changes(&store, "n1", &scan(&root, "n1")).1, [granted.key()]);
+        assert_eq!(
+            listed_for_system(changes(&store, "n1", &scan(&root, "n1"))).as_deref(),
+            Some("kith-system")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

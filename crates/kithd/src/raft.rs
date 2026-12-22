@@ -389,7 +389,7 @@ const WORKER_BURST: f64 = 50.0;
 
 /// How long a worker's write may take to send (its buffer is held meanwhile); a moment in
 /// tests, which send one that never ends.
-const BODY_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+pub(crate) const BODY_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
 /// What a worker's write of `bytes` counts for against [`WORKER_RATE`].
 fn cost(bytes: usize) -> f64 {
@@ -541,6 +541,58 @@ pub(crate) fn wait_of(reply: &reqwest::Response) -> Duration {
 /// The header by which a control node that passes a worker's write on says whose it is: the
 /// leader holds it to that worker's list, not to the control node's (`held`).
 pub(crate) const WORKER: &str = "x-kith-worker";
+
+/// The header a node sends with its own signed entry: the index it had applied. The leader
+/// admits the entry (`admitted`) on a store that has that index, so a write it would refuse is
+/// refused before it is logged (T-1537).
+pub(crate) const APPLIED: &str = "x-kith-applied";
+
+/// Whether the leader admits the signed entry `command` before it is logged, as every node admits
+/// it at its apply ([`access_sign::admit`], on this cluster's id). The store is first waited for,
+/// bounded by [`PATIENCE`], to have the index the sender had applied ([`APPLIED`]). Then: the
+/// certificate route's entry (`certificate`) is taken only on this check, so it is always made;
+/// a node's own write is checked only where the store has that index. Any other is proposed as
+/// before, and the apply decides, as a store that is behind would refuse a valid write.
+async fn admit_before_logging(
+    shared: &Shared,
+    headers: &axum::http::HeaderMap,
+    command: &mut Command,
+    certificate: bool,
+) -> Result<(), String> {
+    let applied = headers
+        .get(APPLIED)
+        .and_then(|index| index.to_str().ok()?.parse::<u64>().ok());
+    let caught_up = match applied {
+        Some(index) => {
+            let caught_up = shared.raft.wait(Some(PATIENCE));
+            caught_up
+                .applied_index_at_least(Some(index), "the sender's applied index")
+                .await
+                .is_ok()
+        }
+        None => false,
+    };
+    if !caught_up && !certificate {
+        return Ok(());
+    }
+    let cluster = shared
+        .cluster
+        .as_ref()
+        .ok_or("this kithd is not part of a cluster: nothing is signed for it")?;
+    let id = pki::fingerprint(&cluster.me.ca)?;
+    let leader = shared.raft.metrics().borrow().id;
+    let state = shared.store.lock().expect("a handler panicked holding the store");
+    // The sender cannot stamp a proposal. Check at the leader's time on the
+    // caught-up store, then stamp again after waiting for the write turn.
+    if let Command::Signed { proposed_at, .. } = command {
+        *proposed_at = proposal_time(&state.store);
+    }
+    access_sign::admit(&state.store, &id, command, leader)
+}
+
+fn proposal_time(store: &kith_api::store::Store) -> Option<u64> {
+    store.entry_time().map(|_| kith_api::store::now())
+}
 
 fn from_worker(shared: &Shared, name: &str, command: Command) -> Result<Option<Command>, String> {
     if matches!(&command, Command::Patch { statuses } if statuses.is_empty()) {
@@ -698,7 +750,7 @@ async fn write(
             return Json(None::<(Reply, u64)>).into_response();
         }
         // The store's format is the leader's own to change (`tend_format`, where it leads): a
-        // Mark, MarkSigned or MarkChecked sent here is taken only as a no-op, the barrier an
+        // Mark, MarkSigned, MarkChecked or MarkTimed sent here is taken only as a no-op, the barrier an
         // older follower's relayed write waits for (T-0779). A signed entry is the leader's own
         // to write, from a signed request it checked (`Shared::write_as`): never taken from
         // another node, whoever the headers say it is for (T-0783).
@@ -709,11 +761,19 @@ async fn write(
                 Command::Mark if format < 2 => Some("the store's format: only the leader changes it"),
                 Command::MarkSigned if format < 3 => Some("the store's format: only the leader changes it"),
                 Command::MarkChecked if format < 4 => Some("the store's format: only the leader changes it"),
+                Command::MarkTimed if format < 5 => Some("the store's format: only the leader changes it"),
                 // (A node's own write, signed by its key: every node checks it at apply.)
                 Command::Signed { ref header, .. }
                     if who.is_none()
                         && kith_store::header(header)
                             .is_ok_and(|said| said.who.strip_prefix("node:") == Some(sent_by(&peer).as_str())) =>
+                {
+                    None
+                }
+                // (T-1438) The admin's certificate for a person's key, which a control node that does
+                // not lead passed on: admitted below, before it is logged.
+                Command::Signed { ref path, .. }
+                    if who == Some(Caller::Admin) && access_sign::certificate_of(path).is_some() =>
                 {
                     None
                 }
@@ -729,7 +789,7 @@ async fn write(
             audit(&shared, &sent_by(&peer), why.clone());
             return Json(Some((Err::<Done, _>(Error::Invalid(why)), 0u64))).into_response();
         }
-        let command = match command {
+        let mut command = match command {
             signed @ Command::Signed { .. } => signed,
             command => match held(&shared, &peer, &headers, who.as_ref(), command) {
                 Ok(Some(command)) => command,
@@ -737,22 +797,42 @@ async fn write(
                 Err(why) => return Json(Some((Err::<Done, _>(Error::Invalid(why)), 0u64))).into_response(),
             },
         };
-        let signed = match signer(&shared, &peer, &headers, &uri, &bytes, who.as_ref()) {
-            Ok(signed) => signed,
-            Err(why) => {
-                let caller = who.clone().unwrap_or_else(|| Caller::Node(sent_by(&peer)));
-                shared
-                    .audit
-                    .record(&caller, "write", vec![uri.path().into()], Err(why.clone()));
-                return Json(Some((Err::<Done, _>(Error::Invalid(why)), 0u64))).into_response();
-            }
+        // A signed entry is admitted here before it is logged, as every node admits it at its apply
+        // (`admit_before_logging`). The certificate route's entry carries the admin's signature, which
+        // that checks, so it is not checked again as a request here.
+        let certificate =
+            matches!(&command, Command::Signed { path, .. } if access_sign::certificate_of(path).is_some());
+        let admitted = match &mut command {
+            entry @ Command::Signed { .. } => admit_before_logging(&shared, &headers, entry, certificate).await,
+            _ => Ok(()),
+        };
+        if let Err(why) = admitted {
+            let caller = who.clone().unwrap_or_else(|| Caller::Node(sent_by(&peer)));
+            let why = format!("refused: a signed entry: {why}");
+            shared
+                .audit
+                .record(&caller, "write", vec![uri.path().into()], Err(why.clone()));
+            return Json(Some((Err::<Done, _>(Error::Invalid(why)), 0u64))).into_response();
+        }
+        let signed = match certificate {
+            true => None,
+            false => match signer(&shared, &peer, &headers, &uri, &bytes, who.as_ref()) {
+                Ok(signed) => signed,
+                Err(why) => {
+                    let caller = who.clone().unwrap_or_else(|| Caller::Node(sent_by(&peer)));
+                    shared
+                        .audit
+                        .record(&caller, "write", vec![uri.path().into()], Err(why.clone()));
+                    return Json(Some((Err::<Done, _>(Error::Invalid(why)), 0u64))).into_response();
+                }
+            },
         };
         // On a task of its own: a sender that hangs up neither lets go of the turn while the
         // write is on its way nor stops it.
         let shared = shared.clone();
         let done = tokio::spawn(access_sign::within(signed, async move {
             let turn = shared.turn(&command, who.as_ref()).await?;
-            let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(command)).await;
+            let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(shared.proposal(command))).await;
             drop(turn);
             Ok(match written {
                 Ok(Ok(written)) => Some((written.data, written.log_id.index)),
@@ -832,7 +912,7 @@ async fn write(
 async fn passed(shared: &Shared, name: &str, command: Command) -> Option<(Reply, u64)> {
     // (Its name goes with it, so the leader holds it to this worker's list, not to ours.)
     let worker = Caller::Node(name.to_string());
-    match shared.write_as(command, Some(&worker)).await {
+    match shared.write_as(command, Some(&worker)).await.0 {
         Ok((done, index)) => Some((Ok(done), index)),
         Err(Error::Io(_)) => None,
         Err(refused) => Some((Err(refused), 0)),
@@ -840,7 +920,7 @@ async fn passed(shared: &Shared, name: &str, command: Command) -> Option<(Reply,
 }
 
 /// How long a change waits for a leader and a majority.
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
 tokio::task_local! {
     /// Set while a node's own write is made (`Shared::submit_node`).
@@ -872,12 +952,22 @@ impl Shared {
     /// [`Shared::submit`] for this node's own write of what only it makes (a Volume it
     /// provisions, a cron Job, an ACME secret, its own Node): signed by its key, where callers sign.
     pub async fn submit_node(&self, command: Command) -> Result<Done, Error> {
-        as_node(self.submit(command)).await
+        self.submit_node_logged(command).await.0
+    }
+
+    /// [`Shared::submit_node`], and whether the change reached the log (`write_as`).
+    pub async fn submit_node_logged(&self, command: Command) -> (Result<Done, Error>, bool) {
+        as_node(self.submit_as_logged(command, None)).await
     }
 
     /// [`Shared::submit`] for `who`: an Identity's write is decided again where it is put in
     /// the log ([`Shared::turn`]).
     pub async fn submit_as(&self, command: Command, who: Option<&Caller>) -> Result<Done, Error> {
+        self.submit_as_logged(command, who).await.0
+    }
+
+    /// [`Shared::submit_as`], and whether the change reached the log (`write_as`).
+    pub async fn submit_as_logged(&self, command: Command, who: Option<&Caller>) -> (Result<Done, Error>, bool) {
         // What every writer is asked, a Release's, a Source's and a controller's too: these
         // are not rules of the API alone. (Asked of this node's store: of two writes at once
         // both can pass, and then each node's own rule decides, `pods::chosen`.)
@@ -885,9 +975,22 @@ impl Shared {
             let state = self.store.lock().expect("a handler panicked holding the store");
             let asked = crate::blobs::put_first(&state.store, resources)
                 .and_then(|()| crate::api::admissible(&state.store, resources, crate::api::cluster_prefix(self)));
-            asked.map_err(Error::Invalid)?;
+            if let Err(why) = asked {
+                return (Err(Error::Invalid(why)), false);
+            }
         }
-        self.write_as(command, who).await.map(|(done, _)| done)
+        let (done, logged) = self.write_as(command, who).await;
+        (done.map(|(done, _)| done), logged)
+    }
+
+    /// Stamp only the copy going to local Raft, after waiting our turn. A forwarded
+    /// node write never gets to choose this time, even if the sender supplied one.
+    fn proposal(&self, mut command: Command) -> Command {
+        if let Command::Signed { proposed_at, .. } = &mut command {
+            let state = self.store.lock().expect("a handler panicked holding the store");
+            *proposed_at = proposal_time(&state.store);
+        }
+        command
     }
 
     /// Put `command` in the log here and nowhere else: whether it was (`false`: this node leads no
@@ -895,7 +998,7 @@ impl Shared {
     /// its own view as the leader (the Services' IPv4 addresses): sent on to a new leader it would
     /// overwrite what that one, with a view of its own, gave.
     pub async fn write_here(&self, command: Command) -> Result<bool, String> {
-        match tokio::time::timeout(PATIENCE, self.raft.client_write(command)).await {
+        match tokio::time::timeout(PATIENCE, self.raft.client_write(self.proposal(command))).await {
             Ok(Ok(written)) => written.data.map(|_| true).map_err(|e| e.to_string()),
             Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => Ok(false),
             Ok(Err(e)) => Err(e.to_string()),
@@ -910,7 +1013,7 @@ impl Shared {
 
     /// [`Shared::write`], and the index of the log the change is at: this node has applied it.
     pub async fn write_at(&self, command: Command) -> Result<(Done, u64), Error> {
-        self.write_as(command, None).await
+        self.write_as(command, None).await.0
     }
 
     /// Leave to put `command` in the log here, to be held until it is in: decided again for
@@ -967,8 +1070,21 @@ impl Shared {
         }
     }
 
-    /// [`Shared::submit_as`] after the blobs: [`Shared::write_at`] for `who`.
-    async fn write_as(&self, command: Command, who: Option<&Caller>) -> Result<(Done, u64), Error> {
+    /// [`Shared::submit_as`] after the blobs: [`Shared::write_at`] for `who`, and whether the change
+    /// reached the log. It did when the leader put it there, refused or not (the store's refusal is
+    /// its answer, and the entry is in the log); it did not when it was turned away before that.
+    async fn write_as(&self, command: Command, who: Option<&Caller>) -> (Result<(Done, u64), Error>, bool) {
+        let mut logged = false;
+        let done = self.write_logged(command, who, &mut logged).await;
+        (done, logged)
+    }
+
+    async fn write_logged(
+        &self,
+        command: Command,
+        who: Option<&Caller>,
+        logged: &mut bool,
+    ) -> Result<(Done, u64), Error> {
         // Whoever applies, here is where a kind's admission module is asked.
         let command = match command {
             Command::Apply { resources, at } => {
@@ -1004,6 +1120,7 @@ impl Shared {
         let relay = access_sign::current().and_then(|signed| Some((signed.header, signed.relay?)));
         let plain = match relay {
             Some((header, relay)) if checking && relay.signs(&command) => Command::Signed {
+                proposed_at: None,
                 header,
                 method: relay.method,
                 path: relay.path,
@@ -1025,21 +1142,31 @@ impl Shared {
                 None => plain.clone(),
             };
             let turn = self.turn(&command, who).await?;
-            let written = tokio::time::timeout(PATIENCE, self.raft.client_write(entry.clone())).await;
+            let written = tokio::time::timeout(PATIENCE, self.raft.client_write(self.proposal(entry.clone()))).await;
             // (Let go before the leader is asked: it holds its own.)
             drop(turn);
             let leader = match written {
-                Ok(Ok(written)) => return written.data.map(|done| (done, written.log_id.index)),
+                Ok(Ok(written)) => {
+                    *logged = true;
+                    return written.data.map(|done| (done, written.log_id.index));
+                }
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => to.leader_id.zip(to.leader_node),
                 Ok(Err(e)) => return Err(unavailable(e)),
                 Err(_) => return Err(no_majority(refused)),
             };
             if let Some((id, leader)) = leader {
+                // (The certificate route's entry is passed on as signed, as a node's own write is: the
+                // leader checks its signature. Any other route's is passed on as it came, below.)
+                let as_signed = own_signed
+                    || matches!(&entry, Command::Signed { path, .. } if access_sign::certificate_of(path).is_some());
                 match self
-                    .forward(id, &leader, if own_signed { &entry } else { &command }, who)
+                    .forward(id, &leader, if as_signed { &entry } else { &command }, who)
                     .await
                 {
-                    Forward::Done(reply, index) => return reply.map(|done| (done, index)),
+                    Forward::Done(reply, index) => {
+                        *logged = true;
+                        return reply.map(|done| (done, index));
+                    }
                     Forward::Failed(e) => return Err(e),
                     Forward::Again(why) => refused = why.or(refused),
                     Forward::Wait(wait, why) if Instant::now() + wait > deadline => return Err(rate_wait(&why)),
@@ -1100,25 +1227,24 @@ impl Shared {
         // leader would take it as none, with no signature checked there. (The barrier, an empty
         // Patch, is this node's own: `relayed`.)
         let barrier = matches!(command, Command::Patch { statuses } if statuses.is_empty());
-        if access_sign::current().is_some() && !barrier {
-            // (The certificate route is signed but never passed on: the CA node writes the Identity
-            // with the key it made, and answers only while it leads.)
-            let certificate = access_sign::current()
-                .and_then(|signed| signed.relay)
-                .is_some_and(|relay| access_sign::certificate_of(&relay.path).is_some());
-            let why = match certificate {
-                true => {
-                    "refused: the certificate route answers only on the CA node while it leads, and is \
-                         not passed on to the leader; ask the CA node once it leads"
-                }
-                false => {
-                    "refused: a signed request's change that is not passed on as it came (the route is \
-                          not one the leader checks the signature of); send it to the leader directly"
-                }
-            };
+        // (The certificate route's entry is the admin's signed entry, which the leader admits itself
+        // (`admit_before_logging`): it is sent to the leader as an entry, not as the request.)
+        let certificate =
+            matches!(command, Command::Signed { path, .. } if access_sign::certificate_of(path).is_some());
+        if access_sign::current().is_some() && !barrier && !certificate {
+            let why = "refused: a signed request's change that is not passed on as it came (the route is \
+                       not one the leader checks the signature of); send it to the leader directly";
             return Forward::Failed(Error::Invalid(why.into()));
         }
         let mut call = access_sign::pass_on(client.post(format!("https://{at}/v1/raft/write")));
+        // The index this node had applied, with its own or the certificate's signed entry: the leader
+        // admits it on a store that has that index (`admit_before_logging`, T-1537).
+        if matches!(command, Command::Signed { .. }) {
+            let applied = self.raft.metrics().borrow().last_applied.map(|id| id.index);
+            if let Some(index) = applied {
+                call = call.header(APPLIED, index.to_string());
+            }
+        }
         // Whose write it is, for the leader to decide again in the log's order (`write`): an
         // Identity's, the local socket's (an admin's), or a worker's that this node passed on.
         match who {
@@ -1191,7 +1317,7 @@ impl Shared {
                 };
                 // (An empty Patch: a write that changes nothing, which any node may send on.)
                 let barrier = Command::Patch { statuses: vec![] };
-                let index = match Box::pin(self.write_as(barrier, None)).await {
+                let index = match Box::pin(self.write_as(barrier, None)).await.0 {
                     Ok((_, index)) => index,
                     Err(e) => return Forward::Failed(e),
                 };
@@ -1199,8 +1325,12 @@ impl Shared {
                 let _ = caught_up.applied_index_at_least(Some(index), "own write").await;
                 Forward::Done(Ok(done), index)
             }
-            // (The leader refused it: what it says is the reply, as for a write.)
-            Ok(reply) => Forward::Failed(Error::Invalid(reply.text().await.unwrap_or_default())),
+            // (The leader refused it: the error its status says, as its own route would answer.)
+            Ok(reply) => {
+                let status = reply.status();
+                let said = reply.text().await.unwrap_or_default();
+                Forward::Failed(refusal_of(status, &said))
+            }
             // Never reached it: nothing happened, and asking again is safe.
             Err(e) if e.is_connect() => Forward::Again(Some(format!(
                 "the leader at {at} was not reached: {}",
@@ -1241,7 +1371,8 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::Report { .. }
         | Command::Mark
         | Command::MarkSigned
-        | Command::MarkChecked => false,
+        | Command::MarkChecked
+        | Command::MarkTimed => false,
     }
 }
 
@@ -1257,15 +1388,52 @@ enum Forward {
 
 /// What a leader's answer (not a 429) to a forwarded write is: its reply and index; a refusal
 /// of this node itself (401, 403: asking again gets the same, and the leader's words say why) at
-/// once; and for anything else (`null`: not the leader any more; a 5xx) ask again.
+/// once; a `null` (not the leader any more) asked again; and any other status (a 5xx) asked
+/// again, with the leader, the status and its words as the reason, which the failure keeps.
 fn answered(status: reqwest::StatusCode, said: &str, at: &str) -> Forward {
     if matches!(status.as_u16(), 401 | 403) {
-        let said: String = said.chars().take(300).collect();
-        return Forward::Failed(Error::Invalid(format!("the leader at {at} refused ({status}): {said}")));
+        let words: String = words_of(said).chars().take(300).collect();
+        return Forward::Failed(Error::Invalid(format!(
+            "the leader at {at} refused ({status}): {words}"
+        )));
+    }
+    if !status.is_success() {
+        let words: String = words_of(said).chars().take(300).collect();
+        return Forward::Again(Some(format!("the leader at {at} answered {status}: {words}")));
     }
     match serde_json::from_str::<Option<(Reply, u64)>>(said) {
         Ok(Some((reply, index))) => Forward::Done(reply, index),
         _ => Forward::Again(None),
+    }
+}
+
+/// What a leader's answer says in words: the `error` of its `{"error": ...}` body (api.rs), or
+/// the body as it is.
+fn words_of(said: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(said)
+        .ok()
+        .and_then(|body| body["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| said.to_owned())
+}
+
+/// The error a leader's refusal of a passed-on write is, as its own route answers it (`api.rs`):
+/// a 404 a NotFound, a 409 a Conflict, a 422 an Invalid, with the plain words. A 5xx is an Io,
+/// which is not asked again: the leader may have made the change. 401 and 403 have no variant
+/// of their own, so they are an Invalid with the words too.
+fn refusal_of(status: reqwest::StatusCode, said: &str) -> Error {
+    let words = words_of(said);
+    match status.as_u16() {
+        // (NotFound displays as "{what} not found", so the leader's words lose that ending. A
+        // 404 without it is a leader that does not know the route (an older kithd in an update,
+        // which answers with no words): not a missing resource, and not a final refusal.)
+        404 => match words.strip_suffix(" not found") {
+            Some(what) => Error::NotFound(what.to_owned()),
+            None if words.is_empty() => Error::Io(format!("the leader answered {status}")),
+            None => Error::Io(format!("the leader answered {status}: {words}")),
+        },
+        409 => Error::Conflict(words),
+        500..=599 => Error::Io(words),
+        _ => Error::Invalid(words),
     }
 }
 
@@ -1325,7 +1493,7 @@ fn nodes_of(store: &kith_api::store::Store) -> BTreeMap<NodeId, BasicNode> {
         let id = status["raftId"].as_str()?.parse().ok()?;
         Some((id, BasicNode::new(status["address"].as_str()?)))
     };
-    store.list(Some("Node")).filter_map(member).collect()
+    crate::resource_index(store.list(Some("Node")).filter_map(member))
 }
 
 /// The sender's store format on every snapshot chunk. Until this header was
@@ -1383,7 +1551,7 @@ const FRESH: Duration = Duration::from_secs(30);
 
 /// Which of `members` (but `me`) are not known to read format `wanted`: not heard lately,
 /// or heard saying less. While there is one the leader does not move the store to it
-/// ([`Command::Mark`], [`Command::MarkSigned`], [`Command::MarkChecked`]), which such a kithd
+/// ([`Command::Mark`], [`Command::MarkSigned`], [`Command::MarkChecked`], [`Command::MarkTimed`]), which such a kithd
 /// could not read.
 fn not_reading(
     heard: &BTreeMap<NodeId, (u32, Instant)>,
@@ -1398,6 +1566,19 @@ fn not_reading(
     };
     let others = members.iter().filter(|member| **member != me);
     others.filter(|member| !reads(member)).copied().collect()
+}
+
+/// The mark that brings the store to format `wanted`: the one the store's own mapping says
+/// (`came_in`), so the test that holds that mapping to FORMAT holds this too.
+fn mark_for(wanted: u32) -> Option<Command> {
+    [
+        Command::Mark,
+        Command::MarkSigned,
+        Command::MarkChecked,
+        Command::MarkTimed,
+    ]
+    .into_iter()
+    .find(|mark| kith_store::came_in(mark) == wanted)
 }
 
 /// On the leader, until the store is in this build's format: move it a format on once every
@@ -1446,6 +1627,11 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
     let members = metrics.membership_config.membership().nodes().map(|(id, _)| *id);
     let members: BTreeSet<NodeId> = members.chain(nodes_of_store(shared).into_keys()).collect();
     let format = kith_store::format_of(&shared.store.lock().expect("nothing panics holding the store").store);
+    // A mark may have been applied after tend_format read the previous format.
+    if format >= kith_store::FORMAT {
+        said.clear();
+        return Ok(());
+    }
     let wanted = format + 1;
     let waiting = {
         let heard = HEARD.lock().expect("nothing panics holding what was heard");
@@ -1454,14 +1640,14 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
     if waiting.is_empty() {
         // The mark that brings `wanted` is the one the store's own mapping says (`came_in`), so
         // the test that holds that mapping to FORMAT holds this too.
-        let command = [Command::Mark, Command::MarkSigned, Command::MarkChecked]
-            .into_iter()
-            .find(|mark| kith_store::came_in(mark) == wanted)
-            .unwrap_or(Command::MarkChecked);
+        // (A format with no mark is an error, not another format's mark: the store would stay
+        // where it is while the leader waits for it to move.)
+        let command = mark_for(wanted).ok_or_else(|| format!("no mark brings the store to format {wanted}"))?;
         let what = match wanted {
             2 => "when each resource was first made",
             3 => "the nonces of signed entries",
-            _ => "signed requests as signed entries, every node checking them",
+            4 => "signed requests as signed entries, every node checking them",
+            _ => "leader proposal times on signed entries",
         };
         let marked = shared.submit(command).await;
         marked.map_err(|e| format!("moving the store to format {wanted}: {e}"))?;
@@ -1667,7 +1853,7 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
         let paths = shared.mesh.lock().expect("nothing panics holding the mesh").clone();
         let shook = paths.as_array().into_iter().flatten();
         let shook = shook.filter_map(|path| Some((path["node"].as_str()?, path["handshake"].as_u64()?)));
-        let shook: BTreeMap<&str, u64> = shook.collect();
+        let shook = crate::resource_index(shook);
         // (The mesh's own look comes a few seconds after the start: no handshake is not yet a stale one.)
         static LOOKING_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let settled = LOOKING_SINCE.get_or_init(Instant::now).elapsed().as_secs() >= 2 * SHOOK;
@@ -1690,7 +1876,8 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
         }
     }
     let membership = metrics.membership_config.membership();
-    let known: BTreeMap<NodeId, BasicNode> = membership.nodes().map(|(id, node)| (*id, node.clone())).collect();
+    let known: BTreeMap<NodeId, BasicNode> =
+        crate::resource_index(membership.nodes().map(|(id, node)| (*id, node.clone())));
     let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
     // Within a hundred changes of the leader's log counts as having it.
     let last = metrics.last_log_index.unwrap_or(0);
@@ -1765,21 +1952,114 @@ mod tests {
                 _ => panic!("{status} is not refused at once"),
             }
         }
-        for (status, said) in [
-            (S::SERVICE_UNAVAILABLE, "overloaded"),
-            (S::OK, "null"),
-            (S::BAD_GATEWAY, ""),
-        ] {
-            assert!(
-                matches!(answered(status, said, "a"), Forward::Again(None)),
-                "{status} {said}"
-            );
+        // A 5xx is asked again, and the reason names the leader, the status and its words, so
+        // that the write's failure (`no_majority`) says why the last try was not taken.
+        for (status, said) in [(S::SERVICE_UNAVAILABLE, "overloaded"), (S::BAD_GATEWAY, "")] {
+            match answered(status, said, "10.0.0.2:1") {
+                Forward::Again(Some(why)) => {
+                    assert!(
+                        why.contains("10.0.0.2:1") && why.contains(status.as_str()) && why.contains(said),
+                        "{why}"
+                    );
+                    let failed = no_majority(Some(why)).to_string();
+                    assert!(failed.contains(status.as_str()), "{failed}");
+                }
+                _ => panic!("{status} {said} is not asked again with its reason"),
+            }
         }
+        // A 200 with `null`: not the leader any more, asked again with no reason.
+        assert!(matches!(answered(S::OK, "null", "a"), Forward::Again(None)));
         let said = serde_json::to_string(&Some((Reply::Err(Error::NotFound("x".into())), 7u64))).unwrap();
         assert!(matches!(
             answered(S::OK, &said, "a"),
             Forward::Done(Err(Error::NotFound(_)), 7)
         ));
+    }
+
+    /// A loopback server that answers its one request with `status` and `said`, as a leader does.
+    async fn leader_answering(status: u16, said: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let reply = format!(
+            "HTTP/1.1 {status} refused\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{said}",
+            said.len()
+        );
+        tokio::spawn(async move {
+            let (mut conn, _) = tcp.accept().await.unwrap();
+            let _ = conn.read(&mut [0u8; 4096]).await;
+            conn.write_all(reply.as_bytes()).await.unwrap();
+            let _ = conn.shutdown().await;
+        });
+        address
+    }
+
+    /// A signed write a follower passes on, refused by the leader, is the error its status and
+    /// its words say, as the leader's own answer would be (`api.rs`): 404 a NotFound, 409 a
+    /// Conflict, 422 an Invalid, all with the plain words, not the JSON body. A 5xx is an Io,
+    /// which is not asked again: the leader may have made the change.
+    #[tokio::test]
+    async fn a_relayed_refusal_keeps_its_status_and_plain_words() {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("relayed-refusal", node(&ca, "a"), &[]).await;
+        let path = "/v1/resources/ConfigMap/default/x";
+        let mut kinds = Vec::new();
+        for (status, said) in [
+            (404, r#"{"error":"ConfigMap default/x not found"}"#),
+            (409, r#"{"error":"the resource changed since its revision"}"#),
+            (422, r#"{"error":"no value for spec.data"}"#),
+            (403, r#"{"error":"not yours"}"#),
+            (500, r#"{"error":"no majority, the change may still happen"}"#),
+            // (An older leader without the route answers 404 with no words.)
+            (404, ""),
+        ] {
+            let at = leader_answering(status, said).await;
+            let relay = access_sign::Relay {
+                method: "DELETE".into(),
+                path: path.into(),
+                body: axum::body::Bytes::new(),
+                who: Caller::Admin,
+                room: Arc::new(access_sign::test_room()),
+            };
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let call = client.delete(format!("http://{at}{path}"));
+            let kind = match shared.relayed(call, &at, &relay).await {
+                Forward::Failed(Error::NotFound(what)) => format!("not found: {what}"),
+                Forward::Failed(Error::Conflict(words)) => format!("conflict: {words}"),
+                Forward::Failed(Error::Invalid(words)) => format!("invalid: {words}"),
+                Forward::Failed(Error::Io(words)) => format!("io: {words}"),
+                _ => panic!("{status} was not a refusal of the leader's: {said}"),
+            };
+            kinds.push(kind);
+        }
+        assert_eq!(
+            kinds,
+            [
+                "not found: ConfigMap default/x",
+                "conflict: the resource changed since its revision",
+                "invalid: no value for spec.data",
+                "invalid: not yours",
+                "io: no majority, the change may still happen",
+                "io: the leader answered 404 Not Found",
+            ]
+        );
+    }
+
+    /// Each format from 2 to the newest has the mark that brings it in, and a format with none
+    /// has no mark at all: a silent fallback to another mark would move the store to a format
+    /// it does not name (T-1641).
+    #[test]
+    fn every_format_has_the_mark_that_brings_it_in() {
+        for wanted in 2..=kith_store::FORMAT {
+            let mark = mark_for(wanted).unwrap_or_else(|| panic!("format {wanted} has no mark"));
+            assert_eq!(kith_store::came_in(&mark), wanted, "{mark:?}");
+        }
+        assert!(
+            mark_for(kith_store::FORMAT + 1).is_none(),
+            "a format with no mark gets one"
+        );
     }
 
     /// A worker is held to one barrier a second, and the map keeps no name whose second is over
@@ -2520,7 +2800,7 @@ mod tests {
     /// member to say it reads 3: one that reads 2 holds back 3, not 2.
     #[test]
     fn store_format_3_waits_for_every_member_to_say_it_reads_it() {
-        assert_eq!(kith_store::FORMAT, 4);
+        assert_eq!(kith_store::FORMAT, 5);
         let now = Instant::now() + Duration::from_secs(3600);
         let ago = |seconds: u64| now - Duration::from_secs(seconds);
         let set = |ids: &[u64]| ids.iter().copied().collect::<BTreeSet<_>>();
@@ -2539,6 +2819,8 @@ mod tests {
         kith_store::run(&mut store, Command::MarkSigned).unwrap();
         assert_eq!(kith_store::format_of(&store) + 1, 4);
         kith_store::run(&mut store, Command::MarkChecked).unwrap();
+        assert_eq!(kith_store::format_of(&store) + 1, 5);
+        kith_store::run(&mut store, Command::MarkTimed).unwrap();
         assert_eq!(kith_store::format_of(&store), kith_store::FORMAT);
     }
 
@@ -2569,6 +2851,18 @@ mod tests {
         HEARD.lock().unwrap().insert(id, (4, Instant::now()));
         mark(&shared, &mut said, false).await.unwrap();
         assert_eq!(format(&shared), 4);
+        // The same member must announce format 5 before any time is required.
+        mark(&shared, &mut said, false).await.unwrap();
+        assert_eq!(format(&shared), 4);
+        HEARD.lock().unwrap().insert(id, (5, Instant::now()));
+        mark(&shared, &mut said, true).await.unwrap();
+        assert_eq!(format(&shared), 4);
+        mark(&shared, &mut said, false).await.unwrap();
+        assert_eq!(format(&shared), 5);
+        // A second look after the last mark must not wait for a nonexistent format.
+        mark(&shared, &mut said, false).await.unwrap();
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(format(&shared), 5);
     }
 
     /// A leader whose own slot is still on trial does not move the store's format: if the slot
@@ -2586,6 +2880,10 @@ mod tests {
         slot.set(true, true);
         tend_format_once(&shared).await;
         assert_eq!(format(&shared), before + 1);
+        // Another leader's mark can arrive after tend_format reads the format.
+        shared.write(Command::MarkTimed).await.unwrap();
+        mark(&shared, &mut Vec::new(), false).await.unwrap();
+        assert_eq!(format(&shared), kith_store::FORMAT);
     }
 
     /// One pass of tend_format's loop: its stop is already sent, so it returns after one look.
@@ -2811,6 +3109,17 @@ mod tests {
         .await;
         assert_eq!(other.write_here(apply(map("not-kept"))).await, Ok(false));
         assert!(!holds(&other, "ConfigMap/default/not-kept"));
+    }
+
+    /// The release controller treats a logged delete of a missing object as complete.
+    /// It must be able to distinguish that result from a failure to submit the delete.
+    #[tokio::test]
+    async fn the_leader_reports_a_missing_delete_as_logged() {
+        let (shared, _) = leading("logged-delete", &[]).await;
+        let key = "ConfigMap/default/missing";
+        let (reply, logged) = shared.submit_node_logged(Command::Delete { key: key.into() }).await;
+        assert!(matches!(reply, Err(Error::NotFound(ref gone)) if gone == key));
+        assert!(logged, "the state machine answered the delete");
     }
 
     fn map(name: &str) -> kith_api::Resource {
@@ -3128,6 +3437,7 @@ mod tests {
         ];
         let refused = |said: &Option<(Reply, u64)>, why: &str| matches!(said, Some((Err(Error::Invalid(said)), 0)) if said.contains(why));
         let signed = || Command::Signed {
+            proposed_at: None,
             header: String::new(),
             method: "POST".into(),
             path: "/v1/apply".into(),
@@ -3142,13 +3452,33 @@ mod tests {
             (2, Some(Command::Mark)),
             (3, Some(Command::MarkSigned)),
             (4, Some(Command::MarkChecked)),
+            (5, Some(Command::MarkTimed)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
             }
             assert_eq!(format(&shared), now);
+            // A remote node's proposal time is never used, even if present.
+            let mut incoming = signed();
+            if let Command::Signed { proposed_at, .. } = &mut incoming {
+                *proposed_at = Some(u64::MAX);
+            }
+            let before = kith_api::store::now();
+            let Command::Signed { proposed_at, .. } = shared.proposal(incoming) else {
+                unreachable!()
+            };
+            if now < 5 {
+                assert_eq!(proposed_at, None);
+            } else {
+                assert!((before..=kith_api::store::now()).contains(&proposed_at.unwrap()));
+            }
             for (n, headers) in headers.into_iter().enumerate() {
-                for (made, mark) in [(2, Command::Mark), (3, Command::MarkSigned), (4, Command::MarkChecked)] {
+                for (made, mark) in [
+                    (2, Command::Mark),
+                    (3, Command::MarkSigned),
+                    (4, Command::MarkChecked),
+                    (5, Command::MarkTimed),
+                ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {
                         (true, 2 | 3) => assert!(matches!(said, Some((Err(_), 0))), "{headers:?}: {said:?}"),
@@ -3164,6 +3494,197 @@ mod tests {
             }
             assert_eq!(format(&shared), now, "the format moved only by the leader");
         }
+    }
+
+    /// The store at format 4, with the admin's Cluster (the key of the seed 7 Ed25519 pair the
+    /// tests sign with).
+    async fn admin_cluster(shared: &Shared) {
+        for mark in [Command::Mark, Command::MarkSigned, Command::MarkChecked] {
+            shared.write(mark).await.unwrap();
+        }
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{name: home}}\nspec: {{adminKey: {}}}\n",
+            pki::hex(ring::signature::KeyPair::public_key(&key).as_ref())
+        );
+        let resources = kith_api::Resource::from_source(&text)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        shared
+            .write(Command::Apply {
+                resources,
+                at: kith_api::store::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The log's last index, as the leader has it.
+    fn last_log(shared: &Shared) -> Option<u64> {
+        shared.raft.metrics().borrow().last_log_index
+    }
+
+    /// (T-1438) A certificate the admin signed for a person's key, that a control node which does
+    /// not lead passes on, is taken by the leader: the Identity has the key. A signature over other
+    /// bytes, and a nonce used before, are refused before anything is logged.
+    #[tokio::test]
+    async fn a_certificate_the_admin_signed_is_taken_when_a_control_node_passes_it_on() {
+        use crate::cluster::pinned_peer::{at, node};
+        use crate::cluster::{Cluster, listen, node_router};
+        let (shared, ca) = leading("cert-relay", &["cert-relay-f"]).await;
+        admin_cluster(&shared).await;
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = listen(tcp, pki::server_config(&node(&ca, "cert-relay-c")).unwrap()).unwrap();
+        let app = node_router(shared.clone()).into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let client = Cluster::new(node(&ca, "cert-relay-f"), None).unwrap();
+        let client = client.to(&at("cert-relay-c", &address, None)).unwrap();
+        let url = format!("https://{address}/v1/raft/write");
+        let send = |command: Command, headers: &[(&str, &str)]| {
+            let mut call = client.post(&url).json(&command);
+            for (name, value) in headers {
+                call = call.header(*name, *value);
+            }
+            async move {
+                let said = call.send().await.unwrap().text().await.unwrap();
+                serde_json::from_str::<Option<(Reply, u64)>>(&said).unwrap_or_else(|e| panic!("{e}: {said}"))
+            }
+        };
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem();
+        let path = "/v1/identities/alice/certificate";
+        let body = serde_json::json!({ "publicKey": key }).to_string();
+        let cluster = pki::fingerprint(&shared.cluster.as_ref().unwrap().me.ca).unwrap();
+        let admin = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let entry = |nonce: &str, signed_body: &str| {
+            let asked = access_sign::Asked {
+                method: "POST",
+                path,
+                body: signed_body.as_bytes(),
+            };
+            let message = access_sign::bytes(&cluster, "*", &asked, "local socket", 4_000_000_000, nonce);
+            let sig = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                admin.sign(message.as_bytes()).as_ref(),
+            );
+            let header = format!("v1; who=local socket; target=*; expires=4000000000; nonce={nonce}; sig={sig}");
+            let mut alice = shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get("Identity/alice")
+                .unwrap()
+                .clone();
+            alice.spec["publicKey"] = key.clone().into();
+            Command::Signed {
+                proposed_at: None,
+                header,
+                method: "POST".into(),
+                path: path.into(),
+                body: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body.as_bytes()),
+                command: Box::new(Command::Apply {
+                    resources: vec![alice],
+                    at: 0,
+                }),
+            }
+        };
+        let from_admin = [(access::FOR, "local socket")];
+        // Below KEY_SENT_FORMAT the leader refuses to propose a certificate with a key: nothing is
+        // logged, and the Identity is not written. (Taken at format 7 is tested on `certified_at`.)
+        let before = last_log(&shared);
+        let said = send(entry("00112233445566778899aabbccddee01", &body), &from_admin).await;
+        assert!(
+            matches!(&said, Some((Err(Error::Invalid(why)), 0)) if why.contains("store format")),
+            "{said:?}"
+        );
+        assert_eq!(last_log(&shared), before, "a refused certificate is not logged");
+        assert!(shared.store.lock().unwrap().store.get("Identity/alice").unwrap().spec["publicKey"] != key.as_str());
+
+        // After MarkTimed the follower still forwards an unstamped request. The
+        // leader must check it at its own time and reach the certificate format
+        // rule, just as it did before the mark.
+        shared.write(Command::MarkTimed).await.unwrap();
+        let before = last_log(&shared);
+        let said = send(entry("00112233445566778899aabbccddee04", &body), &from_admin).await;
+        assert!(
+            matches!(&said, Some((Err(Error::Invalid(why)), 0)) if why.contains("store format is 5")),
+            "{said:?}"
+        );
+        assert_eq!(
+            last_log(&shared),
+            before,
+            "format 5 also refuses the new certificate before logging it"
+        );
+
+        let forged = entry("00112233445566778899aabbccddee02", r#"{"publicKey":"someone else"}"#);
+        let said = send(forged, &from_admin).await;
+        assert!(
+            matches!(said, Some((Err(_), 0))),
+            "a forged certificate is refused: {said:?}"
+        );
+        assert_eq!(last_log(&shared), before, "and nothing of it is logged");
+        let replayed = entry("00112233445566778899aabbccddee01", &body);
+        let said = send(replayed, &from_admin).await;
+        assert!(
+            matches!(said, Some((Err(_), 0))),
+            "a nonce used before is refused: {said:?}"
+        );
+        assert_eq!(last_log(&shared), before, "and nothing of it is logged");
+    }
+
+    /// (T-1537) A control node's own signed write that the leader would refuse is refused before
+    /// it is logged, when the node says how far it has applied (`x-kith-applied`): the log does not
+    /// grow for it.
+    #[tokio::test]
+    async fn a_nodes_own_signed_write_is_checked_before_it_is_logged() {
+        use crate::cluster::pinned_peer::{at, node};
+        use crate::cluster::{Cluster, listen, node_router};
+        let (shared, ca) = leading("own-check", &["own-check-f"]).await;
+        admin_cluster(&shared).await;
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = listen(tcp, pki::server_config(&node(&ca, "own-check-c")).unwrap()).unwrap();
+        let app = node_router(shared.clone()).into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let client = Cluster::new(node(&ca, "own-check-f"), None).unwrap();
+        let client = client.to(&at("own-check-c", &address, None)).unwrap();
+        let url = format!("https://{address}/v1/raft/write");
+        let applied = shared.raft.metrics().borrow().last_applied.map_or(0, |id| id.index);
+        let bad = Command::Signed {
+            proposed_at: None,
+            header: "v1; who=node:own-check-f; target=*; expires=4000000000; nonce=00112233445566778899aabbccddee03; sig=AAAA"
+                .into(),
+            method: "POST".into(),
+            path: "/v1/apply".into(),
+            body: String::new(),
+            command: Box::new(Command::Patch { statuses: vec![] }),
+        };
+        let before = last_log(&shared);
+        let said: Option<(Reply, u64)> = client
+            .post(&url)
+            .json(&bad)
+            .header("x-kith-applied", applied.to_string())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(said, Some((Err(_), 0))), "{said:?}");
+        assert_eq!(
+            last_log(&shared),
+            before,
+            "a write the leader would refuse is not logged"
+        );
+        // Without the header the leader cannot check it on a store the node has applied, so it is
+        // proposed as before, and the apply refuses it (the log grows): nothing is refused that was not.
+        let said: Option<(Reply, u64)> = client.post(&url).json(&bad).send().await.unwrap().json().await.unwrap();
+        assert!(matches!(said, Some((Err(_), index)) if index > 0), "{said:?}");
     }
 
     /// A write passed on to a node that does not lead (any more) is not decided there, on a

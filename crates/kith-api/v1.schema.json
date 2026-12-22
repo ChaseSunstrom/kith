@@ -1827,6 +1827,13 @@
           ],
           "description": "The container may make user namespaces of its own, as a sandbox inside it does\n(bubblewrap: Steam's, Flatpak's). The filter then lets through the calls that\ntakes (`unshare`, `setns`, `clone`, `clone3`, and those that mount: `mount`,\n`umount2`, `pivot_root`, `open_tree`, `move_mount`, the `fs…` four, `mount_setattr`)\nand its `/proc` hides nothing, which a `/proc` mounted inside needs; on kith OS it\nstarts without the capability for ports below 1024, which bubblewrap refuses. In a\nnamespace of its own a program has every capability over it, and with them far\nmore of the kernel to call: off unless said, and refused for a container that\nis the node's root."
         },
+        "cgroupDelegation": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "The container's `/sys/fs/cgroup` is read-write, and its cgroup's directory and the\nfiles that make a child cgroup and move a process into it are its user's, so a\nprogram in it (a runtime for containers of its own) can make cgroups below its\nown and move itself into them. It cannot leave its subtree, and the limits stay\nthe node's, on the container. It makes cgroups on the node: off unless said,\nrefused where the node has no `unconfined`, and for a container that is the\nnode's root."
+        },
         "resources": {
           "anyOf": [
             {
@@ -1998,6 +2005,7 @@
         "audio",
         "usb",
         "camera",
+        "pci",
         "other"
       ]
     },
@@ -2872,13 +2880,14 @@
             "boolean",
             "null"
           ],
-          "description": "The switch: `true` and every node of the cluster that was not started with `--mesh`\nbrings the WireGuard mesh up (on `port`, 51820 without); off or left out, it does not.\nA kith OS node takes it with no reinstall. The rest of this kind is kept and not\nacted on."
+          "description": "The switch: `true` and every node of the cluster that was not started with `--mesh`\nbrings the WireGuard mesh up (on `port`, 51820 without); off or left out, it does not.\nA kith OS node takes it with no reinstall. `cidr` and `ipv4` are kept and not acted on."
         },
         "ipv4": {
           "type": [
             "boolean",
             "null"
-          ]
+          ],
+          "description": "Kept and not acted on, like `cidr`."
         },
         "port": {
           "type": [
@@ -3419,7 +3428,7 @@
             "boolean",
             "null"
           ],
-          "description": "Reached at the same port of its node's own addresses too: kithd listens there\nand passes each connection (or each datagram) on to the pod. Only in a `pod`,\nand only ports from 1024."
+          "description": "Reached at the same port of its node's own addresses too: kithd listens there\nand passes each connection (or each datagram) on to the pod. Only in a `pod`.\nA port below 1024 is published only on a node whose policy lists it (`low-ports=`)."
         }
       },
       "required": [

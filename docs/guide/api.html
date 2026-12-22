@@ -131,7 +131,7 @@ vim.api.nvim_create_autocmd("FileType", {
 <h2 id="going-back-to-a-revision">Going back to a revision <a class="anchor" href="#going-back-to-a-revision" aria-label="Link to this section">#</a></h2>
 <p><code>POST /v1/rollback/KEY?to=N</code> makes revision N of KEY the current one. With <code>&amp;base=R</code> it is made over revision R, the head the caller read: the store refuses it if the head has moved since, which <code>kith rollback --base R</code> relies on. A signed rollback (<code>spec.signing: required</code>) names no base and is refused with one: the signature covers the revision, not the base, so the signer sends the apply of that revision instead.</p>
 <h2 id="kinds-of-your-own">Kinds of your own <a class="anchor" href="#kinds-of-your-own" aria-label="Link to this section">#</a></h2>
-<p>A <code>KindDefinition</code> makes a new kind, whose resources are applied, listed, watched, kept with history and deleted like any other. What a kind <em>does</em> is up to a controller that watches it.</p>
+<p>A <code>KindDefinition</code> makes a new kind, whose resources are applied, listed, watched, kept with history and deleted like any other. What a kind <em>does</em> is up to a controller that watches it. Its schema may use only what kith checks: a schema that is <code>false</code> or a tuple under <code>items</code>, a <code>false</code> property, or a <code>type</code> kith does not know is refused when the definition is applied.</p>
 <pre><code class="language-yaml">apiVersion: kith.dev/v1
 kind: KindDefinition
 metadata: { name: gameserver }

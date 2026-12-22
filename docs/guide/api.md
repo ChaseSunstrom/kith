@@ -185,6 +185,8 @@ the signer sends the apply of that revision instead.
 
 A `KindDefinition` makes a new kind, whose resources are applied, listed, watched, kept with
 history and deleted like any other. What a kind *does* is up to a controller that watches it.
+Its schema may use only what kith checks: a schema that is `false` or a tuple under `items`, a
+`false` property, or a `type` kith does not know is refused when the definition is applied.
 
 ```yaml
 apiVersion: kith.dev/v1

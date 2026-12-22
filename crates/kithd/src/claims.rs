@@ -593,6 +593,32 @@ fn char_node(p: &Path, sys: &Path) -> Result<(), &'static str> {
     }
 }
 
+/// Why a PCI device's path `p` may not be given, or `Ok`: it is a PCI address's sysfs directory, and
+/// the kernel's own link there says it is bound to `vfio-pci` (the driver that hands it to a VM).
+fn pci_bound(p: &str, sys: &Path) -> Result<(), &'static str> {
+    let address = kith_api::kinds::pci_address(p).ok_or("is not a PCI device's sysfs directory")?;
+    let driver = std::fs::read_link(sys.join("bus/pci/devices").join(address).join("driver")).ok();
+    match driver
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+    {
+        Some("vfio-pci") => Ok(()),
+        _ => Err("is not bound to vfio-pci on this node"),
+    }
+}
+
+/// The device nodes of what `granted` gives, for the root part of this node, which gives a
+/// container its devices: a PCI device is a sysfs directory that a VM takes, and none of these.
+pub fn root_part_nodes(granted: &BTreeMap<String, Granted>) -> Vec<PathBuf> {
+    granted
+        .values()
+        .flat_map(|granted| granted.devices.iter())
+        .filter(|path| !path.starts_with(crate::vm::PCI))
+        .cloned()
+        .collect()
+}
+
 /// What to give each workload that is placed on `me` with claims: its key, the paths of
 /// its device nodes and the seat whose directory it has, for what runs there. Only
 /// `Device`s of `me` are ever in it. `sys` is `/sys`.
@@ -645,11 +671,19 @@ fn granted_with(
             if spec.node != me || !(whole || spec.class == DeviceClass::Gpu) {
                 continue;
             }
+            // A PCI device is handed to a VM by its address, and only while `vfio-pci` has it: it
+            // needs a path, and no node.
+            if spec.class == DeviceClass::Pci && spec.path.is_none() {
+                refused.push(format!("Device {name}: a pci device has no path"));
+                continue;
+            }
             // The store is not trusted for a path: one outside /dev, with a `..`, not there, or that is
             // not a character device here (a disk, a file, /dev/mem) grants nothing, and the
             // workload is not run (said in its status) rather than run without its device.
             let bad = spec.path.iter().chain(&spec.nodes).find_map(|p| {
-                let why = if kith_api::kinds::device_path(p) {
+                let why = if spec.class == DeviceClass::Pci {
+                    pci_bound(p, sys).err()?
+                } else if kith_api::kinds::device_path(p) {
                     node_ok(p).err()?
                 } else {
                     "is not a plain path under /dev"
@@ -1719,6 +1753,123 @@ spec: { node: b, devices: [b-usb0] }
         assert!(forged["Workload/default/app"].classes.is_empty());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    /// A PCI device at `address` in a synthetic `/sys` (`root`), bound to `driver` when there is one.
+    fn pci_device(root: &Path, address: &str, driver: Option<&str>) {
+        let dir = root.join("bus/pci/devices").join(address);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("class"), "0x030000\n").unwrap();
+        std::fs::write(dir.join("vendor"), "0x10de\n").unwrap();
+        std::fs::write(dir.join("device"), "0x2684\n").unwrap();
+        if let Some(driver) = driver {
+            let drivers = root.join("bus/pci/drivers").join(driver);
+            std::fs::create_dir_all(&drivers).unwrap();
+            std::os::unix::fs::symlink(&drivers, dir.join("driver")).unwrap();
+        }
+    }
+
+    /// A PCI Device a VM may take is granted to its holder while `vfio-pci` has it, and no other:
+    /// a device bound to another driver, or to none, is refused, and so is a path that is no PCI
+    /// address. Its path is the sysfs directory, and it is no device node a container is given.
+    #[test]
+    fn a_pci_device_is_granted_only_while_vfio_pci_has_it() {
+        let root = sys("pci-bound");
+        pci_device(&root, "0000:01:00.0", Some("vfio-pci"));
+        pci_device(&root, "0000:02:00.0", Some("e1000e"));
+        pci_device(&root, "0000:03:00.0", None);
+        let pci = |name: &str, address: &str| {
+            format!(
+                "---\napiVersion: kith.dev/v1\nkind: Device\nmetadata: {{ name: {name}, labels: {{ class: pci, kith.dev/node: a, kith.dev/namespaces: default }} }}\n\
+                 spec: {{ node: a, class: pci, path: /sys/bus/pci/devices/{address} }}\n"
+            )
+        };
+        let source = [
+            pci("a-pci-0000-01-00.0", "0000:01:00.0"),
+            pci("a-pci-0000-02-00.0", "0000:02:00.0"),
+            pci("a-pci-0000-03-00.0", "0000:03:00.0"),
+            claim("vm", "{ device: a-pci-0000-01-00.0 }"),
+            claim("other", "{ device: a-pci-0000-02-00.0 }"),
+            claim("none", "{ device: a-pci-0000-03-00.0 }"),
+            workload("vm", "[vm]"),
+            workload("other", "[other]"),
+            workload("none", "[none]"),
+        ]
+        .concat();
+        let store = store(&source);
+        let on_a = granted(&store, "a", &root);
+        assert_eq!(
+            on_a["Workload/default/vm"].devices,
+            [PathBuf::from("/sys/bus/pci/devices/0000:01:00.0")]
+        );
+        assert_eq!(on_a["Workload/default/vm"].classes[0].1, DeviceClass::Pci);
+        for key in ["Workload/default/other", "Workload/default/none"] {
+            assert!(on_a[key].devices.is_empty(), "{key}");
+            assert_eq!(on_a[key].refused.len(), 1, "{key}: {:?}", on_a[key].refused);
+            assert!(on_a[key].refused[0].contains("vfio-pci"), "{:?}", on_a[key].refused);
+        }
+        // The root part gets no PCI path: it is a sysfs directory, not a node.
+        assert!(root_part_nodes(&on_a).is_empty());
+        // A stored PCI Device whose path is not a PCI address, or that names a node, grants nothing.
+        for spec in [
+            "{ node: a, class: pci, path: /dev/null }",
+            "{ node: a, class: pci, path: /sys/bus/pci/devices/0000:01:00 }",
+            "{ node: a, class: pci, path: /sys/bus/pci/devices/0000:01:00.0/../0000:02:00.0 }",
+            "{ node: a, class: pci, path: /sys/bus/pci/devices/0000:01:00.0, nodes: [/dev/null] }",
+            "{ node: a, class: pci }",
+            "{ node: a, class: gpu, path: /sys/bus/pci/devices/0000:01:00.0 }",
+        ] {
+            let mut store = self::store(&[claim("vm", "{ device: a-gpu-card0 }"), workload("vm", "[vm]")].concat());
+            let mut forged = store.get("Device/a-gpu-card0").unwrap().clone();
+            forged.metadata.name = "a-gpu-card0".into();
+            forged.spec = kith_yaml::from_node(&kith_yaml::parse(spec).unwrap()[0]).unwrap();
+            // (Given to `default`, so that the claim resolves and the grant is what is judged.)
+            forged.metadata.labels.insert(NAMESPACES.into(), "default".into());
+            store.put(forged);
+            let on_a = granted(&store, "a", &root);
+            assert!(on_a["Workload/default/vm"].devices.is_empty(), "{spec}");
+            assert!(on_a["Workload/default/vm"].classes.is_empty(), "{spec}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What `scan` finds of a PCI device, written as the store does, is what a VM is handed: its
+    /// address is the one `vm::pci` takes, and a container's root part is given none of it.
+    #[test]
+    fn a_pci_device_found_by_the_scan_is_stored_claimed_and_given_to_a_vm_by_its_address() {
+        let root = sys("pci-scan");
+        std::fs::remove_dir_all(root.join("class")).unwrap();
+        pci_device(&root, "0000:01:00.0", Some("vfio-pci"));
+        let mut store = store(
+            &[
+                claim("vm", "{ device: a-pci-0000-01-00.0 }"),
+                claim("cam", "{ device: a-camera-video0 }"),
+                workload("vm", "[vm, cam]"),
+            ]
+            .concat(),
+        );
+        for found in crate::devices::scan(&root, "a") {
+            if found.spec["class"] == "pci" {
+                // (A device of no namespace is kith-system's: the admin gives it to `default`.)
+                let mut found = found;
+                found.metadata.labels.insert(NAMESPACES.into(), "default".into());
+                store.apply(found).unwrap();
+            }
+        }
+        let on_a = granted(&store, "a", &root);
+        let vm = &on_a["Workload/default/vm"];
+        assert!(vm.refused.is_empty(), "{:?}", vm.refused);
+        assert_eq!(crate::vm::pci(&vm.devices), ["0000:01:00.0"]);
+        assert!(
+            vm.devices
+                .iter()
+                .any(|p| p.to_str().is_some_and(|s| s.starts_with("/dev/video"))),
+            "{:?}",
+            vm.devices
+        );
+        assert_eq!(root_part_nodes(&on_a).len(), vm.devices.len() - 1);
+        assert!(root_part_nodes(&on_a).iter().all(|p| p.starts_with("/dev/")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A stand-in GPU on `a`, with no real card behind it: `extra` is more labels (`, vram: '1073741824'`).
