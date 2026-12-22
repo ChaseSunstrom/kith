@@ -532,6 +532,8 @@ fn back_takes(store: &Store, key: &str, to: u64) -> Vec<Right> {
 /// and the duress routes (`crypt.rs`), blobs, volume files, restores and the node routes of
 /// `cluster.rs` ask [`permit`] as the request arrives and then `submit` or `write` with no
 /// caller: they are decided once, and a Role taken away meanwhile does not stop them (T-0555).
+/// Every member runs this at apply too (`access_sign::admit`), so it decides from the entry and the
+/// store alone: a rule for a request goes in [`allowed`], before the request is logged.
 /// Before a caller is passed with them, this must learn their commands: seat activity writes a
 /// Status, which it would refuse, and `unlock` of a forgotten NodeKey sends a Delete after
 /// `permit` asked for Apply, which it would ask as Delete.
@@ -557,18 +559,12 @@ pub(crate) fn refused(store: &Store, caller: &Caller, command: &Command) -> Opti
         }
     };
     let grants = Grants::of(caller, store);
-    // (As `allowed` decides: a right a stored `Unconfined` holds back is refused too, whatever the Roles say.)
-    let right = unheld(asks, store, |(verb, kind, namespace, name)| {
-        grants.may(verb, kind, namespace.as_deref(), name.as_deref())
-    })?;
-    let held = held_by_stored(&right, stored_unconfined(store));
-    let (verb, kind, namespace, name) = right;
+    let (verb, kind, namespace, name) = asks
+        .into_iter()
+        .find(|(verb, kind, namespace, name)| !grants.may(verb, kind, namespace.as_deref(), name.as_deref()))?;
     let place = namespace.map_or(String::new(), |namespace| format!(" in namespace {namespace}"));
     let called = name.map_or(String::new(), |name| format!(" {name}"));
     let verb = word(&verb);
-    if held {
-        return Some(unconfined_refusal(caller, &verb));
-    }
     Some(format!(
         "{caller} may not {verb} {kind}{called}{place} (decided again as the write was put in the log): no Role bound to it allows that now"
     ))
