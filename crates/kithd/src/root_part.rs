@@ -107,8 +107,8 @@ pub enum Proto {
 /// file stays the old key until `Commit`; every step before it can be undone by `Revert`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyStep {
-    /// A new key made and written beside the file's (`mesh.next`, atomically, for the node alone):
-    /// its public key comes back.
+    /// A new key made, and kept by this process alone: its public key comes back. (In no file: with `--split`
+    /// the one beside the key file could be another's choice, or be kept by another name.)
     Make,
     /// The interface run on the new key: its public key comes back.
     Use,
@@ -1135,6 +1135,9 @@ fn enter_here(id: &str, argv: &[String], options: kith_runtime::Options) -> Resu
 
 /// This process's mesh interface, once it is up: one per node.
 static DEVICE: Mutex<Option<kith_mesh::Device>> = Mutex::new(None);
+/// The key that is to replace the one in the key file, from [`KeyStep::Make`] on. A kithd that ends before
+/// [`KeyStep::Commit`] starts on the old one, and the replacement is given up (`mesh::recorded`).
+static NEXT: Mutex<Option<kith_mesh::Key>> = Mutex::new(None);
 
 fn device<T>(then: impl FnOnce(&mut kith_mesh::Device) -> std::io::Result<T>) -> Result<T, String> {
     let mut held = DEVICE.lock().expect("nothing panics holding the device");
@@ -1256,31 +1259,33 @@ pub trait Hands {
     /// only `Commit` writes it: until then the old key is the node's, and `Revert` puts the
     /// interface back on it.
     fn mesh_key(&self, step: KeyStep, key: &Path) -> Result<Option<kith_mesh::Key>, String> {
-        let next = crate::mesh::next_path(key);
-        let (io, read) = (
-            |e: std::io::Error| e.to_string(),
-            |path: &Path| crate::mesh::read_key(path),
-        );
+        let io = |e: std::io::Error| e.to_string();
+        let next = || NEXT.lock().expect("nothing panics holding the next key");
+        let made = || (*next()).ok_or("this kithd made no key that is to replace the mesh's");
         match step {
             KeyStep::Make => {
-                let made = crate::mesh::make_key(&next).map_err(io)?;
-                kith_mesh::public_of(&made).map(Some).map_err(io)
+                let made = crate::mesh::random_key().map_err(io)?;
+                let public = kith_mesh::public_of(&made).map_err(io)?;
+                *next() = Some(made);
+                Ok(Some(public))
             }
             KeyStep::Use => {
-                let new = read(&next).map_err(io)?;
+                let new = made()?;
                 let public = kith_mesh::public_of(&new).map_err(io)?;
                 device(|device| device.set_private_key(&new))?;
                 Ok(Some(public))
             }
             KeyStep::Revert => {
                 // (Only an interface that is not on the file's key is touched: a set expires its sessions.)
-                let old = read(key).map_err(io)?;
+                let old = crate::mesh::read_key(key).map_err(io)?;
                 let public = kith_mesh::public_of(&old).map_err(io)?;
                 let held = DEVICE.lock().expect("nothing panics holding the device").is_some();
                 if held && device(|device| device.public_key())? != public {
                     device(|device| device.set_private_key(&old))?;
                 }
-                match std::fs::remove_file(&next) {
+                *next() = None;
+                // (One that an older kithd left.)
+                match std::fs::remove_file(crate::mesh::next_path(key)) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
                     _ => Ok(None),
                 }
@@ -1288,14 +1293,14 @@ pub trait Hands {
             KeyStep::Commit => {
                 // (Never the file of a key the interface is not running on: that would be a node
                 // that is gone from the mesh at its next start.)
-                let new = read(&next).map_err(io)?;
+                let new = made()?;
                 if device(|device| device.public_key())? != kith_mesh::public_of(&new).map_err(io)? {
                     return Err("the interface is not on the new key".into());
                 }
                 crate::mesh::write_key(key, &new).map_err(io)?;
-                // (The file is the key now: a `mesh.next` left behind is the same key, and the next
-                // `Make` writes over it. An error here would be a refusal of what is done.)
-                let _ = std::fs::remove_file(&next);
+                *next() = None;
+                // (The file is the key now. An error here would be a refusal of what is done.)
+                let _ = std::fs::remove_file(crate::mesh::next_path(key));
                 Ok(None)
             }
         }

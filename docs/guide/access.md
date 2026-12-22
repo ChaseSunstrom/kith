@@ -350,7 +350,13 @@ against: [SECURITY.md](../../SECURITY.md).
 ### kithd as two processes
 
 **This is experimental**: it has not run on a node that is in use yet. Try it on one you can do
-without. `kithd --split` (or `KITH_SPLIT=true`) is off by default. With it kithd is two processes. The one
+without, and only with a version whose own test of it has passed: `sh ci/vm.sh --test privilege`, from the
+source of the version you install, runs a node with the flag in a virtual machine.
+
+**A node that has the flag already becomes two processes with this update.** Before, the flag gave kithd
+one process that asked itself. Take it away before you update, unless you want what is described here.
+
+`kithd --split` (or `KITH_SPLIT=true`) is off by default. With it kithd is two processes. The one
 you start keeps root and does only what is on a typed list. It starts the other, which does all that
 reads the network (the API, DNS, ingress, the store) as user 4100, with no capability, a system call
 filter, and a view of the node's files that has the state directory and no other disk. Give the node's
@@ -369,6 +375,10 @@ state directory that were given to user 4100 are root's again; nothing else diff
 **Before you put an older kithd on the node**, take the flag away and start this one once without it.
 An older one does not take the files back, one from before the flag refuses to start with it, and the
 one just before this refuses `--split=false`.
+
+**The kernel has to keep users from naming files that are not theirs**: `fs.protected_hardlinks` has to
+be 1, and kithd does not split where it is not. kith OS and most distributions set it. Where it is 0:
+`sysctl -w fs.protected_hardlinks=1`, and the same setting in a file of `/etc/sysctl.d` for the next start.
 
 **A directory in the state directory that is a link does not work with it** (`volumes` on another disk,
 say): kithd says which it is and does not start. Mount the other place there instead:

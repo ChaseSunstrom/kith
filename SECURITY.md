@@ -631,7 +631,8 @@ The nested kithd shares the node's network, so its registry port meets the node'
 flag kithd is one process with root, and nothing of it is confined.** The design, and what is built of
 it, is `docs/adr-privilege.md`; what a node does not do with the flag is in the
 [access guide](docs/guide/access.md#kithd-as-two-processes). It is experimental until it has run on a
-node in use.
+node in use, and nobody should turn it on with a version whose own test of it has not passed
+(`sh ci/vm.sh --test privilege`). A node that had the flag before becomes two processes with this update.
 
 With it the part that reads the network is a process of its own (`crates/kithd/src/split.rs`), confined
 before it reads an argument or opens a listener (`confine.rs`): a mount namespace with the state
@@ -648,7 +649,11 @@ part ends whatever is left of it before it looks at its files again. What stays 
 - It reads what of `/etc` and of the state directory is not root's alone, and the logs it writes. The
   Volumes, the containers' own files, the release keys, the mesh's key and the state's key are root's,
   in directories it cannot enter or in files it can neither read nor write. A file under a name of root's
-  counts as root's only where nobody else can have written it (`split::read_own`).
+  counts as root's only where nobody else can have written it (`split::read_own`). That needs
+  `fs.protected_hardlinks=1`: with 0, the kernel's own default, any user may give a file of root's another
+  name, under which it is read for a key or outlives root's removal of it. kith OS sets it, and kithd does
+  not split where it is not 1. The next key of the mesh is in no file, and a file of root's found among the
+  serving part's own is not handed over.
 - On kith OS a node that was never split goes on as one process with root where it cannot be split, with a
   warning in its log and nothing else. Once a serving part has run on a node, it never does so by itself:
   what is in the way may be what somebody who took that part left there. It then serves nothing, says why
@@ -1133,9 +1138,9 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     read, so such a signature was not shown to be in any log;
   - an attestation (an in-toto statement of another kind) is never taken as a signature.
 - **A node's WireGuard key is replaced on its own Node's word, and never leaves it with no key.**
-  `spec.mesh.rotate` (a name; nothing rotates by itself or on a timer) makes the node write a
-  new key beside the old (`mesh.next`, mode 0600, written whole and synced, then renamed: half a
-  key file is never there) and say its public half. Each peer it reaches holds that key as a
+  `spec.mesh.rotate` (a name; nothing rotates by itself or on a timer) makes the node make a
+  new key, in memory alone until it is written over the old one (mode 0600, whole and synced, then
+  renamed: half a key file is never there), and say its public half. Each peer it reaches holds that key as a
   standby peer with no addresses until a handshake on it, so a key nobody holds is no route for
   anyone's traffic. The node switches its interface only when every such peer has said it holds
   the new key, and writes it over the old one only when every one has shaken hands since the

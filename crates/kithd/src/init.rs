@@ -918,6 +918,28 @@ pub fn mount_state(device: &std::path::Path) {
     }
 }
 
+/// The kernel's guards of names, which it leaves off itself and every other system sets at its start: no user
+/// gives a file it may not write another name, nor has root follow a link or open a pipe or a file it left in
+/// a directory all may write. One that is set to more stays.
+fn guard_names(dir: &std::path::Path) {
+    for name in [
+        "protected_hardlinks",
+        "protected_symlinks",
+        "protected_fifos",
+        "protected_regular",
+    ] {
+        let at = dir.join(name);
+        let set = match std::fs::read_to_string(&at) {
+            Ok(is) if is.trim() == "0" => std::fs::write(&at, "1\n"),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        if let Err(e) = set {
+            eprintln!("kithd: init: {}: {e}", at.display());
+        }
+    }
+}
+
 /// What the state's file system keeps back for root (ext4: a twentieth of it) kept for the group `group` as
 /// well: the serving part of a split node writes the store as that, and a Volume that fills the disk must
 /// not stop it, as it does not stop root. Until the file system is mounted again.
@@ -2103,6 +2125,7 @@ pub(crate) fn held_by_hand(state: &std::path::Path) -> Option<crate::crypt::Reco
 pub fn early(again: bool) -> Boot {
     // (Before anything that can hang: the disk checks and the encryption below.)
     arm_watchdog();
+    guard_names(std::path::Path::new("/proc/sys/fs"));
     // Drivers first (a started-again kithd finds them loaded, and only listens again).
     crate::modules::start();
     // (Before anything is read from the root's disk: see `check_boot_disk`.)
@@ -2400,6 +2423,26 @@ mod tests {
         // Serving: petted while the beat is fresh, however long ago kithd started.
         assert!(alive(BOOT_DEADLINE * 2, Some(D::from_secs(10))));
         assert!(!alive(BOOT_DEADLINE * 2, Some(STALE + D::from_secs(1))));
+    }
+
+    #[test]
+    fn init_guards_names_where_the_kernel_does_not_and_leaves_what_is_set() {
+        let dir = crate::scratch::Scratch::new("kithd-guard-names");
+        let is = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap().trim().to_string();
+        for (name, value) in [
+            ("protected_hardlinks", "0\n"),
+            ("protected_symlinks", "1\n"),
+            ("protected_regular", "2\n"),
+        ] {
+            std::fs::write(dir.join(name), value).unwrap();
+        }
+        guard_names(&dir);
+        assert_eq!(
+            ["protected_hardlinks", "protected_symlinks", "protected_regular"].map(is),
+            ["1", "1", "2"]
+        );
+        // (A kernel that has one of them not is no error, and gets no file.)
+        assert!(!dir.join("protected_fifos").exists());
     }
 
     #[test]

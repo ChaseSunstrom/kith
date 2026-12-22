@@ -118,7 +118,7 @@ pub(crate) fn write_key(path: &std::path::Path, key: &Key) -> std::io::Result<()
     Ok(())
 }
 
-fn random_key() -> std::io::Result<Key> {
+pub(crate) fn random_key() -> std::io::Result<Key> {
     let mut key = [0; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key)
         .map_err(|_| std::io::Error::other("no random numbers"))?;
@@ -136,16 +136,10 @@ pub(crate) fn private_key(path: &std::path::Path) -> std::io::Result<Key> {
     }
 }
 
-/// Where a key that is to replace the one in `key` waits until it does (`mesh.next` beside
-/// `mesh.key`).
+/// Where kithds before this one kept a key that is to replace the one in `key` (`mesh.next` beside
+/// `mesh.key`): taken away, and never read.
 pub(crate) fn next_path(key: &std::path::Path) -> PathBuf {
     key.with_extension("next")
-}
-
-/// A new key, in `path` (one that was there is replaced).
-pub(crate) fn make_key(path: &std::path::Path) -> std::io::Result<Key> {
-    let key = random_key()?;
-    write_key(path, &key).map(|()| key)
 }
 
 /// For a node about to join as one that roams: its interface, up before it is a member, and
@@ -1781,20 +1775,17 @@ mod tests {
         let made = private_key(&path).unwrap();
         assert_eq!(read_key(&path).unwrap(), made);
         assert_eq!(private_key(&path).unwrap(), made);
-        let next = next_path(&path);
-        assert_eq!(next, dir.join("mesh.next"));
-        let new = make_key(&next).unwrap();
+        assert_eq!(next_path(&path), dir.join("mesh.next"));
+        let new = random_key().unwrap();
         assert_ne!(new, made);
         write_key(&path, &new).unwrap();
         assert_eq!(read_key(&path).unwrap(), new);
-        for file in [&path, &next] {
-            assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let names: BTreeSet<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, BTreeSet::from(["mesh.key".to_string(), "mesh.next".to_string()]));
+        assert_eq!(names, BTreeSet::from(["mesh.key".to_string()]));
     }
 
     /// What holds this node's rotation back is a `next` another node says, and for `ROTATE_WAIT`

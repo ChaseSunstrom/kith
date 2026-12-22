@@ -176,7 +176,7 @@ spec:
   mesh: { rotate: 2026-q4 }   # any name, up to 64 characters, that this node has not rotated under
 ```
 
-The node makes a new key beside the old one (`mesh.next`, 0600, written whole or not at all) and
+The node makes a new key, which it keeps in memory until it takes the old one's place, and
 says its public half (`status.mesh.next`). Each peer it reaches adds that key as a standby peer,
 with no addresses until it has shaken hands on it, and says so (`status.mesh.takes`). When every
 one has, the node switches its interface to the new key; when every one has shaken hands on it,

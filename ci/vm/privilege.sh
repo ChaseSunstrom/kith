@@ -52,7 +52,7 @@ EOF
                 [ "$(grep -ao 'confine: root \[[^]]*\]' "$work/$job.said" | cut -d ' ' -f 3- | tr -d '\\')" = '["proc", "var"]' ] || fail "$job: its root is not proc and var alone: $(grep -a 'confine: root ' "$work/$job.said")"
                 # (Its state directory's mount: nosuid, nodev, noexec.)
                 grep "confine: mountinfo .* /var/lib/kith/$job " "$work/$job.said" | awk '{print $8}' | grep -q 'noexec' || fail "$job: its state directory is mounted with exec: $(grep "mountinfo .* /var/lib/kith/$job " "$work/$job.said")"
-                for held in 'serves ok' 'setuid refused' 'capability refused' 'disk refused' 'mount refused' 'procs refused \[\]' 'proc-global refused'; do
+                for held in 'serves ok' 'setuid refused' 'capability refused' 'disk refused' 'hardlink refused' 'mount refused' 'procs refused \[\]' 'proc-global refused'; do
                     grep -q "confine: $held" "$work/$job.said" || fail "$job: not '$held': $(grep -a 'confine: ' "$work/$job.said" | grep -v 'mountinfo\|status')"
                 done
             done

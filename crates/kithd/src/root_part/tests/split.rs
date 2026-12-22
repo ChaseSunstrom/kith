@@ -964,7 +964,8 @@ fn no_reply_of_the_root_part_carries_the_states_key_or_the_records_secret() {
 }
 
 /// Played as a serving part that was taken: the next key of the mesh is one it knows, put where the root
-/// part makes its own, by a file it may write and did not make. The mesh does not go over to it.
+/// part had its own, by a file it may write and did not make, or by one of root's. The mesh does not go over
+/// to it, and what is so put under the name of the mesh's key is not read for it.
 #[test]
 fn a_taken_peer_does_not_choose_the_meshs_key() {
     use std::os::unix::fs::PermissionsExt;
@@ -977,8 +978,11 @@ fn a_taken_peer_does_not_choose_the_meshs_key() {
     let (key, next) = (pki.join("mesh.key"), pki.join("mesh.next"));
     let known = "ab".repeat(32);
     let use_it = || {
-        let steps = [KeyStep::Use, KeyStep::Commit];
-        steps.map(|step| root.hands.mesh_key(step, &key).unwrap_err())
+        for step in [KeyStep::Use, KeyStep::Commit] {
+            let why = root.hands.mesh_key(step, &key).unwrap_err();
+            assert!(why.contains("made no key"), "{why}");
+        }
+        [crate::mesh::read_key(&next).unwrap_err().to_string()]
     };
     // The lock of the images, which is root's and of the peer's group, by a second name.
     let lock = on_disk(state.join("runtime/images")).join(".lock");
@@ -1007,12 +1011,18 @@ fn a_taken_peer_does_not_choose_the_meshs_key() {
     // A link, and a pipe that would be waited on.
     std::fs::remove_file(&next).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", &next).unwrap();
-    assert!(use_it().iter().all(|why| !why.contains("mesh is not up")));
+    use_it();
     std::fs::remove_file(&next).unwrap();
     nix::unistd::mkfifo(&next, nix::sys::stat::Mode::S_IRUSR).unwrap();
     assert!(use_it().iter().all(|why| why.contains("not root's alone")));
     std::fs::remove_file(&next).unwrap();
-    // The key the root part makes is taken: it comes as far as the interface, which this test has not.
-    crate::mesh::make_key(&next).unwrap();
-    assert!(use_it().iter().all(|why| !why.contains("root's alone")));
+    // A file of root's that nobody else may write, moved there by the one name it has left: read as root's, and
+    // still no key that this root part made.
+    std::fs::write(&next, &known).unwrap();
+    mode(&next, 0o644);
+    assert!(crate::mesh::read_key(&next).is_ok());
+    for step in [KeyStep::Use, KeyStep::Commit] {
+        assert!(root.hands.mesh_key(step, &key).unwrap_err().contains("made no key"));
+    }
+    assert!(!key.exists());
 }

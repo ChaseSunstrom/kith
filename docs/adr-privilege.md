@@ -421,7 +421,8 @@ for two minutes.
 
 Giving a volume to a workload skips multiply linked files. Backups read regular files even
 when they have other names. Keep `fs.protected_hardlinks=1` on the host to restrict who can
-create links to another user's files. It does not prevent reading an existing link or separate
+create links to another user's files: kith OS sets it, and with `--split` it is a condition
+(`split::names_unguarded`), for the serving part could else name root's files. It does not prevent reading an existing link or separate
 files owned by the same user.
 
 A node's own `hostPaths` directory refuses a link at its last

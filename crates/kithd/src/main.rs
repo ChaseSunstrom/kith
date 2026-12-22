@@ -1366,7 +1366,8 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         ),
     ];
     let refused = match root {
-        true => split::unsplittable(&flags, &opened.state),
+        true => split::unsplittable(&flags, &opened.state)
+            .or_else(|| split::names_unguarded(std::path::Path::new("/proc/sys/fs/protected_hardlinks"))),
         false => Some("only a kithd that runs as root has a root part to split off".into()),
     };
     if let Some(why) = refused {

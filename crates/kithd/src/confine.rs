@@ -374,8 +374,10 @@ pub fn probe_shim() {
         gid: SERVING_ID,
         filter,
     };
-    // The state directory is the serving part's, as the root part makes it before.
+    // The state directory is the serving part's, as the root part makes it before; with a file of root's in it
+    // that everybody may read.
     let given = std::fs::create_dir_all(&state)
+        .and_then(|()| std::fs::write(state.join("roots"), "of root\n"))
         .and_then(|()| std::os::unix::fs::chown(&state, Some(SERVING_ID), Some(SERVING_ID)));
     let listeners = || std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("listening: {e}"));
     let store = || std::fs::File::create(state.join("store")).map_err(|e| format!("the store: {e}"));
@@ -446,6 +448,10 @@ fn report(plan: &Plan, listener: std::net::TcpListener, mut store: std::fs::File
     say(format!("procs {} {others:?}", word(others.is_empty())));
     let global = ["sys", "kcore", "mounts", "net", "modules"].map(|n| Path::new("/proc").join(n).exists());
     say(format!("proc-global {} {global:?}", word(global.iter().all(|g| !g))));
+    // (A second name for it, which the kernel refuses, not the filter: under the name of a key it would be one.)
+    let roots = plan.state.join("roots");
+    let named = std::fs::read(&roots).is_ok() && std::fs::hard_link(&roots, plan.state.join("mesh.next")).is_err();
+    say(format!("hardlink {}", word(named)));
     let mounted = nix::mount::mount(
         Some("tmpfs"),
         &plan.state,
