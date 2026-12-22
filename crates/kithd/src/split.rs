@@ -8,22 +8,27 @@
 //! by it the root part says what the node is ([`Told`]), with the other descriptors beside it, and
 //! afterwards what happens ([`Event`]). The other three carry requests (`root_part::serving`).
 //!
-//! Their lives are tied. The root part's end kills the serving part (`PR_SET_PDEATHSIG`, and the
-//! end of its input); the serving part's end, however it ends, ends the root part. What starts
-//! kithd (the keeper, systemd) starts both again, and what ran is taken back as after any end of
-//! kithd.
+//! Their lives are tied. The root part's end kills the serving part (`PR_SET_PDEATHSIG`, set before the
+//! filter that refuses to take it off); the serving part is the first process of a PID namespace and may
+//! make threads only, so nothing it made is left when it ends; and its end, however it ends, ends the
+//! root part. What starts kithd (the keeper, systemd) starts both again.
 //!
 //! Nothing of the state directory moves: the serving part's files are given to its user where they
-//! are ([`give`]), at each start, and given back when kithd is started without `--split`.
+//! are ([`settle`]), at each start, once the serving part of before has ended for certain, and given
+//! back when kithd is started without `--split`. That is the only way back: a node a serving part has
+//! run on ([`ran`]) does not go on as one process by itself, whatever fails, for what fails may be what
+//! a serving part that was taken left there to that end.
 
+use crate::by_fd;
 use crate::confine::SERVING_ID;
 use crate::root_part::more::{self, More, Said};
 use crate::root_part::{Holding, Proto};
 use nix::sys::signal::Signal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -62,8 +67,6 @@ pub struct Told {
     /// kithd's arguments, as they came to be (a node's config is among them).
     pub words: Vec<String>,
     pub state: PathBuf,
-    /// The root part's process.
-    pub root: i32,
     /// kithd is the machine's first process.
     pub first: bool,
     /// This node's range of IPv4 Service addresses, as chosen, if it has one.
@@ -184,6 +187,113 @@ pub fn tcp_here(at: std::net::SocketAddr) -> std::io::Result<OwnedFd> {
     Ok(listener.into())
 }
 
+// ---- The serving part that was before ----
+
+/// The file that says a serving part has run on this state directory, and which processes the last two
+/// parts were. In `os/`, which is root's alone: the serving part can neither write it nor take it away.
+const RAN: &str = "os/serving-part";
+
+/// Whether a serving part has run on this state: its files are then what a process that reads the
+/// network left there, and are not for root to serve from until an operator says so, by taking
+/// `--split` away.
+pub fn ran(state: &Path) -> bool {
+    match std::fs::read_to_string(state.join(RAN)) {
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        // (Written before the first one is started: with none yet.)
+        Ok(text) => text.split_whitespace().nth(3) != Some("0"),
+    }
+}
+
+/// Before the first start of a serving part on this state: written down that its files may be given,
+/// so that they are taken back however far that comes.
+pub fn begins(state: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(state.join(RAN)).is_ok() {
+        return Ok(());
+    }
+    let top = Place {
+        dir: by_fd::open(state).map_err(|e| format!("{}: {e}", state.display()))?,
+        path: state.to_path_buf(),
+    };
+    let os = directory(&top, &top, "os", &Real, &|owner| owner != SERVING_ID)?;
+    by_fd::mode(&os, 0o700).map_err(top.failed("os"))?;
+    write_ran(state, None)
+}
+
+/// Writes down that a serving part is about to run here, and once it does, which process it is.
+fn write_ran(state: &Path, serving: Option<u32>) -> Result<(), String> {
+    // (One that ended already is written too: that there was one is what is read.)
+    let of = |pid: u32| format!("{pid} {}", process(pid as i32).unwrap_or(0));
+    let text = format!(
+        "{} {} {}\n",
+        boot(),
+        of(std::process::id()),
+        serving.map_or_else(|| "0 0".into(), of)
+    );
+    let at = state.join(RAN);
+    crate::pki::write_whole(&at, text.as_bytes()).map_err(|e| format!("{}: {e}", at.display()))
+}
+
+/// This run of the machine: a process id written in another is nobody's.
+fn boot() -> String {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_else(|_| "-".into());
+    id.trim().to_string()
+}
+
+/// When the process `pid` started, while anything of it runs. (A process whose first thread ended is
+/// a zombie to look at while its others go on.)
+fn process(pid: i32) -> Option<u64> {
+    let start = kith_runtime::started(nix::unistd::Pid::from_raw(pid))?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let over = stat
+        .rsplit_once(") ")
+        .is_some_and(|(_, rest)| rest.starts_with(['Z', 'X']));
+    let threads = || std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, |tasks| tasks.count());
+    (!over || threads() > 1).then_some(start)
+}
+
+/// The processes [`RAN`] tells of that are of this run of the machine: the root part and its serving
+/// part, each with when it started.
+fn parts(state: &Path) -> [Option<(i32, u64)>; 2] {
+    let text = std::fs::read_to_string(state.join(RAN)).unwrap_or_default();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let [of, root, root_start, serving, serving_start] = words[..] else {
+        return [None; 2];
+    };
+    let part = |pid: &str, start: &str| {
+        let (pid, start) = (pid.parse().ok()?, start.parse().ok()?);
+        (of == boot() && pid > 1).then_some((pid, start))
+    };
+    [part(root, root_start), part(serving, serving_start)]
+}
+
+/// An error while another root part runs on this state: one started beside it by mistake must not take
+/// the files of its serving part back, nor end it. Asked before anything of the directory is changed.
+pub fn alone(state: &Path) -> Result<(), String> {
+    match parts(state)[0] {
+        Some((pid, start)) if pid as u32 != std::process::id() && process(pid) == Some(start) => {
+            Err(format!("kithd runs on {} already, as process {pid}", state.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The serving part of before ended, if any of it still runs: nothing of its files is looked at while
+/// it can still change them. It is the first process of a PID namespace, so with it ends whatever it made.
+fn end_last(state: &Path) -> Result<(), String> {
+    let Some((pid, start)) = parts(state)[1] else {
+        return Ok(());
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    while process(pid) == Some(start) {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), Signal::SIGKILL);
+        if Instant::now() > until {
+            return Err(format!("the serving part of before (process {pid}) does not end"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 // ---- Whose files are whose ----
 
 /// Whether `name`, right under the state directory, is the serving part's: the store and Raft, what
@@ -229,22 +339,27 @@ pub fn planted(path: &Path) -> bool {
 }
 
 /// The state directory made ready for a serving part with the user and group `to`, or for a kithd
-/// that is one process again (`None`). Run when no serving part does. What is given is a file of one
-/// name or a directory, and no link is followed: what a serving part that was taken left under a name
-/// of root's is moved aside, and a link it made is removed.
+/// that is one process again (`None`). The serving part of before is ended first. What is given is a
+/// file of one name or a directory, and no link is followed: each directory is gone into by the
+/// descriptor of the one above it, and given by its own. What a serving part that was taken left under
+/// a name of root's, or in the place of a directory of its own, is moved aside, and a link it made is
+/// removed: nothing it leaves keeps the next start from its work.
 ///
 /// Only root may; elsewhere, and on a state directory no serving part ever had, it does nothing.
 pub fn settle(state: &Path, to: Option<u32>) -> Result<(), String> {
+    end_last(state)?;
     settle_with(state, to, &Real)
 }
 
-/// Who may own what, as [`settle`] asks it (a test is not root, and gives nothing away).
+/// Who may own what, as [`settle`] asks it (a test is not root, and gives nothing away). Of what is
+/// open, never by its name: a link's own, where it is one.
 trait Owners {
-    /// The owner of what is at `path`, and how many names it has: a link's own, never what it names.
-    fn of(&self, path: &Path) -> std::io::Result<(u32, u64)>;
-    fn give(&self, path: &Path, user: u32) -> std::io::Result<()>;
-    /// The file at `path` made of the group `group` too, whoever's it is.
-    fn share(&self, path: &Path, group: u32) -> std::io::Result<()>;
+    fn of(&self, at: &File) -> std::io::Result<u32>;
+    fn give(&self, at: &File, user: u32) -> std::io::Result<()>;
+    /// What is at `at` stays whose it is, and is of the group `group` too.
+    fn share(&self, at: &File, group: u32) -> std::io::Result<()>;
+    /// What is at `at` made root's, with `group` as its group.
+    fn keep(&self, at: &File, group: u32) -> std::io::Result<()>;
     /// Whose what is right now not given: root's.
     fn root(&self) -> u32 {
         0
@@ -254,72 +369,94 @@ trait Owners {
 struct Real;
 
 impl Owners for Real {
-    fn of(&self, path: &Path) -> std::io::Result<(u32, u64)> {
-        let meta = std::fs::symlink_metadata(path)?;
-        Ok((meta.uid(), meta.nlink()))
+    fn of(&self, at: &File) -> std::io::Result<u32> {
+        Ok(at.metadata()?.uid())
     }
-    fn give(&self, path: &Path, user: u32) -> std::io::Result<()> {
-        lchown(path, Some(user), Some(user))
+    fn give(&self, at: &File, user: u32) -> std::io::Result<()> {
+        by_fd::own(at, Some(user), Some(user))
     }
-    fn share(&self, path: &Path, group: u32) -> std::io::Result<()> {
-        lchown(path, None, Some(group))
+    fn share(&self, at: &File, group: u32) -> std::io::Result<()> {
+        by_fd::own(at, None, Some(group))
+    }
+    fn keep(&self, at: &File, group: u32) -> std::io::Result<()> {
+        by_fd::own(at, Some(0), Some(group))
+    }
+}
+
+/// A directory that is open, and the path it is told of by (which nothing is looked up with).
+struct Place {
+    dir: File,
+    path: PathBuf,
+}
+
+impl Place {
+    fn failed(&self, name: impl AsRef<Path>) -> impl Fn(std::io::Error) -> String {
+        let path = self.path.join(name);
+        move |e| format!("{}: {e}", path.display())
+    }
+
+    /// What has the name in it now, if anything has.
+    fn at(&self, name: impl AsRef<std::ffi::OsStr>) -> Result<Option<File>, String> {
+        match by_fd::at(&self.dir, name.as_ref()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(self.failed(name.as_ref())(e)),
+            Ok(there) => Ok(Some(there)),
+        }
     }
 }
 
 fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(), String> {
-    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    let mode = |path: &Path, mode: u32| {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| failed(path, e))
+    let top = Place {
+        dir: by_fd::open(state).map_err(|e| format!("{}: {e}", state.display()))?,
+        path: state.to_path_buf(),
     };
-    let pki = state.join("pki");
+    let bits = |at: &File| at.metadata().map(|meta| (meta.is_dir(), meta.mode()));
     // (The mark a serving part's start leaves: the sticky bit of `pki`, taken off last. Every start
     // of kithd sets the mode of the state directory itself.)
-    let marked = || std::fs::symlink_metadata(&pki).is_ok_and(|meta| meta.is_dir() && meta.mode() & 0o1000 != 0);
-    if to.is_none() && !marked() {
+    let marked =
+        || matches!(top.at("pki"), Ok(Some(pki)) if bits(&pki).is_ok_and(|(dir, mode)| dir && mode & 0o1000 != 0));
+    if to.is_none() && !marked() && std::fs::symlink_metadata(state.join(RAN)).is_err() {
         return Ok(());
     }
     let user = to.unwrap_or(owners.root());
     if to.is_some() {
         for name in ROOTS.into_iter().chain(["runtime"]) {
-            let dir = state.join(name);
-            match std::fs::symlink_metadata(&dir) {
-                Ok(there) if there.is_dir() && owners.of(&dir).is_ok_and(|(owner, _)| owner != SERVING_ID) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(&dir).map_err(|e| failed(&dir, e))?;
-                }
-                // (Not a directory of root's: a name the serving part of before planted, or a link.)
-                _ => {
-                    aside(state, name)?;
-                    std::fs::create_dir(&dir).map_err(|e| failed(&dir, e))?;
-                }
-            }
+            // (One of root's, or not one yet: a name the serving part of before planted, or a link.)
+            let dir = directory(&top, &top, name, owners, &|owner| owner != SERVING_ID)?;
             if name != "runtime" {
-                mode(&dir, 0o700)?;
+                by_fd::mode(&dir, 0o700).map_err(top.failed(name))?;
             }
         }
         for name in ["pki", "raft", "logs", "blobs"] {
-            std::fs::create_dir_all(state.join(name)).map_err(|e| failed(&state.join(name), e))?;
+            directory(&top, &top, name, owners, &|_| true)?;
         }
     }
-    for entry in std::fs::read_dir(state).map_err(|e| failed(state, e))?.flatten() {
-        let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
-        if serving_owns(&name) {
-            give(&path, user, owners, &|within| name == "pki" && root_keeps(within))?;
-        } else if owners.of(&path).is_ok_and(|(owner, _)| owner == SERVING_ID) {
-            aside(state, &name)?;
+    for name in by_fd::names(&top.dir).map_err(top.failed(""))? {
+        let told = name.to_string_lossy();
+        if serving_owns(&told) {
+            give(&top, &top, &name, user, owners, &|within| {
+                told == "pki" && root_keeps(within)
+            })?;
+        } else if let Some(there) = top.at(&name)?
+            && owners.of(&there).map_err(top.failed(&name))? == SERVING_ID
+        {
+            aside(&top, &top, &name)?;
         }
     }
     // (A container's log is its user's, who may open it by name: the serving part, which opens it for
     // the next run and cuts it, has it by its group, as the runtime gives those made from now on.)
     if let Some(user) = to {
-        let logs = state.join("logs");
-        for entry in std::fs::read_dir(&logs).map_err(|e| failed(&logs, e))?.flatten() {
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path).map_err(|e| failed(&path, e))?;
-            let (owner, names) = owners.of(&path).map_err(|e| failed(&path, e))?;
-            if meta.is_file() && names == 1 && owner != user {
-                owners.share(&path, user).map_err(|e| failed(&path, e))?;
-                mode(&path, (meta.mode() & 0o777) | 0o060)?;
+        let logs = Place {
+            dir: by_fd::dir(&top.dir, "logs").map_err(top.failed("logs"))?,
+            path: state.join("logs"),
+        };
+        for name in by_fd::names(&logs.dir).map_err(logs.failed(""))? {
+            let Some(log) = logs.at(&name)? else { continue };
+            let meta = log.metadata().map_err(logs.failed(&name))?;
+            let owner = owners.of(&log).map_err(logs.failed(&name))?;
+            if meta.is_file() && meta.nlink() == 1 && owner != user {
+                owners.share(&log, user).map_err(logs.failed(&name))?;
+                by_fd::mode(&log, (meta.mode() & 0o777) | 0o060).map_err(logs.failed(&name))?;
             }
         }
     }
@@ -327,140 +464,239 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
         let path = state.join(name);
         let there = std::fs::symlink_metadata(&path).is_ok();
         if to.is_some() && !there {
-            crate::pki::write_whole(&path, nothing.as_bytes()).map_err(|e| failed(&path, e))?;
+            crate::pki::write_whole(&path, nothing.as_bytes()).map_err(top.failed(name))?;
         }
         // (A kithd that is one process has the file, or none, as before.)
         if to.is_none() && std::fs::read_to_string(&path).is_ok_and(|text| text == nothing) {
-            std::fs::remove_file(&path).map_err(|e| failed(&path, e))?;
+            std::fs::remove_file(&path).map_err(top.failed(name))?;
         }
     }
-    let runtime = state.join("runtime");
-    for (name, below) in [("blobs", true), ("refs", true), ("images", false)] {
-        let dir = runtime.join(name);
-        if to.is_some() {
-            std::fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
-        }
-        if below && dir.exists() {
-            give(&dir, user, owners, &|_| false)?;
+    let runtime = top.at("runtime")?.map(|dir| Place {
+        dir,
+        path: state.join("runtime"),
+    });
+    if let Some(runtime) = &runtime {
+        for name in ["blobs", "refs", "images"] {
+            if to.is_some() {
+                directory(&top, runtime, name, owners, &|owner| {
+                    name != "images" || owner != SERVING_ID
+                })?;
+            }
+            if name != "images" {
+                give(&top, runtime, name.as_ref(), user, owners, &|_| false)?;
+            }
         }
     }
-    let group = |path: &Path| owners_group(owners, path, user);
+    let keep = |place: &Place, name: &str, bits: u32| -> Result<(), String> {
+        let Some(there) = place.at(name)? else { return Ok(()) };
+        owners
+            .keep(&there, user)
+            .and_then(|()| by_fd::mode(&there, bits))
+            .map_err(place.failed(name))
+    };
+    let state_itself = |bits: u32| -> Result<(), String> {
+        owners
+            .keep(&top.dir, user)
+            .and_then(|()| by_fd::mode(&top.dir, bits))
+            .map_err(top.failed(""))
+    };
+    let images = match &runtime {
+        None => None,
+        Some(runtime) => runtime.at("images")?.map(|dir| Place {
+            dir,
+            path: state.join("runtime/images"),
+        }),
+    };
     match to {
         // (Group: the serving part's, which so passes and makes files of its own. Sticky: and
         // takes no other's away.)
         Some(_) => {
-            for dir in [&pki, state] {
-                group(dir)?;
-                mode(dir, 0o1770)?;
-            }
-            for (dir, bits) in [(runtime.clone(), 0o710), (runtime.join("images"), 0o750)] {
-                group(&dir)?;
-                mode(&dir, bits)?;
-            }
-            // (Each pull holds it shared, which takes the file opened to write.)
-            let lock = runtime.join("images/.lock");
-            let made = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&lock);
-            made.map_err(|e| failed(&lock, e))?;
-            group(&lock)?;
-            mode(&lock, 0o660)
-        }
-        None => {
-            for dir in [&runtime, state, &pki] {
-                group(dir)?;
-                mode(dir, 0o700)?;
-            }
-            for (at, bits) in [("images", 0o755), ("images/.lock", 0o644)] {
-                group(&runtime.join(at))?;
-                mode(&runtime.join(at), bits)?;
+            keep(&top, "pki", 0o1770)?;
+            state_itself(0o1770)?;
+            keep(&top, "runtime", 0o710)?;
+            if let (Some(runtime), Some(images)) = (&runtime, &images) {
+                keep(runtime, "images", 0o750)?;
+                // (Each pull holds it shared, which takes the file opened to write.)
+                match by_fd::new(&images.dir, ".lock", 0o660) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(images.failed(".lock")(e)),
+                    _ => {}
+                }
+                keep(images, ".lock", 0o660)?;
             }
             Ok(())
         }
+        None => {
+            keep(&top, "runtime", 0o700)?;
+            state_itself(0o700)?;
+            if let (Some(runtime), Some(images)) = (&runtime, &images) {
+                keep(runtime, "images", 0o755)?;
+                keep(images, ".lock", 0o644)?;
+            }
+            keep(&top, "pki", 0o700)?;
+            match std::fs::remove_file(state.join(RAN)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(top.failed(RAN)(e)),
+                _ => Ok(()),
+            }
+        }
     }
 }
 
-/// `path` stays root's, with `group` as its group.
-fn owners_group(owners: &dyn Owners, path: &Path, group: u32) -> Result<(), String> {
-    match owners.root() {
-        0 => lchown(path, Some(0), Some(group)).map_err(|e| format!("{}: {e}", path.display())),
-        _ => Ok(()),
+/// The directory `name` in `place`, made where there is none. What a serving part put there and is no
+/// directory, or one it may not own (`fit`), is moved aside first. What somebody else put there stays,
+/// and is an error: a link of the operator's to another disk is where the node's data is.
+fn directory(
+    top: &Place,
+    place: &Place,
+    name: &str,
+    owners: &dyn Owners,
+    fit: &dyn Fn(u32) -> bool,
+) -> Result<File, String> {
+    if let Some(there) = place.at(name)? {
+        let is_dir = there.metadata().map_err(place.failed(name))?.is_dir();
+        let owner = owners.of(&there).map_err(place.failed(name))?;
+        if is_dir && fit(owner) {
+            return Ok(there);
+        }
+        if owner != SERVING_ID {
+            return Err(format!(
+                "{} is no directory (a link?), and not of the serving part's making: with --split it has to be one",
+                place.path.join(name).display()
+            ));
+        }
+        aside(top, place, name.as_ref())?;
     }
+    by_fd::made(&place.dir, name).map_err(place.failed(name))
 }
 
-/// `path`, and all under it but what `keeps` names, made `user`'s: what is root's or a serving
+/// How deep a serving part's files go: past it is nothing kithd made, and each step holds a descriptor.
+const DEEP: usize = 200;
+
+/// `name` in `place`, and all under it but what `keeps` names, made `user`'s: what is root's or a serving
 /// part's now, and of nobody else. A link made by a serving part is removed (kithd makes none there),
 /// and what has a second name stays whose it is: the other may be of root's.
-fn give(path: &Path, user: u32, owners: &dyn Owners, keeps: &dyn Fn(&str) -> bool) -> Result<(), String> {
-    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    // (A stack of its own, not calls: how deep it goes is the serving part's to say.)
-    let mut left = vec![path.to_path_buf()];
-    while let Some(at) = left.pop() {
-        let meta = match std::fs::symlink_metadata(&at) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            meta => meta.map_err(|e| failed(&at, e))?,
+fn give(
+    top: &Place,
+    place: &Place,
+    name: &std::ffi::OsStr,
+    user: u32,
+    owners: &dyn Owners,
+    keeps: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    let begin = Place {
+        dir: place.dir.try_clone().map_err(place.failed(""))?,
+        path: place.path.clone(),
+    };
+    // (A stack of its own, not calls: each directory gone into, and the names in it still to be looked at.)
+    let mut into = vec![(begin, vec![name.to_owned()])];
+    while let Some((place, left)) = into.last_mut() {
+        let Some(name) = left.pop() else {
+            into.pop();
+            continue;
         };
-        let (owner, names) = owners.of(&at).map_err(|e| failed(&at, e))?;
-        let ours = owner == owners.root() || owner == SERVING_ID;
-        let name = at.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if at.parent() == Some(path) && keeps(&name) {
+        let Some(there) = place.at(&name)? else { continue };
+        let meta = there.metadata().map_err(place.failed(&name))?;
+        let owner = owners.of(&there).map_err(place.failed(&name))?;
+        let theirs = owner == SERVING_ID;
+        let said = |what: &str| eprintln!("kithd: {}: {what}", place.path.join(&name).display());
+        let depth = into_depth(&place.path, &top.path);
+        if depth == 1 && keeps(&name.to_string_lossy()) {
             // (One of root's names that is not root's file: planted, and never read as root's.)
-            if owner == SERVING_ID {
-                eprintln!(
-                    "kithd: {}: made by the serving part under a name of root's: removed",
-                    at.display()
-                );
-                std::fs::remove_file(&at)
-                    .or_else(|_| std::fs::remove_dir_all(&at))
-                    .map_err(|e| failed(&at, e))?;
+            if theirs && meta.is_dir() {
+                aside(top, place, &name)?;
+            } else if theirs {
+                said("made by the serving part under a name of root's: removed");
+                by_fd::within(&place.dir, &name)
+                    .and_then(std::fs::remove_file)
+                    .map_err(place.failed(&name))?;
             }
             continue;
         }
-        if meta.is_symlink() || !(meta.is_dir() || meta.is_file()) {
-            if owner == SERVING_ID {
-                eprintln!(
-                    "kithd: {}: a link or a node the serving part made: removed",
-                    at.display()
-                );
-                std::fs::remove_file(&at).map_err(|e| failed(&at, e))?;
+        if !(meta.is_dir() || meta.is_file()) {
+            if theirs {
+                said("a link or a node the serving part made: removed");
+                by_fd::within(&place.dir, &name)
+                    .and_then(std::fs::remove_file)
+                    .map_err(place.failed(&name))?;
             }
             continue;
+        }
+        if meta.is_dir() && depth > DEEP {
+            match theirs {
+                true => aside(top, place, &name)?,
+                false => said("deeper than anything of kithd's: left as it is"),
+            }
+            continue;
+        }
+        if meta.is_file() && meta.nlink() != 1 {
+            continue;
+        }
+        if (owner == owners.root() || theirs) && owner != user {
+            owners.give(&there, user).map_err(place.failed(&name))?;
         }
         if meta.is_dir() {
-            for entry in std::fs::read_dir(&at).map_err(|e| failed(&at, e))? {
-                left.push(entry.map_err(|e| failed(&at, e))?.path());
-            }
-        } else if names != 1 {
-            continue;
-        }
-        if ours && owner != user {
-            owners.give(&at, user).map_err(|e| failed(&at, e))?;
+            let below = Place {
+                path: place.path.join(&name),
+                dir: there,
+            };
+            let names = by_fd::names(&below.dir).map_err(below.failed(""))?;
+            into.push((below, names));
         }
     }
     Ok(())
 }
 
-/// What is at `name` in the state directory moved out of the way, under a name nothing reads.
-fn aside(state: &Path, name: &str) -> Result<(), String> {
-    let from = state.join(name);
-    let to = (0..1000)
-        .map(|n| state.join(format!("{name}.not-roots-{n}")))
-        .find(|to| std::fs::symlink_metadata(to).is_err())
-        .ok_or_else(|| format!("{}: no name is free to move it to", from.display()))?;
-    if name.contains(".not-roots-") {
+/// How many steps `path` is below `top`.
+fn into_depth(path: &Path, top: &Path) -> usize {
+    path.strip_prefix(top).map_or(0, |below| below.components().count())
+}
+
+/// What has the name `name` in `place` moved out of the way: to the state directory, `top`, under a name
+/// nothing reads.
+fn aside(top: &Place, place: &Place, name: &std::ffi::OsStr) -> Result<(), String> {
+    let told = name.to_string_lossy();
+    if told.contains(".not-roots-") && place.path == top.path {
         return Ok(());
     }
+    // (How long a name is, and which are taken, is the serving part's to say too: the new one is short
+    // enough to be one, and when a thousand are taken it is one that nobody could know.)
+    let told: String = told.chars().take(50).collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let late = format!("{told}.not-roots-{}", now.unwrap_or_default().as_nanos());
+    let free = (0..1000)
+        .map(|n| format!("{told}.not-roots-{n}"))
+        .find(|to| matches!(top.at(to), Ok(None)));
+    let to = free.unwrap_or(late);
+    let from = by_fd::within(&place.dir, name).map_err(place.failed(name))?;
     eprintln!(
-        "kithd: {}: made by the serving part, or no directory, under a name that is not its own: moved to {}",
-        from.display(),
-        to.display()
+        "kithd: {}: made by the serving part under a name that is not its own, or in the place of a directory: moved to {}",
+        place.path.join(name).display(),
+        top.path.join(&to).display()
     );
-    std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", from.display()))
+    std::fs::rename(from, by_fd::within(&top.dir, &to).map_err(top.failed(&to))?).map_err(place.failed(name))
 }
 
 // ---- The root part ----
+
+/// What a kithd told `--split` does where it cannot be two processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Back {
+    /// Goes on as one, with root.
+    OneProcess,
+    /// Ends, and says why to the one who started it.
+    Ends,
+    /// Waits, and tries again.
+    Waits,
+}
+
+/// Which it is: `ran`, a serving part has run on this state ([`ran`]); `first`, kithd is the machine's
+/// first process.
+pub fn way_on(ran: bool, first: bool) -> Back {
+    match (ran, first) {
+        (true, true) => Back::Waits,
+        (false, true) => Back::OneProcess,
+        (_, false) => Back::Ends,
+    }
+}
 
 /// Why a node with these arguments, or with this state, is not split: what it would then no
 /// longer do ([`NOT_YET`]).
@@ -522,11 +758,18 @@ pub fn start(start: Start) -> Result<Running, String> {
         .env_remove("KITH_END")
         .current_dir("/")
         .stdin(std::process::Stdio::from(input));
-    let spawned = kith_runtime::spawn_awaited(|| command.spawn(), |child: &Child| Some(child.id()));
+    // (In a PID namespace of its own: with its end all of it ends, whatever it managed to make.)
+    let spawned = kith_runtime::spawn_awaited(
+        || kith_dm_sys::in_new_pids(|| command.spawn()),
+        |child: &Child| Some(child.id()),
+    );
     // (The command holds the serving part's end: gone with it, so that its end is heard here.)
     drop(command);
     let (mut child, awaited) = spawned.map_err(failed("starting it"))?;
+    // (Written down before it is told anything: it waits for that, and has nothing yet.)
+    let written = write_ran(&start.told.state, Some(child.id()));
     let ready = (|| {
+        written?;
         let text = serde_json::to_vec(&start.told).map_err(|e| e.to_string())?;
         if text.len() > MOST {
             return Err(format!("kithd's arguments are {} bytes: at most {MOST}", text.len()));
@@ -860,19 +1103,13 @@ fn begin(input: UnixDatagram) -> Result<Begun, String> {
     };
     let mut steps = crate::confine::System {
         shows: shows(told.first),
+        tied: true,
     };
     let confined = crate::confine::serving(&mut steps, &plan, || Ok(()), || Ok(())).map(drop);
-    // (After the user changed: the change takes it off. And the root part may have gone before it.)
-    let tied = confined.and_then(|()| {
-        nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).map_err(|e| format!("tying it to the root part: {e}"))?;
-        match nix::unistd::getppid().as_raw() == told.root {
-            true => Ok(()),
-            false => Err("the root part is gone".to_string()),
-        }
-    });
-    let answer = serde_json::to_vec(&tied).expect("words are JSON");
+    let answer = serde_json::to_vec(&confined).expect("words are JSON");
+    // (A root part that ended before this one was tied to it hears nothing: its end of this is closed.)
     kith_dm_sys::send_fds(input.as_fd(), &answer, &[]).map_err(text("telling the root part"))?;
-    tied?;
+    confined?;
     input.set_read_timeout(None).map_err(text("its input"))?;
     let admin = std::os::unix::net::UnixListener::from(admin);
     // (Of a trial that is over nothing is heard: this process is then on none.)
@@ -1008,40 +1245,63 @@ pub fn forget(token: u64, ended: bool) {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt;
 
     /// Owners kept in a list, for a test that is not root: who a file is given to, and what was
     /// given; what is not in it is root's (`77`). By the file and when it was made, for a name or a
     /// number alone may be another's later.
     #[derive(Default)]
-    struct Kept(RefCell<BTreeMap<File, u32>>);
+    struct Kept {
+        users: RefCell<BTreeMap<Which, u32>>,
+        groups: RefCell<BTreeMap<Which, u32>>,
+    }
 
-    type File = (u64, Option<std::time::SystemTime>);
+    type Which = (u64, Option<std::time::SystemTime>);
 
     const ROOT: u32 = 77;
 
     impl Kept {
-        fn file(path: &Path) -> std::io::Result<(File, u64)> {
-            let meta = std::fs::symlink_metadata(path)?;
-            Ok(((meta.ino(), meta.created().ok()), meta.nlink()))
+        fn which(meta: &std::fs::Metadata) -> Which {
+            (meta.ino(), meta.created().ok())
         }
 
         fn own(&self, path: &Path, user: u32) {
-            let (file, _) = Kept::file(path).unwrap();
-            self.0.borrow_mut().insert(file, user);
+            let which = Kept::which(&std::fs::symlink_metadata(path).unwrap());
+            self.users.borrow_mut().insert(which, user);
+        }
+
+        fn whose(&self, path: &Path) -> std::io::Result<(u32, u64)> {
+            let meta = std::fs::symlink_metadata(path)?;
+            let user = self.users.borrow().get(&Kept::which(&meta)).copied();
+            Ok((user.unwrap_or(ROOT), meta.nlink()))
+        }
+
+        fn group(&self, path: &Path) -> Option<u32> {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            self.groups.borrow().get(&Kept::which(&meta)).copied()
         }
     }
 
     impl Owners for Kept {
-        fn of(&self, path: &Path) -> std::io::Result<(u32, u64)> {
-            let (file, names) = Kept::file(path)?;
-            Ok((self.0.borrow().get(&file).copied().unwrap_or(ROOT), names))
+        fn of(&self, at: &File) -> std::io::Result<u32> {
+            let which = Kept::which(&at.metadata()?);
+            Ok(self.users.borrow().get(&which).copied().unwrap_or(ROOT))
         }
-        fn give(&self, path: &Path, user: u32) -> std::io::Result<()> {
-            self.own(path, user);
+        fn give(&self, at: &File, user: u32) -> std::io::Result<()> {
+            let meta = at.metadata()?;
+            assert!(meta.is_dir() || meta.nlink() == 1, "a second name was given");
+            self.users.borrow_mut().insert(Kept::which(&meta), user);
             Ok(())
         }
-        fn share(&self, path: &Path, group: u32) -> std::io::Result<()> {
-            assert_eq!((group, self.of(path)?.1), (SERVING_ID, 1), "{path:?}");
+        fn share(&self, at: &File, group: u32) -> std::io::Result<()> {
+            assert_eq!((group, at.metadata()?.nlink()), (SERVING_ID, 1), "{at:?}");
+            self.groups.borrow_mut().insert(Kept::which(&at.metadata()?), group);
+            Ok(())
+        }
+        fn keep(&self, at: &File, group: u32) -> std::io::Result<()> {
+            let which = Kept::which(&at.metadata()?);
+            self.users.borrow_mut().insert(which, ROOT);
+            self.groups.borrow_mut().insert(which, group);
             Ok(())
         }
         fn root(&self) -> u32 {
@@ -1078,7 +1338,7 @@ mod tests {
         let dir = state("give");
         let owners = Kept::default();
         settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
-        let of = |name: &str| owners.of(&dir.join(name)).unwrap().0;
+        let of = |name: &str| owners.whose(&dir.join(name)).unwrap().0;
         for theirs in [
             "raft",
             "raft/log",
@@ -1110,11 +1370,14 @@ mod tests {
         // Its own files are for it to make and replace, and nobody else's: sticky, and a group.
         assert_eq!((mode(&dir), mode(&dir.join("pki"))), (0o1770, 0o1770));
         assert_eq!(mode(&dir.join("volumes")), 0o700);
+        for name in ["", "pki", "runtime", "runtime/images", "runtime/images/.lock"] {
+            assert_eq!(owners.group(&dir.join(name)), Some(SERVING_ID), "the group of {name:?}");
+        }
         assert_eq!(std::fs::read_to_string(dir.join("raft/log/1")).unwrap(), "raft/log/1");
         // Twice is the same as once.
-        let before = owners.0.borrow().clone();
+        let before = owners.users.borrow().clone();
         settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
-        assert_eq!(before, *owners.0.borrow());
+        assert_eq!(before, *owners.users.borrow());
     }
 
     #[test]
@@ -1132,7 +1395,7 @@ mod tests {
         owners.own(&log("w_a_b_0_c.err"), user);
         std::fs::hard_link(log("w_a_b_0_c.err"), dir.join("volumes/default/data/second")).unwrap();
         settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
-        let of = |name: &str| (owners.of(&log(name)).unwrap().0, mode(&log(name)));
+        let of = |name: &str| (owners.whose(&log(name)).unwrap().0, mode(&log(name)));
         assert_eq!(of("w_a_b_0_c.out"), (user, 0o664));
         assert_eq!(of("w_a_b_0_c.err"), (user, 0o644));
         assert_eq!(of("x_a_b_0_c.out"), (SERVING_ID, 0o644));
@@ -1147,21 +1410,129 @@ mod tests {
         let owners = Kept::default();
         // (A state no serving part ever had is not looked at.)
         settle_with(&dir, None, &owners).unwrap();
-        assert!(owners.0.borrow().is_empty());
+        assert!(owners.users.borrow().is_empty());
         settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
         std::fs::write(dir.join("raft/log/2"), "new").unwrap();
         owners.own(&dir.join("raft/log/2"), SERVING_ID);
         // (As every start of kithd does, before it comes to this.)
         std::fs::set_permissions(&*dir, PermissionsExt::from_mode(0o700)).unwrap();
         settle_with(&dir, None, &owners).unwrap();
-        assert_eq!(owners.of(&dir.join("raft/log/1")).unwrap().0, ROOT);
-        assert!(owners.0.borrow().values().all(|owner| *owner == ROOT));
+        assert_eq!(owners.whose(&dir.join("raft/log/1")).unwrap().0, ROOT);
+        assert!(owners.users.borrow().values().all(|owner| *owner == ROOT));
         assert_eq!((mode(&dir), mode(&dir.join("pki"))), (0o700, 0o700));
         assert_eq!(std::fs::read_to_string(dir.join("raft/log/2")).unwrap(), "new");
         assert_eq!(
             std::fs::read_to_string(dir.join("pki/mesh.key")).unwrap(),
             "pki/mesh.key"
         );
+    }
+
+    /// A serving part that was taken ends itself with its own directories replaced, to have the next
+    /// start fail and the node go on as one process with root: the start does its work all the same.
+    #[test]
+    fn nothing_a_taken_serving_part_leaves_keeps_its_files_from_being_given() {
+        let dir = state("dangling");
+        let owners = Kept::default();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        std::fs::write(dir.join("logs/kept"), "said").unwrap();
+        // Links to nothing and to a directory of the node's, a file and a pipe where directories were.
+        for (name, to) in [
+            ("blobs", "/nonexistent/x"),
+            ("raft", "/etc"),
+            ("runtime/refs", "/nonexistent"),
+        ] {
+            std::fs::remove_dir_all(dir.join(name)).unwrap();
+            std::os::unix::fs::symlink(to, dir.join(name)).unwrap();
+            owners.own(&dir.join(name), SERVING_ID);
+        }
+        std::fs::remove_dir_all(dir.join("runtime/blobs")).unwrap();
+        std::fs::write(dir.join("runtime/blobs"), "x").unwrap();
+        owners.own(&dir.join("runtime/blobs"), SERVING_ID);
+        nix::unistd::mkfifo(&dir.join("logs/pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        owners.own(&dir.join("logs/pipe"), SERVING_ID);
+        // A name as long as a name can be, and names of what is moved aside taken before.
+        let long = "x".repeat(255);
+        for name in [long.as_str(), "blobs.not-roots-0", "blobs.not-roots-1"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+            owners.own(&dir.join(name), SERVING_ID);
+        }
+        for to in [Some(SERVING_ID), Some(SERVING_ID), None] {
+            settle_with(&dir, to, &owners).unwrap();
+            for name in ["blobs", "raft", "runtime/refs", "runtime/blobs", "logs", "pki"] {
+                let there = std::fs::symlink_metadata(dir.join(name)).unwrap();
+                assert!(there.is_dir(), "{name} for {to:?}");
+            }
+            assert!(!dir.join(&long).exists() && std::fs::symlink_metadata(dir.join("logs/pipe")).is_err());
+            assert_eq!(std::fs::read_to_string(dir.join("logs/kept")).unwrap(), "said");
+        }
+    }
+
+    #[test]
+    fn a_tree_deeper_than_kithd_makes_one_is_moved_aside_and_not_gone_into() {
+        let dir = state("deep");
+        let owners = Kept::default();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        let mut at = dir.join("raft");
+        for _ in 0..DEEP + 20 {
+            at.push("d");
+            std::fs::create_dir(&at).unwrap();
+            owners.own(&at, SERVING_ID);
+        }
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        assert!(dir.join("d.not-roots-0/d").is_dir(), "not moved aside");
+        assert!(!at.exists());
+    }
+
+    #[test]
+    fn a_node_a_serving_part_ran_on_is_one_process_again_only_when_told() {
+        let dir = state("ran");
+        assert!(!ran(&dir));
+        begins(&dir).unwrap();
+        assert!(!ran(&dir), "none has run yet");
+        assert_eq!(mode(&dir.join("os")), 0o700);
+        write_ran(&dir, Some(std::process::id())).unwrap();
+        begins(&dir).unwrap();
+        assert!(ran(&dir));
+        // (One that ended before it was written down has run too.)
+        write_ran(&dir, Some(i32::MAX as u32)).unwrap();
+        assert!(ran(&dir));
+        std::fs::write(dir.join(RAN), "torn").unwrap();
+        assert!(ran(&dir), "what does not read says that one ran");
+        assert_eq!(way_on(true, true), Back::Waits);
+        assert_eq!(way_on(false, true), Back::OneProcess);
+        assert_eq!((way_on(true, false), way_on(false, false)), (Back::Ends, Back::Ends));
+        // Told to be one process: the word goes with the files.
+        settle_with(&dir, None, &Kept::default()).unwrap();
+        assert!(!ran(&dir) && !dir.join(RAN).exists());
+    }
+
+    /// Played with a process that does not end by itself, as what a taken serving part would leave.
+    #[test]
+    fn the_serving_part_of_before_is_ended_before_its_files_are_looked_at() {
+        let dir = state("last");
+        begins(&dir).unwrap();
+        let sleeps = || std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let (mut last, mut other) = (sleeps(), sleeps());
+        write_ran(&dir, Some(last.id())).unwrap();
+        // (This root part itself is none that runs beside.)
+        alone(&dir).unwrap();
+        end_last(&dir).unwrap();
+        assert!(process(last.id() as i32).is_none());
+        assert!(!last.wait().unwrap().success());
+        // Its number given to another process, or written before the machine started: nobody's to end.
+        let text = |boot: &str, start: u64| format!("{boot} 0 0 {} {start}\n", other.id());
+        let start = process(other.id() as i32).unwrap();
+        for text in [text(&boot(), start + 1), text("another-boot", start)] {
+            std::fs::write(dir.join(RAN), text).unwrap();
+            end_last(&dir).unwrap();
+            assert!(other.try_wait().unwrap().is_none(), "another process was ended");
+        }
+        // A root part that runs: a second one beside it touches nothing.
+        std::fs::write(dir.join(RAN), format!("{} {} {start} 0 0\n", boot(), other.id())).unwrap();
+        assert!(alone(&dir).unwrap_err().contains("already"));
+        other.kill().unwrap();
+        other.wait().unwrap();
+        alone(&dir).unwrap();
     }
 
     #[test]
@@ -1188,9 +1559,9 @@ mod tests {
                 std::fs::symlink_metadata(dir.join("raft/link")).is_err(),
                 "a link stays"
             );
-            assert_eq!(owners.of(&secret).unwrap().0, ROOT);
+            assert_eq!(owners.whose(&secret).unwrap().0, ROOT);
             assert_eq!(
-                owners.of(&dir.join("raft/second")).unwrap().0,
+                owners.whose(&dir.join("raft/second")).unwrap().0,
                 ROOT,
                 "a second name was given"
             );

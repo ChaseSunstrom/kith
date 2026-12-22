@@ -14,6 +14,7 @@ mod audit;
 mod backups;
 mod blobs;
 mod blocklist;
+mod by_fd;
 mod claims;
 mod clock;
 mod cluster;
@@ -1242,6 +1243,8 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             .create(dir)
             .map_err(|e| fail("creating the socket directory", &e))?;
     }
+    // (Before its mode is set: one started beside a kithd that runs split takes nothing from it.)
+    split::alone(&state)?;
     // Owner-only: container logs and bundles under it carry Secret values.
     std::fs::create_dir_all(&state)
         .and_then(|()| std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)))
@@ -1252,6 +1255,15 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         .map_err(|e| fail("resolving the state directory", &e))?;
     // The root part's own word for where a mount may be (`root_part::check_create`).
     root_part::set_state(state.clone());
+    // What a serving part of before left is looked through before anything here is read or made: a link
+    // it put where a directory was is not one of the node's. (Where it cannot be, the start of the next
+    // one, or of the one process, says so once more and decides.)
+    if nix::unistd::getuid().is_root()
+        && split::ran(&state)
+        && let Err(e) = split::settle(&state, args.split.then_some(confine::SERVING_ID))
+    {
+        eprintln!("kithd: the serving part's files: {e}");
+    }
     // Nobody answered and the state is ours: a socket here is a dead kithd's. Anything else is not ours to remove.
     use std::os::unix::fs::FileTypeExt;
     if std::fs::symlink_metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()) {
@@ -1306,20 +1318,37 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
 }
 
 /// `--split`: the rest of kithd is a process of its own, and this one the root part, until that ends.
-/// Where the node cannot be split, or the serving part does not get as far as being confined, nothing
-/// was served yet: kithd ends and says why; but the machine's first process, which nobody could tell
-/// otherwise, goes on as one process, and says so.
+/// Where the node cannot be split, or the serving part does not get as far as being confined, kithd
+/// ends and says why.
+///
+/// Only the machine's first process, which nobody could tell otherwise, goes on as one process, and
+/// says so; and only where no serving part ever ran on this state (`split::ran`). After one did, what
+/// fails may be what it left there to have the network served by root again: then it waits, says why at
+/// the console, and tries again for as long as it takes. One process again is for the operator to say,
+/// by taking `--split` away.
 fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<(), String> {
     let first_process = opened.first_process;
-    let whole = |why: String, opened: Opened| -> Result<Opened, String> {
-        split::settle(&opened.state, None).map_err(|e| format!("taking the serving part's files back: {e}"))?;
-        let back = "start it without --split to go on as one process";
-        match first_process {
-            true => {
+    let root = nix::unistd::getuid().is_root();
+    let ran = root && split::ran(&opened.state);
+    let whole = |why: String, opened: Opened, rt: &tokio::runtime::Runtime| -> Result<Option<Opened>, String> {
+        if root && !ran {
+            split::settle(&opened.state, None).map_err(|e| format!("taking the serving part's files back: {e}"))?;
+        }
+        match split::way_on(ran, first_process) {
+            split::Back::OneProcess => {
                 eprintln!("kithd: WARNING: --split: {why}: going on as ONE process, with root, and nothing confined");
-                Ok(opened)
+                Ok(Some(opened))
             }
-            false => Err(format!("--split: {why} ({back})")),
+            split::Back::Ends => Err(format!(
+                "--split: {why} (start it without --split to go on as one process)"
+            )),
+            split::Back::Waits => {
+                let why = format!(
+                    "--split: {why}. A serving part has run on this node, and what is in the way may be its doing: nothing is served until both parts start. Taking --split out of the node's config is what makes it one process again"
+                );
+                eprintln!("kithd: WARNING: {why}");
+                again_later(&why, rt).map(|()| None)
+            }
         }
     };
     let flags = [
@@ -1331,18 +1360,21 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
             args.roaming && !opened.state.join("pki").join("name").exists(),
         ),
     ];
-    let root = nix::unistd::getuid().is_root();
     let refused = match root {
         true => split::unsplittable(&flags, &opened.state),
         false => Some("only a kithd that runs as root has a root part to split off".into()),
     };
     if let Some(why) = refused {
-        let opened = whole(why, opened)?;
-        return serve(args, rt, opened);
+        return match whole(why, opened, &rt)? {
+            Some(opened) => serve(args, rt, opened),
+            None => Ok(()),
+        };
     }
     let failed = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
     let made = (|| {
-        split::settle(&opened.state, Some(confine::SERVING_ID)).map_err(|e| failed("giving it its files", &e))?;
+        split::begins(&opened.state)
+            .and_then(|()| split::settle(&opened.state, Some(confine::SERVING_ID)))
+            .map_err(|e| failed("giving it its files", &e))?;
         let admin =
             std::os::unix::net::UnixListener::bind(&opened.socket).map_err(|e| failed("binding the socket", &e))?;
         std::fs::set_permissions(&opened.socket, std::fs::Permissions::from_mode(0o600))
@@ -1351,7 +1383,6 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         let told = split::Told {
             words: GIVEN.get().cloned().unwrap_or_default(),
             state: opened.state.clone(),
-            root: std::process::id() as i32,
             first: first_process,
             services: pods::service_range().map(|range| range.to_string()),
             cut: policy::was_cut(),
@@ -1371,8 +1402,10 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         Ok(running) => running,
         Err(why) => {
             let _ = std::fs::remove_file(&opened.socket);
-            let opened = whole(format!("the serving part did not start: {why}"), opened)?;
-            return serve(args, rt, opened);
+            return match whole(format!("the serving part did not start: {why}"), opened, &rt)? {
+                Some(opened) => serve(args, rt, opened),
+                None => Ok(()),
+            };
         }
     };
     eprintln!(
@@ -1414,31 +1447,35 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
     let _ = std::fs::remove_file(&opened.socket);
     match over? {
         split::Over::Well => Ok(()),
-        split::Over::Failed(why) => {
-            // Ended as after a crash of the one process: what runs goes on for the next kithd to take
-            // back, and the machine is not started again for it. The wait is this part's own count.
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-            let count = std::path::Path::new("/run/kith/serving-ends");
-            // (On trial, none: a system whose serving part cannot run is not to be found good for the
-            // time its root part waits.)
-            let wait = match os::on_trial() {
-                true => std::time::Duration::ZERO,
-                false => split::rest(count, now.unwrap_or_default()),
-            };
-            if !wait.is_zero() {
-                eprintln!(
-                    "kithd: {why}, and did before: both parts start again in {} s",
-                    wait.as_secs()
-                );
-                // (A stop that comes meanwhile is a stop: the serving part is gone already.)
-                if rt.block_on(split::stopped_within(wait))? {
-                    return Ok(());
-                }
-            }
-            tied(|| eprintln!("kithd: {why}"), |code| std::process::exit(code));
-            Err(why)
+        split::Over::Failed(why) => again_later(&why, &rt),
+    }
+}
+
+/// There is no serving part, for `why`: kithd ends as after a crash of the one process, for both parts
+/// to be started again. What runs goes on for the next kithd to take back, and the machine is not
+/// started again for it. Before that it waits, longer each time, by this part's own count; it comes back
+/// from here only where kithd is told to stop meanwhile.
+fn again_later(why: &str, rt: &tokio::runtime::Runtime) -> Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let count = std::path::Path::new("/run/kith/serving-ends");
+    // (On trial, none: a system whose serving part cannot run is not to be found good for the
+    // time its root part waits.)
+    let wait = match os::on_trial() {
+        true => std::time::Duration::ZERO,
+        false => split::rest(count, now.unwrap_or_default()),
+    };
+    if !wait.is_zero() {
+        eprintln!(
+            "kithd: {why}, and did before: both parts start again in {} s",
+            wait.as_secs()
+        );
+        // (A stop that comes meanwhile is a stop: the serving part is gone already.)
+        if rt.block_on(split::stopped_within(wait))? {
+            return Ok(());
         }
     }
+    tied(|| eprintln!("kithd: {why}"), |code| std::process::exit(code));
+    Err(why.to_string())
 }
 
 /// The second half of a start: the store is opened and all of the node is served, until it stops.

@@ -12,13 +12,14 @@
 //! The steps are [`Steps`], run by [`serving`] in this order, each after the one before: a mount
 //! namespace holding only the state directory (no exec) and a `/proc` of its own that shows its own
 //! process alone, a user and group id that are not 0 (no supplementary group), every capability set
-//! emptied (the bounding set included), no_new_privs and, last, a seccomp allow-list
+//! emptied (the bounding set included), its life tied to the one of the root part, no_new_privs and,
+//! last, a seccomp allow-list
 //! ([`Plan::filter`] off is `--no-filter`, for a call the list misses). A step that fails ends the
 //! confinement there with an error, and the caller ends: a serving part half confined serves
 //! nothing. A process that holds a directory open (or an O_PATH descriptor) is refused before the
 //! first step: such a descriptor reaches the node's tree past the pivot.
 //!
-//! All five are the calling thread's (the filter and the user ids every thread's). A thread made
+//! All six are the calling thread's (the filter and the user ids every thread's). A thread made
 //! before keeps the mount namespace and the bounding set it had, so the serving part runs this
 //! while it is one thread (the mount namespace step counts `/proc/self/task` and refuses with
 //! more), and what it starts after, it starts confined.
@@ -47,7 +48,7 @@ pub struct Plan {
     pub filter: bool,
 }
 
-/// What the five steps do. The real ones are [`System`]'s; a test records them.
+/// What the six steps do. The real ones are [`System`]'s; a test records them.
 pub trait Steps {
     /// A mount namespace of its own that holds `keep` and `/proc`, and nothing the node has.
     fn mount_namespace(&mut self, keep: &Path) -> Result<(), String>;
@@ -55,13 +56,16 @@ pub trait Steps {
     fn ids(&mut self, uid: u32, gid: u32) -> Result<(), String>;
     /// Every capability set (bounding, ambient, inheritable, permitted, effective) emptied.
     fn capabilities(&mut self) -> Result<(), String>;
+    /// The kernel told to kill this process when what started it ends. After the ids: a change of user
+    /// takes that off; and before the filter, which refuses the call, so that it stays.
+    fn tie(&mut self) -> Result<(), String>;
     fn no_new_privs(&mut self) -> Result<(), String>;
     /// The allow-list of calls, for the thread and every other.
     fn seccomp(&mut self) -> Result<(), String>;
 }
 
 /// The listeners and then the store opened (as the privilege they need is still there), then the
-/// five steps in order: what the two gave, once the serving part is confined.
+/// six steps in order: what the two gave, once the serving part is confined.
 pub fn serving<L, S, T: Steps>(
     steps: &mut T,
     plan: &Plan,
@@ -78,6 +82,7 @@ pub fn serving<L, S, T: Steps>(
     named("the mount namespace", steps.mount_namespace(&plan.state))?;
     named("the user and group", steps.ids(plan.uid, plan.gid))?;
     named("the capabilities", steps.capabilities())?;
+    named("its end with the one that started it", steps.tie())?;
     named("no_new_privs", steps.no_new_privs())?;
     if plan.filter {
         named("the seccomp filter", steps.seccomp())?;
@@ -182,6 +187,8 @@ pub struct System {
     /// it is seen. Read only, `nosuid`, `nodev`, `noexec`; only that mount, not what is mounted below
     /// it. One that is not there is left out.
     pub shows: Vec<(PathBuf, PathBuf)>,
+    /// Whether it ends with the thread that started it (not the probe, whose starter goes on to others).
+    pub tied: bool,
 }
 
 /// Whether each place of `shows` comes before the ones that lie in it, so that no mount made later
@@ -331,6 +338,13 @@ impl Steps for System {
         }
     }
 
+    fn tie(&mut self) -> Result<(), String> {
+        match self.tied {
+            true => nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL).map_err(|e| e.to_string()),
+            false => Ok(()),
+        }
+    }
+
     fn no_new_privs(&mut self) -> Result<(), String> {
         kith_dm_sys::no_new_privs().map_err(|e| e.to_string())
     }
@@ -475,6 +489,9 @@ fn report(plan: &Plan, listener: std::net::TcpListener, mut store: std::fs::File
     };
     say(format!("clone {clone}"));
     let tries = [
+        // (A process of its own, which would outlive this one; and its tie to what started it, taken off.)
+        ("fork", is(Try::Clone(0), Errno::EPERM)),
+        ("untie", is(Try::Untie, Errno::EPERM)),
         ("clone3", is(Try::Clone3, Errno::ENOSYS)),
         ("ioctl", is(Try::Tiocsti, Errno::EPERM)),
         ("socket", is(Try::Socket(16), Errno::EPERM)),
@@ -517,6 +534,9 @@ mod tests {
         }
         fn capabilities(&mut self) -> Result<(), String> {
             self.step("capabilities")
+        }
+        fn tie(&mut self) -> Result<(), String> {
+            self.step("tie")
         }
         fn no_new_privs(&mut self) -> Result<(), String> {
             self.step("no_new_privs")
@@ -565,6 +585,7 @@ mod tests {
                 "mount namespace",
                 "ids",
                 "capabilities",
+                "tie",
                 "no_new_privs",
                 "seccomp"
             ]
@@ -580,7 +601,14 @@ mod tests {
 
     #[test]
     fn confine_ends_at_the_first_step_that_fails_and_serves_nothing() {
-        for failing in ["mount namespace", "ids", "capabilities", "no_new_privs", "seccomp"] {
+        for failing in [
+            "mount namespace",
+            "ids",
+            "capabilities",
+            "tie",
+            "no_new_privs",
+            "seccomp",
+        ] {
             let (done, log) = run(&plan(true), Some(failing));
             let said = done.expect_err("a step failed");
             assert!(said.starts_with("confining: "), "{said}");

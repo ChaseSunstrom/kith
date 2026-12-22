@@ -66,8 +66,9 @@ EOF
             probed holding | grep -q 'confine: hold refused' || fail "holding: a directory held open was not refused: $(probed holding | head -n 20)"
             [ "$(grep -o 'confine: status Seccomp: [0-9]' "$work/confined.said" | cut -d ' ' -f 4)" = 2 ] || fail "confined: the filter is not on"
             grep -q 'confine: filter refused' "$work/confined.said" || fail "confined: a call outside the filter was not refused"
-            # (The calls it lets through in part: a clone that makes a namespace of each kind, clone3, TIOCSTI.)
-            for held in 'clone refused' 'clone3 refused' 'ioctl refused' 'socket refused'; do
+            # (The calls it lets through in part: a clone that makes a namespace of each kind, or a process
+            # of its own that would outlive it, the tie to its root part taken off, clone3, TIOCSTI.)
+            for held in 'clone refused' 'fork refused' 'untie refused' 'clone3 refused' 'ioctl refused' 'socket refused'; do
                 grep -q "confine: $held" "$work/confined.said" || fail "confined: not '$held': $(grep -a 'confine: ' "$work/confined.said" | grep 'clone\|ioctl\|socket')"
             done
             # (Without the filter the same clones are made, each with a user namespace: so the filter
@@ -75,7 +76,7 @@ EOF
             grep -q 'confine: clone made' "$work/unfiltered.said" || fail "unfiltered: the namespaces were not made without the filter, so the refusal above shows nothing: $(grep -a 'confine: clone' "$work/unfiltered.said")"
             [ "$(grep -o 'confine: status Seccomp: [0-9]' "$work/unfiltered.said" | cut -d ' ' -f 4)" = 0 ] || fail "unfiltered: a filter is on with --no-filter"
             grep -q 'confine: filter off' "$work/unfiltered.said" || fail "unfiltered: it did not say the filter is off"
-            echo "vm.sh: the confined process: $(grep -o 'confine: \(setuid\|capability\|disk\|mount\|filter\|clone3\|clone\|ioctl\|socket\|procs\|proc-global\) [a-z]*' "$work/confined.said" | cut -d ' ' -f 2- | tr '\n' ';')" >&2
+            echo "vm.sh: the confined process: $(grep -o 'confine: \(setuid\|capability\|disk\|mount\|filter\|clone3\|clone\|fork\|untie\|ioctl\|socket\|procs\|proc-global\) [a-z]*' "$work/confined.said" | cut -d ' ' -f 2- | tr '\n' ';')" >&2
             # The live serving part, which answered all of the above: the same words of the kernel's.
             said_in "$work/n1.log" 'kithd: two processes (--split): the serving part is confined' || fail "kithd is not two processes: $(grep -a 'split' "$work/n1.log" | tail -n 5)"
             cat >"$work/apply.json" <<EOF
@@ -96,6 +97,8 @@ EOF
                 grep -q "status: $held" "$work/live.said" || fail "the live serving part: not '$held': $(grep 'status: ' "$work/live.said" | tr '\n' ';')"
             done
             ! grep 'status: Groups:' "$work/live.said" | grep -q '[0-9]' || fail "the live serving part kept a group: $(grep 'status: Groups' "$work/live.said")"
+            # (The first process of a PID namespace of its own: with it ends whatever is in there.)
+            grep -q 'status: NSpid: [0-9]* 1$' "$work/live.said" || fail "the live serving part is not the first of its own PID namespace: $(grep 'NSpid' "$work/live.said")"
             # The root part killed under a pod: both are started again, and the pod goes on as the same process.
             # (What kills runs on for a while: one that ended while no kithd ran is run again, and would kill again.)
             said() { any GET "/v1/logs/$1/default/$2${3:+?unit=$3}" 2>/dev/null; }
@@ -169,6 +172,30 @@ EOF
                 sleep 1
             done
             [ "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" = "$before" ] || fail "the pod's process was not the same after the serving part ended"
+            # A serving part that was taken: it puts a link to nothing where a directory of its own was, so that
+            # its files cannot be given to the next, and ends itself. The next start does its work all the same,
+            # and the node is never one process with root by itself.
+            two='kithd: two processes (--split): the serving part is confined'
+            starts=$(said_count "$work/n1.log" "$two" G)
+            cat >"$work/apply.json" <<EOF
+[{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"plant"},"spec":{"retries":0,"template":{"exec":[
+  {"name":"plant","command":["/var/lib/kith/tools/pod","plant","/var/lib/kith/blobs","/nonexistent/x"]}]}}}]
+EOF
+            any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that plants a link was not applied"
+            waited=0
+            until [ "$(said_count "$work/n1.log" "$two" G)" -gt "$starts" ]; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 600 ] || fail "both parts did not start again over a link where a directory was: $(grep -a 'kithd' "$work/n1.log" | tail -n 8)"
+                ! said_in "$work/n1.log" 'going on as ONE process' || fail "a link the serving part left made the node one process with root"
+                sleep 0.1
+            done
+            said_in "$work/n1.log" 'kithd: /var/lib/kith/blobs: made by the serving part' || fail "the link was not moved aside: $(grep -a 'serving part' "$work/n1.log" | tail -n 5)"
+            waited=0
+            until patience=1 api 1 GET /v1/resources >/dev/null 2>&1; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 600 ] || fail "kithd did not serve again after a link was left where a directory was"
+                sleep 0.05
+            done
             # A program run in the pod, which counts in its Volume how often it was run. (By a kith with TLS to a
             # node, which the plain one has not: in a folder of its own.)
             cargo build -q --manifest-path "$root/Cargo.toml" --target-dir "$root/target/remote" -p kith-cli --features remote >&2 || fail "no kith with TLS to a node"
@@ -189,7 +216,7 @@ EOF
             }
             counts 1
             # (What killed kithd is over: a start of the machine would run it again.)
-            for job in strike strikeserving; do
+            for job in strike strikeserving plant; do
                 api 1 DELETE "/v1/resources/Job/default/$job" >/dev/null || fail "the Job $job was not deleted"
             done
             # MORE: the machine stopped as by its power button, and started with these arguments.
@@ -215,7 +242,6 @@ EOF
                     sleep 1
                 done
             }
-            two='kithd: two processes (--split): the serving part is confined'
             again --mesh one
             counts 2
             ! said_in "$work/n1.log" "$two" || fail "kithd is two processes with no --split"
@@ -224,5 +250,5 @@ EOF
             said_in "$work/n1.log" "$two" || fail "kithd is not two processes again: $(grep -a 'split' "$work/n1.log" | tail -n 5)"
             [ -n "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" ] || fail "the pod says nothing to the log after the way there and back"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
-            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace made by clone, clone3 and TIOCSTI are refused to it; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; started without the flag and with it again, an exec in the pod found its Volume as it left it" >&2
+            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; started without the flag and with it again, an exec in the pod found its Volume as it left it" >&2
             exit 0

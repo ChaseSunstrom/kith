@@ -48,6 +48,10 @@
 //!   pod kill N SECONDS [NAME]  run on a node (an exec unit): N times, SECONDS apart, kill
 //!                              (SIGKILL) the process named kithd (or NAME) that is not
 //!                              process 1, saying each pid
+//!   pod plant PATH TARGET      run on a node started with --split: what a serving part of kithd's
+//!                              that was taken could do before it ends itself: PATH moved away
+//!                              and a link to TARGET put there, both the user 4100's, and the
+//!                              serving part killed; then wait a while
 //!   pod status NAME            run on a node: whose each process named NAME is and what it
 //!                              may do, from the kernel ("status: Uid: ..."), and its child
 //!                              of whom ("status: parent: COMM")
@@ -978,6 +982,20 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(gap));
             }
         }
+        ["plant", path, target] => {
+            std::fs::rename(path, format!("{path}.was")).expect("moved away");
+            std::os::unix::fs::symlink(target, path).expect("a link in its place");
+            std::os::unix::fs::lchown(path, Some(4100), Some(4100)).expect("the serving part's own");
+            for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
+                let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+                let pid = entry.file_name().to_str().and_then(|name| name.parse::<u64>().ok());
+                if let Some(pid) = pid.filter(|_| comm.trim() == "kithd-serving") {
+                    println!("plant: {path} -> {target}, and {pid} killed: {}", syscall(62, [pid, 9, 0, 0, 0]));
+                }
+            }
+            // (One that ended while no kithd ran is run again.)
+            std::thread::sleep(Duration::from_secs(600));
+        }
         ["status", name] => {
             let of = |pid: &str, file: &str| std::fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
             for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
@@ -989,7 +1007,7 @@ fn main() {
                     let (field, said) = line.split_once(':').unwrap_or((line, ""));
                     let words = said.split_whitespace().collect::<Vec<_>>().join(" ");
                     match field {
-                        "Uid" | "Gid" | "Groups" | "NoNewPrivs" | "Seccomp" => println!("status: {field}: {words}"),
+                        "Uid" | "Gid" | "Groups" | "NoNewPrivs" | "Seccomp" | "NSpid" => println!("status: {field}: {words}"),
                         "PPid" => println!("status: parent: {}", of(&words, "comm").trim()),
                         field if field.starts_with("Cap") => println!("status: {field}: {words}"),
                         _ => {}

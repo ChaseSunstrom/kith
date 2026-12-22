@@ -1137,6 +1137,29 @@ pub fn unshare_mounts() -> Result<()> {
     }
 }
 
+/// `make` run with the children of the calling thread in a PID namespace of their own: the first it
+/// makes is that namespace's process 1, and with its end the kernel ends every process in it, whatever
+/// each of them did to be left. The thread itself stays where it is, and what it makes after this is
+/// where it is again. Needs CAP_SYS_ADMIN.
+pub fn in_new_pids<T>(make: impl FnOnce() -> Result<T>) -> Result<T> {
+    let own = File::open("/proc/thread-self/ns/pid")?;
+    // SAFETY: unshare takes its flags by value.
+    if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    let made = make();
+    // SAFETY: setns takes an open descriptor and a number, and reads no memory.
+    if unsafe { libc::setns(own.as_raw_fd(), libc::CLONE_NEWPID) } != 0 {
+        let e = Error::last_os_error();
+        // (Nothing of this thread's could be started again: it would be in a namespace that ends.)
+        return Err(Error::new(
+            e.kind(),
+            format!("this thread is not back in its PID namespace: {e}"),
+        ));
+    }
+    made
+}
+
 /// The calls a confined serving part makes (a network server's: sockets, files it already has the
 /// right to, memory, threads, time, and what the C library and the runtime take). Everything else,
 /// the ones that change the machine (mount, setuid, ptrace, module and device calls, the key
@@ -1309,8 +1332,6 @@ fn serving_calls() -> Vec<i64> {
         libc::SYS_getdents,
         libc::SYS_time,
         libc::SYS_select,
-        libc::SYS_fork,
-        libc::SYS_vfork,
         libc::SYS_pause,
         libc::SYS_alarm,
         libc::SYS_creat,
@@ -1363,6 +1384,7 @@ pub fn try_call(call: Try) -> Result<()> {
             }
             Try::Clone3 => libc::syscall(libc::SYS_clone3, 0, 0),
             Try::Tiocsti => libc::syscall(libc::SYS_ioctl, 0, libc::TIOCSTI, 0),
+            Try::Untie => libc::syscall(libc::SYS_prctl, libc::PR_SET_PDEATHSIG, 0, 0, 0, 0),
         }
     };
     if got < 0 { Err(Error::last_os_error()) } else { Ok(()) }
@@ -1375,6 +1397,8 @@ pub enum Try {
     Clone(u64),
     Clone3,
     Tiocsti,
+    /// `prctl(PR_SET_PDEATHSIG, 0)`: to be ended with nobody.
+    Untie,
 }
 
 /// A seccomp filter for the calling process (and every thread of it): the calls in `allowed` pass,
@@ -1409,9 +1433,11 @@ pub fn seccomp_serving() -> Result<()> {
 
 /// A call the serving part makes only in part: what its arguments say decides.
 enum Rule {
-    /// `clone`: refused when its flags (argument 0) hold any `CLONE_NEW*` bit, so no namespace
-    /// is made by it, as `unshare` and `setns` are left out of the list.
-    NoNewSpace,
+    /// `clone`: a thread of this process and nothing else. Refused when its flags (argument 0) hold any
+    /// `CLONE_NEW*` bit, so no namespace is made by it, as `unshare` and `setns` are left out of the
+    /// list; and without `CLONE_THREAD`, as `fork` and `vfork` are: a child is not killed with its
+    /// parent's parent, and would run on when the serving part has ended.
+    ThreadOnly,
     /// Not there (`ENOSYS`): `clone3` keeps its flags behind a pointer a filter cannot read, and
     /// the C libraries fall back to `clone`.
     Absent,
@@ -1435,6 +1461,8 @@ const ARG1: u32 = 24;
 /// `CLONE_NEWNS | NEWCGROUP | NEWUTS | NEWIPC | NEWUSER | NEWPID | NEWNET | NEWTIME`.
 const CLONE_NEW: u32 =
     0x0002_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000 | 0x1000_0000 | 0x2000_0000 | 0x4000_0000 | 0x80;
+/// `CLONE_THREAD`.
+const CLONE_THREAD: u32 = 0x0001_0000;
 
 /// What a serving part asks of `ioctl` (the request is the second argument): a socket or pipe
 /// made non-blocking or close-on-exec, the bytes waiting, and whether a stream is a terminal
@@ -1442,11 +1470,12 @@ const CLONE_NEW: u32 =
 /// into a terminal), `TIOCLINUX`, `TIOCSCTTY`, a terminal's settings, or a device's. The size may be set too
 /// (`TIOCSWINSZ`, 0x5414): a `kubectl exec` holds the terminal of what it runs.
 const SERVING_IOCTLS: &[u32] = &[0x5421, 0x541B, 0x5451, 0x5450, 0x5401, 0x5413, 0x5414];
-/// What it asks of `prctl` (the option is the first): a thread's name, the parent-death signal,
+/// What it asks of `prctl` (the option is the first): a thread's name, the parent-death signal as read,
 /// dumpable and no_new_privs as asked or already set, the bounding set as read, the seccomp
 /// mode as read, the timer slack, `PR_SET_VMA` (the allocator names its maps) and the thread's
-/// address as read.
-const SERVING_PRCTLS: &[u32] = &[1, 2, 3, 4, 15, 16, 21, 23, 29, 30, 38, 39, 40, 0x5356_4d41];
+/// address as read. (Not the parent-death signal set, option 1: it is set before the filter is on, and a
+/// part that was taken would take it off.)
+const SERVING_PRCTLS: &[u32] = &[2, 3, 4, 15, 16, 21, 23, 29, 30, 38, 39, 40, 0x5356_4d41];
 /// The families a serving part makes a socket of (the domain is the first argument): Unix, IPv4 and
 /// IPv6. Not netlink, the kernel's crypto (`AF_ALG`), vsock, packet, keys ...: each of those reaches
 /// kernel code a network server has no use for.
@@ -1458,7 +1487,7 @@ fn serving_rules() -> Vec<(i64, Rule)> {
     vec![
         (libc::SYS_socket, Rule::Only(ARG0, SERVING_SOCKETS)),
         (libc::SYS_socketpair, Rule::Only(ARG0, SERVING_PAIRS)),
-        (libc::SYS_clone, Rule::NoNewSpace),
+        (libc::SYS_clone, Rule::ThreadOnly),
         (libc::SYS_clone3, Rule::Absent),
         (libc::SYS_ioctl, Rule::Only(ARG1, SERVING_IOCTLS)),
         (libc::SYS_prctl, Rule::Only(ARG0, SERVING_PRCTLS)),
@@ -1489,9 +1518,10 @@ fn allow_program(allowed: &[i64], rules: &[(i64, Rule)]) -> Vec<libc::sock_filte
     let (allow, errno) = (0x7fff_0000, |e: i32| 0x0005_0000 | e as u32);
     for (call, rule) in rules {
         let block = match rule {
-            Rule::NoNewSpace => vec![
+            Rule::ThreadOnly => vec![
                 op(0x20, 0, 0, ARG0),
-                op(0x45, 0, 1, CLONE_NEW), // a new namespace: the refusal after it; else over it
+                op(0x45, 1, 0, CLONE_NEW),    // a new namespace: to the refusal; else the next
+                op(0x45, 1, 0, CLONE_THREAD), // a thread: to the allow; else the refusal
                 op(0x06, 0, 0, errno(libc::EPERM)),
                 op(0x06, 0, 0, allow),
             ],
@@ -2152,6 +2182,40 @@ pub fn beneath_across(dir: &Path, part: &str) -> Result<OwnedFd> {
     walk(dir, part, false)
 }
 
+/// What is at `part` beneath the directory `dir`, a file or a directory, open (`O_PATH`): with no link
+/// followed on any step, never out of `dir`, and nothing made that is not there. For a path somebody
+/// else says and may swap a step of: what is opened is what is used, by the descriptor.
+pub fn there(dir: BorrowedFd, part: &str) -> Result<OwnedFd> {
+    if part.is_empty() || part.split('/').any(|step| matches!(step, "" | "." | "..")) {
+        return Err(Error::other(format!("`{part}` is not a path under the directory")));
+    }
+    let part = std::ffi::CString::new(part).map_err(Error::other)?;
+    opened_beneath(dir, &part, libc::O_PATH, 0)
+}
+
+/// `openat2` of `name` beneath `dir` with `flags` (and close-on-exec) and, for one that is made, `mode`:
+/// no link on any step, and never out of `dir`.
+pub fn opened_beneath(dir: BorrowedFd, name: &std::ffi::CStr, flags: i32, mode: u32) -> Result<OwnedFd> {
+    let resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    // struct open_how: flags, mode, resolve.
+    let how: [u64; 3] = [(flags | libc::O_CLOEXEC) as u64, u64::from(mode), resolve];
+    // SAFETY: openat2 reads `name` and `how`, whose size it is told; both live through it.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            how.as_ptr(),
+            std::mem::size_of_val(&how),
+        )
+    };
+    match fd < 0 {
+        true => Err(Error::last_os_error()),
+        // SAFETY: a descriptor the kernel just made for this process, and nobody else's.
+        false => Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) }),
+    }
+}
+
 fn walk(dir: &Path, part: &str, xdev: bool) -> Result<OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
     let steps: Vec<&str> = part
@@ -2405,12 +2469,24 @@ mod tests {
     }
 
     #[test]
-    fn serving_filter_refuses_a_clone_that_makes_a_namespace() {
-        // A thread (what the runtime makes) and a fork pass; each flag of a new namespace is refused.
+    fn serving_filter_refuses_a_clone_that_makes_a_namespace_or_a_process() {
+        // A thread (what the runtime makes) passes; each flag of a new namespace is refused, and so is
+        // every way to a process of its own, which would outlive the serving part.
         let thread =
             (libc::CLONE_VM | libc::CLONE_FS | libc::CLONE_FILES | libc::CLONE_SIGHAND | libc::CLONE_THREAD) as u64;
         assert_eq!(ours(libc::SYS_clone, [thread, 0]), ALLOW);
-        assert_eq!(ours(libc::SYS_clone, [libc::SIGCHLD as u64, 0]), ALLOW);
+        let shared = (libc::CLONE_VM | libc::CLONE_VFORK | libc::CLONE_PARENT) as u64;
+        for child in [0, libc::SIGCHLD as u64, shared, shared | libc::SIGCHLD as u64] {
+            assert_eq!(
+                ours(libc::SYS_clone, [child, 0]),
+                refused(libc::EPERM),
+                "clone {child:#x}"
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        for nr in [libc::SYS_fork, libc::SYS_vfork] {
+            assert_eq!(ours(nr, [0; 2]), refused(libc::EPERM), "call {nr}");
+        }
         for flag in [
             libc::CLONE_NEWUSER,
             libc::CLONE_NEWNS,
@@ -2466,6 +2542,7 @@ mod tests {
             assert_eq!(ours(libc::SYS_prctl, [option as u64, 0]), ALLOW, "prctl {option}");
         }
         for option in [
+            libc::PR_SET_PDEATHSIG,
             libc::PR_SET_MM,
             libc::PR_SET_SECCOMP,
             libc::PR_SET_KEEPCAPS,
