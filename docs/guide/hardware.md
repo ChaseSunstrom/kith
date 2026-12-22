@@ -11,8 +11,8 @@ its `spec` has `node`, `class` and the device node as `path`. The class is `gpu`
 - **Labels** (a selector can name them). All: `kith.dev/node`, `class`, `kith.dev/discovered:
   "true"`. GPUs and USB devices also `vendor`, `model`; a GPU `driver` and, where known, `vram`
   in bytes, and `dmem`, the region of its memory where its driver gives the kernel's dmem cgroup
-  one and kithd can give its containers the controller (`drm/0000:03:00.0/vram`); inputs and sound cards `model`. An input also `identity`, a hash of its name, port,
-  serial and ids: another device behind the same event index is taken from its holder. A USB
+  one and kithd can give its containers the controller (`drm/0000:03:00.0/vram`); inputs and sound cards `model`. An input, a camera, a sound card and a GPU also `identity`, a hash of its name, its
+  place on the bus, its serial and ids: another device behind the same kernel name (`event3`, `video0`) is taken from its holder. Two identical devices with no serial in the same port cannot be told apart by it. A USB
   device also `bus`, its port (`1-2`), and `serial`, a hash of its serial where it says one:
   its ids are the stick's own to say, so name one stick by `serial` or `bus` with
   `kith.dev/node`; another serial (or none) in its port takes it from its holder.
@@ -395,8 +395,11 @@ spec:
 - **Passing a device through (VFIO).** When a template with `vms` requests devices and its
   claims supply no PCI address on the assigned node, `status.notes` explains that the VM
   gets no PCI device. This note does not stop the VM. A VM with no claims needs no passthrough.
-  The scanner can find a card bound to `vfio-pci`, but the Device API currently accepts device
-  nodes under `/dev/`. It cannot grant the card's PCI address under `/sys/bus/pci/devices/`.
+  A card bound to `vfio-pci` is a Device of class `pci` whose path is its sysfs directory
+  (`/sys/bus/pci/devices/0000:01:00.0`), and it has no device node. A DeviceClaim of it is
+  granted only while `vfio-pci` has the card (the kernel's own link says so); a VM unit is given
+  its address, and a container is given none of it. A card bound to another driver is refused
+  with its claim, and nothing else in the Device API takes a PCI path.
 - On kith OS, build the [`vms` spec](os.md#a-node-that-needs-more-a-spec) for QEMU on
   x86-64. The plain image omits the hypervisor. In `sh ci/vm.sh --test vms`, a Job boots a
   guest kernel under nested KVM and its serial output reaches the unit log.
