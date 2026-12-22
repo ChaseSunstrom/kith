@@ -139,26 +139,28 @@ fn resolver_gives_this_machine_the_kith_names_through_systemd_resolved_and_takes
             .unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let mut kithd = Command::new(env!("CARGO_BIN_EXE_kithd"))
-        .current_dir(&dir)
-        .args(["--state", "state", "--socket", "kithd.sock", "--name", "alpha"])
-        .args([
-            "--listen",
-            &format!("127.0.0.1:{}", free_port()),
-            "--registry-port",
-            "0",
-        ])
-        .args([
-            "--mesh",
-            &free_port().to_string(),
-            "--mesh-interface",
-            "kith-res",
-            "--resolver",
-        ])
-        .stdin(Stdio::null())
-        .stderr(log("kithd.log"))
-        .spawn()
-        .unwrap();
+    let mut kithd = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_kithd"))
+            .current_dir(&dir)
+            .args(["--state", "state", "--socket", "kithd.sock", "--name", "alpha"])
+            .args([
+                "--listen",
+                &format!("127.0.0.1:{}", free_port()),
+                "--registry-port",
+                "0",
+            ])
+            .args([
+                "--mesh",
+                &free_port().to_string(),
+                "--mesh-interface",
+                "kith-res",
+                "--resolver",
+            ])
+            .stdin(Stdio::null())
+            .stderr(log("kithd.log"))
+            .spawn()
+            .unwrap(),
+    );
     wait_for("alpha to be on the mesh", || {
         kith(&["get", "node/alpha", "-o", "json"]).1.contains("\"mesh\"")
     });
@@ -188,9 +190,9 @@ fn resolver_gives_this_machine_the_kith_names_through_systemd_resolved_and_takes
     assert!(!run("getent", &["hosts", "web.default.example"]).0);
 
     // AC3: SIGTERM, and the link's entry goes before the interface does; resolved still answers.
-    assert!(run("kill", &[&kithd.id().to_string()]).0);
+    assert!(run("kill", &[&kithd.0.id().to_string()]).0);
     let deadline = Instant::now() + Duration::from_secs(60);
-    while kithd.try_wait().unwrap().is_none() {
+    while kithd.0.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "kithd did not stop");
         std::thread::sleep(Duration::from_millis(100));
     }
