@@ -3270,6 +3270,27 @@ mod tests {
     /// container that is not root writes its subPath only if the parent it is under lets it.
     #[test]
     fn a_made_part_takes_its_parents_mode_whatever_the_umask() {
+        // The umask is the process's: the test sets it in a child of its own (as encrypted.rs does).
+        const CHILD: &str = "KITH_TEST_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::a_made_part_takes_its_parents_mode_whatever_the_umask"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         struct Umask(libc::mode_t);
         impl Drop for Umask {
