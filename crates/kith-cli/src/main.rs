@@ -102,7 +102,7 @@ enum Command {
     Delete {
         #[command(flatten)]
         target: Target,
-        /// Skip a Release's delete hooks: it goes at once
+        /// A Release at once, without its delete hooks (what they would have saved is lost)
         #[arg(long)]
         now: bool,
     },
@@ -1970,7 +1970,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Delete { target, now } => {
             let key = target.key(&backend)?;
             let answer = backend()?.delete_with(&key, now)?;
-            println!("{}", deletion_message(&key, &answer));
+            println!("{}", deletion_message(&key, &answer, now));
         }
         Command::Run { on, via, argv } => {
             let Backend::Daemon(kithd) = backend()? else {
@@ -3537,16 +3537,24 @@ fn encrypt_text(name: &str, cancel: bool, said: &serde_json::Value) -> Result<St
     ))
 }
 
-/// What `kith delete` says of the answer it got. A Release with delete hooks that is only marked is
-/// being deleted: its hooks run before it goes. One removed with its hooks not run (below the format
-/// that runs them, every node must be updated first) says so, plainly.
-fn deletion_message(key: &str, answer: &kith_api::Resource) -> String {
+/// What `kith delete` (`--now`: `now`) says of the answer it got. A Release with delete hooks that is only
+/// marked is being deleted: its hooks run before it goes, and one that is held says why. One removed with
+/// its hooks not run (asked for, or below the format that runs them, for which every node must be updated
+/// first) says so, plainly.
+fn deletion_message(key: &str, answer: &kith_api::Resource, now: bool) -> String {
     let status = answer.status.as_ref();
     let flag = |name: &str| status.is_some_and(|status| status[name] == true);
-    if flag("deleting") && !flag("hooksFinished") {
-        return format!("{key} being deleted: its delete hooks run before it goes");
+    let had_hooks = status.is_some_and(|status| status["deleteJobs"].as_array().is_some_and(|jobs| !jobs.is_empty()));
+    if now && (had_hooks || flag("deleting")) {
+        return format!("{key} deleted without its delete hooks");
     }
-    let had_hooks = status.is_some_and(|status| status["deleteHooks"] == true);
+    if flag("deleting") && !flag("hooksFinished") {
+        let held = status.filter(|status| status["state"] == "error");
+        return match held.and_then(|status| status["message"].as_str()) {
+            Some(why) => format!("{key} being deleted, and held: {why}"),
+            None => format!("{key} being deleted: its delete hooks run before it goes"),
+        };
+    }
     if had_hooks && !flag("deleting") {
         return format!(
             "{key} deleted; its delete hooks ran none: they run once every node is updated to the format that runs them"
@@ -3571,12 +3579,22 @@ mod deletion_message_tests {
     fn a_marked_release_is_being_deleted_and_a_finished_one_is_deleted() {
         let marked = release(serde_json::json!({ "deleting": true }));
         assert_eq!(
-            deletion_message("Release/shop/mine", &marked),
+            deletion_message("Release/shop/mine", &marked, false),
             "Release/shop/mine being deleted: its delete hooks run before it goes"
+        );
+        // (Asked again while it is held: why, and what helps.)
+        let held = release(serde_json::json!({ "deleting": true, "state": "error", "message": "it failed" }));
+        assert_eq!(
+            deletion_message("Release/shop/mine", &held, false),
+            "Release/shop/mine being deleted, and held: it failed"
+        );
+        assert_eq!(
+            deletion_message("Release/shop/mine", &held, true),
+            "Release/shop/mine deleted without its delete hooks"
         );
         let done = release(serde_json::json!({ "deleting": true, "hooksFinished": true }));
         assert_eq!(
-            deletion_message("Release/shop/mine", &done),
+            deletion_message("Release/shop/mine", &done, false),
             "Release/shop/mine deleted"
         );
     }
@@ -3584,13 +3602,13 @@ mod deletion_message_tests {
     /// A Release with delete hooks removed without them says its hooks ran none, and why.
     #[test]
     fn a_release_removed_with_hooks_not_run_says_so() {
-        let removed = release(serde_json::json!({ "deleteHooks": true }));
-        let said = deletion_message("Release/shop/mine", &removed);
+        let removed = release(serde_json::json!({ "deleteJobs": [{ "kind": "Job" }] }));
+        let said = deletion_message("Release/shop/mine", &removed, false);
         assert!(said.contains("its delete hooks ran none"), "{said}");
         assert!(said.contains("once every node is updated"), "{said}");
-        let plain = release(serde_json::json!({ "version": "1.0.0" }));
+        let plain = release(serde_json::json!({ "version": "1.0.0", "deleteJobs": [] }));
         assert_eq!(
-            deletion_message("Release/shop/mine", &plain),
+            deletion_message("Release/shop/mine", &plain, true),
             "Release/shop/mine deleted"
         );
     }
