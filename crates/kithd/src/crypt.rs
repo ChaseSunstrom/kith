@@ -3172,32 +3172,45 @@ pub struct Given {
 async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body: Value) -> Result<Value, String> {
     let cluster = shared.cluster.as_ref().ok_or("this node is in no cluster")?;
     // (Asked by a node, this is the node it meant, or nobody is.)
-    let there = {
+    // (Its mesh address, and its LAN address where `lan_fallback` gives one: read under one lock.)
+    let (there, lan) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        let there = state
+        let node = state
             .store
             .get(&format!("Node/{name}"))
             .filter(|_| caller.node().is_none());
-        there.and_then(crate::view::Upstream::of)
+        let lan = node.and_then(crate::view::lan_fallback).map(str::to_owned);
+        (node.and_then(crate::view::Upstream::of), lan)
     };
     let there = there.ok_or(format!("{name} is not a node known here with an address"))?;
     // (Only the node named is sent it: not another of the cluster at its address.)
-    let ask = cluster.to(&there)?;
-    let ask = ask.post(format!("https://{}/v1/lock/{name}/{what}", there.address));
+    let client = cluster.to(&there)?;
     // (Keys enrolled wait for two plugs and four touches of a person: the node's own bound, and some.)
     let wait = if what == "fido2" {
         kith_api::KEY_ENROL_FORWARD
     } else {
         Duration::from_secs(60)
     };
-    let ask = ask.timeout(wait).json(&body);
     // (For whoever asked this node: the node the record is of asks what they may.)
-    let ask = crate::access_sign::pass_on(ask.header(crate::access::FOR, caller.to_string()));
+    let post = |address: &str| {
+        let ask = client.post(format!("https://{address}/v1/lock/{name}/{what}"));
+        let ask = ask.timeout(wait).json(&body);
+        crate::access_sign::pass_on(ask.header(crate::access::FOR, caller.to_string()))
+    };
     let unreached = |e: reqwest::Error| {
         let e = crate::cluster::why(&e);
         format!("{name} cannot be reached, and its lock record is its own to write ({e})")
     };
-    let answer = ask.send().await.map_err(unreached)?;
+    let answer = match post(&there.address).send().await {
+        Ok(answer) => answer,
+        // (Only a connection that was not made is tried again, on the LAN address: a request that
+        // was received may have done what it asked, and is never sent twice.)
+        Err(e) if e.is_connect() => match &lan {
+            Some(lan) => post(lan).send().await.map_err(unreached)?,
+            None => return Err(unreached(e)),
+        },
+        Err(e) => return Err(unreached(e)),
+    };
     let fine = answer.status().is_success();
     let said: Value = answer.json().await.map_err(unreached)?;
     match said["error"].as_str() {
@@ -3773,6 +3786,107 @@ mod tests {
         pub fn parse(bytes: &[u8]) -> Option<Record> {
             Record::parse_said(bytes, &mut |_| {})
         }
+    }
+
+    /// A TLS server of `me` on `addr` (a port of its own), answering `body` to every request, and how
+    /// many it received.
+    async fn answering_on(
+        me: &crate::pki::Identity,
+        addr: std::net::SocketAddr,
+        body: &'static str,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let listener = crate::cluster::listen(tcp, crate::pki::server_config(me).unwrap()).unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let counted = received.clone();
+        let app = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(body)
+        });
+        tokio::spawn(async move { drop(axum::serve(listener, app.into_make_service()).await) });
+        received
+    }
+
+    /// A node that has a LAN address, and a mesh address (on the same port, as `lan_fallback` wants):
+    /// its mesh address down, a request goes to the LAN address once and is answered there.
+    #[tokio::test]
+    async fn at_node_asks_the_lan_address_once_when_the_mesh_address_does_not_connect() {
+        use std::net::Ipv4Addr;
+        let ca = crate::pki::Ca::create().unwrap();
+        let b = node(&ca, "b");
+        let print = crate::pki::print_of(&b.cert).unwrap();
+        // The LAN address is live; the mesh address is the same port on another address, nothing there.
+        let lan_port = {
+            let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let lan_sent = answering_on(&b, (Ipv4Addr::LOCALHOST, lan_port).into(), "{}").await;
+        let mesh = format!("[::1]:{lan_port}");
+        let shared = shared_with("at-node-lan", node(&ca, "a"), &[at("b", &mesh, Some(print.clone()))]).await;
+        {
+            let mut state = shared.store.lock().unwrap();
+            let status = json!({ "address": mesh, "lan": format!("127.0.0.1:{lan_port}"), "certificate": print, "raftId": "1", "state": "ready" });
+            state.store.set_status("Node/b", Some(status)).unwrap();
+        }
+        let answer = at_node(&shared, &crate::access::Caller::Admin, "b", "passphrase", json!({})).await;
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(
+            lan_sent.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the LAN address was asked once"
+        );
+    }
+
+    /// A request the mesh address received, and could not answer in a form that is read, is not sent
+    /// again on the LAN: it may have done what it asked, and only a connection that was not made is
+    /// tried again.
+    #[tokio::test]
+    #[ignore = "binds the IPv6 loopback address [::1]; the build machine has no IPv6 loopback, so run with --ignored where it does"]
+    async fn at_node_does_not_send_a_request_again_once_the_mesh_address_received_it() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use std::sync::atomic::Ordering;
+        let ca = crate::pki::Ca::create().unwrap();
+        let b = node(&ca, "b");
+        let print = crate::pki::print_of(&b.cert).unwrap();
+        let mesh_tcp = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let port = mesh_tcp.local_addr().unwrap().port();
+        let mesh_received = {
+            let listener = crate::cluster::listen(mesh_tcp, crate::pki::server_config(&b).unwrap()).unwrap();
+            let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = received.clone();
+            let app = axum::Router::new().fallback(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::future::ready("received, and not JSON")
+            });
+            tokio::spawn(async move { drop(axum::serve(listener, app.into_make_service()).await) });
+            received
+        };
+        let lan_sent = answering_on(&b, (Ipv4Addr::LOCALHOST, port).into(), "{}").await;
+        let mesh = format!("[::1]:{port}");
+        let shared = shared_with(
+            "at-node-received",
+            node(&ca, "a"),
+            &[at("b", &mesh, Some(print.clone()))],
+        )
+        .await;
+        {
+            let mut state = shared.store.lock().unwrap();
+            let status = json!({ "address": mesh, "lan": format!("127.0.0.1:{port}"), "certificate": print, "raftId": "1", "state": "ready" });
+            state.store.set_status("Node/b", Some(status)).unwrap();
+        }
+        let answer = at_node(&shared, &crate::access::Caller::Admin, "b", "passphrase", json!({})).await;
+        assert!(answer.unwrap_err().contains("cannot be reached"));
+        assert_eq!(
+            mesh_received.load(Ordering::SeqCst),
+            1,
+            "the mesh address got the request once"
+        );
+        assert_eq!(
+            lan_sent.load(Ordering::SeqCst),
+            0,
+            "and the LAN address was not sent it again"
+        );
     }
 
     #[test]
@@ -7366,7 +7480,10 @@ mod unknown_lines {
         let later = format!("{FIRST}\nsum: {}\n{rest}", hex(sum.as_ref()));
         let record = Record::parse(later.as_bytes()).expect("a later record is read");
         let written = record.text();
-        assert!(written.contains("\nflag-word\n") && written.contains("\nlater-name:\n"), "{written}");
+        assert!(
+            written.contains("\nflag-word\n") && written.contains("\nlater-name:\n"),
+            "{written}"
+        );
         assert!(Record::parse(written.as_bytes()).is_some(), "the sum does not verify");
         let unsummed = format!("{FIRST}\n{rest}");
         assert!(Record::parse(unsummed.as_bytes()).is_none(), "damage without a sum");
