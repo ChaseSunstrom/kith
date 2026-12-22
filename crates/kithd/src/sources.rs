@@ -11,12 +11,13 @@
 //
 // ponytail: git is the node's `git`, run as a program (a git inside kithd is several MB
 // for what the program does); nothing is ever checked out, so no link in a repository
-// is followed and no hook runs. No signed-commit check yet.
+// is followed and no hook runs.
 
 use crate::Shared;
+use crate::registry::Login;
 use crate::releases::{KEY, OWNER, REPOSITORY, Step, WRITER, carry_out, owner, reconcile, recorded, writer_may};
 use kith_api::Resource;
-use kith_api::kinds::{Approval, SourceSpec};
+use kith_api::kinds::{Approval, GitSource, RegistryCredentials, SourceSpec};
 use kith_api::store::Store;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,11 +63,12 @@ pub struct Fetched {
     pub said: OnceLock<Vec<String>>,
 }
 
-/// May a Source name this git URL? Over the network only (`file://` for tests, when
-/// kithd is told so): never a path on the node, never a transport that runs a program.
+/// May a Source name this git URL? Over the network only (`file://` and this machine's plain
+/// HTTP for tests, when kithd is told so): never a path on the node, never a transport that runs a
+/// program.
 pub fn url_allowed(url: &str, local: bool) -> Fallible<()> {
-    let fine = ["https://", "ssh://"].iter().any(|scheme| url.starts_with(scheme));
-    match fine || (local && url.starts_with("file://")) {
+    let is = |schemes: &[&str]| schemes.iter().any(|scheme| url.starts_with(scheme));
+    match is(&["https://", "ssh://"]) || (local && is(&["file://", "http://127.0.0.1:"])) {
         true => Ok(()),
         false => Err(format!("{url}: a git URL is https:// or ssh://")),
     }
@@ -321,6 +323,19 @@ pub fn path_allowed(path: &str) -> Fallible<()> {
 /// file bigger than `limit` bytes (run under `ulimit -f`, in 512-byte blocks; the program
 /// that is stopped for it is said so).
 async fn git(limit: u64, dir: &Path, local: bool, pins: &[String], args: &[&str]) -> Fallible<Vec<u8>> {
+    git_as(limit, dir, local, pins, None, args).await
+}
+
+/// [`git`], telling the server it asks `login`. It is then followed nowhere else: git would send
+/// the login on to wherever the server points.
+async fn git_as(
+    limit: u64,
+    dir: &Path,
+    local: bool,
+    pins: &[String],
+    login: Option<&Login>,
+    args: &[&str],
+) -> Fallible<Vec<u8>> {
     let mut command = tokio::process::Command::new("sh");
     command
         .args([
@@ -336,6 +351,7 @@ async fn git(limit: u64, dir: &Path, local: bool, pins: &[String], args: &[&str]
         "protocol.https.allow=always",
         "protocol.ssh.allow=always",
         &format!("protocol.file.allow={file}"),
+        &format!("protocol.http.allow={file}"),
         "core.hooksPath=/dev/null",
         "credential.helper=",
     ] {
@@ -346,6 +362,17 @@ async fn git(limit: u64, dir: &Path, local: bool, pins: &[String], args: &[&str]
     command.args(["-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1"]);
     for pin in pins {
         command.args(["-c", &format!("http.curloptResolve={pin}")]);
+    }
+    if let Some(login) = login {
+        // (In its environment, which only this node's root reads: a command line is everyone's.)
+        command
+            .args(["-c", "http.followRedirects=false"])
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: {}", crate::registry::basic(login)),
+            );
     }
     if !pins.is_empty() {
         // (And through no proxy, which would look the name up again itself.)
@@ -425,6 +452,7 @@ async fn git(limit: u64, dir: &Path, local: bool, pins: &[String], args: &[&str]
 
 /// Fetch `rev` of the repository at `url` into the bare repository `dir` (made if it
 /// is not there) and read the files under `path`.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_git(
     dir: &Path,
     url: &str,
@@ -432,9 +460,10 @@ pub async fn fetch_git(
     path: Option<&str>,
     local: bool,
     pins: &[String],
+    login: Option<&Login>,
     held: Option<Fetched>,
 ) -> Fallible<Fetched> {
-    fetch_within(DISK_LIMIT, dir, url, rev, path, local, pins, held).await
+    fetch_within(DISK_LIMIT, dir, url, rev, path, local, pins, login, held).await
 }
 
 /// What `dir` holds, in bytes (links are not followed).
@@ -455,7 +484,7 @@ fn disk_used(dir: &Path) -> u64 {
 
 /// [`fetch_git`] with a bound on the disk: git writes no file past `limit`, and a
 /// repository that holds more than that after the fetch is dropped.
-// (`held`, what was fetched under the same spec, is the eighth: the fetch that reads nothing again needs it.)
+// (`held` is what was fetched under the same spec: the fetch that reads nothing again needs it.)
 #[allow(clippy::too_many_arguments)]
 async fn fetch_within(
     limit: u64,
@@ -465,9 +494,15 @@ async fn fetch_within(
     path: Option<&str>,
     local: bool,
     pins: &[String],
+    login: Option<&Login>,
     held: Option<Fetched>,
 ) -> Fallible<Fetched> {
     url_allowed(url, local)?;
+    if login.is_some() && url.starts_with("ssh://") {
+        return Err(format!(
+            "{url}: spec.credentials are for https://: over ssh:// this node's own keys are used"
+        ));
+    }
     if !pins.is_empty() {
         // (An older git takes the setting that pins it for nothing, and says nothing.)
         // (Asked from a directory that is there: the clone's may not be yet.)
@@ -495,7 +530,7 @@ async fn fetch_within(
         url,
         rev,
     ];
-    let fetched = git(limit, dir, local, pins, &fetch).await;
+    let fetched = git_as(limit, dir, local, pins, login, &fetch).await;
     // (A file is held to `limit`, the repository as a whole is counted here. A fetch that
     // failed may leave half a pack: start again from nothing.)
     // ponytail: the whole is only counted once git is done, in its 120 s: many files each
@@ -571,12 +606,12 @@ async fn fetch_within(
 /// `outward`: of a Source that is not the cluster's own, so every connection made for it
 /// (the registry, where its tokens come from, where a redirect leads) goes only to an
 /// address that was just seen to be outside this node and its networks.
-pub async fn fetch_oci(reference: &str, path: Option<&str>, outward: bool) -> Fallible<Fetched> {
+pub async fn fetch_oci(reference: &str, path: Option<&str>, outward: bool, login: Option<&Login>) -> Fallible<Fetched> {
     let (url, name) = reference
         .rsplit_once('/')
         .ok_or(format!("{reference}: not oci://HOST/PATH/NAME[:TAG]"))?;
     let (name, tag) = name.split_once(':').unwrap_or((name, "latest"));
-    let (blob, _) = crate::registry::pull(url, name, tag, outward).await?;
+    let (blob, _) = crate::registry::pull_as(url, name, tag, outward, login).await?;
     let digest = ring::digest::digest(&ring::digest::SHA256, &blob);
     let revision: String = digest.as_ref()[..16].iter().map(|byte| format!("{byte:02x}")).collect();
     let files = kith_packages::artifact::files(&blob)?;
@@ -929,16 +964,43 @@ where
     }
 }
 
-/// Fetch what `source` (the Source `key`, of the spec `about`) points at. `held` is what was
-/// fetched under this same spec: a git revision it still names is not read again.
-async fn fetch_one(
-    state: PathBuf,
-    local: bool,
+/// In the repository in `dir`, is the commit `revision` (or the commit that tag is of) signed by
+/// one of the Source's `signers`, if it asks for that? (One that lists signers does, unless it says
+/// `verifySignedCommits: false`.)
+async fn verified(dir: &Path, local: bool, git_source: &GitSource, revision: &str) -> Fallible<()> {
+    if !git_source.verify_signed_commits.unwrap_or(git_source.signers.is_some()) {
+        return Ok(());
+    }
+    let commit = git(DISK_LIMIT, dir, local, &[], &["cat-file", "commit", revision]).await?;
+    let signers = git_source.signers.as_deref().unwrap_or_default();
+    crate::commits::signed(&commit, signers).map_err(|why| format!("{revision}: {why}"))
+}
+
+/// A Source to fetch: its key, its spec, what it is fetched for (that spec as [`run`] compares it),
+/// what its Secret says to ask with, and what was fetched for that same: a git revision it still
+/// names is not read again.
+struct Due {
     key: String,
     source: SourceSpec,
     about: Value,
+    login: Fallible<Option<Login>>,
     held: Option<Fetched>,
-) -> (String, Value, Fallible<Fetched>) {
+}
+
+/// Fetch what the Source of `due` points at.
+async fn fetch_one(state: PathBuf, local: bool, due: Due) -> (String, Value, Fallible<Fetched>) {
+    let Due {
+        key,
+        source,
+        about,
+        login,
+        held,
+    } = due;
+    let login = match login {
+        Ok(login) => login,
+        Err(why) => return (key, about, Err(why)),
+    };
+    let login = login.as_ref();
     let named = source.git.as_ref().map(|git| &git.url).or(source.oci.as_ref());
     let own = key.starts_with("Source/kith-system/") || (local && source.git.is_some());
     let allowed = match named.filter(|_| !own) {
@@ -950,18 +1012,23 @@ async fn fetch_one(
         (_, _, Err(refused)) => Err(refused),
         (Some(git), _, Ok(pins)) => {
             let dir = clone_of(&state, &key);
-            fetch_git(
+            let fetched = fetch_git(
                 &dir,
                 &git.url,
                 git.rev.as_deref(),
                 source.path.as_deref(),
                 local,
                 &pins,
+                login,
                 held,
             )
-            .await
+            .await;
+            match fetched {
+                Ok(fetched) => verified(&dir, local, git, &fetched.revision).await.map(|()| fetched),
+                Err(why) => Err(why),
+            }
         }
-        (None, Some(oci), _) => fetch_oci(oci, source.path.as_deref(), outward).await,
+        (None, Some(oci), _) => fetch_oci(oci, source.path.as_deref(), outward, login).await,
         (None, None, _) => Err("neither git nor oci".into()),
     };
     // (Read here, not while the store is held.)
@@ -969,6 +1036,15 @@ async fn fetch_one(
         fetched.resources.get_or_init(|| desired(&key, fetched));
     }
     (key, about, got)
+}
+
+/// What `source` is to be asked with: what the Secret its `credentials` name says.
+fn login_of(store: &Store, source: &Resource) -> Fallible<Option<Login>> {
+    let named = serde_json::from_value::<Option<RegistryCredentials>>(source.spec["credentials"].clone());
+    let named = named.map_err(|e| format!("spec.credentials: {e}"))?;
+    named
+        .map(|named| crate::registry::login(store, source, named))
+        .transpose()
 }
 
 /// Keep the Sources synced, as long as this node leads the store, until told to stop.
@@ -992,25 +1068,29 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
                 fetched.clear();
                 fetches.clear();
             }
-            let sources: Vec<(String, Value)> = {
+            // (With what the Secret each names says now: a password put right is asked with at once.)
+            let sources: Vec<(String, Value, Fallible<Option<Login>>)> = {
                 let state = shared.store.lock().expect("nothing panics holding the store");
                 let sources = state.store.list(Some("Source"));
-                sources.map(|source| (source.key(), source.spec.clone())).collect()
+                sources
+                    .map(|source| (source.key(), source.spec.clone(), login_of(&state.store, source)))
+                    .collect()
             };
-            let there: BTreeSet<&String> = sources.iter().map(|(key, _)| key).collect();
+            let there: BTreeSet<&String> = sources.iter().map(|(key, ..)| key).collect();
             for gone in fetched.keys().filter(|key| !there.contains(key)) {
                 let _ = tokio::fs::remove_dir_all(clone_of(&state, gone)).await;
             }
             fetched.retain(|key, _| there.contains(key));
             fetches.retain(|key, _| there.contains(key));
             let mut due = Vec::new();
-            for (key, spec) in &sources {
+            for (key, spec, login) in &sources {
                 let Ok(source) = serde_json::from_value::<SourceSpec>(spec.clone()) else {
                     continue;
                 };
                 // (`approve` is no reason to fetch again: it is about what was fetched.)
                 let mut about = spec.clone();
                 about.as_object_mut().map(|about| about.remove("approve"));
+                let about = json!({ "spec": about, "login": login });
                 let prev = fetched.get(key).map(|(was, at, failed)| (was, at.elapsed(), *failed));
                 if is_due(prev, &about, interval(&source)) {
                     // (What was fetched under this same spec, held for its revision: `fetch_one` reads
@@ -1019,11 +1099,17 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
                         Some((was, _, _)) if *was == about => fetches.remove(key).and_then(Result::ok),
                         _ => None,
                     };
-                    due.push((key.clone(), source, about, held));
+                    due.push(Due {
+                        key: key.clone(),
+                        source,
+                        about,
+                        login: login.clone(),
+                        held,
+                    });
                 }
             }
             // (A stop does not wait for the fetches: they are dropped, and git with them.)
-            let start = |(key, source, about, held)| fetch_one(state.clone(), local, key, source, about, held);
+            let start = |due| fetch_one(state.clone(), local, due);
             let Some(done) = fetch_all(due, FETCHES_AT_ONCE, start, &mut stopping).await else {
                 return;
             };
@@ -1042,7 +1128,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
                 fetched.clear();
                 fetches.clear();
             }
-            for (key, spec) in &sources {
+            for (key, spec, _) in &sources {
                 let Ok(source) = serde_json::from_value::<SourceSpec>(spec.clone()) else {
                     continue;
                 };
@@ -1283,7 +1369,7 @@ mod tests {
         let dir = crate::scratch::Scratch::new("kith-pinned");
         let url = format!("https://kith-pinned.invalid:{port}/x.git");
         let pins = [format!("kith-pinned.invalid:{port}:127.0.0.1")];
-        let fetch = fetch_git(&dir, &url, None, None, false, &pins, None);
+        let fetch = fetch_git(&dir, &url, None, None, false, &pins, None, None);
         let reached = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
                 accepted = listener.accept() => accepted.is_ok(),
@@ -2063,9 +2149,19 @@ mod tests {
         let commit = "git init -q . && git add . && git -c user.name=t -c user.email=t@t commit -qm x";
         sh(&origin, commit);
         let url = format!("file://{}", origin.display());
-        let first = fetch_within(DISK_LIMIT, &root.join("repo.git"), &url, None, None, true, &[], None)
-            .await
-            .unwrap();
+        let first = fetch_within(
+            DISK_LIMIT,
+            &root.join("repo.git"),
+            &url,
+            None,
+            None,
+            true,
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         // A held copy that says what the origin does not: it comes back, so nothing was read.
         let mut held = first;
         held.files.insert("held-only.yaml".into(), "kind: Node".into());
@@ -2077,6 +2173,7 @@ mod tests {
             None,
             true,
             &[],
+            None,
             Some(held),
         )
         .await
@@ -2099,6 +2196,7 @@ mod tests {
             None,
             true,
             &[],
+            None,
             Some(again),
         )
         .await
@@ -2129,11 +2227,33 @@ mod tests {
         sh(&origin, commit);
         let url = format!("file://{}", origin.display());
 
-        let big = fetch_within(256 << 10, &root.join("big.git"), &url, None, None, true, &[], None).await;
+        let big = fetch_within(
+            256 << 10,
+            &root.join("big.git"),
+            &url,
+            None,
+            None,
+            true,
+            &[],
+            None,
+            None,
+        )
+        .await;
         assert!(big.is_err(), "{big:?}");
         // (What was fetched is not kept.)
         assert!(!root.join("big.git").exists());
-        let fine = fetch_within(64 << 20, &root.join("fine.git"), &url, None, None, true, &[], None).await;
+        let fine = fetch_within(
+            64 << 20,
+            &root.join("fine.git"),
+            &url,
+            None,
+            None,
+            true,
+            &[],
+            None,
+            None,
+        )
+        .await;
         assert!(fine.unwrap().files.contains_key("a.yaml"));
 
         let held = root.join("held");
@@ -2159,10 +2279,221 @@ mod tests {
 
         // (A bare repository is some 20 KB of templates and a pack: many files, each far
         // under 16 KB.)
-        let refused = fetch_within(16 << 10, &root.join("total.git"), &url, None, None, true, &[], None).await;
+        let refused = fetch_within(
+            16 << 10,
+            &root.join("total.git"),
+            &url,
+            None,
+            None,
+            true,
+            &[],
+            None,
+            None,
+        )
+        .await;
         let said = refused.expect_err("the total is over the bound");
         assert!(said.contains("on disk"), "{said}");
         assert!(!root.join("total.git").exists());
+    }
+
+    /// A Source to fetch, of `spec`, as the store that holds it and its Secret says.
+    fn due(spec: Value) -> Due {
+        let text = "apiVersion: kith.dev/v1\nkind: Secret\nmetadata: { name: login }\n\
+                    spec: { data: { username: ann, password: s3cret } }\n";
+        let mut store = Store::default();
+        for resource in Resource::from_source(text).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        let source: Resource = serde_json::from_value(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Source", "spec": spec,
+            "metadata": { "name": "r", "annotations": { WRITER: "local socket" } },
+        }))
+        .unwrap();
+        Due {
+            key: source.key(),
+            login: login_of(&store, &source),
+            source: serde_json::from_value(source.spec).unwrap(),
+            about: Value::Null,
+            held: None,
+        }
+    }
+
+    /// Only a commit one of the Source's `signers` signed is applied, where it asks for that: it was
+    /// taken unsigned, and nothing said so (T-0055).
+    #[tokio::test]
+    async fn an_unsigned_commit_is_refused_where_signed_ones_are_asked_for() {
+        use crate::commits::tests::{COMMIT, FILE, SIGNER};
+        let root = crate::scratch::Scratch::new("kith-signed");
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::write(origin.join("a.yaml"), FILE).unwrap();
+        std::fs::write(root.join("commit"), COMMIT).unwrap();
+        let commit = "git init -q . && git add . && git write-tree > ../tree && \
+                      git update-ref HEAD $(git hash-object -t commit -w ../commit)";
+        sh(&origin, commit);
+        let git = |more: Value| {
+            let mut git = json!({ "url": format!("file://{}", origin.display()) });
+            git.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            due(json!({ "git": git }))
+        };
+        let fetch = |due| async { fetch_one(root.join("state"), true, due).await.2 };
+        let asked = json!({ "verifySignedCommits": true, "signers": [SIGNER] });
+        let signed = fetch(git(asked.clone())).await;
+        assert!(
+            signed.as_ref().is_ok_and(|got| got.files.contains_key("a.yaml")),
+            "{signed:?}"
+        );
+        let nobody = fetch(git(json!({ "verifySignedCommits": true }))).await.unwrap_err();
+        assert!(
+            nobody.contains("spec.git.signers") && nobody.contains("after every node is updated"),
+            "{nobody}"
+        );
+
+        // A commit on top of it that nobody signed; and one, tagged, is read as its commit is.
+        let more = "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x && \
+                    git -c user.name=t -c user.email=t@t tag -m t v1 HEAD~";
+        sh(&origin, more);
+        let unsigned = fetch(git(asked.clone())).await.unwrap_err();
+        assert!(unsigned.contains("the commit is not signed"), "{unsigned}");
+        assert!(fetch(git(json!({}))).await.is_ok(), "not asked for");
+        // (Signers alone ask for it; only a plain no does not.)
+        let listed = fetch(git(json!({ "signers": [SIGNER] }))).await;
+        assert!(listed.is_err_and(|why| why.contains("the commit is not signed")));
+        let no = json!({ "signers": [SIGNER], "verifySignedCommits": false });
+        assert!(fetch(git(no)).await.is_ok());
+        let mut tagged = asked;
+        tagged["rev"] = "v1".into();
+        let tagged = fetch(git(tagged)).await;
+        assert!(tagged.is_ok(), "{tagged:?}");
+    }
+
+    /// A private repository is read with the login of the Source's Secret and with no other, by the
+    /// node's git from a server that is one (git's own, behind a door that asks who it is).
+    #[tokio::test]
+    async fn a_private_repository_is_fetched_with_the_login() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, Method, StatusCode, Uri};
+        use axum::response::{IntoResponse, Response};
+        use tokio::io::AsyncWriteExt;
+        async fn serve(
+            State(root): State<PathBuf>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> Response {
+            let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let ann = crate::registry::basic(&("ann".into(), "s3cret".into())); // pragma: allowlist secret
+            if header("authorization") != ann {
+                let ask = [("www-authenticate", "Basic realm=\"git\"")];
+                return (StatusCode::UNAUTHORIZED, ask).into_response();
+            }
+            let mut backend = tokio::process::Command::new("git")
+                .arg("http-backend")
+                .env("GIT_PROJECT_ROOT", root)
+                .env("GIT_HTTP_EXPORT_ALL", "1")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("REQUEST_METHOD", method.as_str())
+                .env("PATH_INFO", uri.path())
+                .env("QUERY_STRING", uri.query().unwrap_or_default())
+                .env("CONTENT_TYPE", header("content-type"))
+                .env("CONTENT_LENGTH", body.len().to_string())
+                .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
+                .env("HTTP_GIT_PROTOCOL", header("git-protocol"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            backend.stdin.take().unwrap().write_all(&body).await.unwrap();
+            let said = backend.wait_with_output().await.unwrap().stdout;
+            let end = said.windows(4).position(|four| four == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&said[..end]).to_string();
+            let mut answer = Response::new(axum::body::Body::from(said[end + 4..].to_vec()));
+            for (name, value) in head.lines().filter_map(|line| line.split_once(": ")) {
+                match name {
+                    "Status" => *answer.status_mut() = value[..3].parse().unwrap(),
+                    _ => drop(answer.headers_mut().insert(
+                        axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        value.parse().unwrap(),
+                    )),
+                }
+            }
+            answer
+        }
+        let root = crate::scratch::Scratch::new("kith-private-git");
+        let origin = root.join("team/repo.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::write(origin.join("a.yaml"), "kind: Node\nmetadata: {name: a}\nspec: {}\n").unwrap();
+        sh(
+            &origin,
+            "git init -q . && git add . && git -c user.name=t -c user.email=t@t commit -qm x",
+        );
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let router = axum::Router::new().fallback(serve).with_state(root.to_path_buf());
+        tokio::spawn(async move { axum::serve(tcp, router).await });
+
+        let git = json!({ "url": format!("http://127.0.0.1:{port}/team/repo.git") });
+        let named = json!({ "namespace": "default", "secret": "login" });
+        let state = root.join("state");
+        let mut wrong = due(json!({ "git": git, "credentials": named }));
+        wrong.login = Ok(Some(("ann".into(), "other".into()))); // pragma: allowlist secret
+        for refused in [due(json!({ "git": git })), wrong] {
+            let got = fetch_one(state.clone(), true, refused).await.2;
+            assert!(got.is_err(), "{got:?}");
+        }
+        let got = fetch_one(state, true, due(json!({ "git": git, "credentials": named })))
+            .await
+            .2;
+        assert!(
+            got.as_ref().is_ok_and(|got| got.files.contains_key("a.yaml")),
+            "{got:?}"
+        );
+    }
+
+    /// A private repository is asked with what the Source's Secret says, and only there: where the
+    /// server points on to is not followed, and gets nothing (T-0055).
+    #[tokio::test]
+    async fn a_private_repository_is_asked_with_the_sources_secret() {
+        use axum::http::{HeaderMap, StatusCode, Uri};
+        async fn server(to: Option<String>) -> (u16, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = asked.clone();
+            let answer = move |uri: Uri, headers: HeaderMap| {
+                let login = headers.get("authorization").and_then(|value| value.to_str().ok());
+                let login = login.unwrap_or_default().to_string();
+                log.lock().unwrap().push((uri.path().to_string(), login));
+                let to = to.clone().map(|to| [("location", format!("{to}{}", uri.path()))]);
+                async move { to.map_or(Err(StatusCode::NOT_FOUND), |to| Ok((StatusCode::FOUND, to))) }
+            };
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(tcp, axum::Router::new().fallback(answer)).await });
+            (port, asked)
+        }
+        let (elsewhere, reached) = server(None).await;
+        let (port, asked) = server(Some(format!("http://127.0.0.1:{elsewhere}"))).await;
+        let root = crate::scratch::Scratch::new("kith-private");
+        let url = format!("http://127.0.0.1:{port}/team/repo.git");
+        let named = json!({ "namespace": "default", "secret": "login" });
+        let spec = json!({ "git": { "url": url }, "credentials": named });
+        let (_, _, got) = fetch_one(root.join("state"), true, due(spec)).await;
+        assert!(got.is_err());
+        let ann = crate::registry::basic(&("ann".into(), "s3cret".into())); // pragma: allowlist secret
+        assert_eq!(*asked.lock().unwrap(), [("/team/repo.git/info/refs".to_string(), ann)]);
+        assert!(reached.lock().unwrap().is_empty(), "the login's request was sent on");
+
+        // Over ssh the node's own keys are what is used: a login says it is not.
+        let spec = json!({ "git": { "url": "ssh://git@git.example/r" }, "credentials": named });
+        let refused = fetch_one(root.join("state"), true, due(spec)).await.2.unwrap_err();
+        assert!(refused.contains("spec.credentials are for https://"), "{refused}");
+        // And a Secret that is not there is what the Source's status says.
+        let gone = json!({ "namespace": "default", "secret": "gone" });
+        let spec = json!({ "git": { "url": url }, "credentials": gone });
+        let refused = fetch_one(root.join("state"), true, due(spec)).await.2.unwrap_err();
+        assert!(refused.contains("is not there"), "{refused}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
     /// What git says past `OUTPUT_LIMIT` is read and thrown away: left in the pipe it

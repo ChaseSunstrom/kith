@@ -575,7 +575,6 @@ fn lookup_by_hand_finds_nothing_and_does_not_stop_a_render() {
 }
 
 #[test]
-#[cfg(feature = "live")]
 fn lookup_finds_a_live_resource_and_is_empty_when_absent() {
     let mut files = BTreeMap::new();
     files.insert("package.yaml".to_string(), "name: peek\nversion: 0.1.0\n".to_string());
@@ -682,4 +681,31 @@ fn package_read_stops_after_one_probe_byte() {
     assert_eq!(read_package_file("é".as_bytes(), &mut left).unwrap(), "é");
     assert_eq!(left, 0);
     assert!(read_package_file(&[0xff][..], &mut 1).is_err());
+}
+
+/// A file whose text a cluster keeps as a blob is never rendered as the name of it: this kith says
+/// where the text is, and one from before it stops at the statement, whatever the file is for.
+#[test]
+fn a_file_kept_as_a_blob_is_refused_and_an_older_kith_stops_at_it() {
+    let name = "0a".repeat(31);
+    let standing = artifact::kept_as(&name);
+    assert_eq!(artifact::kept(&standing), Some(name.as_str()));
+    assert_eq!(artifact::kept(&format!("{standing}\n")), None);
+    for path in ["templates/_big.json", "values.yaml", "NOTES"] {
+        let meta = ("package.yaml".to_string(), "name: web\nversion: 1.0.0\n".to_string());
+        let files = std::collections::BTreeMap::from([meta, (path.to_string(), standing.clone())]);
+        let refused = Package::from_files(files).err().unwrap();
+        assert!(
+            refused.contains(path) && refused.contains("its text is not here"),
+            "{refused}"
+        );
+    }
+    // (What an older one does with it: as a template, or one that is included; and as values.)
+    let mut environment = minijinja::Environment::new();
+    let stopped = environment.add_template("_big.json", &standing).unwrap_err();
+    assert!(
+        format!("{stopped:#}").contains("only_a_newer_kith_reads"),
+        "{stopped:#}"
+    );
+    assert!(kith_yaml::parse(&standing).is_err());
 }

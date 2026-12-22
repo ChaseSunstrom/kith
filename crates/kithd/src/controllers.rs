@@ -40,8 +40,13 @@ fn module(definition: &Resource, role: &str) -> Option<Result<Vec<u8>, String>> 
 enum Check {
     /// Is this a module at all? (Of a `KindDefinition` being applied.)
     Module(String, Vec<u8>),
-    /// May `resources[at]` be written?
-    Admit { at: usize, wasm: Vec<u8>, input: Value },
+    /// May `resources[at]` be written over what is there, at revision `over` (0: nothing is)?
+    Admit {
+        at: usize,
+        wasm: Vec<u8>,
+        input: Value,
+        over: u64,
+    },
 }
 
 fn checks(store: &Store, resources: &mut [Resource]) -> Result<Vec<Check>, String> {
@@ -72,8 +77,10 @@ fn checks(store: &Store, resources: &mut [Resource]) -> Result<Vec<Check>, Strin
         if namespaced && resource.metadata.namespace.is_none() {
             resource.metadata.namespace = Some(kith_api::DEFAULT_NAMESPACE.into());
         }
-        let input = json!({ "resource": resource, "old": store.get(&resource.key()) });
-        checks.push(Check::Admit { at, wasm, input });
+        let old = store.get(&resource.key());
+        let over = old.and_then(|old| old.metadata.revision).unwrap_or(0);
+        let input = json!({ "resource": resource, "old": old });
+        checks.push(Check::Admit { at, wasm, input, over });
     }
     Ok(checks)
 }
@@ -111,7 +118,14 @@ fn changed(resource: &Resource, answer: Value) -> Result<Resource, String> {
 
 impl Shared {
     /// `resources` as their kinds' admission modules let them be written, or the refusal.
-    pub async fn admitted(&self, mut resources: Vec<Resource>) -> Result<Vec<Resource>, Error> {
+    pub async fn admitted(&self, resources: Vec<Resource>) -> Result<Vec<Resource>, Error> {
+        self.judged(resources, false).await
+    }
+
+    /// [`Shared::admitted`]. With `held`, each resource a module was asked about names the revision
+    /// it was judged against (unless its writer named one): the store then refuses the write as a
+    /// conflict if another came first, for then the module was asked about something else.
+    pub(crate) async fn judged(&self, mut resources: Vec<Resource>, held: bool) -> Result<Vec<Resource>, Error> {
         let checks = {
             let state = self.store.lock().expect("a handler panicked holding the store");
             checks(&state.store, &mut resources).map_err(Error::Invalid)?
@@ -121,18 +135,23 @@ impl Shared {
             return Ok(resources);
         }
         let asked = self.wasm.run(move |modules| {
+            let mut judged = std::collections::BTreeSet::new();
             for check in checks {
                 match check {
                     Check::Module(of, wasm) => {
                         modules.module(&wasm).map_err(|e| format!("{of}.wasm: {e}"))?;
                     }
-                    Check::Admit { at, wasm, input } => {
+                    Check::Admit { at, wasm, input, over } => {
                         let resource = &resources[at];
                         let refused =
                             |e: String| format!("{}: refused by {}'s admission: {e}", resource.key(), resource.kind);
                         match modules.call(&wasm, "kith_admit", &input).map_err(refused)? {
                             Value::Null => {}
                             answer => resources[at] = changed(resource, answer).map_err(refused)?,
+                        }
+                        // (One that is there twice is written over its first: that one alone is held.)
+                        if held && judged.insert(resources[at].key()) {
+                            resources[at].metadata.revision.get_or_insert(over);
                         }
                     }
                 }
@@ -143,20 +162,25 @@ impl Shared {
     }
 
     /// May revision `to` of `key` come back? Its kind's admission is asked as for an apply;
-    /// what it would change is not changed (a rollback restores what was), what it refuses is.
-    pub async fn restorable(&self, key: &str, to: u64) -> Result<(), Error> {
+    /// what it would change is not changed (a rollback restores what was), what it refuses is. With
+    /// `held`, and a module that was asked: that revision, naming the one it was judged over, to be
+    /// applied in the rollback's place ([`Shared::judged`]).
+    pub async fn restorable(&self, key: &str, to: u64, held: bool) -> Result<Option<Resource>, Error> {
         let was = {
             let state = self.store.lock().expect("a handler panicked holding the store");
             let history = state.store.history(key).unwrap_or_default();
             let was = history.iter().find(|was| was.resource.metadata.revision == Some(to));
             was.map(|was| was.resource.clone())
         };
-        match was {
-            // (A KindDefinition's own modules ran when they were set: it comes back as it was.)
-            Some(was) if was.kind != "KindDefinition" => self.admitted(vec![was]).await.map(drop),
-            // (No such revision: the store says so.)
-            _ => Ok(()),
-        }
+        // (A KindDefinition's own modules ran when they were set: it comes back as it was. No such
+        // revision: the store says so.)
+        let Some(mut was) = was.filter(|was| was.kind != "KindDefinition") else {
+            return Ok(None);
+        };
+        (was.metadata.revision, was.status) = (None, None);
+        let judged = self.judged(vec![was.clone()], held).await?;
+        was.metadata.revision = judged.first().and_then(|judged| judged.metadata.revision);
+        Ok(was.metadata.revision.is_some().then_some(was))
     }
 }
 
@@ -327,12 +351,22 @@ fn plan(store: &Store, key: &str, answered: Result<Value, String>) -> Option<(St
         status: None,
     };
     let done = answered.and_then(|answer| {
-        let resources = desired(store, owner, &answer)?;
-        let done = releases::reconcile(store, key, &releases::recorded(owner), &resources, true)?;
-        // The controller acts as whoever applied its KindDefinition, asked on every run.
         let definition = store
             .definition(&owner.kind)
             .ok_or_else(|| format!("no KindDefinition makes a {}", owner.kind))?;
+        // (Its status as its kind says it is, or none of the answer is taken: whoever reads the one
+        // reads it with the other.)
+        if let Some(schema) = definition.spec.get("statusSchema") {
+            let (none, mut wrong) = (json!({}), Vec::new());
+            let status = answer.get("status").filter(|status| !status.is_null());
+            kith_api::schema::check(schema, status.unwrap_or(&none), "status", &mut wrong);
+            if !wrong.is_empty() {
+                return Err(format!("what it answered: {}", wrong.join("; ")));
+            }
+        }
+        let resources = desired(store, owner, &answer)?;
+        let done = releases::reconcile(store, key, &releases::recorded(owner), &resources, true)?;
+        // The controller acts as whoever applied its KindDefinition, asked on every run.
         releases::writer_may(store, definition, &resources, &done.delete)?;
         Ok((answer, done))
     });
@@ -548,6 +582,83 @@ mod tests {
         store
     }
 
+    /// A write is judged by its kind's admission module against what it goes over: where another came
+    /// in between, it is not taken as judged, but judged again and written (T-0066).
+    #[tokio::test]
+    async fn an_admission_judged_against_what_has_changed_is_asked_again() {
+        let dir = crate::scratch::Scratch::new("kithd-judged");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        // (It lets everything be: `{"ok":null}`, eleven bytes at the start of its memory.)
+        let module = wat::parse_str(
+            r#"(module (memory (export "memory") 1) (data (i32.const 0) "{\"ok\":null}")
+                (func (export "kith_alloc") (param i32) (result i32) (i32.const 1024))
+                (func (export "kith_admit") (param i32 i32) (result i64) (i64.const 11)))"#,
+        );
+        let wasm = base64::engine::general_purpose::STANDARD.encode(module.unwrap());
+        let read = |text: &str| -> Vec<Resource> {
+            let read = Resource::from_source(text).unwrap();
+            read.into_iter().map(Result::unwrap).collect()
+        };
+        let kind = KIND.replace(
+            "schema: { type: object }",
+            &format!("schema: {{ type: object }}, admission: {{ wasm: '{wasm}' }}"),
+        );
+        let write = |resources| {
+            let at = kith_api::store::now();
+            shared.submit(kith_store::Command::Apply { resources, at })
+        };
+        write(read(&kind)).await.unwrap();
+        let one = |map: &str| {
+            let mut one = read(KIND).pop().unwrap();
+            one.spec["map"] = map.into();
+            one
+        };
+        let revision = || {
+            let state = shared.store.lock().unwrap();
+            state.store.get("GameServer/play/one").unwrap().metadata.revision
+        };
+
+        // Judged over revision 1; revision 2 comes in before it is written.
+        let judged = shared.judged(vec![one("late")], true).await.unwrap();
+        assert_eq!((judged[0].metadata.revision, revision()), (Some(1), Some(1)));
+        write(vec![one("first")]).await.unwrap();
+        assert!(matches!(write(judged).await, Err(Error::Conflict(_))));
+        assert_eq!(revision(), Some(2));
+        // A thing that was not there is held to that, and one there twice only once.
+        let mut new = one("dust");
+        new.metadata.name = "two".into();
+        let judged = shared.judged(vec![new.clone(), new], true).await.unwrap();
+        let held: Vec<_> = judged.iter().map(|resource| resource.metadata.revision).collect();
+        assert_eq!(held, [Some(0), None]);
+
+        // Going back is judged so too: over what is there now, as it was and with nothing changed.
+        let back = shared
+            .restorable("GameServer/play/one", 1, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((back.metadata.revision, &back.spec["map"]), (Some(2), &json!("dust")));
+        write(vec![one("between")]).await.unwrap();
+        assert!(matches!(write(vec![back]).await, Err(Error::Conflict(_))));
+        let rollback = kith_store::Command::Rollback {
+            key: "GameServer/play/one".into(),
+            to: 1,
+            at: kith_api::store::now(),
+        };
+        let kith_store::Done::Changes(changes) = shared.submit(rollback).await.unwrap() else {
+            panic!("a rollback is answered with its change");
+        };
+        assert_eq!((changes.len(), &changes[0].after.spec["map"]), (1, &json!("dust")));
+        assert_eq!(revision(), Some(4));
+
+        // Through the one door every write takes, many at once: each is written, none is a conflict.
+        let writes = (0..8).map(|n| write(vec![one(&format!("map-{n}"))]));
+        for done in futures_util::future::join_all(writes).await {
+            done.unwrap();
+        }
+        assert_eq!(revision(), Some(12));
+    }
+
     // (As the API writes it for the local socket.)
     const KIND: &str = "apiVersion: kith.dev/v1\nkind: KindDefinition\n\
         metadata: { name: gameserver, annotations: { 'kith.dev/written-by': 'local socket' } }\n\
@@ -620,6 +731,38 @@ mod tests {
         assert!(jobs.iter().all(|job| job.wasm.len() == size));
         let unique: std::collections::BTreeSet<_> = jobs.iter().map(|job| job.wasm.as_ptr()).collect();
         assert_eq!(unique.len() * size, size, "bytes in distinct module buffers");
+    }
+
+    /// A controller's status is held to its kind's `statusSchema`, and so is what it answers with it.
+    #[test]
+    fn a_controllers_status_fits_its_kinds_schema() {
+        let schema = "statusSchema: { type: object, required: [players], additionalProperties: false, \
+                      properties: { players: { type: integer, minimum: 0 } } }";
+        let source = KIND.replace(
+            "schema: { type: object }",
+            &format!("schema: {{ type: object }}, {schema}"),
+        );
+        let store = store(&source);
+        let key = "GameServer/play/one";
+        let answer = |status: Value| {
+            let mut answer = answers("ConfigMap", "made");
+            answer["status"] = status;
+            step(&store, key, Ok(answer)).unwrap()
+        };
+        let taken = answer(json!({ "players": 3 }));
+        assert_eq!((taken.apply.len(), &taken.status.unwrap()["players"]), (1, &json!(3)));
+        for (status, why) in [
+            (json!({ "players": -1 }), "status.players"),
+            (json!({ "players": 1, "map": "ice" }), "map"),
+            (Value::Null, "players"),
+        ] {
+            let refused = answer(status);
+            let said = refused.status.unwrap();
+            assert!(refused.apply.is_empty() && said.get("players").is_none(), "{said:?}");
+            assert_eq!(said["controller"]["state"], "error");
+            let message = said["controller"]["message"].as_str().unwrap();
+            assert!(message.contains(why), "{message}");
+        }
     }
 
     #[test]

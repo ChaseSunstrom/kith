@@ -2006,6 +2006,54 @@ mod tests {
         .unwrap();
     }
 
+    /// A machine's port is its node's, published or not: another namespace's is refused as a pod's is, and one
+    /// that a NodeWorkload has on every node is refused to all beside it. Within a namespace the rest is the
+    /// scheduler's to keep apart; a template that has one twice runs nowhere.
+    #[test]
+    fn a_machines_port_is_refused_where_it_is_certain_to_be_had() {
+        let of = |kind: &str, namespace: &str, name: &str, spec: serde_json::Value| -> kith_api::Resource {
+            let head = serde_json::json!({ "name": name, "namespace": namespace });
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "kith.dev/v1", "kind": kind, "metadata": head, "spec": spec,
+            }))
+            .unwrap()
+        };
+        let vm = |name: &str| {
+            serde_json::json!({ "name": name, "memory": "1Gi", "disks": [{ "path": "/d.img" }],
+                                "ports": [{ "port": 8080, "guest": 80 }] })
+        };
+        let machine = |kind: &str, namespace: &str, name: &str| {
+            of(kind, namespace, name, serde_json::json!({ "template": { "vms": [vm("m")] } }))
+        };
+        let container = serde_json::json!({ "name": "c", "image": "x", "ports": [{ "port": 8080, "publish": true }] });
+        let pod = |namespace: &str| {
+            let template = serde_json::json!({ "pod": true, "containers": [container] });
+            of("Workload", namespace, "pod", serde_json::json!({ "template": template }))
+        };
+        let mut store = kith_api::store::Store::default();
+        store.apply(machine("Workload", "media", "vm")).unwrap();
+        for theirs in [
+            pod("other"),
+            machine("Job", "other", "vm"),
+            machine("NodeWorkload", "other", "vm"),
+        ] {
+            let refused = unshared(&store, &[theirs]).unwrap_err();
+            assert!(refused.ends_with("TCP port 8080 is not available"), "{refused}");
+        }
+        unshared(&store, &[pod("media"), machine("Workload", "media", "second")]).unwrap();
+        let refused = unshared(&store, &[machine("NodeWorkload", "media", "each")]).unwrap_err();
+        assert!(
+            refused.ends_with("TCP port 8080 is Workload/media/vm's on every node"),
+            "{refused}"
+        );
+        let mut some = machine("NodeWorkload", "media", "each");
+        some.spec["selector"] = serde_json::json!({ "disk": "ssd" });
+        unshared(&store, &[some]).unwrap();
+        let both = serde_json::json!({ "template": { "vms": [vm("a"), vm("b")] } });
+        let twice = store.apply(of("Workload", "media", "two", both)).unwrap_err().to_string();
+        assert!(twice.contains("TCP port 8080 of the node is there twice"), "{twice}");
+    }
+
     /// A node's room of its own for its tests' relays, of `room` connections or senders.
     fn node(room: usize) -> &'static tokio::sync::Semaphore {
         Box::leak(Box::new(tokio::sync::Semaphore::new(room)))

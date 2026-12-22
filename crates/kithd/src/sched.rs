@@ -353,7 +353,9 @@ pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&
                 sealed.insert(resource.key());
             }
         }
-        let ports = template.as_ref().map_or(Vec::new(), |(template, _)| template.node_ports());
+        let ports = template
+            .as_ref()
+            .map_or(Vec::new(), |(template, _)| template.node_ports());
         let needs = template.map(|(template, _)| crate::policy::needs(&template, false, false));
         let needs = needs.unwrap_or_default();
         if !needs.is_empty() {
@@ -444,7 +446,9 @@ pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&
     // "missing required labels" is not all there is to go on.)
     for (id, why) in &mut made.unschedulable {
         // (A port that is had: which, and whose. A namespace learns nothing of another's by it.)
-        let asks = replicas.iter().find(|r| r.id == *id && why.contains(kith_sched::PORT_TAKEN));
+        let asks = replicas
+            .iter()
+            .find(|r| r.id == *id && why.contains(kith_sched::PORT_TAKEN));
         let had = asks.and_then(|asks| {
             replicas.iter().filter(|r| r.id != *id).find_map(|other| {
                 let port = NodePort::clash(&asks.ports, &other.ports)?;
@@ -453,7 +457,10 @@ pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&
                     true => other.id.as_str(),
                     false => "another namespace",
                 };
-                Some(format!("; {port} of node {} is had by {whose}", made.bind.get(&other.id)?))
+                Some(format!(
+                    "; {port} of node {} is had by {whose}",
+                    made.bind.get(&other.id)?
+                ))
             })
         });
         why.push_str(&had.unwrap_or_default());
@@ -538,7 +545,7 @@ pub(crate) fn plan(store: &Store, seen: Seen, grace: Duration) -> (Writes, Statu
             if resource.kind == "Workload" {
                 want.push(("replicas", Value::from(resource.spec["replicas"].as_u64().unwrap_or(1))));
                 want.push((crate::vm_migrate::RECORDS, open));
-                if store.moves() {
+                if store.fields() {
                     want.push(("off", crate::controller::off(resource, replicas)));
                 }
             }
@@ -787,8 +794,7 @@ pub(crate) fn drain_waits(store: &Store, seen: Seen, grace: Duration, node: &str
             .filter(|unit| unit["replica"].as_u64() == Some(*replica) && unit["node"] != node)
             .collect();
         // (A machine its guest switched off is as it is to be.)
-        let off = |unit: &Value| unit["state"] == "exited" && unit["message"] == crate::controller::OFF;
-        elsewhere.is_empty() || elsewhere.iter().any(|unit| unit["ready"] != true && !off(unit))
+        elsewhere.is_empty() || elsewhere.iter().any(|unit| unit["ready"] != true && !crate::controller::is_off(unit))
     });
     held.into_iter()
         .map(|(key, replica)| format!("{key}#{replica}"))
@@ -2366,7 +2372,11 @@ spec:
         let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
         assert_eq!(status["nodes"], json!({ "0": "b", "1": "a" }), "{status}");
         let record = &status["migrations"]["0"];
-        assert_eq!((&record["phase"], &record["from"]), (&json!("starting"), &json!("a")), "{status}");
+        assert_eq!(
+            (&record["phase"], &record["from"]),
+            (&json!("starting"), &json!("a")),
+            "{status}"
+        );
     }
 
     /// CLUSTER with the VM Workload `web` (two replicas) in place of the exec one, and node a's spec `a`.
@@ -2445,7 +2455,7 @@ spec:
         let status = round(&mut store.clone());
         assert_eq!(status["nodes"], json!({ "0": "b", "1": "b" }), "{status}");
         assert!(status["migrations"].is_null(), "{status}");
-        store.mark_moves();
+        store.mark_fields();
         let status = round(&mut store);
         assert_eq!(status["nodes"], on_a["nodes"], "each stays till its switch: {status}");
         for replica in ["0", "1"] {
@@ -2473,7 +2483,7 @@ spec:
         assert_eq!(status["migrations"]["0"]["phase"], "starting", "{status}");
         // A VM with a writable disk of its node does not move so: stopped and started again, at once.
         let mut store = vm_web(&drained);
-        store.mark_moves();
+        store.mark_fields();
         let mut written = store.get(web).unwrap().clone();
         written.spec["template"]["vms"][0]["disks"][0]["readOnly"] = false.into();
         store.apply(written).unwrap();
@@ -2483,7 +2493,7 @@ spec:
         assert!(status["migrations"].is_null(), "{status}");
         // And a node that is only cordoned keeps what it runs, as ever.
         let mut store = vm_web("{ unschedulable: true }");
-        store.mark_moves();
+        store.mark_fields();
         store.set_status(web, Some(on_a.clone())).unwrap();
         let status = round(&mut store);
         assert_eq!(status["nodes"], on_a["nodes"], "{status}");
@@ -2497,7 +2507,7 @@ spec:
             "{{ taints: [{{ key: {}, effect: noExecute }}] }}",
             kith_sched::DRAIN
         ));
-        store.mark_moves();
+        store.mark_fields();
         let now = crate::vm_migrate::now_secs();
         migrating(&mut store, "0", json!({ "to": "b", "phase": "streaming", "at": now }));
         let status = round(&mut store);
@@ -2546,7 +2556,10 @@ spec:
         assert_eq!(status["nodes"], json!({ "0": "a", "1": "b" }), "{status}");
         let why = status["unschedulable"]["2"].as_str().unwrap();
         assert!(why.contains("2 with a port it needs taken"), "{why}");
-        assert!(why.contains("TCP port 8022 of node a is had by Workload/default/web#0"), "{why}");
+        assert!(
+            why.contains("TCP port 8022 of node a is had by Workload/default/web#0"),
+            "{why}"
+        );
         // A drain does not bring both to one node: the first stays till there is a node for it.
         let mut a = store.get("Node/a").unwrap().clone();
         drain_on(&mut a.spec);
@@ -2571,7 +2584,10 @@ spec:
         // (The machine is placed first, by its name; of the pods, both go where it is not.)
         let machine = &other["nodes"]["0"];
         assert!(machine.is_string(), "{other}");
-        assert!(web["nodes"].as_object().unwrap().values().all(|node| node != machine), "{web}");
+        assert!(
+            web["nodes"].as_object().unwrap().values().all(|node| node != machine),
+            "{web}"
+        );
     }
 
     /// What its guest switched off stays off: over the loss of its node and a drain, and with no move asked
@@ -2580,7 +2596,7 @@ spec:
     fn a_machine_that_is_off_is_kept_as_off_wherever_its_replica_goes() {
         let web = "Workload/default/web";
         let mut store = vm_web("{}");
-        store.mark_moves();
+        store.mark_fields();
         let revision = store.get(web).unwrap().metadata.revision;
         let unit = |state: &str, message: Value| {
             json!({ "name": "machine", "replica": 0, "node": "a", "state": state, "revision": revision,
@@ -2598,7 +2614,11 @@ spec:
         };
         kith_store::run(&mut store, report).unwrap();
         let said = round_of(&mut store, &["b"]);
-        assert_eq!((&said["nodes"]["0"], &said["containers"]), (&json!("b"), &json!([])), "{said}");
+        assert_eq!(
+            (&said["nodes"]["0"], &said["containers"]),
+            (&json!("b"), &json!([])),
+            "{said}"
+        );
         assert_eq!(said["off"], json!({ "0/machine": revision }), "{said}");
         assert_eq!(crate::controller::off_as(&said, 0, "machine").as_u64(), revision);
         // Drained, no move is asked for it: there is no machine to move.
@@ -2606,7 +2626,7 @@ spec:
             "{{ taints: [{{ key: {}, effect: noExecute }}] }}",
             kith_sched::DRAIN
         ));
-        drained.mark_moves();
+        drained.mark_fields();
         drained.set_status(web, Some(status)).unwrap();
         let said = round(&mut drained);
         assert_eq!(said["nodes"], json!({ "0": "b", "1": "a" }), "{said}");
@@ -2626,7 +2646,10 @@ spec:
         store.set_status(web, Some(runs)).unwrap();
         assert_eq!(round(&mut store)["off"], json!({}));
         store
-            .set_status(web, Some(json!({ "nodes": { "0": "b" }, "off": { "0/machine": revision } })))
+            .set_status(
+                web,
+                Some(json!({ "nodes": { "0": "b" }, "off": { "0/machine": revision } })),
+            )
             .unwrap();
         let mut anew = store.get(web).unwrap().clone();
         anew.spec["template"]["vms"][0]["memory"] = "2Gi".into();
@@ -2642,7 +2665,7 @@ spec:
             "{{ taints: [{{ key: {}, effect: noExecute }}] }}",
             kith_sched::DRAIN
         ));
-        store.mark_moves();
+        store.mark_fields();
         let on_a = json!({ "nodes": { "0": "a", "1": "a" } });
         store.set_status("Workload/default/web", Some(on_a)).unwrap();
         // b has the room of one machine alone.

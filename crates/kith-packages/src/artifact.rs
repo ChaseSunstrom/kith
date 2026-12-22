@@ -44,6 +44,24 @@ fn signed(name: &str, version: &str, blob: &[u8]) -> Vec<u8> {
     format!("kith package v1\n{name}\n{version}\n{}\n", hex(digest.as_ref())).into_bytes()
 }
 
+// What a Package holds for a file that its cluster keeps as a blob: a statement no kith before this
+// one knows, so that one of those stops at it with these words, in a template and in any file one
+// includes, and renders no name as if it were the text.
+const KEPT: (&str, &str) = (
+    "{% this_text_is_kept_as_a_blob_that_only_a_newer_kith_reads \"",
+    "\" %}",
+);
+
+/// What stands for a file's text that is kept as the blob `name`.
+pub fn kept_as(name: &str) -> String {
+    format!("{}{name}{}", KEPT.0, KEPT.1)
+}
+
+/// The blob a file is kept as, where its text is [`kept_as`] one.
+pub fn kept(text: &str) -> Option<&str> {
+    text.strip_prefix(KEPT.0)?.strip_suffix(KEPT.1)
+}
+
 /// Are `files` few and small enough, and every path one inside a directory? (Paths come
 /// from registries too, and are written to disk by `package pull`.)
 pub fn plain(files: &BTreeMap<String, String>) -> Fallible<()> {
@@ -54,8 +72,14 @@ pub fn plain(files: &BTreeMap<String, String>) -> Fallible<()> {
         let part = |part: &str| !matches!(part, "" | "." | "..") && !part.contains(['\\', '\0']);
         path.split('/').all(part)
     };
-    match files.keys().find(|path| !plain(path)) {
-        Some(path) => Err(format!("{path:?}: not a path inside a package")),
+    if let Some(path) = files.keys().find(|path| !plain(path)) {
+        return Err(format!("{path:?}: not a path inside a package"));
+    }
+    match files.iter().find_map(|(path, text)| Some((path, kept(text)?))) {
+        Some((path, name)) => Err(format!(
+            "{path}: its text is not here, only the name of the blob its cluster keeps it as ({name}): take the \
+             package from where it was pushed from"
+        )),
         None => Ok(()),
     }
 }

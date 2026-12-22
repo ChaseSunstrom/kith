@@ -395,11 +395,11 @@ in that state, which is not open when the stick is read. Use the cluster's updat
 ### What an update keeps: the format of the store
 
 ```sh
-cargo test -p kith-store format        # this build reads a state written in formats 1 to 9
+cargo test -p kith-store format        # this build reads a state written in formats 1 to 11
 ```
 
 A node's copy of the cluster's resources is two files in its state, `raft/log.redb` and
-`raft/snapshot.json`, each saying its format, 1 through 9 (a file from before the number is 1).
+`raft/snapshot.json`, each saying its format, 1 through 11 (a file from before the number is 1).
 Format 2 keeps when each resource was first made, apart from its history (which is trimmed): it
 says which of two Services naming one host was there first. A state stays in format 1 until the
 cluster's leader marks the store with one entry in the log, once every other node that keeps the
@@ -410,7 +410,8 @@ files. So:
 
 1. Before updating, back the store up on **every voter**, one at a time.
    Record the voter names and the current store format. Stop kithd on one voter, copy its entire
-   `raft/` directory and label the copy with that node's name. Restart kithd and
+   `raft/` directory, and `blobs/` beside it (the big files of Packages are there from format 11
+   on), and label the copy with that node's name. Restart kithd and
    wait for that voter to catch up before stopping the next. Keep the copies
    together as one backup. Finish this step before starting the first update.
 2. Update one node at a time. Until the last is updated, any can be put back on its old kithd.
@@ -460,12 +461,16 @@ With required signing,
 a dry run can still show the plan before the upgrade. After the mark, use
 a build that reads format 10 or restore the backup from before the upgrade.
 
-**Format 11** starts at `MarkMoves`. From then on a node says which virtual
-machines it can run (`status.vms` of its Node) and how far a machine's move is
-(`status.migrations` of a Workload), and the leader keeps which ones switched
-themselves off (`status.off`). Until every member reads it, a drain stops
-and starts VMs as before. After the mark, use a build that reads format 11 or
-restore the backup from before the upgrade.
+**Format 11** starts at `MarkFields`. From the mark on, a pushed Package's
+[big files are blobs](packages.md) beside the store and not text in it, a node
+says how far a virtual machine's move is (`status.migrations` of a Workload) and the
+leader which machines switched themselves off (`status.off`), and
+these fields are taken: `ports` of a `vms` unit, a Source's `credentials` and `git.signers`, and a
+KindDefinition's `statusSchema` and `versions`. Until then a drain stops and starts
+VMs, and the fields are refused,
+whichever node is asked, for a node that is not updated does not know them.
+After the mark, use a build that reads format 11 or restore the backup from
+before the upgrade.
 
 **Restoring a whole cluster** discards changes made since the backup. Never start
 one old copy beside a live majority. To repair a single member of a healthy
@@ -475,11 +480,15 @@ cluster, let it catch up from that cluster.
    time of the backup. Check the voter names and the format the backup requires.
    A Volume backup does not include the Raft log or snapshot.
 2. Stop kithd on every node and keep it stopped. On each control node set aside
-   its entire current `raft/` directory. Preserve each machine's own identity.
+   its entire current `raft/` directory. Leave `blobs/` where it is. Preserve each
+   machine's own identity.
 3. Restore a majority of the original voters, each from **its own** saved
    `raft/` directory. Restore the log and snapshot together. Never copy one
    voter's files to another. If you lack a majority, keep the originals and
-   recover the missing copies before proceeding.
+   recover the missing copies before proceeding. Copy the files of its saved
+   `blobs/` that are not there back into `blobs/`: a blob's name is its hash, so
+   none is ever an older one. A Release whose Package's file is on no node says
+   so; push that package again.
 4. Start only those restored voters with a compatible build. Wait for a leader
    and check the voters with `kith node status`. Verify access rules and repeat
    any revocations made after the backup before reopening the cluster.
@@ -492,8 +501,9 @@ Service edited more than a hundred times before may count as newer than one that
 Where that matters, keep the host with its Namespace's `hosts` before updating.
 
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
-  `format-10` are a state as each format writes it. A build that changes what is written takes the next
-  number, adds a fixture and keeps the old ones.
+  `format-11` are a state as each format writes it. A build that changes what is written takes the next
+  number, adds a fixture and keeps the old ones. A field added to a kind gets a row in
+  `kith_store::fields::NEW` with the format it comes with: it is refused until that format's mark.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.
 - Every `kith_store::Command` is mapped, with no wildcard, to the format that brought it (the

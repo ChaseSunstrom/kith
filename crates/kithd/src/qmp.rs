@@ -943,9 +943,15 @@ mod tests {
     #[tokio::test]
     async fn vm_shutdown_reason_of_a_real_machine_that_is_told_to_end() {
         let root = dir("real-term");
-        let mut line: Vec<String> = ["qemu-system-x86_64", "-nodefaults", "-no-user-config", "-display", "none"]
-            .map(String::from)
-            .into();
+        let mut line: Vec<String> = [
+            "qemu-system-x86_64",
+            "-nodefaults",
+            "-no-user-config",
+            "-display",
+            "none",
+        ]
+        .map(String::from)
+        .into();
         crate::vm::tells(&mut line, &root, "vm").unwrap();
         crate::vm::control(&mut line, &root.join(crate::vm::CONTROL), false).unwrap();
         let mut command = Command::new(&line[0]);

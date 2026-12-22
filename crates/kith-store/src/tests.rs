@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 mod delete_hooks;
 mod drain;
-mod moves;
+mod fields;
 mod register;
 
 /// A directory under the system's temporary one, removed when dropped.
@@ -2438,7 +2438,7 @@ fn slot(command: &Command) -> usize {
         Command::MarkRegistration => 18,
         Command::Register { .. } => 19,
         Command::MarkDrain => 20,
-        Command::MarkMoves => 21,
+        Command::MarkFields => 21,
     }
 }
 
@@ -2495,7 +2495,7 @@ fn every_command_has_a_format() {
         Command::MarkRegistration,
         register::request(),
         Command::MarkDrain,
-        Command::MarkMoves,
+        Command::MarkFields,
     ];
     let slots: std::collections::BTreeSet<usize> = samples.iter().map(slot).collect();
     let all: std::collections::BTreeSet<usize> = (0..VARIANTS).collect();
@@ -2589,7 +2589,7 @@ fn every_command_keeps_its_meaning_in_each_format() {
         (8, vec![Command::MarkHooks]),
         (9, vec![Command::MarkRegistration]),
         (10, vec![Command::MarkDrain]),
-        (11, vec![Command::MarkMoves]),
+        (11, vec![Command::MarkFields]),
     ];
     // Each row: a name, the command, and what it leaves for the store's format `n` (the signed
     // row is refused below 3 and at 5, where its proposal time is missing).

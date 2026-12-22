@@ -233,14 +233,39 @@ Even when idle, the pod reserves **2 CPUs and 4Gi of memory**. By default it can
 Supply your own image with a shell, git, your toolchain and your agent. The package creates
 no credentials. If you need them, put them in a Secret and add it to the pod.
 
-**Not there yet** (captured as T-1624; the package does none of it):
+- **After its node restarts** the pod starts again with the Volume's files, and nothing that ran in
+  it. Name what goes on from there: `--set 'resume="claude --continue"'` runs that command from
+  `mountPath` in a tmux session (`resume`; the image has tmux) each time the pod starts, and
+  `kith exec dev-kith-dev-0 -- tmux attach -t resume` is that session. What the command
+  itself kept on the Volume is what comes back.
+- **To update the cluster from it** give the pod an Identity of its own (`--set identity=dev-roller`)
+  that may write one OSRelease and nothing else. You keep the UpdatePlan that names it: a changed
+  OSRelease is what makes that plan roll again ([the
+  rollout](os.md#rolling-a-release-through-the-cluster)), and who could write the plan could aim it
+  elsewhere. With `kith` built with the `remote` feature in the image,
+  `kith --server "$(cat /run/kith/identity/address)" apply -f release.yaml` in the pod is
+  `dev-roller`'s ([a Workload that calls the API](access.md#a-workload-that-calls-the-api)). You
+  apply these yourself; the package makes no right:
 
-- the session resuming after its node restarts: the pod restarts with the Volume's files as of
-  the last `sync`, in a new shell;
-- the container tests inside a kith VM Workload: run them with `sh ci/remote.sh --vm` or
-  `sh ci/vm.sh` (below), not from the pod's own kernel;
-- an OSRelease and an UpdatePlan from the pod: the pod has no kith client and no credential for
-  the cluster, so [update the cluster](os.md#rolling-a-release-through-the-cluster) from your seat.
+```yaml
+apiVersion: kith.dev/v1
+kind: Identity
+metadata: { name: dev-roller }
+spec: { workloads: [{ namespace: default, names: [dev-kith-dev] }] }
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: { name: rolls-dev }
+spec: { rules: [{ kinds: [OSRelease], verbs: [get, apply], names: [dev] }] }
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: { name: rolls-dev }
+spec: { role: rolls-dev, subjects: [dev-roller] }
+```
+
+**Not there yet:** the container tests inside a kith VM Workload. Run them with
+`sh ci/remote.sh --vm` or `sh ci/vm.sh` (below), not from the pod's own kernel.
 
 Render, then apply, as two steps: a refused render (an empty node, a name too long) stops the
 line, where a pipe into `kith apply` would not.
@@ -294,9 +319,9 @@ reapply it within that day to keep it ([storage](storage.md#encrypted-volumes)).
   fill the node's.
 - **The node's loss.** With copies (`replicas` 2 or more), the pod restarts on the one that synced
   last, the work as of its last `sync` (commit and push what matters). With one copy, plain or
-  encrypted, its node's loss loses the work. The session does not resume: the shell is new.
-- **Updating the cluster** is not done by the package: see the list above. With a plan's
-  `selector`, leave the node the pod runs on for last. Not run on a cluster here.
+  encrypted, its node's loss loses the work. The shell is new (`resume`, above, starts what you name).
+- **Updating the cluster** is not done by the package, only made possible (`identity`, above).
+  With a plan's `selector`, leave the node the pod runs on for last. Not run on a cluster here.
 
 ### Testing on several nodes
 

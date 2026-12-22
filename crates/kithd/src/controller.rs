@@ -22,8 +22,8 @@ use crate::vm_migrate::Part;
 use futures_util::FutureExt;
 use kith_api::Resource;
 use kith_api::kinds::{
-    ConfigMapSpec, Container, EnvVar, ExecUnit, Field, JobSpec, NodePort, NodeWorkloadSpec, PullPolicy, Resources, RestartPolicy,
-    SecretSpec, Strategy, Template, WorkloadSpec,
+    ConfigMapSpec, Container, EnvVar, ExecUnit, Field, JobSpec, NodePort, NodeWorkloadSpec, PullPolicy, Resources,
+    RestartPolicy, SecretSpec, Strategy, Template, WorkloadSpec,
 };
 use kith_api::store::Error;
 use kith_runtime::{Handle, Left, Runtime, Unit};
@@ -1014,12 +1014,17 @@ pub(crate) fn machine_end(told: Option<&str>, code: i32) -> (bool, Option<String
     }
 }
 
+/// Is the unit `said` (of a status) a machine that switched itself off? (What else is said of it comes after.)
+pub(crate) fn is_off(said: &Value) -> bool {
+    said["state"] == "exited" && said["message"].as_str().is_some_and(|why| why.starts_with(OFF))
+}
+
 /// The revision of the Workload under which its machine `unit` of `replica` switched itself off, or null: what
 /// the unit's node says (`containers`) or, where no node says anything of it, what the leader kept (`off`).
 pub(crate) fn off_as<'a>(status: &'a Value, replica: u32, unit: &str) -> &'a Value {
     let mut said = status["containers"].as_array().into_iter().flatten();
     match said.find(|said| said["replica"] == replica && said["name"] == unit) {
-        Some(said) if said["state"] == "exited" && said["message"] == OFF => &said["revision"],
+        Some(said) if is_off(said) => &said["revision"],
         Some(said) if said["state"] == "running" => &Value::Null,
         _ => &status["off"][format!("{replica}/{unit}")],
     }
@@ -1767,8 +1772,15 @@ impl Unread {
 
     /// What is said of what runs. (Only what process 1 started outlives its kithd.)
     fn runs(&self) -> String {
-        let when = if crate::init::is_init() { " under a policy that allows less" } else { "" };
-        format!("{}; what runs of it goes on as it was started, but a restart of this node's kithd{when} stops it", self.why)
+        let when = if crate::init::is_init() {
+            " under a policy that allows less"
+        } else {
+            ""
+        };
+        format!(
+            "{}; what runs of it goes on as it was started, but a restart of this node's kithd{when} stops it",
+            self.why
+        )
     }
 
     /// Whether `slot`, of this resource, goes on running.
@@ -1778,7 +1790,8 @@ impl Unread {
 }
 
 /// Why what ran of an [`Unread`] one does not any more.
-const REFUSED: &str = "what ran of it is stopped: this node's policy changed, and this kithd cannot read what it asks for";
+const REFUSED: &str =
+    "what ran of it is stopped: this node's policy changed, and this kithd cannot read what it asks for";
 
 /// A unit an earlier kithd left running whose template this one cannot read (see [`Unread`]): it has no
 /// slot, for what it was started as is not known here.
@@ -2091,7 +2104,10 @@ impl Controller {
             // What this node has of a replica that moves (T-1270): the target has it before it is its own, and
             // the source for a while after.
             let moving = |replica: u32| {
-                let status = resource.status.as_ref().filter(|_| allowed && resource.kind == "Workload")?;
+                let status = resource
+                    .status
+                    .as_ref()
+                    .filter(|_| allowed && resource.kind == "Workload")?;
                 crate::vm_migrate::part(status, replica, me?)
             };
             if (resource.kind == "Job" && !here(0)) || held_alone(&resource.kind, alone) {
@@ -2291,57 +2307,60 @@ impl Controller {
                             // (One that switched itself off stays so in a new slot too: over a restart of
                             // kithd or of the node, and on the node it is moved to.)
                             let machine = matches!(unit, Run::Exec(e) if crate::vm::is_qemu(&e.command));
-                            let status = resource.status.as_ref().filter(|_| machine && policy != RestartPolicy::Always);
+                            let status = resource
+                                .status
+                                .as_ref()
+                                .filter(|_| machine && policy != RestartPolicy::Always);
                             let was = status.map_or(&Value::Null, |status| off_as(status, replica, unit.name()));
                             let off = was.as_u64().is_some_and(|was| Some(was) == resource.metadata.revision)
                                 && !self.adopted.contains_key(&id);
                             wanted.entry(id).or_insert(Slot {
-                            owner: key.clone(),
-                            revision: resource.metadata.revision,
-                            replica,
-                            run: unit.clone(),
-                            policy: policy.clone(),
-                            env,
-                            rolling,
-                            probes: None,
-                            pod: (template.pod == Some(true)).then(|| {
-                                let name = &resource.metadata.name;
-                                (pod_id(&key, replica, second), format!("{name}-{replica}"))
-                            }),
-                            exit: template.exit.clone().filter(|_| template.pod == Some(true)),
-                            notes: template.annotations.clone(),
-                            devices: devices.clone(),
-                            input_db: None,
-                            input_stale: false,
-                            dmem: dmem.clone(),
-                            seat: seat.clone(),
-                            volumes: mounts_of(unit, &volumes, replica),
-                            images: match unit {
-                                Run::Exec(e) => images.get(&e.name).cloned().unwrap_or_default(),
-                                Run::Container(_) => Vec::new(),
-                            },
-                            files: files.clone(),
-                            init: at < inits,
-                            after: at.min(inits) as u32,
-                            held: false,
-                            leaving: false,
-                            drop: false,
-                            tried: None,
-                            accounted: false,
-                            tuned: None,
-                            ending: None,
-                            idle: template.priority == Some(kith_api::kinds::Priority::Idle),
-                            moving: moving(replica),
-                            handle: None,
-                            state: if off { "exited" } else { "pending" },
-                            restarts: 0,
-                            failures: 0,
-                            exit_code: off.then_some(0),
-                            message: off.then(|| OFF.into()),
-                            started: Instant::now(),
-                            start_at: Some(not_before).filter(|_| !off),
-                            replaced: false,
-                            restarted: None,
+                                owner: key.clone(),
+                                revision: resource.metadata.revision,
+                                replica,
+                                run: unit.clone(),
+                                policy: policy.clone(),
+                                env,
+                                rolling,
+                                probes: None,
+                                pod: (template.pod == Some(true)).then(|| {
+                                    let name = &resource.metadata.name;
+                                    (pod_id(&key, replica, second), format!("{name}-{replica}"))
+                                }),
+                                exit: template.exit.clone().filter(|_| template.pod == Some(true)),
+                                notes: template.annotations.clone(),
+                                devices: devices.clone(),
+                                input_db: None,
+                                input_stale: false,
+                                dmem: dmem.clone(),
+                                seat: seat.clone(),
+                                volumes: mounts_of(unit, &volumes, replica),
+                                images: match unit {
+                                    Run::Exec(e) => images.get(&e.name).cloned().unwrap_or_default(),
+                                    Run::Container(_) => Vec::new(),
+                                },
+                                files: files.clone(),
+                                init: at < inits,
+                                after: at.min(inits) as u32,
+                                held: false,
+                                leaving: false,
+                                drop: false,
+                                tried: None,
+                                accounted: false,
+                                tuned: None,
+                                ending: None,
+                                idle: template.priority == Some(kith_api::kinds::Priority::Idle),
+                                moving: moving(replica),
+                                handle: None,
+                                state: if off { "exited" } else { "pending" },
+                                restarts: 0,
+                                failures: 0,
+                                exit_code: off.then_some(0),
+                                message: off.then(|| OFF.into()),
+                                started: Instant::now(),
+                                start_at: Some(not_before).filter(|_| !off),
+                                replaced: false,
+                                restarted: None,
                             });
                         }
                     }
@@ -2776,7 +2795,10 @@ impl Controller {
         // What a machine that moves, or that a move left stopped, is to do next (T-1270), whatever kithd it was
         // started under. Each pass asks again what one could not do.
         for slot in self.slots.values().filter(|slot| matches!(slot.run, Run::Exec(_))) {
-            let handle = slot.handle.as_ref().filter(|_| slot.state == "running" && !slot.leaving);
+            let handle = slot
+                .handle
+                .as_ref()
+                .filter(|_| slot.state == "running" && !slot.leaving);
             let over = slot.handle.is_none() && slot.start_at.is_none();
             let pid = handle.map(Handle::pid);
             crate::vm_migrate::tend(shared, &slot.owner, slot.replica, slot.moving, pid, over);
@@ -3304,7 +3326,8 @@ impl Controller {
                         .map(|(_, said)| said.as_str());
                     let cannot = slot.probes.as_ref().and_then(|p| p.why());
                     let running = slot.state == "running";
-                    let unread_says = unread_here.map(|unread| if running { unread.runs() } else { unread.why.clone() });
+                    let unread_says =
+                        unread_here.map(|unread| if running { unread.runs() } else { unread.why.clone() });
                     let message: Vec<&str> = slot
                         .message
                         .as_deref()
@@ -4322,15 +4345,26 @@ fn port_holder(store: &kith_api::store::Store, me: Option<&str>, owner: &str, re
     let kinds = ["Workload", "Job", "NodeWorkload"].into_iter();
     let holds = |resource: &Resource| {
         let key = resource.key();
-        let all = if me.is_some() { bound(resource) } else { (0..count_of(resource)).collect() };
+        let all = if me.is_some() {
+            bound(resource)
+        } else {
+            (0..count_of(resource)).collect()
+        };
         NodePort::clash(&[port], &template_of(resource).ok()?.0.node_ports())?;
         let here = |number: &u32| {
-            let node = resource.status.as_ref().map(|status| &status["nodes"][number.to_string()]);
+            let node = resource
+                .status
+                .as_ref()
+                .map(|status| &status["nodes"][number.to_string()]);
             (key != owner || *number != replica) && me.is_none_or(|me| node.is_some_and(|node| *node == me))
         };
         let number = all.into_iter().find(here)?;
         let mine = namespace(&key) == namespace(owner);
-        Some(if mine { format!("{key}#{number}") } else { "another namespace".into() })
+        Some(if mine {
+            format!("{key}#{number}")
+        } else {
+            "another namespace".into()
+        })
     };
     let found = kinds.flat_map(|kind| store.list(Some(kind))).find_map(holds);
     found.unwrap_or_else(|| "something else that runs on it".into())
@@ -4955,7 +4989,7 @@ mod tests {
         leads.current_leader(id, "leads").await.unwrap();
         {
             let mut state = shared.store.lock().unwrap();
-            state.store.mark_moves();
+            state.store.mark_fields();
             for resource in Resource::from_source(source).unwrap() {
                 state.store.apply(resource.unwrap()).unwrap();
             }
@@ -4971,7 +5005,13 @@ mod tests {
     }
 
     fn says_of(shared: &Shared, key: &str, status: Value) {
-        shared.store.lock().unwrap().store.set_status(key, Some(status)).unwrap();
+        shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .set_status(key, Some(status))
+            .unwrap();
     }
 
     /// A machine of `name` whose disk is nowhere (one that is started ends in a failure, and says so).
@@ -5003,10 +5043,14 @@ mod tests {
             // (Said by this node before its kithd ended, or by another that is gone: the leader's word is left.)
             let unit = json!({ "name": "m", "replica": 0, "node": "a", "state": "exited", "exitCode": 0,
                                "revision": revision, "message": OFF, "ready": false, "restarts": 2 });
-            says_of(&shared, key, match kept {
-                false => json!({ "nodes": { "0": "a" }, "containers": [unit] }),
-                true => json!({ "nodes": { "0": "a" }, "containers": [], "off": { "0/m": revision } }),
-            });
+            says_of(
+                &shared,
+                key,
+                match kept {
+                    false => json!({ "nodes": { "0": "a" }, "containers": [unit] }),
+                    true => json!({ "nodes": { "0": "a" }, "containers": [], "off": { "0/m": revision } }),
+                },
+            );
             let (_stop, stopping) = watch::channel(false);
             controller.reconcile(&shared, &stopping).await;
             let state = slot(&controller).state;
@@ -5064,7 +5108,11 @@ mod tests {
             assert_eq!(slot(&controller).state, "failed", "it was started: {here}, {record}");
         }
         // Another's, or a move that failed before it came: nothing of it is here.
-        says_of(&shared, key, json!({ "nodes": { "0": "b" }, "migrations": record("a", None, "failed") }));
+        says_of(
+            &shared,
+            key,
+            json!({ "nodes": { "0": "b" }, "migrations": record("a", None, "failed") }),
+        );
         controller.reconcile(&shared, &stopping).await;
         assert!(controller.slots.is_empty());
     }
@@ -5080,13 +5128,20 @@ mod tests {
         let (key, other) = ("Workload/default/vm", "Workload/default/other");
         says_of(&shared, key, json!({ "nodes": { "0": "a" } }));
         let (_stop, stopping) = watch::channel(false);
-        for (node, whose) in [("b", "something else that runs on it"), ("a", "Workload/default/other#0")] {
+        for (node, whose) in [
+            ("b", "something else that runs on it"),
+            ("a", "Workload/default/other#0"),
+        ] {
             says_of(&shared, other, json!({ "nodes": { "0": node } }));
             controller.slots.clear();
             controller.reconcile(&shared, &stopping).await;
             let slot = controller.slots.values().find(|slot| slot.owner == key).unwrap();
             let said = slot.message.clone().unwrap_or_default();
-            assert_eq!(said, format!("TCP port {port} of this node is taken by {whose}"), "{node}");
+            assert_eq!(
+                said,
+                format!("TCP port {port} of this node is taken by {whose}"),
+                "{node}"
+            );
             assert_eq!(slot.state, "failed");
         }
     }
@@ -5141,7 +5196,10 @@ mod tests {
             let status = status_of(&shared, web);
             let unit = &status["containers"][0];
             let why = unit["message"].as_str().unwrap();
-            assert!(why.contains("graceful") && why.contains("started or changed until"), "{why}");
+            assert!(
+                why.contains("graceful") && why.contains("started or changed until"),
+                "{why}"
+            );
             assert_eq!(unit["state"] == "running", goes_on, "{said}: {status}");
             assert_eq!(why.contains("goes on"), goes_on, "{said}: {why}");
             assert_eq!(why.contains("a restart of this node's kithd"), goes_on, "{said}: {why}");

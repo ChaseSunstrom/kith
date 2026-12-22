@@ -14,12 +14,16 @@
 //! The source's driver (`drive_out`) is started by the controller for a replica whose record says `listening`.
 //! ponytail: it takes the pod's name to be the same on both nodes (a replica's name is its owner's).
 //!
-//! The target's QEMU starts paused (`-S`, `vm::control`) and stays so after the stream completes: the
-//! target's controller starts it (`cont`, `cutover`) only once the store places the replica on this node (the
-//! switch), and quits it whenever the migration fails (the source is then running again, and the target holds
-//! a complete copy that nothing else quits). A marker file in the replica's directory (`RESUME`) says a
-//! machine was started paused and has not been started yet, so a kithd that starts again after the switch
-//! still does it.
+//! The record of a move (`status.migrations`, [`RECORDS`]) goes from `asked` over `listening` (the target's
+//! QEMU waits), `streaming` and `completed` (the target said over the hop that it has all of it) to `starting`
+//! (the leader placed the replica on the target) and `running` (the target says so, and the record goes). The
+//! source keeps its machine, stopped, up to there: a target that fails, or is lost, before `running` gives the
+//! replica back (`switch`), and the source runs on (`settle`). So at each point one of the two has the machine
+//! and neither starts it without the store's word; a machine that ends meanwhile is started by nobody (`Part`).
+//!
+//! The target's QEMU starts paused (`-S`, `vm::control`) and stays so after the stream completes, until its
+//! controller starts it (`cont`, `cutover`). Markers in the replica's directory say that a machine waits for that
+//! (`RESUME`) or was streamed out (`LEAVING`), so a kithd that starts again in the middle goes on from there.
 
 use crate::Shared;
 use crate::access::Caller;
@@ -672,7 +676,10 @@ where
                 Ok(Err(e)) => Err(format!("the stream's task: {e}")),
                 Err(_) => {
                     carrying.abort();
-                    Err(format!("the target did not say in {} ms that it has the machine", pace.end.as_millis() * 2))
+                    Err(format!(
+                        "the target did not say in {} ms that it has the machine",
+                        pace.end.as_millis() * 2
+                    ))
                 }
             }
         }
@@ -925,9 +932,10 @@ fn said(record: &serde_json::Map<String, Value>, phase: &str, why: Option<String
 }
 
 /// The field of a Workload's status that holds the migrations asked for: replica number to `{to, phase, at,
-/// spec, reason}` (`at`: the seconds the ask was made, `spec`: the Workload's spec then, `reason`: once failed).
+/// spec, reason, from}` (`at`: the seconds the ask, or the switch, was made; `spec`: the Workload's spec then;
+/// `reason`: once failed; `from`: the node it came from, once it is switched).
 /// The API writes a record (`refusal` is checked first), the scheduler checks the open ones again (`recheck`),
-/// and its `switch` moves the replica and clears the record once its phase is `completed`.
+/// and its `switch` moves the replica once its phase is `completed` and clears the record once it is `running`.
 pub(crate) const RECORDS: &str = "migrations";
 
 /// The seconds since the epoch, as a record's `at`.
@@ -953,7 +961,7 @@ pub(crate) fn refusal(
         .get(key)
         .and_then(|resource| resource.status.as_ref())
         .is_some_and(|status| is_open(&status[RECORDS][replica.to_string()]));
-    if !store.moves() {
+    if !store.fields() {
         return Err(Error::Conflict(
             "a VM moves once the store is in format 11: every control node has to be updated first".into(),
         ));
@@ -1165,7 +1173,7 @@ pub(crate) fn drained(
     now: u64,
 ) {
     let vms = resource.spec["template"]["vms"].as_array();
-    if resource.kind != "Workload" || vms.is_none_or(Vec::is_empty) || !store.moves() {
+    if resource.kind != "Workload" || vms.is_none_or(Vec::is_empty) || !store.fields() {
         return;
     }
     let (key, status) = (resource.key(), resource.status.as_ref().unwrap_or(&Value::Null));
@@ -1285,10 +1293,17 @@ mod fakes {
 
     #[derive(Clone)]
     pub enum Role {
-        Source { payload: Vec<u8>, end: End },
-        Target { expect: usize },
+        Source {
+            payload: Vec<u8>,
+            end: End,
+        },
+        Target {
+            expect: usize,
+        },
         /// A target that is gone once it has read so many bytes.
-        Dies { after: usize },
+        Dies {
+            after: usize,
+        },
     }
 
     pub struct Sim {
@@ -1572,7 +1587,10 @@ mod sending {
             target.read_exact(&mut got).await.unwrap();
             target.write_all(says).await.unwrap();
             drop(target);
-            let ended = timeout(Duration::from_secs(5), sending).await.expect("it ends").unwrap();
+            let ended = timeout(Duration::from_secs(5), sending)
+                .await
+                .expect("it ends")
+                .unwrap();
             assert!(ended.is_err(), "read {reads}, said {says:?}");
         }
     }
@@ -1992,7 +2010,11 @@ mod real {
             let moved = near(&a_qmp, &a_dir.join(OUT), near_end, pace, cancel, busy).await;
             target.await.unwrap();
             assert_eq!(moved.is_ok(), arrives, "{name}: {moved:?}");
-            assert_eq!(ask(&a_qmp, |qmp| qmp.status()).await.unwrap().running, !arrives, "{name}");
+            assert_eq!(
+                ask(&a_qmp, |qmp| qmp.status()).await.unwrap().running,
+                !arrives,
+                "{name}"
+            );
             if arrives {
                 let runs = ask(&b_qmp, |qmp| qmp.cont().and_then(|()| qmp.status())).await.unwrap();
                 assert!(runs.running, "{runs:?}");
@@ -2042,13 +2064,14 @@ mod moves {
                 let leads = shared.raft.wait(Some(Duration::from_secs(20)));
                 leads.current_leader(id, "leads").await.unwrap();
                 let mut state = shared.store.lock().unwrap();
-                state.store.mark_moves();
+                state.store.mark_fields();
                 let vm = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
                 state.store.apply(vm).unwrap();
                 for node in ["Node/a", "Node/b"] {
                     if state.store.get(node).is_none() {
                         let name = node.trim_start_matches("Node/");
-                        let text = format!("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {{ name: {name} }}\nspec: {{}}\n");
+                        let text =
+                            format!("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {{ name: {name} }}\nspec: {{}}\n");
                         let node = kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap();
                         state.store.apply(node).unwrap();
                     }
@@ -2147,7 +2170,11 @@ mod moves {
             let status = self.lead(&[]);
             assert_eq!(status["nodes"]["0"], "b", "{status}");
             assert_eq!(status[RECORDS]["0"]["phase"], "starting", "{status}");
-            assert_eq!(part(&status, 0, "a"), Some(Part::Source), "a keeps what it has: {status}");
+            assert_eq!(
+                part(&status, 0, "a"),
+                Some(Part::Source),
+                "a keeps what it has: {status}"
+            );
         }
 
         /// The replica is a's again: its record says why, b has no part in it, and the machine goes on.
@@ -2666,7 +2693,7 @@ spec:
     /// The store with `nodes` and the Workload `vm` (YAML documents), its replica 0 on node a.
     fn store(nodes: &str, vm: &str) -> Store {
         let mut store = Store::default();
-        store.mark_moves();
+        store.mark_fields();
         for resource in Resource::from_source(&format!("{nodes}{vm}")).unwrap() {
             store.apply(resource.unwrap()).unwrap();
         }

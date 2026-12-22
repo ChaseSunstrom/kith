@@ -475,7 +475,7 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
                 "vms",
             ];
             // (`vms` came with format 11: a build from before refuses it at apply.)
-            let told = crate::own_writes::decided_at(store, kith_store::MOVES);
+            let told = crate::own_writes::decided_at(store, kith_store::FIELDS);
             only(key, fields, if told { &allowed } else { &allowed[..14] })?;
             // (What machines it can run, in a few short words: [`crate::vm::says`].)
             let words = |said: &Value| {
@@ -639,7 +639,7 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
         }
         "Workload"
             if fields.contains_key(crate::vm_migrate::RECORDS)
-                && crate::own_writes::decided_at(store, kith_store::MOVES) =>
+                && crate::own_writes::decided_at(store, kith_store::FIELDS) =>
         {
             // A replica's migration record, said by the two nodes it is between: its phase moves
             // on (or it failed, with why), what was asked stays as it was, one replica at a time, and no
@@ -683,7 +683,9 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
             let rest = |record: &Value| {
                 let fields = record.as_object().into_iter().flatten();
                 let fields = fields.filter(|(field, _)| !["phase", "reason"].contains(&field.as_str()));
-                fields.map(|(field, value)| (field.clone(), value.clone())).collect::<Map<_, _>>()
+                fields
+                    .map(|(field, value)| (field.clone(), value.clone()))
+                    .collect::<Map<_, _>>()
             };
             // (Text a terminal shows: `kith get` prints it, so no control character.)
             let reason = match record.get("reason") {
@@ -1127,7 +1129,7 @@ pub fn checked(store: &Store, who: &Worker, command: Command) -> Result<Command,
         | Command::MarkHooks
         | Command::MarkRegistration
         | Command::MarkDrain
-        | Command::MarkMoves => Err(refused("the store's format", "only the leader changes it")),
+        | Command::MarkFields => Err(refused("the store's format", "only the leader changes it")),
         Command::Register { node, .. } => Err(refused(node.key(), "a worker cannot admit a Node")),
         Command::DeleteVolume { key } => Err(refused(key, "a worker does not delete a volume")),
         Command::Install { release: key, .. } | Command::DeleteNow { key } => {
@@ -1545,7 +1547,7 @@ spec: { volume: there, every: 1d }
             says(&store, "Node/w", said.clone()).is_err(),
             "a build of before refuses it at apply"
         );
-        store.mark_moves();
+        store.mark_fields();
         assert!(says(&store, "Node/w", said.clone()).is_ok());
         assert!(says(&store, "Node/w", json!({})).is_ok());
         assert!(says(&store, "Node/a", said).is_err(), "another node's");
@@ -2618,7 +2620,7 @@ spec: { volume: there, every: 1d }
         // Before every member takes the word of a node on it, none may say it: a member of an older
         // build would refuse the entry that this one applies.
         assert!(try_as(&store, "a", patch_of(web, listening.clone())).is_err());
-        store.mark_moves();
+        store.mark_fields();
         // Or that it cannot take it, and why (its hypervisor did not start).
         let cannot = json!({ "0": { "to": "a", "phase": "failed", "at": 1000, "spec": 1, "reason": "no qemu" } });
         for (node, may) in [("a", true), ("w", false), ("b", false)] {
@@ -2656,7 +2658,7 @@ spec: { volume: there, every: 1d }
         } });
         let base = moving["migrations"].as_object().unwrap().clone();
         store.set_status(web, Some(moving)).unwrap();
-        store.mark_moves();
+        store.mark_fields();
         // A node's write is the whole `migrations` map (a patch replaces the field): its changes laid over `base`.
         let says = |node: &str, changes: Value| {
             let mut whole = base.clone();
@@ -2752,7 +2754,7 @@ spec: { volume: there, every: 1d }
     #[test]
     fn the_target_says_that_a_moved_machine_runs_or_cannot() {
         let mut store = store();
-        store.mark_moves();
+        store.mark_fields();
         let web = "Workload/default/web";
         let record = |phase: &str| {
             let mut record = json!({ "to": "a", "phase": phase, "at": 1000, "spec": 1 });
@@ -2781,7 +2783,8 @@ spec: { volume: there, every: 1d }
             let status = json!({ "nodes": { "0": held }, "replicas": 1, "migrations": { "0": before } });
             store.set_status(web, Some(status)).unwrap();
             for node in ["a", "w", "b"] {
-                let says = |record: &Value| try_as(&store, node, patch_of(web, json!({ "migrations": { "0": record } })));
+                let says =
+                    |record: &Value| try_as(&store, node, patch_of(web, json!({ "migrations": { "0": record } })));
                 assert_eq!(says(&after).is_ok(), may.contains(node), "{node}: {was}, then {said}");
                 // Where it came from is the leader's to say.
                 let mut other = after.clone();

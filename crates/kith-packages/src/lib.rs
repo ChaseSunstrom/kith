@@ -102,7 +102,6 @@ type Looked = std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>
 /// What `lookup(kind, namespace, name)` sees: the specs of the live resources of the
 /// release's namespace, by key (`Kind/namespace/name`). The caller gives it (a render
 /// has no store), and says in `refused` why it could not, when it could not.
-#[cfg(feature = "live")]
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
 pub struct Live {
     pub specs: BTreeMap<String, Value>,
@@ -350,9 +349,8 @@ impl Package {
         })
     }
 
-    /// [`render`](Self::render) where `lookup` sees `live`. (A feature only kithd takes: the
-    /// `kith` that renders by hand has no store, and its size is held.)
-    #[cfg(feature = "live")]
+    /// [`render`](Self::render) where `lookup` sees `live`: as kithd renders a Release, and
+    /// `kith package render --live` by hand.
     pub fn render_live(&self, release: Release<'_>, layers: &[Value], live: &Live) -> Fallible<Rendered> {
         self.render_with(release, layers, |environment| {
             let looked = Looked::default();

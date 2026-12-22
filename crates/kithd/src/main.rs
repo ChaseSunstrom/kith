@@ -17,6 +17,7 @@ mod blocklist;
 mod claims;
 mod clock;
 mod cluster;
+mod commits;
 // The serving part's confinement: in unit tests and in the `confine-probe` build, in no release.
 // Nothing applies it to a live serving part yet (docs/adr-privilege.md, "Built so far").
 #[cfg(any(test, feature = "confine-probe"))]
@@ -1718,7 +1719,7 @@ async fn say_serves(
         let says = {
             let state = shared.store.lock().expect("nothing panics holding the store");
             // (What machines it runs: said once every member takes it, with format 11.)
-            if !state.store.moves() {
+            if !state.store.fields() {
                 mine.retain(|(field, _)| *field != "vms");
             }
             let said = |own: &kith_api::Resource, field: &str| {

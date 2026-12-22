@@ -1010,7 +1010,13 @@ pub fn node_router(shared: Arc<Shared>) -> Router {
         .route("/v1/clock", get(crate::clock::serve))
         .route("/v1/view", get(crate::view::serve))
         .route("/v1/node-metrics", get(crate::metrics::node))
-        .route("/v1/blob-copy/{name}", get(crate::blobs::copy))
+        .route(
+            "/v1/blob-copy/{name}",
+            // (A package's files are 4 MB at most in all.)
+            get(crate::blobs::copy)
+                .put(crate::blobs::take)
+                .layer(DefaultBodyLimit::max(8 << 20)),
+        )
         .route("/v1/volume-copy/{namespace}/{name}", get(crate::replicas::copy))
         .route(
             "/v1/volume-key/{namespace}/{name}",

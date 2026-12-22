@@ -264,7 +264,9 @@ impl Policy {
         });
         let low = was["low"].as_array().into_iter().flatten();
         let mut low = low.filter_map(|port| u16::try_from(port.as_u64()?).ok());
-        self.off.iter().any(|key| !has("off", (*key).into())) || devices || low.any(|port| !self.low_ports.contains(&port))
+        self.off.iter().any(|key| !has("off", (*key).into()))
+            || devices
+            || low.any(|port| !self.low_ports.contains(&port))
     }
 
     /// The ports below 1024 this policy lists (`low-ports=`): the ones a pod may publish there.
@@ -576,6 +578,31 @@ mod tests {
         }
         // (Another thread's, here the test's, is as it was.)
         assert_eq!(status("self").0, before);
+    }
+
+    /// A policy that allows all the one before it did, and more, is not stricter; one that takes any of it away is.
+    #[test]
+    fn a_policy_is_stricter_where_it_refuses_what_the_one_before_allowed() {
+        let policy = |text: &str| text.parse::<Policy>().unwrap();
+        for (was, now, stricter) in [
+            ("", "", false),
+            ("hardened", "hardened", false),
+            ("hardened", "", false),
+            ("", "hardened", true),
+            ("devices=gpu", "devices=gpu+usb", false),
+            ("devices=gpu", "", false),
+            ("devices=gpu+usb", "devices=gpu", true),
+            ("", "devices=gpu", true),
+            ("low-ports=53", "low-ports=53+443", false),
+            ("low-ports=53+443", "low-ports=53", true),
+        ] {
+            let said = serde_json::from_str(&policy(was).record().to_string()).unwrap();
+            assert_eq!(policy(now).stricter_than(&said), stricter, "{was:?}, then {now:?}");
+        }
+        // Nothing is known of the one before: what this one refuses may have been allowed.
+        let none = serde_json::Value::Null;
+        assert!(!policy("low-ports=53").stricter_than(&none));
+        assert!(policy("devices=gpu").stricter_than(&none) && policy("hardened").stricter_than(&none));
     }
 
     #[test]
