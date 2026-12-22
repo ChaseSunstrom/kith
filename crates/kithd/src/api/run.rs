@@ -656,10 +656,21 @@ pub(crate) mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    /// The python3 the stand-in runs under: the first on PATH that is not beside a `fence.py`. Sampo's
+    /// write fence is such a shim, and it runs its interpreter in a PID namespace of its own, where
+    /// the `$$` the app reports is not a pid the test can look up (`/proc/<pid>` was kthreadd's).
+    pub(crate) fn real_python3() -> std::path::PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path)
+            .filter(|dir| !dir.join("fence.py").exists())
+            .map(|dir| dir.join("python3"))
+            .find(|python| python.is_file())
+            .unwrap_or_else(|| "/usr/bin/python3".into())
+    }
+
     /// What waypipe would be: `--socket S server -- APP…` joins APP's input and output
     /// to the socket S, and tells APP where S is.
-    const STAND_IN: &str = r#"#!/usr/bin/env python3
-import os, socket, subprocess, sys
+    const STAND_IN: &str = r#"import os, socket, subprocess, sys
 args = sys.argv[1:]
 if args[0] != "--socket" or args[2:4] != ["server", "--"]:
     sys.exit(3)
@@ -733,7 +744,7 @@ spec: {role: other-jobber, subjects: [carol]}
         }
 
         fn stand_in(&self) -> String {
-            self.installed("stand-in", STAND_IN)
+            self.installed("stand-in", &format!("#!{}\n{STAND_IN}", real_python3().display()))
         }
 
         pub(crate) async fn new(tag: &str) -> World {

@@ -534,6 +534,18 @@ fn node_disk_list_asks_its_route_and_shows_the_disks() {
 /// kithd that answers `101` to the ask and then holds the tunnel (`hold`) or closes it. Starts
 /// `kith run` against them, with its temp dir in the sandbox; the receiver says when the tunnel
 /// is up.
+/// The python3 a test's carrier runs under: the first on PATH that is not beside a `fence.py`. Sampo's
+/// write fence is such a shim, and it runs its interpreter in a PID namespace of its own, where the
+/// pid the carrier writes is not one the test can look up.
+fn real_python3() -> std::path::PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| !dir.join("fence.py").exists())
+        .map(|dir| dir.join("python3"))
+        .find(|python| python.is_file())
+        .unwrap_or_else(|| "/usr/bin/python3".into())
+}
+
 fn kith_run(
     sb: &Sandbox,
     tmp: &Path,
@@ -580,7 +592,8 @@ fn kith_run(
     });
     let carrier = sb.path().join("carrier");
     let script = format!(
-        "#!/usr/bin/env python3\nimport os, socket, sys, time\nargs = sys.argv[1:]\nif args[0] == \"--secctx\":\n    args = args[2:]\nopen(sys.argv[0] + \".pid\", \"w\").write(str(os.getpid()))\ns = socket.socket(socket.AF_UNIX)\ns.bind(args[1])\ns.listen(1)\ns.accept()\n{after}\n"
+        "#!{}\nimport os, socket, sys, time\nargs = sys.argv[1:]\nif args[0] == \"--secctx\":\n    args = args[2:]\nopen(sys.argv[0] + \".pid\", \"w\").write(str(os.getpid()))\ns = socket.socket(socket.AF_UNIX)\ns.bind(args[1])\ns.listen(1)\ns.accept()\n{after}\n",
+        real_python3().display()
     );
     write_executable(&carrier, &script);
     let child = Command::new(env!("CARGO_BIN_EXE_kith"))
