@@ -3246,10 +3246,10 @@ impl Controller {
                 // While what a replaced pod wrote is not gone yet, none is replaced for the reserve.
                 let waiting = !self.replacing.is_empty();
                 let chosen = storage::choose(&pods, free, if waiting { 0 } else { reserve });
-                // Said once for each spell the disk is under its reserve.
+                // Said once for each spell the disk is under its reserve, and once every pod was counted.
                 if free >= reserve {
                     self.low = false;
-                } else if chosen.is_empty() && !waiting && !self.low {
+                } else if chosen.is_empty() && !waiting && !self.low && !pods.iter().any(|pod| pod.unasked) {
                     eprintln!(
                         "kithd: the state disk has {free} bytes free, under its reserve of {reserve}, and no pod wrote enough outside its volumes to free it"
                     );

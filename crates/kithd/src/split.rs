@@ -529,7 +529,7 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
             let Some(log) = logs.at(&name)? else { continue };
             let meta = log.metadata().map_err(logs.failed(&name))?;
             let owner = owners.of(&log).map_err(logs.failed(&name))?;
-            if meta.is_file() && meta.nlink() == 1 && owner != user {
+            if meta.is_file() && meta.nlink() == 1 && owner != user && !stays_roots(&meta, owner, true, now, owners) {
                 owners.share(&log, user).map_err(logs.failed(&name))?;
                 by_fd::mode(&log, (meta.mode() & 0o777) | 0o060).map_err(logs.failed(&name))?;
             }
@@ -740,11 +740,17 @@ fn made_roots(
 /// How deep a serving part's files go: past it is nothing kithd made, and each step holds a descriptor.
 const DEEP: usize = 200;
 
+/// Whether the file `meta`, of `owner`, stays root's alone though it is in one of the serving part's
+/// directories. Once such a part ran root makes none there, and it may be a name kept of one that is root's
+/// alone. A log (`in_logs`) that others may read is that of a container that runs as root.
+fn stays_roots(meta: &std::fs::Metadata, owner: u32, in_logs: bool, now: Now, owners: &dyn Owners) -> bool {
+    let log = in_logs && meta.mode() & 0o044 != 0;
+    now.ran && !now.back && meta.is_file() && owner == owners.root() && !log
+}
+
 /// `name` in `place`, and all under it but what `keeps` names, made `user`'s: what is root's or a serving
 /// part's now, and of nobody else. A link made by a serving part is removed (kithd makes none there),
-/// and what has a second name stays whose it is: the other may be of root's. Once a serving part ran, a file
-/// of root's in one of its directories does too: root makes none there, and it may be a name kept of one that
-/// is root's alone. (A log that others may read is that of a container that runs as root.)
+/// and what has a second name stays whose it is: the other may be of root's. So does what [`stays_roots`].
 fn give(
     top: &Place,
     place: &Place,
@@ -753,7 +759,7 @@ fn give(
     owners: &dyn Owners,
     keeps: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
-    let Now { user, ran, back } = now;
+    let Now { user, ran, .. } = now;
     let logs = top.path.join("logs");
     let begin = Place {
         dir: place.dir.try_clone().map_err(place.failed(""))?,
@@ -795,9 +801,10 @@ fn give(
         if meta.is_file() && meta.nlink() != 1 {
             continue;
         }
-        let log = place.path == logs && meta.mode() & 0o044 != 0;
-        if ran && !back && meta.is_file() && depth > 0 && owner == owners.root() && !log {
-            said("root's, among the serving part's files: it stays root's");
+        if depth > 0 && stays_roots(&meta, owner, place.path == logs, now, owners) {
+            said(
+                "root's, among the serving part's files: it stays root's. If kithd does not serve for it (the store was restored, or an older kithd ran in between), start kithd once without --split, and then with it",
+            );
             continue;
         }
         if (owner == owners.root() || theirs) && owner != user {
@@ -2030,6 +2037,11 @@ mod tests {
             assert_eq!(of(roots), ROOT, "{roots}");
         }
         assert_eq!((of("logs/w_a_b_0_c.out"), of("raft/log/1")), (SERVING_ID, SERVING_ID));
+        // Nor is it of the serving part's group, with leave for that.
+        assert_eq!(
+            (mode(&dir.join("logs/x")), owners.group(&dir.join("logs/x"))),
+            (0o600, None)
+        );
     }
 
     /// Taken back, and cut short: what root has of them already is the serving part's at the next split.

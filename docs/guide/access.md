@@ -384,6 +384,10 @@ be 1, and kithd does not split where it is not. kith OS and most distributions s
 say): kithd says which it is and does not start. Mount the other place there instead:
 `mount --bind /mnt/big/volumes /var/lib/kith/volumes`, and a line in `/etc/fstab`.
 
+**After a restore of the state directory by hand, or a time with an older kithd**, start kithd once without
+the flag, and then with it. What root wrote there meanwhile stays root's else: the log says so of each file,
+and the node does not serve.
+
 **Keep no snapshot of `pki` made of hard links on the same disk** (`cp -al`, `rsync --link-dest`): the
 first start with the flag makes a key that has a second name a file of its own, and a later one does not
 take it, says so, and the node is not in the mesh. A copy that root made in its place is taken again.
