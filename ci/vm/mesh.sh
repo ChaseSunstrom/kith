@@ -102,6 +102,45 @@ EOF
                 *) fail "the pod's connection reached ${reached#check: reached }, not kithd at the Service's mesh address [$address]:80 or its IPv4 one" ;;
             esac
             # (n2 had the replica: kithd on n2 heard the connection over its mesh address, as it has no other way to be reached from n1's Service address.)
+            # What n1's LAN card carried (cluster.sh keeps it for this test): the WireGuard packets between the
+            # two LAN addresses carried at least the bytes the pod sent (its check sends sixty connections of 1 MiB),
+            # and no TCP between them but kithd's API port went over the LAN. A Service leg aimed at the peer's
+            # LAN address would show here as TCP on port 80, and would not be counted as WireGuard.
+            python3 -c '
+import ipaddress, struct, sys
+def frames(path):
+    data = open(path, "rb").read()
+    order = "<" if data[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    at = 24
+    while at + 16 <= len(data):
+        caught = struct.unpack(order + "I", data[at + 8:at + 12])[0]
+        yield data[at + 16:at + 16 + caught]
+        at += 16 + caught
+lan = {ipaddress.ip_address("10.9.0.1"), ipaddress.ip_address("10.9.0.2")}
+carried, leaks = 0, []
+for frame in frames(sys.argv[1]):
+    kind, rest = frame[12:14], frame[14:]
+    while kind == b"\x81\x00":
+        kind, rest = rest[2:4], rest[4:]
+    if kind != b"\x08\x00" or len(rest) < 20:
+        continue
+    source, to = ipaddress.ip_address(rest[12:16]), ipaddress.ip_address(rest[16:20])
+    if source not in lan or to not in lan:
+        continue
+    header = (rest[0] & 15) * 4
+    if rest[9] == 17 and len(rest) >= header + 6:
+        sport, dport, length = struct.unpack(">HHH", rest[header:header + 6])
+        if 51820 in (sport, dport):
+            carried += length - 8
+    elif rest[9] == 6 and len(rest) >= header + 4:
+        sport, dport = struct.unpack(">HH", rest[header:header + 4])
+        if 7443 not in (sport, dport):
+            leaks.append(f"{source}:{sport} > {to}:{dport}")
+print(carried, len(leaks), "; ".join(leaks[:10]))
+' "$work/lan.pcap" >"$work/meshed" || fail "the node's LAN packets could not be read"
+            read -r carried leaked rest <"$work/meshed"
+            [ "$leaked" = 0 ] || fail "$leaked TCP packet(s) between the nodes' LAN addresses, not to kithd's API port, went over the LAN: $rest"
+            [ "$carried" -ge 62914560 ] || fail "the WireGuard packets between the nodes carried $carried bytes, fewer than the 60 MiB the pod sent"
             # And off again: the switch removed, each node takes its mesh status back, nothing restarts.
             printf '[{"apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"home"},"spec":{"mesh":{"enabled":false}}}]' >"$work/switch.json"
             any POST /v1/apply "$work/switch.json" >/dev/null || fail "the Cluster with spec.mesh off was not applied"
@@ -113,5 +152,5 @@ EOF
             done
             [ "$(grep -ac 'Kernel command line' "$work/n1.log")" = 1 ] || fail "n1 restarted"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
-            echo "vm.sh: ok: two kith OS nodes started with no --mesh, no mesh; the Cluster's spec.mesh turned it on (kith0, an address in the cluster's /48 on each Node) with no reinstall and no restart; a pod on n1 sent through the Service of a pod on n2 over it (reached [$address]:80, every byte back); the switch off took each node's mesh status back"
+            echo "vm.sh: ok: two kith OS nodes started with no --mesh, no mesh; the Cluster's spec.mesh turned it on (kith0, an address in the cluster's /48 on each Node) with no reinstall and no restart; a pod on n1 sent through the Service of a pod on n2 over it (reached [$address]:80, every byte back; n1's LAN carried $carried bytes of WireGuard between the nodes and no TCP but kithd's API); the switch off took each node's mesh status back"
             exit 0

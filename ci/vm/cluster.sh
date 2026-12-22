@@ -443,7 +443,11 @@ EOF
             python3 -I "$root/ci/lan_bridge.py" $((port + 8)) $((port + 9)) "$work/cut" 2>"$work/bridge.err" &
             vms="$vms $!"
         fi
+        # (mesh: n1's LAN card kept, for mesh.sh to read what the nodes carried between them (T-1317). n1 only: the
+        # file name is shared, and n2 would write to it too.)
+        [ "$test" != mesh ] || dumps="-object filter-dump,id=lan-dump,netdev=lan,file=$work/lan.pcap"
         node 1 "--claim ${first:-}"
+        [ "$test" != mesh ] || dumps=''
         net_restrict=$keep
         tries=0
         until token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/n1.log" 2>/dev/null) && [ -n "$token" ] \
