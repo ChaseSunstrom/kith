@@ -2344,7 +2344,7 @@ mod tests {
         let note = bobs_note(0);
         for resource in kith_api::Resource::from_source(
             "apiVersion: kith.dev/v1\nkind: Role\nmetadata: { name: bob }\nspec: { rules: [\
-             { kinds: [Release, Source, ConfigMap], verbs: [apply, delete], namespaces: [shop] }] }\n---\n\
+             { kinds: [Release, Source, ConfigMap], verbs: [apply, delete], namespaces: [shop] }, { kinds: [Repository], verbs: [apply] }] }\n---\n\
              apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: { name: bob }\nspec: { role: bob, subjects: [bob] }\n",
         )
         .unwrap()
@@ -2390,6 +2390,24 @@ mod tests {
             };
             made
         };
+        // A system Source may also render a cluster-scoped Repository. Leaving the
+        // namespace check early must still leave both parts of the owner stamp intact.
+        let mut repo = named(
+            "Repository",
+            "catalog",
+            serde_json::json!({ "url": "https://example.org/r" }),
+        );
+        repo.metadata.namespace = None;
+        repo.metadata.annotations = held.clone();
+        let owner = "Source/kith-system/repo";
+        repo.metadata.annotations.insert(OWNER.into(), owner.into());
+        assert_eq!(admitted(&store, &apply(vec![repo.clone()])), Ok(()));
+        for field in [WRITER, KEY] {
+            let mut incomplete = repo.clone();
+            assert!(incomplete.metadata.annotations.remove(field).is_some());
+            let why = super::owned(&store, true, owner, &incomplete).unwrap_err();
+            assert!(why.contains(field), "{why}");
+        }
         let zeros = "0".repeat(64);
         for kind in ["Release", "Source"] {
             // The control: as the Source says, the writer and key both.

@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+use common::unique;
+
 struct Daemon {
     child: Child,
     dir: PathBuf,
@@ -386,32 +389,38 @@ spec:
         )
     };
 
+    let (hello_name, flaky_name, once_name, broken_name) =
+        (unique("hello"), unique("flaky"), unique("once"), unique("broken"));
     // Apply: both replicas come up, with the ConfigMap value in their environment.
     daemon.apply(&workload(
-        "hello",
+        &hello_name,
         "echo $GREETING from $(hostname); sleep 300",
         "always",
     ));
-    wait_for("hello to be ready", || daemon.status("Workload/hello")["ready"] == 2);
+    wait_for("hello to be ready", || {
+        daemon.status(&format!("Workload/{hello_name}"))["ready"] == 2
+    });
     let logs = daemon.dir.join("state/logs");
     let log = |id: &str| std::fs::read_to_string(logs.join(format!("{id}.out"))).unwrap_or_default();
     wait_for("the container's output", || {
-        log("w_default_hello_1_main").contains("hello from w_default_hello_1_main")
+        log(&format!("w_default_{hello_name}_1_main")).contains(&format!("hello from w_default_{hello_name}_1_main"))
     });
     assert!(daemon.ok(&["get", "Workload"]).contains("2/2 ready"));
 
     // Scaling up adds a replica and leaves the running ones alone.
-    let hello = workload("hello", "echo $GREETING from $(hostname); sleep 300", "always");
+    let hello = workload(&hello_name, "echo $GREETING from $(hostname); sleep 300", "always");
     daemon.apply(&hello.replace("replicas: 2", "replicas: 3"));
-    wait_for("the third replica", || daemon.status("Workload/hello")["ready"] == 3);
+    wait_for("the third replica", || {
+        daemon.status(&format!("Workload/{hello_name}"))["ready"] == 3
+    });
     assert_eq!(
-        log("w_default_hello_0_main").lines().count(),
+        log(&format!("w_default_{hello_name}_0_main")).lines().count(),
         1,
         "replica 0 was not restarted"
     );
     daemon.apply(&hello);
     wait_for("the third replica to go", || {
-        daemon.status("Workload/hello")["replicas"] == 2
+        daemon.status(&format!("Workload/{hello_name}"))["replicas"] == 2
     });
     // Stopped containers are collected, not left as zombies of kithd.
     let ps = Command::new("ps")
@@ -424,30 +433,34 @@ spec:
     );
 
     // A container that exits is restarted, and the status says so.
-    daemon.apply(&workload("flaky", "sleep 1; exit 3", "always"));
+    daemon.apply(&workload(&flaky_name, "sleep 1; exit 3", "always"));
     wait_for("flaky to be restarted", || {
-        let status = daemon.status("Workload/flaky");
+        let status = daemon.status(&format!("Workload/{flaky_name}"));
         status["containers"][0]["restarts"].as_u64() >= Some(1) && status["containers"][0]["exitCode"] == 3
     });
     // A changed Workload replaces its containers.
-    daemon.apply(&workload("hello", "echo changed; sleep 300", "always"));
+    daemon.apply(&workload(&hello_name, "echo changed; sleep 300", "always"));
     wait_for("the new revision to run", || {
-        log("w_default_hello_0_main").contains("changed")
+        log(&format!("w_default_{hello_name}_0_main")).contains("changed")
     });
 
     // restartPolicy Never: it runs once.
-    daemon.apply(&workload("once", "exit 0", "never"));
+    daemon.apply(&workload(&once_name, "exit 0", "never"));
     wait_for("once to finish", || {
-        daemon.status("Workload/once")["containers"][1]["state"] == "exited"
+        daemon.status(&format!("Workload/{once_name}"))["containers"][1]["state"] == "exited"
     });
-    assert_eq!(daemon.status("Workload/once")["containers"][0]["restarts"], 0);
+    assert_eq!(
+        daemon.status(&format!("Workload/{once_name}"))["containers"][0]["restarts"],
+        0
+    );
 
     // A Workload that cannot start says why.
-    daemon.apply(&workload("broken", "true", "always").replace(&image, "mirror.gcr.io/library/busybox:no-such-tag"));
+    daemon
+        .apply(&workload(&broken_name, "true", "always").replace(&image, "mirror.gcr.io/library/busybox:no-such-tag"));
     wait_for("broken to report", || {
-        daemon.status("Workload/broken")["containers"][0]["state"] == "failed"
+        daemon.status(&format!("Workload/{broken_name}"))["containers"][0]["state"] == "failed"
     });
-    assert!(daemon.status("Workload/broken")["containers"][0]["message"].is_string());
+    assert!(daemon.status(&format!("Workload/{broken_name}"))["containers"][0]["message"].is_string());
 
     // Delete: its containers go away, the others stay.
     let running = daemon.dir.join("state/runtime/state");
@@ -457,9 +470,11 @@ spec:
             .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
             .count()
     };
-    assert_eq!(count("w_default_hello_"), 2);
-    daemon.ok(&["delete", "Workload/hello"]);
-    wait_for("hello's containers to stop", || count("w_default_hello_") == 0);
+    assert_eq!(count(&format!("w_default_{hello_name}_")), 2);
+    daemon.ok(&["delete", &format!("Workload/{hello_name}")]);
+    wait_for("hello's containers to stop", || {
+        count(&format!("w_default_{hello_name}_")) == 0
+    });
 
     // Stopping kithd stops everything it started.
     daemon.stop();
@@ -481,12 +496,13 @@ fn image_rules_refuse_an_image_no_rule_key_signed() {
         format!("apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec:\n  images: {images}\n")
     };
     daemon.apply(&cluster(&format!("[{{ signedBy: [{key}] }}]")));
+    let plain_name = unique("plain");
     let workload = format!(
-        "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: plain }}\nspec:\n  template:\n    containers:\n      \
+        "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: {plain_name} }}\nspec:\n  template:\n    containers:\n      \
          - {{ name: main, image: '{image}', command: [sleep, '300'], resources: {{ memory: 32Mi, cpu: 250m }} }}\n"
     );
     daemon.apply(&workload);
-    let container = || daemon.status("Workload/plain")["containers"][0].clone();
+    let container = || daemon.status(&format!("Workload/{plain_name}"))["containers"][0].clone();
     wait_for("the unsigned image to be refused", || container()["state"] == "failed");
     let message = container()["message"].as_str().unwrap_or_default().to_string();
     assert!(
@@ -496,7 +512,7 @@ fn image_rules_refuse_an_image_no_rule_key_signed() {
     // The rule gone: the same Workload runs.
     daemon.apply(&cluster("[]"));
     wait_for("the image to run with no rule", || {
-        daemon.status("Workload/plain")["ready"] == 1
+        daemon.status(&format!("Workload/{plain_name}"))["ready"] == 1
     });
 }
 
@@ -649,29 +665,36 @@ fn logs_and_follow() {
         return;
     }
     let daemon = Daemon::start("logs");
+    let talk_name = unique("talk");
     daemon.apply(&exec(
         "Workload",
-        "talk",
+        &talk_name,
         "echo one; echo two; echo oops >&2; sleep 2; echo three",
         "",
     ));
     // -f prints what is there, then what arrives, and ends when the unit has.
-    assert_eq!(daemon.ok(&["logs", "Workload/talk", "-f"]), "one\ntwo\nthree\n");
-    assert_eq!(daemon.ok(&["logs", "Workload", "talk"]), "one\ntwo\nthree\n");
-    assert_eq!(daemon.ok(&["logs", "Workload/talk", "--tail", "1"]), "three\n");
     assert_eq!(
-        daemon.ok(&["logs", "Workload/talk", "--unit", "main", "--stderr"]),
+        daemon.ok(&["logs", &format!("Workload/{talk_name}"), "-f"]),
+        "one\ntwo\nthree\n"
+    );
+    assert_eq!(daemon.ok(&["logs", "Workload", &talk_name]), "one\ntwo\nthree\n");
+    assert_eq!(
+        daemon.ok(&["logs", &format!("Workload/{talk_name}"), "--tail", "1"]),
+        "three\n"
+    );
+    assert_eq!(
+        daemon.ok(&["logs", &format!("Workload/{talk_name}"), "--unit", "main", "--stderr"]),
         "oops\n"
     );
-    assert_eq!(daemon.ok(&["logs", "Workload/talk", "--previous"]), "");
+    assert_eq!(daemon.ok(&["logs", &format!("Workload/{talk_name}"), "--previous"]), "");
 
     // The file is found from the stored Workload, never from what was asked for.
-    let (code, _, err) = daemon.kith(&["logs", "Workload/talk", "--unit", "../../store.json"]);
+    let (code, _, err) = daemon.kith(&["logs", &format!("Workload/{talk_name}"), "--unit", "../../store.json"]);
     assert_eq!(code, 2);
     assert!(err.contains("has no unit `../../store.json`"), "{err}");
     assert!(
         daemon
-            .kith(&["logs", "Workload/talk", "--replica", "3"])
+            .kith(&["logs", &format!("Workload/{talk_name}"), "--replica", "3"])
             .2
             .contains("no replica 3")
     );
@@ -683,7 +706,7 @@ fn logs_and_follow() {
             .contains("a ConfigMap runs nothing")
     );
     assert!(daemon.kith(&["logs", "Workload/nope"]).2.contains("not found"));
-    let (code, _, err) = daemon.kith(&["--store", "s.json", "logs", "Workload/talk"]);
+    let (code, _, err) = daemon.kith(&["--store", "s.json", "logs", &format!("Workload/{talk_name}")]);
     assert_eq!(
         (code, err.as_str()),
         (2, "error: logs are kept by kithd: leave out --store\n")
@@ -698,10 +721,11 @@ fn logs_are_capped_and_removed() {
     const CAP: u64 = 4096;
     let daemon = Daemon::start_with("logcap", &["--log-cap", "4096"]);
     // About 10 kB a second, for as long as it lives.
+    let noisy = unique("noisy");
     let line = "x".repeat(99);
     daemon.apply(&exec(
         "Workload",
-        "noisy",
+        &noisy,
         &format!("while true; do echo {line}; sleep 0.01; done"),
         "",
     ));
@@ -709,14 +733,14 @@ fn logs_are_capped_and_removed() {
     let size = |name: &str| std::fs::metadata(logs.join(name)).map_or(0, |meta| meta.len());
     // Nothing pokes the controller here: its own tick (10 s) has to notice.
     wait_for("the log to be moved aside", || {
-        size("w_default_noisy_0_main.out.1") > CAP
+        size(&format!("w_default_{noisy}_0_main.out.1")) > CAP
     });
     // From then on the live file starts over every tick: it shrinks again and again, and is
     // never more than a tick's output (10 s at 10 kB/s, with room for a slow machine) above the cap.
     let tick_of_output = 10 * 10_000 * 2;
-    let (mut before, mut shrank) = (size("w_default_noisy_0_main.out"), 0);
+    let (mut before, mut shrank) = (size(&format!("w_default_{noisy}_0_main.out")), 0);
     wait_for("the log to start over twice more", || {
-        let now = size("w_default_noisy_0_main.out");
+        let now = size(&format!("w_default_{noisy}_0_main.out"));
         assert!(now < CAP + tick_of_output, "the log grew to {now} bytes");
         shrank += u32::from(now < before);
         before = now;
@@ -724,12 +748,12 @@ fn logs_are_capped_and_removed() {
     });
     assert!(
         daemon
-            .ok(&["logs", "Workload/noisy", "--previous", "--tail", "1"])
+            .ok(&["logs", &format!("Workload/{noisy}"), "--previous", "--tail", "1"])
             .contains(&line)
     );
 
     // Deleting the Workload removes its logs, old copy included.
-    daemon.ok(&["delete", "Workload/noisy"]);
+    daemon.ok(&["delete", &format!("Workload/{noisy}")]);
     wait_for("the logs to be removed", || {
         let files = std::fs::read_dir(&logs).unwrap().flatten();
         files.count() == 0
@@ -773,24 +797,29 @@ fn node_workload_runs_one_copy_alone() {
         return;
     }
     let daemon = Daemon::start("nodewl");
+    let agent_name = unique("agent");
     let agent = |selector: &str| {
         format!(
-            "apiVersion: kith.dev/v1\nkind: NodeWorkload\nmetadata: {{ name: agent }}\nspec:\n  {selector}\n  template:\n    \
+            "apiVersion: kith.dev/v1\nkind: NodeWorkload\nmetadata: {{ name: {agent_name} }}\nspec:\n  {selector}\n  template:\n    \
              exec: [{{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }}]\n"
         )
     };
     daemon.apply(&agent("selector: {}"));
-    wait_for("the copy", || daemon.status("NodeWorkload/agent")["ready"] == 1);
+    wait_for("the copy", || {
+        daemon.status(&format!("NodeWorkload/{agent_name}"))["ready"] == 1
+    });
     assert!(daemon.ok(&["get", "nodeworkload"]).contains("1/1 ready"));
-    wait_for("the copy's output", || daemon.log("n_default_agent_0_run") == "up\n");
+    wait_for("the copy's output", || {
+        daemon.log(&format!("n_default_{agent_name}_0_run")) == "up\n"
+    });
     // `kith logs` finds copy 0 though no scheduler numbered it.
-    assert_eq!(daemon.ok(&["logs", "nodeworkload/agent"]), "up\n");
+    assert_eq!(daemon.ok(&["logs", &format!("nodeworkload/{agent_name}")]), "up\n");
     // Nothing here has the labels a selector asks for.
     daemon.apply(&agent("selector: { role: edge }"));
     wait_for("the copy to stop", || {
-        daemon.status("NodeWorkload/agent")["replicas"] == 0
+        daemon.status(&format!("NodeWorkload/{agent_name}"))["replicas"] == 0
     });
-    assert_eq!(daemon.status("NodeWorkload/agent")["ready"], 0);
+    assert_eq!(daemon.status(&format!("NodeWorkload/{agent_name}"))["ready"], 0);
 }
 
 /// What a node's owner turned off where its kithd is started is not run there, whoever
@@ -824,17 +853,18 @@ fn node_policy_refuses_what_the_node_turned_off() {
         return;
     }
     let daemon = Daemon::start_with("policy", &["--node-policy", "no-exec-units"]);
-    daemon.apply(&exec("Workload", "tool", "echo ran", ""));
+    let tool = unique("tool");
+    daemon.apply(&exec("Workload", &tool, "echo ran", ""));
     wait_for("the Workload to say this node's policy refuses it", || {
-        let notes = daemon.status("workload/tool")["notes"].to_string();
+        let notes = daemon.status(&format!("workload/{tool}"))["notes"].to_string();
         notes.contains("execUnits is off") && notes.contains("--node-policy exec-units")
     });
-    let status = daemon.status("workload/tool");
+    let status = daemon.status(&format!("workload/{tool}"));
     assert!(
         status["containers"].as_array().is_none_or(|units| units.is_empty()),
         "{status}"
     );
-    assert_eq!(daemon.log("w_default_tool_0_main"), "", "nothing of it ran");
+    assert_eq!(daemon.log(&format!("w_default_{tool}_0_main")), "", "nothing of it ran");
 }
 
 #[test]
@@ -843,12 +873,13 @@ fn exec_units_run() {
         return;
     }
     let mut daemon = Daemon::start("exec");
+    let (tool, forker) = (unique("tool"), unique("forker"));
     daemon.apply(&format!(
         "{CONFIG}---
 apiVersion: kith.dev/v1
 kind: Workload
 metadata:
-  name: tool
+  name: {tool}
 spec:
   template:
     exec:
@@ -863,9 +894,9 @@ spec:
 "
     ));
     wait_for("the exec unit's output", || {
-        daemon.log("w_default_tool_0_run").lines().count() >= 2
+        daemon.log(&format!("w_default_{tool}_0_run")).lines().count() >= 2
     });
-    let out = daemon.log("w_default_tool_0_run");
+    let out = daemon.log(&format!("w_default_{tool}_0_run"));
     let mut lines = out.lines();
     // A process of this host: its pids are real ones here.
     let first: Vec<&str> = lines.next().unwrap().split(' ').collect();
@@ -875,7 +906,7 @@ spec:
     assert!(alive(pid) && alive(child));
     // In its own cgroup, with the limits asked for.
     let cgroup = lines.next().unwrap().strip_prefix("0::").unwrap();
-    assert!(cgroup.ends_with("/kith-w_default_tool_0_run"), "{cgroup}");
+    assert!(cgroup.ends_with(&format!("/kith-w_default_{tool}_0_run")), "{cgroup}");
     let cgroup = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
     let read = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap();
     assert_eq!(read("memory.max").trim(), (32 << 20).to_string());
@@ -890,33 +921,30 @@ spec:
 
     // A command that cannot start is an exit like any other: reported, retried.
     wait_for("the missing tool to be reported", || {
-        let status = daemon.status("Workload/tool");
+        let status = daemon.status(&format!("Workload/{tool}"));
         status["containers"][0]["exitCode"] == 127 && status["containers"][0]["restarts"].as_u64() >= Some(1)
     });
-    let err = std::fs::read_to_string(daemon.dir.join("state/logs/w_default_tool_0_missing.err")).unwrap();
+    let err = std::fs::read_to_string(daemon.dir.join(format!("state/logs/w_default_{tool}_0_missing.err"))).unwrap();
     assert!(err.contains("/no/such/tool"), "{err}");
 
     // It is supervised: killed, it comes back.
     Command::new("kill").args(["-9", pid]).status().unwrap();
     wait_for("the exec unit to be restarted", || {
-        daemon.status("Workload/tool")["containers"][1]["restarts"].as_u64() >= Some(1)
-            && daemon.status("Workload/tool")["containers"][1]["state"] == "running"
+        daemon.status(&format!("Workload/{tool}"))["containers"][1]["restarts"].as_u64() >= Some(1)
+            && daemon.status(&format!("Workload/{tool}"))["containers"][1]["state"] == "running"
     });
     // ...and what it had forked went with it, not on as an orphan.
     wait_for("the unit's child to be gone", || !alive(child));
 
     // Stopping kithd stops exec units too, children and cgroup included.
-    let out = daemon.log("w_default_tool_0_run");
+    let out = daemon.log(&format!("w_default_{tool}_0_run"));
     let second: Vec<&str> = out.lines().rev().nth(1).unwrap().split(' ').collect();
     assert!(alive(second[1]) && alive(second[2]));
     // Children that end while the unit lives on are collected too, not left as zombies of kithd.
-    daemon.apply(&exec(
-        "Workload",
-        "forker",
-        "(sleep 0.2 &) ; echo forked; sleep 300",
-        "",
-    ));
-    wait_for("forker to run", || daemon.log("w_default_forker_0_main") == "forked\n");
+    daemon.apply(&exec("Workload", &forker, "(sleep 0.2 &) ; echo forked; sleep 300", ""));
+    wait_for("forker to run", || {
+        daemon.log(&format!("w_default_{forker}_0_main")) == "forked\n"
+    });
     std::thread::sleep(Duration::from_millis(600));
     let ps = Command::new("ps")
         .args(["--ppid", &daemon.child.id().to_string(), "-o", "stat="])
@@ -945,26 +973,42 @@ fn jobs_run_to_completion() {
     }
 
     // Three runs, two at a time.
-    daemon.apply(&exec("Job", "ok", "echo run", "  completions: 3\n  parallelism: 2\n"));
-    wait_for("ok to finish", || state(&daemon, "ok") == "succeeded");
-    let status = daemon.status("Job/ok");
+    let boxed_name = unique("boxed");
+    let (ok_name, flaky_name, bad_name, twins_name, slow_name) = (
+        unique("ok"),
+        unique("flaky"),
+        unique("bad"),
+        unique("twins"),
+        unique("slow"),
+    );
+    daemon.apply(&exec(
+        "Job",
+        &ok_name,
+        "echo run",
+        "  completions: 3\n  parallelism: 2\n",
+    ));
+    wait_for("ok to finish", || state(&daemon, &ok_name) == "succeeded");
+    let status = daemon.status(&format!("Job/{ok_name}"));
     assert_eq!(
         (&status["state"], &status["succeeded"], &status["failed"]),
         (&"succeeded".into(), &3.into(), &0.into())
     );
     for run in 0..3 {
-        assert_eq!(daemon.log(&format!("j_default_ok_{run}_main")), "run\n");
+        assert_eq!(daemon.log(&format!("j_default_{ok_name}_{run}_main")), "run\n");
     }
-    assert_eq!(daemon.ok(&["logs", "Job/ok", "--replica", "2"]), "run\n");
+    assert_eq!(
+        daemon.ok(&["logs", &format!("Job/{ok_name}"), "--replica", "2"]),
+        "run\n"
+    );
     assert!(daemon.ok(&["get", "Job"]).contains("succeeded"));
 
     // Failed runs are retried, up to `retries` of them.
     let counter = daemon.dir.join("n");
     let count = counter.display();
     let flaky = format!("n=$(cat {count} 2>/dev/null || echo 0); echo $((n+1)) > {count}; [ $n -ge 2 ]");
-    daemon.apply(&exec("Job", "flaky", &flaky, "  retries: 2\n"));
-    wait_for("flaky to finish", || state(&daemon, "flaky") == "succeeded");
-    let status = daemon.status("Job/flaky");
+    daemon.apply(&exec("Job", &flaky_name, &flaky, "  retries: 2\n"));
+    wait_for("flaky to finish", || state(&daemon, &flaky_name) == "succeeded");
+    let status = daemon.status(&format!("Job/{flaky_name}"));
     assert_eq!(
         (&status["state"], &status["failed"]),
         (&"succeeded".into(), &2.into()),
@@ -972,49 +1016,61 @@ fn jobs_run_to_completion() {
     );
 
     // One failure too many and the Job has failed, saying why.
-    daemon.apply(&exec("Job", "bad", "echo try; exit 7", "  retries: 1\n"));
-    wait_for("bad to fail", || state(&daemon, "bad") == "failed");
-    let status = daemon.status("Job/bad");
+    daemon.apply(&exec("Job", &bad_name, "echo try; exit 7", "  retries: 1\n"));
+    wait_for("bad to fail", || state(&daemon, &bad_name) == "failed");
+    let status = daemon.status(&format!("Job/{bad_name}"));
     assert_eq!(status["failed"], 2);
     assert_eq!(status["message"], "run 0, main: exited with code 7");
-    assert_eq!(daemon.log("j_default_bad_0_main"), "try\ntry\n");
+    assert_eq!(daemon.log(&format!("j_default_{bad_name}_0_main")), "try\ntry\n");
     assert!(
         daemon
-            .ok(&["get", "Job/bad", "-o", "table"])
+            .ok(&["get", &format!("Job/{bad_name}"), "-o", "table"])
             .contains("failed: run 0, main: exited with code 7")
     );
 
     // A Job with nothing that can run says so instead of running forever.
-    let twins = exec("Job", "twins", "true", "").replace("name: main", "name: a_b");
+    let twins = exec("Job", &twins_name, "true", "").replace("name: main", "name: a_b");
     daemon.apply(&twins);
-    wait_for("twins to fail", || state(&daemon, "twins") == "failed");
+    wait_for("twins to fail", || state(&daemon, &twins_name) == "failed");
     assert_eq!(
-        daemon.status("Job/twins")["message"],
+        daemon.status(&format!("Job/{twins_name}"))["message"],
         "the template has nothing that can run"
     );
 
     // A Job that takes too long is stopped. (The time is checked on the controller's tick; applying wakes it.)
-    daemon.apply(&exec("Job", "slow", "sleep 300", "  timeoutSeconds: 1\n"));
+    daemon.apply(&exec("Job", &slow_name, "sleep 300", "  timeoutSeconds: 1\n"));
     wait_for("slow to time out", || {
         daemon.apply(CONFIG);
-        state(&daemon, "slow") == "failed"
+        state(&daemon, &slow_name) == "failed"
     });
-    assert_eq!(daemon.status("Job/slow")["message"], "not finished after 1 s");
-    assert_eq!(daemon.status("Job/slow")["containers"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        daemon.status(&format!("Job/{slow_name}"))["message"],
+        "not finished after 1 s"
+    );
+    assert_eq!(
+        daemon.status(&format!("Job/{slow_name}"))["containers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 
     // A restarted kithd does not run finished Jobs again.
     daemon.restart();
     daemon.apply(CONFIG);
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(daemon.log("j_default_ok_0_main"), "run\n");
-    assert_eq!(daemon.log("j_default_bad_0_main"), "try\ntry\n");
-    assert_eq!(state(&daemon, "ok"), "succeeded");
-    assert_eq!(state(&daemon, "bad"), "failed");
+    assert_eq!(daemon.log(&format!("j_default_{ok_name}_0_main")), "run\n");
+    assert_eq!(daemon.log(&format!("j_default_{bad_name}_0_main")), "try\ntry\n");
+    assert_eq!(state(&daemon, &ok_name), "succeeded");
+    assert_eq!(state(&daemon, &bad_name), "failed");
 
     // A changed Job is a new Job: it runs again.
-    daemon.apply(&exec("Job", "bad", "echo better", "  retries: 1\n"));
-    wait_for("bad to succeed", || state(&daemon, "bad") == "succeeded");
-    assert_eq!(daemon.log("j_default_bad_0_main"), "try\ntry\nbetter\n");
+    daemon.apply(&exec("Job", &bad_name, "echo better", "  retries: 1\n"));
+    wait_for("bad to succeed", || state(&daemon, &bad_name) == "succeeded");
+    assert_eq!(
+        daemon.log(&format!("j_default_{bad_name}_0_main")),
+        "try\ntry\nbetter\n"
+    );
 
     // Jobs run containers as well.
     let image = std::env::var("KITH_E2E_IMAGE").unwrap_or("mirror.gcr.io/library/busybox:1.36".into());
@@ -1022,7 +1078,7 @@ fn jobs_run_to_completion() {
         "apiVersion: kith.dev/v1
 kind: Job
 metadata:
-  name: boxed
+  name: {boxed_name}
 spec:
   template:
     containers:
@@ -1031,8 +1087,11 @@ spec:
         command: [sh, -c, 'echo from $(hostname)']
 "
     ));
-    wait_for("boxed to finish", || state(&daemon, "boxed") == "succeeded");
-    assert_eq!(daemon.log("j_default_boxed_0_main"), "from j_default_boxed_0_main\n");
+    wait_for("boxed to finish", || state(&daemon, &boxed_name) == "succeeded");
+    assert_eq!(
+        daemon.log(&format!("j_default_{boxed_name}_0_main")),
+        format!("from j_default_{boxed_name}_0_main\n")
+    );
 }
 
 /// `GET /v1/watch` over the raw socket: (status line, JSON body).
@@ -1244,6 +1303,7 @@ fn probes_gate_ready_and_restart() {
     let daemon = Daemon::start("probes");
     let unit = |name: &str| daemon.status(&format!("Workload/{name}"))["containers"][0].clone();
 
+    let web_name = unique("web");
     // Readiness: running is not ready until the probe passes, and not ready again when it stops passing.
     let port = free_port();
     let serve = format!(
@@ -1254,23 +1314,29 @@ fn probes_gate_ready_and_restart() {
         liveness: {{ tcp: {{ port: {port} }}, intervalSeconds: 1, failureThreshold: 3 }}
 "
     );
-    daemon.apply(&boxed("web", 1, "rolling", &serve, &probes));
-    wait_for("web to run, not ready yet", || unit("web")["state"] == "running");
+    daemon.apply(&boxed(&web_name, 1, "rolling", &serve, &probes));
+    wait_for("web to run, not ready yet", || unit(&web_name)["state"] == "running");
     assert_eq!(
         (
-            unit("web")["ready"].clone(),
-            daemon.status("Workload/web")["ready"].clone()
+            unit(&web_name)["ready"].clone(),
+            daemon.status(&format!("Workload/{web_name}"))["ready"].clone()
         ),
         (false.into(), 0.into())
     );
-    wait_for("web to be ready", || daemon.status("Workload/web")["ready"] == 1);
-    assert!(daemon.ok(&["get", "Workload/web", "-o", "table"]).contains("1/1 ready"));
+    wait_for("web to be ready", || {
+        daemon.status(&format!("Workload/{web_name}"))["ready"] == 1
+    });
+    assert!(
+        daemon
+            .ok(&["get", &format!("Workload/{web_name}"), "-o", "table"])
+            .contains("1/1 ready")
+    );
     wait_for("web to stop being ready", || {
-        daemon.status("Workload/web")["ready"] == 0
+        daemon.status(&format!("Workload/{web_name}"))["ready"] == 0
     });
     // Its port still answers, so it was never restarted.
     assert_eq!(
-        (unit("web")["state"].clone(), unit("web")["restarts"].clone()),
+        (unit(&web_name)["state"].clone(), unit(&web_name)["restarts"].clone()),
         ("running".into(), 0.into())
     );
 
@@ -1279,24 +1345,26 @@ fn probes_gate_ready_and_restart() {
     let port = free_port();
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let probes = format!("        liveness: {{ tcp: {{ port: {port} }}, intervalSeconds: 1, failureThreshold: 2 }}\n");
-    daemon.apply(&boxed("stuck", 1, "rolling", "echo up; sleep 300", &probes));
-    wait_for("stuck to run", || unit("stuck")["state"] == "running");
+    let stuck = unique("stuck");
+    daemon.apply(&boxed(&stuck, 1, "rolling", "echo up; sleep 300", &probes));
+    wait_for("stuck to run", || unit(&stuck)["state"] == "running");
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(unit("stuck")["restarts"], 0, "restarted though its probe passes");
+    assert_eq!(unit(&stuck)["restarts"], 0, "restarted though its probe passes");
     drop(listener);
-    wait_for("stuck to be restarted", || {
-        unit("stuck")["restarts"].as_u64() >= Some(1)
-    });
-    assert_eq!(unit("stuck")["exitCode"], 137);
+    wait_for("stuck to be restarted", || unit(&stuck)["restarts"].as_u64() >= Some(1));
+    assert_eq!(unit(&stuck)["exitCode"], 137);
     wait_for("stuck to be up again", || {
-        daemon.log("w_default_stuck_0_main").starts_with("up\nup\n")
+        daemon.log(&format!("w_default_{stuck}_0_main")).starts_with("up\nup\n")
     });
 
     // An exec probe is run in the container, and is no problem for the status to say.
     let probes = "        readiness: { exec: [\"true\"] }\n";
-    daemon.apply(&boxed("plain", 1, "rolling", "sleep 300", probes));
-    wait_for("plain to be ready", || daemon.status("Workload/plain")["ready"] == 1);
-    assert!(daemon.status("Workload/plain")["notes"][0].is_null());
+    let plain_name = unique("plain");
+    daemon.apply(&boxed(&plain_name, 1, "rolling", "sleep 300", probes));
+    wait_for("plain to be ready", || {
+        daemon.status(&format!("Workload/{plain_name}"))["ready"] == 1
+    });
+    assert!(daemon.status(&format!("Workload/{plain_name}"))["notes"][0].is_null());
 }
 
 /// Each variant changes one thing from `httpd -f -p PORT -h /tmp` as a pod: foreground or not,
@@ -1312,27 +1380,27 @@ fn httpd_variants_name_the_one_that_stops() {
     let unit = |name: &str| daemon.status(&format!("Workload/{name}"))["containers"][0].clone();
     let variants = [
         (
-            "base",
+            unique("base"),
             format!("httpd -f -p {} -h /tmp", free_port()),
             "    pod: true\n".to_string(),
         ),
         (
-            "not-foreground",
+            unique("not-foreground"),
             format!("httpd -p {} -h /tmp; sleep 300", free_port()),
             "    pod: true\n".to_string(),
         ),
         (
-            "www",
+            unique("www"),
             format!("mkdir -p /tmp/www; httpd -f -p {} -h /tmp/www", free_port()),
             "    pod: true\n".to_string(),
         ),
         (
-            "user-0",
+            unique("user-0"),
             format!("httpd -f -p {} -h /tmp", free_port()),
             "        runAsUser: 0\n    pod: true\n".to_string(),
         ),
     ];
-    let names: Vec<&str> = variants.iter().map(|(name, _, _)| *name).collect();
+    let names: Vec<&str> = variants.iter().map(|(name, _, _)| name.as_str()).collect();
     for (name, script, extra) in &variants {
         daemon.apply(&boxed(name, 1, "rolling", script, extra));
     }
@@ -1385,10 +1453,11 @@ fn a_writable_pod_runs_on_a_kithd_that_is_not_root() {
         return;
     }
     let daemon = Daemon::start("writable-pod");
-    let target = "Workload/writable";
-    let unit = || daemon.status(target)["containers"][0].clone();
+    let writable_name = unique("writable");
+    let target = format!("Workload/{writable_name}");
+    let unit = || daemon.status(&target)["containers"][0].clone();
     daemon.apply(&boxed(
-        "writable",
+        &writable_name,
         1,
         "rolling",
         "if touch /w 2>/dev/null; then echo ok; else echo denied; fi; sleep 300",
@@ -1399,14 +1468,14 @@ fn a_writable_pod_runs_on_a_kithd_that_is_not_root() {
         assert!(
             Instant::now() < deadline,
             "writable never ran: {}\nstderr: {:?}",
-            daemon.status(target),
-            daemon.kith(&["logs", target, "--stderr"]).1,
+            daemon.status(&target),
+            daemon.kith(&["logs", &target, "--stderr"]).1,
         );
         std::thread::sleep(Duration::from_millis(100));
     }
     let verdict = || {
         daemon
-            .kith(&["logs", target])
+            .kith(&["logs", &target])
             .1
             .lines()
             .find(|line| matches!(*line, "ok" | "denied"))
@@ -1432,12 +1501,17 @@ fn rolling_updates_keep_replicas_ready() {
     let port = free_port();
     let listen = || std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     // A replica that was ready stays so through 100 failures; a new one needs one success first.
+    let roll = unique("roll");
     let probe =
         format!("        readiness: {{ tcp: {{ port: {port} }}, intervalSeconds: 1, failureThreshold: 100 }}\n");
-    let version = |v: &str, strategy: &str| boxed("roll", 3, strategy, &format!("echo {v}; sleep 300"), &probe);
-    let ready = || daemon.status("Workload/roll")["ready"].as_u64().unwrap_or(0);
+    let version = |v: &str, strategy: &str| boxed(&roll, 3, strategy, &format!("echo {v}; sleep 300"), &probe);
+    let ready = || {
+        daemon.status(&format!("Workload/{roll}"))["ready"]
+            .as_u64()
+            .unwrap_or(0)
+    };
     let on = |v: &str| {
-        let has = |replica: u32| daemon.log(&format!("w_default_roll_{replica}_main")).contains(v);
+        let has = |replica: u32| daemon.log(&format!("w_default_{roll}_{replica}_main")).contains(v);
         (0..3).filter(|replica| has(*replica)).count()
     };
 
@@ -1457,7 +1531,7 @@ fn rolling_updates_keep_replicas_ready() {
             "the update went on past a replica that is not ready"
         );
     }
-    let notes = daemon.status("Workload/roll")["notes"].to_string();
+    let notes = daemon.status(&format!("Workload/{roll}"))["notes"].to_string();
     assert!(notes.contains("rolling update: replica 1 is next"), "{notes}");
 
     // Answer again: it goes on, one replica at a time, never more than one down.
@@ -1484,11 +1558,16 @@ fn config_changes_restart() {
           - name: GREETING
             configMap: { name: settings, key: greeting }
 ";
+    let (greeter, bystander) = (unique("greeter"), unique("bystander"));
     daemon.apply(CONFIG);
-    daemon.apply(&boxed("greeter", 2, "rolling", "echo $GREETING; sleep 300", env));
-    daemon.apply(&boxed("bystander", 1, "rolling", "echo here; sleep 300", ""));
+    daemon.apply(&boxed(&greeter, 2, "rolling", "echo $GREETING; sleep 300", env));
+    daemon.apply(&boxed(&bystander, 1, "rolling", "echo here; sleep 300", ""));
     let greeted = |with: &str| {
-        let has = |replica: u32| daemon.log(&format!("w_default_greeter_{replica}_main")).contains(with);
+        let has = |replica: u32| {
+            daemon
+                .log(&format!("w_default_{greeter}_{replica}_main"))
+                .contains(with)
+        };
         (0..2).filter(|replica| has(*replica)).count()
     };
     wait_for("greeter to greet", || greeted("hello") == 2);
@@ -1497,17 +1576,17 @@ fn config_changes_restart() {
     daemon.apply(&CONFIG.replace("hello", "goodbye"));
     wait_for("greeter to say goodbye", || greeted("goodbye") == 2);
     wait_for("greeter to be ready again", || {
-        daemon.status("Workload/greeter")["ready"] == 2
+        daemon.status(&format!("Workload/{greeter}"))["ready"] == 2
     });
     // ...and nothing else is.
-    assert_eq!(daemon.log("w_default_bystander_0_main"), "here\n");
-    assert_eq!(daemon.log("w_default_greeter_0_main"), "hello\ngoodbye\n");
+    assert_eq!(daemon.log(&format!("w_default_{bystander}_0_main")), "here\n");
+    assert_eq!(daemon.log(&format!("w_default_{greeter}_0_main")), "hello\ngoodbye\n");
 
     // A value that is gone stops nothing: what runs keeps the value it was started with.
     daemon.ok(&["delete", "ConfigMap/settings"]);
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(daemon.status("Workload/greeter")["ready"], 2);
-    assert_eq!(daemon.log("w_default_greeter_1_main"), "hello\ngoodbye\n");
+    assert_eq!(daemon.status(&format!("Workload/{greeter}"))["ready"], 2);
+    assert_eq!(daemon.log(&format!("w_default_{greeter}_1_main")), "hello\ngoodbye\n");
 }
 
 /// Ask the DNS server on `port` for the A record of `name`, over UDP or TCP: the address,
@@ -2921,6 +3000,8 @@ fn web_ui_is_served_and_asks_as_its_caller() {
 /// not and 101 for one that is. The UI's own page may open it (its Origin is the page's own); any other page may not.
 #[test]
 fn ui_exec_asks_the_exec_right_first_and_takes_only_the_uis_own_origin() {
+    let web_name = unique("web");
+    let (web_pod, web_j0) = (format!("{web_name}-0"), format!("{web_name}-j0"));
     let port = free_port();
     let listen: &'static str = Box::leak(format!("127.0.0.1:{port}").into_boxed_str());
     let args: &'static [&'static str] = Box::leak(Box::new(["--name", "alpha", "--listen", listen]));
@@ -2954,7 +3035,7 @@ metadata: { name: reader-reads }
 spec: { role: reader, subjects: [reader] }
 ",
     );
-    daemon.apply(&exec("Workload", "web", "sleep 300", "  replicas: 1\n"));
+    daemon.apply(&exec("Workload", &web_name, "sleep 300", "  replicas: 1\n"));
     for who in ["runner", "reader", "nobody"] {
         daemon.ok(&["identity", "cert", who, "--out", "."]);
     }
@@ -3009,7 +3090,7 @@ spec: { role: reader, subjects: [reader] }
     // Without the right: 403 before the request is read (a plain GET and an upgrade alike), for a pod that is
     // there and one that is not.
     for who in ["reader", "nobody"] {
-        for pod in ["web-0", "web-j0", "nosuch-0"] {
+        for pod in [web_pod.as_str(), web_j0.as_str(), "nosuch-0"] {
             for upgrading in [false, true] {
                 let (code, _, body) = ask(Some(who), pod, upgrading, &[]);
                 assert_eq!(code, 403, "{who} {pod} {upgrading}: {body}");
@@ -3027,7 +3108,7 @@ spec: { role: reader, subjects: [reader] }
         404,
         "a NodeWorkload's pod, to a caller without the right on NodeWorkload"
     );
-    assert_eq!(ask(None, "web-0", true, &[]).0, 401, "no certificate");
+    assert_eq!(ask(None, &web_pod, true, &[]).0, 401, "no certificate");
     // With it: a pod the store does not hold is 404 (as it is for kubectl), a pod it holds is the upgrade.
     // (A Job's pod the runner has no right on is nothing to it, as is a pod that is not there: T-1005.)
     for pod in ["nosuch-j0", "nosuch-0", "web"] {
@@ -3035,11 +3116,11 @@ spec: { role: reader, subjects: [reader] }
         assert!(code == 404 && body.contains("NotFound"), "{pod}: {code} {body}");
     }
     assert_eq!(
-        status("runner", "web-0", false, &[]),
+        status("runner", &web_pod, false, &[]),
         400,
         "the pod is there: a plain GET is not an upgrade"
     );
-    let (code, head, _) = ask(Some("runner"), "web-0", true, &[]);
+    let (code, head, _) = ask(Some("runner"), &web_pod, true, &[]);
     assert!(
         code == 101 && head.contains("sec-websocket-protocol: v4.channel.k8s.io"),
         "{code} {head}"
@@ -3047,9 +3128,9 @@ spec: { role: reader, subjects: [reader] }
 
     // The page's own origin, with what a browser says of itself: the shell opens. A foreign page's: 403.
     let own = format!("Origin: https://kith:{port}");
-    assert_eq!(status("runner", "web-0", true, &[&own]), 101);
+    assert_eq!(status("runner", &web_pod, true, &[&own]), 101);
     assert_eq!(
-        status("runner", "web-0", true, &[&own, "Sec-Fetch-Site: same-origin"]),
+        status("runner", &web_pod, true, &[&own, "Sec-Fetch-Site: same-origin"]),
         101
     );
     for (more, why) in [
@@ -3066,11 +3147,11 @@ spec: { role: reader, subjects: [reader] }
             "the browser says it is only same-site",
         ),
     ] {
-        let (code, _, body) = ask(Some("runner"), "web-0", true, &more);
+        let (code, _, body) = ask(Some("runner"), &web_pod, true, &more);
         assert!(code == 403 && body.contains("Forbidden"), "{why}: {code} {body}");
     }
     // (The right is asked before the Origin: a caller who may not is told so, whatever page it comes from.)
-    assert_eq!(status("reader", "web-0", true, &["Origin: https://evil.example"]), 403);
+    assert_eq!(status("reader", &web_pod, true, &["Origin: https://evil.example"]), 403);
     // The Kubernetes route keeps its rule: kubectl sends no Origin, so any is refused there, the UI's own too.
     let (code, _, body) = fetch(&[
         "--http1.1",
@@ -3086,7 +3167,7 @@ spec: { role: reader, subjects: [reader] }
         daemon.dir.join("runner.key").to_str().unwrap(),
         "-H",
         &own,
-        &format!("https://kith:{port}/api/v1/namespaces/default/pods/web-0/exec?command=sh"),
+        &format!("https://kith:{port}/api/v1/namespaces/default/pods/{web_pod}/exec?command=sh"),
     ]);
     assert!(code != 101, "{code} {body}");
 
@@ -3094,7 +3175,7 @@ spec: { role: reader, subjects: [reader] }
     let audit = daemon.ok(&["audit", "--tail", "200"]);
     let of = |who: &str, ok: bool| {
         audit.lines().any(|line| {
-            line.contains("pod default/web-0")
+            line.contains(&format!("pod default/{web_pod}"))
                 && line.split_whitespace().nth(1) == Some(who)
                 && line.ends_with(" ok") == ok
         })
@@ -3107,8 +3188,10 @@ spec: { role: reader, subjects: [reader] }
 /// the Status that says so, in the frames of the stream, as far as a shell would send its output.
 #[test]
 fn ui_exec_goes_through_the_forwarder_for_the_uis_own_origin_only() {
+    let web_name = unique("web");
+    let web_pod = format!("{web_name}-0");
     let daemon = Daemon::start("ui_exec_forwarded");
-    daemon.apply(&exec("Workload", "web", "sleep 300", "  replicas: 1\n"));
+    daemon.apply(&exec("Workload", &web_name, "sleep 300", "  replicas: 1\n"));
     let mut forwarder = Command::new(&daemon.kith)
         .args(["ui"])
         .current_dir(&daemon.dir)
@@ -3147,8 +3230,8 @@ fn ui_exec_goes_through_the_forwarder_for_the_uis_own_origin_only() {
         }
         String::from_utf8_lossy(&got).into_owned()
     };
-    let path = "/v1/exec/default/web-0?command=sh&stdin=true&stdout=true&stderr=true";
-    let said = open(origin, path);
+    let path = format!("/v1/exec/default/{web_pod}?command=sh&stdin=true&stdout=true&stderr=true");
+    let said = open(origin, &path);
     assert!(said.starts_with("HTTP/1.1 101"), "{said}");
     assert!(
         said.to_lowercase()
@@ -3158,11 +3241,11 @@ fn ui_exec_goes_through_the_forwarder_for_the_uis_own_origin_only() {
     // After the head: the frames of the stream, which carry what the session says of the pod.
     let frames = said.split_once("\r\n\r\n").unwrap().1;
     assert!(
-        frames.contains("w_default_web_0_main"),
+        frames.contains(&format!("w_default_{web_name}_0_main")),
         "the session answered on the stream: {said:?}"
     );
     // Another page's origin never reaches kithd; a pod it does not hold is the 404 of kubectl exec.
-    assert!(open("http://evil.example", path).starts_with("HTTP/1.1 403"));
+    assert!(open("http://evil.example", &path).starts_with("HTTP/1.1 403"));
     let said = open(origin, "/v1/exec/default/nosuch-0?command=sh");
     assert!(said.starts_with("HTTP/1.1 404"), "{said}");
     forwarder.kill().unwrap();
@@ -3448,6 +3531,7 @@ fn an_image_built_in_the_cluster_is_pulled_from_its_registry_and_run() {
         .or(musl.exists().then_some(musl));
     let program = fixed.clone().unwrap_or(daemon.kith.clone());
     let root = daemon.dir.join("state/volumes/default/out/root");
+    let build_name = unique("build");
     let build = format!(
         "mkdir -p {0}/bin && cp {1} {0}/bin/kith",
         root.display(),
@@ -3466,11 +3550,11 @@ metadata: {{ name: hello }}
 spec:
   volume: out
   tag: '1'
-  job: build
+  job: {build_name}
   entrypoint: [/bin/kith]
   cmd: [schema]
 ",
-        exec("Job", "build", &build, "")
+        exec("Job", &build_name, &build, "")
     ));
     wait_for("the image to be made", || {
         daemon.status("Image/hello")["digest"].is_string()
@@ -3526,10 +3610,11 @@ spec:
     if fixed.is_none() {
         return eprintln!("the image was not run: no static program (sh ci/musl.sh, or KITH_E2E_STATIC)");
     }
+    let run_name = unique("run");
     daemon.apply(&format!(
         "apiVersion: kith.dev/v1
 kind: Job
-metadata: {{ name: run }}
+metadata: {{ name: {run_name} }}
 spec:
   template:
     containers:
@@ -3538,17 +3623,17 @@ spec:
 "
     ));
     wait_for("what was built to run", || {
-        let status = daemon.status("Job/run");
+        let status = daemon.status(&format!("Job/{run_name}"));
         assert_ne!(
             status["state"],
             "failed",
             "{status} {}",
-            daemon.log("j_default_run_0_main")
+            daemon.log(&format!("j_default_{run_name}_0_main"))
         );
         status["state"] == "succeeded"
     });
     assert!(
-        daemon.log("j_default_run_0_main").contains("Workload"),
+        daemon.log(&format!("j_default_{run_name}_0_main")).contains("Workload"),
         "it ran `kith schema`"
     );
 }

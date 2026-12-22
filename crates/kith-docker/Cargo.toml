@@ -9,6 +9,8 @@ license.workspace = true
 serde_json.workspace = true
 # The container ID: SHA-256 (already in the kith binaries, which sign with it).
 ring = "0.17"
+# POLLHUP on a client's socket: a quiet attach ends when its client has gone (kithd has nix already).
+nix = { version = "0.29", default-features = false, features = ["poll"] }
 
 [lints]
 workspace = true

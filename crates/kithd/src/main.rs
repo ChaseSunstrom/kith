@@ -336,6 +336,8 @@ pub struct Shared {
     /// locked, so a reader under the lock sees the generation that matches what it reads.
     /// Starts at the clock (ms) so a restarted kithd never repeats a number a client holds.
     pub generation: watch::Sender<u64>,
+    /// What each generation changed, for `watch?delta=1`. Bumped through [`api::Moves::bump`] only.
+    pub moves: Arc<Mutex<api::Moves>>,
     /// `None` in agent mode: one node, nothing on the network.
     pub cluster: Option<cluster::Cluster>,
     /// Which nodes were heard from, and when.
@@ -363,6 +365,8 @@ pub struct Shared {
     pub exits: Mutex<exits::Exits>,
     /// The exec sessions open on this node, by caller: the caps are this node's.
     pub sessions: Arc<pod_exec::Sessions>,
+    /// The port-forward sessions open on this node, by caller: the caps are this node's too.
+    pub forwards: Arc<kube::portforward::Forwards>,
     /// The Releases' and Sources' steps the store refused, by owner (`releases::carry_out`).
     pub refused: Mutex<std::collections::BTreeMap<String, releases::Refusal>>,
     /// Dry runs (`/v1/diff`, `apply?dryRun`) at once, from asking admission to the answer:
@@ -806,10 +810,14 @@ async fn replica(
     let changed = Arc::new(Notify::new());
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let generation = watch::channel(clock.map_or(0, |d| d.as_millis() as u64)).0;
+    let moves = Arc::new(Mutex::new(api::Moves::default()));
     let poke = {
-        let (changed, generation) = (changed.clone(), generation.clone());
-        Arc::new(move || {
-            generation.send_modify(|g| *g += 1);
+        let (changed, generation, moves) = (changed.clone(), generation.clone(), moves.clone());
+        Arc::new(move |keys: Option<Vec<String>>| {
+            moves
+                .lock()
+                .expect("a handler panicked holding the change log")
+                .bump(&generation, keys);
             changed.notify_one();
         })
     };
@@ -849,6 +857,7 @@ async fn replica(
         audit,
         wasm: Arc::default(),
         generation,
+        moves,
         members: members::Members::new(name),
         mesh: Mutex::default(),
         mesh_port: watch::channel(None).0,
@@ -861,6 +870,7 @@ async fn replica(
         lost_majority: Default::default(),
         exits: Mutex::default(),
         sessions: Arc::default(),
+        forwards: Arc::default(),
         refused: Mutex::default(),
         dry_runs: tokio::sync::Semaphore::new(DRY_RUNS),
         order: tokio::sync::RwLock::default(),

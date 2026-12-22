@@ -563,18 +563,19 @@ mod tests {
 
     #[tokio::test]
     async fn liveness_waits_for_a_first_success() {
-        // A port nothing listens on yet, then something does, then it is gone. (Held bound
-        // but not listening until then: freed, another test could take it, answer once and
-        // go, and the probe would see a success and a failure while still starting.)
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = socket.local_addr().unwrap().port();
+        use tokio::io::AsyncBufReadExt;
+
+        // Keep this port for the entire test. Drive the transitions with real replies so
+        // that another test cannot take the port between the success and the failure.
+        let address = std::net::Ipv4Addr::LOCALHOST;
+        let listener = tokio::net::TcpListener::bind((address, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let check = Check {
             port,
-            path: None,
+            path: Some("/live".into()),
             exec: None,
-            every: Duration::from_secs(1),
-            timeout: Duration::from_secs(1),
+            every: Duration::from_millis(20),
+            timeout: Duration::from_secs(2),
             threshold: 1,
             start: None,
         };
@@ -587,20 +588,31 @@ mod tests {
             health.live = ok
         });
         let story = async {
-            tokio::time::sleep(Duration::from_millis(2500)).await;
-            assert!(health.borrow().live, "killed while still starting");
-            let listener = socket.listen(16).unwrap();
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            drop(listener);
-            let down = health.wait_for(|health| !health.live);
-            tokio::time::timeout(Duration::from_secs(5), down)
-                .await
-                .unwrap()
-                .unwrap();
+            for status in ["503 Busy", "503 Busy", "200 OK", "503 Busy"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                // Each request starts only after the preceding result has been handled.
+                assert!(health.borrow().live, "killed before the first success");
+                let reply = format!("HTTP/1.0 {status}\r\nContent-Length: 0\r\n\r\n");
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            health.wait_for(|health| !health.live).await.unwrap();
+            assert!(
+                std::net::TcpListener::bind((address, port)).is_err(),
+                "probe port was released"
+            );
         };
         tokio::select! {
             _ = watching => unreachable!(),
-            _ = story => {}
+            result = tokio::time::timeout(Duration::from_secs(10), story) => result.unwrap(),
         }
     }
 

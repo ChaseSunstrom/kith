@@ -1,7 +1,5 @@
-# The node the Volume begins on: a node's name (kith get nodes). Set it: this one is a placeholder
-# that no node has, and an empty one is refused. A name that is a number is a number to --set:
-# quote it for YAML, --set 'node="2"'.
-node: your-node
+# Set node to a name from kith get nodes. There is no default.
+# Quote a numeric name for YAML with --set 'node="2"'.
 # Your image: the tools you work with (a shell, git, a toolchain, your agent) are in it. The package
 # ships no image, so the tools come only from yours: set it (this one is a placeholder that no
 # registry serves, and a pod from it has none of those tools).

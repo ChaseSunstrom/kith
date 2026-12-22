@@ -38,7 +38,10 @@ kith package render packages/web --name shop | kith apply -f -
 - Output is checked like any resource (an error shows the rendered line), put in the release's
   namespace unless it names one, and labelled `kith.dev/release` and `kith.dev/package`.
 - `values.schema.json` may use `type`, `properties`, `required`, `additionalProperties`, `items`,
-  `enum` and the `minimum`/`maximum` family; `lint` says so about any other keyword.
+  `enum` and the `minimum`/`maximum` family. Run `kith package lint` to check the schema and templates.
+- For a required top-level setting without a default, give its property an `examples` array.
+  Only lint uses the first example. It checks that value against the schema and leaves every
+  existing default in place. A render or install still needs the setting from the caller.
 
 ### Releases
 
@@ -158,7 +161,8 @@ kith apply -f - <<< '{"apiVersion": "kith.dev/v1", "kind": "Secret", "metadata":
 kith package render packages/selkies --name desk | kith apply -f -
 ```
 
-A workspace to develop in: [`packages/kith-dev`](../../packages/kith-dev) renders a Volume (one
+Choose an existing node with `--set node=alpha` for [`packages/kith-dev`](../../packages/kith-dev).
+This development workspace needs a node name to render its Volume (one
 plain copy on its node by default; one encrypted copy when you set `encrypted=true` on kith OS
 with two nodes or more; `replicas` 2 or more for plain copies on other nodes, knowingly) and
 one pod that mounts it, as the `user` you name, holding 2 CPUs and 4Gi, with the DeviceClaims you

@@ -107,7 +107,9 @@ pub struct Machine {
     /// How far the snapshot file goes. Held while it is written: Raft may build one
     /// snapshot while it installs another, and the older must not replace the newer.
     saved: Arc<Mutex<Option<LogId<u64>>>>,
-    changed: Arc<dyn Fn() + Send + Sync>,
+    /// Called after each batch of entries is applied, with the keys the batch changed (what
+    /// [`State::touched`] keeps); `None` when it replaced the store, or Raft cannot say which keys.
+    changed: Arc<dyn Fn(Option<Vec<String>>) + Send + Sync>,
     /// What each entry is asked once the store is in format 3 ([`crate::Check`]).
     check: crate::Check,
     /// The index of the last write applied here whose log entry holds a wrapped key the
@@ -118,7 +120,11 @@ pub struct Machine {
 impl Machine {
     /// Start from the snapshot in `dir`, or empty. One from before a NodeKey kept one
     /// revision is cut, and written so at once.
-    pub fn open(dir: &Path, changed: Arc<dyn Fn() + Send + Sync>, check: crate::Check) -> Result<Machine, String> {
+    pub fn open(
+        dir: &Path,
+        changed: Arc<dyn Fn(Option<Vec<String>>) + Send + Sync>,
+        check: crate::Check,
+    ) -> Result<Machine, String> {
         let file = dir.join("snapshot.json");
         let mut saved = match std::fs::read(&file) {
             Ok(bytes) => Some(read(&bytes, &file)?),
@@ -232,6 +238,8 @@ impl RaftStateMachine<TypeConfig> for Machine {
     {
         let mut replies = Vec::new();
         let mut forgot = None;
+        // The keys this batch changed, for `changed`: `None` once one entry replaced the store.
+        let mut moved = Some(Vec::new());
         {
             let mut state = self.state();
             for entry in entries {
@@ -272,7 +280,12 @@ impl RaftStateMachine<TypeConfig> for Machine {
                                 Err(refused)
                             }
                         };
-                        let keys = keys.map(|named| named.into_iter().chain(crate::changed(&reply)).collect());
+                        let keys: Option<Vec<String>> =
+                            keys.map(|named| named.into_iter().chain(crate::changed(&reply)).collect());
+                        match (&keys, moved.as_mut()) {
+                            (Some(named), Some(all)) => all.extend(named.iter().cloned()),
+                            _ => moved = None,
+                        }
                         state.note(entry.log_id.index, keys);
                         // (The entry is in the log as it was sent: refused, or a revision of
                         // what it brought in cut, its wrapped key is there still.)
@@ -288,7 +301,7 @@ impl RaftStateMachine<TypeConfig> for Machine {
                     }
                 });
             }
-            (self.changed)();
+            (self.changed)(moved);
         }
         if let Some(forgot) = forgot {
             self.forgot.send_replace(forgot);
@@ -329,7 +342,7 @@ impl RaftStateMachine<TypeConfig> for Machine {
         next.store.continue_changes(&state.store);
         *state = next;
         state.forget();
-        (self.changed)();
+        (self.changed)(None);
         Ok(())
     }
 
@@ -351,7 +364,7 @@ mod depth_tests {
             let dir = std::env::temp_dir().join(format!("kith-snapshot-depth-{}-{levels}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let machine = Machine::open(&dir, Arc::new(|| {}), crate::tests::any()).unwrap();
+            let machine = Machine::open(&dir, Arc::new(|_| {}), crate::tests::any()).unwrap();
             let mut state = State::default();
             state.store.apply(crate::tests::deep(levels)).unwrap();
             let snapshot = Saved {

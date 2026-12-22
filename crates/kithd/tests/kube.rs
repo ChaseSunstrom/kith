@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+use common::unique;
+
 /// One kithd, an Identity that may do everything, and a kubeconfig that is that Identity.
 struct Cluster {
     child: Child,
@@ -2159,18 +2162,6 @@ fn access_port_forward_sessions_are_bounded_per_caller() {
     eventually("carol's places are free again", 10, || {
         cluster.reply_in(2, "carol", "GET", &pod, &FORWARD, None) == "101"
     });
-}
-
-/// A Workload name no other test or run shares: a unit's systemd name (`w_team_NAME_0_main`) and container id are made
-/// from it, and a kithd that sets up a name another kithd runs kills that one's unit (exit 137, restarts, a pod that is
-/// Pending). The process id tells runs (lanes) apart, the counter tests of one run; short, for the 52-character limit.
-fn unique(base: &str) -> String {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    format!(
-        "{base}{:x}x{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
 }
 
 /// `with_team`, and a Workload of one exec unit that runs on this host (its unique name returned), shown to kubectl

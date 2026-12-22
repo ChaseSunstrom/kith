@@ -1509,6 +1509,7 @@ fn stage(from: &Path, digest: &str, dir: &Path) -> Result<PathBuf, String> {
         }
         out.sync_all()
             .and_then(|()| std::fs::rename(&new, &file))
+            .and_then(|()| kith_api::sync_parent(&file))
             .map_err(|e| format!("staging the new kithd in {}: {e}", dir.display()))
     })();
     if let Err(e) = wrote {

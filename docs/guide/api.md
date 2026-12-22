@@ -169,6 +169,17 @@ including a status update, wakes the watch. The `kind` filter limits the resourc
 reply, so the generation can advance while your list stays the same. After `wait` seconds
 (25 by default and at most), the server returns the current state even if nothing changed.
 
+A client that keeps a list can ask for only what changed: add `delta=1` to a watch with
+`after`. The reply then has `"delta": true`, the changed resources you may watch in
+`resources`, and the keys of the ones you may watch that are gone in `deleted`. Apply
+them to the list you hold: replace or add each resource, and remove each deleted key. The
+server answers with the whole list instead (no `delta` field) when it cannot say what
+changed: the generation is older than its record, a change did not record its keys, or a
+Role, a RoleBinding or an Identity changed, since what you may see may then have changed.
+Every reply has an `instance`, which is the same for one kithd run and differs after a
+restart. Send it back with `after` (as `instance=`), because a generation is only
+comparable within one run: a question with another instance, or none, is answered whole.
+
 The workload controller has no debounce. A change wakes it immediately. A process exit
 or a pending deadline can also wake it, and it checks again after at most 10 seconds
 when idle.

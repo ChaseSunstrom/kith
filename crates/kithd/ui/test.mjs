@@ -5,7 +5,7 @@
 //    (the Rust test `ui_forms` writes that file from the real schemas and runs this).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, prune, resolve, resourceOf, scanPane, secretValue, shape, summary, written } from './forms.js';
+import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, prune, question, remembered, resolve, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
 import { installPart } from './install.js';
 import { MOST, draw as drawCode, qr } from './qr.js';
 import { PANELS, RANGES, busiest, dashPart, format, hues, line, rangeOf, scale, tiles, times } from './dash.js';
@@ -712,6 +712,53 @@ assert.equal(summary({ status: { ready: 0, replicas: 1, containers: [{ message: 
   assert.deepEqual(asked, [['GET', 'scan/a?image=img%3A1']]);
   const shown = JSON.stringify(out.children);
   assert.ok(shown.includes('openssl') && shown.includes('3.0.11-1') && shown.includes('DSA-5532-1 CVE-2023-5678'), shown);
+}
+
+// A watch's delta: a changed resource replaces its key's (or joins the list), a deleted key goes,
+// and the list comes out in key order, as the store keeps it. The list it was given is not changed.
+{
+  const node = (name, state, revision = 1) => ({ kind: 'Node', metadata: { name, revision }, status: { state } });
+  const web = { kind: 'Workload', metadata: { name: 'web', namespace: 'shop', revision: 1 }, spec: {} };
+  const before = [node('a', 'ready'), node('b', 'ready'), web];
+  const changed = merged(before, { resources: [node('b', 'down', 2), node('c', 'ready')], deleted: ['Node/a', 'Workload/shop/gone'] });
+  assert.deepEqual(changed.map(keyOf), ['Node/b', 'Node/c', 'Workload/shop/web']);
+  assert.deepEqual(changed[0], node('b', 'down', 2));
+  assert.deepEqual(merged(before, { resources: [], deleted: [] }).map(keyOf), before.map(keyOf).sort());
+  assert.equal(before[1].status.state, 'ready', 'the list it was given is not changed');
+}
+
+// An apply's answer goes into the page's list unless the list holds a newer revision of its key,
+// or the watch reported the key gone after the request was sent (`sent`: the generation then).
+{
+  const node = (name, revision) => ({ kind: 'Node', metadata: { name, revision }, status: {} });
+  const list = [node('a', 5)];
+  const revisions = (out) => out.map((resource) => resource.metadata.revision);
+  assert.deepEqual(revisions(absorbed(list, node('a', 6), { sent: 1, gone: new Map() })), [6]);
+  assert.equal(absorbed(list, node('a', 5), { sent: 1, gone: new Map() }), list, 'same revision: nothing to do');
+  assert.equal(absorbed(list, node('a', 4), { sent: 1, gone: new Map() }), list, 'an older answer is not put back');
+  assert.deepEqual(absorbed([], node('b', 1), { sent: 1, gone: new Map() }).map(keyOf), ['Node/b']);
+  // Reported gone at generation 9, after the request was sent at 8: not brought back.
+  assert.deepEqual(absorbed([], node('b', 1), { sent: 8, gone: new Map([['Node/b', 9]]) }), []);
+  // Reported gone at 7, before the request was sent at 8: the answer stands.
+  assert.deepEqual(absorbed([], node('b', 1), { sent: 8, gone: new Map([['Node/b', 7]]) }).map(keyOf), ['Node/b']);
+  // Asked in poll mode (no generation to compare): a key reported gone is still not brought back.
+  assert.deepEqual(absorbed([], node('b', 1), { sent: null, gone: new Map([['Node/b', 9]]) }), []);
+  assert.deepEqual(absorbed([], node('b', 1), { sent: null, gone: new Map() }).map(keyOf), ['Node/b']);
+}
+
+// The keys a whole list drops, and the watch question: `delta=1` unless the next answer must be whole.
+{
+  const node = (name) => ({ kind: 'Node', metadata: { name }, status: {} });
+  assert.deepEqual(vanished([node('a'), node('b')], [node('b')]), ['Node/a']);
+  assert.equal(question(7, 'i1', false), '?after=7&instance=i1&delta=1');
+  assert.equal(question(7, 'i1', true), '?after=7&instance=i1');
+  assert.equal(question(7, null, false), '?after=7&delta=1');
+  // Keys reported gone are remembered, and no more than 1000 of them.
+  const gone = new Map();
+  for (let i = 0; i < 1001; i++) remembered(gone, 'Node/n' + i, i);
+  assert.equal(gone.size, 1000);
+  assert.equal(gone.has('Node/n0'), false, 'the oldest goes first');
+  assert.equal(gone.get('Node/n1000'), 1000);
 }
 
 // A diff, line by line.

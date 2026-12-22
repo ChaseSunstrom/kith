@@ -4,7 +4,7 @@
 //
 // What is shown is other people's text (names, messages, logs): it goes into the page as
 // text nodes only, and the page's policy allows no script or style but its own files.
-import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, resourceOf, scanPane, secretValue, shape, summary, written } from './forms.js';
+import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
 import { installPart } from './install.js';
 import { packagesView, versionsView, rolloutView } from './views.js';
 import { dashPart } from './dash.js';
@@ -32,6 +32,12 @@ const state = {
   kinds: [],
   resources: [],
   generation: null,
+  /** The kithd the generation is from (its instance): a question about another one is answered whole. */
+  instance: null,
+  /** The keys the watch reported gone, and at which generation (see `absorb`). */
+  gone: new Map(),
+  /** The next question is asked whole: after an apply, a delete or a rollback of this page's. */
+  whole: false,
   /** What is in view: 'dash' (the overview), 'events', 'packages', 'install' or 'board' (a kind's resources). */
   view: 'dash',
   /** The kind listed in panel 03. */
@@ -572,6 +578,8 @@ async function review() {
     return say($('check'), error.message, 'bad');
   }
   const changes = plan.filter((change) => change.action !== 'unchanged').length;
+  // (The generation the request was sent at: a delete the watch reports after it is not undone.)
+  let sent = null;
   const done = await ask({
     title: changes ? `Apply ${changes} change${changes > 1 ? 's' : ''}?` : 'Nothing would change',
     body: planView(plan),
@@ -582,22 +590,25 @@ async function review() {
         plan = now;
         throw Object.assign(new Error('The cluster changed while this was open: this is what applying would do now.'), { body: planView(now) });
       }
+      sent = state.generation;
       return api('POST', 'apply', resources);
     },
   });
   if (!done) return;
   toast(done.map((change) => `${change.action} ${keyOf(change.after)}`).join(' · '));
   state.draft = null;
-  done.forEach((change) => absorb(change.after));
+  done.forEach((change) => absorb(change.after, sent));
   // (Where the first of them is: the address says so, and the address is followed.)
   const target = `#/${path(keyOf(done[0].after))}`;
   if (location.hash === target) open(keyOf(done[0].after));
   else location.hash = target;
 }
 
-/** What kithd just said a resource is, ahead of the watch saying so. */
-function absorb(resource) {
-  state.resources = [...state.resources.filter((other) => keyOf(other) !== keyOf(resource)), resource];
+/** What kithd just said a resource is, ahead of the watch saying so (see `absorbed`). The next
+ *  question is asked whole, so the watch then settles what the list holds. */
+function absorb(resource, sent) {
+  state.resources = absorbed(state.resources, resource, { sent, gone: state.gone });
+  state.whole = true;
 }
 
 async function remove() {
@@ -612,7 +623,11 @@ async function remove() {
   if (!done) return;
   toast(`deleted ${key}`);
   state.draft = null;
+  // (The delete is at the generation after the last one seen: an apply sent before it is not brought back.)
+  if (state.generation != null) remembered(state.gone, key, state.generation + 1);
   state.resources = state.resources.filter((resource) => keyOf(resource) !== key);
+  // (Asked whole next: what the watch last said of this key is not what the list holds now.)
+  state.whole = true;
   location.hash = `#/${state.kind}`;
 }
 
@@ -630,15 +645,19 @@ async function historyPane() {
   const back = async (was) => {
     const to = was.resource.metadata.revision;
     const plan = await api('POST', 'diff', [written(was.resource)]);
+    let sent = null;
     const done = await ask({
       title: `Roll ${key} back to revision ${to}?`,
       body: planView(plan),
       yes: 'Roll back',
-      act: () => api('POST', `rollback/${path(key)}?to=${to}`),
+      act: () => {
+        sent = state.generation;
+        return api('POST', `rollback/${path(key)}?to=${to}`);
+      },
     });
     if (!done) return;
     toast(`${key} is as it was at revision ${to}`);
-    absorb(done.after);
+    absorb(done.after, sent);
     state.draft = null;
     open(key);
   };
@@ -862,11 +881,24 @@ async function watch() {
   // part way is not left waiting for the cluster's next change.)
   let drawn = false;
   for (;;) {
+    // (Asked whole once after this page changed the store: its copy then is what kithd says.)
+    const whole = state.whole;
+    state.whole = false;
     try {
-      const after = state.generation == null || poll || !drawn ? '' : `?after=${state.generation}`;
+      // (Once drawn, a change since the generation held comes as a delta: only what changed. The
+      // whole list is asked for at the start, and kithd answers whole where it cannot say.)
+      const after = state.generation == null || poll || !drawn ? '' : question(state.generation, state.instance, whole);
       const got = poll ? { generation: null, resources: await api('GET', 'resources') } : await api('GET', `watch${after}`);
+      if (got.delta) {
+        for (const key of got.deleted) remembered(state.gone, key, got.generation);
+        for (const resource of got.resources) state.gone.delete(keyOf(resource));
+        state.resources = merged(state.resources, got);
+      } else {
+        if (got.generation != null) for (const key of vanished(state.resources, got.resources)) remembered(state.gone, key, got.generation);
+        state.resources = got.resources;
+      }
       state.generation = got.generation;
-      state.resources = got.resources;
+      state.instance = got.instance ?? state.instance;
       await kinds();
       linked('ok', 'live');
       // (What kithd warns of: nodes' keys held, and no recovery key anybody was shown.)
@@ -892,6 +924,8 @@ async function watch() {
       $('updated').title = got.generation == null ? '' : `the cluster's state, generation ${got.generation}`;
       if (poll) await sleep(5000);
     } catch (error) {
+      // (The question was not answered: the next one is whole, as this one was meant to be.)
+      state.whole ||= whole;
       // (May list but not watch: asked every few seconds instead.)
       if (error.status === 403 && !poll) poll = true;
       else {

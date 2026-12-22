@@ -5397,7 +5397,9 @@ mod tests {
         let (book, prefix) = meshed("a cluster");
         // The first call runs at once, and takes longer than the wait, so the two behind it wait past
         // it. The wait is a generous second, not the time a loaded machine may take to start the first.
-        let took = Duration::from_millis(1500);
+        // (Three seconds: three times the wait, so that asks two and three are refused on a loaded machine too,
+        // and still under the five-second read timeout of this test's socket.)
+        let took = Duration::from_secs(3);
         let root = Direct::with(
             Fake {
                 took: Some(took),
@@ -5420,7 +5422,7 @@ mod tests {
             }
             (1..=3).map(|_| raw_back(&end).unwrap().0).collect::<Vec<_>>()
         });
-        // (The second and the third waited behind the first's one and a half seconds: past the second.)
+        // (The second and the third waited behind the first's three seconds: past the second.)
         for back in &backs[1..] {
             assert!(refusal(back).contains("past its deadline"), "{back}");
         }

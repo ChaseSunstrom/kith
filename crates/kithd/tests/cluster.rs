@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+use common::unique;
+
 /// How many times its base a deadline is given: the 1-minute load average over the CPU count,
 /// at least 1 and at most 4 (a host loaded past that is not waited on for ever).
 fn patience(load: f64, cpus: usize) -> f64 {
@@ -2800,12 +2803,14 @@ fn a_worker_writes_only_what_it_says_of_itself() {
         alpha.kith(&["get", "node"]).1.matches("ready at").count() == 2
     });
     // What it says of itself goes through: its copy of a NodeWorkload runs and is said to.
-    let agent = "apiVersion: kith.dev/v1\nkind: NodeWorkload\nmetadata: { name: agent }\nspec:\n  \
-        template:\n    exec: [{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }]\n";
+    let name = unique("agent");
+    let agent = "apiVersion: kith.dev/v1\nkind: NodeWorkload\nmetadata: { name: {name} }\nspec:\n  \
+        template:\n    exec: [{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }]\n"
+        .replace("{name}", &name);
     std::fs::write(alpha.dir.join("agent.yaml"), agent).unwrap();
     alpha.ok(&["apply", "-f", "agent.yaml"]);
     wait_for("the worker's copy to be said to run", || {
-        let agent = alpha.ok(&["get", "nodeworkload/agent", "-o", "json"]);
+        let agent = alpha.ok(&["get", &format!("nodeworkload/{name}"), "-o", "json"]);
         let agent: serde_json::Value = serde_json::from_str(&agent).unwrap();
         let units = agent["status"]["containers"].as_array().cloned().unwrap_or_default();
         units
@@ -3402,12 +3407,15 @@ fn workloads_move_off_a_lost_node() {
         alpha.kith(&["get", "node"]).1.matches("ready at").count() == 3
     });
 
-    let web = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web }\nspec:\n  replicas: 3\n  template:\n    \
-        exec: [{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }]\n";
+    let name = unique("web");
+    let web =
+        "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: {name} }\nspec:\n  replicas: 3\n  template:\n    \
+        exec: [{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }]\n"
+            .replace("{name}", &name);
     std::fs::write(beta.dir.join("web.yaml"), web).unwrap();
     beta.ok(&["apply", "-f", "web.yaml"]);
     let status = |node: &Node| -> serde_json::Value {
-        let web = node.ok(&["get", "workload/web", "-o", "json"]);
+        let web = node.ok(&["get", &format!("workload/{name}"), "-o", "json"]);
         serde_json::from_str::<serde_json::Value>(&web).unwrap()["status"].take()
     };
     // Where the replicas are, and which nodes say they run one.
@@ -3437,7 +3445,7 @@ fn workloads_move_off_a_lost_node() {
     for replica in ["0", "1", "2"] {
         wait_for("the replica's output", || {
             alpha
-                .kith(&["logs", "workload/web", "--replica", replica])
+                .kith(&["logs", &format!("workload/{name}"), "--replica", replica])
                 .1
                 .contains("up")
         });
@@ -3686,12 +3694,18 @@ fn a_drain_moves_what_can_move_and_undrain_lets_a_replica_back() {
 
     // web (an exec Workload) runs on one node; a Volume made on that node, and db which mounts
     // it, are pinned there.
-    let web = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web }\nspec:\n  replicas: 1\n  template:\n    \
-        exec: [{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }]\n";
-    std::fs::write(alpha.dir.join("web.yaml"), web).unwrap();
+    let name = unique("web");
+    let web =
+        "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: {name} }\nspec:\n  replicas: 1\n  template:\n    \
+        exec: [{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }]\n"
+            .replace("{name}", &name);
+    std::fs::write(alpha.dir.join("web.yaml"), &web).unwrap();
     alpha.ok(&["apply", "-f", "web.yaml"]);
-    wait_for("web to run", || status("workload/web")["ready"] == 1);
-    let home = status("workload/web")["nodes"]["0"].as_str().unwrap().to_string();
+    wait_for("web to run", || status(&format!("workload/{name}"))["ready"] == 1);
+    let home = status(&format!("workload/{name}"))["nodes"]["0"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let away = if home == "alpha" { "beta" } else { "alpha" };
     let volume = format!(
         "apiVersion: kith.dev/v1\nkind: Volume\nmetadata: {{ name: data }}\nspec: {{ node: {home}, path: d }}\n"
@@ -3709,18 +3723,24 @@ fn a_drain_moves_what_can_move_and_undrain_lets_a_replica_back() {
     // The dry run says what would happen, and changes nothing.
     let (code, said, _) = alpha.kith(&["node", "drain", home.as_str(), "--dry-run"]);
     assert_eq!(code, 0, "{said}");
-    assert!(said.contains(&format!("web#0 moves to {away}")), "{said}");
-    assert!(said.contains(&format!("db#0 stays on {home}: pinned here")), "{said}");
-    assert_eq!(status("workload/web")["nodes"]["0"], home.as_str());
+    assert!(said.contains(&format!("{name}#0 moves to {away}")), "{said}");
+    assert!(said.contains(&format!("db#0 stays on {home}: Volume ")), "{said}");
+    assert!(
+        said.contains("waits for the node: pinned by its Volume or Device"),
+        "{said}"
+    );
+    assert_eq!(status(&format!("workload/{name}"))["nodes"]["0"], home.as_str());
     assert!(!drained(&home).contains("kith.dev/drain"));
 
     // The drain: web moves to the other node, and db stays with its Volume.
     alpha.ok(&["node", "drain", home.as_str()]);
     assert!(drained(&home).contains("kith.dev/drain"));
     wait_for("web to move off the drained node", || {
-        status("workload/web")["nodes"]["0"] == away
+        status(&format!("workload/{name}"))["nodes"]["0"] == away
     });
-    wait_for("web to run on the other node", || status("workload/web")["ready"] == 1);
+    wait_for("web to run on the other node", || {
+        status(&format!("workload/{name}"))["ready"] == 1
+    });
     assert_eq!(status("workload/db")["nodes"]["0"], home.as_str());
 
     // Undrain takes the drain off, and a replica placed after that may go back there.
@@ -3729,7 +3749,7 @@ fn a_drain_moves_what_can_move_and_undrain_lets_a_replica_back() {
     std::fs::write(alpha.dir.join("web.yaml"), web.replace("replicas: 1", "replicas: 2")).unwrap();
     alpha.ok(&["apply", "-f", "web.yaml"]);
     wait_for("a web replica placed on the node again", || {
-        status("workload/web")["nodes"]
+        status(&format!("workload/{name}"))["nodes"]
             .as_object()
             .is_some_and(|nodes| nodes.values().any(|node| node.as_str() == Some(home.as_str())))
     });
@@ -3766,12 +3786,13 @@ fn node_workload_runs_on_every_matching_node() {
     label("beta", serde_json::json!({ "role": "edge" }));
     label("gamma", serde_json::json!({ "role": "edge" }));
 
-    let agent = "apiVersion: kith.dev/v1\nkind: NodeWorkload\nmetadata: { name: agent }\nspec:\n  \
-        selector: { role: edge }\n  template:\n    exec: [{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }]\n";
+    let name = unique("agent");
+    let agent = "apiVersion: kith.dev/v1\nkind: NodeWorkload\nmetadata: { name: {name} }\nspec:\n  \
+        selector: { role: edge }\n  template:\n    exec: [{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }]\n".replace("{name}", &name);
     std::fs::write(gamma.dir.join("agent.yaml"), agent).unwrap();
     gamma.ok(&["apply", "-f", "agent.yaml"]);
     let status = || -> serde_json::Value {
-        let agent = alpha.ok(&["get", "nodeworkload/agent", "-o", "json"]);
+        let agent = alpha.ok(&["get", &format!("nodeworkload/{name}"), "-o", "json"]);
         serde_json::from_str::<serde_json::Value>(&agent).unwrap()["status"].take()
     };
     // The nodes that bind a copy, and the nodes that say they run one.
@@ -3814,7 +3835,7 @@ fn node_workload_runs_on_every_matching_node() {
     for replica in ["0", "1"] {
         wait_for("the copy's output", || {
             alpha
-                .kith(&["logs", "nodeworkload/agent", "--replica", replica])
+                .kith(&["logs", &format!("nodeworkload/{name}"), "--replica", replica])
                 .1
                 .contains("up")
         });

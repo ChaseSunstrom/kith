@@ -359,6 +359,12 @@ fn rotated_path(key: &std::path::Path) -> PathBuf {
     key.with_extension("rotated")
 }
 
+/// A rotation done, with the key it made and the last one that was done before it (`was`): what
+/// the commit writes, and what `recorded` reads.
+fn done_record(id: &str, key: &Key, was: Option<&String>) -> Value {
+    json!({ "done": id, "key": hex(key), "was": was })
+}
+
 /// A rotation given up, with the last one that was done (a node's status may not say it any more).
 fn failure(id: &str, done: Option<&String>) -> Value {
     match done {
@@ -817,12 +823,9 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                         Err(e) => Err(e),
                     },
                     // (Kept first: a crash between the two has the node on its old key, which `recorded` reads as given up.)
-                    Turn::Commit => record(
-                        &options.key,
-                        json!({ "done": active.id, "key": hex(&active.next), "was": done }),
-                    )
-                    .and_then(|()| step(KeyStep::Commit))
-                    .map(|_| true),
+                    Turn::Commit => record(&options.key, done_record(&active.id, &active.next, done.as_ref()))
+                        .and_then(|()| step(KeyStep::Commit))
+                        .map(|_| true),
                     Turn::Revert(why) => Err(why.to_string()),
                 };
                 match went {
@@ -1774,6 +1777,23 @@ mod tests {
         assert_eq!(said(start).len(), 1);
         assert_eq!(said(start + ROTATE_WAIT - Duration::from_secs(1)).len(), 1);
         assert!(said(start + ROTATE_WAIT).is_empty());
+    }
+
+    /// The record the commit writes (`done_record`, as the Commit arm makes it) is read back the way a
+    /// restart reads it: done on the new key, and given up on the old one with the done it replaced.
+    #[test]
+    fn the_done_record_the_commit_writes_names_the_done_it_replaced() {
+        let dir = std::env::temp_dir().join(format!("kith-done-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("mesh.key");
+        let (old, new) = ([1; 32], [2; 32]);
+        let r1 = "r1".to_string();
+        record(&key, done_record("r1", &new, None)).unwrap();
+        assert_eq!(recorded(&key, &new), (None, Some("r1".to_string())));
+        record(&key, done_record("r2", &new, Some(&r1))).unwrap();
+        assert_eq!(recorded(&key, &new), (None, Some("r2".to_string())));
+        assert_eq!(recorded(&key, &old), (Some("r2".to_string()), Some("r1".to_string())));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A rotation ended is kept beside `mesh.key` (T-1056): a node that starts again, with
