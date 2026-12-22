@@ -1767,10 +1767,8 @@ pub async fn run(
             Kernel::Stuck
         }
         (Err(e), _) => {
-            eprintln!(
-                "kithd: services: kithd passes every connection itself: {e} (tried again at each round with entries)"
-            );
-            Kernel::Refused
+            eprintln!("kithd: services: kithd passes every connection itself: {e}");
+            Kernel::Off
         }
     };
     // Making or letting go of a pod wakes a round: the address of one let go may be given
@@ -1865,8 +1863,8 @@ pub async fn run(
             };
             proxy.naps.set(ports);
             let mut plans = match kernel {
-                Kernel::Has(..) | Kernel::Refused => kernel_plan(&state.store, &table, proxy.me()),
-                Kernel::Stuck => Vec::new(),
+                Kernel::Has(..) => kernel_plan(&state.store, &table, proxy.me()),
+                Kernel::Off | Kernel::Stuck => Vec::new(),
             };
             // (The kernel passes a connection past kithd, which would not meet it: a Service
             // that may sleep is kithd's.)
@@ -1891,7 +1889,7 @@ pub async fn run(
                 eprintln!("kithd: services: writing their status: {e}");
             }
         }
-        if matches!(kernel, Kernel::Has(..) | Kernel::Refused) {
+        if matches!(kernel, Kernel::Has(..)) {
             ask_where(&asked, &mut probed).await;
         }
         // The pods asked again, with nothing that waits from here to the program: a pod let
@@ -2071,14 +2069,12 @@ enum V4 {
 /// The kernel's program on the containers' cgroup, for the network namespace (`u64`, its
 /// cookie) it passes connections of.
 enum Kernel {
+    /// None: kithd passes every connection itself.
+    Off,
     /// What it has, and what of its IPv4 program ([`V4`]).
     Has(Vec<connect::Entry>, V4),
     /// One kithd could not empty: it may pass what kithd no longer knows of.
     Stuck,
-    /// Refused (said once), and emptied: kithd passes every connection itself. The entries are put
-    /// again at each round that has some, so a refusal (a table too long for the kernel, say) is not
-    /// kept for the life of the process.
-    Refused,
 }
 
 /// The kernel's program, made again when what it passes changes: never sending a share to
@@ -2120,25 +2116,19 @@ fn install_with(
     put: &impl Fn(bool, &[connect::Entry]) -> std::io::Result<()>,
     say: &mut impl FnMut(String),
 ) {
-    // (Refused, the program is empty: it is taken as having none, and put again with entries. What
-    // is said of its refusal is said once, while it stays refused.)
-    let said_refused = matches!(kernel, Kernel::Refused);
-    if said_refused {
-        *kernel = Kernel::Has(Vec::new(), V4::Works);
-    }
     let (last, v4) = match kernel {
+        Kernel::Off => return,
         Kernel::Stuck => {
             if connect::attach_with(&[], put).all().is_ok() {
                 say(
                     "kithd: services: the kernel's program is emptied at last: kithd passes every connection itself"
                         .into(),
                 );
-                *kernel = Kernel::Refused;
+                *kernel = Kernel::Off;
             }
             return;
         }
         Kernel::Has(last, v4) => (last, v4),
-        Kernel::Refused => return,
     };
     if *v4 == V4::Stale && put(true, &[]).is_ok() {
         say("kithd: services: the kernel's IPv4 program is emptied at last".into());
@@ -2157,12 +2147,10 @@ fn install_with(
     if let Err(e) = attached.v6 {
         *kernel = match connect::attach_with(&[], put).all() {
             Ok(()) => {
-                if !said_refused {
-                    say(format!(
-                        "kithd: services: kithd passes every connection itself: the kernel's program: {e}"
-                    ));
-                }
-                Kernel::Refused
+                say(format!(
+                    "kithd: services: kithd passes every connection itself: the kernel's program: {e}"
+                ));
+                Kernel::Off
             }
             Err(left) => {
                 say(format!(
@@ -5488,56 +5476,6 @@ fn an_ipv4_program_that_could_not_be_emptied_is_emptied_again() {
     install_with(&mut kernel, entries, &no_listeners, &put, &mut |t| said.push(t));
     assert!(matches!(kernel, Kernel::Has(_, V4::Refused)), "emptied at last");
     assert_eq!(said.len(), 2, "said: {said:?}");
-}
-
-/// An IPv6 program the kernel refuses (a table too long for it, say) leaves kithd none of its own,
-/// and is put again at each round that has entries: refused again it is said once, and once it
-/// takes them they pass. It is not given up for the life of the process.
-#[test]
-fn a_refused_ipv6_program_is_put_again_and_said_once() {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    let entry = |address: IpAddr| connect::Entry {
-        service: (address, 80),
-        here: vec![SocketAddr::new(address, 8080)],
-        all: 1,
-        elsewhere: None,
-    };
-    let entries = vec![entry("100.87.0.1".parse().unwrap()), entry("fd00::1".parse().unwrap())];
-    let no_listeners = BTreeMap::new();
-    let refuse6 = AtomicBool::new(true);
-    // (A table with entries is refused while `refuse6` is set; emptying it is always taken.)
-    let put = |v4: bool, table: &[connect::Entry]| -> std::io::Result<()> {
-        if !v4 && refuse6.load(Relaxed) && !table.is_empty() {
-            Err(std::io::Error::other("table too long"))
-        } else {
-            Ok(())
-        }
-    };
-    let mut said = Vec::new();
-    let mut kernel = Kernel::Has(Vec::new(), V4::Works);
-    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
-    assert!(
-        matches!(kernel, Kernel::Refused),
-        "refused, and not given up: said {said:?}"
-    );
-    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
-    assert!(matches!(kernel, Kernel::Refused), "still refused");
-    assert_eq!(said.len(), 1, "said once: {said:?}");
-    // The table is taken at a later round, with nothing else changed: both entries pass.
-    refuse6.store(false, Relaxed);
-    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
-    let Kernel::Has(last, no4) = &kernel else {
-        panic!("not put again at a later round")
-    };
-    assert!(*no4 == V4::Works && *last == entries, "both passed");
-    assert_eq!(said.len(), 1, "nothing said of a table that is taken: {said:?}");
-    // Refused again after it worked, the refusal is said again.
-    refuse6.store(true, Relaxed);
-    let mut other = entries.clone();
-    other[0].all = 2;
-    install_with(&mut kernel, other, &no_listeners, &put, &mut |t| said.push(t));
-    assert!(matches!(kernel, Kernel::Refused));
-    assert_eq!(said.len(), 2, "said again after it worked: {said:?}");
 }
 
 /// A Service `name` in `namespace`, as an Apply has it.
