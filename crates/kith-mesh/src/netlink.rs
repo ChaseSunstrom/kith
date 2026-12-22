@@ -154,10 +154,19 @@ impl Device {
     /// UDP port and address (of a cluster's /48), and up. An interface of that name that
     /// is something else is left alone, and an error.
     pub fn ensure(name: &str, key: &Key, port: u16, address: Ipv6Addr) -> Result<Device> {
+        Self::resume(name, key, None, port, address)
+    }
+
+    /// Restore the committed key after a restart. A crash may have left
+    /// the device unconfigured, or on the next key between Use and Commit.
+    /// No other configured link belongs to this state directory.
+    pub fn resume(name: &str, key: &Key, next: Option<&Key>, port: u16, address: Ipv6Addr) -> Result<Device> {
         let mut device = Device::make(name)?;
-        // Opening somebody else's link never grants permission to
-        // rekey it, change its port or add an address.
-        if !device.created() && device.public_key()? != public_of(key)? {
+        if !device.created()
+            && let Some(active) = device.configured_key()?
+            && active != public_of(key)?
+            && Some(active) != next.map(public_of).transpose()?
+        {
             return Err(Error::new(
                 ErrorKind::AlreadyExists,
                 format!("WireGuard interface {name} has a different key"),
@@ -323,11 +332,15 @@ impl Device {
 
     /// The public key that goes with the private one.
     pub fn public_key(&mut self) -> Result<Key> {
-        let key = self.get()?.into_iter().find_map(|attribute| match attribute {
+        self.configured_key()?
+            .ok_or_else(|| Error::other("the interface has no key"))
+    }
+
+    fn configured_key(&mut self) -> Result<Option<Key>> {
+        Ok(self.get()?.into_iter().find_map(|attribute| match attribute {
             WireguardAttribute::PublicKey(key) => Some(key),
             _ => None,
-        });
-        key.ok_or_else(|| Error::other("the interface has no key"))
+        }))
     }
 
     /// The UDP port the interface listens on.
@@ -785,6 +798,18 @@ mod tests {
     /// How to run the tests that need a network namespace of their own (CI runs them so, see ci.yml).
     const LO_ONLY_HOW: &str =
         "not root of a network namespace of its own: unshare -Urn cargo test -p kith-mesh --lib lo_only";
+
+    #[test]
+    fn lo_only_resume_mesh_created_before_setting_its_key() {
+        if !crate::netns::own() {
+            return crate::netns::skip("lo_only_resume_mesh_created_before_setting_its_key", LO_ONLY_HOW);
+        }
+        let name = "wg-no-key";
+        let link = Device::make(name).unwrap();
+        let result = Device::ensure(name, &[7; 32], 33231, Ipv6Addr::from(0xfd00u128 << 112 | 2));
+        link.remove().unwrap();
+        assert!(!result.unwrap().created());
+    }
 
     #[test]
     fn lo_only_existing_mesh_keeps_its_own_key_and_port() {

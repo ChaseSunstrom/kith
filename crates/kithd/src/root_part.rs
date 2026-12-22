@@ -1123,7 +1123,9 @@ pub trait Hands {
     /// and `address`: its public key.
     fn mesh_up(&self, interface: &str, key: &Path, port: u16, address: Ipv6Addr) -> Result<kith_mesh::Key, String> {
         let private = crate::mesh::private_key(key).map_err(|e| e.to_string())?;
-        let mut device = kith_mesh::Device::ensure(interface, &private, port, address).map_err(|e| e.to_string())?;
+        let next = crate::mesh::read_key(&crate::mesh::next_path(key)).ok();
+        let mut device =
+            kith_mesh::Device::resume(interface, &private, next.as_ref(), port, address).map_err(|e| e.to_string())?;
         let public = match device.public_key() {
             Ok(key) => key,
             Err(e) => {
@@ -2308,6 +2310,30 @@ mod tests {
             Reply::Socket(fd) => fd,
             other => panic!("not a socket: {other:?}"),
         }
+    }
+
+    #[test]
+    fn mesh_restart_after_use_restores_the_committed_key() {
+        if std::env::var_os("KITH_E2E").is_none()
+            || !std::fs::read_to_string("/proc/net/dev")
+                .is_ok_and(|dev| dev.lines().skip(2).all(|line| line.trim_start().starts_with("lo:")))
+        {
+            return eprintln!("skipped: set KITH_E2E=1 under unshare -Urn");
+        }
+        let _guard = crate::levels::tests::KERNEL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::scratch::Scratch::new("mesh-restart");
+        let key = dir.join("mesh.key");
+        let device = "wg-rotate";
+        let up = || Nobody.mesh_up(device, &key, 33131, Ipv6Addr::from(0xfd00u128 << 112 | 1));
+        let original = up().unwrap();
+        let new = Nobody.mesh_key(KeyStep::Make, &key).unwrap().unwrap();
+        assert!(new != original);
+        assert!(Nobody.mesh_key(KeyStep::Use, &key).unwrap() == Some(new));
+        // A new process starts with no handle. The kernel retains the interface.
+        DEVICE.lock().unwrap().take();
+        let restored = up().unwrap();
+        assert!(restored == original);
+        DEVICE.lock().unwrap().take().unwrap().remove().unwrap();
     }
 
     #[test]

@@ -1283,6 +1283,13 @@ impl Shared {
         };
         let endpoint = matches!(fields,Command::Patch {statuses} if statuses.iter().any(|(key,patch)|
             key.starts_with("Node/") && (patch.contains_key("address") || patch.contains_key("lan"))));
+        let report = match fields {
+            Command::Patch { statuses } if endpoint && statuses.len() == 1 && statuses[0].1.len() == 1 => {
+                let (node, patch) = &statuses[0];
+                Some((node, patch))
+            }
+            _ => None,
+        };
         let alone = order.is_some() || changes_access(command) || endpoint;
         let caller = who.filter(|who| who.identity().is_some());
         if caller.is_none() && !alone {
@@ -1293,7 +1300,7 @@ impl Shared {
                 true => Box::new(self.order.write().await),
                 false => Box::new(self.order.read().await),
             };
-            if caller.is_some() || order.is_some() {
+            if caller.is_some() || order.is_some() || report.is_some() {
                 let last = self.raft.metrics().borrow().last_log_index;
                 let wait = self.raft.wait(None);
                 wait.applied_index_at_least(last, "check the previous write")
@@ -1304,6 +1311,18 @@ impl Shared {
         };
         let late = unavailable("an access change before this write is not applied yet; try again");
         let held = tokio::time::timeout(PATIENCE, asked).await.map_err(|_| late)??;
+        if let Some((node, patch)) = report {
+            let state = self.store.lock().expect("nothing panics holding the store");
+            if let Some((field, _)) = state
+                .store
+                .get(node)
+                .and_then(|resource| resource.status.as_ref())
+                .and_then(crate::cluster::endpoint)
+                && !patch.contains_key(field)
+            {
+                return Err(Error::Conflict(OTHER_ENDPOINT.into()));
+            }
+        }
         if let Some(service) = order {
             let leader = self.raft.metrics().borrow().current_leader;
             if let Some(leader) = leader {
@@ -1459,6 +1478,76 @@ impl Shared {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// A returning node cannot wait for a local barrier: the leader
+    /// may still be sending AppendEntries to the dead endpoint. Try the
+    /// last known leader first, then the other pinned control nodes.
+    /// The ordinary write route answers null on a non-leader.
+    pub(crate) async fn report_endpoint(&self, field: &str, at: std::net::SocketAddr) -> Result<(), Error> {
+        let cluster = self.cluster.as_ref().ok_or_else(|| unavailable("no cluster"))?;
+        let metrics = self.raft.metrics().borrow().clone();
+        let leader = metrics.current_leader;
+        let mut peers = {
+            let state = self.store.lock().expect("nothing panics holding the store");
+            let controls = state.store.list(Some("Node")).filter_map(|node| {
+                let status = node.status.as_ref()?;
+                let id = status["raftId"].as_str()?.parse::<NodeId>().ok()?;
+                if id == metrics.id || node.spec["trust"] == "worker" || !status["certificate"].is_string() {
+                    return None;
+                }
+                Some((id, BasicNode::new(status["address"].as_str()?)))
+            });
+            controls.collect::<Vec<_>>()
+        };
+        peers.sort_unstable_by_key(|(id, _)| Some(*id) != leader);
+        let local = leader == Some(metrics.id);
+        let targets = local.then_some(None).into_iter().chain(peers.into_iter().map(Some));
+        let mut reason = unavailable("no control node reported itself as leader");
+        for target in targets {
+            // The leader decides the field under the same turn as to_mesh.
+            // Re-sign if its view differs. Never edit a signed command.
+            for key in [field, if field == "lan" { "address" } else { "lan" }] {
+                let patch = serde_json::Map::from_iter([(key.into(), at.to_string().into())]);
+                let command = Command::Patch {
+                    statuses: vec![(format!("Node/{}", cluster.me.name), patch)],
+                };
+                let result = if let Some((id, peer)) = &target {
+                    let checking = self
+                        .store
+                        .lock()
+                        .expect("nothing panics holding the store")
+                        .store
+                        .checking();
+                    let entry = if checking {
+                        pki::fingerprint(&cluster.me.ca)
+                            .ok()
+                            .and_then(|id| crate::own_writes::sign(&cluster.me, &id, &command))
+                            .ok_or_else(|| unavailable("this node cannot sign its endpoint"))?
+                    } else {
+                        command
+                    };
+                    match self.forward(*id, peer, &entry, None).await {
+                        Forward::Done(reply, _) => reply.map(drop),
+                        Forward::Failed(e) => {
+                            reason = e;
+                            break;
+                        }
+                        Forward::Again(_) | Forward::Wait(..) => break,
+                    }
+                } else {
+                    match self.submit_node_here(command).await {
+                        Ok(false) => break,
+                        result => result.map(drop),
+                    }
+                };
+                match result {
+                    Err(Error::Conflict(why)) if why == OTHER_ENDPOINT => reason = Error::Conflict(why),
+                    other => return other,
+                }
+            }
+        }
+        Err(reason)
     }
 
     /// The change, sent to the leader the store says is node `id`.
@@ -1662,6 +1751,8 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::Register { .. } => false,
     }
 }
+
+const OTHER_ENDPOINT: &str = "the leader needs the other LAN endpoint field";
 
 /// What came of sending a change to the leader.
 enum Forward {

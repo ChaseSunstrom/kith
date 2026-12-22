@@ -100,9 +100,10 @@ join token": update the joiner first.)
 
 `--mesh` (or `--mesh 51820`, the UDP port) joins the cluster's WireGuard mesh. kithd makes
 `kith0` (`--mesh-interface NAME`) itself, with no `wg` or `ip`; it needs the kernel's WireGuard
-and CAP_NET_ADMIN, and runs without a mesh, saying so, if they are missing. An existing
-WireGuard interface of that name is taken over (any other kind is refused) and removed when
-kithd stops. The mesh adds 0.08–0.15 ms to a veth round trip of 0.03 ms (`sh ci/mesh_rtt.sh`;
+and CAP_NET_ADMIN, and runs without a mesh, saying so, if they are missing.
+It can reuse an existing WireGuard interface with no key or with a key from
+`mesh.key` or `mesh.next` in this node’s state directory. It refuses any other
+key or interface type. It removes the mesh interface at normal shutdown. The mesh adds 0.08–0.15 ms to a veth round trip of 0.03 ms (`sh ci/mesh_rtt.sh`;
 the plan allowed 0.3 ms).
 
 - Without `--mesh` (kith OS's default) a Service still answers the pods of the node it is on:
@@ -214,9 +215,10 @@ know:
   is not kept, so a restart tries it again.
 - Traffic between the node and its peers pauses from the switch until their next handshake, up to
   half a minute. Rotate a node when that is fine; the others are not touched.
-- A node that stops half way starts on the old key (the file is it), and rotates again at once if
-  its Node still names a rotation it has not said it did. Take the name off once it says
-  `rotated`.
+- After a crash between switching the interface and committing the key,
+  kithd recognizes the pending key in `mesh.next` and restores the key in
+  `mesh.key`. If the Node still requests a rotation it has yet to acknowledge,
+  it tries again. Take the name off once it says `rotated`.
 - It changes the node's key only. The cluster's CA and certificates stay, so `kith node` access
   and kithd's TLS are unchanged; there is no pre-shared key.
 
@@ -748,9 +750,13 @@ under `NS/NAME` for the first node by name and `NS/NAME@NODE` for each other.
   replicas independently. A NodeWorkload still updates all at once.
 - A change whose answer was lost with the leader may or may not have happened: `kith get`.
 - Start a new node with an empty `--state`. To change a control node’s LAN address,
-  restart it with `--advertise ADDR:PORT` and its existing state. It must still reach
-  the cluster and catch up. On kith OS the address can also follow the registered
-  card’s DHCP lease. See [Network cards](os.md).
+  restart that node with `--advertise ADDR:PORT` and its existing state. It
+  must be able to reach the leader at a known address. The leader can learn
+  the new endpoint even if the old listener is gone. On kith OS the address
+  can also follow the registered card’s DHCP lease. See [Network cards](os.md).
+  If reporting the address fails, restore contact with a majority first.
+  As a last resort for a joined node, stop it, run `kith delete node/NAME`
+  on a working control node and rejoin with a fresh token and empty state.
 - After the cluster reaches [format 9](os.md), a joining control node must tell
   the issuer it can read the current store. Update an older binary before joining.
   A worker receives a view and does not read the store.

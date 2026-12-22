@@ -38,15 +38,17 @@ As process 1, kithd:
   card with `kith.ip` returns before that choice, its address takes precedence.
   After registration, a control node listening on all addresses remembers the card
   whose lease matches the LAN address the cluster uses. It saves the card and
-  address in `published-lease.json` in its state directory. If the lease changes,
-  even during a restart, the node catches up and reports the new IPv4 address on
-  the same port. While the API uses the mesh, this updates only `status.lan`.
-  The node keeps its last address when that card is missing. A different card
-  getting a lease first does not take its place.
-  On the first boot with this feature, a translated address behind NAT may match
-  no lease. The node keeps the registered address. To choose one explicitly, start
-  the control node with `--advertise ADDR:PORT`. Fixed addresses, roaming nodes
-  and workers do not follow a DHCP lease.
+  address in `published-lease.json` in its state directory. When the lease
+  changes, even across a reboot, the node reports its new IPv4 address and
+  the same port to the leader before waiting for replication. When the API
+  uses the mesh, the leader updates only `status.lan`.
+
+  The founding node uses its current lease if it has no usable record or
+  the recorded card is missing. A joined node follows a replacement card
+  if its lease matches the registered address. If no card matches, as can
+  happen behind NAT, a joined node keeps the registered address. To choose
+  one explicitly, start the control node with `--advertise ADDR:PORT`.
+  Fixed addresses, roaming nodes and workers do not follow a DHCP lease.
   A veth, bridge or tunnel that kithd makes is never asked. (The kernel has PCIe hot-plug, so a card
   put in a slot of a running machine appears; on Intel the IOMMU is off by default, so a PCIe or
   ExpressCard device plugged into a running machine can read all its memory there.) IPv6 on a link is the

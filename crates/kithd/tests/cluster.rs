@@ -4695,7 +4695,15 @@ fn roaming_laptop_behind_nat_keeps_the_store_when_it_moves() {
 
 #[test]
 fn a_joined_node_publishes_an_explicit_address_after_restart() {
-    let test = "joined-advertise";
+    moved_listener("joined-advertise", false);
+}
+
+#[test]
+fn a_voter_reports_a_new_address_without_a_leader_or_its_old_listener() {
+    moved_listener("voter-advertise", true);
+}
+
+fn moved_listener(test: &str, voter: bool) {
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("first node to lead", || {
         alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
@@ -4706,12 +4714,24 @@ fn a_joined_node_publishes_an_explicit_address_after_restart() {
     wait_for("beta to apply its registration", || {
         beta.kith(&["get", "node/beta"]).0 == 0 && beta.nodes().len() == 2
     });
-    // Both address forms reach the same listener. The original stays
-    // reachable while beta catches up and applies its operator's choice.
-    let mapped = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
-    let advertised = std::net::SocketAddr::from((mapped, beta.port)).to_string();
-    assert_ne!(beta.address(), advertised);
+    let _gamma = voter.then(|| {
+        let token = alpha.ok(&["node", "token"]);
+        let gamma = Node::start(test, "gamma", &["--join", &alpha.address(), "--token", token.trim()]);
+        wait_for("three voters", || {
+            [&alpha, &beta, &gamma].iter().all(|node| {
+                node.kith(&["node", "status"])
+                    .1
+                    .contains("voters:    alpha, beta, gamma")
+            })
+        });
+        gamma
+    });
+    // Choose the port before shutdown so the two cannot coincide.
+    // No AppendEntries can reach beta until somebody learns its new port.
+    let port = free_port();
     beta.stop();
+    beta.port = port;
+    let advertised = beta.address();
     beta.child = Node::spawn(&beta.dir, "beta", beta.port, &["--advertise", &advertised]);
     wait_for("both replicas to see beta's advertised address", || {
         [&alpha, &beta].into_iter().all(|node| {
