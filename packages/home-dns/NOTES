@@ -1,0 +1,4 @@
+{{ name }} keeps the names under {{ values.domains | join(", ") }} in {{ values.url }}.
+It reads the cluster as Identity/{{ values.identity }}, which must name this Workload and may only list
+Node, Service, DNSZone and DNSRecord (docs/guide/cluster.md, "Writing the names into the server").
+`kith logs Workload/{{ name }}` says what it added and removed, and why it is not in step.

@@ -1241,6 +1241,42 @@ fn nas_pod_and_share_use_the_same_writable_owner() {
     }
 }
 
+/// The controller's script reaches the cluster whole, the password as a reference to its Secret,
+/// and a UniFi key is not sent anywhere without a pin. (What the script does: ci/test_home_dns.py.)
+#[test]
+fn the_home_dns_package_renders_its_controller() {
+    let sandbox = Sandbox::new("home-dns");
+    let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/home-dns");
+    let (code, out, err) = sandbox.kith(&["package", "lint", package]);
+    assert_eq!((code, out.as_str()), (0, "home-dns 0.1.0 ok\n"), "{err}");
+    let render = |values: &str| {
+        sandbox.write("mine.yaml", values);
+        sandbox.kith(&["package", "render", package, "--name", "home-dns", "-f", "mine.yaml"])
+    };
+    let (code, out, err) = render("kind: adguard\nurl: http://192.0.2.2:3000\ndomains: [a.test, b.test]\n");
+    assert_eq!(code, 0, "{err}");
+    let made: Vec<serde_json::Value> = out
+        .split("\n---\n")
+        .map(|doc| kith_yaml::from_str(doc).unwrap())
+        .collect();
+    let of = |kind: &str| made.iter().find(|r| r["kind"] == kind).unwrap();
+    let script = std::fs::read_to_string(format!("{package}/templates/_push.py")).unwrap();
+    let kept = of("ConfigMap")["spec"]["data"]["push.py"].as_str().unwrap();
+    assert_eq!(kept.trim_end(), script.trim_end());
+    let workload = of("Workload");
+    assert_eq!(workload["spec"]["identity"], "home-dns");
+    let env = workload["spec"]["template"]["containers"][0]["env"].as_array().unwrap();
+    let named = |name: &str| env.iter().find(|v| v["name"] == name);
+    assert_eq!(named("DNS_DOMAINS").unwrap()["value"], "a.test b.test");
+    assert_eq!(named("DNS_PASSWORD").unwrap()["secret"]["key"], "password");
+    assert!(named("DNS_TOKEN").is_none());
+    sandbox.write("rendered.yaml", &out);
+    let (code, _, err) = sandbox.kith(&["lint", "-f", "rendered.yaml"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = render("kind: unifi\nurl: https://192.0.2.1\ndomains: [a.test]\n");
+    assert!(code != 0 && err.contains("pin is the SHA-256"), "{err}");
+}
+
 #[test]
 fn the_nas_package_renders_a_share_and_its_smb_server() {
     let sandbox = Sandbox::new("nas");

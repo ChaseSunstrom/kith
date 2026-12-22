@@ -1,0 +1,26 @@
+# Which server it is: adguard, technitium or unifi. Set it.
+# kind: adguard
+# Where it answers its web page: http://192.0.2.2:3000, https://192.0.2.1. Over http:// the
+# password or token crosses the network in the clear. Set it.
+# url: http://192.0.2.2:3000
+# The SHA-256 of its certificate, for an https:// server with one of its own making. unifi needs it.
+pin: ""
+# Only names under these are written, whoever exposes them. Set at least one.
+# domains: [apps.example.test]
+# A Secret in this namespace. adguard: user and password. technitium and unifi: token.
+secret: home-dns
+# technitium: the primary zones it has that the names go into. None: the domains above.
+zones: []
+# unifi: the site, and the network whose DHCP is to hand out the cluster's DNS nodes (none: not touched).
+site: default
+dhcpNetwork: ""
+# How long a resolver may keep an answer, in seconds (AdGuard Home has its own say).
+ttl: 300
+# How often it looks, in seconds.
+every: 30
+# When more than this percentage of what it made would go at once, it stops and says so.
+shrink: 50
+# The Identity it reads the cluster as.
+identity: home-dns
+image: docker.io/library/python:3.13-alpine
+reserve: { cpu: 10m, memory: 64Mi }

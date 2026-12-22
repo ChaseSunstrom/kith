@@ -1076,6 +1076,72 @@ kithd then sees the resolver, not each device, as the client: include it in the 
 (`[192.0.2.1/32]`). `dig @<house resolver> www.apps.example.test` should give kithd's answer,
 and other names the same answer as before.
 
+### Writing the names into the server
+
+Forwarding needs no password and is the better way. For a server that cannot forward a zone, or a
+house where nothing should depend on a node to answer, the package
+[`packages/home-dns`](../../packages/home-dns) writes the names into it, and removes them when they
+go: into AdGuard Home (its DNS rewrites), Technitium (records of a primary zone it has) or a UniFi
+gateway (DNS records of its local API). It can also tell the UniFi gateway's DHCP to hand out the
+cluster's DNS nodes. First give it an Identity that may list four kinds and nothing more, and the
+server's password:
+
+```yaml
+apiVersion: kith.dev/v1
+kind: Namespace
+metadata: { name: home-dns }
+---
+apiVersion: kith.dev/v1
+kind: Identity
+metadata: { name: home-dns }
+spec:
+  workloads: [{ namespace: home-dns, names: [home-dns] }]
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: { name: home-dns }
+spec:
+  rules:
+    - { kinds: [Node, Service, DNSZone, DNSRecord], verbs: [list] }
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: { name: home-dns }
+spec: { role: home-dns, subjects: [home-dns] }
+---
+apiVersion: kith.dev/v1
+kind: Secret
+metadata: { name: home-dns, namespace: home-dns }
+spec:
+  data: { user: admin, password: "..." }   # AdGuard Home; `token: "..."` for the other two
+```
+
+```sh
+kith package render packages/home-dns --name home-dns -n home-dns \
+  --set kind=adguard --set url=http://192.0.2.2:3000 --set 'domains=[apps.example.test]' | kith apply -f -
+kith logs Workload/home-dns -n home-dns     # what it added and removed, or why it is not in step
+```
+
+- **Which names:** the hosts Services expose, at the LAN address of each node that serves ingress,
+  and the A, AAAA and CNAME `DNSRecord`s of zones with no `clients`. Only those under `domains`:
+  whoever may apply a Service chooses its host, so name a domain that holds nothing else of yours.
+- **It changes only what it made.** The list is in a small Volume the package claims. A name that
+  has another record in the server is left as it is, and the log says so. If that Volume is lost,
+  what it made before counts as yours: remove by hand what should go.
+- **Nothing is removed** when the cluster cannot be read, when no node that serves ingress has a LAN
+  address, or when more than half of what it made (`shrink: 50`) would go at once. If that is meant,
+  set `shrink=100` until they are gone.
+- **UniFi:** `url` is the gateway's `https://` address, and `pin` the SHA-256 of its certificate
+  (`openssl s_client -connect 192.0.2.1:443 </dev/null | openssl x509 -outform der | sha256sum`, once,
+  from a network you trust): the key can do all that its maker may, so it is sent to that certificate
+  only. A gateway takes no wildcard names. `dhcpNetwork=Home` sets the DNS servers of that network's
+  DHCP to the nodes that answer DNS on port 53, three at most, and the gateway last. What was there
+  before is in the Volume's `made.json`; removing the package does not put it back.
+- **What the password can do** is on you: AdGuard Home's is its admin's. Whoever may apply a Workload in
+  the package's namespace, or is root on the node it runs on, can read it. Give nobody a grant there.
+- Written from the servers' published API descriptions (UniFi Network 10.1) and tried against
+  stand-ins of them, not yet against a device.
+
 ### This machine's own programs: `--resolver`
 
 `kithd --listen --mesh --resolver` makes `.kith` names work for programs on that machine
