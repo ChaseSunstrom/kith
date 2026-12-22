@@ -5,7 +5,7 @@
 # days. Exit 0 when all of that holds, 1 otherwise. Needs nothing but sh, find and touch.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-work=$(mktemp -d "$HOME/.cache/kith-os-prune.XXXXXX")
+work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cache=$work/cache
 failed=0

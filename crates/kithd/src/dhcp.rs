@@ -143,7 +143,11 @@ pub fn socket(card: &str, port: u16) -> Result<UdpSocket> {
         None,
     )?;
     setsockopt(&fd, sockopt::BindToDevice, &std::ffi::OsString::from(card))?;
-    setsockopt(&fd, sockopt::ReuseAddr, &true)?;
+    // (SO_REUSEADDR is for the DHCP ports, which each card's socket shares by design. On a UDP port
+    // that is not one, it would let a second socket take the port too: TFTP's 69, for one.)
+    if matches!(port, 67 | 68 | 4011) {
+        setsockopt(&fd, sockopt::ReuseAddr, &true)?;
+    }
     setsockopt(&fd, sockopt::Broadcast, &true)?;
     bind(fd.as_raw_fd(), &SockaddrIn::new(0, 0, 0, 0, port))?;
     UdpSocket::from_std(fd.into())

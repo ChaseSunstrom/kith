@@ -832,15 +832,25 @@ fn unacked(stream: &tokio::net::TcpStream) -> std::io::Result<Option<u64>> {
     Ok(None)
 }
 
-/// The bytes `stream`'s peer has not acknowledged: `unacked`, and 0 for a connection that is closed
-/// with no error (all of it went). A connection that failed (a reset, a timeout) is an error.
+/// The bytes `stream`'s peer has not acknowledged: `unacked`. With no row, the connection is closed
+/// (its last byte and FIN acknowledged, so 0) only if it has no error and no peer address (a closed
+/// socket has none: ENOTCONN). A reset or a timeout is an error, and so is a socket still connected
+/// with no row: the table is read in chunks, and that is a row missed, not a close.
 fn acknowledged_left(stream: &tokio::net::TcpStream) -> std::io::Result<u64> {
     match unacked(stream)? {
         Some(left) => Ok(left),
-        None => match stream.take_error()? {
-            Some(error) => Err(error),
-            None => Ok(0),
-        },
+        None => {
+            if let Some(error) = stream.take_error()? {
+                return Err(error);
+            }
+            match stream.peer_addr() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotConnected => Ok(0),
+                Ok(_) => Err(std::io::Error::other(
+                    "the connection has no row in /proc/net/tcp, and is open",
+                )),
+                Err(e) => Err(e),
+            }
+        }
     }
 }
 
@@ -945,6 +955,8 @@ fn card_listener(card: &str, port: u16) -> std::io::Result<tokio::net::TcpListen
         None,
     )?;
     setsockopt(&fd, sockopt::BindToDevice, &std::ffi::OsString::from(card))?;
+    // (As std's TcpListener::bind sets it: a restart rebinds over the old connections. On TCP two
+    // listeners still cannot share a port; the sharing SO_REUSEADDR allows on UDP is the risk.)
     setsockopt(&fd, sockopt::ReuseAddr, &true)?;
     bind(fd.as_raw_fd(), &SockaddrIn::new(0, 0, 0, 0, port))?;
     listen(&fd, Backlog::MAXCONN)?;
@@ -2258,6 +2270,61 @@ mod tests {
         assert!(left <= 1, "a peer that has it all leaves {left} bytes unacknowledged");
     }
 
+    /// Two ways a connection ends, read by `acknowledged_left`. A normal close, after the server's FIN
+    /// is acknowledged, leaves no row in /proc/net/tcp and nothing unacknowledged. A reset leaves no
+    /// row either, and is an error: its bytes were never acknowledged, and it says so.
+    #[tokio::test]
+    async fn netboot_a_closed_connection_is_nothing_unacknowledged_and_a_reset_is_an_error() {
+        use nix::sys::socket::{setsockopt, sockopt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            (client.unwrap(), accepted.unwrap().0)
+        }
+
+        // The normal close: the server shuts its side, the machine reads all and closes.
+        let (mut client, mut server) = pair().await;
+        server.write_all(b"the file").await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut heard = Vec::new();
+        client.read_to_end(&mut heard).await.unwrap();
+        drop(client);
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            unacked(&server).unwrap().is_none(),
+            "a closed connection still has a row"
+        );
+        assert_eq!(acknowledged_left(&server).unwrap(), 0);
+
+        // The reset: the machine closes with SO_LINGER 0, which sends a reset.
+        let (client, mut server) = pair().await;
+        setsockopt(
+            &client,
+            sockopt::Linger,
+            &nix::libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            },
+        )
+        .unwrap();
+        drop(client);
+        for _ in 0..100 {
+            if unacked(&server).unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            unacked(&server).unwrap().is_none(),
+            "the reset connection still has a row"
+        );
+        let error = acknowledged_left(&server).expect_err("a reset is not nothing unacknowledged");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+    }
+
     /// `--card` names the one card netboot answers on, and with none named, all of them. A name this
     /// node has no card of is refused.
     #[test]
@@ -2364,8 +2431,10 @@ mod tests {
     }
 
     /// A machine that reads all of its file and then closes is served as soon as the server reads the
-    /// close: its connection's row in /proc/net/tcp is still there to be read, with the FIN as the one
-    /// unacknowledged byte.
+    /// close. Here the server's FIN is acknowledged before the machine closes, so the connection is
+    /// closed and its row in /proc/net/tcp is gone: that is nothing unacknowledged, not an error
+    /// (`acknowledged_left`). A row still there, with the FIN as its one unacknowledged byte, is the
+    /// other order of close, and is counted the same way.
     #[tokio::test]
     async fn netboot_http_a_machine_that_reads_all_and_closes_is_served() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
