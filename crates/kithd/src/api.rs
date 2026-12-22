@@ -417,23 +417,31 @@ fn allowed(shared: &Shared, caller: &Caller, rights: impl FnOnce(&Store) -> Vec<
         });
         (refused, stored)
     };
-    let Some((verb, kind, namespace, name)) = refused else {
+    let Some(right) = refused else {
         return Ok(());
     };
+    // (The reason is the one held back: a right a stored `Unconfined` holds is not one no Role gives.)
+    let held = held_by_stored(&right, stored);
+    let (verb, kind, namespace, name) = right;
     let verb = word(&verb);
     let place = namespace.map_or(String::new(), |namespace| format!(" in namespace {namespace}"));
     let called = name.map_or(String::new(), |name| format!(" {name}"));
-    let why = match stored && kind == kith_api::kinds::UNCONFINED {
-        true => format!(
-            "{caller} may not {verb} a container without its seccomp filter: a KindDefinition named `Unconfined` \
-             is stored, and no role grants that right until it is renamed or deleted"
-        ),
+    let why = match held {
+        true => unconfined_refusal(caller, &verb),
         false => format!("{caller} may not {verb} {kind}{called}{place}: no Role bound to it allows that"),
     };
     shared
         .audit
         .record(caller, &verb, vec![format!("{kind}{called}{place}")], Err(why.clone()));
     Err(ApiError::Refused(why))
+}
+
+/// The refusal of a right a stored `Unconfined` definition holds back ([`held_by_stored`]), for `verb`.
+fn unconfined_refusal(caller: &Caller, verb: &str) -> String {
+    format!(
+        "{caller} may not {verb} a container without its seccomp filter: a KindDefinition named `Unconfined` \
+         is stored, and no role grants that right until it is renamed or deleted"
+    )
 }
 
 /// For `list` and `watch`: a refusal if `caller` may see nothing of the kind anywhere.
@@ -549,12 +557,18 @@ pub(crate) fn refused(store: &Store, caller: &Caller, command: &Command) -> Opti
         }
     };
     let grants = Grants::of(caller, store);
-    let (verb, kind, namespace, name) = asks
-        .into_iter()
-        .find(|(verb, kind, namespace, name)| !grants.may(verb, kind, namespace.as_deref(), name.as_deref()))?;
+    // (As `allowed` decides: a right a stored `Unconfined` holds back is refused too, whatever the Roles say.)
+    let right = unheld(asks, store, |(verb, kind, namespace, name)| {
+        grants.may(verb, kind, namespace.as_deref(), name.as_deref())
+    })?;
+    let held = held_by_stored(&right, stored_unconfined(store));
+    let (verb, kind, namespace, name) = right;
     let place = namespace.map_or(String::new(), |namespace| format!(" in namespace {namespace}"));
     let called = name.map_or(String::new(), |name| format!(" {name}"));
     let verb = word(&verb);
+    if held {
+        return Some(unconfined_refusal(caller, &verb));
+    }
     Some(format!(
         "{caller} may not {verb} {kind}{called}{place} (decided again as the write was put in the log): no Role bound to it allows that now"
     ))
