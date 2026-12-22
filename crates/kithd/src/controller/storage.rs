@@ -24,6 +24,9 @@ pub struct Pod {
     pub finished: bool,
     /// Its last count did not finish either (`missed`).
     pub again: bool,
+    /// It was not counted: the root part, which counts, was not reached. Nothing is known of it, and
+    /// nothing is done for it.
+    pub unasked: bool,
     /// It is held to its limit as it writes (`Projects`): its bytes are its project's, read
     /// and not counted, and a write past its limit fails rather than it being replaced.
     pub held: bool,
@@ -780,7 +783,11 @@ pub fn missed(pods: &mut [Pod], last: &mut BTreeSet<String>) -> Vec<usize> {
     let mut first = Vec::new();
     let mut now = BTreeSet::new();
     for (i, pod) in pods.iter_mut().enumerate() {
-        if pod.finished || pod.limit.is_none() {
+        // (One that was not counted is as it was at the last count.)
+        if pod.unasked && last.contains(&pod.id) {
+            now.insert(pod.id.clone());
+        }
+        if pod.unasked || pod.finished || pod.limit.is_none() {
             continue;
         }
         pod.again = last.contains(&pod.id);
@@ -850,6 +857,7 @@ pub(crate) mod tests {
             bytes,
             finished: true,
             again: false,
+            unasked: false,
             held: false,
             files: 0,
             most: 0,
@@ -1293,6 +1301,18 @@ pub(crate) mod tests {
         let mut slow = [unfinished("slow", Some(10 * MIB))];
         assert_eq!(missed(&mut slow, &mut last), [0]);
         assert!(choose(&slow, u64::MAX, MIB).is_empty());
+        // One that the root part was not asked for says nothing: no healthy pod goes for it, however often,
+        // and a count that missed before it still counts.
+        let unasked = || Pod {
+            unasked: true,
+            ..unfinished("slow", Some(10 * MIB))
+        };
+        for _ in 0..3 {
+            let mut pods = [unasked()];
+            assert!(missed(&mut pods, &mut last).is_empty());
+            assert!(choose(&pods, u64::MAX, MIB).is_empty());
+        }
+        assert!(last.contains("slow"));
         // So does a replacement, whatever it was for (`Controller::replace` forgets the miss).
         last.remove("slow");
         let mut slow = [unfinished("slow", Some(10 * MIB))];

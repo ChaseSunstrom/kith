@@ -4,9 +4,9 @@
 //! `root_part`. The other, the serving part, is this same file started by it: it is everything that
 //! reads the network, as a user of its own, confined before it reads an argument.
 //!
-//! What the two have between them is five socket pairs. One is the serving part's standard input:
+//! What the two have between them is six socket pairs. One is the serving part's standard input:
 //! by it the root part says what the node is ([`Told`]), with the other descriptors beside it, and
-//! afterwards what happens ([`Event`]). The other four carry requests (`root_part::serving`).
+//! afterwards what happens ([`Event`]). The other five carry requests (`root_part::serving`).
 //!
 //! Their lives are tied. The root part's end kills the serving part (`PR_SET_PDEATHSIG`, set before the
 //! filter that refuses to take it off); the serving part is the first process of a PID namespace and may
@@ -742,7 +742,7 @@ pub struct Running {
     child: Child,
     _awaited: kith_runtime::Awaited,
     events: UnixDatagram,
-    lanes: [OwnedFd; 4],
+    lanes: [OwnedFd; 5],
 }
 
 /// Start the serving part, give it what it is to have, and wait until it says it is confined. Called
@@ -751,7 +751,8 @@ pub fn start(start: Start) -> Result<Running, String> {
     let failed = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
     let pair = || kith_dm_sys::socketpair().map_err(failed("a socket pair"));
     let (events, input) = pair()?;
-    let (ours, theirs): (Vec<OwnedFd>, Vec<OwnedFd>) = [pair()?, pair()?, pair()?, pair()?].into_iter().unzip();
+    let (ours, theirs): (Vec<OwnedFd>, Vec<OwnedFd>) =
+        [pair()?, pair()?, pair()?, pair()?, pair()?].into_iter().unzip();
     let mut command = std::process::Command::new("/proc/self/exe");
     command
         .arg(SERVING)
@@ -798,7 +799,7 @@ pub fn start(start: Start) -> Result<Running, String> {
             child,
             _awaited: awaited,
             events,
-            lanes: ours.try_into().map_err(|_| "four sockets were made")?,
+            lanes: ours.try_into().map_err(|_| "five sockets were made")?,
         }),
         Err(why) => {
             let _ = child.kill();
@@ -846,7 +847,7 @@ pub fn attend(
     let no_thread = |e: std::io::Error| format!("no thread for the root part: {e}");
     for (lane, name) in lanes
         .into_iter()
-        .zip(["root-quick", "root-units", "root-enter", "root-bulk"])
+        .zip(["root-quick", "root-units", "root-enter", "root-give", "root-bulk"])
     {
         let (holding, closed) = (holding.clone(), closed.clone());
         let serve = move || {
@@ -1042,7 +1043,7 @@ pub async fn stopped_within(wait: Duration) -> Result<bool, String> {
 
 /// What the serving part begins with.
 pub struct Begun {
-    pub lanes: [OwnedFd; 4],
+    pub lanes: [OwnedFd; 5],
     pub admin: std::os::unix::net::UnixListener,
 }
 
@@ -1101,8 +1102,8 @@ fn begin(input: UnixDatagram) -> Result<Begun, String> {
         "what the root part says (it is started by kithd --split, never by hand)",
     ))?;
     let told: Told = serde_json::from_slice(&said[..n]).map_err(|e| format!("what the root part says: {e}"))?;
-    let [quick, units, enter, bulk, admin] =
-        <[OwnedFd; 5]>::try_from(fds).map_err(|fds| format!("{} descriptors came, not 5", fds.len()))?;
+    let [quick, units, enter, give, bulk, admin] =
+        <[OwnedFd; 6]>::try_from(fds).map_err(|fds| format!("{} descriptors came, not 6", fds.len()))?;
     // (What stops kithd is told to the root part, which tells this one: not heard twice.)
     crate::keeper::leave_signals();
     let _ = nix::sys::prctl::set_name(c"kithd-serving");
@@ -1131,7 +1132,7 @@ fn begin(input: UnixDatagram) -> Result<Begun, String> {
         .spawn(move || hear(&input))
         .map_err(text("hearing the root part"))?;
     Ok(Begun {
-        lanes: [quick, units, enter, bulk],
+        lanes: [quick, units, enter, give, bulk],
         admin,
     })
 }

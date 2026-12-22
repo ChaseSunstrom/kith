@@ -315,8 +315,8 @@ fn a_unit_made_by_one_lane_is_held_for_the_others_and_outlives_none_of_them() {
     stored(&state.canonicalize().unwrap(), DIGEST);
     let root = Direct::with(Fake::default(), &book).under(policy(""));
     let units = socket::Units::default();
-    let (ours, theirs): (Vec<_>, Vec<_>) = (0..4).map(|_| socketpair().unwrap()).unzip();
-    let lanes = <[OwnedFd; 4]>::try_from(ours).unwrap();
+    let (ours, theirs): (Vec<_>, Vec<_>) = (0..5).map(|_| socketpair().unwrap()).unzip();
+    let lanes = <[OwnedFd; 5]>::try_from(ours).unwrap();
     let id = "w_a_b_0_c";
     std::thread::scope(|scope| {
         for end in theirs {
@@ -342,11 +342,11 @@ fn a_unit_made_by_one_lane_is_held_for_the_others_and_outlives_none_of_them() {
     assert_eq!(root.hands.reached(), ["create", "start", "kill", "delete"]);
 }
 
-/// The four sockets of a serving part, each served by `root` in a thread of its own while `then` runs.
+/// The five sockets of a serving part, each served by `root` in a thread of its own while `then` runs.
 fn over_lanes(root: &Direct<Fake>, then: impl FnOnce(&Socket)) {
     let units = socket::Units::default();
-    let (ours, theirs): (Vec<_>, Vec<_>) = (0..4).map(|_| socketpair().unwrap()).unzip();
-    let lanes = <[OwnedFd; 4]>::try_from(ours).unwrap();
+    let (ours, theirs): (Vec<_>, Vec<_>) = (0..5).map(|_| socketpair().unwrap()).unzip();
+    let lanes = <[OwnedFd; 5]>::try_from(ours).unwrap();
     std::thread::scope(|scope| {
         for end in theirs {
             let units = &units;
@@ -402,6 +402,131 @@ fn a_unit_made_too_late_for_its_answer_is_deleted_before_it_is_made_again() {
     assert_eq!(root.hands.reached(), ["create", "delete", "create", "create", "delete"]);
 }
 
+/// A delete that was refused unread is no delete: taken for one, its unit would run on with nobody who
+/// knows of it, and another could be started beside it on the same data.
+#[test]
+fn a_delete_that_was_not_begun_leaves_the_unit_with_who_holds_it() {
+    let (book, state) = book("late-delete");
+    stored(&state.canonicalize().unwrap(), DIGEST);
+    let hands = Fake {
+        took: Some(Duration::from_millis(500)),
+        ..Fake::default()
+    };
+    let root = Direct::with(hands, &book).under(policy(""));
+    let create = |socket: &Socket, id: &str| {
+        let (image, unit) = (&lying(DIGEST), &plain());
+        let (out, err) = (written(), written());
+        socket.create(Create {
+            id,
+            image,
+            unit,
+            out,
+            err,
+        })
+    };
+    let limits = Limits {
+        wait: Duration::from_millis(100),
+        queue: 1,
+        ..confined()
+    };
+    over_socket(&root, &limits, |mut socket| {
+        let made = create(&socket, "w_a_b_0_c").unwrap();
+        // Another create holds the lane for longer than a call may wait in the queue.
+        let slow = |socket: &mut Socket, id: &str| {
+            root.hands.fail("create_late", true);
+            socket.deadline = Duration::from_millis(30);
+            create(socket, id).unwrap_err();
+            socket.deadline = Duration::from_secs(30);
+        };
+        slow(&mut socket, "w_a_b_1_c");
+        let (kept, why) = socket.delete(made.clone(), "w_a_b_0_c").unwrap_err();
+        assert!(why.contains("past its deadline"), "{why}");
+        assert_eq!(kept.as_ref(), Some(&made), "taken for gone while it runs");
+
+        // The same of a unit whose making was not answered: it is not struck off before it is deleted.
+        slow(&mut socket, "w_a_b_2_c");
+        let why = create(&socket, "w_a_b_2_c").unwrap_err();
+        assert!(why.contains("not deleted yet"), "{why}");
+        root.hands.fail("create_late", false);
+        assert!(create(&socket, "w_a_b_2_c").is_ok());
+
+        // And of one that found the queue full.
+        slow(&mut socket, "w_a_b_3_c");
+        socket.deadline = Duration::from_millis(30);
+        socket.delete(made.clone(), "w_a_b_0_c").unwrap_err();
+        socket.deadline = Duration::from_secs(30);
+        let (kept, why) = socket.delete(made.clone(), "w_a_b_0_c").unwrap_err();
+        assert!(why.contains("queue is full"), "{why}");
+        assert!(kept.is_some(), "taken for gone while it runs");
+        assert!(book.units.lock().unwrap().contains("w_a_b_0_c"));
+        while !book.units.lock().unwrap().contains("w_a_b_3_c") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(socket.delete(made, "w_a_b_0_c").is_ok());
+        assert!(!book.units.lock().unwrap().contains("w_a_b_0_c"));
+    });
+}
+
+/// A kill goes by another lane than a delete: a unit that is in its hand is not one that is gone.
+#[test]
+fn a_unit_in_another_lanes_hand_is_not_gone() {
+    let (book, state) = book("hand-delete");
+    stored(&state.canonicalize().unwrap(), DIGEST);
+    let hands = Fake {
+        took: Some(Duration::from_millis(300)),
+        ..Fake::default()
+    };
+    let root = Direct::with(hands, &book).under(policy(""));
+    over_lanes(&root, |socket| {
+        let (image, unit) = (&lying(DIGEST), &plain());
+        let id = "w_a_b_0_c";
+        let (out, err) = (written(), written());
+        let made = socket
+            .create(Create {
+                id,
+                image,
+                unit,
+                out,
+                err,
+            })
+            .unwrap();
+        root.hands.fail("kill_late", true);
+        std::thread::scope(|scope| {
+            let mut other = made.clone();
+            let killed = scope.spawn(move || socket.kill(&mut other, id));
+            while !root.hands.reached().contains(&"kill") {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                socket.delete(made, id).map_err(|(kept, why)| (kept.is_some(), why)),
+                Ok(())
+            );
+            assert_eq!(killed.join().unwrap(), Ok(()));
+        });
+        // (One kill's hand is waited for; and where it lasts, the answer is that the unit is there.)
+        let (out, err) = (written(), written());
+        let made = socket
+            .create(Create {
+                id,
+                image,
+                unit,
+                out,
+                err,
+            })
+            .unwrap();
+        root.hands.fail("kill_long", true);
+        std::thread::scope(|scope| {
+            let mut other = made.clone();
+            let killed = scope.spawn(move || socket.kill(&mut other, id));
+            while root.hands.reached().iter().filter(|call| **call == "kill").count() < 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (kept, why) = socket.delete(made, id).unwrap_err();
+            assert!(kept.is_some() && why.contains("another call's hand"), "{why}");
+            assert_eq!(killed.join().unwrap(), Ok(()));
+        });
+    });
+}
 /// A big volume whose owner changes is walked for minutes: by a call of its own, beside which other units
 /// are made, and never twice.
 #[test]

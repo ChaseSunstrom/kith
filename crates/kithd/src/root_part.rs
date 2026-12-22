@@ -1844,6 +1844,12 @@ impl<'a, H: Hands> Direct<'a, H> {
         }
     }
 
+    /// Whether the unit `id` was made here and is not gone, whoever has it in hand.
+    fn made_here(&self, id: &str) -> bool {
+        let units = self.book.units.lock().expect("nothing panics holding the book");
+        units.contains(id)
+    }
+
     /// The volumes of the unit `id` given to its user before it is made ([`Hands::give`]), if a unit
     /// may be made as `unit` is ([`check_unit`]).
     fn give(&self, id: &str, image: &Image, unit: &Unit) -> Result<(), String> {
@@ -2262,9 +2268,9 @@ impl<H: Hands> Direct<'_, H> {
     }
 }
 
-/// This process is the serving part: from here every [`Direct`] asks over these four sockets
+/// This process is the serving part: from here every [`Direct`] asks over these five sockets
 /// ([`socket::Lane`]). Once only.
-pub fn serving(lanes: [OwnedFd; 4]) -> Result<(), String> {
+pub fn serving(lanes: [OwnedFd; 5]) -> Result<(), String> {
     SPLIT
         .set(Socket::lanes(lanes))
         .map_err(|_| "the root part is split already".into())
@@ -2774,6 +2780,11 @@ mod tests {
 
         fn kill(&self, _: &mut String) -> Result<(), String> {
             self.said("kill");
+            for (how, times) in [("kill_late", 1), ("kill_long", 6)] {
+                if self.failing.lock().unwrap().contains(&how) {
+                    std::thread::sleep(self.took.unwrap_or_default() * times);
+                }
+            }
             Ok(())
         }
 

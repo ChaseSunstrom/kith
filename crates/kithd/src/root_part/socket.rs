@@ -36,6 +36,8 @@ pub const DEADLINE: Duration = Duration::from_secs(30);
 /// How long a unit's volumes may take to be given to its user, as a request of its own: what the runtime
 /// lets one walk take (`GiveLimit`), and the wait for its descriptors.
 const GIVE: Duration = Duration::from_secs(960);
+/// How long a call waits for a unit that another lane has in hand: a kill, a tune, a device given.
+const IN_HAND: Duration = Duration::from_secs(1);
 /// How long is waited for the end of a unit whose making was not answered, where nothing waits for it.
 const LET_GO: Duration = Duration::from_secs(2);
 
@@ -80,6 +82,8 @@ pub enum Lane {
     /// A program run in a container: a probe waits no longer for another container that is made than its
     /// own limit lets it.
     Enter,
+    /// A volume given to its container's user: minutes, for a big one, in which all else goes on.
+    Give,
     /// What takes as long as it is big: an image, a removal, a count, a render.
     Bulk,
 }
@@ -88,7 +92,7 @@ impl Lane {
     fn of(call: &Call) -> Lane {
         match call {
             Call::Create { .. } | Call::Exec { .. } | Call::Adopt | Call::Start { .. } => Lane::Units,
-            Call::Give { .. } => Lane::Bulk,
+            Call::Give { .. } => Lane::Give,
             Call::Request(request) => match request {
                 Request::Delete { .. } | Request::Pod { .. } | Request::Volume { .. } => Lane::Units,
                 Request::Unpack { .. }
@@ -167,6 +171,21 @@ impl<M> Units<M> {
         self.held().remove(id)
     }
 
+    /// [`Units::take`], waiting for one another lane has in hand: `there` says whether the unit is made
+    /// here at all. `Err`: whether it is there still, and only in that other hand.
+    fn take_back(&self, id: &str, there: impl Fn() -> bool) -> Result<M, bool> {
+        let until = Instant::now() + IN_HAND;
+        loop {
+            // (Asked first: one put back or deleted in between is then seen at the next look.)
+            let is = there();
+            match self.take(id) {
+                Some(made) => return Ok(made),
+                None if is && Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                None => return Err(is),
+            }
+        }
+    }
+
     fn put(&self, id: String, made: M) {
         self.held().insert(id, made);
     }
@@ -214,8 +233,15 @@ enum Call {
     },
 }
 
-/// The root part's word on one call. `kept`: a `Delete` that failed and left the unit, which the
-/// caller's handle still is.
+impl Call {
+    /// What `kept` is of this call where it is refused and nothing of it was done.
+    fn left_undone(&self) -> bool {
+        matches!(self, Call::Request(Request::Delete { .. }))
+    }
+}
+
+/// The root part's word on one call. `kept`: a `Delete` that failed, or was not begun, and left the unit,
+/// which the caller's handle still is. Without it the unit is gone, and may be made on another node.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Back {
@@ -248,12 +274,9 @@ enum Answer {
     Made(Facts),
     /// None was made: its volumes are to be given to its user first, by a call of its own.
     Give,
-    /// The units taken back, by id with the mark each was started as; and those an earlier run left
-    /// that would not go, with the device nodes each still has.
-    Adopted(
-        BTreeMap<String, (String, Facts)>,
-        BTreeMap<String, (Vec<PathBuf>, Facts)>,
-    ),
+    /// The units taken back and those an earlier run left that would not go ([`Taken`]), in a file beside
+    /// the message: a node has more of them than a message has room for.
+    Adopted,
     /// What a [`More`] came to, with this many descriptors beside the message.
     More(Box<Said>, usize),
 }
@@ -268,15 +291,25 @@ pub struct Facts {
     pub upper: Option<PathBuf>,
     pub cgroup: PathBuf,
     pub note: Option<String>,
+    /// When its process started, in clock ticks since the machine did.
+    #[serde(default)]
+    pub started: Option<u64>,
 }
 
 /// What an earlier run left that the start's sweep could not remove, by id.
 pub type Remains = BTreeMap<String, (Vec<PathBuf>, Facts)>;
 
+/// The units taken back, by id with the mark each was started as; and those an earlier run left that would
+/// not go, with the device nodes each still has.
+type Taken = (BTreeMap<String, (String, Facts)>, Remains);
+/// The most that is, as JSON.
+const MOST_TAKEN: u64 = 64 << 20;
+
 /// The other lanes of a serving part's socket.
 struct Beside {
     units: Box<Socket>,
     enter: Box<Socket>,
+    give: Box<Socket>,
     bulk: Box<Socket>,
 }
 
@@ -321,14 +354,17 @@ impl Socket {
         }
     }
 
-    /// A serving part's four lanes as one: each call goes by its own ([`Lane`]).
-    pub fn lanes([quick, units, enter, bulk]: [OwnedFd; 4]) -> Socket {
+    /// A serving part's five lanes as one: each call goes by its own ([`Lane`]).
+    pub fn lanes([quick, units, enter, give, bulk]: [OwnedFd; 5]) -> Socket {
         // (What is bulky takes its time: an unpack, a render, the count of a big disk.)
         let (units, bulk) = (Socket::new(units, DEADLINE * 2), Socket::new(bulk, DEADLINE * 10));
         Socket {
             beside: Some(Beside {
                 units: Box::new(units),
-                enter: Box::new(Socket::new(enter, DEADLINE)),
+                // (Longer than the root part waits for the container's program and for its own helper
+                // together: one entered after its caller gave up would run on with nobody to end it.)
+                enter: Box::new(Socket::new(enter, DEADLINE * 3)),
+                give: Box::new(Socket::new(give, GIVE)),
                 bulk: Box::new(bulk),
             }),
             ..Socket::new(quick, DEADLINE)
@@ -339,6 +375,7 @@ impl Socket {
         match (&self.beside, lane) {
             (Some(beside), Lane::Units) => &beside.units,
             (Some(beside), Lane::Enter) => &beside.enter,
+            (Some(beside), Lane::Give) => &beside.give,
             (Some(beside), Lane::Bulk) => &beside.bulk,
             _ => self,
         }
@@ -525,7 +562,7 @@ fn reply(answer: Answer, fds: Vec<OwnedFd>) -> Result<Reply, String> {
         Answer::Pod(given) => Reply::Pod(given),
         Answer::Key(key) => Reply::Key(key),
         Answer::Seen(seen) => Reply::Seen(seen),
-        Answer::Notes(_) | Answer::Adopted(..) | Answer::Made(_) | Answer::Give => {
+        Answer::Notes(_) | Answer::Adopted | Answer::Made(_) | Answer::Give => {
             return Err("the root part answered a request with a unit's reply".into());
         }
     })
@@ -613,8 +650,14 @@ impl Root for Socket {
     }
 
     fn adopt(&self) -> BTreeMap<String, (Held, String)> {
-        match self.said(Call::Adopt) {
-            Ok(Answer::Adopted(taken, remains)) => {
+        let taken =
+            self.ask(Call::Adopt, &[], self.deadline)
+                .and_then(|(back, mut fds)| match (back.said?, fds.pop()) {
+                    (Answer::Adopted, Some(taken)) => super::more::read_whole::<Taken>(taken.into(), MOST_TAKEN),
+                    _ => Err("it answered with another reply".into()),
+                });
+        match taken {
+            Ok((taken, remains)) => {
                 *self.remains.lock().unwrap_or_else(|e| e.into_inner()) = remains;
                 let mut facts = self.facts.lock().unwrap_or_else(|e| e.into_inner());
                 let mut adopted = BTreeMap::new();
@@ -624,12 +667,13 @@ impl Root for Socket {
                 }
                 adopted
             }
-            Ok(_) => {
-                eprintln!("kithd: the root part answered an adopt with another reply");
-                BTreeMap::new()
-            }
             Err(why) => {
                 eprintln!("kithd: taking units back from the root part: {why}");
+                // (It holds them all the same, and would refuse to make each again: both parts start anew,
+                // and what runs goes on.)
+                if crate::split::serving() {
+                    std::process::exit(1);
+                }
                 BTreeMap::new()
             }
         }
@@ -746,14 +790,14 @@ fn read(end: &UnixDatagram, queue: SyncSender<Job>, limits: &Limits) {
     let mut bad = 0;
     loop {
         // (The seq a refusal is told under: the message's own when it was read, else 0.)
-        let mut seq = 0;
+        let (mut seq, mut kept) = (0, false);
         let why = match recv_fds(end.as_fd(), &mut buf, MOST_FDS) {
             Ok((0, _)) => return,
             Ok((n, fds)) => match serde_json::from_slice::<Ask>(&buf[..n]) {
                 // (More files than the call takes: refused here, closed with `fds`, not queued
                 // holding them; counted as a bad message.)
                 Ok(ask) if fds.len() > most_fds(&ask.call) => {
-                    seq = ask.seq;
+                    (seq, kept) = (ask.seq, ask.call.left_undone());
                     format!(
                         "{} files come with a call that takes at most {}",
                         fds.len(),
@@ -772,7 +816,7 @@ fn read(end: &UnixDatagram, queue: SyncSender<Job>, limits: &Limits) {
                             let said = Err("the root part is busy: its queue is full".into());
                             let back = Back {
                                 seq: job.ask.seq,
-                                kept: false,
+                                kept: job.ask.call.left_undone(),
                                 said,
                             };
                             match tell(end, &back, &[]) {
@@ -792,7 +836,7 @@ fn read(end: &UnixDatagram, queue: SyncSender<Job>, limits: &Limits) {
         bad += 1;
         let back = Back {
             seq,
-            kept: false,
+            kept,
             said: Err(why),
         };
         if tell(end, &back, &[]).is_err() || bad >= limits.bad {
@@ -1130,11 +1174,20 @@ fn handle<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, confined: bool, cal
                 remains.insert(id.clone(), (devices, root.hands.facts(&made)));
                 held.put(id, made);
             }
-            Out::ok(Answer::Adopted(marks, remains))
+            let taken: Taken = (marks, remains);
+            match super::more::carried(&taken) {
+                Ok(file) => Out {
+                    fds: vec![file.into()],
+                    ..Out::ok(Answer::Adopted)
+                },
+                Err(why) => Out::err(why),
+            }
         }
         Call::Start { id, mark } => {
-            let Some(made) = held.take(&id) else {
-                return Out::err(format!("no unit `{id}` is held here"));
+            let made = match held.take_back(&id, || root.made_here(&id)) {
+                Ok(made) => made,
+                Err(true) => return Out::err(format!("the unit `{id}` is in another call's hand")),
+                Err(false) => return Out::err(format!("no unit `{id}` is held here")),
             };
             match root.start(made, &id, &mark) {
                 Ok(made) => {
@@ -1167,13 +1220,23 @@ fn unit_or_request<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, request: R
         _ => None,
     };
     if let Some(id) = id {
-        let Some(mut made) = held.take(&id) else {
+        let mut made = match held.take_back(&id, || root.made_here(&id)) {
+            Ok(made) => made,
+            // (It runs, and is only not free now: no answer that it is gone.)
+            Err(true) => {
+                return Out {
+                    kept: matches!(request, Request::Delete { .. }),
+                    ..Out::err(format!("the unit `{id}` is in another call's hand"))
+                };
+            }
             // (The same count, check and refusal as for a unit this part did not make.)
-            return Out::err(
-                root.request(request)
-                    .err()
-                    .unwrap_or_else(|| format!("no unit `{id}` is held here")),
-            );
+            Err(false) => {
+                return Out::err(
+                    root.request(request)
+                        .err()
+                        .unwrap_or_else(|| format!("no unit `{id}` is held here")),
+                );
+            }
         };
         let out = match request {
             Request::Kill { .. } => Out::of(root.kill(&mut made, &id), |()| Answer::Done),
@@ -1268,7 +1331,11 @@ pub fn serve_units<H: Hands>(root: &Direct<H>, end: OwnedFd, limits: &Limits, he
         for Job { ask, fds, at } in jobs {
             let waited = at.elapsed();
             let out = match waited > limits.wait {
-                true => Out::err(format!("waited {} s in the queue: past its deadline", waited.as_secs())),
+                // (Not done: the unit of a delete is still here, and its handle is not to be let go.)
+                true => Out {
+                    kept: ask.call.left_undone(),
+                    ..Out::err(format!("waited {} s in the queue: past its deadline", waited.as_secs()))
+                },
                 false => handle(root, held, limits.confined, ask.call, fds),
             };
             let back = Back {

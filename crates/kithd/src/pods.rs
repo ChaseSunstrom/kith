@@ -471,12 +471,13 @@ impl Pods {
     }
 
     /// The pod `id` made by a kithd before this one, taken back with its network from
-    /// process `pid`, one of its containers' that still runs. `owner` and `egress` as for [`Pods::given`].
+    /// process `pid`, one of its containers' that still runs ([`network_of`]). `owner` and `egress` as
+    /// for [`Pods::given`].
     pub fn adopt(
         &mut self,
         state: &Path,
         id: &str,
-        pid: i32,
+        namespace: OwnedFd,
         owner: &str,
         egress: Option<Vec<kith_mesh::pod::Egress>>,
     ) -> Result<(), String> {
@@ -495,14 +496,13 @@ impl Pods {
             .transpose()
             .map_err(|e| failed(&e))?;
         let address = address.parse().map_err(|e| failed(&e))?;
-        let namespace = std::fs::File::open(format!("/proc/{pid}/ns/net")).map_err(|e| failed(&e))?;
         let first = self.made.is_empty();
         let dir = state.join("pods").join(id);
         let born = self.birth();
         let pod = Pod {
             number,
             exit,
-            namespace: Some(namespace.into()),
+            namespace: Some(namespace),
             address,
             dir,
             born,
@@ -659,6 +659,24 @@ impl Pods {
     }
 }
 
+/// The network namespace the process `pid` of the pod `id` is in: never the node's own, which the
+/// process of an ended container may be in once its number is another's.
+pub fn network_of(id: &str, pid: i32) -> Result<OwnedFd, String> {
+    use std::os::unix::fs::MetadataExt;
+    let failed = |e: &dyn std::fmt::Display| format!("taking back the pod {id}'s network: {e}");
+    let open = |of: &str| std::fs::File::open(format!("/proc/{of}/ns/net")).map_err(|e| failed(&e));
+    let (theirs, own) = (open(&pid.to_string())?, open("self")?);
+    let which = |file: &std::fs::File| {
+        file.metadata()
+            .map(|meta| (meta.dev(), meta.ino()))
+            .map_err(|e| failed(&e))
+    };
+    match which(&theirs)? == which(&own)? {
+        true => Err(failed(&format!("process {pid} is on the node's own"))),
+        false => Ok(theirs.into()),
+    }
+}
+
 /// The way to a namespace this process holds, for any process of this machine.
 fn way_to(namespace: &OwnedFd) -> PathBuf {
     format!("/proc/{}/fd/{}", std::process::id(), namespace.as_raw_fd()).into()
@@ -700,7 +718,8 @@ pub fn take_back(
 ) -> Result<(), String> {
     let pods = || shared.pods.lock().expect("nothing panics holding the pods");
     if !crate::split::serving() {
-        return pods().adopt(state, pod, pid, owner, egress);
+        let namespace = network_of(pod, pid)?;
+        return pods().adopt(state, pod, namespace, owner, egress);
     }
     let ask = crate::root_part::more::More::PodBack {
         unit: unit.into(),
@@ -2784,5 +2803,13 @@ mod tests {
         tokio::net::UdpSocket::bind(at)
             .await
             .expect("the port is free once its relay is stopped");
+    }
+
+    /// A pod is not taken back into the network its container's number leads to when that is the node's.
+    #[test]
+    fn the_network_of_a_process_on_the_nodes_own_is_no_pods() {
+        let why = network_of("w_a_b_0", std::process::id() as i32).unwrap_err();
+        assert!(why.contains("w_a_b_0") && why.contains("node's own"), "{why}");
+        assert!(network_of("w_a_b_0", i32::MAX).is_err());
     }
 }

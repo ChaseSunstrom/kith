@@ -17,6 +17,9 @@ const MOST_FILES: u64 = 8 << 20;
 const MOST_NAMES: usize = 8192;
 /// The most a job to render is (a package and its values), as JSON.
 const MOST_JOB: u64 = 64 << 20;
+/// The most programs entered with at once (each a process and a thread of root's): far more than a node's
+/// probes and shells come to.
+const MOST_ENTERED: usize = 1024;
 
 /// See the top of this file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,11 +382,18 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             if of != Some(pod.as_str()) {
                 return Err(format!("`{unit}` is no unit of the pod `{pod}`"));
             }
-            let pid = units()?
-                .with(&unit, |made| made.pid())
-                .ok_or_else(|| format!("no unit `{unit}` is held here"))?;
+            // (Asked after its network is open: what is open is then the unit's, and not of a process that
+            // was given the number of one that ended.)
+            let network = |made: &Made| {
+                let network = crate::pods::network_of(&pod, made.pid())?;
+                made.runs()
+                    .then_some(network)
+                    .ok_or_else(|| format!("`{unit}` runs no more: its pod's network is not taken from it"))
+            };
+            let network = units()?.with(&unit, network);
+            let network = network.ok_or_else(|| format!("no unit `{unit}` is held here"))??;
             let mut pods = pods()?;
-            pods.adopt(&state, &pod, pid, &owner, egress)?;
+            pods.adopt(&state, &pod, network, &owner, egress)?;
             let given = pods.given_back(&pod).ok_or("the pod was not taken back")?;
             Ok((Said::Pod(given), Vec::new()))
         }
@@ -435,7 +445,7 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
         }
         More::RemoveGone => {
             let bases = [Some(state), crate::files::memory_dir()];
-            // (A stop ends the process: what is left is for the next.)
+            // (What a stop leaves is for the next kithd.)
             let failed = bases.iter().flatten().fold(false, |failed, base| {
                 crate::files::remove_gone(base, &|| false) | failed
             });
@@ -474,6 +484,12 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
         More::Clock { us, rtc } => done(crate::clock::set_here(us, rtc).map_err(text)),
         More::Enter { id, argv, options } => {
             let events = rest.events.clone().ok_or("this root part tells nothing")?;
+            let running = rest.entered.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if running >= MOST_ENTERED {
+                return Err(format!(
+                    "{running} programs are run in this node's containers already: no more at once"
+                ));
+            }
             let mut entered = enter_here(&id, &argv, options)?;
             let ends = [
                 entered.stdin.take(),
@@ -573,6 +589,7 @@ fn count(units: &socket::Units<Made>, book: &Book, state: &Path, pod: Counting) 
         bytes: 0,
         finished: true,
         again: false,
+        unasked: false,
         held: pod.held,
         files: 0,
         most: 0,
@@ -641,7 +658,7 @@ fn not_given(path: &Path) -> Option<String> {
 }
 
 /// The JSON in `file`, a regular file of at most `most` bytes.
-fn read_whole<T: serde::de::DeserializeOwned>(file: File, most: u64) -> Result<T, String> {
+pub(super) fn read_whole<T: serde::de::DeserializeOwned>(file: File, most: u64) -> Result<T, String> {
     use std::os::unix::fs::FileExt;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() > most {
@@ -762,8 +779,8 @@ pub fn aside(replica: Option<&Path>, sweep: bool) -> bool {
     done.inspect_err(|e| eprintln!("kithd: what a pod wrote: {e}")).is_ok()
 }
 
-/// `pod` counted by the root part, by its units, which its `cgroups` are named by. One that could not
-/// be asked is one whose count did not finish.
+/// `pod` counted by the root part, by its units, which its `cgroups` are named by; or `unasked`, where the
+/// root part could not be reached.
 pub fn measured(mut pod: crate::controller::storage::Pod, cgroups: &[PathBuf]) -> crate::controller::storage::Pod {
     let unit = |cgroup: &PathBuf| Some(cgroup.file_name()?.to_str()?.strip_prefix("kith-")?.to_string());
     let counting = Counting {
@@ -783,7 +800,7 @@ pub fn measured(mut pod: crate::controller::storage::Pod, cgroups: &[PathBuf]) -
         }
         Err(e) => {
             eprintln!("kithd: {}: counting what it wrote: {e}", pod.id);
-            (pod.finished, pod.held) = (false, false);
+            (pod.finished, pod.held, pod.unasked) = (false, false, true);
         }
     }
     pod

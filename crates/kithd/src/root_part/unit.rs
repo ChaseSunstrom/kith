@@ -92,6 +92,19 @@ impl Made {
         }
     }
 
+    /// Whether the process with this unit's pid is of this unit still, by the cgroup it is in: a pid is
+    /// given again once the unit's process is gone.
+    pub fn runs(&self) -> bool {
+        let own = std::fs::read_to_string(format!("/proc/{}/cgroup", self.pid())).unwrap_or_default();
+        let of = self.cgroup().strip_prefix("/sys/fs/cgroup").ok();
+        let within =
+            |path: &str| of.is_some_and(|of| Path::new(path).strip_prefix("/").is_ok_and(|path| path.starts_with(of)));
+        // (An empty name would be the root of them all, which every process is in.)
+        !self.is_reaped()
+            && of.is_some_and(|of| !of.as_os_str().is_empty())
+            && own.lines().filter_map(|line| line.strip_prefix("0::")).any(within)
+    }
+
     /// How it ended, if it has. The root part tells of each end once (`split::Event::Ended`), and
     /// this one is of the process the unit was made with, not of one before it under its id.
     pub fn try_wait(&mut self) -> Result<Option<i32>, String> {
@@ -105,6 +118,18 @@ impl Made {
         }
     }
 
+    /// When its process started, in clock ticks since the machine did.
+    pub fn started(&self) -> Option<u64> {
+        match self {
+            Made::Here(handle) => {
+                let stat = std::fs::read_to_string(format!("/proc/{}/stat", handle.pid())).ok()?;
+                crate::controller::starttime_of(&stat)
+            }
+            // (A serving part's /proc shows it no process but its own.)
+            Made::There(there) => there.facts.started,
+        }
+    }
+
     /// What the serving part is told of it.
     pub fn facts(&self) -> Facts {
         match self {
@@ -115,6 +140,7 @@ impl Made {
                 upper: handle.upper(),
                 cgroup: handle.cgroup.clone(),
                 note: handle.note.map(String::from),
+                started: self.started(),
             },
         }
     }

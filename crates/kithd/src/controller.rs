@@ -1349,7 +1349,7 @@ fn pod_of_unit(id: &str) -> &str {
 
 /// The time `/proc/PID/stat` says its process started, in clock ticks after boot (field 22, after
 /// a name that may hold spaces and parentheses).
-fn starttime_of(stat: &str) -> Option<u64> {
+pub(crate) fn starttime_of(stat: &str) -> Option<u64> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
 }
 
@@ -2171,10 +2171,11 @@ impl Controller {
         // (When each started, for the two that are neither as wanted.)
         let starts: BTreeMap<String, u64> = match undecided.is_empty() {
             true => BTreeMap::new(),
-            false => crate::resource_index(self.adopted.iter().filter_map(|(id, (handle, _))| {
-                let stat = std::fs::read_to_string(format!("/proc/{}/stat", handle.pid())).ok()?;
-                Some((id.clone(), starttime_of(&stat)?))
-            })),
+            false => crate::resource_index(
+                self.adopted
+                    .iter()
+                    .filter_map(|(id, (handle, _))| Some((id.clone(), handle.started()?))),
+            ),
         };
         let root = crate::split::root();
         for (owner, replica) in undecided {
@@ -3312,6 +3313,7 @@ impl Controller {
                     bytes: 0,
                     finished: true,
                     again: false,
+                    unasked: false,
                     held: held && !unconfined,
                     files: 0,
                     most: 0,
