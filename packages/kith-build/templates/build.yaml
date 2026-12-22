@@ -15,6 +15,9 @@ metadata:
   name: {{ name }}-build
 spec:
   template:
+    {%- if values.pod %}
+    pod: true
+    {%- endif %}
     restartPolicy: never
     containers:
       - name: build

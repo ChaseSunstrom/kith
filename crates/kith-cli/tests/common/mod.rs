@@ -1,6 +1,20 @@
 //! What the kith-cli test files share.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A `kith` command run in `dir`, isolated from the caller's environment: HOME and XDG_CONFIG_HOME
+/// are in `dir`, and no KITH_CONTEXT is inherited, so no user config or cluster context is read.
+/// The caller adds its arguments and its KITH_STORE.
+pub fn kith_command(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kith"));
+    command
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env_remove("KITH_CONTEXT");
+    command
+}
 
 /// A fresh empty directory short enough to hold a Unix socket (`kithd.sock` under it stays under
 /// the 107 bytes `sun_path` takes): under the temp dir, or /tmp when that is long (a lane's or a

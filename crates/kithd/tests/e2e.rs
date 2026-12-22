@@ -820,8 +820,7 @@ fn node_policy_refuses_what_the_node_turned_off() {
     assert!(said.contains("'hardned' is not a word of the policy"), "{said}");
     // Without a delegated cgroup kithd runs no workloads ("workloads will not run"), so nothing of
     // the Workload's status appears.
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return;
     }
     let daemon = Daemon::start_with("policy", &["--node-policy", "no-exec-units"]);
@@ -2513,10 +2512,15 @@ fn rbac_is_enforced_and_audited() {
 
 /// The SDK's example, built to WebAssembly as its users would. `None` (and the test
 /// skipped) where this Rust cannot build for wasm32: `rustup target add wasm32-unknown-unknown`.
+/// KITH_REQUIRE_WASM=1 (CI) makes that a failure, so a lost target cannot skip these tests.
 fn wasm_example() -> Option<PathBuf> {
     let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
     let sysroot = PathBuf::from(String::from_utf8(sysroot.stdout).unwrap().trim());
     if !sysroot.join("lib/rustlib/wasm32-unknown-unknown").exists() {
+        assert!(
+            std::env::var_os("KITH_REQUIRE_WASM").as_deref() != Some(std::ffi::OsStr::new("1")),
+            "KITH_REQUIRE_WASM=1 requires the wasm32-unknown-unknown target (rustup target add wasm32-unknown-unknown)"
+        );
         eprintln!("skipped: no wasm32-unknown-unknown target (rustup target add wasm32-unknown-unknown)");
         return None;
     }

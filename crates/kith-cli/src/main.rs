@@ -115,6 +115,10 @@ enum Command {
         /// Revision to go back to, from `kith history`
         #[arg(long, value_name = "REVISION")]
         to: u64,
+        /// Go back only if the head is still this revision (from `kith get`): a change made since is
+        /// refused, not undone. It is sent as an apply, which is signed like any other apply.
+        #[arg(long, value_name = "REVISION")]
+        base: Option<u64>,
     },
     /// Give an exclusive DeviceClaim to a workload: its current holder is stopped and this one started
     Switch {
@@ -329,6 +333,37 @@ fn base64(bytes: &[u8]) -> String {
     text
 }
 
+/// The SubjectPublicKeyInfo prefix of a P-256 public key, as kithd's `pki.rs` checks it.
+const P256_SPKI: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,
+    0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+/// A P-256 key the person keeps, made here: its private half (PKCS#8, PEM) and its public half
+/// (SubjectPublicKeyInfo, PEM), which is what kithd signs.
+fn person_key() -> Result<(String, String), String> {
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+        .map_err(|_| "error: no key could be made here".to_string())?;
+    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+        .map_err(|_| "error: the key made here is not a P-256 key".to_string())?;
+    let mut spki = P256_SPKI.to_vec();
+    spki.extend_from_slice(pair.public_key().as_ref());
+    Ok((pem("PRIVATE KEY", pkcs8.as_ref()), pem("PUBLIC KEY", &spki)))
+}
+
+/// `der` as PEM under `label`: its base64 in lines of 64.
+fn pem(label: &str, der: &[u8]) -> String {
+    let text = base64(der);
+    let lines: Vec<&str> = text
+        .as_bytes()
+        .chunks(64)
+        .map(|line| std::str::from_utf8(line).unwrap_or_default())
+        .collect();
+    format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
+}
+
 #[derive(Subcommand)]
 enum AdminCommand {
     /// Set the Cluster's spec.adminKey from a passphrase typed now (kept nowhere): the key
@@ -365,6 +400,10 @@ enum IdentityCommand {
         /// The directory to write them in
         #[arg(long, default_value = ".")]
         out: PathBuf,
+        /// Make the key on the node that holds the CA, as before (a cluster below store format 7
+        /// refuses the key made here: this is the way to make the certificate until it is raised)
+        #[arg(long)]
+        node_key: bool,
     },
 }
 
@@ -547,7 +586,12 @@ fn set_value(assignment: &str) -> Result<serde_json::Value, String> {
     let Some((path, value)) = assignment.split_once('=') else {
         return fail(format!("--set {assignment}: write KEY=VALUE"));
     };
-    let value = kith_yaml::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.into()));
+    // (kith_yaml reads no null document, so the null spellings are read here: `key=null` clears a
+    // default, and an empty value is empty text.)
+    let value = match value {
+        "null" | "Null" | "NULL" | "~" => serde_json::Value::Null,
+        _ => kith_yaml::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.into())),
+    };
     let nest = |inside, key: &str| serde_json::json!({ key: inside });
     Ok(path.rsplit('.').fold(value, nest))
 }
@@ -627,7 +671,7 @@ enum NodeCommand {
     Undrain { name: String },
     /// Have this node install machines that start from the network (PXE): each erases its disk and joins
     ///
-    /// For an hour at most, and only the machines whose network cards are named. Without
+    /// For half an hour at most, and only the machines whose network cards are named. Without
     /// arguments: whether it is on, and which machines have fetched the installer.
     Netboot {
         /// The network boot file (os/build.sh writes target/os/kith-netboot.efi): turns it on
@@ -636,8 +680,11 @@ enum NodeCommand {
         /// A machine to install, by its network card's address (52:54:00:12:34:56); may repeat
         #[arg(long, value_name = "ADDRESS", requires = "image")]
         mac: Vec<String>,
-        /// Turn it off after this many minutes
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=60))]
+        /// Only this network card answers (its name, as `ip link` shows it); without it, every card does
+        #[arg(long, value_name = "NAME", requires = "image")]
+        card: Option<String>,
+        /// Turn it off after this many minutes (at most 30: a token lasts an hour, the install the rest)
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=30))]
         minutes: u64,
         /// The disk each machine installs on: a name, or `only` for machines with one disk
         #[arg(long, default_value = "only", value_name = "NAME")]
@@ -770,18 +817,20 @@ fn is_format(c: char) -> bool {
         | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
+/// `text` as a terminal shows it: a control or format character (a newline, an escape, a bidi
+/// override, all of which a caller may send) is a `?`. Every table and line a node's text reaches
+/// goes through this, so that a refused caller's text cannot forge a row or change the screen.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() || is_format(c) { '?' } else { c })
+        .collect()
+}
+
 /// What `kith image scan` says of the answer: how many packages were looked at, and a row for each
 /// advisory id of each package OSV has any for, with the id's osv.dev link. (Package names and ids
 /// come out of an image: what is not printable is a `?`, whatever a node sent.)
 fn scan_said(said: &serde_json::Value) -> String {
-    let text = |value: &serde_json::Value| -> String {
-        value
-            .as_str()
-            .unwrap_or("?")
-            .chars()
-            .map(|c| if c.is_control() || is_format(c) { '?' } else { c })
-            .collect()
-    };
+    let text = |value: &serde_json::Value| shown(value.as_str().unwrap_or("?"));
     let hits = said["vulnerable"].as_array().cloned().unwrap_or_default();
     let mut out = format!(
         "{} on {}: {} packages ({}), {} with advisories in OSV\n",
@@ -837,7 +886,7 @@ fn scan_said(said: &serde_json::Value) -> String {
 
 /// What `kith node disk list` says of the answer's `known` and `unknown`.
 fn disks_said(said: &serde_json::Value) -> String {
-    let text = |one: &serde_json::Value, key: &str| one[key].as_str().unwrap_or("").to_string();
+    let text = |one: &serde_json::Value, key: &str| shown(one[key].as_str().unwrap_or(""));
     let mut out = String::new();
     for (title, none, key) in [
         ("data disks:", "no data disks", "known"),
@@ -851,11 +900,17 @@ fn disks_said(said: &serde_json::Value) -> String {
         out.push_str(&format!("{title}\n"));
         for one in all {
             let who = match (one["disk"].as_str(), one["serial"].as_str()) {
-                (Some(disk), _) => disk.to_string(),
-                (None, serial) => format!("serial {}", serial.unwrap_or("?")),
+                (Some(disk), _) => shown(disk),
+                (None, serial) => format!("serial {}", shown(serial.unwrap_or("?"))),
             };
-            let id = one["id"].as_str().map(|id| format!("  id {id}")).unwrap_or_default();
-            let why = one["why"].as_str().map(|why| format!(": {why}")).unwrap_or_default();
+            let id = one["id"]
+                .as_str()
+                .map(|id| format!("  id {}", shown(id)))
+                .unwrap_or_default();
+            let why = one["why"]
+                .as_str()
+                .map(|why| format!(": {}", shown(why)))
+                .unwrap_or_default();
             out.push_str(&format!("  {who}  {}{why}{id}\n", text(&one, "state")));
         }
     }
@@ -895,14 +950,26 @@ enum Output {
     Json,
 }
 
-/// `println!` panics when stdout is closed (`kith get | head`); stop quietly instead.
+/// `println!` panics when stdout is closed (`kith get | head`); stop there instead.
 macro_rules! println {
     ($($arg:tt)*) => {{
         use std::io::Write;
-        if writeln!(std::io::stdout(), $($arg)*).is_err() {
-            std::process::exit(0);
+        if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
+            crate::stdout_failed(e);
         }
     }};
+}
+
+/// The end of a command whose stdout took no more: quietly where the reader has gone (`kith get |
+/// head`), and otherwise with the error and a failed status, so that `kith get -o yaml > backup`
+/// on a full disk is not recorded as a backup that was made.
+fn stdout_failed(e: std::io::Error) -> ! {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    // (Not `eprintln!`: it panics when stderr cannot be written either.)
+    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("kith: writing to stdout: {e}\n"));
+    std::process::exit(1);
 }
 
 fn main() -> ExitCode {
@@ -983,6 +1050,35 @@ impl Backend {
                 let body = serde_json::to_vec(&resources).or_else(fail)?;
                 let query = if dry_run { "?dryRun=true" } else { "" };
                 request(socket, "POST", &format!("/v1/apply{query}"), &body)
+            }
+        }
+    }
+
+    /// Applies one resource, and only if it creates it: `None` when the object is there already
+    /// (the resource's revision says what it is based on: 0 is none).
+    fn create(&self, resource: Resource) -> Result<Option<Change>, String> {
+        resource.submitted()?;
+        match self {
+            Backend::Local(path) => {
+                let mut file_store = FileStore::open(path).or_else(fail)?;
+                let changes = match file_store.store.apply_all(vec![resource]) {
+                    Ok(changes) => changes,
+                    Err(store::Error::Conflict(_)) => return Ok(None),
+                    Err(e) => return fail(e),
+                };
+                file_store.save().or_else(fail)?;
+                Ok(changes.into_iter().next())
+            }
+            Backend::Daemon(socket) => {
+                let body = serde_json::to_vec(&[resource]).or_else(fail)?;
+                match raw_status(socket, "POST", "/v1/apply", &body) {
+                    Ok((_, reply)) => {
+                        let changes: Vec<Change> = serde_json::from_slice(&reply).or_else(fail)?;
+                        Ok(changes.into_iter().next())
+                    }
+                    Err((409, _)) => Ok(None),
+                    Err((_, why)) => Err(why),
+                }
             }
         }
     }
@@ -1179,14 +1275,22 @@ fn typed_on(tty: &std::fs::File, prompt: &str, twice: bool) -> Result<String, St
     Ok(first)
 }
 
-/// The next line of `input`, without its line end.
+/// The next line of `input`, without its line end. Nothing to read (the end of input) is no
+/// passphrase at all: it is refused, not taken for an empty one that would sign with a key anyone
+/// can derive from the cluster id.
 fn one_line(input: &mut impl std::io::BufRead) -> Result<String, String> {
     let mut line = String::new();
-    input
+    let read = input
         .read_line(&mut line)
         .or_else(|e| fail(format!("reading the passphrase: {e}")))?;
+    if read == 0 {
+        return fail(NO_PASSPHRASE);
+    }
     Ok(line.trim().to_string())
 }
+
+/// What is said when no passphrase was typed or read, or it was left empty.
+const NO_PASSPHRASE: &str = "no passphrase was given: type one, or give one line on stdin";
 
 /// kithd, open: its socket, or a node over TLS.
 fn connect(kithd: &Kithd) -> Result<Wire, String> {
@@ -1473,17 +1577,33 @@ fn sign_before_serving(backend: &Backend) -> Result<(), String> {
         match request::<serde_json::Value>(kithd, "GET", "/v1/cluster", b"") {
             Err(e) => eprintln!("kith: kithd does not answer yet ({e}): serving; calls fail until it does"),
             Ok(_) => {
-                signed(kithd, "POST", "/v1/apply", b"")?;
-                if PASSPHRASE.get().is_some_and(String::is_empty) {
-                    return fail(
-                        "this cluster requires the admin's signature (spec.signing: required): give the passphrase at a terminal or as one line on stdin, as kith docker serve asks for it once, before it serves",
-                    );
+                if let Err(e) = signed(kithd, "POST", "/v1/apply", b"") {
+                    // (`fail` puts its `error: ` in front of what it is given: the same text, as `signed` says it.)
+                    return fail(if e == format!("error: {NO_PASSPHRASE}") {
+                        "this cluster requires the admin's signature (spec.signing: required): give the passphrase at a terminal or as one line on stdin, as kith docker serve asks for it once, before it serves".to_string()
+                    } else {
+                        e
+                    });
                 }
             }
         }
     }
     NO_PROMPT.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
+}
+
+/// The Cluster's `spec.adminKey` as kithd holds it, if it holds one.
+fn stored_admin_key(kithd: &Kithd) -> Result<Option<String>, String> {
+    let clusters: Vec<serde_json::Value> = request(kithd, "GET", "/v1/resources?kind=Cluster", b"")?;
+    Ok(clusters
+        .iter()
+        .find_map(|one| one["spec"]["adminKey"].as_str().map(String::from)))
+}
+
+/// Whether `stored` is the admin key an empty passphrase makes for `cluster`: what `kith admin key`
+/// could set before it refused an empty passphrase.
+fn made_of_empty(stored: Option<&str>, cluster: &str) -> bool {
+    stored == Some(signing::public(&signing::key("", cluster)).as_str())
 }
 
 /// The admin's key from it, for the cluster kithd named: one cluster per run.
@@ -1517,6 +1637,11 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
                     );
                 }
                 let typed = admin_passphrase("The admin's passphrase, which signs this change: ", false)?;
+                // (An empty one signs only a cluster whose key an older kith made of it, so that cluster keeps
+                // its writes until its owner sets a real key. `kith admin key` makes no new empty one.)
+                if typed.is_empty() && !made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster) {
+                    return fail(NO_PASSPHRASE);
+                }
                 let _ = PASSPHRASE.set(typed);
             }
             KEY.get_or_init(|| signing::key(PASSPHRASE.get().map_or("", String::as_str), cluster))
@@ -1537,13 +1662,22 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
 
 /// The same, the reply's body as it came.
 fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    raw_status(kithd, method, path, body)
+        .map(|(_, reply)| reply)
+        .map_err(|(_, why)| why)
+}
+
+/// The same, with kithd's status: the reply's status and body, or a refusal's status (0 when
+/// kithd was not reached) and why.
+fn raw_status(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), (u16, String)> {
     use std::io::Write;
+    let plain = |e: String| (0u16, e);
     // (Before the connection: a signed write first asks kithd for its cluster's id.)
-    let signed = match signed(kithd, method, path, body)? {
+    let signed = match signed(kithd, method, path, body).map_err(plain)? {
         Some(header) => format!("{}: {header}\r\n", signing::SIGNED),
         None => String::new(),
     };
-    let mut stream = connect(kithd)?;
+    let mut stream = connect(kithd).map_err(plain)?;
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: kithd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{signed}\r\n",
         body.len()
@@ -1553,34 +1687,40 @@ fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, 
     // kithd may refuse a request before reading all of it (too large): its reply still explains why.
     let read = stream.read_to_end(&mut reply);
     let sent = if reply.is_empty() { sent } else { Ok(()) };
-    sent.and(read).or_else(|e| match e.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-            let secs = kithd.timeout.as_secs();
-            // A change that timed out may still have landed: say so rather than imply it did not.
-            let maybe = if method == "GET" {
-                ""
-            } else {
-                "; the change may still have been applied"
-            };
-            fail(format!(
-                "kithd has not answered for {secs} s (--timeout sets how long to wait){maybe}"
-            ))
-        }
-        _ => fail(format!("talking to kithd: {e}")),
-    })?;
+    sent.and(read)
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                let secs = kithd.timeout.as_secs();
+                // A change that timed out may still have landed: say so rather than imply it did not.
+                let maybe = if method == "GET" {
+                    ""
+                } else {
+                    "; the change may still have been applied"
+                };
+                fail(format!(
+                    "kithd has not answered for {secs} s (--timeout sets how long to wait){maybe}"
+                ))
+            }
+            _ => fail(format!("talking to kithd: {e}")),
+        })
+        .map_err(plain)?;
 
     let split = reply
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or("error: kithd sent no reply")?;
+        .ok_or((0, "error: kithd sent no reply".to_string()))?;
     let head = String::from_utf8_lossy(&reply[..split]).to_ascii_lowercase();
     let body = &reply[split + 4..];
     if head.contains("transfer-encoding") {
-        return fail("kithd sent a chunked reply, which this kith cannot read");
+        return fail("kithd sent a chunked reply, which this kith cannot read").map_err(plain);
     }
-    let ok = head.split(' ').nth(1).is_some_and(|status| status.starts_with('2'));
-    if !ok {
-        return fail(refusal(body));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err((status, format!("error: {}", refusal(body))));
     }
     // (A reply cut short is not the reply: a blob that came through another node, say.)
     let said = head.lines().find_map(|line| line.strip_prefix("content-length:"));
@@ -1588,9 +1728,9 @@ fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, 
         .and_then(|length| length.trim().parse().ok())
         .is_some_and(|length: usize| length != body.len())
     {
-        return fail("kithd's reply was cut short");
+        return fail("kithd's reply was cut short").map_err(plain);
     }
-    Ok(body.to_vec())
+    Ok((status, body.to_vec()))
 }
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
@@ -1859,9 +1999,26 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             });
             print_table(["REVISION", "APPLIED"], rows.collect());
         }
-        Command::Rollback { target, to } => {
+        Command::Rollback { target, to, base } => {
             let key = target.key(&backend)?;
-            let change = backend()?.rollback(&key, to)?;
+            let change = match base {
+                None => backend()?.rollback(&key, to)?,
+                Some(base) => {
+                    // (The revision `to` as it was, laid over the head that was read: the store refuses it if that moved.)
+                    let backend = backend()?;
+                    let was = backend
+                        .history(&key)?
+                        .into_iter()
+                        .find(|was| was.resource.metadata.revision == Some(to))
+                        .ok_or_else(|| format!("{key} has no revision {to}"))?;
+                    let mut resource = was.resource;
+                    resource.metadata.revision = Some(base);
+                    backend
+                        .apply(vec![resource], false)?
+                        .pop()
+                        .ok_or_else(|| format!("error: kithd gave no change for {key}"))?
+                }
+            };
             match change.action {
                 Action::Unchanged => println!("{key} already matches revision {to}"),
                 _ => println!(
@@ -2182,6 +2339,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 NodeCommand::Netboot {
                     image,
                     mac,
+                    card,
                     minutes,
                     disk,
                     encrypt,
@@ -2194,8 +2352,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let now: serde_json::Value = match (image, off) {
                 (Some(image), _) => {
                     let file = std::fs::read(&image).or_else(|e| fail(format!("{}: {e}", image.display())))?;
+                    // (A card's name is letters, digits and `._-` as the kernel names one: anything else is not in the query.)
+                    let card = match card {
+                        Some(card)
+                            if card.is_empty()
+                                || !card.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) =>
+                        {
+                            return fail(format!("--card {card}: a network card's name, as `ip link` shows it"));
+                        }
+                        Some(card) => format!("&card={card}"),
+                        None => String::new(),
+                    };
                     let path = format!(
-                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}",
+                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}{card}",
                         mac.join(",")
                     );
                     request(&kithd, "PUT", &path, &file)?
@@ -2488,6 +2657,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return fail("kithd gave no cluster id to derive the key with: update kithd");
             };
             let passphrase = admin_passphrase("A passphrase for the admin's key: ", true)?;
+            if passphrase.is_empty() {
+                return fail(NO_PASSPHRASE);
+            }
             let public = signing::public(&signing::key(&passphrase, cluster_id));
             // (The write below is signed with this same passphrase: the key it sets, if it is the one there.)
             let _ = PASSPHRASE.set(passphrase);
@@ -2499,24 +2671,41 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             println!("The Cluster's spec.adminKey is set: writes signed with this passphrase are its admin's");
         }
         Command::Identity {
-            command: IdentityCommand::Cert { name, out },
+            command: IdentityCommand::Cert { name, out, node_key },
         } => {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("certificates are made by kithd: leave out --store");
             };
-            let made: serde_json::Value = request(&kithd, "POST", &format!("/v1/identities/{name}/certificate"), b"")?;
+            // The key is made here: only its public half is sent, which kithd signs, and the private
+            // half never leaves this machine (T-1407). A kithd older than this makes the key itself,
+            // and says so by its reply's key, which is then the one written.
+            // (`--node-key`: no key is sent, and the node makes it, as it did before.)
+            let (private, body) = match node_key {
+                true => (String::new(), String::new()),
+                false => {
+                    let (private, public) = person_key()?;
+                    (private, serde_json::json!({ "publicKey": public }).to_string())
+                }
+            };
+            let made: serde_json::Value = request(
+                &kithd,
+                "POST",
+                &format!("/v1/identities/{name}/certificate"),
+                body.as_bytes(),
+            )?;
+            let key = made["key"].as_str().filter(|key| !key.is_empty()).unwrap_or(&private);
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            for (file, part) in [
-                (format!("{name}.key"), "key"),
-                (format!("{name}.crt"), "cert"),
-                ("ca.crt".into(), "ca"),
-            ] {
+            let files = [
+                (format!("{name}.key"), key),
+                (format!("{name}.crt"), made["cert"].as_str().unwrap_or_default()),
+                ("ca.crt".to_string(), made["ca"].as_str().unwrap_or_default()),
+            ];
+            for (file, text) in files {
                 let path = out.join(file);
                 // (The mode is for the key; it does the others no harm.)
                 let mut options = std::fs::OpenOptions::new();
                 let opened = options.write(true).create(true).truncate(true).mode(0o600).open(&path);
-                let text = made[part].as_str().unwrap_or_default();
                 let written = opened.and_then(|mut file| file.write_all(text.as_bytes()));
                 written.map_err(|e| format!("error: writing {}: {e}", path.display()))?;
             }
@@ -3242,8 +3431,13 @@ fn stream_logs(
     loop {
         let reply: serde_json::Value = request(kithd, "GET", &format!("{path}{from}"), b"")?;
         let data = reply["data"].as_str().unwrap_or_default();
-        if out.write_all(data.as_bytes()).and_then(|()| out.flush()).is_err() {
-            return Ok(false);
+        // (A reader that has gone ends the logs, which go on in kithd; any other failure to write
+        // them is the command's, not a success.)
+        if let Err(e) = out.write_all(data.as_bytes()).and_then(|()| out.flush()) {
+            return match e.kind() {
+                std::io::ErrorKind::BrokenPipe => Ok(false),
+                _ => Err(format!("writing the logs: {e}")),
+            };
         }
         from = format!("&offset={}", reply["next"].as_u64().unwrap_or(0));
         if data.is_empty() {
@@ -3261,6 +3455,11 @@ fn print_table<const N: usize>(header: [&str; N], rows: Vec<[String; N]>) {
 }
 
 fn print_rows(header: &[&str], rows: &[Vec<String>]) {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| shown(cell)).collect())
+        .collect();
+    let rows = rows.as_slice();
     let mut widths: Vec<usize> = header.iter().map(|title| title.chars().count()).collect();
     for row in rows {
         for (w, cell) in widths.iter_mut().zip(row) {
@@ -3664,6 +3863,31 @@ mod drain_tests {
     }
 
     #[test]
+    fn an_empty_passphrase_signs_only_a_cluster_whose_key_it_made() {
+        let made = super::signing::public(&super::signing::key("", "c-1"));
+        assert!(super::made_of_empty(Some(&made), "c-1"));
+        // (A key is the cluster's own: another cluster's, or one from a passphrase, is not an empty one's.)
+        assert!(!super::made_of_empty(Some(&made), "c-2"));
+        let typed = super::signing::public(&super::signing::key("x", "c-1"));
+        assert!(!super::made_of_empty(Some(&typed), "c-1"));
+        assert!(!super::made_of_empty(None, "c-1"));
+    }
+
+    #[test]
+    fn disks_said_prints_nothing_a_node_sent_raw() {
+        let said = json!({
+            "known": [{ "disk": "sda\n[2J", "serial": "S1\u{202e}", "state": "ok\u{1b}", "id": "ab\nforged", "why": "x\ny" }],
+            "unknown": [],
+        });
+        let out = super::disks_said(&said);
+        // (The title and the row, then the line for the disks left alone: a row cannot be split in two.)
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out:?}");
+        assert!(lines[1].starts_with("  sda?[2J  ok?"), "{out:?}");
+        assert!(!out.chars().any(|c| c == '\u{1b}' || c == '\u{202e}'), "{out:?}");
+    }
+
+    #[test]
     fn scan_said_has_a_row_for_each_id_with_its_link_and_prints_nothing_a_node_sent_raw() {
         let said = json!({
             "node": "alpha", "image": "debian:12", "ecosystem": "Debian:12", "packages": 90,
@@ -3727,7 +3951,7 @@ mod drain_tests {
 
 #[cfg(test)]
 mod node_lock_tests {
-    use super::{lock_path, lock_verb_path};
+    use super::{P256_SPKI, lock_path, lock_verb_path, person_key};
 
     #[test]
     fn node_lock_escapes_the_name_in_the_path_it_asks() {
@@ -3745,5 +3969,79 @@ mod node_lock_tests {
             "/v1/lock/a%2F..%2Fb%3Fx%23y%20z?do=wipe"
         );
         assert!(!lock_path("n1&do=wipe", "lock").contains('&'));
+    }
+
+    /// (T-1407) The key `kith identity cert` makes is a P-256 pair: its public half is the
+    /// SubjectPublicKeyInfo kithd checks, and its private half is the PKCS#8 that signs with it.
+    #[test]
+    fn a_person_key_is_a_p256_pair_that_the_public_half_names() {
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        let (private, public) = person_key().unwrap();
+        assert!(private.starts_with("-----BEGIN PRIVATE KEY-----\n"));
+        assert!(public.starts_with("-----BEGIN PUBLIC KEY-----\n"));
+        let der = base64_decode_pem(&public);
+        assert_eq!(der.len(), P256_SPKI.len() + 65, "a P-256 point after its prefix");
+        assert_eq!(&der[..P256_SPKI.len()], &P256_SPKI[..], "a P-256 public key");
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = base64_decode_pem(&private);
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8, &rng).unwrap();
+        assert_eq!(
+            &der[P256_SPKI.len()..],
+            pair.public_key().as_ref(),
+            "the halves belong together"
+        );
+    }
+
+    /// The DER in a PEM text, from its base64 lines (the test's own reader, not kithd's).
+    fn base64_decode_pem(pem: &str) -> Vec<u8> {
+        let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
+        let mut bits = 0u32;
+        let mut count = 0;
+        let mut out = Vec::new();
+        for byte in body.bytes() {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            };
+            bits = bits << 6 | u32::from(value);
+            count += 1;
+            if count == 4 {
+                out.extend_from_slice(&[(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]);
+                bits = 0;
+                count = 0;
+            }
+        }
+        // (A last group of two or three letters is padded: one or two bytes of it.)
+        if count > 0 {
+            let bits = bits << (6 * (4 - count));
+            let last = [(bits >> 16) as u8, (bits >> 8) as u8, bits as u8];
+            out.extend_from_slice(&last[..count - 1]);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod set_value_tests {
+    use super::set_value;
+    use serde_json::json;
+
+    /// `--set key=null` clears a default: it is YAML's null, in each spelling the resolver reads, not
+    /// the text "null"; an empty value stays empty text.
+    #[test]
+    fn set_value_reads_the_null_spellings_as_null() {
+        for spelling in ["null", "Null", "NULL", "~"] {
+            assert_eq!(
+                set_value(&format!("key={spelling}")).unwrap(),
+                json!({ "key": null }),
+                "{spelling}"
+            );
+        }
+        assert_eq!(set_value("key=").unwrap(), json!({ "key": "" }));
+        assert_eq!(set_value("a.key=null").unwrap(), json!({ "a": { "key": null } }));
     }
 }

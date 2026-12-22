@@ -139,18 +139,29 @@ class KubeStress(Kube):
 
 
 def wait(what, count, target, stall=120, every=0.25):
-    """Seconds until count() reaches target; a Limit when it stops rising for `stall` s or takes too long."""
+    """Seconds until count() reaches target; a Limit when it stops rising for `stall` s or takes too long.
+    count() is a number, or (done, progress) where only done is compared with target: progress (say, replicas
+    that became ready, which do not finish a Service yet) is what resets the stall clock."""
     begun = moved = time.monotonic()
     best, cap = -1, 240 + 3 * SIZE
     while True:
         now, have = time.monotonic(), count()
-        if have >= target:
+        done, progress = have if isinstance(have, tuple) else (have, have)
+        if done >= target:
             return now - begun
-        if have > best:
-            best, moved = have, now
+        if progress > best:
+            best, moved = progress, now
         if now - moved > stall or now - begun > cap:
-            raise Limit(f"{what}: {have} of {target} after {now - begun:.0f} s")
+            raise Limit(f"{what}: {done} of {target} after {now - begun:.0f} s")
         time.sleep(every)
+
+
+def services(api, names):
+    """(Services with all three backends and their replicas ready, the backends and ready replicas there are so far)."""
+    by = {(r["kind"], r["metadata"]["name"]): r.get("status") or {} for r in api.inventory()}
+    done = sum(by.get(("Service", n), {}).get("backends") == 3 and by.get(("Workload", n), {}).get("ready") == 3 for n in names)
+    progress = sum(by.get(("Service", n), {}).get("backends") or 0 for n in names) + sum(by.get(("Workload", n), {}).get("ready") or 0 for n in names)
+    return done, progress
 
 
 def workload(api, name, replicas, **more):
@@ -257,12 +268,8 @@ def load(api, out):
     begun = time.monotonic()
     api.apply([d for name in names for d in (workload(api, name, 3, image=NGINX, command=SERVE, port=8080), api.service(name))])
 
-    def served():
-        by = {(r["kind"], r["metadata"]["name"]): r.get("status") or {} for r in api.inventory()}
-        return sum(by.get(("Service", n), {}).get("backends") == 3 and by.get(("Workload", n), {}).get("ready") == 3 for n in names)
-
     try:
-        wait("the Services to have their three backends", served, count, every=1)
+        wait("the Services to have their three backends", lambda: services(api, names), count, every=1)
     except Limit as e:  # (say how the first one that was not served stands)
         stuck = next((n for n in names if api.backends(n) != 3 or api.ready(n) != 3), names[0])
         log = api.replica_log(stuck)

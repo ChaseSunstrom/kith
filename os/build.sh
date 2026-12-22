@@ -60,6 +60,8 @@ Beside them, DIR/kith-os.update: what a running node is given to become this ver
 the workspace's). KITH_RELEASE_KEY (hex keys, commas between) are the keys its nodes take
 releases from (/etc/kith/release-keys); without, a node takes the first release's key.
 KITH_OS_BIN is a folder with the kithd and kith to put in it (default: what ci/musl.sh builds).
+KITH_OS_KERNEL_DAYS (default 30): kernels in the build cache that no build has used for that many
+days are removed; the one this build uses is kept.
 
   --out DIR   where the image and the pieces it is made of go: a directory this
               made before, or an empty one (it is emptied first)
@@ -245,12 +247,11 @@ if [ -n "$spec" ]; then
         globs="$globs
 $(sed -n 's/^# firmware:[ \t]*//p' "$root/os/features/$f.config")"
     done
-    # (all.config has modules, gpu-amd-phoenix builds the same driver in: merged, the one
-    # would be =y and =m by the order of the lines.)
-    ! spec_list features | grep -qx all || ! spec_list features | grep -qx gpu-amd-phoenix ||
-        die "--spec: 'all' and 'gpu-amd-phoenix' do not go together (the same driver, as modules and built in)"
-    ! spec_list features | grep -qx all || ! spec_list features | grep -qx gpu-nvidia-pascal ||
-        die "--spec: 'all' and 'gpu-nvidia-pascal' do not go together (nouveau, as modules and built in)"
+    # (A feature's `# conflicts:` line names the features it does not go with, and why is in its
+    # file: all.config has modules, and gpu-amd-phoenix builds the same driver in, so merged the
+    # one would be =y and =m by the order of the lines. A spec naming both is refused.)
+    # (os/conflicts.sh is the check, and is tested: ci/os-conflicts-test.sh.)
+    sh "$root/os/conflicts.sh" "$root" $(spec_list features) || exit 1
     # shellcheck disable=SC2086 # (a list of globs, split on purpose; globbing is off)
     globs=$(printf '%s\n' $globs | LC_ALL=C sort -u)
     for g in $globs; do
@@ -423,6 +424,9 @@ if ! [ -r "$kernel" ]; then
     find "$tree" -delete
     mv "$cache/kernel-$key/vmlinuz.part" "$kernel"
 fi
+# This key's kernel is touched by the use, and the others no build has used for
+# KITH_OS_KERNEL_DAYS (30) go (os/prune.sh): a kernel per config would fill the cache.
+sh "$root/os/prune.sh" "$cache" "$key" || echo "build.sh: could not prune the kernel cache" >&2
 # What the kernel was built with, not what was asked of it: the merge fragments never show an
 # option that is off, and a defconfig may give one on of its own. A key and an HID device
 # node for it in every build; /dev/uhid (which lets root make an input device out of nothing)

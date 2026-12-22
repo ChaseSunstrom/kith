@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 /// On how many nodes, when the Blob does not say.
-const COPIES: usize = 2;
+pub(crate) const COPIES: usize = 2;
 /// How often a node looks at what it should hold.
 const ROUND: Duration = Duration::from_secs(3);
 /// A node not heard from for this long is not given blobs to hold.
@@ -106,16 +106,15 @@ impl Incoming {
             return Err(format!("the bytes are those of {name}"));
         }
         let to = self.path.with_file_name(&name);
-        // (The same bytes are there already: nothing to do, and the file in the way goes.)
-        let kept = match std::fs::File::options().write(true).open(&to) {
-            // (Its age is what keeps a file no Blob names yet from being removed.)
-            Ok(there) => there.set_modified(SystemTime::now()),
-            Err(_) => self
-                .file
-                .sync_all()
-                .and_then(|()| std::fs::rename(&self.path, &to))
-                .and_then(|()| kith_api::sync_parent(&to)),
-        };
+        // Renamed over a file already there too: the bytes hashed to its name, so a copy that
+        // rotted is replaced, not kept (the scrub would find it and remove it). The rename is
+        // atomic, and readers with the old file open keep it; a new mtime keeps the file from
+        // being removed as one no Blob names yet.
+        let kept = self
+            .file
+            .sync_all()
+            .and_then(|()| std::fs::rename(&self.path, &to))
+            .and_then(|()| kith_api::sync_parent(&to));
         kept.map_err(|e| format!("{}: {e}", to.display()))?;
         Ok((name, self.size))
     }
@@ -183,6 +182,108 @@ fn wants(store: &kith_api::store::Store) -> BTreeMap<String, Want> {
         want.keys.push((blob.key(), says.map(String::from).collect()));
     }
     wants
+}
+
+/// What a make of an Image or a Backup applies for one of its Blobs: the Blob to write, if any,
+/// and why a raise of a Blob that is there was not made (the Blob is then used as it is).
+pub(crate) struct Wanted {
+    pub(crate) resource: Option<kith_api::Resource>,
+    pub(crate) refused: Option<String>,
+}
+
+/// What a make of an Image or a Backup applies for its Blob `name` of `size` in `namespace`,
+/// made by `who`, asking for `copies`: the Blob when there is none yet, and the Blob that is
+/// there with its copies raised when this asks for more than it holds. Copies only go up (the
+/// Blob keeps what a user or another maker set), and its mark and status stay as they are.
+pub(crate) fn wanted(
+    store: &kith_api::store::Store,
+    node: &str,
+    namespace: &str,
+    name: &str,
+    size: u64,
+    who: &str,
+    copies: Option<u32>,
+) -> Result<Wanted, String> {
+    if let Some(there) = store.get(&format!("Blob/{namespace}/{name}")) {
+        // (An absent count asks for the default, as a Blob without one holds it.)
+        let holds = there.spec["copies"].as_u64().unwrap_or(COPIES as u64);
+        let asked = u64::from(copies.unwrap_or(COPIES as u32));
+        if asked <= holds {
+            return Ok(Wanted {
+                resource: None,
+                refused: None,
+            });
+        }
+        // A Blob this node may not raise is used as it is, and the make says why.
+        if let Some(why) = crate::worker::raise_refused(store, node, there, asked) {
+            return Ok(Wanted {
+                resource: None,
+                refused: Some(format!("{name}: {why}")),
+            });
+        }
+        let mut raised = there.clone();
+        raised.spec["copies"] = asked.into();
+        return Ok(Wanted {
+            resource: Some(raised),
+            refused: None,
+        });
+    }
+    let mut spec = json!({ "size": size });
+    if let Some(copies) = copies {
+        spec["copies"] = copies.into();
+    }
+    let wanted = json!({
+        "apiVersion": "kith.dev/v1", "kind": "Blob",
+        "metadata": { "name": name, "namespace": namespace, "annotations": { MADE_BY: who } },
+        "spec": spec,
+    });
+    let resource = serde_json::from_value(wanted).map_err(|e| e.to_string())?;
+    Ok(Wanted {
+        resource: Some(resource),
+        refused: None,
+    })
+}
+
+/// The status message of a make whose Blobs keep fewer copies than it asked, for the reasons its
+/// refused raises gave (`refused`); none where every raise was made or nothing was asked.
+pub(crate) fn copies_message(refused: &[String]) -> Value {
+    match refused.is_empty() {
+        true => Value::Null,
+        false => json!(format!(
+            "some Blobs keep fewer copies than asked: {}",
+            refused.join("; ")
+        )),
+    }
+}
+
+/// Writes the Blobs that `wanted` gives for a make, read from the store as it is now. A raise
+/// carries the revision it was read at, so a change to the Blob since then is a conflict: then
+/// it is read again, once, and written again (a second conflict is the answer). Returns why each
+/// raise was not made, for the make to say.
+pub(crate) async fn write_wanted(
+    shared: &Shared,
+    wanted: impl Fn(&kith_api::store::Store) -> Result<Vec<Wanted>, String>,
+) -> Result<Vec<String>, String> {
+    let mut read_again = false;
+    loop {
+        let (resources, refused) = {
+            let state = shared.store.lock().expect("a handler panicked holding the store");
+            let wanted = wanted(&state.store)?;
+            let refused: Vec<String> = wanted.iter().filter_map(|w| w.refused.clone()).collect();
+            let resources: Vec<kith_api::Resource> = wanted.into_iter().filter_map(|w| w.resource).collect();
+            (resources, refused)
+        };
+        if resources.is_empty() {
+            return Ok(refused);
+        }
+        let at = kith_api::store::now();
+        let applied = crate::raft::as_node(shared.write(Command::Apply { resources, at })).await;
+        match applied {
+            Ok(_) => return Ok(refused),
+            Err(Error::Conflict(_)) if !read_again => read_again = true,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// What `me`, holding `have`, does this round: (fetch NAME from one of NODES, remove NAME).
@@ -1066,6 +1167,19 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_stored_again_over_a_rotted_copy_replaces_it_with_the_good_bytes() {
+        let dir = temp("rotted");
+        let (name, _) = put(&dir, b"the good bytes", None).unwrap();
+        // The copy rotted on disk and the scrub has not reached it yet.
+        std::fs::write(dir.join(&name), b"the bad bytes").unwrap();
+        assert_eq!(put(&dir, b"the good bytes", Some(&name)).unwrap().0, name);
+        assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"the good bytes");
+        let (blobs, others) = held(&dir);
+        assert_eq!((blobs.len(), others.len()), (1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_blob_name_is_62_hex_digits_and_nothing_else() {
         let name = "ab".repeat(31);
         assert!(named(&name));
@@ -1163,6 +1277,200 @@ mod tests {
         let want = &wants[&name];
         assert_eq!((want.copies, want.keys.len()), (3, 2));
         assert_eq!(want.keys[1].1, BTreeSet::from(["a".to_string()]));
+    }
+
+    /// The store of one node `w`, with its Volume `here`, an Image of it and a Backup of it asking
+    /// for three copies (so there is an ask for three of an Image's and of a Backup's Blob alike).
+    fn node_w() -> kith_api::store::Store {
+        let source = "apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: w }\nspec: { trust: worker }\n---\n\
+            apiVersion: kith.dev/v1\nkind: Volume\nmetadata: { name: here }\nspec: { node: w, path: here }\n---\n\
+            apiVersion: kith.dev/v1\nkind: Image\nmetadata: { name: packed }\nspec: { volume: here }\n---\n\
+            apiVersion: kith.dev/v1\nkind: Backup\nmetadata: { name: nightly }\nspec: { volume: here, every: 1d, copies: 3 }\n";
+        let mut store = kith_api::store::Store::default();
+        for resource in kith_api::Resource::from_source(source).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        store
+    }
+
+    /// A Blob of `name` the way node `w` makes one: its maker's mark, and the node that made it.
+    fn made_on_w(store: &mut kith_api::store::Store, name: &str, maker: &str, copies: Option<u64>) {
+        let mut spec = json!({ "size": 2 });
+        if let Some(copies) = copies {
+            spec["copies"] = copies.into();
+        }
+        let blob = json!({
+            "apiVersion": "kith.dev/v1", "kind": "Blob",
+            "metadata": { "name": name, "namespace": "default",
+                "annotations": { MADE_BY: maker, crate::worker::MADE_ON: "w" } },
+            "spec": spec,
+        });
+        store.apply(serde_json::from_value(blob).unwrap()).unwrap();
+    }
+
+    /// A make of an Image or a Backup raises the Blob it names to the copies it asks, where this
+    /// node made the Blob, and lowers none: what the replication plan reads is the Blob's own copies.
+    #[test]
+    fn a_make_raises_a_blob_to_the_copies_it_asks_and_never_lowers_one() {
+        let name = "ef".repeat(31);
+        let mut store = node_w();
+        made_on_w(&mut store, &name, IMAGE, Some(1));
+        let apply = |store: &mut kith_api::store::Store, made: Option<kith_api::Resource>| {
+            if let Some(resource) = made {
+                kith_store::run(
+                    store,
+                    Command::Apply {
+                        resources: vec![resource],
+                        at: 0,
+                    },
+                )
+                .unwrap();
+            }
+        };
+        // A Backup asks for three of this Image's Blob too: it is raised, and keeps its mark.
+        let raised = wanted(&store, "w", "default", &name, 2, BACKUP, Some(3))
+            .unwrap()
+            .resource;
+        assert!(raised.is_some(), "a Blob of one copy is not raised to the three asked");
+        apply(&mut store, raised);
+        assert!(
+            made_by(store.get(&format!("Blob/default/{name}")).unwrap(), IMAGE),
+            "the mark changed"
+        );
+        assert_eq!(
+            wants(&store)[&name].copies,
+            3,
+            "the replication plan still reads one copy"
+        );
+        // Asking for fewer, or none, lowers nothing.
+        assert!(
+            wanted(&store, "w", "default", &name, 2, IMAGE, Some(2))
+                .unwrap()
+                .resource
+                .is_none()
+        );
+        assert!(
+            wanted(&store, "w", "default", &name, 2, IMAGE, None)
+                .unwrap()
+                .resource
+                .is_none()
+        );
+        assert_eq!(wants(&store)[&name].copies, 3);
+    }
+
+    /// A make that names no count asks for the default, so it raises a Blob that holds less.
+    #[test]
+    fn a_make_that_names_no_count_raises_a_blob_to_the_default() {
+        let name = "ef".repeat(31);
+        let mut store = node_w();
+        made_on_w(&mut store, &name, IMAGE, Some(1));
+        let raised = wanted(&store, "w", "default", &name, 2, IMAGE, None).unwrap().resource;
+        assert_eq!(
+            raised.map(|blob| blob.spec["copies"].clone()),
+            Some(json!(COPIES as u64))
+        );
+    }
+
+    /// A Blob with no maker's mark (one put by hand) is used as it is, never raised; and a Blob
+    /// another node made that nothing here lists is used as it is too.
+    #[test]
+    fn an_unmarked_blob_or_another_nodes_unlisted_one_is_used_as_it_is() {
+        let name = "ef".repeat(31);
+        let mut store = node_w();
+        let by_hand = json!({
+            "apiVersion": "kith.dev/v1", "kind": "Blob",
+            "metadata": { "name": name, "namespace": "default" },
+            "spec": { "size": 2, "copies": 1 },
+        });
+        store.apply(serde_json::from_value(by_hand).unwrap()).unwrap();
+        let raised = wanted(&store, "w", "default", &name, 2, IMAGE, Some(3)).unwrap();
+        assert!(raised.resource.is_none(), "an unmarked Blob was raised");
+        assert!(
+            raised.refused.as_deref().is_some_and(|why| why.contains("not made by")),
+            "{:?}",
+            raised.refused
+        );
+        let other = "dc".repeat(31);
+        let mut store = node_w();
+        let blob = json!({
+            "apiVersion": "kith.dev/v1", "kind": "Blob",
+            "metadata": { "name": other, "namespace": "default",
+                "annotations": { MADE_BY: BACKUP, crate::worker::MADE_ON: "x" } },
+            "spec": { "size": 2, "copies": 1 },
+        });
+        store.apply(serde_json::from_value(blob).unwrap()).unwrap();
+        assert!(
+            wanted(&store, "w", "default", &other, 2, BACKUP, Some(3))
+                .unwrap()
+                .resource
+                .is_none(),
+            "another node's Blob was raised"
+        );
+    }
+
+    /// A raise that is refused is said to the make: the Blob is used as it is, and the reason is what
+    /// `write_wanted` reports back for the make's status.
+    #[tokio::test]
+    async fn a_refused_raise_is_reported_to_the_make() {
+        let name = "ef".repeat(31);
+        let (shared, _dir) = shared_with_blobs("refused-note", &[(&name, IMAGE)]).await;
+        let notes = write_wanted(&shared, |store| {
+            Ok(vec![wanted(store, "w", "default", &name, 2, BACKUP, Some(3))?])
+        })
+        .await
+        .unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("only the node that made it"), "{notes:?}");
+        let copies = shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .get(&format!("Blob/default/{name}"))
+            .unwrap()
+            .spec["copies"]
+            .clone();
+        assert!(copies.is_null(), "the Blob was raised anyway: {copies}");
+    }
+
+    /// A raise that conflicts with a change made since it was read is read again, once, and
+    /// written: the second read is what the write is based on.
+    #[tokio::test]
+    async fn a_conflicting_raise_is_read_again_once() {
+        let name = "ef".repeat(31);
+        let (shared, _dir) = shared_with_blobs("write-again", &[(&name, BACKUP)]).await;
+        let stale = shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .get(&format!("Blob/default/{name}"))
+            .unwrap()
+            .clone();
+        // A change to the Blob after the read the raise is based on: its revision moves on.
+        let mut moved = stale.clone();
+        moved.spec["copies"] = 2.into();
+        shared.store.lock().unwrap().store.apply(moved).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let key = format!("Blob/default/{name}");
+        let result = write_wanted(&shared, |store| {
+            calls.set(calls.get() + 1);
+            // The first read is the stale one; the second is the Blob as it is.
+            let based_on = match calls.get() {
+                1 => stale.clone(),
+                _ => store.get(&key).unwrap().clone(),
+            };
+            let mut raised = based_on;
+            raised.spec["copies"] = 3.into();
+            Ok(vec![Wanted {
+                resource: Some(raised),
+                refused: None,
+            }])
+        })
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls.get(), 2, "the raise was not read again");
+        assert_eq!(shared.store.lock().unwrap().store.get(&key).unwrap().spec["copies"], 3);
     }
 
     const BYTES: &[u8] = b"the first half of a blob, and then the rest of it";

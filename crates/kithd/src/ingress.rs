@@ -188,7 +188,8 @@ pub fn exposed(store: &Store, prefix: Ipv6Addr) -> (BTreeMap<String, Exposed>, B
 pub(crate) fn lan_domains(store: &Store) -> Vec<String> {
     let said = store.list(Some("Cluster")).filter_map(|cluster| {
         let domains = serde_json::from_value::<Vec<String>>(cluster.spec["lanDomains"].clone()).ok()?;
-        (!domains.is_empty()).then(|| (cluster.key(), domains))
+        // (A public domain an older binary logged is not read: `kinds::lan_domains` leaves it out.)
+        (!domains.is_empty()).then(|| (cluster.key(), kith_api::kinds::lan_domains(&domains)))
     });
     said.min().map(|(_, domains)| domains).unwrap_or_default()
 }
@@ -733,12 +734,29 @@ impl Door {
                 continue;
             };
             match stream.local_addr() {
-                Ok(SocketAddr::V6(at)) if kith_mesh::in_mesh(self.prefix, *at.ip()) && *at.ip() != self.me => {
+                Ok(SocketAddr::V6(at))
+                    if for_services(at, self.prefix, self.me, crate::pods::service_range().as_ref()) =>
+                {
                     let _ = self.strays.send(stream);
                 }
                 _ => return (stream, from),
             }
         }
+    }
+}
+
+/// Whether a connection to `at` is for the Services and not for the ingress: to a mesh address
+/// (not this node's own), or to an IPv4 address of the Services' range (`range`), which the
+/// dual-stack listener gets as an IPv4-mapped one (T-1759).
+fn for_services(
+    at: std::net::SocketAddrV6,
+    prefix: Ipv6Addr,
+    me: Ipv6Addr,
+    range: Option<&kith_mesh::pod::Range>,
+) -> bool {
+    match at.ip().to_ipv4_mapped() {
+        Some(v4) => range.is_some_and(|range| range.contains(v4)),
+        None => kith_mesh::in_mesh(prefix, *at.ip()) && *at.ip() != me,
     }
 }
 
@@ -1101,7 +1119,13 @@ fn look_at(store: &Store, prefix: Ipv6Addr, web: &Web, view: bool, at: u64) -> L
                 status["tls"]["state"] == "ordering"
                     && asked.is_some_and(|asked| at.saturating_sub(asked) < BETWEEN_ORDERS)
             });
-            if !ordering && status.is_none_or(|status| status["tls"]["secret"] != key.as_str()) {
+            // (A LAN name of a Service that has a public host shares its one `status.tls`: the public
+            // host says which Secret that is, and the LAN one would only flip it, for ever, or hide an error.)
+            let shares = host.ends_with(LAN_SUFFIX)
+                && hosts
+                    .iter()
+                    .any(|(other, of)| of.service == exposed.service && !other.ends_with(LAN_SUFFIX));
+            if !ordering && !shares && status.is_none_or(|status| status["tls"]["secret"] != key.as_str()) {
                 let said = json!({ "state": "ready", "secret": key, "source": "applied" });
                 naming.push((exposed.service.clone(), said));
             }
@@ -2121,6 +2145,40 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         assert_eq!(reader.await.unwrap().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
+    /// A connection to an IPv4 Service address (the dual-stack listener's, IPv4-mapped) goes to the
+    /// Services, and one to any other IPv4 address (a public client's) stays with the ingress (T-1759).
+    #[test]
+    fn a_connection_to_a_v4_service_address_is_for_the_services() {
+        let prefix = kith_mesh::prefix(b"ca");
+        let me = kith_mesh::node_address(prefix, "node-a");
+        let range: kith_mesh::pod::Range = "100.87.0.0/16".parse().unwrap();
+        let mapped = |text: &str| {
+            std::net::SocketAddrV6::new(text.parse::<std::net::Ipv4Addr>().unwrap().to_ipv6_mapped(), 443, 0, 0)
+        };
+        assert!(for_services(mapped("100.87.0.5"), prefix, me, Some(&range)));
+        assert!(
+            !for_services(mapped("203.0.113.7"), prefix, me, Some(&range)),
+            "a public client is the ingress's"
+        );
+        assert!(
+            !for_services(mapped("100.87.0.5"), prefix, me, None),
+            "with no Service range, none is"
+        );
+        let peer = kith_mesh::node_address(prefix, "node-b");
+        assert!(for_services(
+            std::net::SocketAddrV6::new(peer, 443, 0, 0),
+            prefix,
+            me,
+            Some(&range)
+        ));
+        assert!(!for_services(
+            std::net::SocketAddrV6::new(me, 443, 0, 0),
+            prefix,
+            me,
+            Some(&range)
+        ));
+    }
+
     #[test]
     fn only_a_node_that_serves_or_leads_looks() {
         // (serves, worker, leading)
@@ -2170,6 +2228,64 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         // Once the status says so, it is not said again.
         store.set_status(to, Some(json!({ "tls": said }))).unwrap();
         assert!(look(&store, prefix, &web, false).2.is_empty());
+    }
+
+    /// A Service with a public host and a LAN name has one `status.tls`. Both Secrets good: the
+    /// status settles on one of them, and says nothing more. And while the public host's order
+    /// failed, the good LAN certificate does not say `ready` over its error (T-1759).
+    #[test]
+    fn a_service_with_a_public_host_and_a_lan_name_has_one_tls_status() {
+        use crate::pki::lan::Lan;
+        let mut params = rcgen::CertificateParams::new(vec!["shop.example.org".to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2999, 1, 1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let public = json!({ "tls.crt": certificate.pem(), "tls.key": key.serialize_pem() });
+        let lan = Lan::create().unwrap();
+        let (chain, lan_key) = lan.issue("web").unwrap();
+        let held = json!({ "tls.crt": chain, "tls.key": lan_key });
+        let spec = "  expose: { host: shop.example.org, via: edge }\n  lan: {}";
+        let prefix = kith_mesh::prefix(b"ca");
+        let web = Web::default();
+
+        let mut store = Store::default();
+        lan_services(&mut store, &[("web", spec)]);
+        store
+            .apply(tls_resource(LAN_CA, json!({ "ca.crt": lan.cert })).unwrap())
+            .unwrap();
+        store
+            .apply(tls_resource("Secret/default/tls-web.kith.local", held.clone()).unwrap())
+            .unwrap();
+        store
+            .apply(tls_resource("Secret/default/tls-shop.example.org", public).unwrap())
+            .unwrap();
+        // (As `run` does: each line said is set, in order.)
+        for (service, said) in look(&store, prefix, &web, false).2 {
+            store.set_status(&service, Some(json!({ "tls": said }))).unwrap();
+        }
+        let (wanting, _, naming) = look(&store, prefix, &web, false);
+        assert!(wanting.is_empty());
+        assert!(naming.is_empty(), "the status settles on one Secret: {naming:?}");
+
+        // The public host's order failed: its error stays, and the LAN name does not say `ready` over it.
+        let mut failing = Store::default();
+        lan_services(&mut failing, &[("web", spec)]);
+        failing
+            .apply(tls_resource(LAN_CA, json!({ "ca.crt": lan.cert })).unwrap())
+            .unwrap();
+        failing
+            .apply(tls_resource("Secret/default/tls-web.kith.local", held).unwrap())
+            .unwrap();
+        let error = json!({ "state": "error", "message": "order failed", "at": 1 });
+        failing
+            .set_status("Service/default/web", Some(json!({ "tls": error })))
+            .unwrap();
+        let (_, _, naming) = look(&failing, prefix, &web, false);
+        assert!(
+            naming.is_empty(),
+            "the LAN name says nothing over the public host's error: {naming:?}"
+        );
     }
 
     #[test]
@@ -3719,5 +3835,20 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         let (hosts, refused) = exposed(&store.borrow(), prefix);
         assert_eq!(hosts.keys().collect::<Vec<_>>(), ["shop.example.net"]);
         assert!(refused["Service/a/ok"].contains("LAN domains"), "{refused:?}");
+    }
+
+    /// A stored Cluster that names a public domain (an older binary took it) is read without it:
+    /// the ingress names only the domains the CA may sign for, and none of a public one.
+    #[test]
+    fn a_stored_public_lan_domain_is_left_out_of_the_ingress_domains() {
+        let mut store = kith_api::store::Store::default();
+        let cluster = kith_api::Resource::from_source(
+            "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: { name: home }\nspec: { lanDomains: [com, corp.example] }\n",
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        store.apply_all(vec![cluster]).unwrap();
+        assert_eq!(lan_domains(&store), ["corp.example"]);
     }
 }

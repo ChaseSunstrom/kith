@@ -218,6 +218,22 @@ fn values_merge_and_toyaml() {
     assert_eq!(rendered.notes, None);
 }
 
+/// A values schema kith cannot check is linted, as a KindDefinition's is refused: a tuple `items`, a
+/// `false` property, and a type name kith does not know.
+#[test]
+fn a_values_schema_kith_cannot_check_is_linted() {
+    for schema in [
+        json!({ "items": [{ "type": "string" }] }),
+        json!({ "properties": { "a": false } }),
+        json!({ "type": "int" }),
+    ] {
+        let mut package = example();
+        package.schema = Some(schema.clone());
+        let lint = package.lint().join("\n");
+        assert!(lint.contains("values.schema.json"), "{schema} lints clean: {lint}");
+    }
+}
+
 #[test]
 fn the_schema_check_by_keyword() {
     let said = |schema: Value, value: Value| {
@@ -398,6 +414,15 @@ fn desktop_packages_lint_and_render() {
         let template = &rendered.resources[1].spec["template"];
         assert_eq!(template["deviceClaims"][0], full.as_str());
         assert_eq!(template["containers"][0]["resources"]["memory"], "4Gi");
+        // The seat's reserve comes off its node already (the holder's guarantee). A container's
+        // cpu is a hard cpu.max, so the session is not given it: only its memory is rendered,
+        // with the default CPUs and with a values file that names some.
+        assert!(template["containers"][0]["resources"].get("cpu").is_none(), "{name}");
+        let named = package
+            .render(office, &[json!({ "seat": "s", "reserve": { "cpu": "4" } })])
+            .unwrap();
+        let resources = &named.resources[1].spec["template"]["containers"][0]["resources"];
+        assert_eq!(resources, &json!({ "memory": "4Gi" }), "{name}");
         // Its sockets go to the seat's directory, where the seat's apps find them.
         let env = template["containers"][0]["env"].as_array().unwrap();
         assert!(

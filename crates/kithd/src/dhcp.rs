@@ -110,17 +110,27 @@ pub fn reply(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<(u8, Lease)> {
     }
     let a = lease.address;
     let usable = !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast());
-    (usable && (1..=32).contains(&lease.bits)).then_some((kind?, lease))
+    // (A NAK carries no address or mask: it is the refusal itself, not a lease, so it is read.)
+    (kind == Some(6) || (usable && (1..=32).contains(&lease.bits))).then_some((kind?, lease))
 }
 
-async fn hear(socket: &UdpSocket, xid: u32, mac: [u8; 6], wanted: u8, secs: u64) -> Result<Lease> {
+async fn hear(
+    socket: &UdpSocket,
+    xid: u32,
+    mac: [u8; 6],
+    wanted: u8,
+    secs: u64,
+    nak_from: Option<Ipv4Addr>,
+) -> Result<Lease> {
     let answer = async {
         let mut packet = [0; 1500];
         loop {
             let read = socket.recv(&mut packet).await?;
             match reply(&packet[..read], xid, mac) {
                 Some((kind, lease)) if kind == wanted => return Ok(lease),
-                Some((6, _)) => return Err(Error::other("the DHCP server refused")),
+                Some((6, lease)) if nak_from == Some(lease.server) => {
+                    return Err(Error::other("the DHCP server refused the address it offered"));
+                }
                 _ => {}
             }
         }
@@ -143,7 +153,11 @@ pub fn socket(card: &str, port: u16) -> Result<UdpSocket> {
         None,
     )?;
     setsockopt(&fd, sockopt::BindToDevice, &std::ffi::OsString::from(card))?;
-    setsockopt(&fd, sockopt::ReuseAddr, &true)?;
+    // (SO_REUSEADDR is for the DHCP ports, which each card's socket shares by design. On a UDP port
+    // that is not one, it would let a second socket take the port too: TFTP's 69, for one.)
+    if matches!(port, 67 | 68 | 4011) {
+        setsockopt(&fd, sockopt::ReuseAddr, &true)?;
+    }
     setsockopt(&fd, sockopt::Broadcast, &true)?;
     bind(fd.as_raw_fd(), &SockaddrIn::new(0, 0, 0, 0, port))?;
     UdpSocket::from_std(fd.into())
@@ -152,10 +166,16 @@ pub fn socket(card: &str, port: u16) -> Result<UdpSocket> {
 /// How many DISCOVERs [`ask`] sends, a second apart, before it gives up on an OFFER.
 const DISCOVERS: u32 = 4;
 
-/// Whether `got` is told of a lease the card has: it is new, or its router became the node's
-/// way out (`now`) when it was not (`routed`) at the last one.
-fn tell(changed: bool, now: bool, routed: bool) -> bool {
-    changed || (now && !routed)
+/// Whether `got` is told of a lease the card has: it is new, or its router is the node's way out
+/// (`now`) and the card is not recorded as holding it (`holds`).
+fn tell(changed: bool, now: bool, holds: bool) -> bool {
+    changed || (now && !holds)
+}
+
+/// The decision for one answer of the server: `had` is the lease the card had last, `way` whether
+/// the card may set the way out now, and `holds` whether the held table records it as the holder.
+pub(crate) fn answer_tells(had: Option<&Lease>, lease: &Lease, way: bool, holds: bool) -> bool {
+    tell(had != Some(lease), lease.router.is_some() && way, holds)
 }
 
 /// Whether to send the DISCOVER again: nothing was heard (the wait ran out) and fewer than
@@ -177,13 +197,13 @@ pub async fn ask(card: &Card, hostname: &str) -> Result<Lease> {
     let offer = loop {
         broadcast(card, &discover)?;
         tries += 1;
-        let heard = hear(&socket, xid, card.mac, OFFER, 1).await;
+        let heard = hear(&socket, xid, card.mac, OFFER, 1, None).await;
         if !resend(&heard, tries) {
             break heard?;
         }
     };
     broadcast(card, &message(REQUEST, xid, card.mac, hostname, Some(&offer)))?;
-    hear(&socket, xid, card.mac, ACK, 4).await
+    hear(&socket, xid, card.mac, ACK, 4, Some(offer.server)).await
 }
 
 /// Send `message` to every server on `card`'s network, from no address: as a frame of its
@@ -255,15 +275,20 @@ fn frame(mac: [u8; 6], message: &[u8]) -> Vec<u8> {
 /// every few seconds, then every minute. (A task of kithd's one thread, not a thread of
 /// its own: kithd forks containers.) The lease's router becomes the default route only
 /// where `way` says so (a card that came after boot may not replace the node's: init.rs),
-/// and a lease `admit` refuses (its error says why) is not taken.
+/// and a lease `admit` refuses (its error says why) is not taken. When a lease runs out with no
+/// server to renew it, `lost` is told once (the card gives up the way out it held).
 pub async fn keep(
     card: Card,
     hostname: String,
     got: impl Fn(&Lease),
     way: impl Fn() -> bool,
+    holds: impl Fn() -> bool,
     admit: impl Fn(&Lease) -> Result<()>,
+    lost: impl Fn(),
 ) {
-    let (mut wait, mut had, mut routed) = (1, None, false);
+    let (mut wait, mut had) = (1, None);
+    // (When the last lease runs out, unless a server renews it: then `lost` is told once.)
+    let mut until: Option<std::time::Instant> = None;
     loop {
         let lease = ask(&card, &hostname).await.and_then(|lease| {
             admit(&lease)?;
@@ -279,19 +304,22 @@ pub async fn keep(
                         card.name, lease.address, lease.bits
                     );
                 }
-                // (The same lease is told again when its router is the node's way out now:
-                // the card that was is gone, and what this one gave was not taken.)
-                let now = lease.router.is_some() && way();
-                if tell(changed, now, routed) {
+                // (The same lease is told again when its router may be the node's way out and the
+                // held table does not record this card as holding it: the card that held it let go.)
+                if answer_tells(had.as_ref(), &lease, way(), holds()) {
                     got(&lease);
                 }
-                routed = now;
                 wait = 1;
                 let pause = (lease.secs / 2).clamp(30, 86_400);
+                until = Some(std::time::Instant::now() + Duration::from_secs(u64::from(lease.secs)));
                 had = Some(lease);
                 pause
             }
             Err(e) => {
+                if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                    until = None;
+                    lost();
+                }
                 // (Said once per silence: a card with no cable asks for ever.)
                 if wait == 1 && had.is_none() {
                     eprintln!("kithd: init: {}: no address by DHCP yet: {e}", card.name);
@@ -300,9 +328,17 @@ pub async fn keep(
                 wait
             }
         };
-        tokio::time::sleep(Duration::from_secs(u64::from(pause))).await;
+        // (Woken when the card that held the way out is gone: a card that was not let have it asks
+        // again then, not at its renewal.)
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(u64::from(pause))) => {}
+            () = WAY_FREED.notified() => {}
+        }
     }
 }
+
+/// Told when the card that held the node's way out is gone (init.rs): every [`keep`] asks again.
+pub static WAY_FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[cfg(test)]
 mod tests {
@@ -312,11 +348,76 @@ mod tests {
     fn init_dhcp_an_unchanged_lease_is_told_again_when_its_router_becomes_the_way_out() {
         assert!(tell(true, false, false));
         assert!(!tell(false, false, false));
-        // The card that was the way out went: this one's router may be it now.
+        // The card that was the way out went: this one's router may be it now, and it is not
+        // recorded as the holder (the table decides, whatever this card was told last time).
         assert!(tell(false, true, false));
+        // Recorded as the holder already: not told again.
         assert!(!tell(false, true, true));
-        // Not again when it was the way out and is no longer only because it took it itself.
         assert!(!tell(false, false, true));
+    }
+
+    /// A server's refusal of `xid` for `mac`: option 53 = 6, from `server`, with no address, mask or
+    /// lease, as a NAK is sent.
+    fn nak(xid: u32, mac: [u8; 6], server: Ipv4Addr) -> Vec<u8> {
+        let mut packet = vec![0u8; 240];
+        packet[0] = 2;
+        packet[4..8].copy_from_slice(&xid.to_be_bytes());
+        packet[28..34].copy_from_slice(&mac);
+        packet[236..240].copy_from_slice(&MAGIC);
+        packet.extend([53, 1, 6, 54, 4]);
+        packet.extend(server.octets());
+        packet.push(255);
+        packet
+    }
+
+    #[test]
+    fn init_dhcp_a_nak_is_recognised_without_an_address() {
+        let (xid, mac, server) = (7, [2, 0, 0, 0, 0, 1], Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(reply(&nak(xid, mac, server), xid, mac).map(|(kind, _)| kind), Some(6));
+    }
+
+    /// A NAK to our REQUEST, from the server whose offer it is, ends the wait at once. A NAK heard
+    /// while an OFFER is waited for is another server's or a stray one: it does not end that wait.
+    #[tokio::test]
+    async fn init_dhcp_a_nak_to_the_request_ends_the_wait_and_a_stray_one_does_not_end_an_offer_wait() {
+        let (xid, mac, server) = (7, [2, 0, 0, 0, 0, 1], Ipv4Addr::new(10, 0, 0, 1));
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(sender.local_addr().unwrap()).await.unwrap();
+        sender.connect(client.local_addr().unwrap()).await.unwrap();
+        sender.send(&nak(xid, mac, server)).await.unwrap();
+        let started = std::time::Instant::now();
+        let refused = hear(&client, xid, mac, ACK, 4, Some(server)).await.unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(refused.to_string().contains("refused"), "{refused}");
+        sender.send(&nak(xid, mac, server)).await.unwrap();
+        let offer = hear(&client, xid, mac, OFFER, 1, None).await.unwrap_err();
+        assert_eq!(offer.kind(), ErrorKind::TimedOut, "{offer}");
+    }
+
+    #[test]
+    fn init_dhcp_the_answer_is_told_by_the_held_table_not_by_the_last_answer() {
+        let lease = |router: Option<Ipv4Addr>| Lease {
+            address: Ipv4Addr::new(10, 0, 0, 7),
+            bits: 24,
+            router,
+            dns: Vec::new(),
+            ntp: Vec::new(),
+            server: Ipv4Addr::new(10, 0, 0, 1),
+            secs: 3600,
+        };
+        let router = Some(Ipv4Addr::new(10, 0, 0, 1));
+        // A new lease is told; the same one is not, unless its router may be the way out and the
+        // card is not recorded as holding it, as after a release that left it unrecorded.
+        assert!(answer_tells(None, &lease(router), true, false));
+        assert!(!answer_tells(Some(&lease(router)), &lease(router), true, true));
+        assert!(answer_tells(Some(&lease(router)), &lease(router), true, false));
+        assert!(!answer_tells(Some(&lease(router)), &lease(router), false, false));
+        assert!(!answer_tells(Some(&lease(None)), &lease(None), true, false));
     }
 
     #[test]

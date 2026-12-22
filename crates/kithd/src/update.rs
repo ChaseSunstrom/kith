@@ -104,6 +104,63 @@ fn let_go(name: &str, cordoned: &mut Vec<String>, held: &mut Held, cordon: &mut 
     held.gave.remove(name);
 }
 
+/// Settles the nodes the plan is updating that the selector no longer names (their label changed), against
+/// `target`, the release the rollout is for; with none, they are left as they are. A node back on it is
+/// `done`; one that failed it, or is later than `PATIENCE`, is `failed`, with its reason. Any other is left
+/// alone, as a node may be restarting. Each settled node's cordon and drain are let go. A node that no
+/// longer exists is dropped from the states, whatever the release is.
+#[allow(clippy::too_many_arguments)]
+fn settle_unselected(
+    target: Option<&str>,
+    nodes: &[Node],
+    targets: &[&Node],
+    now: u64,
+    states: &mut BTreeMap<String, String>,
+    since: &mut BTreeMap<String, u64>,
+    reason: &mut String,
+    cordoned: &mut Vec<String>,
+    held: &mut Held,
+    cordon: &mut Vec<(String, bool)>,
+) {
+    let gone: Vec<String> = states
+        .keys()
+        .filter(|name| !nodes.iter().any(|node| node.name == **name))
+        .cloned()
+        .collect();
+    for name in gone {
+        states.remove(&name);
+        since.remove(&name);
+        let_go(&name, cordoned, held, cordon);
+    }
+    let Some(target) = target else { return };
+    let unselected: Vec<&Node> = nodes
+        .iter()
+        .filter(|node| states.get(&node.name).map(String::as_str) == Some("updating"))
+        .filter(|node| !targets.iter().any(|selected| selected.name == node.name))
+        .collect();
+    for node in unselected {
+        let failed = node.failed.as_ref().filter(|(version, _)| version == target);
+        let late = since
+            .get(&node.name)
+            .is_some_and(|at| now.saturating_sub(*at) > PATIENCE);
+        let next = match (node.version.as_deref() == Some(target), failed.is_some(), late) {
+            (true, _, _) => "done",
+            (false, true, _) | (false, false, true) => "failed",
+            _ => continue,
+        };
+        if next == "failed" {
+            let why = match failed {
+                Some((_, why)) => why.clone(),
+                None => "it did not come back as the new version".to_string(),
+            };
+            *reason = format!("{} did not take {target}: {why}", node.name);
+        }
+        since.remove(&node.name);
+        let_go(&node.name, cordoned, held, cordon);
+        states.insert(node.name.clone(), next.into());
+    }
+}
+
 /// Lets go of each node the plan is draining but `keep` does not name: it left the selector, the
 /// release is gone, or the plan stopped or no longer drains.
 fn let_go_draining(
@@ -291,12 +348,20 @@ pub fn step_among(
             held.lifting.push(name);
         }
     }
+    // A plan whose release is gone keeps the one it was about, so the nodes still updating under it are
+    // settled against that version (and the next rollout is still told apart by `of`).
+    let kept_release = release
+        .map(|(version, _)| version.to_string())
+        .or_else(|| text(old.map(|status| &status["release"])));
+    let kept_of = release
+        .map(|(_, of)| of.to_string())
+        .or_else(|| text(old.map(|status| &status["of"])));
     let done = |phase: &str, reason: String, states, since, cordoned: Vec<String>, cordon, held: Held| Decided {
         status: Map::from_iter([
             ("phase".to_string(), json!(phase)),
             ("reason".to_string(), json!(reason)),
-            ("release".to_string(), json!(release.map(|(version, _)| version))),
-            ("of".to_string(), json!(release.map(|(_, of)| of))),
+            ("release".to_string(), json!(kept_release)),
+            ("of".to_string(), json!(kept_of)),
             ("nodes".to_string(), json!(states)),
             ("since".to_string(), json!(since)),
             ("cordoned".to_string(), json!(cordoned)),
@@ -310,10 +375,27 @@ pub fn step_among(
     };
     let Some((target, of)) = release else {
         let why = format!("there is no OSRelease {}", spec["release"].as_str().unwrap_or_default());
-        // (Nothing is being drained for a release that is not there.)
+        // (Nothing is being drained for a release that is not there; what was updating is settled.)
+        reason.clear();
+        settle_unselected(
+            kept_release.as_deref(),
+            nodes,
+            &[],
+            now,
+            &mut states,
+            &mut since,
+            &mut reason,
+            &mut cordoned,
+            &mut held,
+            &mut cordon,
+        );
         let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, |_| {
             false
         });
+        let why = match reason.is_empty() {
+            true => why,
+            false => format!("{why}; {reason}"),
+        };
         return done("Waiting", why, states, since, cordoned, cordon, held);
     };
     // Another release than the one this status is about, or that one changed (signed
@@ -361,14 +443,32 @@ pub fn step_among(
         }
         states.insert(node.name.clone(), next.into());
     }
-    let count = |state: &str, states: &BTreeMap<String, String>| states.values().filter(|s| *s == state).count();
+    settle_unselected(
+        Some(target),
+        nodes,
+        &targets,
+        now,
+        &mut states,
+        &mut since,
+        &mut reason,
+        &mut cordoned,
+        &mut held,
+        &mut cordon,
+    );
+    // A plan counts the nodes it selects only: one that failed and is no longer there does not pause it.
+    let failed_here = |states: &BTreeMap<String, String>| {
+        states
+            .iter()
+            .filter(|(name, state)| state.as_str() == "failed" && targets.iter().any(|node| node.name == **name))
+            .count()
+    };
     let paused = spec["paused"].as_bool() == Some(true);
     // A plan that stops, or that no longer drains, lets go of the nodes it was draining, as does
     // a node that left the selector: each goes again when the plan does.
-    let stops = paused || count("failed", &states) > 0 || spec["drain"].as_bool() != Some(true);
+    let stops = paused || failed_here(&states) > 0 || spec["drain"].as_bool() != Some(true);
     let keep = |name: &str| !stops && targets.iter().any(|node| node.name == name);
     let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, keep);
-    if count("failed", &states) > 0 {
+    if failed_here(&states) > 0 {
         return done("Paused", reason, states, since, cordoned, cordon, held);
     }
     if paused {
@@ -450,14 +550,18 @@ pub fn step_among(
     // Who goes next: those that do not vote first, the leader last; a voter goes alone,
     // and only while every other voter is up, so the store keeps its majority.
     let most = spec["maxUnavailable"].as_u64().unwrap_or(1).max(1) as usize;
+    // (Every node the plan is updating counts, selected or not: one whose label left the selector may
+    // still be restarting, and it is not seen down yet.)
     let going = |states: &BTreeMap<String, String>| -> Vec<&Node> {
-        let going = |node: &&&Node| {
-            matches!(
-                states.get(&node.name).map(String::as_str),
-                Some("updating" | "draining")
-            )
-        };
-        targets.iter().filter(going).copied().collect()
+        nodes
+            .iter()
+            .filter(|node| {
+                matches!(
+                    states.get(&node.name).map(String::as_str),
+                    Some("updating" | "draining")
+                )
+            })
+            .collect()
     };
     let mut waiting: Vec<&Node> = targets
         .iter()
@@ -873,6 +977,10 @@ struct Tried {
     version: String,
     #[serde(default)]
     why: String,
+    /// The note is written before the download, and cleared once the image is on the ESP. A note
+    /// from before this field (default: not fetching) is a try that failed, as it always was.
+    #[serde(default)]
+    fetching: bool,
 }
 
 fn tried(state: &Path) -> PathBuf {
@@ -888,7 +996,14 @@ fn forget(state: &Path) -> std::io::Result<()> {
 
 /// What this node's status says of its system: what it runs, whose releases it takes
 /// (`Keys::whose`), and an update that did not take. An update that did is forgotten here.
+#[cfg(test)]
 fn report(state: &Path, version: &str, slot: char, whose: &str) -> Value {
+    report_tried(state, version, slot, whose, false)
+}
+
+/// The report of this node's update (see `Tried`). `tried_on_esp` is what the ESP says of the other slot's
+/// image ([`tried_on_esp`]), asked only for a note of a download (`download_note`).
+fn report_tried(state: &Path, version: &str, slot: char, whose: &str, tried_on_esp: bool) -> Value {
     let was: Option<Tried> = std::fs::read(tried(state))
         .ok()
         .and_then(|text| serde_json::from_slice(&text).ok());
@@ -898,7 +1013,20 @@ fn report(state: &Path, version: &str, slot: char, whose: &str) -> Value {
             let _ = forget(state);
             runs
         }
-        Some(tried) => {
+        // (A note of a download that was cut short, by a power cut or a kithd that was killed, is
+        // no try: nothing was made bootable, so nothing failed. An image made bootable counts its
+        // tries on the ESP, so it is a try even when the bootloader has counted them out.)
+        Some(tried) if tried.why.is_empty() && tried.fetching && !tried_on_esp => {
+            let _ = forget(state);
+            runs
+        }
+        Some(mut tried) => {
+            // (The ESP said a try was made: the note stops saying a download is under way, so the ESP is
+            // not mounted again for it.)
+            if tried.fetching && tried.why.is_empty() {
+                tried.fetching = false;
+                let _ = crate::pki::write_whole(&self::tried(state), &serde_json::to_vec(&tried).expect("text"));
+            }
             let why = match tried.why.as_str() {
                 "" => format!("it did not come up; the node is back on {version}"),
                 why => why.to_string(),
@@ -910,6 +1038,27 @@ fn report(state: &Path, version: &str, slot: char, whose: &str) -> Value {
         }
         None => runs,
     }
+}
+
+/// Whether the note says a download was under way and no try is known to have failed: only then is the
+/// ESP asked whether the image got there ([`tried_on_esp`]).
+fn download_note(state: &Path) -> bool {
+    std::fs::read(tried(state))
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Tried>(&text).ok())
+        .is_some_and(|note| note.fetching && note.why.is_empty())
+}
+
+/// Whether the other slot's image was made bootable, as the kernel images directory `linux` (`EFI/Linux`
+/// on the ESP, where [`crate::os::esp`] hands it over) has it: a try counts its tries in its name.
+fn image_tried_at(linux: &Path, slot: char) -> bool {
+    crate::os::trial(crate::os::other(slot), linux)
+}
+
+/// [`image_tried_at`] on the real ESP, mounted for the look (`os::esp`). A mount that fails counts as a
+/// try: this node cannot tell, so it does not fetch the same release again.
+fn tried_on_esp(slot: char) -> bool {
+    crate::os::esp(|linux| image_tried_at(linux, slot)).unwrap_or(true)
 }
 
 /// The version in an os-release file (`VERSION_ID=`).
@@ -1437,6 +1586,7 @@ fn forgo_failed_hand_over(state: &Path, os_release: &str, record: &Path, exe: &P
     let tried = Tried {
         version,
         why: "the kithd handed over to failed".into(),
+        fetching: false,
     };
     if let Err(e) = crate::pki::write_whole(&self::tried(state), &serde_json::to_vec(&tried).expect("text")) {
         eprintln!("kithd: update: noting the failed hand-over: {e}");
@@ -1588,6 +1738,71 @@ async fn hops(first: reqwest::Url, lan: bool) -> Result<(reqwest::Response, reqw
     }
 }
 
+/// What an update's header must say to be written (T-1545): signed by a key the node takes, the
+/// version the release names, and not back under the floor unless the plan allows it. Its
+/// `kithd` digest is returned when the header says kithd alone differs from the running system.
+/// It writes nothing: the signed header is kept for the slot only once the slot is written
+/// ([`keep_written`], T-1462).
+struct Vouch<'a> {
+    signature: Option<&'a str>,
+    public: Option<&'a str>,
+    wanted: &'a str,
+    back: bool,
+    runs: &'a str,
+    keys: &'a Keys,
+    slot: char,
+    /// The image that runs from the slot, which the kept header vouches for.
+    running: &'a [u8],
+}
+
+/// Says the version of `header` and its kithd digest (see [`Vouch`]); an error refuses the update.
+fn vouch(check: &Vouch, header: &[u8]) -> Result<(String, Option<String>), String> {
+    crate::os::signed(check.signature, check.public)(header)?;
+    let named: Value = serde_json::from_slice(header).map_err(|e| format!("the update's header: {e}"))?;
+    // (The version is the signed header's: what the store says is not asked.)
+    let version = match named["version"].as_str() {
+        Some(version) if version == check.wanted => version,
+        version => {
+            return Err(format!(
+                "the update at that address is kith OS {}",
+                version.unwrap_or("?")
+            ));
+        }
+    };
+    not_back(version, (!check.back).then_some(check.runs))?;
+    let kithd = match check.keys.kithd_only(check.slot, check.running, header) {
+        Ok(()) => {
+            eprintln!("kithd: update: {version} differs from this system in kithd alone");
+            crate::os::digests(header).map(|[kithd, ..]| kithd)
+        }
+        Err(why) => {
+            eprintln!("kithd: update: {version} is a full update (a restart): {why}");
+            None
+        }
+    };
+    Ok((version.to_string(), kithd))
+}
+
+/// Keeps an update's signed header for slot `into`, once the write into it has said it is
+/// written (T-1462). A header kept before that would name a version the slot may never hold
+/// (a write cut short), and until the write is done the slot's earlier header stays the one a
+/// boot is checked against. A keep that fails is logged: the update stands.
+fn keep_written(
+    state: &Path,
+    into: char,
+    signature: Option<&str>,
+    public: Option<&str>,
+    header: Option<&[u8]>,
+    wrote: &Result<crate::os::Written, String>,
+) {
+    let (Some(header), Ok((Some(_), _))) = (header, wrote) else {
+        return;
+    };
+    if let Err(why) = crate::os::keep_signed(state, into, signature, public, header) {
+        eprintln!("kithd: update: {why}: the update stands");
+    }
+}
+
 /// The update file at `url`, into this node's other slot, if it is the release's: signed
 /// by its key, and the version it says. Not from this node or its own networks (their
 /// private ranges only with `lan`, `--lan-releases`): an OSRelease is written by whoever
@@ -1634,46 +1849,39 @@ async fn fetch(
     // The signed digest of the new kithd, when the header says kithd alone differs.
     let only = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let said = only.clone();
+    // The header the writer vouched for, kept for the slot once the slot is written (T-1462).
+    let vouched_header = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+    let vouching = vouched_header.clone();
+    let (state, kept_signature, kept_public) = (keys.state.clone(), signature.clone(), public.clone());
     let writer = tokio::task::spawn_blocking(move || {
         let only = said;
         let running = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let public = public.clone();
-        let signed = crate::os::signed(signature.as_deref(), public.as_deref());
-        let vouched = |header: &[u8]| {
-            signed(header)?;
-            let named: Value = serde_json::from_slice(header).map_err(|e| format!("the update's header: {e}"))?;
-            match named["version"].as_str() {
-                // (The version is the signed header's: what the store says is not asked.)
-                Some(version) if version == wanted => {
-                    not_back(version, (!back).then_some(runs.as_str()))?;
-                    // (The first release this node takes, signed and the version asked
-                    // for: its key is the one it takes from now on.)
-                    if let (true, Some(public)) = (first, &public) {
-                        let keep = crate::pki::write_whole(&kept, keys.first_kept(public).as_bytes());
-                        keep.map_err(|e| format!("keeping the release's key ({}): {e}", kept.display()))?;
-                    }
-                    // (Decided here, before a slot is written, on the signed header: the slot is
-                    // written whichever way it is, and a reboot into it is the way back.)
-                    let running_image = crate::os::running_image_here(slot).unwrap_or_default();
-                    match keys.kithd_only(slot, &running_image, header) {
-                        Ok(()) => {
-                            eprintln!("kithd: update: {version} differs from this system in kithd alone");
-                            *only.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                crate::os::digests(header).map(|[kithd, ..]| kithd);
-                        }
-                        Err(why) => eprintln!("kithd: update: {version} is a full update (a restart): {why}"),
-                    }
-                    keys.pend(&release, version, header, &runs)?;
-                    // (The header is kept for the slot it writes, with its signature: check 3 of
-                    // docs/adr-unlock.md reads it there.)
-                    let into = crate::os::other(slot);
-                    crate::os::keep_signed(&keys.state, into, signature.as_deref(), public.as_deref(), header)
-                }
-                version => Err(format!(
-                    "the update at that address is kith OS {}",
-                    version.unwrap_or("?")
-                )),
+        let vouched = |header: &[u8]| -> Result<(), String> {
+            // (Decided here, before a slot is written, on the signed header: the slot is written
+            // whichever way it is, and a reboot into it is the way back.)
+            let running_image = crate::os::running_image_here(slot).unwrap_or_default();
+            let check = Vouch {
+                signature: signature.as_deref(),
+                public: public.as_deref(),
+                wanted: &wanted,
+                back,
+                runs: &runs,
+                keys: &keys,
+                slot,
+                running: &running_image,
+            };
+            let (version, kithd) = vouch(&check, header)?;
+            // (The first release this node takes, signed and the version asked for: its key is the
+            // one it takes from now on.)
+            if let (true, Some(public)) = (first, &public) {
+                let keep = crate::pki::write_whole(&kept, keys.first_kept(public).as_bytes());
+                keep.map_err(|e| format!("keeping the release's key ({}): {e}", kept.display()))?;
             }
+            *only.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = kithd;
+            keys.pend(&release, &version, header, &runs)?;
+            *vouching.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(header.to_vec());
+            Ok(())
         };
         crate::os::into_slot(
             &mut Arriving(&mut pieces, Vec::new(), 0),
@@ -1701,6 +1909,18 @@ async fn fetch(
     }
     drop(send);
     let wrote = writer.await.map_err(|e| e.to_string())?;
+    let header = vouched_header
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    keep_written(
+        &state,
+        crate::os::other(slot),
+        kept_signature.as_deref(),
+        kept_public.as_deref(),
+        header.as_deref(),
+        &wrote,
+    );
     match (wrote, cut) {
         (Ok((Some(version), boots)), _) => {
             // (The update is in the other slot whatever comes of this: a key not sealed ahead
@@ -1791,7 +2011,14 @@ pub async fn node(
                 Err(_) => {}
             }
         }
-        let mut said = report(&state, &version, slot, keys.whose());
+        // (A note of a download cut short is told from a failed try by the ESP, mounted for the look, off the loop.)
+        let on_esp = match download_note(&state) {
+            true => tokio::task::spawn_blocking(move || tried_on_esp(slot))
+                .await
+                .unwrap_or(true),
+            false => false,
+        };
+        let mut said = report_tried(&state, &version, slot, keys.whose(), on_esp);
         said["storage"] = json!(storage);
         said["wants"] = json!(wants);
         // The data disks it looked at at the start (none before it has, and on a node that is not init).
@@ -1848,11 +2075,23 @@ pub async fn node(
             let mut trying = Tried {
                 version: wanted.clone(),
                 why: String::new(),
+                fetching: true,
             };
             let write =
                 |trying: &Tried| crate::pki::write_whole(&tried(&state), &serde_json::to_vec(trying).expect("text"));
             let wrote = match write(&trying) {
-                Ok(()) => fetch(&url, wanted.clone(), &release, slot, &keys, &version, back, lan).await,
+                Ok(()) => match fetch(&url, wanted.clone(), &release, slot, &keys, &version, back, lan).await {
+                    Ok(done) => {
+                        // (The image is on the ESP now: a restart that finds this note reads a try that
+                        // failed, from the image's tries alone too. A note not cleared is only that.)
+                        trying.fetching = false;
+                        if let Err(e) = write(&trying) {
+                            eprintln!("kithd: update: {e}: the note still says the download is on");
+                        }
+                        Ok(done)
+                    }
+                    Err(why) => Err(why),
+                },
                 Err(e) => Err(format!("keeping a note of the update: {e}")),
             };
             // (The turn was taken before the fetch, which takes a while: a plan may have let this node
@@ -3238,6 +3477,128 @@ mod tests {
         assert_eq!(done.status["drained"], json!([]));
     }
 
+    /// A node the plan is updating whose label left the selector is settled too: it is back on the
+    /// release, so its cordon is let go and it is `done`; and a node that failed and is no longer
+    /// selected does not pause the plan.
+    #[test]
+    fn an_updating_node_that_left_the_selector_is_settled_and_its_cordon_let_go() {
+        let spec = json!({ "selector": { "pool": "fast" }, "drain": false });
+        let status = json!({
+            "phase": "Progressing", "of": "next@1", "release": "2", "reason": "",
+            "nodes": { "n1": "updating", "n2": "failed" }, "since": { "n1": 10 },
+            "cordoned": ["n1", "n2"], "drained": [], "undraining": [], "gaveUp": {}, "idleSince": {}
+        });
+        let mut resource = plan(spec.clone(), None);
+        resource.status = Some(status.clone());
+        // n1 and n2 both have left the selector (their label changed); n1 is on the release.
+        let nodes = vec![
+            node("n1", "2", false),
+            Node {
+                failed: Some(("2".into(), "did not boot".into())),
+                ..node("n2", "1", false)
+            },
+        ];
+        let decided = step(&resource, Some(("2", "next@1")), &nodes, 20);
+        assert!(
+            decided.cordon.contains(&("n1".to_string(), false)),
+            "{:?}",
+            decided.cordon
+        );
+        // (n2 failed and is not selected: it is not counted, and its cordon stays, as a failed node's does.)
+        assert!(
+            !decided.cordon.contains(&("n2".to_string(), false)),
+            "{:?}",
+            decided.cordon
+        );
+        assert_eq!(
+            states(&decided).into_iter().find(|(name, _)| name == "n1").unwrap().1,
+            "done"
+        );
+        assert_eq!(decided.status["phase"], "Done", "{}", decided.status["reason"]);
+    }
+
+    /// A voter whose label left the selector is still updating: it counts against `maxUnavailable` and
+    /// the rule that a voter goes alone, so the other voter waits until it is seen down or back.
+    #[test]
+    fn a_voter_waits_for_one_that_left_the_selector_and_is_still_updating() {
+        let spec = json!({ "selector": { "pool": "fast" }, "drain": true });
+        let status = json!({
+            "phase": "Progressing", "of": "next@1", "release": "2", "reason": "",
+            "nodes": { "a": "updating" }, "since": { "a": 10 },
+            "cordoned": ["a"], "drained": [], "undraining": [], "gaveUp": {}, "idleSince": {}
+        });
+        let mut resource = plan(spec, None);
+        resource.status = Some(status);
+        // a is a voter that is updating and no longer selected; b is a voter the selector names.
+        let a = node("a", "1", true);
+        let mut b = node("b", "1", true);
+        b.labels.insert("pool".into(), "fast".into());
+        let decided = step(&resource, Some(("2", "next@1")), &[a, b], 20);
+        // (A node picked is drained first: b gets no drain while a is still counted.)
+        assert!(
+            !decided.drain.iter().any(|(name, _)| name == "b"),
+            "{:?}",
+            decided.drain
+        );
+        assert!(
+            told(&decided).contains(&"a".to_string()),
+            "a is still updating: {:?}",
+            states(&decided)
+        );
+    }
+
+    /// A rollout whose OSRelease is deleted still settles the node it was updating: back on the release
+    /// it is `done` and its cordon is let go; one that stays on the old version is `failed` once late,
+    /// with the reason. The status keeps the release it was about while it waits.
+    #[test]
+    fn a_rollout_whose_release_is_gone_still_settles_the_node_it_was_updating() {
+        let spec = json!({ "selector": { "pool": "fast" }, "drain": true });
+        let status = json!({
+            "phase": "Progressing", "of": "next@1", "release": "2", "reason": "",
+            "nodes": { "back": "updating", "late": "updating", "gone": "updating" },
+            "since": { "back": 10, "late": 10, "gone": 10 },
+            "cordoned": ["back", "late", "gone"], "drained": [], "undraining": [], "gaveUp": {}, "idleSince": {}
+        });
+        let mut resource = plan(spec, None);
+        resource.status = Some(status);
+        // (No release: it is deleted. `late` stays on version 1 past PATIENCE; `gone` no longer exists.)
+        let nodes = [node("back", "2", false), node("late", "1", false)];
+        let decided = step(&resource, None, &nodes, 10 + PATIENCE + 1);
+        assert_eq!(decided.status["phase"], "Waiting");
+        assert_eq!(decided.status["release"], "2", "the release it was about is kept");
+        assert!(
+            decided.cordon.contains(&("back".to_string(), false)),
+            "{:?}",
+            decided.cordon
+        );
+        assert!(
+            decided.cordon.contains(&("late".to_string(), false)),
+            "{:?}",
+            decided.cordon
+        );
+        assert!(
+            decided.cordon.contains(&("gone".to_string(), false)),
+            "{:?}",
+            decided.cordon
+        );
+        let settled = states(&decided);
+        assert!(
+            settled.contains(&("back".to_string(), "done".to_string())),
+            "{settled:?}"
+        );
+        assert!(
+            settled.contains(&("late".to_string(), "failed".to_string())),
+            "{settled:?}"
+        );
+        assert!(!settled.iter().any(|(name, _)| name == "gone"), "{settled:?}");
+        assert!(
+            decided.status["reason"]
+                .as_str()
+                .unwrap()
+                .contains("late did not take 2")
+        );
+    }
+
     /// A node as the plan leaves it: the drain (and the update's cordon) it put on, stamped with it.
     fn put_on_by(spec: &Value, plan: &str, drain: bool) -> Value {
         let mut next = if drain {
@@ -3926,6 +4287,40 @@ mod tests {
         assert_eq!(version_in("NAME=x\n"), None);
     }
 
+    /// The ESP as `os::esp` hands it over: the kernel images are in `EFI/Linux` of the mount, and a
+    /// try is seen only there (the path production reads, T-1545 review).
+    #[test]
+    fn a_download_cut_short_is_no_failed_boot_and_an_image_made_bootable_is() {
+        let state = crate::scratch::Scratch::new("kith-update-cut");
+        let linux = state.join("esp/EFI/Linux");
+        std::fs::create_dir_all(&linux).unwrap();
+        let runs = |version: &str, slot: &str| json!({ "version": version, "slot": slot, "releaseKeys": "kept" });
+        // An image made bootable is a try in the kernel images directory, and only there.
+        std::fs::write(linux.join("kith-2-b+3.efi"), b"image").unwrap();
+        assert!(image_tried_at(&linux, 'a'));
+        assert!(
+            !image_tried_at(&linux, 'b'),
+            "the running slot's own image is not a try of the other"
+        );
+        // Noted before the download, which was cut short: nothing was made bootable, so nothing failed.
+        std::fs::write(tried(&state), r#"{"version":"2","fetching":true}"#).unwrap();
+        assert!(download_note(&state));
+        assert_eq!(report_tried(&state, "1", 'a', "kept", false), runs("1", "a"));
+        assert!(!tried(&state).exists());
+        // Noted before the download, and the image was made bootable: a failed boot. The note then stops
+        // saying a download is under way, so the ESP is not mounted again for it.
+        std::fs::write(tried(&state), r#"{"version":"2","fetching":true}"#).unwrap();
+        let said = report_tried(&state, "1", 'a', "kept", true);
+        assert_eq!(
+            (&said["failed"], &said["why"]),
+            (&json!("2"), &json!("it did not come up; the node is back on 1"))
+        );
+        assert!(!download_note(&state));
+        // Noted once the image was made bootable, and the bootloader has counted its tries out and removed
+        // it: still a failed boot, as the note says.
+        assert_eq!(report_tried(&state, "1", 'a', "kept", false)["failed"], "2");
+    }
+
     #[test]
     fn whole_torn_or_empty_marker_is_read_as_none() {
         let state = crate::scratch::Scratch::new("kith-whole-update");
@@ -4058,7 +4453,7 @@ mod kithd_only {
 #[cfg(test)]
 mod kithd_vouched {
     use super::kithd_made::{IMAGE, block, digest};
-    use super::{Keys, tests::pair, tests::scratch};
+    use super::{Keys, Vouch, keep_written, tests::pair, tests::scratch, vouch};
     use crate::os::Way;
 
     /// A node whose slot b runs `IMAGE`, written by the update `kept` signed by its key.
@@ -4068,6 +4463,113 @@ mod kithd_vouched {
         let signature = sign(kept);
         crate::os::keep_signed(&state, 'b', Some(&signature), Some(&public), kept).unwrap();
         (Keys::new(vec![public.clone()], &state), public, state)
+    }
+
+    /// [`node`], and the signing function of the key the node takes.
+    fn signing(name: &str, kept: &[u8]) -> (Keys, impl Fn(&[u8]) -> String + use<>, String, crate::scratch::Scratch) {
+        let state = scratch(name);
+        let (sign, public) = pair();
+        let signature = sign(kept);
+        crate::os::keep_signed(&state, 'b', Some(&signature), Some(&public), kept).unwrap();
+        (Keys::new(vec![public.clone()], &state), sign, public, state)
+    }
+
+    /// The block kept for `slot` in `state`, if one is.
+    fn kept_block(state: &std::path::Path, slot: char) -> Result<Vec<u8>, String> {
+        crate::os::kept_signed(state, slot).map(|(_, _, block)| block)
+    }
+
+    #[test]
+    fn vouch_says_the_version_and_its_kithd_digest_and_keeps_nothing() {
+        let now = block("1", Some([&digest('a'), &digest('b'), &digest('c')]));
+        let (keys, sign, public, _dir) = signing("kithd-vouch-good", &now);
+        let same = block("2", Some([&digest('f'), &digest('b'), &digest('c')]));
+        let signature = sign(&same);
+        let check = Vouch {
+            signature: Some(signature.as_str()),
+            public: Some(public.as_str()),
+            wanted: "2",
+            back: false,
+            runs: "1",
+            keys: &keys,
+            slot: 'b',
+            running: IMAGE,
+        };
+        assert_eq!(vouch(&check, &same), Ok(("2".to_string(), Some(digest('f')))));
+        // (The check keeps nothing: the header kept for the running slot is the one from before.)
+        assert_eq!(kept_block(&keys.state, 'b'), Ok(now));
+    }
+
+    #[test]
+    fn vouch_refuses_a_wrong_version_a_bad_signature_an_unsigned_one_and_an_older_one() {
+        let now = block("1", Some([&digest('a'), &digest('b'), &digest('c')]));
+        let (keys, sign, public, _dir) = signing("kithd-vouch-refused", &now);
+        let next = block("2", Some([&digest('f'), &digest('b'), &digest('c')]));
+        let signature = sign(&next);
+        let (forged, older) = (
+            sign(&b"other bytes"[..]),
+            block("1", Some([&digest('f'), &digest('b'), &digest('c')])),
+        );
+        let older_signed = sign(&older);
+        let refused = |wanted: &str, signature: Option<&str>, runs: &str, back: bool, header: &[u8]| {
+            let check = Vouch {
+                signature,
+                public: Some(public.as_str()),
+                wanted,
+                back,
+                runs,
+                keys: &keys,
+                slot: 'b',
+                running: IMAGE,
+            };
+            vouch(&check, header).unwrap_err()
+        };
+        assert!(refused("3", Some(signature.as_str()), "1", false, &next).contains("kith OS 2"));
+        assert!(refused("2", Some(forged.as_str()), "1", false, &next).contains("signature"));
+        assert!(refused("2", None, "1", false, &next).contains("not signed"));
+        // Version 1 is under the floor the plan keeps (2), so it is refused unless the plan allows it.
+        assert!(refused("1", Some(older_signed.as_str()), "2", false, &older).contains("is older"));
+    }
+
+    #[test]
+    fn a_header_is_kept_for_its_slot_only_once_the_slot_is_written() {
+        let now = block("1", Some([&digest('a'), &digest('b'), &digest('c')]));
+        let (keys, sign, public, _dir) = signing("kithd-keep-written", &now);
+        // The slot the update goes into (a) keeps the release it had before.
+        crate::os::keep_signed(&keys.state, 'a', Some(&sign(&now)), Some(&public), &now).unwrap();
+        let next = block("2", Some([&digest('f'), &digest('b'), &digest('c')]));
+        let (signature, public) = (sign(&next), public.as_str());
+        let keep = |written: &Result<crate::os::Written, String>| {
+            keep_written(
+                &keys.state,
+                'a',
+                Some(signature.as_str()),
+                Some(public),
+                Some(next.as_slice()),
+                written,
+            )
+        };
+        // A write cut short or refused keeps nothing new: the slot's earlier header stands.
+        keep(&Err(
+            "the update's b is 4096 bytes and the partition has room for 0".into()
+        ));
+        assert_eq!(kept_block(&keys.state, 'a'), Ok(now.clone()));
+        // Nothing written (the running image already) keeps nothing either.
+        keep(&Ok((None, None)));
+        assert_eq!(kept_block(&keys.state, 'a'), Ok(now.clone()));
+        // Written: the new header is kept for the slot it went into.
+        keep(&Ok((Some("2".into()), None)));
+        assert_eq!(kept_block(&keys.state, 'a'), Ok(next.clone()));
+        // A keep that fails is logged: the update stands, and nothing is kept.
+        keep_written(
+            &keys.state.join("no-such-dir"),
+            'a',
+            Some(signature.as_str()),
+            Some(public),
+            Some(next.as_slice()),
+            &Ok((Some("3".into()), None)),
+        );
+        assert_eq!(kept_block(&keys.state, 'a'), Ok(next));
     }
 
     #[test]

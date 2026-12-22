@@ -532,6 +532,7 @@ impl Follower<'_> {
                     store.continue_changes(&state.store);
                     state.store = store;
                     shared.view.send_replace(Some(at));
+                    shared.view_confirmed.store(true, std::sync::atomic::Ordering::Relaxed);
                     poke();
                 }
                 (self.stale, self.saved) = (false, Instant::now());
@@ -562,6 +563,7 @@ impl Follower<'_> {
                         state.store.remove(key);
                     }
                     shared.view.send_replace(Some(at));
+                    shared.view_confirmed.store(true, std::sync::atomic::Ordering::Relaxed);
                     if !nothing {
                         poke();
                     }

@@ -517,7 +517,11 @@ impl<'a> Machine<'a> {
                 let mut text = String::new();
                 for part in parts {
                     match part {
-                        Part::Text(part) => text.push_str(part),
+                        Part::Text(part) => {
+                            // (As an expression part costs: by length, so a long literal in a loop is stopped.)
+                            self.spend(part.len() / 16, at)?;
+                            text.push_str(part);
+                        }
                         Part::Expr(part) => {
                             let value = self.eval(part, env, file)?;
                             let part = self.text(&value, place(part))?;

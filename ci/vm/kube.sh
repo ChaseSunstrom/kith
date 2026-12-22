@@ -1,6 +1,5 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2154 # (names the driver and its parts share)
-# shellcheck disable=SC2015 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test kube: it runs inside the driver's shell, with its
 # variables and functions; not a script to run alone.
             # kubectl and helm as they are shipped, on this machine, asking the first node as
@@ -76,7 +75,7 @@ EOF
             own=$(sed -n 's/^db-0\.db-replicas\.default\.svc\.cluster\.local: //p' "$work/replicas.out")
             headless=$(sed -n 's/^db-replicas\.default\.svc\.cluster\.local: //p' "$work/replicas.out")
             svc=$(sed -n 's/^db\.default\.svc\.cluster\.local: //p' "$work/replicas.out")
-            [ -n "$own" ] && [ "$headless" = "$own" ] && [ -n "$svc" ] && [ "$svc" != "$own" ] || fail "the headless name does not answer db-0's address, or the db Service's is its own: $(cat "$work/replicas.out")"
+            if [ -n "$own" ] && [ "$headless" = "$own" ] && [ -n "$svc" ] && [ "$svc" != "$own" ]; then :; else fail "the headless name does not answer db-0's address, or the db Service's is its own: $(cat "$work/replicas.out")"; fi
             waited=0
             until tick=$(k get jobs -o name 2>/dev/null | grep -m 1 '^job.batch/tick-'); do
                 waited=$((waited + 1))
@@ -111,6 +110,7 @@ EOF
             [ -n "$client" ] || fail "the client's node is not said: $(cat "$work/where")"
             grep "^echo4-[0-9] $client\$" "$work/where" >/dev/null || fail "no replica on the client's node $client: $(cat "$work/where")"
             grep "^echo4-[0-9] " "$work/where" | grep -v " $client\$" >/dev/null || fail "no replica on the other node than $client: $(cat "$work/where")"
+            # shellcheck disable=SC2013 # (the sed prints one name a line, with no spaces in it: the words are the names)
             for replica in $(sed -n 's/^\(echo4-[0-9]\) .*/\1/p' "$work/where"); do
                 grep -q "name: HTTP/1.0 200 OK $replica peer[46] " "$work/v4only.out" || fail "the client's connections by name never reached $replica: $(cat "$work/v4only.out") on $(cat "$work/where")"
             done
@@ -167,7 +167,7 @@ EOF
             # Root without two capabilities has the others, and not those two (13 and 27; CHOWN is 0).
             heard caps '^tell: started uid 0 '
             bnd=$(sed -n 's/^tell: started uid 0 caps eff \([0-9a-f]*\) bnd \1$/\1/p' "$work/caps.out")
-            [ -n "$bnd" ] && [ "$((0x$bnd >> 13 & 1))$((0x$bnd >> 27 & 1))$((0x$bnd & 1))" = 001 ] || fail "root without NET_RAW and MKNOD has: $(cat "$work/caps.out")"
+            if [ -n "$bnd" ] && [ "$((0x$bnd >> 13 & 1))$((0x$bnd >> 27 & 1))$((0x$bnd & 1))" = 001 ]; then :; else fail "root without NET_RAW and MKNOD has: $(cat "$work/caps.out")"; fi
             # Told not to be root, an image that names no user does not start, and says why.
             waited=0
             until k get pod rooted-0 -o 'jsonpath={.status.containerStatuses[0].state.waiting.message}' 2>&1 | grep -q runAsNonRoot; do
@@ -257,7 +257,7 @@ EOF
                 said=$(k exec "ring-$n" -- cat /proc/sys/kernel/hostname 2>&1) || fail "kubectl exec of ring-$n: $said"
                 [ "$said" = "ring-$n" ] || fail "kubectl exec of ring-$n ran in another pod: $said"
                 started=$(k exec "ring-$n" -- cat /data/started 2>&1) || fail "kubectl exec of ring-$n, to read its volume: $started"
-                [ -n "$started" ] && [ "$(echo "$started" | grep -cvx started)" = 0 ] || fail "ring-$n's volume does not say it started: $started"
+                if [ -n "$started" ] && [ "$(echo "$started" | grep -cvx started)" = 0 ]; then :; else fail "ring-$n's volume does not say it started: $started"; fi
                 [ "$(k get pod "ring-$n" -o 'jsonpath={.spec.nodeName}')" = n1 ] || remote=ring-$n
             done
             [ -n "$remote" ] || fail "no replica of the three is on the second node: $ringed"

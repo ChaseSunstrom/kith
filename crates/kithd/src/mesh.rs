@@ -527,6 +527,27 @@ fn fresh(
     nexts
 }
 
+/// Whether this node says `takes` for the `next` of `name`, as `me` is. A node whose own rotation is
+/// under way says it only for an earlier-named node's: so of two begun in one apply, the earlier one
+/// can switch and the later one cannot, since the earlier one never takes the later one's `next`
+/// (audit: both switched, and both were cut off for two minutes).
+fn says_take(me: &str, name: &str, rotating: bool) -> bool {
+    !rotating || name < me
+}
+
+/// Whether a rotation of this node that has not switched yields to an earlier-named node's `next`
+/// (`says_take`): its key is taken away, and it waits for that one, as at a start.
+fn yields_to(me: &str, nexts: &BTreeMap<String, Key>) -> bool {
+    nexts.keys().any(|name| name.as_str() < me)
+}
+
+/// Whether a rotation that is due waits for its peers: while none is reached, on the first passes
+/// after a start, when no handshake can have happened yet. It is given up only once `ROTATE_WAIT`
+/// of the start has passed (audit: it was given up at once, and kept as failed for the life of the process).
+fn waits_for_peers(need_empty: bool, since_start: Duration) -> bool {
+    need_empty && since_start < ROTATE_WAIT
+}
+
 /// The peers with the keys they are to take: each member that has a `next` has it as a peer
 /// too, which answers its handshakes and has no addresses (so what it sends is not taken as
 /// anyone's) until it has shaken hands: then it is the member's peer, and the old key is not.
@@ -567,6 +588,8 @@ pub(crate) async fn say(shared: &Shared, node: &str, field: &str, value: Value) 
 /// Keep the interface as the Nodes say, until stopped; then take it away.
 pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Receiver<bool>) {
     let Some(cluster) = &shared.cluster else {
+        // (No mesh, so nothing listens by its port: what the services and pods read is taken back, as below, T-1569.)
+        shared.mesh_port.send_replace(None);
         return eprintln!("kithd: --mesh is for a node of a cluster (--listen or --join): no mesh");
     };
     let me = cluster.me.name.as_str();
@@ -608,6 +631,8 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
     let first = told(&first_peers(&options.key));
     let mut known = BTreeMap::new();
     let mut generation = shared.generation.subscribe();
+    // (When this start began: a rotation pending at it waits for its peers, `waits_for_peers`.)
+    let started = Instant::now();
     let mut warned = false;
     let (lookup, wake) = (
         Arc::new(std::sync::Mutex::new(Lookup::default())),
@@ -677,11 +702,12 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                     .is_some_and(|(peers, _): &Told| peers.iter().any(|p| p.key == *key))
             };
             // (At most 64: what a node may say of it; the rest are taken on the next pass they are not.)
+            let rotating = rotation.is_some();
             let takes: Vec<String> = nexts
-                .values()
-                .filter(|key| held(key))
+                .iter()
+                .filter(|(name, key)| says_take(me, name, rotating) && held(key))
                 .take(64)
-                .map(|key| hex(key))
+                .map(|(_, key)| hex(key))
                 .collect();
             if !takes.is_empty() {
                 mine["takes"] = json!(takes);
@@ -729,39 +755,57 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                         .filter(|member| member.name != me && shook_lately(&shook, &member.key))
                         .map(|member| member.name.clone())
                         .collect();
-                    match (need.is_empty(), step(KeyStep::Make)) {
-                        (false, Ok(Some(next))) => {
-                            eprintln!(
-                                "kithd: mesh: replacing this node's key ({id}): asking {} peers to take the new one",
-                                need.len()
-                            );
-                            rotation = Some(Rotation {
-                                id,
-                                next,
-                                need,
-                                since: now,
-                                switched: None,
-                            });
-                        }
-                        (true, made) => {
-                            if made.is_ok() {
-                                let _ = step(KeyStep::Revert);
+                    // (On the first passes after a start no handshake can have happened yet: the peers are
+                    // waited for, and no key is made or given up until the wait is over.)
+                    if waits_for_peers(need.is_empty(), now.saturating_duration_since(started)) {
+                        moved = false;
+                    } else {
+                        match (need.is_empty(), step(KeyStep::Make)) {
+                            (false, Ok(Some(next))) => {
+                                eprintln!(
+                                    "kithd: mesh: replacing this node's key ({id}): asking {} peers to take the new one",
+                                    need.len()
+                                );
+                                rotation = Some(Rotation {
+                                    id,
+                                    next,
+                                    need,
+                                    since: now,
+                                    switched: None,
+                                });
                             }
-                            eprintln!(
-                                "kithd: mesh: not replacing the key ({id}): no peer is reached to take the new one"
-                            );
-                            // (Not kept: no handshake has happened yet on the first pass after a start.)
-                            failed = Some(id);
-                        }
-                        (false, made) => {
-                            let why = made.err().unwrap_or_default();
-                            eprintln!("kithd: mesh: not replacing the key ({id}): {why}");
-                            give_up(&id, done.as_ref());
-                            failed = Some(id);
+                            (true, made) => {
+                                if made.is_ok() {
+                                    let _ = step(KeyStep::Revert);
+                                }
+                                eprintln!(
+                                    "kithd: mesh: not replacing the key ({id}): no peer is reached to take the new one"
+                                );
+                                failed = Some(id);
+                            }
+                            (false, made) => {
+                                let why = made.err().unwrap_or_default();
+                                eprintln!("kithd: mesh: not replacing the key ({id}): {why}");
+                                give_up(&id, done.as_ref());
+                                failed = Some(id);
+                            }
                         }
                     }
                 }
                 None => moved = false,
+            },
+            // (Two begun in one apply: the one named first goes on, and this one takes its key away, so its
+            // `next` is no longer said, and waits without a failure, as at a start.)
+            Some(active) if active.switched.is_none() && yields_to(me, &nexts) => match step(KeyStep::Revert) {
+                Ok(_) => eprintln!(
+                    "kithd: mesh: waiting for an earlier-named node's key replacement before {}",
+                    active.id
+                ),
+                Err(e) => {
+                    eprintln!("kithd: mesh: taking away the key of {}: {e}", active.id);
+                    rotation = Some(active);
+                    moved = false;
+                }
             },
             Some(mut active) => {
                 // Ok: whether it is done. Err: given up, and why.
@@ -1145,6 +1189,77 @@ mod spec_tests {
         let status = state.store.get("Node/mf-a").and_then(|node| node.status.clone());
         let error = status.as_ref().and_then(|status| status["mesh"]["error"].as_str());
         assert!(error.is_some_and(|e| e.contains("no mesh")), "{status:?}");
+    }
+
+    /// A node with no cluster has no mesh, and what listens by the mesh's port is not told of one (T-1569).
+    #[tokio::test]
+    async fn a_node_with_no_cluster_is_told_no_mesh_port() {
+        let dir = crate::scratch::Scratch::new("kithd-mesh-no-cluster");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        assert!(shared.scratch.set(dir).is_ok());
+        shared.mesh_port.send_replace(Some(4000));
+        let options = Options {
+            interface: "kith0".into(),
+            port: 4000,
+            key: PathBuf::from("/nonexistent/kithd-test/mesh.key"),
+            resolver: false,
+        };
+        let (_stop, stopping) = watch::channel(false);
+        run(shared.clone(), options, stopping).await;
+        assert_eq!(*shared.mesh_port.borrow(), None);
+    }
+
+    /// Two nodes whose rotations begin in one apply (`a` named first), each with the other's `next`
+    /// and each saying it takes it: only one may switch to its new key, or both are cut off (audit).
+    #[test]
+    fn two_rotations_begun_together_are_not_both_switched() {
+        let key = [7u8; 32];
+        let rotation = |other: &str| Rotation {
+            id: "r".into(),
+            next: key,
+            need: vec![other.into()],
+            since: Instant::now(),
+            switched: None,
+        };
+        let (a, b) = ("node-a", "node-b");
+        // Who says it takes this node's next: the other, if it is one that may take it (`says_take`).
+        let took = |me: &str, other: &str| -> BTreeSet<String> {
+            match says_take(other, me, true) {
+                true => BTreeSet::from([other.to_string()]),
+                false => BTreeSet::new(),
+            }
+        };
+        let now = Instant::now();
+        let shook = BTreeMap::new();
+        let (turn_a, turn_b) = (
+            turn(&rotation(b), &took(a, b), &shook, now),
+            turn(&rotation(a), &took(b, a), &shook, now),
+        );
+        let switched = [&turn_a, &turn_b].iter().filter(|turn| ***turn == Turn::Switch).count();
+        assert_eq!(switched, 1, "{turn_a:?} and {turn_b:?}");
+        // The later-named one gives way to the earlier-named one's next, and the earlier one does not.
+        let said = |name: &str| BTreeMap::from([(name.to_string(), key)]);
+        assert!(yields_to(b, &said(a)), "later-named node yields");
+        assert!(!yields_to(a, &said(b)), "earlier-named node does not");
+        assert!(!says_take(a, b, true), "a rotating node takes no later-named next");
+        assert!(says_take(b, a, true), "a rotating node takes an earlier-named next");
+        assert!(says_take(a, b, false), "a node not rotating takes any next");
+    }
+
+    /// A rotation due at a start waits for its peers' handshakes, and is given up only after the
+    /// wait: no handshake can have happened on the first pass (audit).
+    #[test]
+    fn a_rotation_at_a_start_waits_for_its_peers_before_it_is_given_up() {
+        assert!(
+            waits_for_peers(true, Duration::ZERO),
+            "no handshake yet on the first pass"
+        );
+        assert!(waits_for_peers(true, ROTATE_WAIT - Duration::from_secs(1)));
+        assert!(!waits_for_peers(true, ROTATE_WAIT), "given up once the wait is over");
+        assert!(
+            !waits_for_peers(false, Duration::ZERO),
+            "a peer reached starts it at once"
+        );
     }
 }
 

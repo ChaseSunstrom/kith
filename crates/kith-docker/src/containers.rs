@@ -66,6 +66,8 @@ struct Exec {
     size: Option<(u16, u16)>,
     /// The way to the running command, for the window.
     input: Option<mpsc::Sender<Input>>,
+    /// The order it was created in: the oldest that never started is the first to go.
+    made: u64,
 }
 
 /// The execs a front remembers at most (the ones that ended go first).
@@ -446,10 +448,16 @@ impl Containers {
         }
         let mut doc = doc;
         let count = (starts(&doc) + 1).to_string();
-        set_annotation(&mut doc, ANN_STARTS, &count);
         if doc["kind"] == "Job" {
-            self.restart_job(doc)?;
-        } else if is_job(annotation(&doc, ANN_RESTART)) {
+            // (The start is the new Job's alone: the Workload parked while it is replaced keeps the count
+            // it had, so nothing reads the container as started before the new Job is there.)
+            let from = doc.clone();
+            set_annotation(&mut doc, ANN_STARTS, &count);
+            self.restart_job(&from, doc)?;
+            return Ok(true);
+        }
+        set_annotation(&mut doc, ANN_STARTS, &count);
+        if is_job(annotation(&doc, ANN_RESTART)) {
             self.convert("Workload", job_from(&doc))?;
         } else {
             doc["spec"]["replicas"] = json!(1);
@@ -462,8 +470,8 @@ impl Containers {
     /// A finished Job runs again. An apply keeps a Job's old status, so the Job has to go and be made
     /// anew; the stopped Workload is made first and taken away last, so every step leaves a
     /// container, and a failure says which one is left.
-    fn restart_job(&self, doc: Value) -> Result<(), Reply> {
-        let name = name_of(&doc).to_string();
+    fn restart_job(&self, from: &Value, doc: Value) -> Result<(), Reply> {
+        let name = name_of(from).to_string();
         let (job_key, parked_key) = (key("Job", &name), key("Workload", &name));
         let failed = |e: String, left: &str| {
             message(
@@ -472,7 +480,7 @@ impl Containers {
             )
         };
         self.not_foreign(&parked_key)?;
-        self.put(parked(&doc)).map_err(|e| failed(e, &job_key))?;
+        self.put(parked(from)).map_err(|e| failed(e, &job_key))?;
         // (Whatever is at the Job's key now must still be ours: it is read again before it goes.)
         self.not_foreign(&job_key)?;
         let both = format!("{job_key} and {parked_key}");
@@ -1960,6 +1968,10 @@ mod tests {
         out: Arc<Mutex<[Vec<u8>; 2]>>,
         session: Mutex<Option<Session>>,
         ran: Ran,
+        /// Pauses the next Job that is written (a restart deletes the Job, then writes the new one).
+        pause_job: Arc<Mutex<Option<Duration>>>,
+        /// How many log reads were made.
+        reads: Arc<AtomicU64>,
     }
 
     impl Store for Live {
@@ -1970,15 +1982,26 @@ mod tests {
             self.mem.list(kind, namespace)
         }
         fn apply(&self, doc: Value) -> Result<(), String> {
+            if doc["kind"] == "Job" {
+                let pause = self.pause_job.lock().unwrap().take();
+                if let Some(pause) = pause {
+                    std::thread::sleep(pause);
+                }
+            }
             self.mem.apply(doc)
         }
         fn delete(&self, key: &str) -> Result<(), String> {
             self.mem.delete(key)
         }
         fn logs(&self, key: &str, stderr: bool, from: LogFrom) -> Result<LogChunk, String> {
-            // (kithd reads the logs of a resource that is there, by its kind: a Job is not its Workload.)
-            if self.mem.get(key)?.is_none() {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            // (kithd reads the logs of a resource that is there, by its kind: a Job is not its Workload.
+            // And a Workload at no replicas has no replica 0 to read, as kithd's `log_of` says.)
+            let Some(doc) = self.mem.get(key)? else {
                 return Err(format!("{key} not found"));
+            };
+            if doc["kind"] == "Workload" && doc["spec"]["replicas"].as_u64() == Some(0) {
+                return Err(format!("{key} has no replica 0"));
             }
             let all = self.out.lock().unwrap()[usize::from(stderr)].clone();
             let at = match from {
@@ -2012,6 +2035,8 @@ mod tests {
         c: Containers,
         out: Arc<Mutex<[Vec<u8>; 2]>>,
         ran: Ran,
+        pause_job: Arc<Mutex<Option<Duration>>>,
+        reads: Arc<AtomicU64>,
     }
 
     /// Containers over a `Live` store; `session` is what the first exec is given.
@@ -2021,17 +2046,22 @@ mod tests {
             Arc::new(Mutex::new([Vec::new(), Vec::new()])),
             Arc::new(Mutex::new(Vec::new())),
         );
+        let (pause_job, reads) = (Arc::new(Mutex::new(None)), Arc::new(AtomicU64::new(0)));
         let store = Live {
             mem: mem.clone(),
             out: out.clone(),
             session: Mutex::new(session),
             ran: ran.clone(),
+            pause_job: pause_job.clone(),
+            reads: reads.clone(),
         };
         Rig {
             mem,
             c: Containers::new(Box::new(store)),
             out,
             ran,
+            pause_job,
+            reads,
         }
     }
 
@@ -2189,6 +2219,235 @@ mod tests {
         assert!(String::from_utf8_lossy(&refused.body).contains("docker exec -i"));
     }
 
+    /// `docker start -a` on a stopped container attaches before it starts: the output of the run
+    /// that follows is what it shows, not the nothing an exited container has.
+    #[test]
+    fn attach_to_an_exited_container_sends_what_the_next_run_writes() {
+        let rig = live(None);
+        let create = r#"{"Image":"alpine","AttachStdout":true,"HostConfig":{"RestartPolicy":{"Name":"no"}}}"#;
+        assert_eq!(call(&rig.c, "POST", "/containers/create?name=once", create).0, 201);
+        assert_eq!(call(&rig.c, "POST", "/containers/once/start", "").0, 204);
+        rig.out.lock().unwrap()[0].extend(b"first\n");
+        let mut job = rig.mem.get("Job/docker/once").unwrap().unwrap();
+        job["status"] = json!({"state": "succeeded"});
+        rig.mem.apply(job).unwrap();
+        let (c, mem, out) = (&rig.c, rig.mem.clone(), rig.out.clone());
+        let (_, raw) = std::thread::scope(|scope| {
+            let starter = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
+                out.lock().unwrap()[0].extend(b"again\n");
+                std::thread::sleep(Duration::from_millis(400));
+                let mut job = mem.get("Job/docker/once").unwrap().unwrap();
+                job["status"] = json!({"state": "succeeded"});
+                mem.apply(job).unwrap();
+            });
+            let got = streamed(c, "POST", "/containers/once/attach?stream=1&stdout=1&stderr=1", "", b"");
+            starter.join().unwrap();
+            got
+        });
+        assert_eq!(unframe(after_head(&raw)), [(1, "again\n".to_string())]);
+    }
+
+    /// An exec that is created and never started does not refuse the next one for good: the
+    /// table makes room for it, as it does for one that ended.
+    #[test]
+    fn execs_that_never_started_do_not_refuse_the_next_exec_for_good() {
+        let rig = live(None);
+        running(&rig, "web", RUNNING);
+        for n in 0..1024 {
+            let (status, reply) = call(&rig.c, "POST", "/containers/web/exec", r#"{"Cmd":["ls"]}"#);
+            assert_eq!(status, 201, "exec {n}: {reply}");
+        }
+        let (status, reply) = call(&rig.c, "POST", "/containers/web/exec", r#"{"Cmd":["ls"]}"#);
+        assert_eq!(status, 201, "{reply}");
+        assert_eq!(rig.c.execs().len(), 1024);
+    }
+
+    /// A detached exec is refused at its start, and its entry is let go with the refusal.
+    #[test]
+    fn exec_detach_leaves_no_entry_behind() {
+        let rig = live(None);
+        running(&rig, "web", RUNNING);
+        let (_, reply) = call(&rig.c, "POST", "/containers/web/exec", r#"{"Cmd":["ls"]}"#);
+        let id = reply["Id"].as_str().unwrap().to_string();
+        let (result, _) = streamed(&rig.c, "POST", &format!("/exec/{id}/start"), r#"{"Detach":true}"#, b"");
+        assert_eq!(result.unwrap_err().status, 501);
+        assert!(!rig.c.execs().contains_key(&id));
+    }
+
+    /// `restart always` keeps a container a Workload: after a stop, `start -a` sends the run that
+    /// follows, and not the output of the runs before it (a Workload at no replicas has no log to read
+    /// before the start, so the place is not kept there).
+    #[test]
+    fn attach_after_a_stop_with_restart_always_sends_only_the_next_run() {
+        let rig = live(None);
+        let create = r#"{"Image":"alpine","AttachStdout":true,"HostConfig":{"RestartPolicy":{"Name":"always"}}}"#;
+        assert_eq!(call(&rig.c, "POST", "/containers/create?name=once", create).0, 201);
+        assert_eq!(call(&rig.c, "POST", "/containers/once/start", "").0, 204);
+        rig.out.lock().unwrap()[0].extend(b"first\n");
+        assert_eq!(call(&rig.c, "POST", "/containers/once/stop", "").0, 204);
+        let (c, out) = (&rig.c, rig.out.clone());
+        let (_, raw) = std::thread::scope(|scope| {
+            let starter = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
+                std::thread::sleep(Duration::from_millis(400));
+                out.lock().unwrap()[0].extend(b"again\n");
+                std::thread::sleep(Duration::from_millis(400));
+                assert_eq!(call(c, "POST", "/containers/once/stop", "").0, 204);
+            });
+            let got = streamed(c, "POST", "/containers/once/attach?stream=1&stdout=1&stderr=1", "", b"");
+            starter.join().unwrap();
+            got
+        });
+        assert_eq!(unframe(after_head(&raw)), [(1, "again\n".to_string())]);
+    }
+
+    /// A finished Job starts again while an attach waits for its start, and the new Job is written
+    /// after a pause: the Workload parked in the meantime is not the start, so the attach follows the
+    /// new Job and sends its run.
+    #[test]
+    fn attach_waiting_while_a_job_is_restarted_sends_the_new_run() {
+        let rig = live(None);
+        assert_eq!(
+            call(
+                &rig.c,
+                "POST",
+                "/containers/create?name=once",
+                r#"{"Image":"alpine","AttachStdout":true}"#
+            )
+            .0,
+            201
+        );
+        assert_eq!(call(&rig.c, "POST", "/containers/once/start", "").0, 204);
+        rig.out.lock().unwrap()[0].extend(b"first\n");
+        let mut job = rig.mem.get("Job/docker/once").unwrap().unwrap();
+        job["status"] = json!({"state": "succeeded"});
+        rig.mem.apply(job).unwrap();
+        *rig.pause_job.lock().unwrap() = Some(Duration::from_millis(800));
+        let (c, mem, out) = (&rig.c, rig.mem.clone(), rig.out.clone());
+        let (_, raw) = std::thread::scope(|scope| {
+            let starter = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
+                out.lock().unwrap()[0].extend(b"again\n");
+                std::thread::sleep(Duration::from_millis(400));
+                let mut job = mem.get("Job/docker/once").unwrap().unwrap();
+                job["status"] = json!({"state": "succeeded"});
+                mem.apply(job).unwrap();
+            });
+            let got = streamed(c, "POST", "/containers/once/attach?stream=1&stdout=1&stderr=1", "", b"");
+            starter.join().unwrap();
+            got
+        });
+        assert_eq!(unframe(after_head(&raw)), [(1, "again\n".to_string())]);
+    }
+
+    /// `logs=1` with `stream=1` on a stopped container reads its log before the wait for the start:
+    /// the backlog is sent when the attach comes, not when something starts.
+    #[test]
+    fn attach_with_logs_and_stream_reads_the_backlog_before_the_start() {
+        let rig = live(None);
+        let create = r#"{"Image":"alpine","AttachStdout":true,"HostConfig":{"RestartPolicy":{"Name":"no"}}}"#;
+        assert_eq!(call(&rig.c, "POST", "/containers/create?name=once", create).0, 201);
+        assert_eq!(call(&rig.c, "POST", "/containers/once/start", "").0, 204);
+        rig.out.lock().unwrap()[0].extend(b"first\n");
+        let mut job = rig.mem.get("Job/docker/once").unwrap().unwrap();
+        job["status"] = json!({"state": "succeeded"});
+        rig.mem.apply(job).unwrap();
+        let (c, mem, out, reads) = (&rig.c, rig.mem.clone(), rig.out.clone(), rig.reads.clone());
+        let (read_before_start, (_, raw)) = std::thread::scope(|scope| {
+            let starter = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                let read_before_start = reads.load(Ordering::SeqCst);
+                assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
+                out.lock().unwrap()[0].extend(b"again\n");
+                std::thread::sleep(Duration::from_millis(400));
+                let mut job = mem.get("Job/docker/once").unwrap().unwrap();
+                job["status"] = json!({"state": "succeeded"});
+                mem.apply(job).unwrap();
+                read_before_start
+            });
+            let got = streamed(
+                c,
+                "POST",
+                "/containers/once/attach?logs=1&stream=1&stdout=1&stderr=1",
+                "",
+                b"",
+            );
+            (starter.join().unwrap(), got)
+        });
+        assert!(read_before_start > 0, "the log was not read until the start");
+        let sent: String = unframe(after_head(&raw)).into_iter().map(|(_, text)| text).collect();
+        assert_eq!(sent, "first\nagain\n");
+    }
+
+    /// `docker stop` parks a running Job as a Workload, and `docker start -a` makes it a Job again:
+    /// the output of that run is in the Job's log, which is what the attach reads.
+    #[test]
+    fn attach_to_a_stopped_container_reads_the_job_its_start_makes() {
+        let rig = live(None);
+        let create = r#"{"Image":"alpine","AttachStdout":true}"#;
+        assert_eq!(call(&rig.c, "POST", "/containers/create?name=once", create).0, 201);
+        assert_eq!(call(&rig.c, "POST", "/containers/once/start", "").0, 204);
+        assert_eq!(call(&rig.c, "POST", "/containers/once/stop", "").0, 204);
+        let (c, mem, out) = (&rig.c, rig.mem.clone(), rig.out.clone());
+        let (_, raw) = std::thread::scope(|scope| {
+            let starter = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
+                out.lock().unwrap()[0].extend(b"again\n");
+                std::thread::sleep(Duration::from_millis(400));
+                let mut job = mem.get("Job/docker/once").unwrap().unwrap();
+                job["status"] = json!({"state": "succeeded"});
+                mem.apply(job).unwrap();
+            });
+            let got = streamed(c, "POST", "/containers/once/attach?stream=1&stdout=1&stderr=1", "", b"");
+            starter.join().unwrap();
+            got
+        });
+        assert_eq!(unframe(after_head(&raw)), [(1, "again\n".to_string())]);
+    }
+
+    /// `logs=1` without `stream=1` sends what the container wrote and ends: it does not wait for a
+    /// start (which only a `docker start -a` attach waits for, and that asks for `stream=1`).
+    #[test]
+    fn attach_with_logs_and_no_stream_sends_the_backlog_and_does_not_wait_for_a_start() {
+        let rig = std::sync::Arc::new(live(None));
+        let create = r#"{"Image":"alpine","AttachStdout":true,"HostConfig":{"RestartPolicy":{"Name":"no"}}}"#;
+        assert_eq!(call(&rig.c, "POST", "/containers/create?name=once", create).0, 201);
+        assert_eq!(call(&rig.c, "POST", "/containers/once/start", "").0, 204);
+        rig.out.lock().unwrap()[0].extend(b"first\n");
+        let mut job = rig.mem.get("Job/docker/once").unwrap().unwrap();
+        job["status"] = json!({"state": "succeeded"});
+        rig.mem.apply(job).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let again = rig.clone();
+        std::thread::spawn(move || {
+            let (_, raw) = streamed(&again.c, "POST", "/containers/once/attach?logs=1&stdout=1", "", b"");
+            let _ = tx.send(raw);
+        });
+        let raw = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the attach waited for a start instead of sending the log");
+        assert_eq!(unframe(after_head(&raw)), [(1, "first\n".to_string())]);
+    }
+
+    /// A detached start of an exec that is already running is refused as a start of one is, and its
+    /// entry stays: its exit code is still to be read.
+    #[test]
+    fn a_detached_start_of_a_running_exec_keeps_its_entry() {
+        let rig = live(None);
+        running(&rig, "web", RUNNING);
+        let (_, reply) = call(&rig.c, "POST", "/containers/web/exec", r#"{"Cmd":["ls"]}"#);
+        let id = reply["Id"].as_str().unwrap().to_string();
+        rig.c.execs().get_mut(&id).unwrap().started = true;
+        let (result, _) = streamed(&rig.c, "POST", &format!("/exec/{id}/start"), r#"{"Detach":true}"#, b"");
+        assert_eq!(result.unwrap_err().status, 409);
+        assert!(rig.c.execs().contains_key(&id));
+    }
+
     /// A container that writes nothing: its client, attached, goes away for good. The attach must end
     /// then, while the container still runs (a write would show it, and none comes).
     #[test]
@@ -2263,6 +2522,7 @@ mod tests {
             "the attach still waited on a container that writes nothing, its client gone"
         );
     }
+
 
     #[test]
     fn a_wait_for_the_next_exit_answers_its_head_at_once_and_the_code_after_the_start() {

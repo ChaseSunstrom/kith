@@ -110,63 +110,6 @@ pub fn stale(range: &Range, present: Vec<Ipv4Addr>, wanted: &BTreeSet<Ipv4Addr>)
     present.into_iter().filter(|at| !outside(at)).collect()
 }
 
-/// The Services' IPv4 addresses on the loopback: what the table wants, nothing else of the range.
-pub struct Loopback {
-    range: Range,
-    index: Option<u32>,
-    held: BTreeSet<Ipv4Addr>,
-    /// Whether the addresses of the range an earlier kithd left are taken off.
-    cleaned: bool,
-    told: Option<String>,
-}
-
-impl Loopback {
-    pub fn new(range: Range) -> Self {
-        Loopback {
-            range,
-            index: None,
-            held: BTreeSet::new(),
-            cleaned: false,
-            told: None,
-        }
-    }
-
-    /// Make the addresses on the loopback `wanted`, saying once what stops it.
-    pub fn hold(&mut self, wanted: &BTreeSet<Ipv4Addr>) {
-        if self.cleaned && self.held.is_empty() && wanted.is_empty() {
-            return;
-        }
-        let held = self.try_hold(wanted).map_err(|e| e.to_string());
-        match held {
-            Ok(()) => self.told = None,
-            Err(e) if self.told.as_ref() != Some(&e) => {
-                eprintln!("kithd: services: their IPv4 addresses on the loopback: {e}");
-                self.told = Some(e);
-            }
-            Err(_) => {}
-        }
-    }
-
-    fn try_hold(&mut self, wanted: &BTreeSet<Ipv4Addr>) -> std::io::Result<()> {
-        let index = match self.index {
-            Some(index) => index,
-            None => {
-                let index = kith_mesh::cards()?
-                    .1
-                    .ok_or_else(|| std::io::Error::other("no loopback"))?;
-                *self.index.insert(index)
-            }
-        };
-        if !self.cleaned {
-            // (Held, they are taken off below, with whatever else is not wanted.)
-            let present = kith_mesh::addresses4(index)?;
-            self.held.extend(stale(&self.range, present, wanted));
-            self.cleaned = true;
-        }
-        kith_mesh::hold4(index, &mut self.held, wanted)
-    }
-}
-
 /// The range this node serves, and what to say: the one named (`explicit`) or, with none, the default.
 /// `clash` says what a range overlaps (the pods' range, the people's, a network of a link). One named
 /// that clashes is refused (the error names the clash); the default that does is left off for the node
@@ -520,7 +463,6 @@ spec: { selector: { app: web }, headless: true, ports: [{ port: 80 }] }
 
     #[test]
     fn service_v4_cleanup_a_refused_ipv4_attach_is_said_once_and_leaves_the_ipv6_hook_working() {
-        let netns = 1;
         let entry = |service: IpAddr, port: u16, to: &str| connect::Entry {
             service: (service, port),
             here: vec![to.parse().unwrap()],
@@ -531,23 +473,23 @@ spec: { selector: { app: web }, headless: true, ports: [{ port: 80 }] }
             entry("fd00::80".parse().unwrap(), 80, "[fd00::7]:8080"),
             entry(IpAddr::V4(at(7)), 80, "100.88.0.7:8080"),
         ];
-        let put: Mutex<Vec<(bool, Vec<u8>)>> = Mutex::new(Vec::new());
-        let refuse4 = |v4: bool, program: &[u8]| {
-            put.lock().unwrap().push((v4, program.to_vec()));
+        let put: Mutex<Vec<(bool, Vec<connect::Entry>)>> = Mutex::new(Vec::new());
+        let refuse4 = |v4: bool, entries: &[connect::Entry]| {
+            put.lock().unwrap().push((v4, entries.to_vec()));
             if v4 {
                 Err(std::io::Error::other("refused"))
             } else {
                 Ok(())
             }
         };
-        let mut kernel = Kernel::Has(netns, Vec::new(), V4::Works);
+        let mut kernel = Kernel::Has(Vec::new(), V4::Works);
         let mut said = Vec::new();
         let listening = BTreeMap::new();
         install_with(&mut kernel, entries.clone(), &listening, &refuse4, &mut |text| {
             said.push(text)
         });
         // The IPv6 program took the IPv6 entry; the IPv4 refusal is said once, with a line; the kernel is still on.
-        let Kernel::Has(_, last, no4) = &kernel else {
+        let Kernel::Has(last, no4) = &kernel else {
             panic!("the IPv6 hook is still on")
         };
         assert_eq!(last, &entries[..1]);
@@ -556,7 +498,7 @@ spec: { selector: { app: web }, headless: true, ports: [{ port: 80 }] }
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("IPv4") && said[0].contains("refused"), "{said:?}");
         // The IPv6 program written is the one for the entry.
-        assert_eq!(put.lock().unwrap()[0], (false, connect::program(&entries, netns)));
+        assert_eq!(put.lock().unwrap()[0], (false, entries.clone()));
         // A later change goes on for IPv6 and says nothing more.
         let more = vec![
             entries[0].clone(),
@@ -566,7 +508,7 @@ spec: { selector: { app: web }, headless: true, ports: [{ port: 80 }] }
         install_with(&mut kernel, more.clone(), &listening, &refuse4, &mut |text| {
             said.push(text)
         });
-        let Kernel::Has(_, last, _) = &kernel else {
+        let Kernel::Has(last, _) = &kernel else {
             panic!("still on")
         };
         assert_eq!(last, &more[..2]);

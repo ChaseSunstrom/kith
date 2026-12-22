@@ -104,6 +104,8 @@ struct Shared {
 /// What the cache has for a query that is to go upstream, and the key to keep the reply under.
 struct Cached {
     key: Option<Key>,
+    /// The cache's generation when the question was looked up, before any upstream is asked.
+    generation: u64,
     hit: Option<Vec<u8>>,
 }
 
@@ -119,14 +121,16 @@ impl Shared {
         // back may be for that client alone (its subnet) or echo what is its own (a cookie):
         // it is neither looked up nor kept.
         let key = Query::parse(query).filter(|q| !q.edns_options).map(|q| Key::new(&q));
+        let generation = self.cache.generation();
         let hit = key.as_ref().and_then(|k| self.cache.get(k, query, Instant::now()));
-        Cached { key, hit }
+        Cached { key, generation, hit }
     }
 
-    /// Keeps an upstream's `reply` under `key` (the cache takes only what it should).
-    fn keep(&self, key: Option<Key>, reply: &[u8]) {
+    /// Keeps an upstream's `reply` under `key`, asked under `generation` (the cache takes only what
+    /// it should, and not what was asked before it was last cleared).
+    fn keep(&self, key: Option<Key>, generation: u64, reply: &[u8]) {
         if let Some(key) = key {
-            self.cache.put(key, reply, Instant::now());
+            self.cache.put_since(key, reply, Instant::now(), generation);
         }
     }
 }
@@ -143,8 +147,27 @@ pub async fn serve(
     forwarders: Vec<Cidr>,
     cache: Arc<Cache>,
 ) {
-    let shared = shared(zones, upstreams, forwarders, cache);
-    tokio::join!(serve_udp(udp, shared.clone()), serve_tcp(tcp, shared));
+    let shared = shared(zones, upstreams.clone(), forwarders, cache.clone());
+    tokio::join!(
+        serve_udp(udp, shared.clone()),
+        serve_tcp(tcp, shared),
+        forget_on_change(upstreams, cache)
+    );
+}
+
+/// Empties the cache when the resolvers change: what it holds was asked of the old ones, and a node
+/// that moves to another network must not be told them. A list told again unchanged is no change.
+/// Lives as long as [`serve`] does.
+async fn forget_on_change(mut upstreams: watch::Receiver<Arc<[SocketAddr]>>, cache: Arc<Cache>) {
+    let mut last = upstreams.borrow().clone();
+    while upstreams.changed().await.is_ok() {
+        let now = upstreams.borrow_and_update().clone();
+        if now != last {
+            cache.clear();
+            last = now;
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 /// Serves DNS on one more UDP socket (the house address's: see kithd's home), the same zones
@@ -222,7 +245,7 @@ async fn serve_udp(sock: UdpSocket, sh: Shared) {
             Answer::Forward => {
                 let limit = Query::parse(&buf[..n]).map_or(512, |q| q.udp_limit());
                 // A name asked lately is answered here, with no slot and nothing sent upstream.
-                let Cached { key, hit } = sh.cached(&buf[..n]);
+                let Cached { key, generation, hit } = sh.cached(&buf[..n]);
                 if let Some(hit) = hit {
                     let _ = sock.send_to(&wire::truncate(hit, limit), from).await;
                     continue;
@@ -235,8 +258,8 @@ async fn serve_udp(sock: UdpSocket, sh: Shared) {
                 };
                 let (query, sock, upstreams, sh) = (buf[..n].to_vec(), sock.clone(), sh.upstreams(), sh.clone());
                 tokio::spawn(async move {
-                    let reply = forward(&query, &upstreams, false).await;
-                    sh.keep(key, &reply);
+                    let (reply, _) = forward(&query, &upstreams, false, UPSTREAM_TIMEOUT).await;
+                    sh.keep(key, generation, &reply);
                     let _ = sock.send_to(&wire::truncate(reply, limit), from).await;
                     drop((permit, held));
                 });
@@ -294,10 +317,10 @@ async fn tcp_connection(mut s: TcpStream, from: SocketAddr, sh: Shared) -> io::R
             Answer::Forward if !may_forward(from.ip(), &sh.forwarders) => wire::failure(&query, REFUSED),
             Answer::Forward => match sh.cached(&query) {
                 Cached { hit: Some(hit), .. } => hit,
-                Cached { key, .. } => match sh.forwards.take(from.ip(), FORWARDS_PER_IP) {
+                Cached { key, generation, .. } => match sh.forwards.take(from.ip(), FORWARDS_PER_IP) {
                     Some(_held) => {
-                        let reply = forward(&query, &sh.upstreams(), true).await;
-                        sh.keep(key, &reply);
+                        let (reply, _) = forward(&query, &sh.upstreams(), true, UPSTREAM_TIMEOUT).await;
+                        sh.keep(key, generation, &reply);
                         reply
                     }
                     None => servfail(&query),
@@ -335,7 +358,7 @@ fn random_id() -> u16 {
 
 /// Asks each upstream in turn (over TCP when the client used it, so no truncation) and returns
 /// the first reply, or SERVFAIL. Each ask has its own random id; the reply gets the client's back.
-async fn forward(query: &[u8], upstreams: &[SocketAddr], tcp: bool) -> Vec<u8> {
+async fn forward(query: &[u8], upstreams: &[SocketAddr], tcp: bool, wait: Duration) -> (Vec<u8>, Option<SocketAddr>) {
     for &up in upstreams {
         let Some(sent) = wire::for_upstream(query, random_id()) else {
             break;
@@ -347,29 +370,192 @@ async fn forward(query: &[u8], upstreams: &[SocketAddr], tcp: bool) -> Vec<u8> {
                 ask_udp(&sent, up).await
             }
         };
-        match timeout(UPSTREAM_TIMEOUT, ask).await {
+        match timeout(wait, ask).await {
             Ok(Ok(mut reply)) => {
                 reply[..2].copy_from_slice(&query[..2]);
-                return reply;
+                return (reply, Some(up));
             }
             failed if SILENT.ready(Instant::now()) => {
-                eprintln!("{}", unanswered(up, failed.ok().and_then(Result::err)));
+                eprintln!("{}", unanswered(up, wait, failed.ok().and_then(Result::err)));
             }
             _ => {}
         }
     }
-    servfail(query)
+    (servfail(query), None)
 }
 
 /// Holds the line about an upstream that gave nothing to one a minute, all upstreams together.
 static SILENT: Throttle = Throttle(Mutex::new(None));
 
 /// What is said (on stderr) of an upstream that gave no answer: which one, and why.
-pub(crate) fn unanswered(up: SocketAddr, why: Option<io::Error>) -> String {
-    let why = why.map_or(format!("no answer in {} s", UPSTREAM_TIMEOUT.as_secs()), |e| {
-        e.to_string()
-    });
+pub(crate) fn unanswered(up: SocketAddr, wait: Duration, why: Option<io::Error>) -> String {
+    let waited = match wait < Duration::from_secs(1) {
+        true => format!("{} ms", wait.as_millis()),
+        false => format!("{} s", wait.as_secs()),
+    };
+    let why = why.map_or(format!("no answer in {waited}"), |e| e.to_string());
     format!("kith-dns: upstream {up}: {why}: the next is asked, or the answer is SERVFAIL (said once a minute)")
+}
+
+/// The head start an upstream gets before the next one is asked, while it has not answered.
+const HEAD_START: Duration = Duration::from_millis(250);
+
+/// What one upstream has said to a chase's ask.
+enum Said {
+    /// Not asked yet, or asked and no answer yet.
+    Pending,
+    /// The ask failed: it could not be sent, or the connection broke.
+    Failed,
+    /// SERVFAIL, REFUSED or another error: passed over while others are open, and kept as the last resort.
+    Bad(Vec<u8>),
+    /// NXDOMAIN, or NOERROR with no records: a later upstream must not beat it while an earlier one is in time.
+    Empty(Vec<u8>),
+    /// NOERROR with records, or a reply cut short (TC): the chase asks that upstream again over TCP.
+    Good(Vec<u8>),
+}
+
+impl Said {
+    fn of(reply: Vec<u8>) -> Said {
+        // `answers` has checked the reply is at least a header long.
+        let (rcode, records) = (reply[3] & 0x0F, u16::from_be_bytes([reply[6], reply[7]]));
+        let truncated = reply[2] & 0x02 != 0;
+        match rcode {
+            0 if records > 0 || truncated => Said::Good(reply),
+            0 | 3 => Said::Empty(reply),
+            _ => Said::Bad(reply),
+        }
+    }
+
+    fn reply(self) -> Option<Vec<u8>> {
+        match self {
+            Said::Bad(r) | Said::Empty(r) | Said::Good(r) => Some(r),
+            Said::Pending | Said::Failed => None,
+        }
+    }
+}
+
+/// What the answers so far settle, in configured order.
+enum Pick {
+    /// The upstream at this index: its answer is the chase's.
+    Take(usize),
+    /// An earlier upstream is still in its time.
+    Wait,
+    /// Nothing is pending and nothing is usable: only the last resort is left.
+    Done,
+}
+
+fn pick(said: &[Said], out_of_time: bool) -> Pick {
+    let mut blocked = false;
+    for (i, s) in said.iter().enumerate() {
+        match s {
+            // Records from a later upstream are taken as they come, even while an earlier one is in its time.
+            Said::Good(_) => return Pick::Take(i),
+            // An empty answer waits for every earlier upstream still in its time.
+            Said::Empty(_) if !blocked => return Pick::Take(i),
+            Said::Pending if !out_of_time => blocked = true,
+            _ => {}
+        }
+    }
+    match blocked {
+        true => Pick::Wait,
+        false => Pick::Done,
+    }
+}
+
+/// The reply of `said`, with the client's id back, and the upstream that gave it.
+fn taken(query: &[u8], said: Said, up: SocketAddr) -> (Vec<u8>, Option<SocketAddr>) {
+    let mut reply = said.reply().unwrap_or_default();
+    reply[..2].copy_from_slice(&query[..2]);
+    (reply, Some(up))
+}
+
+/// Asks the upstreams in their configured order, until `deadline`, and returns the reply the chase uses
+/// and the upstream that gave it (SERVFAIL, with none, when none did). Each upstream after the first is asked
+/// a head start after the one before, or at once when that one fails, so a silent one does not hold back the
+/// next. Records are taken as they come; an empty answer waits for the earlier upstreams still in their time;
+/// SERVFAIL and REFUSED are passed over, and kept as the last resort. Each ask has its own random id.
+async fn ask_together(
+    query: &[u8],
+    upstreams: &[SocketAddr],
+    tcp: bool,
+    deadline: tokio::time::Instant,
+) -> (Vec<u8>, Option<SocketAddr>) {
+    let mut asks = tokio::task::JoinSet::new();
+    let mut said: Vec<Said> = upstreams.iter().map(|_| Said::Pending).collect();
+    let mut asked_at: Vec<Option<tokio::time::Instant>> = vec![None; upstreams.len()];
+    let mut next = 0;
+    let mut next_at = tokio::time::Instant::now();
+    while tokio::time::Instant::now() < deadline {
+        // Nothing left to ask and nothing in flight: no reason to wait out the deadline.
+        if next == upstreams.len() && asks.is_empty() {
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        if next < upstreams.len() && now >= next_at {
+            let Some(sent) = wire::for_upstream(query, random_id()) else {
+                break;
+            };
+            let (i, up) = (next, upstreams[next]);
+            asks.spawn(async move {
+                let reply = match tcp {
+                    true => ask_tcp(&sent, up).await,
+                    false => ask_udp(&sent, up).await,
+                };
+                (i, reply)
+            });
+            asked_at[i] = Some(now);
+            next += 1;
+            next_at = now + HEAD_START;
+        }
+        let wake = match next < upstreams.len() {
+            true => next_at.min(deadline),
+            false => deadline,
+        };
+        tokio::select! {
+            done = asks.join_next(), if !asks.is_empty() => {
+                if let Some(Ok((i, reply))) = done {
+                    said[i] = match reply {
+                        Ok(reply) => Said::of(reply),
+                        Err(e) => {
+                            let waited = asked_at[i].map_or(Duration::ZERO, |at| deadline.saturating_duration_since(at));
+                            if SILENT.ready(Instant::now()) {
+                                eprintln!("{}", unanswered(upstreams[i], waited, Some(e)));
+                            }
+                            Said::Failed
+                        }
+                    };
+                    if matches!(said[i], Said::Failed | Said::Bad(_)) && i + 1 == next {
+                        next_at = tokio::time::Instant::now();
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(wake) => {}
+        }
+        match pick(&said, false) {
+            Pick::Take(i) => return taken(query, said.swap_remove(i), upstreams[i]),
+            Pick::Wait => {}
+            Pick::Done => break,
+        }
+    }
+    // The deadline: the upstreams that never answered are said so (through the same throttle), and the
+    // answers so far are taken, the pending ones out of their time.
+    for (i, s) in said.iter().enumerate() {
+        if let (Said::Pending, Some(at)) = (s, asked_at[i])
+            && SILENT.ready(Instant::now())
+        {
+            eprintln!(
+                "{}",
+                unanswered(upstreams[i], deadline.saturating_duration_since(at), None)
+            );
+        }
+    }
+    if let Pick::Take(i) = pick(&said, true) {
+        return taken(query, said.swap_remove(i), upstreams[i]);
+    }
+    match said.into_iter().enumerate().find(|(_, s)| matches!(s, Said::Bad(_))) {
+        Some((i, s)) => taken(query, s, upstreams[i]),
+        None => (servfail(query), None),
+    }
 }
 
 /// The zone's answer with what the upstreams say for its CNAME's target (one question, over TCP
@@ -377,22 +563,23 @@ pub(crate) fn unanswered(up: SocketAddr, why: Option<io::Error>) -> String {
 /// they say nothing useful.
 async fn chase(c: &Chase, upstreams: &[SocketAddr], tcp: bool) -> Vec<u8> {
     let ask = c.ask();
-    let both = async {
-        let reply = forward(&ask, upstreams, tcp).await;
-        // TC: the rest did not fit in a datagram. If TCP fails too, what UDP gave stays.
-        if !tcp && reply[2] & 0x02 != 0 {
-            let whole = forward(&ask, upstreams, true).await;
-            if u16::from(whole[3] & 0xF) != wire::SERVFAIL {
-                return whole;
-            }
-        }
-        reply
+    // (One deadline for the whole chase: the answer and a TCP retry share it. The CNAME is ours to give:
+    // it does not wait on every upstream's full patience.)
+    let deadline = tokio::time::Instant::now() + CHASE_TIMEOUT;
+    let (reply, answered) = ask_together(&ask, upstreams, tcp, deadline).await;
+    let Some(up) = answered else {
+        return c.plain();
     };
-    // (The CNAME is ours to give: it does not wait on every upstream's full patience.)
-    match timeout(CHASE_TIMEOUT, both).await {
-        Ok(reply) => c.finish(&reply),
-        Err(_) => c.plain(),
+    // TC: the rest did not fit in a datagram. It is asked again over TCP of the upstream that answered,
+    // with the time that is left; if that does not answer, what UDP gave stays.
+    if !tcp && reply[2] & 0x02 != 0 {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (whole, _) = forward(&ask, &[up], true, left).await;
+        if u16::from(whole[3] & 0xF) != wire::SERVFAIL {
+            return c.finish(&whole);
+        }
     }
+    c.finish(&reply)
 }
 
 /// Lets a message through at most once a minute.

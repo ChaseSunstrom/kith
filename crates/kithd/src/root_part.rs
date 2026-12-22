@@ -43,6 +43,7 @@ use socket::{Limits, SPLIT, Socket};
 
 use crate::pods::{Given, Pods};
 use crate::policy::Policy;
+use crate::services::connect::Entry;
 use crate::volumes::Dir;
 use kith_runtime::{Handle, Idle, Image, ImageStore, Mount, Runtime, Unit};
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
@@ -79,6 +80,12 @@ const MOST_CPU_MILLIS: u64 = 1_024_000;
 /// body of at most 64 KiB, which is what a run's whole spec is in).
 const MOST_ARGS: usize = 1024;
 const MOST_ARGV_BYTES: usize = 64 << 10;
+/// The most Service addresses one `ServiceAddresses` names, IPv6 and IPv4 together.
+const MOST_SERVICE_ADDRESSES: usize = 4096;
+/// The most entries one `ServiceTable` has (a Service port each), and the most backends one has
+/// here: the table is one message, at most `MAX_REQUEST`, and a Service port with more is for no node.
+const MOST_SERVICE_ENTRIES: usize = 1024;
+const MOST_SERVICE_HERE: usize = 256;
 
 /// What a socket is for: only these two, so a request for any other protocol does not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +208,17 @@ pub enum Request {
     /// where the node's policy has `run` off; the process itself is the serving part's, which
     /// holds the connection it is joined to.
     Run { via: String, argv: Vec<String> },
+    /// The Services' addresses on the loopback, for when the mesh does not carry them: these IPv6
+    /// ones of the cluster's range and these IPv4 ones of this node's range, and no others. The
+    /// loopback and what kithd put there are the root part's own; what an earlier kithd left is taken off.
+    ServiceAddresses {
+        v6: BTreeSet<Ipv6Addr>,
+        v4: BTreeSet<Ipv4Addr>,
+    },
+    /// The kernel's program for the Services' entries, IPv4 (`v4`) or IPv6, put on the containers'
+    /// cgroup in place of the one there: made here from the entries, which name the Services' ports
+    /// and their backends, and none of its bytes (T-1089). Empty entries take the program away.
+    ServiceTable { v4: bool, entries: Vec<Entry> },
 }
 
 /// Where a Volume's data is, as the Volume says it (`volumes::Dir`, but for the node it is on:
@@ -368,6 +386,20 @@ pub fn check(request: &Request) -> Result<(), String> {
                 false => Ok(()),
             }
         }
+        Request::ServiceAddresses { v6, v4 } => match v6.len() + v4.len() {
+            n if n > MOST_SERVICE_ADDRESSES => Err(format!("{n} Service addresses: at most {MOST_SERVICE_ADDRESSES}")),
+            _ => Ok(()),
+        },
+        Request::ServiceTable { entries, .. } => match entries.len() {
+            n if n > MOST_SERVICE_ENTRIES => Err(format!("{n} Service entries: at most {MOST_SERVICE_ENTRIES}")),
+            _ => match entries.iter().find(|entry| entry.here.len() > MOST_SERVICE_HERE) {
+                Some(entry) => Err(format!(
+                    "a Service entry of {} backends here: at most {MOST_SERVICE_HERE}",
+                    entry.here.len()
+                )),
+                None => Ok(()),
+            },
+        },
         Request::Tune {
             id,
             guaranteed,
@@ -695,8 +727,9 @@ pub fn check_unit(id: &str, unit: &Unit, ground: &Ground, owns: &dyn Fn(&Path) -
     {
         return Err(refusal);
     }
-    // (`nested` lets the calls of `NESTED` back through the filter.)
-    if (unit.unconfined || unit.nested || !unit.allow.is_empty())
+    // (`nested` lets the calls of `NESTED` back through the filter; a delegated cgroup makes cgroups
+    // on the node.)
+    if (unit.unconfined || unit.nested || unit.delegated_cgroup || !unit.allow.is_empty())
         && let Some(refusal) = policy.refusal("unconfined")
     {
         return Err(refusal);
@@ -714,10 +747,38 @@ pub struct Book {
     /// against (a Create adds one, a Delete that went takes it away).
     units: Mutex<BTreeSet<String>>,
     mesh: Mutex<Option<MeshTold>>,
+    /// The cluster's Services, as told (`set_services`): what the Service addresses are checked against.
+    services: Mutex<Option<ServicesTold>>,
     /// Held by a mesh request from its check to its end: one at a time.
     meshing: Mutex<()>,
-    crossed: [AtomicUsize; 21],
+    crossed: [AtomicUsize; 23],
 }
+
+/// What the root part was told of the cluster's Services, once: the cluster's /48 (every Service
+/// address of the mesh is in it) and this node's range of IPv4 Service addresses, if it has one.
+#[derive(Clone, Copy)]
+struct ServicesTold {
+    prefix: Ipv6Addr,
+    range: Option<kith_mesh::pod::Range>,
+}
+
+/// The Services' addresses on this node's loopback, as the root part holds them: the loopback's
+/// index (asked once), what kithd put there, and whether an earlier kithd's are taken off yet.
+struct Loopback {
+    index: Option<u32>,
+    held6: BTreeSet<Ipv6Addr>,
+    held4: BTreeSet<Ipv4Addr>,
+    cleaned6: bool,
+    cleaned4: bool,
+}
+
+static LOOPBACK: Mutex<Loopback> = Mutex::new(Loopback {
+    index: None,
+    held6: BTreeSet::new(),
+    held4: BTreeSet::new(),
+    cleaned6: false,
+    cleaned4: false,
+});
 
 /// What a request is, for counting.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -754,6 +815,11 @@ pub enum Kind {
     VolumeGone,
     /// An app run for a caller (`Run`).
     Run,
+    /// The loopback's Service addresses set (`ServiceAddresses`): once for each change, and not for
+    /// the same again (the Services ask only when what they want changes).
+    Services,
+    /// The kernel's program for the Services' entries put (`ServiceTable`): when the table changes.
+    Table,
 }
 
 impl Book {
@@ -763,9 +829,33 @@ impl Book {
             devices: Mutex::new(BTreeSet::new()),
             units: Mutex::new(BTreeSet::new()),
             mesh: Mutex::new(None),
+            services: Mutex::new(None),
             meshing: Mutex::new(()),
-            crossed: [const { AtomicUsize::new(0) }; 21],
+            crossed: [const { AtomicUsize::new(0) }; 23],
         }
+    }
+
+    /// The cluster's prefix and this node's IPv4 range of Service addresses, told once by the
+    /// Services. The same again is nothing; another is refused (the first is the node's).
+    pub fn set_services(&self, prefix: Ipv6Addr, range: Option<kith_mesh::pod::Range>) -> Result<(), String> {
+        let mut told = self.services.lock().expect("nothing panics holding the book");
+        match told.as_ref() {
+            Some(had) if had.prefix != prefix || had.range != range => Err(format!(
+                "the Services were told as {}/{} with another range: not told again",
+                had.prefix,
+                kith_mesh::MESH_BITS
+            )),
+            Some(_) => Ok(()),
+            None => {
+                *told = Some(ServicesTold { prefix, range });
+                Ok(())
+            }
+        }
+    }
+
+    /// What the Services were told, if they were.
+    fn services_told(&self) -> Option<ServicesTold> {
+        *self.services.lock().expect("nothing panics holding the book")
     }
 
     /// The unit `id` taken as made here: one made through [`Root::create`] or [`Root::exec`], or a
@@ -823,16 +913,23 @@ impl Book {
     pub fn set_mesh(&self, interface: String, port: u16, key: PathBuf, name: String) -> Result<(), String> {
         let mut told = self.mesh.lock().expect("nothing panics holding the book");
         match told.as_mut() {
-            Some(had) if (&had.interface, had.port, &had.key, &had.name) != (&interface, port, &key, &name) => {
-                // Down, the mesh is told again as another (a Cluster's other port, T-1076): the
-                // cluster's prefix stays. Up, it is not.
+            // (The interface, key and name are what the node is: never told as another. Only the port
+            // may be, as a Cluster's other port while the mesh is down, T-1076, and the cluster's
+            // prefix stays. Up, not even that.)
+            Some(had) if (&had.interface, &had.key, &had.name) != (&interface, &key, &name) => Err(format!(
+                "the mesh was told as {} of {} with key {}: not told again as another",
+                had.interface,
+                had.name,
+                had.key.display()
+            )),
+            Some(had) if had.port != port => {
                 if had.up {
                     return Err(format!(
                         "the mesh was told as {} of {} on port {}: not told again as another while it is up",
                         had.interface, had.name, had.port
                     ));
                 }
-                (had.interface, had.port, had.key, had.name) = (interface, port, key, name);
+                had.port = port;
                 Ok(())
             }
             Some(_) => Ok(()),
@@ -914,6 +1011,23 @@ pub fn set_mesh(interface: String, port: u16, key: PathBuf, name: String) -> Res
 
 pub fn set_prefix(prefix: Ipv6Addr) -> Result<(), String> {
     BOOK.set_prefix(prefix)
+}
+
+/// The cluster's prefix and this node's IPv4 range of Service addresses, as the Services are started with them.
+pub fn set_services(prefix: Ipv6Addr, range: Option<kith_mesh::pod::Range>) -> Result<(), String> {
+    BOOK.set_services(prefix, range)
+}
+
+/// The Services' addresses on this node's loopback, as the root part of this node holds them (the
+/// mesh is down, so the loopback carries them): `v6` and `v4` are what is wanted.
+pub fn service_addresses(v6: &BTreeSet<Ipv6Addr>, v4: &BTreeSet<Ipv4Addr>) -> Result<(), String> {
+    match Direct::new().request(Request::ServiceAddresses {
+        v6: v6.clone(),
+        v4: v4.clone(),
+    })? {
+        Reply::Done => Ok(()),
+        _ => Err("the root part answered the Service addresses with another reply".into()),
+    }
 }
 
 /// What the pod `pod` holds of the state disk, as the root part of this node says; `None` when
@@ -1080,6 +1194,87 @@ pub trait Hands {
             }
         }
     }
+
+    /// The Services' addresses on the loopback: `v6` (of the cluster's `prefix`) and `v4` (of `range`)
+    /// are what is held, and an earlier kithd's others are taken off (`loopback_addresses`).
+    fn loopback(
+        &self,
+        prefix: Ipv6Addr,
+        range: Option<kith_mesh::pod::Range>,
+        v6: &BTreeSet<Ipv6Addr>,
+        v4: &BTreeSet<Ipv4Addr>,
+    ) -> Result<(), String> {
+        loopback_addresses(prefix, range, v6, v4)
+    }
+
+    /// The kernel's program for `entries` put on the containers' cgroup, IPv4 (`v4`) or IPv6: made
+    /// here, with this node's network namespace, which the root part reads itself (T-1089).
+    fn service_table(&self, v4: bool, entries: &[Entry]) -> Result<(), String> {
+        let netns = kith_dm_sys::netns_cookie().map_err(|e| e.to_string())?;
+        let program = match v4 {
+            true => crate::services::connect::program4(entries, netns),
+            false => crate::services::connect::program(entries, netns),
+        };
+        crate::services::connect::put(v4, &program).map_err(|e| e.to_string())
+    }
+}
+
+/// The kernel's program for the Services' `entries` (IPv4 or IPv6, `v4`) put on the containers'
+/// cgroup, as the root part of this node does it: asked of it, and in this process when there is no
+/// root part of its own (`Direct::new`). Empty entries take the program away.
+pub fn service_table(v4: bool, entries: &[Entry]) -> std::io::Result<()> {
+    match Direct::new().request(Request::ServiceTable {
+        v4,
+        entries: entries.to_vec(),
+    }) {
+        Ok(Reply::Done) => Ok(()),
+        Ok(_) => Err(std::io::Error::other(
+            "the root part answered a service table with another reply",
+        )),
+        Err(why) => Err(std::io::Error::other(why)),
+    }
+}
+
+/// The Services' addresses on this node's loopback, held as `v6` and `v4` say, and nothing else of
+/// the cluster's range or this node's: what an earlier kithd left is taken off the first time. The
+/// kernel is not asked when nothing is wanted and nothing is held (T-1470).
+fn loopback_addresses(
+    prefix: Ipv6Addr,
+    range: Option<kith_mesh::pod::Range>,
+    v6: &BTreeSet<Ipv6Addr>,
+    v4: &BTreeSet<Ipv4Addr>,
+) -> Result<(), String> {
+    let mut lo = LOOPBACK.lock().expect("nothing panics holding the loopback");
+    let lo = &mut *lo;
+    if lo.cleaned6 && lo.cleaned4 && lo.held6.is_empty() && lo.held4.is_empty() && v6.is_empty() && v4.is_empty() {
+        return Ok(());
+    }
+    let index = match lo.index {
+        Some(index) => index,
+        None => {
+            let index = kith_mesh::cards().map_err(|e| e.to_string())?.1.ok_or("no loopback")?;
+            *lo.index.insert(index)
+        }
+    };
+    if !lo.cleaned6 {
+        let present = kith_mesh::addresses6(index).map_err(|e| e.to_string())?;
+        lo.held6.extend(crate::services::stale(prefix, present, v6));
+        lo.cleaned6 = true;
+    }
+    if !lo.cleaned4 {
+        // (Without a range this node has no IPv4 Service addresses, and none of an earlier kithd's are its own.)
+        if let Some(range) = range {
+            let present = kith_mesh::addresses4(index).map_err(|e| e.to_string())?;
+            lo.held4.extend(crate::services::v4::stale(&range, present, v4));
+        }
+        lo.cleaned4 = true;
+    }
+    let six = kith_mesh::hold(index, &mut lo.held6, v6).map_err(|e| e.to_string());
+    let four = match range {
+        Some(_) => kith_mesh::hold4(index, &mut lo.held4, v4).map_err(|e| e.to_string()),
+        None => Ok(()),
+    };
+    six.and(four)
 }
 
 /// The root part, as the serving part sees it.
@@ -1564,6 +1759,58 @@ impl<H: Hands> Direct<'_, H> {
         }
     }
 
+    /// A `ServiceAddresses` request: each IPv6 address is a Service's in the cluster's range, and
+    /// each IPv4 one is in this node's range (`set_services`), and nothing else is set (T-1470).
+    fn services_request(&self, v6: &BTreeSet<Ipv6Addr>, v4: &BTreeSet<Ipv4Addr>) -> Result<Reply, String> {
+        let told = self.book.services_told().ok_or("this root part was told no Services")?;
+        if let Some(a) = v6.iter().find(|a| !kith_mesh::is_service_address(told.prefix, **a)) {
+            return Err(format!(
+                "{a}: not a Service's address of the cluster {}/{}",
+                told.prefix,
+                kith_mesh::MESH_BITS
+            ));
+        }
+        if let Some(a) = v4.iter().find(|a| !told.range.is_some_and(|range| range.contains(**a))) {
+            return Err(format!("{a}: not in this node's range of Service addresses"));
+        }
+        self.hands
+            .loopback(told.prefix, told.range, v6, v4)
+            .map(|()| Reply::Done)
+    }
+
+    /// A `ServiceTable` request: each entry's Service is in the cluster's range (IPv6) or this node's
+    /// (IPv4), and its backends here are of its family, not unspecified, not multicast, on a port.
+    /// Nothing is put for a table that is refused, so the one there stays (T-1089).
+    fn table_request(&self, v4: bool, entries: &[Entry]) -> Result<Reply, String> {
+        let told = self.book.services_told().ok_or("this root part was told no Services")?;
+        for entry in entries {
+            let (service, port) = entry.service;
+            let in_range = match service {
+                IpAddr::V6(a) => kith_mesh::is_service_address(told.prefix, a),
+                IpAddr::V4(a) => told.range.is_some_and(|range| range.contains(a)),
+            };
+            if !in_range || port == 0 {
+                return Err(format!(
+                    "{service}:{port}: not a Service's address and port of this node"
+                ));
+            }
+            if entry.elsewhere == Some(0) {
+                return Err(format!("{service}:{port}: a port of 0 for the other nodes"));
+            }
+            if entry.all < entry.here.len() as u32 {
+                return Err(format!("{service}:{port}: more backends here than there are"));
+            }
+            for at in &entry.here {
+                let family = at.ip().is_ipv4() == service.is_ipv4();
+                let sane = !at.ip().is_unspecified() && !at.ip().is_multicast() && at.port() != 0;
+                if !family || !sane {
+                    return Err(format!("{at}: not a backend of {service}:{port}"));
+                }
+            }
+        }
+        self.hands.service_table(v4, entries).map(|()| Reply::Done)
+    }
+
     /// A request of the Images family: the store is exactly `<state>/runtime` (the state
     /// directory as the node was started with it, which is already canonical), and nothing
     /// the asker says names it; the path of an image is derived from its digest.
@@ -1599,7 +1846,7 @@ impl<H: Hands> Direct<'_, H> {
                     .map_err(|e| e.to_string())
             }
             Request::Packages { reference } => {
-                let image = store.here(&reference).ok_or_else(|| {
+                let image = store.here(&reference).map_err(|e| e.to_string())?.ok_or_else(|| {
                     format!("{reference} is not on this node (nothing is pulled for a scan: pull it first)")
                 })?;
                 // (The rootfs is the store's own path, derived from the image's digest.)
@@ -1673,6 +1920,8 @@ impl<H: Hands> Direct<'_, H> {
             Request::Restore { .. } => Kind::Restore,
             Request::VolumeGone { .. } => Kind::VolumeGone,
             Request::Run { .. } => Kind::Run,
+            Request::ServiceAddresses { .. } => Kind::Services,
+            Request::ServiceTable { .. } => Kind::Table,
         });
         // (Where run is off that is what is said, not the shape of what was asked.)
         if matches!(request, Request::Run { .. })
@@ -1739,6 +1988,8 @@ impl<H: Hands> Direct<'_, H> {
                     .map(Reply::Pod)
             }
             Request::Sockets { pod, v6, count } => self.hands.sockets(&pod, v6, usize::from(count)).map(Reply::Sockets),
+            Request::ServiceAddresses { v6, v4 } => self.services_request(&v6, &v4),
+            Request::ServiceTable { v4, entries } => self.table_request(v4, &entries),
         }
     }
 }
@@ -2091,6 +2342,10 @@ mod tests {
         /// How many of the mesh's calls are inside one at once, and the most there were.
         inside: AtomicUsize,
         most: AtomicUsize,
+        /// What the loopback was asked to hold, each time it was asked.
+        loopbacks: Mutex<Vec<(BTreeSet<Ipv6Addr>, BTreeSet<Ipv4Addr>)>>,
+        /// The tables put on the cgroup, each time: (IPv4 program, entries).
+        tables: Mutex<Vec<(bool, Vec<Entry>)>>,
         /// How long a mesh call takes (thirty milliseconds unless a test says otherwise).
         took: Option<std::time::Duration>,
     }
@@ -2227,6 +2482,24 @@ mod tests {
         fn mesh_up(&self, _: &str, _: &Path, port: u16, _: Ipv6Addr) -> Result<kith_mesh::Key, String> {
             self.ports.lock().unwrap().push(port);
             self.slow("mesh_up").map(|()| [7; 32])
+        }
+
+        fn loopback(
+            &self,
+            _: Ipv6Addr,
+            _: Option<kith_mesh::pod::Range>,
+            v6: &BTreeSet<Ipv6Addr>,
+            v4: &BTreeSet<Ipv4Addr>,
+        ) -> Result<(), String> {
+            self.said("loopback");
+            self.loopbacks.lock().unwrap().push((v6.clone(), v4.clone()));
+            Ok(())
+        }
+
+        fn service_table(&self, v4: bool, entries: &[Entry]) -> Result<(), String> {
+            self.said("service_table");
+            self.tables.lock().unwrap().push((v4, entries.to_vec()));
+            Ok(())
         }
 
         fn mesh(&self, _: &[kith_mesh::Peer], _: &BTreeSet<Ipv6Addr>) -> Result<(), String> {
@@ -2369,6 +2642,7 @@ mod tests {
             "unconfined": true,
             "allow": ["mount"],
             "nested": true,
+            "delegated_cgroup": true,
             "as_image": true,
             "writable": true,
             "netns": "/run/netns/p",
@@ -2397,12 +2671,14 @@ mod tests {
 
     #[test]
     fn a_unit_from_before_a_field_still_reads() {
-        // Only `namespace` has been added with a default: a unit with every older field and no
-        // namespace reads, as one with none named.
+        // `namespace` and `delegated_cgroup` have defaults: a unit with every older field and neither
+        // reads, as one with none named and none delegated (what an older kithd wrote).
         let mut old = full_unit_json();
         old.as_object_mut().unwrap().remove("namespace");
+        old.as_object_mut().unwrap().remove("delegated_cgroup");
         let unit: Unit = serde_json::from_value(old).unwrap();
         assert_eq!(unit.namespace, "");
+        assert!(!unit.delegated_cgroup);
         assert_eq!(unit.command, ["/bin/app"]);
         assert_eq!(unit.project, Some(7));
     }
@@ -2914,6 +3190,23 @@ mod tests {
         };
         let why = refused(&unit, &ground(&state, "no-unconfined")).expect("nested was made");
         assert!(why.contains("no system call filter"), "{why}");
+        assert_eq!(refused(&unit, &ground(&state, "")), None);
+        assert_eq!(refused(&unit, &ground(&state, "no-root-containers")), None);
+    }
+
+    /// The root part asks `unconfined` again of a unit with a delegated cgroup, as of a nested one.
+    #[test]
+    fn check_create_cgroup_delegation() {
+        let (_, state) = book("delegated");
+        let unit = Unit {
+            no_node_root: true,
+            delegated_cgroup: true,
+            netns: Some(NETNS.into()),
+            ..plain()
+        };
+        let why = refused(&unit, &ground(&state, "no-unconfined")).expect("delegation was made");
+        assert!(why.contains("no system call filter"), "{why}");
+        assert!(why.contains("a writable cgroup subtree"), "{why}");
         assert_eq!(refused(&unit, &ground(&state, "")), None);
         assert_eq!(refused(&unit, &ground(&state, "no-root-containers")), None);
     }
@@ -3694,6 +3987,163 @@ mod tests {
         assert_eq!(*root.hands.ports.lock().unwrap(), [51820, 51999]);
     }
 
+    /// Down, only the port may be told again (T-1076): another interface, key or name is what the
+    /// node is not, so it is refused and nothing of the mesh told is changed (T-1569).
+    #[test]
+    fn while_down_only_the_port_of_the_mesh_is_told_again() {
+        let (book, _) = meshed("a cluster");
+        let key = || PathBuf::from("/nowhere/mesh.key");
+        assert!(
+            book.set_mesh("wg9".into(), 51820, key(), "a".into()).is_err(),
+            "another interface"
+        );
+        assert!(
+            book.set_mesh(WG.into(), 51820, PathBuf::from("/elsewhere/mesh.key"), "a".into())
+                .is_err(),
+            "another key"
+        );
+        assert!(
+            book.set_mesh(WG.into(), 51820, key(), "b".into()).is_err(),
+            "another name"
+        );
+        {
+            let told = book.mesh.lock().unwrap();
+            let told = told.as_ref().unwrap();
+            assert_eq!(
+                (told.interface.as_str(), told.port, told.name.as_str()),
+                (WG, 51820, "a")
+            );
+        }
+        book.set_mesh(WG.into(), 51999, key(), "a".into()).unwrap();
+        assert_eq!(book.mesh.lock().unwrap().as_ref().unwrap().port, 51999);
+    }
+
+    /// The loopback holds only the cluster's Service addresses (IPv6, in its range) and this node's
+    /// (IPv4, in its range): anything else is refused, and nothing is asked of the machine for it
+    /// (T-1470). A Service's own is held as asked, and an oversized set is refused.
+    #[test]
+    fn a_loopback_address_that_is_no_service_of_this_node_is_refused_and_nothing_is_held() {
+        let book = Book::new();
+        assert!(
+            ask_loopback(&book, &[], &[]).is_err(),
+            "nothing is held before the Services are told"
+        );
+        let prefix = kith_mesh::prefix(b"a cluster");
+        let range: kith_mesh::pod::Range = "100.87.0.0/16".parse().unwrap();
+        book.set_services(prefix, Some(range)).unwrap();
+        assert!(
+            book.set_services(prefix, None).is_err(),
+            "another range than the one told is refused"
+        );
+        let root = Direct::with(Fake::default(), &book);
+        let service = kith_mesh::service_address(prefix, "default", "web");
+        let inside: Ipv4Addr = "100.87.0.5".parse().unwrap();
+        let refused = [
+            ask_through(&root, &[kith_mesh::node_address(prefix, "a")], &[]),
+            ask_through(&root, &[], &["100.88.0.5".parse().unwrap()]),
+            ask_through(
+                &root,
+                &[kith_mesh::service_address(
+                    kith_mesh::prefix(b"another cluster"),
+                    "default",
+                    "web",
+                )],
+                &[],
+            ),
+            ask_through(&root, &[], &["127.0.0.1".parse().unwrap()]),
+        ];
+        assert!(refused.iter().all(Result::is_err), "{refused:?}");
+        assert!(
+            root.hands.loopbacks.lock().unwrap().is_empty(),
+            "nothing is held of a refusal"
+        );
+        let big: BTreeSet<Ipv6Addr> = (0..=MOST_SERVICE_ADDRESSES as u32)
+            .map(|n| kith_mesh::service_address(prefix, "default", &format!("s{n}")))
+            .collect();
+        assert!(
+            root.request(Request::ServiceAddresses {
+                v6: big,
+                v4: BTreeSet::new(),
+            })
+            .is_err()
+        );
+        ask_through(&root, &[service], &[inside]).unwrap();
+        assert_eq!(
+            root.hands.loopbacks.lock().unwrap().len(),
+            1,
+            "a Service's own is held, asked once"
+        );
+    }
+
+    fn ask_through<H: Hands>(root: &Direct<H>, v6: &[Ipv6Addr], v4: &[Ipv4Addr]) -> Result<Reply, String> {
+        root.request(Request::ServiceAddresses {
+            v6: v6.iter().copied().collect(),
+            v4: v4.iter().copied().collect(),
+        })
+    }
+
+    fn ask_loopback(book: &Book, v6: &[Ipv6Addr], v4: &[Ipv4Addr]) -> Result<Reply, String> {
+        ask_through(&Direct::with(Fake::default(), book), v6, v4)
+    }
+
+    /// The kernel's Service program is made here from the entries, which are checked first: a Service
+    /// outside its range, a port of 0, more backends than there are, a backend of another family or
+    /// one that is no address, and too many entries or backends are refused, and the table there
+    /// stays. An empty table takes the program away (T-1089).
+    #[test]
+    fn a_service_table_outside_the_range_or_too_big_is_refused_and_the_table_kept() {
+        let book = Book::new();
+        let prefix = kith_mesh::prefix(b"a cluster");
+        let range: kith_mesh::pod::Range = "100.87.0.0/16".parse().unwrap();
+        let root = Direct::with(Fake::default(), &book);
+        let entry = |service: IpAddr, port: u16, here: &[&str], all: u32| Entry {
+            service: (service, port),
+            here: here.iter().map(|at| at.parse().unwrap()).collect(),
+            all,
+            elsewhere: None,
+        };
+        let web = IpAddr::V6(kith_mesh::service_address(prefix, "default", "web"));
+        let backend = format!("[{}]:8080", kith_mesh::node_address(prefix, "b"));
+        let good = vec![entry(web, 80, &[backend.as_str()], 1)];
+        let ask = |v4: bool, entries: Vec<Entry>| root.request(Request::ServiceTable { v4, entries });
+        assert!(
+            ask(false, good.clone()).is_err(),
+            "nothing is put before the Services are told"
+        );
+        book.set_services(prefix, Some(range)).unwrap();
+        let many = |n: usize| -> Vec<Entry> { (0..n).map(|_| entry(web, 80, &[], 0)).collect() };
+        let refused = [
+            vec![entry(
+                IpAddr::V6(kith_mesh::node_address(prefix, "a")),
+                80,
+                &[backend.as_str()],
+                1,
+            )],
+            vec![entry("100.88.0.5".parse().unwrap(), 80, &["100.87.0.9:8080"], 1)],
+            vec![entry(web, 0, &[backend.as_str()], 1)],
+            vec![entry(web, 80, &[backend.as_str(), "[fd00::9]:8081"], 1)],
+            vec![entry(web, 80, &["100.87.0.9:8080"], 1)],
+            vec![entry(web, 80, &["[::]:8080"], 1)],
+            vec![entry(web, 80, &["[ff02::1]:8080"], 1)],
+            many(MOST_SERVICE_ENTRIES + 1),
+        ];
+        for table in refused {
+            assert!(ask(false, table.clone()).is_err(), "{table:?}");
+        }
+        let wide = vec![entry(web, 80, &vec!["[fd00::9]:8080"; MOST_SERVICE_HERE + 1], 300)];
+        assert!(ask(false, wide).is_err(), "more backends here than the most");
+        assert!(root.hands.tables.lock().unwrap().is_empty(), "nothing put of a refusal");
+        ask(false, good.clone()).unwrap();
+        assert_eq!(*root.hands.tables.lock().unwrap(), [(false, good.clone())]);
+        assert_eq!(root.hands.tables.lock().unwrap().len(), 1, "the table there stays");
+        ask(true, Vec::new()).unwrap();
+        assert_eq!(
+            root.hands.tables.lock().unwrap().last(),
+            Some(&(true, Vec::new())),
+            "emptied"
+        );
+    }
+
     #[test]
     fn a_node_is_up_as_the_name_it_was_told_and_never_as_another() {
         let (book, prefix) = meshed("a cluster");
@@ -4089,6 +4539,18 @@ mod tests {
         assert!(check(&ask("a\nb")).is_err());
         assert!(root.request(ask("../../etc/passwd")).is_err());
         assert_eq!(book.crossed(Kind::Packages), 3);
+        // A note of a format this kithd does not read is said so; it is not taken for an image that
+        // is not here (that would send the caller to pull, and say nothing of why).
+        let mut newer = note.clone();
+        newer["format"] = 2.into();
+        std::fs::write(
+            store.root().join("refs/docker.io%2flibrary%2fbusybox:latest"),
+            newer.to_string(),
+        )
+        .unwrap();
+        let why = root.request(ask("busybox:latest")).unwrap_err();
+        assert!(why.contains("is in format 2"), "{why}");
+        assert!(!why.contains("is not on this node"), "{why}");
         let _ = state;
     }
 

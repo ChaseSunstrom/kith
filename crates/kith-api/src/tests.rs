@@ -810,6 +810,31 @@ fn expose_host_is_a_domain_name() {
 /// none, and a dotted one would name another replica: `db-0.db-replicas` is replica 0 of `db` under
 /// `db-replicas`). Refused when submitted, not parsed: see `replay_takes_a_dotted_service...`.
 /// Other kinds keep their dots.
+/// A kept object is as deep as it is sent; a resource is refused past `MAX_DEPTH` levels, the
+/// deepest the Raft log can read back once it wraps the resource, and the limit is the same at
+/// every submission (the API, the Kubernetes API, Releases).
+#[test]
+fn a_resource_nested_past_the_limit_is_not_submitted() {
+    let kept = |levels: usize| {
+        let mut object = json!(0);
+        for _ in 0..levels {
+            object = json!({ "x": object });
+        }
+        let object = json!({ "kind": "ServiceAccount", "deep": object });
+        serde_json::from_value::<Resource>(json!({
+            "apiVersion": "kith.dev/v1", "kind": "KubeObject",
+            "metadata": { "name": "sa", "namespace": "default" }, "spec": { "object": object },
+        }))
+        .unwrap()
+    };
+    // The resource, spec and object add three edges before the value at "deep".
+    // Compute the boundary independently of the nesting check under test.
+    let limit = MAX_DEPTH - 3;
+    kept(limit).submitted().unwrap();
+    let why = kept(limit + 1).submitted().unwrap_err();
+    assert!(why.contains("nests past"), "{why}");
+}
+
 #[test]
 fn a_new_service_or_namespace_name_is_one_dns_label() {
     let read = |kind: &str, meta: &str, spec: &str| -> Result<Resource, String> {
@@ -892,6 +917,84 @@ fn replay_takes_a_dotted_service_an_older_binary_logged() {
     store.apply_all(vec![old, dotted_ns]).unwrap();
     assert!(store.get("Service/default/db-0.db-replicas").is_some());
     assert!(store.get("Service/db.prod/db-0").is_some());
+}
+
+/// A DNS zone under the cluster's own names, and a Backup that runs more often than an hour, are
+/// refused when submitted (`submitted_by_node`), not in `validated`: replay takes one an older
+/// binary logged, as the zone's records are refused where they are served (dns.rs).
+#[test]
+fn a_zone_under_the_clusters_names_and_a_fast_backup_are_refused_when_submitted() {
+    let read = |kind: &str, spec: &str| {
+        let text = format!("apiVersion: kith.dev/v1\nkind: {kind}\nmetadata: {{ name: n }}\nspec: {spec}\n");
+        let docs = Resource::from_source(&text).and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>());
+        docs.map_err(|e| e.msg)
+    };
+    let submit = |kind: &str, spec: &str| -> Result<(), String> {
+        read(kind, spec)?
+            .iter()
+            .try_for_each(|resource| resource.submitted_by_node())
+    };
+    submit("DNSZone", "{ domain: home.example }").unwrap();
+    for domain in ["cluster.local", "svc.cluster.local", "Cluster.Local"] {
+        let said = submit("DNSZone", &format!("{{ domain: {domain} }}")).unwrap_err();
+        assert!(said.contains("cluster.local"), "{domain}: {said}");
+    }
+    // (`local` itself is a LAN's default domain, not the cluster's.)
+    submit("DNSZone", "{ domain: local }").unwrap();
+    submit("Backup", "{ volume: data, every: 1h }").unwrap();
+    submit("Backup", "{ volume: data, every: 24h }").unwrap();
+    // A schedule that fires more often than hourly is refused as a short `every` is: its extra
+    // copies would never be made.
+    for schedule in ["*/15 * * * *", "0,30 * * * *", "* * * * *"] {
+        let said = submit("Backup", &format!("{{ volume: data, schedule: '{schedule}' }}")).unwrap_err();
+        assert!(
+            said.contains("schedule:") && said.contains("hour"),
+            "{schedule}: {said}"
+        );
+    }
+    submit("Backup", "{ volume: data, schedule: '0 * * * *' }").unwrap();
+    submit("Backup", "{ volume: data, schedule: '0 3 * * *' }").unwrap();
+    for every in ["1s", "59m"] {
+        let said = submit("Backup", &format!("{{ volume: data, every: {every} }}")).unwrap_err();
+        assert!(said.contains("every:") && said.contains("hour"), "{every}: {said}");
+    }
+    // Replay takes what an older binary logged: the zone and the fast backup are stored as they were.
+    let logged = |kind: &str, spec: &str| read(kind, spec).unwrap().remove(0);
+    let mut store = Store::default();
+    store
+        .apply_all(vec![
+            logged("DNSZone", "{ domain: cluster.local }"),
+            logged("Backup", "{ volume: data, every: 1s }"),
+        ])
+        .unwrap();
+    assert!(store.list(Some("DNSZone")).count() == 1 && store.list(Some("Backup")).count() == 1);
+}
+
+/// Ingress from an IPv4 cidr is allowed (a LAN client of a published port comes from IPv4); a
+/// cidr that cannot be read is still refused when submitted.
+#[test]
+fn a_network_policy_takes_an_ipv4_ingress_cidr_and_refuses_one_it_cannot_read() {
+    let policy = |ingress: &str| Resource {
+        api_version: API_VERSION.into(),
+        kind: "NetworkPolicy".into(),
+        metadata: serde_json::from_value(json!({ "name": "p" })).unwrap(),
+        spec: serde_json::from_str(&format!("{{ \"ingress\": [{ingress}] }}")).unwrap(),
+        status: None,
+    };
+    for ok in [
+        r#"{ "action": "deny", "peers": [{ "cidr": "203.0.113.0/24" }] }"#,
+        r#"{ "action": "allow", "peers": [{ "cidr": "10.0.0.0/8" }], "ports": [8080] }"#,
+        r#"{ "action": "allow", "peers": [{ "cidr": "fd00::/8" }] }"#,
+    ] {
+        policy(ok).submitted_by_node().unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for bad in [
+        r#"{ "action": "deny", "peers": [{ "cidr": "nonsense" }] }"#,
+        r#"{ "action": "allow", "peers": [{ "cidr": "::ffff:10.0.0.0/104" }] }"#,
+        r#"{ "action": "allow", "peers": [{ "cidr": "10.0.0.0/33" }] }"#,
+    ] {
+        assert!(policy(bad).submitted_by_node().is_err(), "{bad}");
+    }
 }
 
 /// Replay takes a NetworkPolicy an older binary logged with a cidr that cannot be read: refused
@@ -1387,6 +1490,12 @@ fn custom_kind_definitions_are_checked() {
     // `Audit` is the role resource that reads the audit log: no definition takes it, in any case.
     assert!(wrong("kind: GameServer", "kind: Audit").contains("reserved"));
     assert!(wrong("kind: GameServer", "kind: AUDIT").contains("reserved"));
+    // `Unconfined` is the right to run a container with no seccomp filter: a submission may not
+    // name a kind so, in any case. (Not `check`: replay runs that again, and takes what was logged.)
+    let submitted = |kind: &str| one(&GAME.replace("kind: GameServer", &format!("kind: {kind}"))).submitted();
+    assert!(submitted("Unconfined").unwrap_err().contains("reserved"));
+    assert!(submitted("UNCONFINED").unwrap_err().contains("reserved"));
+    assert!(submitted("GameServer").is_ok());
     assert!(wrong("games.example.com", "kith.dev").contains("not kith.dev"));
     assert!(wrong("games.example.com", "games").contains("domain name"));
     assert!(wrong("version: v1", "version: one").contains("like v1 or v1beta1"));
@@ -1739,9 +1848,17 @@ fn cluster_fields_nothing_reads_are_named() {
         ))
     };
     let all = "{ domain: example.org, voters: [a], updatePolicy: { windows: [Sat 02:00-05:00] }, \
-               mesh: { port: 51820 }, values: { a: 1 }, images: [], ntp: 10.0.0.7 }";
-    let named = ["domain", "voters", "updatePolicy", "mesh", "values"];
+               mesh: { port: 51820, enabled: true, cidr: 'fd00::/64', ipv4: true }, values: { a: 1 }, images: [], ntp: 10.0.0.7 }";
+    let named = ["domain", "voters", "updatePolicy", "mesh.cidr", "mesh.ipv4", "values"];
     assert_eq!(cluster(all).not_acted_on(), named);
+    // The mesh fields kithd reads are not named; the ones nothing reads (`cidr`, `ipv4`) are.
+    assert!(
+        cluster("{ mesh: { enabled: true, port: 51820 } }")
+            .not_acted_on()
+            .is_empty()
+    );
+    assert_eq!(cluster("{ mesh: { cidr: 'fd00::/64' } }").not_acted_on(), ["mesh.cidr"]);
+    assert_eq!(cluster("{ mesh: { ipv4: false } }").not_acted_on(), ["mesh.ipv4"]);
     assert_eq!(cluster("{ voters: [a] }").not_acted_on(), ["voters"]);
     for none in ["{}", "{ images: [] }", "{ voters: [] }"] {
         assert!(cluster(none).not_acted_on().is_empty(), "{none}");
@@ -1804,6 +1921,14 @@ fn lan_domains_and_the_hosts_the_cluster_issuer_signs_for() {
     let read = cluster("[home.arpa, Lan]").unwrap();
     assert_eq!(read.spec["lanDomains"], serde_json::json!(["home.arpa", "Lan"]));
     assert!(read.not_acted_on().is_empty());
+    // A single label outside LAN_DOMAINS, and a public suffix, would let the LAN CA sign for a
+    // public domain: refused. The LAN_DOMAINS, and a domain of one's own, are not.
+    // (Submitted: `check` takes them as replay does, so an older binary's Cluster still applies.)
+    for public in ["[com]", "[Com]", "[co.uk]", "[com.au]", "[home.arpa, com]"] {
+        let e = cluster(public).unwrap().submitted().expect_err(public);
+        assert!(e.contains("spec.lanDomains") && e.contains("public"), "{public}: {e}");
+    }
+    cluster("[Lan, internal, corp.example, example.co.uk, local, home.arpa]").unwrap();
     for wrong in [
         "[cluster.local]",
         "[kith]",
@@ -2485,7 +2610,7 @@ fn storage_limit_is_bytes_a_container_may_write() {
 }
 
 /// An Exit names its node, its Secret and the namespaces that may use it; a pod leaves by
-/// one only as a Workload's pod of containers, and only a pod publishes a port, from 1024.
+/// one only as a Workload's pod of containers, and only a pod publishes a port.
 /// A build that knows no `exit` refuses a template that names one (unknown fields are
 /// errors), so no older node runs such a pod with the node's own way out.
 #[test]
@@ -2536,6 +2661,13 @@ fn an_exit_and_a_published_port_are_checked() {
     let both = "{ port: 6881, publish: true }, { port: 6881, protocol: udp, publish: true }";
     read("Workload", &template("pod: true,", both)).unwrap();
     read("NodeWorkload", &template("pod: true,", "{ port: 8080, publish: true }")).unwrap();
+    // (Ports below 1024 are asked for at apply too: whether this node publishes one is its own policy's, at start.)
+    read("Workload", &template("pod: true,", "{ port: 80, publish: true }")).unwrap();
+    read(
+        "Workload",
+        &template("pod: true,", "{ port: 53, protocol: udp, publish: true }"),
+    )
+    .unwrap();
     for (kind, bad, why) in [
         ("Workload", template("exit: vpn,", ""), "exit: only a `pod`"),
         ("Workload", template("pod: true, exit: Vpn,", ""), "exit: invalid name"),
@@ -2561,8 +2693,8 @@ fn an_exit_and_a_published_port_are_checked() {
         ),
         (
             "Workload",
-            template("pod: true,", "{ port: 80, publish: true }"),
-            "only ports from 1024",
+            template("pod: true,", "{ port: 0, publish: true }"),
+            "publish: port 0 is no port",
         ),
         (
             "Workload",
@@ -3002,6 +3134,90 @@ fn device_path_and_extra_nodes_are_plain_names_under_dev() {
     }
 }
 
+/// A PCI device (`class: pci`) is its sysfs directory and no device node: the address of a
+/// device a VM may take, as the kernel writes it. Any other path or node of a PCI device, and a PCI
+/// path on another class, is refused.
+#[test]
+fn a_pci_device_is_its_sysfs_address_and_no_device_node() {
+    let read = |class: &str, fields: &str| {
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Device\nmetadata: {{ name: card }}\nspec: {{ node: n1, class: {class}, {fields} }}\n"
+        );
+        Resource::from_source(&text).and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>())
+    };
+    // Submitted: the shape is what `submitted` says. (Replay takes a stored one as it was, so
+    // `check` does not refuse a path that is not under /dev for a pci device.)
+    let submitted = |docs: Vec<Resource>| docs[0].submitted();
+    let good = read("pci", "path: /sys/bus/pci/devices/0000:01:00.0").unwrap();
+    assert_eq!(good[0].spec["class"], "pci");
+    submitted(good).unwrap();
+    submitted(read("pci", "path: /sys/bus/pci/devices/10000:e0:00.0").unwrap()).unwrap();
+    for fields in [
+        "path: /dev/null",
+        "path: /sys/bus/pci/devices/0000:01:00",
+        "path: /sys/bus/pci/devices/0000:01:00.0/driver",
+        "path: /sys/bus/pci/devices/0000:0g:00.0",
+        "path: /sys/bus/pci/devices/0000:01:00.0/../0000:02:00.0",
+        "path: /sys/bus/pci/devices/0000:01:00.0, nodes: [/dev/null]",
+        "nodes: []",
+    ] {
+        let said = submitted(read("pci", fields).unwrap()).expect_err(fields);
+        assert!(said.contains("path") || said.contains("nodes"), "{fields}: {said}");
+    }
+    // A PCI path on another class is refused by `check`, as any path that is not under /dev.
+    for fields in [
+        "path: /sys/bus/pci/devices/0000:01:00.0",
+        "path: /dev/dri/card0, nodes: [/sys/bus/pci/devices/0000:01:00.0]",
+    ] {
+        let error = read("gpu", fields).expect_err(fields);
+        assert!(
+            error.msg.contains("path") || error.msg.contains("nodes"),
+            "{fields}: {}",
+            error.msg
+        );
+    }
+}
+
+/// Replay takes what an older binary logged that a submission now refuses: a KindDefinition named
+/// `Unconfined`, a Cluster whose `lanDomains` names a public domain, a pci Device whose path is no
+/// sysfs address. Each is applied, with what came in its batch, and nothing is undone.
+#[test]
+fn replay_takes_a_reserved_or_public_name_an_older_binary_logged() {
+    let kind = one(&GAME.replace("kind: GameServer", "kind: Unconfined"));
+    let cluster = one(
+        "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: { name: home }\nspec: { ntp: 10.0.0.7, lanDomains: [com] }\n",
+    );
+    let device = one(
+        "apiVersion: kith.dev/v1\nkind: Device\nmetadata: { name: n1-pci }\nspec: { node: n1, class: pci, path: /dev/null }\n",
+    );
+    let other = one("apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: x }\nspec: { data: { k: v } }\n");
+    for logged in [&kind, &cluster, &device] {
+        assert!(logged.submitted().is_err(), "{}: a new one is refused", logged.kind);
+    }
+    let mut store = Store::default();
+    store
+        .apply_all(vec![kind, cluster, device, other])
+        .expect("replay takes all four");
+    assert!(store.get("KindDefinition/gameserver").is_some());
+    assert_eq!(store.get("Cluster/home").unwrap().spec["ntp"], "10.0.0.7");
+    assert!(store.get("Device/n1-pci").is_some());
+    assert!(store.get("ConfigMap/default/x").is_some(), "the batch is not undone");
+}
+
+/// The LAN domains a stored Cluster names are read as the CA reads them: a public one is not
+/// among them, and a list of nothing else is the defaults.
+#[test]
+fn a_stored_public_lan_domain_is_not_read() {
+    use crate::kinds::{LAN_DOMAINS, lan_domains};
+    assert_eq!(lan_domains(&["com".into()]), LAN_DOMAINS.map(String::from));
+    assert_eq!(lan_domains(&["co.uk".into()]), LAN_DOMAINS.map(String::from));
+    assert_eq!(lan_domains(&["com".into(), "Corp.example".into()]), ["corp.example"]);
+    assert_eq!(
+        lan_domains(&["Lan".into(), "example.co.uk".into()]),
+        ["lan", "example.co.uk"]
+    );
+}
+
 #[test]
 fn namespace_blob_quota_is_an_optional_positive_whole_byte_quantity() {
     let ns = |amount: &str| {
@@ -3097,4 +3313,53 @@ fn previous_root_socket_is_the_runtime_directory_one_for_root_only() {
     assert_eq!(super::previous_choice(true, Some("/x.sock".into()), xdg.clone()), None);
     assert_eq!(super::previous_choice(false, None, xdg), None);
     assert_eq!(super::previous_choice(true, None, None), None);
+}
+
+/// `cgroupDelegation` is a container's own opening: parsed, written back as it was, and off
+/// (None, never written) when not said.
+#[test]
+fn cgroup_delegation_round_trips() {
+    let container = |extra: serde_json::Value| -> Result<kinds::Container, serde_json::Error> {
+        let mut c = json!({ "name": "a", "image": "x" });
+        c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(c)
+    };
+    let on = container(json!({ "cgroupDelegation": true })).unwrap();
+    assert_eq!(on.cgroup_delegation, Some(true));
+    assert_eq!(serde_json::to_value(&on).unwrap()["cgroupDelegation"], json!(true));
+    let off = container(json!({})).unwrap();
+    assert_eq!(off.cgroup_delegation, None);
+    assert!(serde_json::to_value(&off).unwrap().get("cgroupDelegation").is_none());
+    // The schema the CLI checks a file against knows it.
+    assert!(
+        kind("Workload")
+            .unwrap()
+            .schema()
+            .to_string()
+            .contains("\"cgroupDelegation\""),
+        "v1.schema.json has no cgroupDelegation"
+    );
+}
+
+/// A DNSZone under the cluster's own zones is refused where it is submitted, and the check that
+/// replay runs still passes it: a zone an older binary logged stays readable (and kithd does not
+/// serve it, `zones_serving`).
+#[test]
+fn dns_zone_under_a_reserved_zone_is_refused_at_submission_not_at_check() {
+    let zone = |domain: &str| {
+        one(&format!(
+            "apiVersion: kith.dev/v1\nkind: DNSZone\nmetadata: {{ name: z }}\nspec: {{ domain: '{domain}' }}\n"
+        ))
+    };
+    for domain in ["cluster.local", "svc.cluster.local", "Cluster.Local"] {
+        let made = zone(domain);
+        assert!(made.submitted().is_err(), "{domain} is submitted");
+        let spec: kinds::DnsZoneSpec = serde_json::from_value(made.spec.clone()).unwrap();
+        assert!(kinds::Spec::check(&spec).is_ok(), "{domain} replays");
+    }
+    assert!(zone("home.example").submitted().is_ok());
+    assert!(
+        zone("notcluster.local").submitted().is_ok(),
+        "a name that only ends in it is not under it"
+    );
 }

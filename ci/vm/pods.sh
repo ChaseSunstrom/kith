@@ -1,6 +1,5 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2034,SC2154 # (names the driver and its parts share)
-# shellcheck disable=SC2086 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test pods: it runs inside the driver's shell, with its
 # variables and functions. Run only the decoder with sh ci/vm/pods.sh --self-test-mknod.
             holds_mknod() {
@@ -46,6 +45,7 @@ EOF
                     sleep 1
                 done
                 echo "vm.sh: three pods of $1 ready: $line" >&2
+                # shellcheck disable=SC2086 # ($line is a list of addresses, a word each: split on purpose)
                 [ "$(printf '%s\n' $line | grep : | sort -u | grep -c :)" = 3 ] || fail "the three pods of $1 do not have an address each on the mesh: $line"
             }
             # NAME and whom to ask (HOST PORT ...): a pod of a user who is not root asks

@@ -131,12 +131,23 @@ pub fn run(what: Import) -> Result<ExitCode, String> {
         }
     };
     let mut out = std::io::stdout();
+    let mut written = Ok(());
     for (i, resource) in resources.iter().enumerate() {
         let separator = if i == 0 { "" } else { "---\n" };
-        // A closed stdout (`| head`) ends the resources, not the report.
-        if write!(out, "{separator}{}", resource.to_yaml()).is_err() {
+        // A closed stdout (`| head`) ends the resources, not the report; any other failure to write
+        // them is the import's failure, said after the report.
+        if let Err(e) = write!(out, "{separator}{}", resource.to_yaml()) {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                written = Err(format!("writing the resources: {e}"));
+            }
             break;
         }
+    }
+    if let Err(e) = std::io::Write::flush(&mut out)
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+        && written.is_ok()
+    {
+        written = Err(format!("writing the resources: {e}"));
     }
     // A note is said, and is not a thing left out: it does not change the exit status.
     let (notes, report): (Vec<String>, Vec<String>) = report
@@ -203,6 +214,7 @@ pub fn run(what: Import) -> Result<ExitCode, String> {
         }
     }
     eprintln!("{} resources, {} things not translated", resources.len(), report.len());
+    written?;
     Ok(ExitCode::from(u8::from(!report.is_empty())))
 }
 

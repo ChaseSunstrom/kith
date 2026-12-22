@@ -531,7 +531,7 @@ async fn pod(shared: &Shared, key: &str, replica: u32, port: u16) -> Result<Idle
     let host = cfg!(debug_assertions) && std::env::var_os("KITHD_PORTFORWARD_HOST").is_some();
     let connecting = async {
         match host {
-            true => crate::pods::connect(Some((shared, &live)), port).await,
+            true => crate::pods::connect(None, port).await,
             false => crate::pods::connect_made(&shared.pods, &live, port).await,
         }
     };

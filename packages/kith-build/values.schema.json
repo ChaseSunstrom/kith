@@ -5,6 +5,7 @@
   "properties": {
     "node": { "type": "string" },
     "builder": { "type": "string", "minLength": 1 },
+    "pod": { "type": "boolean" },
     "script": { "type": "string" },
     "tag": { "type": "string", "minLength": 1 },
     "entrypoint": { "type": "array", "items": { "type": "string" } },

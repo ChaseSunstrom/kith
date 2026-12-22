@@ -281,6 +281,12 @@ function drawPulse() {
 
 /** key → revision at the last draw: a row whose revision moved is flashed once. */
 const drawnRevisions = new Map();
+// A long list is drawn in steps: this many rows at first, and as many more each time it is
+// scrolled to its end (a list of thousands is then not thousands of rows in the page).
+const ROWS_AT_ONCE = 200;
+let rowsShown = ROWS_AT_ONCE;
+let rowsTotal = 0;
+let rowsFor = '';
 
 function drawTable() {
   const kind = kindNamed(state.kind);
@@ -302,7 +308,13 @@ function drawTable() {
     h('th', { scope: 'col', class: 'num' }, 'Rev'),
   );
   const first = drawnRevisions.size === 0;
-  const body = rows.map((resource) => {
+  // (A new kind or filter starts from the first rows again.)
+  if (`${kind.kind}\n${wanted}` !== rowsFor) {
+    rowsFor = `${kind.kind}\n${wanted}`;
+    rowsShown = ROWS_AT_ONCE;
+  }
+  rowsTotal = rows.length;
+  const body = rows.slice(0, rowsShown).map((resource) => {
     const key = keyOf(resource);
     const moved = !first && drawnRevisions.get(key) !== resource.metadata.revision;
     const cell = (column) => {
@@ -320,6 +332,9 @@ function drawTable() {
   drawnRevisions.clear();
   for (const resource of state.resources) drawnRevisions.set(keyOf(resource), resource.metadata.revision);
   table.replaceChildren(h('thead', {}, head), h('tbody', {}, body));
+  if (rows.length > rowsShown) {
+    table.append(h('caption', { class: 'dim' }, `The first ${rowsShown} of ${rows.length}: scroll down for more.`));
+  }
   if (rows.length === 0) {
     const none = wanted ? `Nothing of this kind matches “${state.filter}”.` : `No ${kind.kind} yet${may('apply') ? ': New makes one.' : '.'}`;
     table.append(h('caption', { class: 'dim' }, none));
@@ -911,6 +926,17 @@ $('filter').addEventListener('input', (event) => {
   state.filter = event.target.value;
   drawTable();
 });
+// (More rows when the list's end is near: in its own box when the box scrolls, else on the page.)
+window.addEventListener('scroll', () => {
+  if (rowsShown >= rowsTotal) return;
+  const box = $('table').parentElement;
+  const near = box.scrollHeight > box.clientHeight
+    ? box.scrollTop + box.clientHeight >= box.scrollHeight - 240
+    : document.documentElement.scrollHeight - scrollY - innerHeight < 240;
+  if (!near) return;
+  rowsShown += ROWS_AT_ONCE;
+  drawTable();
+}, true);
 $('new').addEventListener('click', () => {
   location.hash = `#/${state.kind}/+`;
 });

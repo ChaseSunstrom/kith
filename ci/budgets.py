@@ -43,8 +43,8 @@ RUNS = 5  # each time is the median of this many runs
 # backups with tar and S3), which raised the size budget from 12 for the rest of that phase.
 # 13.02 MB with a phone's way in (T-0764: POST /v1/peers, its configuration and the QR
 # dialog; main was 12.997 MB), which raised it to 13.10; 13.13 MB with the people's levels held
-# on the --people node (T-0780: levels.rs), which raised it to 13.20. The way back under 13:
-# the web UI's text (about 107 KB of HTML, CSS and JS, embedded as it is) served compressed.
+# on the --people node (T-0780: levels.rs), which raised it to 13.20. The web UI's text (HTML, CSS
+# and JS) is served compressed now (T-1665); getting back under 13 belongs to T-0269.
 # Raised to 13.40 for one train of features (T-0810 socketpair Root +139 KB, T-0838/T-0842
 # kubectl port-forward/exec/attach/cp, T-0797 exits, T-0849 own writes): the end-of-run size
 # pass brings it back down.
