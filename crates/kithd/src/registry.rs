@@ -526,7 +526,21 @@ pub async fn pull_as(
         blob = read(reply, size).await.map_err(what)?;
     } else {
         let pulled = client.pull_blob(&reference, layer, std::io::Cursor::new(blob.as_mut_slice()));
-        patiently(&reference, pulled).await?;
+        // (A blob that does not match the digest its manifest names is a version that does not check
+        // out, as the outward pull finds it below; a registry that does not answer is not.)
+        match tokio::time::timeout(PATIENCE, pulled).await {
+            Ok(Ok(())) => {}
+            Ok(Err(oci_client::errors::OciDistributionError::DigestError(e))) => {
+                return Err(Pull::Unfit(format!("{reference}: {e}")));
+            }
+            Ok(Err(e)) => return Err(Pull::Failed(format!("{reference}: {e}"))),
+            Err(_) => {
+                return Err(Pull::Failed(format!(
+                    "{reference}: no answer in {} s",
+                    PATIENCE.as_secs()
+                )));
+            }
+        }
     }
     let digest = ring::digest::digest(&ring::digest::SHA256, &blob);
     let digest: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1044,6 +1058,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(outage, Pull::Failed(_)), "{outage:?}");
+    }
+
+    /// A blob that does not match its manifest's digest, pulled the way an install pulls it, is a
+    /// version that does not check out (passed over), not a registry that cannot be asked.
+    #[tokio::test]
+    async fn registry_a_blob_that_does_not_match_its_manifest_is_unfit() {
+        let wrong = json!({
+            "schemaVersion": 2,
+            "config": { "mediaType": CONFIG, "digest": digest(b"{}"), "size": 2 },
+            "layers": [{ "mediaType": LAYER, "digest": digest(b"other bytes"), "size": BLOB.len() }],
+            "annotations": { SIGNATURE: "sig" },
+        })
+        .to_string()
+        .into_bytes();
+        let tags = br#"{"name":"kith/pkg","tags":["1.0.0"]}"#.to_vec();
+        let (port, _) = fake(registry(wrong, tags)).await;
+        let e = pull_as(&url(port), "pkg", "1.0.0", false, None).await.unwrap_err();
+        assert!(matches!(e, Pull::Unfit(_)), "{e:?}");
     }
 
     #[tokio::test]
