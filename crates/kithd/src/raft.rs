@@ -942,6 +942,16 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 tokio::task_local! {
     /// Set while a node's own write is made (`Shared::submit_node`).
     static OWN: ();
+    /// Set while a write is for this node's log only (`Shared::submit_node_here`): not passed on.
+    static HERE: ();
+}
+
+/// What a write planned as the leader says when this node no longer leads (`submit_node_here`).
+pub(crate) const NO_LONGER_LEADS: &str = "this node no longer leads";
+
+/// Run `work` (a `submit_node_here`) as a write that is put in this node's log or not at all.
+async fn here<F: std::future::Future>(work: F) -> F::Output {
+    HERE.scope((), work).await
 }
 
 /// Run `work` (a `submit`, `write` or `write_at`) as this node's own write: signed by its key
@@ -950,8 +960,18 @@ pub async fn as_node<F: std::future::Future>(work: F) -> F::Output {
     OWN.scope((), work).await
 }
 
-fn unavailable(why: impl std::fmt::Display) -> Error {
-    Error::Io(format!("the store cannot take changes now: {why}"))
+/// What an unavailable store says first (see [`unavailable`]).
+const UNAVAILABLE: &str = "the store cannot take changes now";
+
+/// An answer that the store cannot take a change now (no majority, or no leader to ask): the change may be
+/// tried again.
+pub(crate) fn unavailable(why: impl std::fmt::Display) -> Error {
+    Error::Io(format!("{UNAVAILABLE}: {why}"))
+}
+
+/// Is `error` an [`unavailable`] answer.
+pub(crate) fn is_unavailable(error: &Error) -> bool {
+    matches!(error, Error::Io(why) if why.starts_with(UNAVAILABLE))
 }
 
 impl Shared {
@@ -988,16 +1008,50 @@ impl Shared {
         // What every writer is asked, a Release's, a Source's and a controller's too: these
         // are not rules of the API alone. (Asked of this node's store: of two writes at once
         // both can pass, and then each node's own rule decides, `pods::chosen`.)
-        if let Command::Apply { resources, .. } = &command {
-            let state = self.store.lock().expect("a handler panicked holding the store");
-            let asked = crate::blobs::put_first(&state.store, resources)
-                .and_then(|()| crate::api::admissible(&state.store, resources, crate::api::cluster_prefix(self)));
-            if let Err(why) = asked {
-                return (Err(Error::Invalid(why)), false);
+        // A Rollback is asked of the revision it goes back to: what applying that revision takes, as a
+        // plain rollback of a native kind did not ask before.
+        let asked = match &command {
+            Command::Apply { resources, .. } => {
+                let state = self.store.lock().expect("a handler panicked holding the store");
+                self.asked_of(&state.store, resources)
             }
+            Command::Rollback { key, to, .. } => {
+                let state = self.store.lock().expect("a handler panicked holding the store");
+                let was = state.store.history(key).ok().and_then(|history| {
+                    history
+                        .iter()
+                        .find(|was| was.resource.metadata.revision == Some(*to))
+                        .map(|was| was.resource.clone())
+                });
+                // (A rollback goes back to what applying that revision takes, which `api` asks of people:
+                // the claims and hijacks are asked here of the revision, as they are of an Apply by hand.)
+                was.map_or(Ok(()), |was| {
+                    let resources = std::slice::from_ref(&was);
+                    self.asked_of(&state.store, resources)
+                        .and_then(|()| crate::releases::claims(&state.store, resources))
+                        .and_then(|()| crate::kube::hijacks(&state.store, resources))
+                })
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = asked {
+            return (Err(Error::Invalid(why)), false);
         }
         let (done, logged) = self.write_as(command, who).await;
         (done.map(|(done, _)| done), logged)
+    }
+
+    /// What a write that puts `resources` in place is asked of the store, before it is put in the log
+    /// (`submit_as_logged`), for every Apply: kithd's own writes too, so nothing here may refuse what
+    /// the fetcher writes (`releases::claims` refuses a repository's Package by design: people's
+    /// applies are asked that in `api::applied`).
+    pub(crate) fn asked_of(
+        &self,
+        store: &kith_api::store::Store,
+        resources: &[kith_api::Resource],
+    ) -> Result<(), String> {
+        crate::blobs::put_first(store, resources)
+            .and_then(|()| crate::api::admissible(store, resources, crate::api::cluster_prefix(self)))
     }
 
     /// Stamp only the copy going to local Raft, after waiting our turn. A forwarded
@@ -1025,6 +1079,24 @@ impl Shared {
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("no majority in time".into()),
         }
+    }
+
+    /// [`Shared::submit_node`] for what this node planned as the leader: put in the log here and
+    /// nowhere else. `Ok(false)`: this node leads no more, and nothing was written (a new leader
+    /// must not take a plan made from this node's view of the store).
+    pub async fn submit_node_here(&self, command: Command) -> Result<bool, Error> {
+        self.submit_node_here_logged(command).await.0
+    }
+
+    /// [`Shared::submit_node_here`], and whether the change reached the log (`write_as`).
+    pub async fn submit_node_here_logged(&self, command: Command) -> (Result<bool, Error>, bool) {
+        let (done, logged) = as_node(here(self.submit_as_logged(command, None))).await;
+        let done = match done {
+            Ok(_) => Ok(true),
+            Err(Error::Io(why)) if why == NO_LONGER_LEADS => Ok(false),
+            Err(e) => Err(e),
+        };
+        (done, logged)
     }
 
     /// [`Shared::submit`] for the blob store's own Blobs: the bytes were just put.
@@ -1172,7 +1244,13 @@ impl Shared {
                     *logged = true;
                     return written.data.map(|done| (done, written.log_id.index));
                 }
-                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => to.leader_id.zip(to.leader_node),
+                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => {
+                    // (Planned from this node's view as the leader: not sent on, nor waited for.)
+                    if HERE.try_with(|_| ()).is_ok() {
+                        return Err(Error::Io(NO_LONGER_LEADS.into()));
+                    }
+                    to.leader_id.zip(to.leader_node)
+                }
                 Ok(Err(e)) => return Err(unavailable(e)),
                 Err(_) => return Err(no_majority(refused)),
             };
@@ -3188,6 +3266,104 @@ mod tests {
         .await;
         assert_eq!(other.write_here(apply(map("not-kept"))).await, Ok(false));
         assert!(!holds(&other, "ConfigMap/default/not-kept"));
+    }
+
+    #[tokio::test]
+    async fn submit_node_here_is_put_by_the_leader_and_left_at_once_by_one_that_leads_no_more() {
+        let (leader, ca) = leading("node-here", &[]).await;
+        let apply = |resource| Command::Apply {
+            resources: vec![resource],
+            at: kith_api::store::now(),
+        };
+        assert_eq!(leader.submit_node_here(apply(map("kept-here"))).await.ok(), Some(true));
+        assert!(holds(&leader, "ConfigMap/default/kept-here"));
+        // A node whose raft was never started leads nothing: its planned write is left, not sent on
+        // (a new leader would overwrite what it planned from its own view), and not waited for.
+        let other = crate::cluster::pinned_peer::shared_with(
+            "node-here-other",
+            crate::cluster::pinned_peer::node(&ca, "node-here-other"),
+            &[],
+        )
+        .await;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            other.submit_node_here(apply(map("not-kept-here"))).await.ok(),
+            Some(false)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "left after {:?}",
+            started.elapsed()
+        );
+        assert!(!holds(&other, "ConfigMap/default/not-kept-here"));
+    }
+
+    /// What kithd's own fetcher writes is accepted: a Package of a Repository carries the annotation
+    /// that says so, and only people's applies are asked that it is not applied by hand.
+    #[tokio::test]
+    async fn a_package_kithd_fetched_from_a_repository_is_accepted_when_kithd_writes_it() {
+        let (leader, _ca) = leading("package-repo", &[]).await;
+        let text = "apiVersion: kith.dev/v1\nkind: Package\n\
+                    metadata: {name: maps-1.0.0, annotations: {'kith.dev/repository': 'https://registry.example.com'}}\n\
+                    spec: {version: 1.0.0, files: {}}\n";
+        let package = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        let key = package.key();
+        let written = leader
+            .submit_node(Command::Apply {
+                resources: vec![package],
+                at: kith_api::store::now(),
+            })
+            .await;
+        assert!(written.is_ok(), "the fetcher's own Package was refused");
+        assert!(holds(&leader, &key), "{key} is not stored");
+        // A resource kithd writes again, whose owner (a Release) is gone, is not refused either (what
+        // `claims` says of a people's apply: a Secret kithd keeps, a Node's cordon).
+        let owned = format!(
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: owned, annotations: {{'{}': 'Release/gone'}}}}\n\
+             spec: {{data: {{a: b}}}}\n",
+            crate::releases::OWNER
+        );
+        let owned = kith_api::Resource::from_source(&owned).unwrap().remove(0).unwrap();
+        let owned_key = owned.key();
+        let written = leader
+            .submit_node(Command::Apply {
+                resources: vec![owned],
+                at: kith_api::store::now(),
+            })
+            .await;
+        assert!(written.is_ok(), "a resource whose owner is gone was refused");
+        assert!(holds(&leader, &owned_key), "{owned_key} is not stored");
+    }
+
+    /// A rollback of a native kind is asked what applying the revision it goes back to is asked: a
+    /// Service that claimed a LAN name at revision 1 is not put back once another Service holds it.
+    #[tokio::test]
+    async fn a_rollback_is_refused_where_applying_its_revision_would_be() {
+        let (leader, _ca) = leading("rollback-lan", &[]).await;
+        let service = |namespace: &str, name: &str, lan: &str| {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{name: {name}, namespace: {namespace}}}\n\
+                 spec: {{selector: {{app: x}}, ports: [{{port: 80}}]{lan}}}\n"
+            );
+            kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap()
+        };
+        let apply = |resource| Command::Apply {
+            resources: vec![resource],
+            at: kith_api::store::now(),
+        };
+        let lan = ", lan: {name: shared}";
+        assert!(leader.submit(apply(service("a", "x", lan))).await.is_ok());
+        assert!(leader.submit(apply(service("a", "x", ""))).await.is_ok());
+        assert!(leader.submit(apply(service("b", "y", lan))).await.is_ok());
+        let key = service("a", "x", "").key();
+        let back = leader
+            .submit(Command::Rollback {
+                key,
+                to: 1,
+                at: kith_api::store::now(),
+            })
+            .await;
+        assert!(back.is_err(), "rolled back to a LAN name another Service holds");
     }
 
     /// The release controller treats a logged delete of a missing object as complete.

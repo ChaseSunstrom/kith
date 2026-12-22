@@ -325,14 +325,18 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                     waiting(&state.store),
                 )
             };
-            if !statuses.is_empty()
-                && let Err(e) = shared.submit(Command::Patch { statuses }).await
-            {
-                eprintln!("kithd: waiting images: {e}");
+            // (Planned from this node's view as the leader: put here, or left to the leader that is.)
+            if !statuses.is_empty() {
+                match shared.write_here(Command::Patch { statuses }).await {
+                    Ok(_) => {}
+                    Err(e) => eprintln!("kithd: waiting images: {e}"),
+                }
             }
             for key in gone {
-                match shared.submit_node(Command::Delete { key: key.clone() }).await {
-                    Ok(_) | Err(kith_api::store::Error::NotFound(_)) => {}
+                match shared.submit_node_here(Command::Delete { key: key.clone() }).await {
+                    Ok(true) | Err(kith_api::store::Error::NotFound(_)) => {}
+                    // (This node leads no more: the next leader releases the rest.)
+                    Ok(false) => break,
                     Err(e) => eprintln!("kithd: {key} of a deleted image was not removed: {e}"),
                 }
             }

@@ -303,8 +303,9 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 let state = shared.store.lock().expect("nothing panics holding the store");
                 statuses(&state.store, mesh, people, caught_up(metrics.last_log_index, applied))
             };
+            // (Planned from this node's view as the leader: put here, or left to the leader that is.)
             if !statuses.is_empty()
-                && let Err(e) = shared.submit(Command::Patch { statuses }).await
+                && let Err(e) = shared.write_here(Command::Patch { statuses }).await
             {
                 eprintln!("kithd: people: {e}");
             }

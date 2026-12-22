@@ -1347,10 +1347,67 @@ fn refused_step(shared: &Shared, step: &mut Step, why: &str, digest: Option<u64>
     step.status = (!said(&state.store, &step.release, &status)).then_some(status);
 }
 
-/// Submits one of this node's own writes, and says whether it reached the log.
+/// Submits one of this node's own writes, and says whether it reached the log. What is planned from this
+/// node's view as the leader is put in the log here or not at all: `leaving` says it was left.
 async fn write(shared: &Shared, command: kith_store::Command) -> (Result<(), kith_api::store::Error>, bool) {
-    let (done, logged) = shared.submit_node_logged(command).await;
-    (done.map(|_| ()), logged)
+    let (done, logged) = shared.submit_node_here_logged(command).await;
+    let done = match done {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(kith_api::store::Error::Io(crate::raft::NO_LONGER_LEADS.into())),
+        Err(e) => Err(e),
+    };
+    (done, logged)
+}
+
+/// Whether a write was left because this node leads no more: the round ends, and the leader that does
+/// plans it again.
+fn leaving(e: &kith_api::store::Error) -> bool {
+    matches!(e, kith_api::store::Error::Io(why) if why == crate::raft::NO_LONGER_LEADS)
+}
+
+#[cfg(test)]
+mod left_tests {
+    use super::*;
+
+    /// A Release's write planned as the leader is put in the log here or not at all: on a node that leads
+    /// no more it is left (`leaving`), and not forwarded to the leader that does.
+    #[tokio::test]
+    async fn a_release_write_on_a_node_that_leads_no_more_is_left_not_forwarded() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = crate::cluster::pinned_peer::shared_with(
+            "release-left",
+            crate::cluster::pinned_peer::node(&ca, "release-left"),
+            &[],
+        )
+        .await;
+        let text = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {name: released}\nspec: {data: {a: b}}\n";
+        let resource = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        let started = std::time::Instant::now();
+        let (done, _) = write(
+            &shared,
+            kith_store::Command::Apply {
+                resources: vec![resource],
+                at: kith_api::store::now(),
+            },
+        )
+        .await;
+        let why = done.err();
+        assert!(why.as_ref().is_some_and(leaving), "{why:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get("ConfigMap/default/released")
+                .is_none()
+        );
+    }
 }
 
 /// A delete, where what is already gone is done.
@@ -1533,6 +1590,9 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
             let at = kith_api::store::now();
             let resources = std::mem::take(&mut step.apply);
             let (applied, logged) = write(shared, Command::Apply { resources, at }).await;
+            if matches!(&applied, Err(e) if leaving(e)) {
+                return;
+            }
             match applied {
                 Err(Error::Invalid(why) | Error::Conflict(why)) => {
                     refused_step(shared, &mut step, &why, digest, logged);
@@ -1551,6 +1611,7 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
         let mut failed = false;
         for key in std::mem::take(&mut step.delete) {
             match delete(shared, key).await {
+                (Err(e), _) if leaving(&e) => return,
                 (Ok(()), _) => {}
                 (Err(Error::Invalid(why) | Error::Conflict(why)), logged) => {
                     refusal = Some(match refusal {
@@ -1581,6 +1642,7 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
         let memo = format!("{ORPHAN}{key}");
         let digest = digests.get(&memo).copied();
         match delete(shared, key).await {
+            (Err(e), _) if leaving(&e) => return,
             (Ok(()), _) => forget(shared, &memo),
             (Err(Error::Invalid(why) | Error::Conflict(why)), logged) => {
                 eprintln!("kithd: releases: {why}");
@@ -1589,10 +1651,13 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
             (Err(e), _) => eprintln!("kithd: releases: {e}"),
         }
     }
-    if !statuses.is_empty()
-        && let Err(e) = shared.submit(Command::Patch { statuses }).await
-    {
-        eprintln!("kithd: releases: {e}");
+    if !statuses.is_empty() {
+        match shared.write_here(Command::Patch { statuses }).await {
+            Ok(true) => {}
+            // (This node leads no more: the status is the next leader's to say.)
+            Ok(false) => {}
+            Err(e) => eprintln!("kithd: releases: {e}"),
+        }
     }
 }
 

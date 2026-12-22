@@ -1950,18 +1950,35 @@ spec: {role: rooter, subjects: [dana]}
     /// killed at once).
     #[tokio::test]
     async fn exec_tty_whose_client_fails_is_hung_up_on_before_it_is_killed() {
-        let mark = std::env::temp_dir().join(format!("kith-tty-hup-{}", std::process::id()));
+        // (Its own name: the tty test of the same process makes a directory of `kith-tty-hup-PID`, and a file
+        // of that name here would not be written, so the mark was lost whenever both ran.)
+        let mark = std::env::temp_dir().join(format!("kith-pod-exec-hup-{}", std::process::id()));
         let _ = std::fs::remove_file(&mark);
+        // (Ready: the trap is set when the shell says so, or a hangup that comes first kills it, not the trap.)
         let script = format!(
-            "trap 'echo hup > {}; exit 0' HUP; while true; do echo x; sleep 0.05; done",
+            "trap 'echo hup > {}; exit 0' HUP; echo ready; while true; do echo x; sleep 0.05; done",
             mark.display()
         );
         let run = Entered::on_host(&["sh", "-c", &script], Some(WINDOW)).expect("a process on a pty");
         let (from, _client_in) = tokio::io::duplex(64);
-        let (server, client) = tokio::io::duplex(64);
-        drop(client);
+        let (server, mut client) = tokio::io::duplex(64);
         let (_stop_tx, stop) = watch::channel(false);
         let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        {
+            use tokio::io::AsyncReadExt;
+            let mut seen = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !String::from_utf8_lossy(&seen).contains("ready") {
+                    let mut chunk = [0u8; 64];
+                    let n = client.read(&mut chunk).await.expect("the shell's output");
+                    assert!(n > 0, "the shell ended before it was ready");
+                    seen.extend_from_slice(&chunk[..n]);
+                }
+            })
+            .await
+            .expect("the shell says it is ready");
+        }
+        drop(client);
         tokio::time::timeout(Duration::from_secs(20), pumped)
             .await
             .expect("the session ends")

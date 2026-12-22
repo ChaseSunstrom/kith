@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::net::Ipv6Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -94,17 +95,21 @@ pub(super) fn ports(store: &Store, prefix: Ipv6Addr, table: &Table) -> Ports {
     found
 }
 
+/// The most Services a node says it met (`seen`) and waits on (`wake`): one limit, shared by what a
+/// node says (`Naps::say`) and what the control node accepts (`shape`).
+pub(crate) const SAID_MAX: usize = 1024;
+
 /// What a node says of `seen` or `wake`: null, or the Services (their keys) by unix seconds.
 pub(crate) fn shape(said: &Value) -> Result<(), &'static str> {
     let fits = match said {
         Value::Null => true,
         Value::Object(services) => {
-            services.len() <= 256 && services.iter().all(|(name, at)| name.len() <= 320 && at.is_u64())
+            services.len() <= SAID_MAX && services.iter().all(|(name, at)| name.len() <= 320 && at.is_u64())
         }
         _ => false,
     };
     fits.then_some(())
-        .ok_or("is null or at most 256 Services by unix seconds")
+        .ok_or("is null or at most 1024 Services by unix seconds")
 }
 
 #[derive(Default)]
@@ -128,6 +133,8 @@ pub(super) struct Naps {
     inner: Mutex<Inner>,
     /// Told when a first connection is held: the node says so at once.
     asked: Notify,
+    /// Whether what `say` gave was cut short (so that the cut is logged once, not each time).
+    cut: AtomicBool,
 }
 
 /// A connection to a Service that may sleep, while it lasts.
@@ -243,15 +250,33 @@ impl Naps {
     /// What this node says now: `seen` (now for a Service with a connection open) and `wake`.
     pub(super) fn say(&self, now: u64) -> (Map<String, Value>, Map<String, Value>) {
         let inner = self.inner.lock().expect("nothing panics holding the naps");
-        let seen = inner.services.iter().map(|(name, met)| {
-            let at = if met.open > 0 { now } else { met.seen };
-            (name.clone(), json!(at))
-        });
-        let wake = inner.services.iter().filter(|(_, met)| met.held > 0);
-        (
-            seen.collect(),
-            wake.map(|(name, _)| (name.clone(), json!(now))).collect(),
-        )
+        // At most SAID_MAX: the Services a connection waits on first, then those with one open, then the
+        // most recently met. (A Service left out is not said, so the control node may let it sleep early:
+        // that is logged, once for each time it starts.)
+        let mut met: Vec<(&String, &Service)> = inner.services.iter().collect();
+        met.sort_by_key(|(_, met)| (met.held == 0, met.open == 0, std::cmp::Reverse(met.seen)));
+        let left = met.len().saturating_sub(SAID_MAX);
+        if left > 0 {
+            if !self.cut.swap(true, Ordering::Relaxed) {
+                eprintln!("kithd: services: {left} Services this node met are not said: at most {SAID_MAX} are");
+            }
+        } else {
+            self.cut.store(false, Ordering::Relaxed);
+        }
+        met.truncate(SAID_MAX);
+        let seen: Map<String, Value> = met
+            .iter()
+            .map(|(name, met)| {
+                let at = if met.open > 0 { now } else { met.seen };
+                ((*name).clone(), json!(at))
+            })
+            .collect();
+        let wake: Map<String, Value> = met
+            .iter()
+            .filter(|(_, met)| met.held > 0)
+            .map(|(name, _)| ((*name).clone(), json!(now)))
+            .collect();
+        (seen, wake)
     }
 }
 
@@ -646,6 +671,42 @@ spec:
             .apply(Resource::from_source(policy).unwrap().remove(0).unwrap())
             .unwrap();
         store
+    }
+
+    /// A node that met more Services than [`SAID_MAX`] says what the control node accepts, and keeps the
+    /// one a connection waits on (held) even though it met it first, before the others.
+    #[test]
+    fn say_is_what_the_control_node_accepts_however_many_services_a_node_met() {
+        let naps = Naps::default();
+        let mut ports = Ports::new();
+        let service = |n: usize| format!("Service/default/s{n:05}");
+        for n in 0..=SAID_MAX {
+            let key = (IpAddr::from([10, 0, (n / 256) as u8, (n % 256) as u8]), 80);
+            ports.insert(key, (service(n), Duration::from_secs(1), Vec::new()));
+        }
+        naps.set(ports.clone());
+        // The held one is met first, long before the rest, and a connection to it is still waiting.
+        let mut keys = ports.keys().copied();
+        let first = keys.next().unwrap();
+        drop(naps.meet(first, 1, |_| true));
+        for key in keys {
+            drop(naps.meet(key, 1000, |_| true));
+        }
+        let held_name = service(0);
+        let _held = naps
+            .hold(&held_name)
+            .unwrap_or_else(|_| panic!("a Service that may sleep can be held"));
+        let (seen, wake) = naps.say(2000);
+        assert!(
+            shape(&Value::Object(seen.clone())).is_ok(),
+            "{} Services are said, the control node refuses more than {SAID_MAX}",
+            seen.len()
+        );
+        assert!(seen.contains_key(&service(0)), "the held Service is not left out");
+        assert!(
+            wake.contains_key(&service(0)),
+            "the wake of the held Service is not left out"
+        );
     }
 
     #[test]

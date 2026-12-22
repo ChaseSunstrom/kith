@@ -1371,7 +1371,10 @@ spec: { volume: there, every: 1d }
             for ok in [json!({ "default/web": 5 }), json!({}), json!(null)] {
                 assert!(try_as(&store, "w", patch_of("Node/w", json!({ field: ok }))).is_ok());
             }
-            let many: serde_json::Map<String, Value> = (0..300).map(|i| (format!("ns/s{i}"), json!(1))).collect();
+            // One more than the most a node may say (`wake::SAID_MAX`): refused whole.
+            let many: serde_json::Map<String, Value> = (0..=crate::services::wake::SAID_MAX)
+                .map(|i| (format!("ns/s{i}"), json!(1)))
+                .collect();
             for bad in [json!(["default/web"]), json!({ "default/web": "now" }), json!(many)] {
                 assert!(try_as(&store, "w", patch_of("Node/w", json!({ field: bad }))).is_err());
             }

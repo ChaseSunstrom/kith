@@ -649,13 +649,21 @@ the other voters too, and when itself and those within two seconds of it are ove
 those that answered (the leader counted, three at least), the leader's step is not taken and
 the status says why ("no time server set its clock: 2 of 3 voters that answered agree with this
 node's"). Otherwise the leader is followed, so a cluster with no server still keeps one time.
+A leader that no server set and no server answered for (one that booted hours off) checks its own
+clock against the other voters too: when a strict majority of all voters (three at least, itself
+included) agree with each other within two seconds and differ from it by more than two, it steps
+to their median. That step is never marked as a server's, and once the clock was set it is held to
+the ten-second budget, so voters alone never move a set clock by hours (the status says so). That
+is a decision, not a gap: a set clock that is hours off is reported, not corrected. The operator's
+fix is `spec.ntp` (the node follows the server it names by any step within a minute), or setting the
+clock by hand; a node that booted in 1970 is corrected by its voters as above.
 With two voters, or three with one down, a follower has no majority without the leader: it
 follows a leader no server set unless the operator's server set its own clock, so name one in
 `spec.ntp`. A worker follows the control node it uses, as before (it asks no one else).
 
 - Tested: `sh ci/vm.sh --test clockleader` stops three nodes with no time server, starts one
   eight hours ahead, and lets it lead: the other two keep their time within five seconds and
-  say why.
+  say why, and the leader's own check of its voters is refused by the budget.
 
 ### Usage over time
 
