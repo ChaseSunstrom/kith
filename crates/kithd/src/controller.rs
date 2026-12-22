@@ -251,6 +251,9 @@ struct Controller {
     counted: Option<Instant>,
     /// The removal of scratch set aside and left (`storage::sweep`), beside the count, on its way.
     leftovers: Option<Job<()>>,
+    /// The removal of the directories of gone replicas and pods set aside (`files::set_aside`), and
+    /// of those a kithd that stopped left, on its way.
+    gone: Option<Job<()>>,
     /// The state disk is under its reserve with no pod to replace for it, and it was said.
     low: bool,
     /// The pods replaced for what they wrote, when, and the removal of what they wrote once no run
@@ -559,6 +562,7 @@ pub async fn run(
         count: None,
         counted: None,
         leftovers: None,
+        gone: None,
         low: false,
         replacing: BTreeMap::new(),
         missed: BTreeSet::new(),
@@ -2390,6 +2394,28 @@ impl Controller {
         let made = shared.pods.lock();
         made.expect("nothing panics holding the pods")
             .keep(|pod| pods.contains(pod));
+        // The directories set aside by the sweep and by the keep above, and any a kithd that stopped
+        // left: removed in a job of their own, which stops with kithd (no pass waits on a tree).
+        if let Some(job) = self.gone.as_mut()
+            && job
+                .done(|| {
+                    "removing the directories of gone replicas and pods has not ended in 60 s: it goes on".to_string()
+                })
+                .is_some()
+        {
+            self.gone = None;
+        }
+        if self.gone.is_none() && crate::files::gone_pending(&bases) {
+            let (bases, stop) = (
+                bases.iter().map(|base| base.to_path_buf()).collect::<Vec<_>>(),
+                self.stop.clone(),
+            );
+            self.gone = Job::start("storage", &shared.changed, move || {
+                for base in &bases {
+                    crate::files::remove_gone(base, &|| stop.load(Ordering::Relaxed));
+                }
+            });
+        }
         self.tend_logs(owners);
         // What this node mounts from the others: a start below mounts it, and what no unit
         // here mounts any more is let go.

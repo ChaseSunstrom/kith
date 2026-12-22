@@ -155,16 +155,16 @@ pub fn service_range() -> Option<kith_mesh::pod::Range> {
 /// Removes a gone pod's directory. Not `remove_dir_all`, which holds a descriptor per level
 /// and fails on a tree thousands deep (a container may have made one).
 fn forget(dir: &Path) {
-    use crate::controller::storage::remove_tree;
+    // (Set aside, a rename: the removal of a pod's directory is a job of its own, as a replica's
+    // is, so the pods' lock is not held for a tree. A pod's `scratch.*` levels are set aside too.)
     let said = |path: &Path, e: std::io::Error| {
         if e.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("kithd: removing {}: {e}", path.display());
+            eprintln!("kithd: setting aside {}: {e}", path.display());
         }
     };
-    if let Err(e) = remove_tree(dir, &|| false) {
+    if let Err(e) = crate::files::set_aside(dir) {
         said(dir, e);
     }
-    // (The levels a removal that failed made beside the directory: nothing else removes them.)
     for entry in dir
         .parent()
         .and_then(|pods| std::fs::read_dir(pods).ok())
@@ -173,7 +173,7 @@ fn forget(dir: &Path) {
         .flatten()
     {
         if entry.file_name().to_string_lossy().starts_with("scratch.")
-            && let Err(e) = remove_tree(&entry.path(), &|| false)
+            && let Err(e) = crate::files::set_aside(&entry.path())
         {
             said(&entry.path(), e);
         }

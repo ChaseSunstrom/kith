@@ -138,12 +138,39 @@ pub fn one(dir: &Path, path: &str) -> io::Result<PathBuf> {
     }
 }
 
-/// Remove the directory of every replica that is not in `keep`, under each of `bases`; and
-/// the limit of its project (on a disk that keeps them), once nothing is left in it.
+/// Under which, beside the replicas, the directories set aside (see [`set_aside`]) wait to be removed.
+/// `sweep` does not walk it, and only [`remove_gone`] empties it.
+const GONE: &str = "gone";
+
+/// Moves `path`, a replica's or a pod's directory (`base/replicas/NAME`, `base/pods/ID`), to the
+/// `gone` directory of its `base`, under a name not there yet: a rename, quick whatever is in it,
+/// on the same file system. Its removal is [`remove_gone`]'s, in a job of its own.
+pub fn set_aside(path: &Path) -> io::Result<()> {
+    let base = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other(format!("{} is not under a base", path.display())))?;
+    let gone = base.join(GONE);
+    std::fs::create_dir_all(&gone)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::fs::rename(path, gone.join(format!("{name}.{nanos}")))
+}
+
+/// Whether any directory is set aside, under one of `bases`, and not removed yet.
+pub fn gone_pending(bases: &[&Path]) -> bool {
+    bases
+        .iter()
+        .any(|base| std::fs::read_dir(base.join(GONE)).is_ok_and(|mut entries| entries.next().is_some()))
+}
+
+/// Set aside the directory of every replica that is not in `keep`, under each of `bases` (see
+/// [`set_aside`]): the removal is [`remove_gone`]'s, so a sweep never waits on a tree.
 pub fn sweep(bases: &[&Path], keep: &BTreeSet<String>) {
     for base in bases {
-        // (Listed first: a removal makes its levels beside the directory, and the listing is not
-        // to meet them.)
         let all: Vec<_> = std::fs::read_dir(base.join(REPLICAS))
             .into_iter()
             .flatten()
@@ -153,20 +180,32 @@ pub fn sweep(bases: &[&Path], keep: &BTreeSet<String>) {
             if keep.contains(&*entry.file_name().to_string_lossy()) {
                 continue;
             }
-            let id = kith_dm_sys::project(&entry.path()).map_or(0, |(id, _)| id);
-            // (A tree a container wrote is not walked down and up: it may be deeper than there are descriptors.)
-            match crate::controller::storage::remove_tree(&entry.path(), &|| false) {
-                Err(e) => eprintln!("kithd: removing {}: {e}", entry.path().display()),
-                // (A container's root may be left in it a while: then the limit stays, and the
-                // next pod given the id sets its own first.)
-                Ok(_)
-                    if id != 0
-                        && kith_dm_sys::project_usage(base, id).is_ok_and(|(bytes, files)| bytes + files == 0) =>
-                {
-                    let _ = kith_dm_sys::set_project_limit(base, id, 0, 0);
-                }
-                Ok(_) => {}
+            if let Err(e) = set_aside(&entry.path()) {
+                eprintln!("kithd: setting aside {}: {e}", entry.path().display());
             }
+        }
+    }
+}
+
+/// Removes every directory set aside under `base` (`gone`), till `halted` says so: a tree a
+/// container wrote is not walked down and up (it may be deeper than there are descriptors), and
+/// the limit of its project (on a disk that keeps them) is cleared once nothing is left in it. A
+/// kithd that stopped midway leaves what it had not removed here, for the next one to remove.
+pub fn remove_gone(base: &Path, halted: &dyn Fn() -> bool) {
+    for entry in std::fs::read_dir(base.join(GONE)).into_iter().flatten().flatten() {
+        if halted() {
+            return;
+        }
+        let path = entry.path();
+        let id = kith_dm_sys::project(&path).map_or(0, |(id, _)| id);
+        match crate::controller::storage::remove_tree(&path, halted) {
+            Err(e) => eprintln!("kithd: removing {}: {e}", path.display()),
+            // (A container's root may be left in it a while: then the limit stays, and the
+            // next pod given the id sets its own first.)
+            Ok(_) if id != 0 && kith_dm_sys::project_usage(base, id).is_ok_and(|(bytes, files)| bytes + files == 0) => {
+                let _ = kith_dm_sys::set_project_limit(base, id, 0, 0);
+            }
+            Ok(_) => {}
         }
     }
 }
@@ -189,6 +228,7 @@ mod tests {
                     crate::controller::storage::tests::chain(&made, 2000);
                 }
                 sweep(&[&base], &BTreeSet::from(["w_default_web_1".to_string()]));
+                remove_gone(&base, &|| false);
                 let left: Vec<_> = std::fs::read_dir(base.join(REPLICAS))
                     .unwrap()
                     .flatten()
@@ -202,6 +242,32 @@ mod tests {
                 assert_eq!(kept, 2000);
             },
         );
+    }
+
+    /// A gone replica's directory is set aside beside the replicas by the sweep, which does not
+    /// remove it: `remove_gone` does, from its own job, and a kept replica is not touched.
+    #[test]
+    fn a_gone_replicas_removal_runs_apart_from_the_sweep() {
+        let base = std::env::temp_dir().join(format!("kith-files-aside-{}", std::process::id()));
+        let _ = crate::controller::storage::remove_tree(&base, &|| false);
+        for replica in ["w_default_web_0", "w_default_web_1"] {
+            let made = scratch(&base, replica, "cache").unwrap();
+            std::fs::write(made.join("file"), "x").unwrap();
+        }
+        sweep(&[&base], &BTreeSet::from(["w_default_web_1".to_string()]));
+        assert!(!base.join(REPLICAS).join("w_default_web_0").exists());
+        assert!(gone_pending(&[&base]));
+        let set_aside: Vec<_> = std::fs::read_dir(base.join(GONE)).unwrap().flatten().collect();
+        assert_eq!(set_aside.len(), 1, "one directory set aside");
+        assert!(
+            set_aside[0].path().join("scratch/cache/file").exists(),
+            "the sweep removed what it set aside"
+        );
+        assert!(base.join(REPLICAS).join("w_default_web_1/scratch/cache/file").exists());
+        remove_gone(&base, &|| false);
+        assert!(!gone_pending(&[&base]));
+        assert!(base.join(REPLICAS).join("w_default_web_1/scratch/cache/file").exists());
+        let _ = crate::controller::storage::remove_tree(&base, &|| false);
     }
 
     fn map(files: &[(&str, &str)]) -> BTreeMap<String, String> {
