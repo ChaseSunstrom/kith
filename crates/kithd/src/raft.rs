@@ -1265,16 +1265,30 @@ enum Forward {
 
 /// What a leader's answer (not a 429) to a forwarded write is: its reply and index; a refusal
 /// of this node itself (401, 403: asking again gets the same, and the leader's words say why) at
-/// once; and for anything else (`null`: not the leader any more; a 5xx) ask again.
+/// once; a `null` (not the leader any more) asked again; and any other status (a 5xx) asked
+/// again, with the leader, the status and its words as the reason, which the failure keeps.
 fn answered(status: reqwest::StatusCode, said: &str, at: &str) -> Forward {
     if matches!(status.as_u16(), 401 | 403) {
-        let said: String = said.chars().take(300).collect();
-        return Forward::Failed(Error::Invalid(format!("the leader at {at} refused ({status}): {said}")));
+        let words: String = words_of(said).chars().take(300).collect();
+        return Forward::Failed(Error::Invalid(format!("the leader at {at} refused ({status}): {words}")));
+    }
+    if !status.is_success() {
+        let words: String = words_of(said).chars().take(300).collect();
+        return Forward::Again(Some(format!("the leader at {at} answered {status}: {words}")));
     }
     match serde_json::from_str::<Option<(Reply, u64)>>(said) {
         Ok(Some((reply, index))) => Forward::Done(reply, index),
         _ => Forward::Again(None),
     }
+}
+
+/// What a leader's answer says in words: the `error` of its `{"error": ...}` body (api.rs), or
+/// the body as it is.
+fn words_of(said: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(said)
+        .ok()
+        .and_then(|body| body["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| said.to_owned())
 }
 
 /// The change was not taken in time; `refused` is why the last leader called was not reached.
@@ -1773,16 +1787,23 @@ mod tests {
                 _ => panic!("{status} is not refused at once"),
             }
         }
-        for (status, said) in [
-            (S::SERVICE_UNAVAILABLE, "overloaded"),
-            (S::OK, "null"),
-            (S::BAD_GATEWAY, ""),
-        ] {
-            assert!(
-                matches!(answered(status, said, "a"), Forward::Again(None)),
-                "{status} {said}"
-            );
+        // A 5xx is asked again, and the reason names the leader, the status and its words, so
+        // that the write's failure (`no_majority`) says why the last try was not taken.
+        for (status, said) in [(S::SERVICE_UNAVAILABLE, "overloaded"), (S::BAD_GATEWAY, "")] {
+            match answered(status, said, "10.0.0.2:1") {
+                Forward::Again(Some(why)) => {
+                    assert!(
+                        why.contains("10.0.0.2:1") && why.contains(status.as_str()) && why.contains(said),
+                        "{why}"
+                    );
+                    let failed = no_majority(Some(why)).to_string();
+                    assert!(failed.contains(status.as_str()), "{failed}");
+                }
+                _ => panic!("{status} {said} is not asked again with its reason"),
+            }
         }
+        // A 200 with `null`: not the leader any more, asked again with no reason.
+        assert!(matches!(answered(S::OK, "null", "a"), Forward::Again(None)));
         let said = serde_json::to_string(&Some((Reply::Err(Error::NotFound("x".into())), 7u64))).unwrap();
         assert!(matches!(
             answered(S::OK, &said, "a"),
