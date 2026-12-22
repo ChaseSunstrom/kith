@@ -173,9 +173,6 @@ struct Inputs {
     /// The rights `lookup` read by, as one number ([`lookup_rights`]); none for a
     /// package that looks nothing up.
     rights: Option<u64>,
-    /// The most resources a render may make, from store format 6 on ([`crate::own_writes::GUARDED_LIMIT`]),
-    /// else none. A render made before the format moved is not fresh after it.
-    limit: Option<usize>,
 }
 
 /// Is a render made from `had` still what `now` (what [`inputs`] says) asks for, with
@@ -186,7 +183,6 @@ fn fresh(store: &Store, release: &Resource, (had, result): &Render, now: &Inputs
         live == *stamped
     };
     had.release == now.release
-        && had.limit == now.limit
         && had.package == now.package
         && had.cluster == now.cluster
         && had.namespace == now.namespace
@@ -237,9 +233,6 @@ struct Job {
     kinds: BTreeMap<String, bool>,
     /// What `lookup` sees ([`live`]).
     live: kith_packages::Live,
-    /// The most resources the render may make (see [`Inputs::limit`]): a render over it is refused.
-    #[serde(default)]
-    limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -387,7 +380,6 @@ fn inputs<'a>(
         kinds: custom_kinds(store),
         looked: BTreeMap::new(),
         rights: None,
-        limit: crate::own_writes::decided_at(store, kith_store::GUARDED).then_some(crate::own_writes::GUARDED_LIMIT),
     };
     let own = Value::Object(spec.values);
     Ok((
@@ -412,15 +404,6 @@ fn render(job: &Job) -> Result<Output, String> {
         namespace: &job.namespace,
     };
     let mut rendered = package.render_live(release, &job.layers, &job.live)?;
-    // (From format 6 a release renders at most the limit, so its Apply is never refused for size.)
-    if let Some(max) = job.limit
-        && rendered.resources.len() > max
-    {
-        return Err(format!(
-            "the release renders {} resources, and at store format 6 a release renders {max} at most: split the package",
-            rendered.resources.len()
-        ));
-    }
     for resource in &mut rendered.resources {
         let scoped = match kith_api::kind(&resource.kind) {
             Some(kind) => kind.namespaced,
@@ -722,7 +705,6 @@ fn jobs(store: &Store, renders: &Renders, upgrade: Option<&Newer>) -> Vec<(Strin
             owner: key.clone(),
             kinds: inputs.kinds.clone(),
             live,
-            limit: inputs.limit,
         };
         jobs.push((
             key,
@@ -1663,40 +1645,6 @@ mod tests {
     const RELEASE: &str = "apiVersion: kith.dev/v1\nkind: Release\n\
                            metadata: { name: mine, namespace: shop, annotations: { 'kith.dev/written-by': 'local socket' } }\n\
                            spec: { package: { name: maps }, autoUpgrade: true, values: { extra: true } }\n";
-
-    /// From format 6 a render that makes more than the cap (`own_writes::GUARDED_LIMIT`) is refused
-    /// when it is rendered, with its reason, so it never reaches an Apply that could not be taken; at
-    /// format 5 the same package is rendered as before.
-    #[test]
-    fn a_release_over_the_limit_is_refused_when_rendered_from_format_6() {
-        let many: String = (0..=crate::own_writes::GUARDED_LIMIT)
-            .map(|i| {
-                format!("---\napiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: c{i} }}\nspec: {{ data: {{}} }}\n")
-            })
-            .collect();
-        for (guarded, refused) in [(false, false), (true, true)] {
-            let mut store = Store::default();
-            store.apply(package("1.0.0", &[("many.yaml", &many)])).unwrap();
-            if guarded {
-                kith_store::run(&mut store, kith_store::Command::MarkTimed).unwrap();
-                kith_store::run(&mut store, kith_store::Command::MarkGuarded).unwrap();
-            }
-            apply(&mut store, RELEASE);
-            let mut jobs = pending(&store, &Renders::new());
-            assert_eq!(jobs.len(), 1);
-            let (_, _, job) = jobs.pop().unwrap();
-            let answer = render(&job);
-            assert_eq!(
-                answer.is_err(),
-                refused,
-                "guarded {guarded}: {:?}",
-                answer.as_ref().err()
-            );
-            if let Err(why) = answer {
-                assert!(why.contains("split the package"), "{why}");
-            }
-        }
-    }
 
     #[test]
     fn a_kind_made_that_a_render_did_not_touch_leaves_it_fresh() {
