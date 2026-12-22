@@ -2828,8 +2828,11 @@ mod tests {
     struct Racing {
         mem: MemStore,
         on: &'static str,
-        race: Mutex<Option<Box<dyn FnOnce(&MemStore) + Send>>>,
+        race: Mutex<Option<Race>>,
     }
+
+    /// What another client does at the race point.
+    type Race = Box<dyn FnOnce(&MemStore) + Send>;
 
     impl Racing {
         fn new(mem: &MemStore, on: &'static str, race: impl FnOnce(&MemStore) + Send + 'static) -> Racing {
