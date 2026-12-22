@@ -9,6 +9,7 @@
 //! impersonate `example.com` to it.
 
 use super::*;
+use crate::ingress::element;
 use kith_api::kinds::LAN_SUFFIX;
 #[cfg(test)]
 use rcgen::SanType;
@@ -18,15 +19,16 @@ use rcgen::{CidrSubnet, GeneralSubtree, NameConstraints};
 /// copy of its key outlives its name by at most this (T-1706).
 const LEAF_LIFE: Duration = Duration::from_secs(30 * 86_400);
 
+/// The common name of the LAN root: the issuer of every leaf it signs (`issued_under_lan_root`).
+pub const LAN_ROOT_CN: &str = "kith LAN root for .kith.local";
+
 /// The root's parameters. Rebuilt for every signing, as the cluster CA's are: the certificate
 /// kept is the first one made, and what a leaf needs of its issuer is the name and the key.
 fn root_params() -> CertificateParams {
     let mut params = CertificateParams::default();
     // A device can trust both roots. Give the mDNS root a distinct name and key
     // so that importing it never expands the configured LAN domains.
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "kith LAN root for .kith.local");
+    params.distinguished_name.push(DnType::CommonName, LAN_ROOT_CN);
     // No CA below it: a leaf only.
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::DigitalSignature];
@@ -101,13 +103,15 @@ impl Lan {
         self.until >= kith_api::store::now() + LEAF_LIFE.as_secs()
     }
 
-    /// Whether the key is the certificate's: a leaf it signs verifies under the certificate.
+    /// Whether the key is the certificate's: the public key in the certificate is this key's. The
+    /// keys are compared, not a leaf signed and checked now, so no clock (a step between the two)
+    /// can make it false.
     fn key_matches(&self) -> bool {
-        let probe = format!("probe{LAN_SUFFIX}");
-        match self.sign(vec![probe.clone()]) {
-            Ok((leaf, _)) => verified_under(&self.cert, &leaf, &probe),
-            Err(_) => false,
-        }
+        certs(&self.cert)
+            .ok()
+            .and_then(|list| list.into_iter().next())
+            .and_then(|cert| parts(cert.as_ref()).map(|(_, _, key)| key == self.key.public_key_raw()))
+            .unwrap_or(false)
     }
 
     pub(super) fn key_pem(&self) -> String {
@@ -160,6 +164,13 @@ impl Ca {
     /// a key with no certificate, or the reverse, is an error (a new key made over one would end
     /// the root every client trusts). Without a directory it lives as long as this `Ca` does.
     pub fn lan_root(&self) -> Fallible<Arc<Lan>> {
+        self.lan_root_when(crate::clock::confirmed())
+    }
+
+    /// [`Ca::lan_root`], where `confirmed` says this node's clock is the time: only then is a root
+    /// replaced. A clock that is not confirmed (it may read years ahead, and a root made then would
+    /// end) keeps the root held, and leaves are not made under one that cannot cover them (`issue`).
+    pub fn lan_root_when(&self, confirmed: bool) -> Fallible<Arc<Lan>> {
         let mut held = self.root.lock().unwrap_or_else(|e| e.into_inner());
         // (A root that can no longer cover a new leaf is made again, here as at a start: `covers_leaf`.)
         if let Some(root) = held.as_ref().filter(|root| root.covers_leaf()) {
@@ -168,15 +179,25 @@ impl Ca {
         let read = |file: &str| read_optional(self.dir.as_deref(), file);
         let root = match (read("lan.key")?, read("lan.crt")?) {
             (Some(key), Some(cert)) => match Lan::read(&key, cert)? {
-                lan if lan.covers_leaf() && lan.key_matches() => lan,
+                // (A key that is not its certificate's is what a crash between the two writes leaves.)
+                lan if !lan.key_matches() => match confirmed {
+                    true => {
+                        eprintln!(
+                            "kithd: the mDNS CA's key is not its certificate's: a new root is made, and every client that trusts the old one must be given the new one"
+                        );
+                        self.made_root()?
+                    }
+                    false => return Err("the mDNS CA's key is not its certificate's, and the clock is not confirmed: no root is made until it is".into()),
+                },
+                lan if lan.covers_leaf() || !confirmed => lan,
                 _ => {
-                    // (A key that is not its certificate's is what a crash between the two writes leaves.)
                     eprintln!(
-                        "kithd: the mDNS CA's root cannot cover a new leaf, or its key is not its certificate's: a new root is made, and every client that trusts the old one must be given the new one"
+                        "kithd: the mDNS CA's root cannot cover a new leaf: a new root is made, and every client that trusts the old one must be given the new one"
                     );
                     self.made_root()?
                 }
             },
+            // (No root yet: one is made whatever the clock says; there is nothing to lose.)
             (None, None) => self.made_root()?,
             _ => {
                 return Err(
@@ -194,6 +215,15 @@ impl Ca {
     fn made_root(&self) -> Fallible<Lan> {
         let made = Lan::create()?;
         if let Some(dir) = &self.dir {
+            // (The pair it replaces is kept beside it as `.old` first, each whole: a replacement made in
+            // error can be put back by renaming them, and `held_roots` still trusts the old root.)
+            for file in ["lan.key", "lan.crt"] {
+                match std::fs::rename(dir.join(file), dir.join(format!("{file}.old"))) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("keeping {file}: {e}").into()),
+                }
+            }
             let put = |file: &str, text: &str| {
                 write_whole(&dir.join(file), text.as_bytes()).map_err(|e| format!("writing {file}: {e}"))
             };
@@ -202,6 +232,76 @@ impl Ca {
         }
         Ok(made)
     }
+
+    /// The roots this node held: the one in use and the one it replaced (`lan.crt.old`). A leaf one of
+    /// them signed is still this node's to take away after the root changed (`signed_by`).
+    pub fn held_roots(&self) -> Vec<String> {
+        let held = self.root.lock().unwrap_or_else(|e| e.into_inner());
+        let mut roots: Vec<String> = held.as_ref().map(|root| root.cert.clone()).into_iter().collect();
+        if let Ok(Some(old)) = read_optional(self.dir.as_deref(), "lan.crt.old") {
+            roots.push(old);
+        }
+        roots
+    }
+}
+
+/// The parts of the certificate `der` a check needs, from its DER: the TBS as it was signed (with its
+/// header), the signature over it, and the public key point of its SubjectPublicKeyInfo.
+fn parts(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let (tag, cert, _) = element(der)?;
+    let (tag_tbs, tbs, after_tbs) = element(cert)?;
+    if tag != 0x30 || tag_tbs != 0x30 {
+        return None;
+    }
+    let tbs_der = &cert[..cert.len() - after_tbs.len()];
+    // (The signature algorithm, then the signature: a BIT STRING with no unused bits.)
+    let (_, _, after_alg) = element(after_tbs)?;
+    let (tag_sig, bits, _) = element(after_alg)?;
+    if tag_sig != 0x03 || bits.first() != Some(&0) {
+        return None;
+    }
+    // The version (if it says), the serial, the signature's algorithm, the issuer, the validity and
+    // the subject come before the key.
+    let mut rest = tbs;
+    if rest.first() == Some(&0xa0) {
+        rest = element(rest)?.2;
+    }
+    for _ in 0..5 {
+        rest = element(rest)?.2;
+    }
+    let (tag_spki, spki, _) = element(rest)?;
+    let (_, _, after_key_alg) = element(spki)?;
+    let (tag_key, key_bits, _) = element(after_key_alg)?;
+    if tag_spki != 0x30 || tag_key != 0x03 || key_bits.first() != Some(&0) {
+        return None;
+    }
+    Some((tbs_der, &bits[1..], &key_bits[1..]))
+}
+
+/// Whether the first certificate of `chain` was issued under the LAN root's name: the issuer of a leaf
+/// this node's root signed (its name, not its signature: `signed_by` is the check of the signature).
+pub fn issued_under_lan_root(chain: &str) -> bool {
+    let Some(leaf) = certs(chain).ok().and_then(|list| list.into_iter().next()) else {
+        return false;
+    };
+    let root = crate::ingress::common_name_der(LAN_ROOT_CN);
+    crate::ingress::issuer_name(leaf.as_ref()).is_some_and(|issuer| issuer == root.as_slice())
+}
+
+/// Whether the first certificate of `chain` was signed by the key of `root`: the signature over its
+/// TBS checked with the root's public key. No date is read: a leaf made under a root this node held
+/// is still its own whatever the clock says now, and is taken away by it (`keep_lan`).
+pub fn signed_by(chain: &str, root: &str) -> bool {
+    let first = |pem: &str| certs(pem).ok().and_then(|list| list.into_iter().next());
+    let (Some(leaf), Some(root)) = (first(chain), first(root)) else {
+        return false;
+    };
+    let (Some((tbs, signature, _)), Some((_, _, key))) = (parts(leaf.as_ref()), parts(root.as_ref())) else {
+        return false;
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, key)
+        .verify(tbs, signature)
+        .is_ok()
 }
 
 /// Whether a client that trusts `root` alone accepts `chain`'s leaf for `name` now: the check a
@@ -342,17 +442,17 @@ mod tests {
         let soon = Lan::made(root_params_ending(SystemTime::now() + Duration::from_secs(20 * 86_400))).unwrap();
         std::fs::write(dir.join("lan.key"), soon.key_pem()).unwrap();
         std::fs::write(dir.join("lan.crt"), &soon.cert).unwrap();
-        let root = Ca::create().unwrap().keep_in(&dir).lan_root().unwrap();
+        let root = Ca::create().unwrap().keep_in(&dir).lan_root_when(true).unwrap();
         assert_ne!(root.cert, soon.cert, "a root that cannot cover a leaf is made again");
         let (leaf, _) = root.issue("web").expect("the new root covers a new leaf");
         assert!(verified_under(&root.cert, &leaf, "web.kith.local"));
-        let again = Ca::create().unwrap().keep_in(&dir).lan_root().unwrap();
+        let again = Ca::create().unwrap().keep_in(&dir).lan_root_when(true).unwrap();
         assert_eq!(again.cert, root.cert, "the next start keeps it");
         // A key that is another root's, beside this certificate.
         let other = Lan::create().unwrap();
         std::fs::write(dir.join("lan.key"), other.key_pem()).unwrap();
         std::fs::write(dir.join("lan.crt"), &root.cert).unwrap();
-        let mismatched = Ca::create().unwrap().keep_in(&dir).lan_root().unwrap();
+        let mismatched = Ca::create().unwrap().keep_in(&dir).lan_root_when(true).unwrap();
         let (leaf, _) = mismatched.issue("web").unwrap();
         assert!(
             verified_under(&mismatched.cert, &leaf, "web.kith.local"),
@@ -381,5 +481,44 @@ mod tests {
         let partial = Ca::create().unwrap().keep_in(&dir);
         assert!(partial.lan_root().is_err());
         assert!(dir.join("lan.key").exists());
+    }
+
+    /// A root that cannot cover a leaf is replaced only where this node's clock is confirmed; the pair
+    /// replaced is kept beside as `.old`. Unconfirmed, the root is kept as it is (audit: a clock far
+    /// ahead replaced the root for good).
+    #[test]
+    fn a_root_is_not_replaced_while_the_clock_is_unconfirmed() {
+        let dir = crate::scratch::Scratch::new("kithd-lan-clock");
+        drop(Ca::create().unwrap().keep_in(&dir));
+        let soon = Lan::made(root_params_ending(SystemTime::now() + Duration::from_secs(20 * 86_400))).unwrap();
+        std::fs::write(dir.join("lan.key"), soon.key_pem()).unwrap();
+        std::fs::write(dir.join("lan.crt"), &soon.cert).unwrap();
+        let kept = Ca::create().unwrap().keep_in(&dir).lan_root_when(false).unwrap();
+        assert_eq!(kept.cert, soon.cert, "an unconfirmed clock keeps the root");
+        assert!(!dir.join("lan.crt.old").exists(), "nothing is replaced");
+        let made = Ca::create().unwrap().keep_in(&dir).lan_root_when(true).unwrap();
+        assert_ne!(made.cert, soon.cert, "a confirmed clock replaces it");
+        assert_eq!(std::fs::read_to_string(dir.join("lan.crt.old")).unwrap(), soon.cert);
+        assert_eq!(std::fs::read_to_string(dir.join("lan.key.old")).unwrap(), soon.key_pem());
+    }
+
+    /// The key is its certificate's whatever the present time: a root that has ended still holds its own
+    /// key, so a clock step cannot make it look like another's (audit).
+    #[test]
+    fn a_root_key_is_its_certificates_whatever_the_present_time() {
+        let ended = Lan::made(root_params_ending(SystemTime::now() - Duration::from_secs(10 * 86_400))).unwrap();
+        assert!(ended.key_matches());
+        assert!(Lan::create().unwrap().key_matches());
+    }
+
+    /// A leaf is one a root this node held signed, whatever the dates now: the signature decides, so a
+    /// released leaf is removed under the root that made it after that root has ended (audit).
+    #[test]
+    fn a_leaf_is_signed_by_the_root_that_made_it_whatever_the_date() {
+        let root = Lan::made(root_params_ending(SystemTime::now() - Duration::from_secs(10 * 86_400))).unwrap();
+        let (leaf, _) = root.sign(vec!["web.kith.local".into()]).unwrap();
+        assert!(signed_by(&leaf, &root.cert), "its own root's leaf");
+        let other = Lan::create().unwrap();
+        assert!(!signed_by(&leaf, &other.cert), "another root's");
     }
 }

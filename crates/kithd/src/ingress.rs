@@ -448,7 +448,7 @@ fn lan_issued(der: &[u8]) -> bool {
 }
 
 /// The issuer Name of the certificate `der`, as DER (its tag and contents).
-fn issuer_name(der: &[u8]) -> Option<&[u8]> {
+pub(crate) fn issuer_name(der: &[u8]) -> Option<&[u8]> {
     let (tag, cert, _) = element(der)?;
     let (tag_tbs, tbs, _) = element(cert)?;
     if tag != 0x30 || tag_tbs != 0x30 {
@@ -466,7 +466,7 @@ fn issuer_name(der: &[u8]) -> Option<&[u8]> {
 }
 
 /// The DER of a Name with the one common name `cn` (a UTF8String), as an issuer's is written.
-fn common_name_der(cn: &str) -> Vec<u8> {
+pub(crate) fn common_name_der(cn: &str) -> Vec<u8> {
     let mut value = vec![0x0c, cn.len() as u8];
     value.extend(cn.bytes());
     let mut attribute = vec![0x30, 5 + value.len() as u8, 0x06, 0x03, 0x55, 0x04, 0x03];
@@ -479,7 +479,7 @@ fn common_name_der(cn: &str) -> Vec<u8> {
 }
 
 /// One DER element at the start of `der`: its tag, what is in it, and what follows it.
-fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = der.split_first()?;
     let (&first, mut rest) = rest.split_first()?;
     let mut length = usize::from(first);
@@ -1267,8 +1267,11 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
     // (Only a leaf the held root signed is taken away: a Secret under a LAN name that the owner applied
     // itself is not, and is kept. The CA holder's own write, which `own_writes` admits while no exposed
     // Service names the name.)
+    // (A leaf is this node's if a root it held signed it: by signature alone, not by dates, so a leaf
+    // that outlived its root's period, or a root replaced since, is still taken away.)
+    let roots = ca.held_roots();
     for (key, host, chain) in &released {
-        if lately(tried, key) || !crate::pki::lan::verified_under(&lan.cert, chain, host) {
+        if lately(tried, key) || !roots.iter().any(|root| crate::pki::lan::signed_by(chain, root)) {
             continue;
         }
         tried.insert(key.clone(), now());
@@ -1351,7 +1354,8 @@ async fn say(shared: &Shared, service: &str, tls: Value) -> bool {
     said.is_ok()
 }
 
-/// Order a certificate for `host`, unless one was asked for within `between` seconds.
+/// Order a certificate for `host`, unless one was asked for within `between` seconds. Whether an
+/// order was made (the authority was asked) is what it returns: a host held off orders nothing.
 async fn order(
     shared: &Shared,
     directory: &str,
@@ -1360,16 +1364,34 @@ async fn order(
     of: &Exposed,
     tried: &mut BTreeMap<String, u64>,
     between: u64,
-) {
+) -> bool {
     let me = shared.members.me();
+    let leader = shared.raft.metrics().borrow().current_leader;
     let asked = {
         let state = shared.store.lock().expect("nothing panics holding the store");
-        let status = state.store.get(&of.service).and_then(|service| service.status.clone());
-        status.and_then(|status| status["tls"]["at"].as_u64())
+        let tls = state
+            .store
+            .get(&of.service)
+            .and_then(|service| service.status.clone())
+            .map(|status| status["tls"].clone())
+            .unwrap_or_default();
+        // (An `ordering` that the node which wrote it no longer does, having lost the lead and not serving
+        // ingress, is no ask: the host is asked by this leader now, and not held off for an hour.)
+        let by = tls["by"].as_str().unwrap_or_default();
+        let orders = leader == Some(kith_store::node_id(by))
+            || state
+                .store
+                .get(&format!("Node/{by}"))
+                .and_then(|node| node.status.as_ref())
+                .is_some_and(|status| status["serves"]["ingress"] == true);
+        match tls["state"] == "ordering" && !orders {
+            true => None,
+            false => tls["at"].as_u64(),
+        }
     };
     // (Whatever the store says or cannot be told: this node asks once in that time at most.)
     if asked_lately(tried.get(host).copied(), asked, now(), between) {
-        return;
+        return false;
     }
     tried.insert(host.to_string(), now());
     // A certificate there would be nowhere to keep is not asked for.
@@ -1381,7 +1403,7 @@ async fn order(
             json!({ "state": "error", "message": message, "by": me, "at": now() }),
         )
         .await;
-        return;
+        return false;
     }
     // Nor one that the store cannot be told was asked for: the next try would not know.
     if !say(
@@ -1391,7 +1413,7 @@ async fn order(
     )
     .await
     {
-        return;
+        return false;
     }
     eprintln!("kithd: ingress: asking {directory} for a certificate for {host}");
     // (An order has ten minutes: an authority that never finishes holds up no other host's.)
@@ -1414,6 +1436,7 @@ async fn order(
         }
     };
     say(shared, &of.service, tls).await;
+    true
 }
 
 /// How long a certificate the LAN CA signs for a host lasts: short, because there is no
@@ -1559,6 +1582,12 @@ fn to_say(store: &Store, me: &str, holds: Option<&str>) -> Option<String> {
     holds.filter(|holds| says != Some(*holds)).map(str::to_string)
 }
 
+// The batches a thread started (a test's count: the loop runs on the test's own thread).
+#[cfg(test)]
+thread_local! {
+    static BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What the order batches of `run` keep between them: the hosts asked and when, the waits on workers,
 /// and the term whose first order read the store (`ensure_linearizable`).
 #[derive(Default)]
@@ -1572,17 +1601,22 @@ struct Batch {
 
 /// One batch of orders: the account made first where there is none, else the certificates `wanting`
 /// asks for, one after another, from the authority at `directory`. It runs off the loop (`run`), so the
-/// loop keeps looking at the store while an authority takes its time (ten minutes a host at most), and
-/// returns `batch` as it stands when it ends.
+/// loop keeps looking at the store while an authority takes its time (ten minutes a host at most).
+/// It returns `batch` as it stands when it ends, and whether it made progress: the account was made, or
+/// an order was made. A batch that ended early (a wait, a failed read, a failed account write) or that
+/// asked for nothing has not, and the loop waits a minute before the next one.
 async fn order_batch(
     shared: Arc<Shared>,
+    prefix: Ipv6Addr,
     directory: String,
     account: Option<acme::Account>,
     wanting: Vec<(String, Exposed)>,
     leading: bool,
     term: u64,
     mut batch: Batch,
-) -> Batch {
+) -> (Batch, bool) {
+    #[cfg(test)]
+    BATCHES.with(|n| n.set(n.get() + 1));
     let shared: &Shared = &shared;
     let Some(account) = account else {
         let made = acme::Account::generate().map(|key| json!({ "key": BASE64.encode(key) }));
@@ -1590,10 +1624,10 @@ async fn order_batch(
             Ok(data) => put(shared, ACCOUNT, data).await,
             Err(e) => Err(e),
         };
-        if let Err(e) = put {
+        if let Err(e) = &put {
             eprintln!("kithd: ingress: keeping an ACME account key: {e}");
         }
-        return batch;
+        return (batch, put.is_ok());
     };
     // A worker answers a challenge with the thumbprint its view holds: none is asked for until each that
     // serves ingress says it has it (its view may be any while behind). The store's change when one says
@@ -1611,7 +1645,7 @@ async fn order_batch(
             );
         }
         batch.waited = waits;
-        return batch;
+        return (batch, false);
     }
     // Waited long enough on one that never said: asked anyway, and a host that fails so is asked again in
     // fifteen minutes, not an hour.
@@ -1632,18 +1666,31 @@ async fn order_batch(
             Ok(Ok(_)) => batch.read_term = Some(term),
             Ok(Err(e)) => {
                 eprintln!("kithd: ingress: no certificate is asked for yet, the store is not read: {e}");
-                return batch;
+                return (batch, false);
             }
             Err(_) => {
                 eprintln!("kithd: ingress: no certificate is asked for yet, the store is not read in time");
-                return batch;
+                return (batch, false);
             }
         }
     }
+    let mut progressed = false;
     for (host, of) in &wanting {
+        // (The store is read again before each order: a host that one before it took too long for may have
+        // been removed from its Service, or moved to the cluster's CA, since this batch began.)
+        let still = {
+            let state = shared.store.lock().expect("nothing panics holding the store");
+            let (hosts, _) = exposed(&state.store, prefix);
+            hosts
+                .iter()
+                .any(|(name, now_of)| name == host && now_of.service == of.service && !now_of.cluster)
+        };
+        if !still {
+            continue;
+        }
         let before = batch.tried.get(host).copied();
         let pause = between(batch.hurried.contains(host));
-        order(shared, &directory, &account, host, of, &mut batch.tried, pause).await;
+        progressed |= order(shared, &directory, &account, host, of, &mut batch.tried, pause).await;
         // (What the pause after an order is: set by how that order was asked.)
         if batch.tried.get(host).copied() != before {
             if past {
@@ -1653,7 +1700,17 @@ async fn order_batch(
             }
         }
     }
-    batch
+    (batch, progressed)
+}
+
+/// The order batch in hand, awaited where it runs: pending while none does (`run` selects on it).
+async fn finished(
+    task: &mut Option<tokio::task::JoinHandle<(Batch, bool)>>,
+) -> Result<(Batch, bool), tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Until told to stop: with `strays` (`--ingress`), serve ports 443 and 80 from what the store
@@ -1688,9 +1745,10 @@ pub async fn run(
     let mut saying: Option<(String, Instant)> = None;
     // (The order batch's state while none runs; while one does, it is with the task, `ordering`.)
     let mut batch = Some(Batch::default());
-    let mut ordering: Option<tokio::task::JoinHandle<Batch>> = None;
-    // (Told when a batch ends, so that the next one is started at once, not at the next change or minute.)
-    let ended = Arc::new(tokio::sync::Notify::new());
+    let mut ordering: Option<tokio::task::JoinHandle<(Batch, bool)>> = None;
+    // (Set by a batch that made no order or ended early: the next one is not started at once. It waits for a
+    // change in the store or a minute, as the loop did before, and is cleared by either.)
+    let mut hold = false;
     loop {
         let (leading, term) = {
             let metrics = shared.raft.metrics().borrow().clone();
@@ -1757,19 +1815,9 @@ pub async fn run(
                 }
             }
         }
-        // A batch that ended hands its state back. One batch runs at a time, off the loop, so the loop
-        // keeps looking at the store while an authority takes its time (ten minutes a host at most).
-        if ordering.as_ref().is_some_and(|task| task.is_finished()) {
-            if let Some(task) = ordering.take() {
-                batch = Some(match task.await {
-                    Ok(back) => back,
-                    Err(e) => {
-                        eprintln!("kithd: ingress: an order batch ended without its state: {e}");
-                        Batch::default()
-                    }
-                });
-            }
-        }
+        // One batch runs at a time, off the loop, so the loop keeps looking at the store while an
+        // authority takes its time (ten minutes a host at most). A batch that ends hands its state back
+        // in the select below, the moment it ends.
         match acme.as_deref() {
             // (Not ordering any more: the batch in hand stops, and the next one starts from nothing.)
             _ if !orders => {
@@ -1778,33 +1826,43 @@ pub async fn run(
                     batch = Some(Batch::default());
                 }
             }
-            Some(directory) if !wanting.is_empty() => {
+            Some(directory) if !wanting.is_empty() && !hold => {
                 if let Some(state) = batch.take() {
-                    let task = order_batch(
+                    ordering = Some(tokio::spawn(order_batch(
                         shared.clone(),
+                        prefix,
                         directory.to_string(),
                         account,
                         wanting,
                         leading,
                         term,
                         state,
-                    );
-                    let told = ended.clone();
-                    let task = async move {
-                        let back = task.await;
-                        told.notify_one();
-                        back
-                    };
-                    ordering = Some(tokio::spawn(task));
+                    )));
                 }
             }
             _ => {}
         }
-        tokio::select! {
-            _ = generation.changed() => {}
-            () = tokio::time::sleep(Duration::from_secs(60)) => {}
-            () = ended.notified() => {}
+        let ended = tokio::select! {
+            _ = generation.changed() => None,
+            () = tokio::time::sleep(Duration::from_secs(60)) => None,
+            ended = finished(&mut ordering) => Some(ended),
             _ = stopping.changed() => break,
+        };
+        match ended {
+            // (A batch that ended: one that made no order, or ended early, is not followed at once.)
+            Some(Ok((back, progressed))) => {
+                ordering = None;
+                batch = Some(back);
+                hold = !progressed;
+            }
+            Some(Err(e)) => {
+                ordering = None;
+                eprintln!("kithd: ingress: an order batch ended without its state: {e}");
+                batch = Some(Batch::default());
+                hold = true;
+            }
+            // (Woken by a change in the store or by the minute: the next batch may start.)
+            None => hold = false,
         }
     }
     if let Some(task) = ordering.take() {
@@ -4223,5 +4281,161 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
             .expect("the cluster certificate is made though the ports are busy");
         stop.send(true).unwrap();
         looping.await.unwrap();
+    }
+
+    /// One Service of a leader that serves ingress through the worker `edge`, applied with `source`.
+    async fn leader_with_services(tag: &str, source: &str) -> Arc<Shared> {
+        use crate::cluster::{Cluster, pinned_peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of(tag, control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let edge = "apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: edge }\nspec: {}\n";
+        let edge = Resource::from_source(edge).unwrap().remove(0).unwrap();
+        let apply = kith_store::Command::Apply {
+            resources: vec![edge],
+            at: now(),
+        };
+        shared.submit(apply).await.unwrap();
+        let serves = kith_store::Command::Patch {
+            statuses: vec![(
+                "Node/edge".to_string(),
+                serde_json::Map::from_iter([("serves".to_string(), json!({ "ingress": true }))]),
+            )],
+        };
+        shared.submit(serves).await.unwrap();
+        let resources = Resource::from_source(source).unwrap().into_iter().map(Result::unwrap);
+        let apply = kith_store::Command::Apply {
+            resources: resources.collect(),
+            at: now(),
+        };
+        shared.submit(apply).await.unwrap();
+        shared
+    }
+
+    /// A Service `name` of namespace shop that exposes `host` by ACME, as a document of a source.
+    fn exposed_service(name: &str, host: &str) -> String {
+        format!(
+            "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: {name}, namespace: shop }}\n\
+             spec: {{ selector: {{ app: {name} }}, ports: [{{ port: 80 }}], expose: {{ host: {host}, via: edge }} }}\n---\n"
+        )
+    }
+
+    /// An authority that refuses every request at once and counts the connections it gets. With
+    /// `holds_first`, the first connection is kept open unanswered (the order it carries hangs until
+    /// `held` is cleared).
+    struct Refuser {
+        base: String,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        held: Arc<Mutex<Vec<TcpStream>>>,
+    }
+
+    async fn refuser(holds_first: bool) -> Refuser {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}/directory", listener.local_addr().unwrap().port());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let (count, keep) = (hits.clone(), held.clone());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                if holds_first && n == 0 {
+                    keep.lock().unwrap().push(socket);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let refused = b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = socket.write_all(refused).await;
+                });
+            }
+        });
+        Refuser { base, hits, held }
+    }
+
+    /// Holds `what` until `done` says so, or panics after twenty seconds.
+    async fn settles(what: &str, done: impl Fn() -> bool) {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(20), wait).await.is_err() {
+            panic!("{what}");
+        }
+    }
+
+    /// An order the authority refuses at once does not start the next batch at once: the batches that
+    /// ran in two seconds are the account's, the refused order's and one that asked nothing (audit,
+    /// the loop was woken at once after every batch, however little it did).
+    #[tokio::test]
+    async fn a_refused_order_does_not_wake_the_loop_again_at_once() {
+        let shared = leader_with_services("refused-batches", &exposed_service("nas", "nas.example.org")).await;
+        let refuser = refuser(false).await;
+        BATCHES.with(|n| n.set(0));
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), Some(refuser.base.clone()), None, stopping));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let batches = BATCHES.with(|n| n.get());
+        stop.send(true).unwrap();
+        looping.await.unwrap();
+        assert!(batches <= 3, "{batches} batches in two seconds: a batch that asked nothing wakes the loop at once");
+        assert_eq!(refuser.hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the refused host is asked once");
+    }
+
+    /// An `ordering` status whose node no longer orders is not an order asked: the host is asked by this
+    /// leader now (audit, the status of a node that lost the lead held every node off for an hour).
+    #[tokio::test]
+    async fn an_ordering_status_of_a_node_that_no_longer_orders_is_not_an_ask() {
+        let shared = leader_with_services("stale-ordering", &exposed_service("nas", "stale.example.org")).await;
+        let said = kith_store::Command::Patch {
+            statuses: vec![(
+                "Service/shop/nas".to_string(),
+                serde_json::Map::from_iter([(
+                    "tls".to_string(),
+                    json!({ "state": "ordering", "by": "gone", "at": now() }),
+                )]),
+            )],
+        };
+        shared.submit(said).await.unwrap();
+        let refuser = refuser(false).await;
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), Some(refuser.base.clone()), None, stopping));
+        let asked = refuser.hits.clone();
+        settles("the host is asked by this leader", || asked.load(std::sync::atomic::Ordering::SeqCst) >= 1).await;
+        stop.send(true).unwrap();
+        looping.await.unwrap();
+    }
+
+    /// A host removed while an earlier order hangs is not ordered when its turn comes: the batch looks at
+    /// the store again before each order (audit: put() would write a Secret no Service names).
+    #[tokio::test]
+    async fn a_host_removed_while_an_earlier_order_hangs_is_not_ordered() {
+        let source = exposed_service("first", "a-first.example.org") + &exposed_service("second", "b-second.example.org");
+        let shared = leader_with_services("recheck-order", &source).await;
+        let refuser = refuser(true).await;
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), Some(refuser.base.clone()), None, stopping));
+        let asked = refuser.hits.clone();
+        settles("the first host's order is under way", || asked.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+        let gone = kith_store::Command::Delete {
+            key: "Service/shop/second".into(),
+        };
+        shared.submit(gone).await.unwrap();
+        refuser.held.lock().unwrap().clear();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let hits = refuser.hits.load(std::sync::atomic::Ordering::SeqCst);
+        stop.send(true).unwrap();
+        looping.await.unwrap();
+        assert_eq!(hits, 1, "the host removed meanwhile is asked anyway");
     }
 }

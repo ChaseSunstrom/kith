@@ -492,6 +492,15 @@ fn released_lan_leaf(store: &Store, prefix: Ipv6Addr, node: &str, key: &str) -> 
     if !holder || !lan_leaf {
         return Err(not_made(key, "only the LAN CA's holder takes away a LAN leaf"));
     }
+    // (Only a certificate the LAN root issued: a Secret a user applied under a LAN name is not this node's
+    // to take away, whatever its name says.)
+    let issued = store
+        .get(key)
+        .and_then(|leaf| leaf.spec["data"]["tls.crt"].as_str())
+        .is_some_and(crate::pki::lan::issued_under_lan_root);
+    if !issued {
+        return Err(not_made(key, "only a certificate the LAN root issued is taken away"));
+    }
     let (hosts, _) = crate::ingress::exposed(store, prefix);
     match hosts.iter().any(|(host, e)| crate::ingress::tls_secret(host, e) == key) {
         true => Err(not_made(key, "a Service names that LAN name")),
@@ -2572,10 +2581,12 @@ mod tests {
         let (mut store, nodes) = required(&ca, &["a", "b"]);
         let (a, b) = (&nodes[0], &nodes[1]);
         let id = pki::fingerprint(&ca.cert).unwrap();
+        // A leaf the LAN root signed (what `keep_lan` made), under each name.
+        let (leaf, _) = pki::lan::Lan::create().unwrap().issue("old").unwrap();
         let lan = |name: &str| {
             resource(serde_json::json!({
                 "apiVersion": kith_api::API_VERSION, "kind": "Secret",
-                "metadata": { "name": name, "namespace": "default" }, "spec": { "data": {} },
+                "metadata": { "name": name, "namespace": "default" }, "spec": { "data": { "tls.crt": leaf } },
             }))
         };
         store.apply(lan("tls-old.kith.local")).unwrap();
@@ -2608,5 +2619,31 @@ mod tests {
         let mine: std::collections::BTreeSet<&str> = CLASSES.iter().filter(|(_, yes)| *yes).map(|(k, _)| *k).collect();
         let workers: std::collections::BTreeSet<&str> = crate::worker::WRITES.iter().copied().collect();
         assert_eq!(mine, workers, "CLASSES and worker::WRITES disagree");
+    }
+
+    /// The CA holder takes away a LAN-name Secret only where the LAN root made its leaf: a leaf another
+    /// authority made under a LAN-looking name is kept (audit: the name alone decided it).
+    #[test]
+    fn own_writes_signed_a_released_secret_must_be_a_lan_root_leaf() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b"]);
+        let a = &nodes[0];
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let other = ca.lan(&["home.lan".to_string()]).unwrap();
+        let (chain, _) = other
+            .issue_host("old.home.lan", kith_api::store::now(), Duration::from_secs(600))
+            .unwrap();
+        let secret = resource(serde_json::json!({
+            "apiVersion": kith_api::API_VERSION, "kind": "Secret",
+            "metadata": { "name": "tls-old.kith.local", "namespace": "default" },
+            "spec": { "data": { "tls.crt": chain, "tls.key": "unused" } },
+        }));
+        store.apply(secret).unwrap();
+        let command = Command::Delete {
+            key: "Secret/default/tls-old.kith.local".into(),
+        };
+        let entry = sign(a, &id, &command).unwrap();
+        let said = crate::access_sign::admit(&store, &id, &entry, kith_store::node_id("a"));
+        assert!(said.is_err(), "a leaf the LAN root did not make is not taken away: {said:?}");
     }
 }

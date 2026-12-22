@@ -74,6 +74,12 @@ static UNSET: AtomicBool = AtomicBool::new(false);
 /// set to or kept at: `serve` marks its answer so (`VOUCH`), and a member does not follow a leader
 /// without the mark that is hours from its own clock (see `ask`).
 static VOUCHED: AtomicBool = AtomicBool::new(false);
+/// Whether this node's clock is confirmed: set, and kept at the time the operator's server (or a marked
+/// leader) gave. A LAN root is replaced only while it is (`pki::lan`).
+pub fn confirmed() -> bool {
+    !UNSET.load(Ordering::Relaxed) && VOUCHED.load(Ordering::Relaxed)
+}
+
 /// The header `/v1/clock` says `server` in beside the time, while `VOUCHED`. (Left out, the time is
 /// taken as no server's: a node of the version before the mark says none.)
 const VOUCH: &str = "kith-clock";
