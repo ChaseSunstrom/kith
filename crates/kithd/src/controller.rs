@@ -141,6 +141,10 @@ struct Slot {
     tuned: Option<(Option<u64>, Option<u64>)>,
     /// Its template says `priority: idle` (T-1118): its cgroup is told so once it runs.
     idle: bool,
+    /// A VM replica that a migration to this node is streaming into (T-1270): started paused with its
+    /// incoming flags, and told where from by its control socket. Not in its mark: the switch that makes
+    /// it the replica's own leaves the unit it started as running.
+    incoming: bool,
     handle: Option<Handle>,
     state: &'static str,
     restarts: u32,
@@ -244,6 +248,14 @@ pub const UNITS: &str = "/run/kith/units";
 
 /// What a unit was started as: what `differs` compares, hashed (its values hold secrets). A
 /// kithd started again takes back a running unit only if its slot's mark is the same.
+/// What a pass takes of the unit wanted now (`new`) into the slot (`slot`) that is the same unit: nothing is
+/// started over for these. `incoming` is one of them: the switch that makes a streamed-in replica the replica's own
+/// ends its incoming state, and a slot that kept it would start the machine over as an incoming one at its next
+/// start.
+fn refreshed(slot: &mut Slot, new: &Slot) {
+    (slot.revision, slot.init, slot.after, slot.incoming) = (new.revision, new.init, new.after, new.incoming);
+}
+
 fn mark(slot: &Slot) -> String {
     use sha2::Digest;
     let what = format!(
@@ -1988,6 +2000,20 @@ impl Controller {
                 let bound = |status: &Value| status["nodes"][replica.to_string()] == *me.unwrap_or_default();
                 allowed && (me.is_none() || resource.status.as_ref().is_some_and(bound))
             };
+            // A replica this node is streaming a migration into (T-1270): its record names this node,
+            // it is not this node's yet, and the record has not failed. It starts paused, with its incoming flags.
+            let incoming = |replica: u32| {
+                let record = resource
+                    .status
+                    .as_ref()
+                    .map(|status| &status[crate::vm_migrate::RECORDS][replica.to_string()]);
+                allowed
+                    && resource.kind == "Workload"
+                    && !here(replica)
+                    && record.is_some_and(|record| {
+                        me.is_some_and(|me| record["to"] == *me) && crate::vm_migrate::is_open(record)
+                    })
+            };
             if (resource.kind == "Job" && !here(0)) || held_alone(&resource.kind, alone) {
                 // Bound here again later, or back from alone, it starts over, like after a restart.
                 self.jobs.remove(&key);
@@ -2034,7 +2060,10 @@ impl Controller {
                     (runs, not_before, RestartPolicy::Never)
                 }
                 _ => (
-                    numbers.into_iter().filter(|replica| here(*replica)).collect(),
+                    numbers
+                        .into_iter()
+                        .filter(|replica| here(*replica) || incoming(*replica))
+                        .collect(),
                     Instant::now(),
                     template.restart_policy.clone().unwrap_or(RestartPolicy::Always),
                 ),
@@ -2109,6 +2138,18 @@ impl Controller {
                         note.push(why);
                     }
                     continue;
+                }
+                // A migration this node is the source of (T-1270): its record says `listening`, and the
+                // driver streams the replica to the node it names. Asked again each pass: a driver already
+                // going refuses the ask, and says nothing.
+                let leaving = me.is_some_and(|me| {
+                    resource.status.as_ref().is_some_and(|status| {
+                        let record = &status[crate::vm_migrate::RECORDS][replica.to_string()];
+                        here(replica) && record["phase"] == "listening" && record["to"] != *me
+                    })
+                });
+                if leaving {
+                    tokio::spawn(crate::vm_migrate::drive_out(shared.clone(), key.clone(), replica));
                 }
                 // Which generation of the replica is wanted: the second where a rolling update has
                 // started it beside the old (see `gens`); one found running as it, by a kithd that
@@ -2201,6 +2242,7 @@ impl Controller {
                             accounted: false,
                             tuned: None,
                             idle: template.priority == Some(kith_api::kinds::Priority::Idle),
+                            incoming: incoming(replica),
                             handle: None,
                             state: "pending",
                             restarts: 0,
@@ -2616,7 +2658,7 @@ impl Controller {
             match self.slots.get_mut(&id) {
                 Some(slot) if slot.leaving => {}
                 Some(slot) if !differs(&new, slot) => {
-                    (slot.revision, slot.init, slot.after) = (new.revision, new.init, new.after);
+                    refreshed(slot, &new);
                     // A ConfigMap or a Secret that changed: written again where it is mounted,
                     // all its files at once, and nothing is started over. (One that can no
                     // longer be read changes nothing, as with a value.)
@@ -2631,6 +2673,21 @@ impl Controller {
                 }
                 Some(_) => {}
                 None => drop(self.slots.insert(id, new)),
+            }
+        }
+        // A VM that a migration streamed in started paused, and the store places its replica here now (the switch):
+        // it is started, whatever kithd it was started under (T-1270). One pass asks again what one could not do.
+        for slot in self.slots.values() {
+            let running = slot.handle.is_some() && slot.state == "running" && !slot.leaving && !slot.incoming;
+            let waiting = || crate::vm_migrate::waiting_dir(&state, &slot.owner, slot.replica);
+            if let Some(dir) = waiting().filter(|_| running && matches!(slot.run, Run::Exec(_))) {
+                tokio::spawn(crate::vm_migrate::cutover(dir));
+            }
+            // And one a move streamed out of here is paused till the switch: where that does not come, it runs on.
+            let leaving = || crate::vm_migrate::leaving_dir(&state, &slot.owner, slot.replica);
+            if let Some(dir) = leaving().filter(|_| running && matches!(slot.run, Run::Exec(_))) {
+                let (shared, owner) = (shared.clone(), slot.owner.clone());
+                tokio::spawn(crate::vm_migrate::settle(shared, owner, slot.replica, dir));
             }
         }
         // What a replica mounted of its own goes with it.
@@ -2990,6 +3047,14 @@ impl Controller {
                         let note = handle.note;
                         slot.handle = Some(handle);
                         slot.tuned = None;
+                        // (T-1270: a target's incoming replica is running, so it says `listening`; the source's
+                        // driver starts on that. Said by this node, which the record names as its target.)
+                        if slot.incoming {
+                            let (said, key, replica) = (shared.clone(), slot.owner.clone(), slot.replica);
+                            tokio::spawn(async move {
+                                crate::vm_migrate::say_phase(&said, &key, replica, "listening", None).await
+                            });
+                        }
                         // Why it was replaced for what it wrote stays said while it runs again, once.
                         let replaced = std::mem::take(&mut slot.replaced);
                         let replaced = slot
@@ -3009,6 +3074,15 @@ impl Controller {
                             true => format!("{message}; its devices and name are held until it is gone"),
                             false => message,
                         };
+                        // (A machine that was to be streamed into: the move is off, and says why. The
+                        // source runs on.)
+                        if slot.incoming {
+                            let (said, key, replica) = (shared.clone(), slot.owner.clone(), slot.replica);
+                            let why = format!("its machine did not start on the node it moves to: {message}");
+                            tokio::spawn(async move {
+                                crate::vm_migrate::say_phase(&said, &key, replica, "failed", Some(why)).await
+                            });
+                        }
                         (slot.state, slot.message) = ("failed", Some(message));
                         slot.start_at = Some(Instant::now() + backoff(slot.failures));
                         slot.failures += 1;
@@ -5730,6 +5804,40 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         assert!(slots["b"].start_at.is_none(), "the replica beside it is not touched");
     }
 
+    /// T-1270: the incoming flags are not in a unit's mark, so the switch that makes a streamed-in replica
+    /// the replica's own leaves the unit running as it was started, and a kithd that starts again keeps it.
+    #[test]
+    fn migrate_adopt_the_incoming_flags_are_not_in_the_mark() {
+        let mut slot = slot_of("Workload/default/vm", &[], "machine");
+        let own = mark(&slot);
+        slot.incoming = true;
+        assert_eq!(mark(&slot), own);
+        slot.incoming = false;
+        assert_eq!(mark(&slot), own);
+    }
+
+    /// T-1270: the switch makes the incoming slot the replica's own: the pass that sees the replica here refreshes the
+    /// slot in place (it is not replaced: its unit keeps its pid), and the slot is no longer incoming, so a later
+    /// start of it is a plain one. A slot that was never incoming stays so.
+    #[test]
+    fn migrate_adopt_the_switch_ends_the_slots_incoming_state_in_place() {
+        let mut slot = slot_of("Workload/default/vm", &[], "machine");
+        slot.incoming = true;
+        let own = mark(&slot);
+        let mut wanted = slot_of("Workload/default/vm", &[], "machine");
+        (wanted.revision, wanted.after) = (Some(7), 2);
+        refreshed(&mut slot, &wanted);
+        assert!(!slot.incoming, "the replica is the node's own now");
+        assert_eq!((slot.revision, slot.after), (Some(7), 2));
+        assert_eq!(
+            mark(&slot),
+            own,
+            "its unit is the one it was started as: adopted, not restarted"
+        );
+        refreshed(&mut slot, &wanted);
+        assert!(!slot.incoming);
+    }
+
     /// A slot of `owner`, with the device nodes `devices`, that runs the container `name`.
     fn slot_of(owner: &str, devices: &[&str], name: &str) -> Slot {
         let container: Container = serde_json::from_value(json!({ "name": name, "image": "img" })).unwrap();
@@ -5762,6 +5870,7 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
             accounted: false,
             tuned: None,
             idle: false,
+            incoming: false,
             handle: None,
             state: "pending",
             restarts: 0,

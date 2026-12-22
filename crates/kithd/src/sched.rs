@@ -216,10 +216,14 @@ pub(crate) fn seen_at(shared: &Shared, now: Instant) -> impl Fn(&str) -> (Option
     }
 }
 
-/// Placement and the device ownership it was based on, from one store read.
-struct Decision {
-    nodes: Vec<Node>,
-    replicas: Vec<Replica>,
+/// Placement and what it was based on, from one store read: the nodes as they are, the replicas,
+/// who holds which devices, and where each open migration goes, by replica id. A migration's
+/// destination is not free for anything else while its record lives: `made` is worked out with
+/// that slot taken, and a refusal reads the nodes as they are.
+pub(crate) struct Decision {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) replicas: Vec<Replica>,
+    pub(crate) incoming: BTreeMap<String, String>,
     made: Plan,
     claims: crate::claims::Claims,
     seats: crate::seats::Holders,
@@ -227,7 +231,7 @@ struct Decision {
 
 /// The nodes, the replicas asked to be placed and where the scheduler puts them. `drain` is a
 /// node to plan with its drain on, as `kith node drain` would leave it.
-fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> Decision {
+pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> Decision {
     let node = |node: &Resource| {
         let (capacity, lost_for) = seen(&node.metadata.name);
         let (cpu, memory) = capacity.unwrap_or_default();
@@ -361,7 +365,31 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> De
             });
         }
     }
-    let mut made = kith_sched::schedule(&nodes, &replicas, grace);
+    // An open migration's slot on its destination: the plan is made with it taken (the replica
+    // itself is still where it is bound until the switch).
+    let mut incoming: BTreeMap<String, String> = BTreeMap::new();
+    for resource in owners(store) {
+        let Some(records) = resource
+            .status
+            .as_ref()
+            .and_then(|s| s[crate::vm_migrate::RECORDS].as_object())
+        else {
+            continue;
+        };
+        for (replica, record) in records {
+            if let (true, Some(to)) = (crate::vm_migrate::is_open(record), record["to"].as_str()) {
+                incoming.insert(format!("{}#{replica}", resource.key()), to.to_string());
+            }
+        }
+    }
+    let mut taken = nodes.clone();
+    for replica in &replicas {
+        let Some(to) = incoming.get(&replica.id) else { continue };
+        if let Some(node) = taken.iter_mut().find(|node| node.name == *to) {
+            node.capacity = less(node.capacity, Some(&replica.requests));
+        }
+    }
+    let mut made = kith_sched::schedule(&taken, &replicas, grace);
     // (One that fits nowhere, and asks for what some node's policy refuses: said, so that
     // "missing required labels" is not all there is to go on.)
     for (id, why) in &mut made.unschedulable {
@@ -376,6 +404,7 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> De
     Decision {
         nodes,
         replicas,
+        incoming,
         made,
         claims,
         seats,
@@ -385,15 +414,14 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> De
 type Statuses = Vec<(String, Option<Value>)>;
 
 fn plan(store: &Store, seen: Seen, grace: Duration) -> (Writes, Statuses) {
-    let Decision {
-        nodes,
-        made,
-        claims,
-        seats,
-        ..
-    } = decide(store, seen, grace, None);
-    let mut claimed = crate::claims::writes(store, claims);
-    claimed.extend(crate::seats::writes(store, seats));
+    let mut decision = decide(store, seen, grace, None);
+    let mut claimed = crate::claims::writes(store, std::mem::take(&mut decision.claims));
+    claimed.extend(crate::seats::writes(store, std::mem::take(&mut decision.seats)));
+    let (nodes, made) = (&decision.nodes, &decision.made);
+    // Ready: heard from, has said what it has, and not lost past the grace. A replica that is moving
+    // keeps its node while that node is Ready, a drained one too: the drain is what moves it.
+    let ready = |name: &str| nodes.iter().any(|node| node.name == name && node.lost_for.is_none());
+    let now = crate::vm_migrate::now_secs();
     let guarded = guarded(store);
     let of = |key: &str, by_id: &BTreeMap<String, String>| {
         let mine = by_id.iter().filter_map(|(id, value)| {
@@ -416,16 +444,26 @@ fn plan(store: &Store, seen: Seen, grace: Duration) -> (Writes, Statuses) {
         // A Job that is over keeps the node that ran it.
         let mut want = Vec::new();
         if resource.kind == "NodeWorkload" {
-            if let Some(bound) = every_node(resource, &nodes, grace, control_only(&guarded, resource)) {
+            if let Some(bound) = every_node(resource, nodes, grace, control_only(&guarded, resource)) {
                 want.push(("replicas", Value::from(bound.len())));
                 want.push(("nodes", Value::Object(bound)));
             }
         } else if wants(resource).is_some() {
-            want.push(("nodes", of(&key, &made.bind)));
+            // A replica with a migration record stays on its node until the switch, which moves it.
+            let replicas = resource.spec["replicas"].as_u64().unwrap_or(1);
+            // (A record whose spec changed, whose VM can no longer move, whose `to` is not Ready, or that
+            // ran past its cap fails first: its replica is then placed as any other.)
+            let records = status[crate::vm_migrate::RECORDS].clone();
+            let records = crate::vm_migrate::recheck(store, &key, &resource.spec, records, &ready, &decision, now);
+            let (mut bound, mut open) =
+                crate::vm_migrate::switch(status, &records, of(&key, &made.bind), replicas, &ready);
+            crate::vm_migrate::drained(store, resource, &mut bound, &mut open, &ready, &decision, now);
+            want.push(("nodes", bound));
             want.push(("unschedulable", of(&key, &made.unschedulable)));
             // Something to show when no node says anything (none yet, or none any more).
             if resource.kind == "Workload" {
                 want.push(("replicas", Value::from(resource.spec["replicas"].as_u64().unwrap_or(1))));
+                want.push((crate::vm_migrate::RECORDS, open));
             }
         }
         for (field, value) in want {
@@ -2090,5 +2128,233 @@ spec: { template: { containers: [{ name: run, image: img, volumeMounts: [{ volum
             writes.iter().all(|(_, fields)| !fields.contains_key("primary")),
             "{writes:?}"
         );
+    }
+
+    /// A Workload (`web`, two replicas of one CPU each) whose status says `status`.
+    fn web_with(status: Value) -> Store {
+        let mut store = Store::default();
+        for resource in Resource::from_source(CLUSTER).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        store.set_status("Workload/default/web", Some(status)).unwrap();
+        store
+    }
+
+    #[test]
+    fn migrate_switch_keeps_a_replica_on_its_source_while_its_record_lives() {
+        // a has one CPU for the two replicas: the scheduler would move one to b, the record keeps it on a.
+        // The record can only move a VM, so web is a VM Workload here (two replicas, on a and b).
+        let mut store = Store::default();
+        let vm = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: web }
+spec:
+  replicas: 2
+  template:
+    vms: [{ name: machine, memory: 1Gi, disks: [{ path: /srv/os.img, readOnly: true }] }]
+";
+        for resource in Resource::from_source(&format!("{CLUSTER}---{vm}")).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        // (A record as the API writes it: the Workload's spec and the time of the ask.)
+        let spec = store.get("Workload/default/web").unwrap().spec.clone();
+        let record = json!({ "to": "b", "phase": "streaming", "at": crate::vm_migrate::now_secs(), "spec": spec });
+        let nodes = json!({ "0": "a", "1": "a" });
+        store
+            .set_status(
+                "Workload/default/web",
+                Some(json!({ "nodes": nodes, "migrations": { "0": record } })),
+            )
+            .unwrap();
+        let there = |node: &str| match node {
+            "a" => (Some((1.0, 8e9)), None),
+            _ => (Some((4.0, 8e9)), None),
+        };
+        let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+        kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+        let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
+        assert_eq!(status["nodes"]["0"], json!("a"), "{status}");
+        assert_eq!(status["migrations"]["0"]["phase"], json!("streaming"), "{status}");
+    }
+
+    #[test]
+    fn migrate_switch_moves_a_completed_replica_to_its_destination_and_clears_the_record() {
+        let mut store = web_with(json!({
+            "nodes": { "0": "a", "1": "a" },
+            "migrations": { "0": { "to": "b", "phase": "completed" } }
+        }));
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+        kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+        let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
+        assert_eq!(status["nodes"], json!({ "0": "b", "1": "a" }), "{status}");
+        assert_eq!(status["migrations"], json!({}), "{status}");
+    }
+
+    /// CLUSTER with the VM Workload `web` (two replicas) in place of the exec one, and node a's spec `a`.
+    fn vm_web(a: &str) -> Store {
+        let cluster = CLUSTER.replace(
+            "metadata: { name: a }\nspec: {}",
+            &format!("metadata: {{ name: a }}\nspec: {a}"),
+        );
+        let vm = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: web }
+spec:
+  replicas: 2
+  template:
+    vms: [{ name: machine, memory: 1Gi, disks: [{ path: /srv/os.img, readOnly: true }] }]
+";
+        let mut store = Store::default();
+        for resource in Resource::from_source(&format!("{cluster}---{vm}")).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        store
+    }
+
+    /// `web`'s replicas 0 and 1 on a, with `record` as replica `replica`'s migration record (its spec as the store has it).
+    fn migrating(store: &mut Store, replica: &str, mut record: Value) {
+        record["spec"] = store.get("Workload/default/web").unwrap().spec.clone();
+        let migrations = json!({ replica: record });
+        store
+            .set_status(
+                "Workload/default/web",
+                Some(json!({ "nodes": { "0": "a", "1": "a" }, "migrations": migrations })),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn migrate_switch_does_not_pin_a_replica_whose_source_is_not_ready() {
+        let mut store = vm_web("{}");
+        migrating(
+            &mut store,
+            "0",
+            json!({ "to": "b", "phase": "streaming", "at": crate::vm_migrate::now_secs() }),
+        );
+        // a has been lost past the grace: it is not Ready, so its replica is not kept on it.
+        let there = |node: &str| match node {
+            "a" => (Some((1.0, 8e9)), Some(Duration::from_secs(301))),
+            _ => (Some((4.0, 8e9)), None),
+        };
+        let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+        kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+        let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
+        assert_ne!(status["nodes"]["0"], json!("a"), "{status}");
+    }
+
+    /// `web`'s status after a round of the scheduler, its two nodes there with room.
+    fn round(store: &mut Store) -> Value {
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        let (fields, _) = plan(store, &there, Duration::from_secs(300));
+        kith_store::run(store, Command::Patch { statuses: fields }).unwrap();
+        store.get("Workload/default/web").unwrap().status.clone().unwrap()
+    }
+
+    /// A drain moves the VMs of its node as they run: each replica is asked to move to where the scheduler
+    /// takes it, and stays till its switch. One whose move failed, or that cannot move, is stopped and
+    /// started again there, as every replica was before; and the drain waits for no move that is over.
+    #[test]
+    fn a_drain_moves_a_vm_as_it_runs_and_restarts_one_that_cannot() {
+        let drained = format!("{{ taints: [{{ key: {}, effect: noExecute }}] }}", kith_sched::DRAIN);
+        let on_a = json!({ "nodes": { "0": "a", "1": "a" } });
+        let web = "Workload/default/web";
+        let mut store = vm_web(&drained);
+        store.set_status(web, Some(on_a.clone())).unwrap();
+        // Until every member takes the word of a node on it, nothing is asked: it is as it was.
+        let status = round(&mut store.clone());
+        assert_eq!(status["nodes"], json!({ "0": "b", "1": "b" }), "{status}");
+        assert!(status["migrations"].is_null(), "{status}");
+        store.mark_moves();
+        let status = round(&mut store);
+        assert_eq!(status["nodes"], on_a["nodes"], "each stays till its switch: {status}");
+        for replica in ["0", "1"] {
+            let record = &status["migrations"][replica];
+            assert_eq!(
+                (&record["to"], &record["phase"]),
+                (&json!("b"), &json!("asked")),
+                "{status}"
+            );
+            assert_eq!(record["spec"], store.get(web).unwrap().spec);
+        }
+        // A round later nothing is asked again; then one arrived, and the other's move failed.
+        assert_eq!(round(&mut store), status);
+        let mut said = status.clone();
+        said["migrations"]["0"]["phase"] = "completed".into();
+        said["migrations"]["1"]["phase"] = "failed".into();
+        said["migrations"]["1"]["reason"] = "boom".into();
+        store.set_status(web, Some(said)).unwrap();
+        let status = round(&mut store);
+        assert_eq!(status["nodes"], json!({ "0": "b", "1": "b" }), "{status}");
+        assert_eq!(
+            status["migrations"]["1"]["reason"], "boom",
+            "why it was restarted: {status}"
+        );
+        assert!(status["migrations"]["0"].is_null(), "{status}");
+        // A VM with a writable disk of its node does not move so: stopped and started again, at once.
+        let mut store = vm_web(&drained);
+        store.mark_moves();
+        let mut written = store.get(web).unwrap().clone();
+        written.spec["template"]["vms"][0]["disks"][0]["readOnly"] = false.into();
+        store.apply(written).unwrap();
+        store.set_status(web, Some(on_a.clone())).unwrap();
+        let status = round(&mut store);
+        assert_eq!(status["nodes"], json!({ "0": "b", "1": "b" }), "{status}");
+        assert!(status["migrations"].is_null(), "{status}");
+        // And a node that is only cordoned keeps what it runs, as ever.
+        let mut store = vm_web("{ unschedulable: true }");
+        store.mark_moves();
+        store.set_status(web, Some(on_a.clone())).unwrap();
+        let status = round(&mut store);
+        assert_eq!(status["nodes"], on_a["nodes"], "{status}");
+    }
+
+    /// A move that is going goes on when its source starts to drain (that is what the drain is for); a
+    /// record that failed long ago is no reason to stop a VM that could move now.
+    #[test]
+    fn a_drain_waits_for_a_move_that_is_going_and_asks_anew_after_an_old_failure() {
+        let mut store = vm_web(&format!(
+            "{{ taints: [{{ key: {}, effect: noExecute }}] }}",
+            kith_sched::DRAIN
+        ));
+        store.mark_moves();
+        let now = crate::vm_migrate::now_secs();
+        migrating(&mut store, "0", json!({ "to": "b", "phase": "streaming", "at": now }));
+        let status = round(&mut store);
+        assert_eq!(status["nodes"]["0"], "a", "{status}");
+        assert_eq!(status["migrations"]["0"]["phase"], "streaming", "{status}");
+        let old = json!({ "to": "b", "phase": "failed", "at": now - 86_400, "reason": "boom" });
+        migrating(&mut store, "0", old);
+        let status = round(&mut store);
+        assert_eq!(status["nodes"]["0"], "a", "{status}");
+        assert_eq!(status["migrations"]["0"]["phase"], "asked", "{status}");
+    }
+
+    /// The reason a move failed is kept, and holds its replica nowhere.
+    #[test]
+    fn a_failed_move_does_not_pin_its_replica() {
+        let mut store = vm_web("{ taints: [{ key: gone, effect: noExecute }] }");
+        let record = json!({ "to": "b", "phase": "failed", "at": 1, "reason": "boom" });
+        migrating(&mut store, "0", record);
+        let status = round(&mut store);
+        assert_eq!(status["nodes"]["0"], "b", "{status}");
+        assert_eq!(status["migrations"]["0"]["reason"], "boom", "{status}");
+    }
+
+    #[test]
+    fn migrate_switch_drops_a_record_for_a_replica_the_spec_no_longer_has() {
+        let mut store = vm_web("{}");
+        migrating(
+            &mut store,
+            "2",
+            json!({ "to": "b", "phase": "streaming", "at": crate::vm_migrate::now_secs() }),
+        );
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+        kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+        let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
+        assert_eq!(status["migrations"], json!({}), "{status}");
     }
 }

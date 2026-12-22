@@ -363,7 +363,8 @@ fn rules(
         | Command::MarkWitnessed
         | Command::MarkHooks
         | Command::MarkRegistration
-        | Command::MarkDrain => {
+        | Command::MarkDrain
+        | Command::MarkMoves => {
             let made = kith_store::came_in(&command);
             match kith_store::format_of(store) >= made {
                 true => Ok(command),

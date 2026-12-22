@@ -11,12 +11,15 @@
 //! placement is switched after the stream), so another node with a valid certificate is refused 403 and
 //! cannot overwrite a replica waiting in `inmigrate`.
 //!
-//! ponytail: nothing calls `migrate_out` yet (slice C2 picks the node and switches the placement after
-//! it), and it takes the pod's name to be the same on both nodes (a replica's name is its owner's).
+//! The source's driver (`drive_out`) is started by the controller for a replica whose record says `listening`.
+//! ponytail: it takes the pod's name to be the same on both nodes (a replica's name is its owner's).
 //!
-//! The target's QEMU starts paused (`-S`, `vm::control`) and stays so after the stream completes: slice C2
-//! starts it (`cont`) only after `migrate_out` returned `Ok`, and must quit it whenever `migrate_out` fails
-//! (the source is then running again, and the target holds a complete copy that nothing else quits).
+//! The target's QEMU starts paused (`-S`, `vm::control`) and stays so after the stream completes: the
+//! target's controller starts it (`cont`, `cutover`) only once the store places the replica on this node (the
+//! switch), and quits it whenever the migration fails (the source is then running again, and the target holds
+//! a complete copy that nothing else quits). A marker file in the replica's directory (`RESUME`) says a
+//! machine was started paused and has not been started yet, so a kithd that starts again after the switch
+//! still does it.
 
 use crate::Shared;
 use crate::access::Caller;
@@ -26,6 +29,7 @@ use crate::view::Upstream;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use hyper_util::rt::TokioIo;
+use serde_json::Value;
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::FileTypeExt;
@@ -101,6 +105,126 @@ async fn ask<T: Send + 'static>(
     let path = path.to_path_buf();
     let done = tokio::task::spawn_blocking(move || call(&mut Qmp::connect(&path, CALL, CALL * 3)?));
     done.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+}
+
+/// The private directory (mode 0700) where the replica `replica` of the Workload `owner` (its store key) keeps
+/// its control socket and its incoming socket on this node. `state` is the state directory; made here, at the
+/// start of the unit that needs it.
+pub(crate) fn incoming_dir(state: &Path, owner: &str, replica: u32) -> Result<PathBuf, String> {
+    let dir = own_dir(state, owner, replica);
+    if dir.as_os_str().len() + 1 + OUT.len().max(INCOMING.len()) > PATH_MAX {
+        return Err(format!(
+            "the state directory's path is too long for a socket in {}",
+            dir.display()
+        ));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for dir in [dir.parent().unwrap_or(&dir), &dir] {
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+/// Where `incoming_dir` puts the replica's directory; nothing is made here.
+fn own_dir(state: &Path, owner: &str, replica: u32) -> PathBuf {
+    state
+        .join(crate::files::REPLICAS)
+        .join(crate::controller::pod_of(owner, replica))
+}
+
+/// The marker in a replica's directory: its machine was started paused, to be started once it is the replica's own.
+const RESUME: &str = "resume";
+
+/// Says (`on`) or says no more that the machine started in `dir` waits for its cutover. A machine started with
+/// no incoming flags is not waiting, so a marker an earlier migration left does not start it.
+pub(crate) fn wait_for_cutover(dir: &Path, on: bool) -> Result<(), String> {
+    let _ = std::fs::remove_file(dir.join(LEAVING)); // (of a machine that ran here before)
+    let marker = dir.join(RESUME);
+    let done = if on {
+        std::fs::write(&marker, b"")
+    } else {
+        std::fs::remove_file(&marker).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
+    };
+    done.map_err(|e| format!("{}: {e}", marker.display()))
+}
+
+/// Whether the machine of the replica `replica` of `owner` was started paused and not started since.
+pub(crate) fn awaits_cutover(state: &Path, owner: &str, replica: u32) -> bool {
+    waiting_dir(state, owner, replica).is_some()
+}
+
+/// The directory of the machine that awaits its cutover, if it does.
+pub(crate) fn waiting_dir(state: &Path, owner: &str, replica: u32) -> Option<PathBuf> {
+    Some(own_dir(state, owner, replica)).filter(|dir| dir.join(RESUME).exists())
+}
+
+/// The target's cutover (T-1270): the machine in `dir`, which the store now places on this node, is started
+/// (`cont`), and no longer waits once it is. A machine that cannot be started yet (or at all) is tried again at the
+/// next pass; one a migration is still going into is left to that. A running machine takes `cont` as no change.
+pub(crate) async fn cutover(dir: PathBuf) {
+    let qmp_path = dir.join(crate::vm::CONTROL);
+    let Some(_busy) = Busy::take(&qmp_path) else { return };
+    match ask(&qmp_path, |qmp| qmp.cont()).await {
+        Ok(()) => {
+            if let Err(e) = wait_for_cutover(&dir, false) {
+                eprintln!("kithd: {e}");
+            }
+        }
+        Err(e) => eprintln!("kithd: starting the migrated machine at {}: {e}", qmp_path.display()),
+    }
+}
+
+/// The marker in a replica's directory: its running machine is being streamed out, and once the stream is
+/// over it is paused. It is this node's to run on until the store says the replica is the other node's.
+const LEAVING: &str = "leaving";
+
+/// The directory of a machine a move out of here left its marker in, if there is one.
+pub(crate) fn leaving_dir(state: &Path, owner: &str, replica: u32) -> Option<PathBuf> {
+    Some(own_dir(state, owner, replica)).filter(|dir| dir.join(LEAVING).exists())
+}
+
+/// Ends, on the source, what a move left open, asked each pass while the marker is in `dir`. The machine is
+/// paused from the end of its stream to the switch, and a driver that ended (with its kithd, say) or a
+/// record the leader failed meanwhile leaves nobody to start it again: with no driver going, a record still
+/// `streaming` is said to have failed, and a machine whose record is not on its way to the other node runs
+/// on. (Only the switch, which takes a `completed` record, starts the copy there: never both.)
+pub(crate) async fn settle(shared: Arc<Shared>, key: String, replica: u32, dir: PathBuf) {
+    let Some(_driving) = Busy::take(&dir.join(OUT)) else {
+        return;
+    };
+    let phase = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        let status = state.store.get(&key).and_then(|live| live.status.as_ref());
+        let me = shared.cluster.as_ref().map(|cluster| cluster.me.name.as_str());
+        let number = replica.to_string();
+        // (Another node's now: its unit here is stopped, not started.)
+        if me.is_none() || status.and_then(|status| status["nodes"][&number].as_str()) != me {
+            return;
+        }
+        let phase = status.and_then(|status| status[RECORDS][&number]["phase"].as_str());
+        phase.unwrap_or_default().to_string()
+    };
+    match phase.as_str() {
+        "completed" => {}
+        "streaming" => {
+            let why = "the move was cut off: this node's kithd stopped while it went".to_string();
+            say_phase(&shared, &key, replica, "failed", Some(why)).await;
+        }
+        _ => {
+            let why = resume(&dir.join(crate::vm::CONTROL), true, String::new()).await;
+            match why.is_empty() {
+                true => eprintln!("kithd: {key} replica {replica} runs on here: its move did not happen"),
+                false => eprintln!("kithd: {key} replica {replica}{why}"),
+            }
+        }
+    }
 }
 
 /// Whether `text` is a resource's name. The names come from another node, so none with a `/`, `..` or `_` gets
@@ -416,6 +540,11 @@ where
             let _ = std::fs::remove_file(sock);
             let listener = UnixListener::bind(sock).map_err(|e| format!("{}: {e}", sock.display()))?;
             let uri = format!("unix:{}", sock.display());
+            // (Before it can be paused: see `settle`. One that was stopped by its owner stays stopped.)
+            if was {
+                let marker = qmp_path.with_file_name(LEAVING);
+                std::fs::write(&marker, b"").map_err(|e| format!("{}: {e}", marker.display()))?;
+            }
             ask(qmp_path, move |qmp| qmp.migrate(&uri)).await?;
             Ok::<_, String>(listener)
         };
@@ -526,43 +655,461 @@ async fn resume(qmp_path: &Path, was: bool, why: String) -> String {
     })
     .await;
     match done {
-        Ok(()) => why,
+        Ok(()) => {
+            let _ = std::fs::remove_file(qmp_path.with_file_name(LEAVING));
+            why
+        }
+        // (The marker stays: `settle` tries again.)
         Err(e) => format!("{why}; the machine could not be resumed: {e}"),
     }
 }
 
 /// Move the VM replica `pod` of `namespace` from this node to `node` (`there`): the target's gate is asked over the
 /// hop, then the migration is driven here. The bytes sent when it completed, or why it did not (the machine here
-/// is running as before).
-#[allow(dead_code)] // (slice C2 calls it)
-pub(crate) async fn migrate_out(
+/// is running as before). It says its phase as it goes, through `say`: `streaming` once the target let the hop
+/// through, `completed` once QMP did, `failed` with why otherwise. Not when another migration of this machine is
+/// already going: that one says its own.
+pub(crate) async fn migrate_out<F, Fut>(
     shared: &Arc<Shared>,
     namespace: &str,
     pod: &str,
     node: &str,
     there: &Upstream,
-) -> Result<u64, String> {
-    let dir = replica_dir(shared, namespace, pod).map_err(|(_, why)| why)?;
+    mut say: F,
+) -> Result<u64, String>
+where
+    F: FnMut(&'static str, Option<String>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    // (Not this driver's to say when another migration of the machine is going: that one says its own phases.)
+    let dir = match replica_dir(shared, namespace, pod) {
+        Ok(dir) => dir,
+        Err((_, why)) => {
+            say("failed", Some(why.clone())).await;
+            return Err(why);
+        }
+    };
     let qmp_path = dir.join(crate::vm::CONTROL);
     let Some(busy) = Busy::take(&qmp_path) else {
         return Err("a migration of this machine is already going".into());
     };
-    let Some(cluster) = &shared.cluster else {
-        return Err("this kithd is not part of a cluster".into());
-    };
-    let me = Caller::Node(cluster.me.name.clone());
-    let far = pod_exec::send(shared, &me, namespace, pod, Spec::Migrate, node, there)
+    let sent = async {
+        let Some(cluster) = &shared.cluster else {
+            return Err("this kithd is not part of a cluster".into());
+        };
+        let me = Caller::Node(cluster.me.name.clone());
+        let far = pod_exec::send(shared, &me, namespace, pod, Spec::Migrate, node, there)
+            .await
+            .map_err(|failed| failed.message)?;
+        say("streaming", None).await;
+        near(
+            &qmp_path,
+            &dir.join(OUT),
+            far,
+            Pace::LIVE,
+            shared.stop.subscribe(),
+            busy,
+        )
         .await
-        .map_err(|failed| failed.message)?;
-    near(
-        &qmp_path,
-        &dir.join(OUT),
-        far,
-        Pace::LIVE,
-        shared.stop.subscribe(),
-        busy,
-    )
-    .await
+    }
+    .await;
+    match &sent {
+        Ok(_) => say("completed", None).await,
+        Err(why) => say("failed", Some(why.clone())).await,
+    }
+    sent
+}
+
+/// The driver the controller starts for a replica this node holds whose record says `listening` (T-1270): it
+/// streams the replica to the node the record names, and says its phases in the record. A driver that finds
+/// another already going is refused by `migrate_out`'s busy guard, and says nothing.
+pub(crate) async fn drive_out(shared: Arc<Shared>, key: String, replica: u32) {
+    // (One driver of a replica at a time, to its last word: `settle` ends what one that is gone left.)
+    let dir = own_dir(shared.logs.parent().unwrap_or(&shared.logs), &key, replica);
+    let Some(_driving) = Busy::take(&dir.join(OUT)) else {
+        return;
+    };
+    let (namespace, pod, to, there) = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        let Some(live) = state.store.get(&key) else { return };
+        let Some(to) = live
+            .status
+            .as_ref()
+            .and_then(|status| status[RECORDS][replica.to_string()]["to"].as_str())
+        else {
+            return;
+        };
+        let there = state.store.get(&format!("Node/{to}")).and_then(Upstream::of);
+        let namespace = live.metadata.namespace.clone().unwrap_or_default();
+        (
+            namespace,
+            format!("{}-{replica}", live.metadata.name),
+            to.to_string(),
+            there,
+        )
+    };
+    let say = |phase: &'static str, why: Option<String>| {
+        let (shared, key) = (shared.clone(), key.clone());
+        async move {
+            // (The machine is paused once its stream is over: that word is said until it is taken, or the
+            // record is not `streaming` any more.)
+            while !say_phase(&shared, &key, replica, phase, why.clone()).await && phase == "completed" {
+                let stopping = *shared.stop.subscribe().borrow();
+                if stopping || phase_of(&shared, &key, replica).as_deref() != Some("streaming") {
+                    break;
+                }
+                sleep(SAY_AGAIN).await;
+            }
+        }
+    };
+    // (Said as failed: the record names a node this kithd cannot stream to, so the migration cannot go on.)
+    let Some(there) = there else {
+        let why = format!("node {to} has no address to stream to, or is gone");
+        say("failed", Some(why.clone())).await;
+        eprintln!("kithd: migrating {key} replica {replica} to {to}: {why}");
+        return;
+    };
+    if let Err(why) = migrate_out(&shared, &namespace, &pod, &to, &there, say).await {
+        eprintln!("kithd: migrating {key} replica {replica} to {to}: {why}");
+    }
+}
+
+/// How long a last word that was not taken waits to be said again (no leader, for one).
+const SAY_AGAIN: Duration = Duration::from_secs(2);
+
+/// How far this node's store says the move of a replica is.
+fn phase_of(shared: &Shared, key: &str, replica: u32) -> Option<String> {
+    let state = shared.store.lock().expect("a handler panicked holding the store");
+    let status = state.store.get(key)?.status.as_ref()?;
+    status[RECORDS][replica.to_string()]["phase"].as_str().map(String::from)
+}
+
+/// Says a replica's record in `phase` (with `why` once failed): this node's own write, which `worker::patch`
+/// takes only from the node whose word it is, one phase after another. Whether it was taken: a record that is
+/// gone says nothing.
+pub(crate) async fn say_phase(
+    shared: &Arc<Shared>,
+    key: &str,
+    replica: u32,
+    phase: &'static str,
+    why: Option<String>,
+) -> bool {
+    // (A patch replaces the whole `migrations` map, so every replica's record is written back as it is, this one said.
+    // The lock is held from the read to the write, so two replicas of one Workload saying at once cannot write back
+    // each other's stale copy. ponytail: a process-wide lock; the scheduler's and the ask's own writes of the map are
+    // not under it, per-replica fields in the store would be the fix.)
+    static SAYING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _saying = SAYING.lock().await;
+    let stored = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        let status = state.store.get(key).and_then(|live| live.status.as_ref());
+        status.and_then(|status| status[RECORDS].as_object().cloned())
+    };
+    let Some(mut records) = stored else { return false };
+    let Some(Value::Object(record)) = records.get(&replica.to_string()).cloned() else {
+        return false;
+    };
+    records.insert(replica.to_string(), Value::Object(said(&record, phase, why)));
+    let fields = serde_json::Map::from_iter([(RECORDS.to_string(), Value::Object(records))]);
+    let statuses = vec![(key.to_string(), fields)];
+    match shared.submit_node(kith_store::Command::Patch { statuses }).await {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("kithd: migrating {key} replica {replica}: saying {phase}: {e}");
+            false
+        }
+    }
+}
+
+/// The record `record` in `phase`: `reason` is `why`, and there is one only once failed.
+fn said(record: &serde_json::Map<String, Value>, phase: &str, why: Option<String>) -> serde_json::Map<String, Value> {
+    let mut out = record.clone();
+    out.insert("phase".into(), phase.into());
+    out.remove("reason");
+    if let Some(why) = why {
+        // (As `worker::patch` takes it: a line of at most 1 KiB. QEMU's or a node's own words may be more.)
+        let mut line: String = why
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(1024)
+            .collect();
+        while line.len() > 1024 {
+            line.pop();
+        }
+        out.insert("reason".into(), line.into());
+    }
+    out
+}
+
+/// The field of a Workload's status that holds the migrations asked for: replica number to `{to, phase, at,
+/// spec, reason}` (`at`: the seconds the ask was made, `spec`: the Workload's spec then, `reason`: once failed).
+/// The API writes a record (`refusal` is checked first), the scheduler checks the open ones again (`recheck`),
+/// and its `switch` moves the replica and clears the record once its phase is `completed`.
+pub(crate) const RECORDS: &str = "migrations";
+
+/// The seconds since the epoch, as a record's `at`.
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Whether replica `replica` of the Workload at `key` may be migrated to node `to` now: `Ok`, or why not.
+/// `ready` says whether a node is Ready (heard from, has said what it has, and not lost). A record that
+/// `failed` does not block a new ask.
+pub(crate) fn refusal(
+    store: &kith_api::store::Store,
+    key: &str,
+    replica: u32,
+    to: &str,
+    ready: &dyn Fn(&str) -> bool,
+    fit: &crate::sched::Decision,
+) -> Result<(), kith_api::store::Error> {
+    use kith_api::store::Error;
+    let open = store
+        .get(key)
+        .and_then(|resource| resource.status.as_ref())
+        .is_some_and(|status| is_open(&status[RECORDS][replica.to_string()]));
+    if !store.moves() {
+        return Err(Error::Conflict(
+            "a VM moves once the store is in format 11: every control node has to be updated first".into(),
+        ));
+    }
+    if open {
+        return Err(Error::Conflict(format!("{key} replica {replica} is already migrating")));
+    }
+    placement(store, key, replica, to, Some(ready), fit)
+}
+
+/// Whether a Node's spec cordons it: `unschedulable`, or the drain's or an OS update's cordon record.
+pub(crate) fn cordoned(spec: &Value) -> bool {
+    spec["unschedulable"] == true
+        || crate::sched::has_record(spec, kith_sched::DRAIN)
+        || crate::sched::has_record(spec, crate::sched::UPDATE_CORDON)
+}
+
+/// Whether replica `replica` of the Workload at `key` sits where a migration to node `to` can start: a QEMU VM
+/// that is running, with no passed-through device and no writable or replicated disk, and a `to` that is another
+/// node, not cordoned or tainted, and Ready when `ready` is given (the scheduler's view: a node that flickers
+/// for less than the grace is still Ready, so a stream is not failed by a flicker).
+fn placement(
+    store: &kith_api::store::Store,
+    key: &str,
+    replica: u32,
+    to: &str,
+    ready: Option<&dyn Fn(&str) -> bool>,
+    fit: &crate::sched::Decision,
+) -> Result<(), kith_api::store::Error> {
+    use kith_api::kinds::{Hypervisor, Template};
+    use kith_api::store::Error;
+    let refuse = |why: String| Err(Error::Invalid(format!("{key} replica {replica}: {why}")));
+    if !key.starts_with("Workload/") {
+        return refuse("only a Workload's replica is migrated".into());
+    }
+    let resource = store.get(key).ok_or_else(|| Error::NotFound(key.to_string()))?;
+    let status = resource.status.as_ref().unwrap_or(&Value::Null);
+    let Some(from) = status["nodes"][replica.to_string()].as_str() else {
+        return refuse("it is not running".into());
+    };
+    if from == to {
+        return refuse(format!("it already runs on {to}"));
+    }
+    let Some(node) = store.get(&format!("Node/{to}")) else {
+        return refuse(format!("node {to} is not known"));
+    };
+    if cordoned(&node.spec) {
+        return refuse(format!("node {to} is cordoned"));
+    }
+    if node.spec["taints"].as_array().is_some_and(|taints| !taints.is_empty()) {
+        return refuse(format!("node {to} is tainted"));
+    }
+    if ready.is_some_and(|ready| !ready(to)) {
+        return refuse(format!("node {to} is not Ready"));
+    }
+    let template: Template =
+        serde_json::from_value(resource.spec["template"].clone()).map_err(|e| Error::Invalid(format!("{key}: {e}")))?;
+    if template.vms.is_empty() {
+        return refuse("it is not a VM".into());
+    }
+    if template
+        .vms
+        .iter()
+        .any(|vm| !matches!(vm.hypervisor, None | Some(Hypervisor::Qemu)))
+    {
+        return refuse("it is not QEMU".into());
+    }
+    if !template.device_claims.is_empty() {
+        return refuse("it holds a passed-through device".into());
+    }
+    // (Until slice C3, a disk that is not a read-only image is not moved: a Volume's copies and a writable one.)
+    for disk in template.vms.iter().flat_map(|vm| &vm.disks) {
+        if let Some(volume) = &disk.volume {
+            return refuse(format!(
+                "its disk on the Volume {volume} is replicated: not moved until slice C3"
+            ));
+        }
+        if disk.read_only != Some(true) {
+            let path = disk.path.as_deref().unwrap_or_default();
+            return refuse(format!("its disk {path} is a writable local disk"));
+        }
+    }
+    // And it fits there, by the scheduler's own rules: what is bound to `to`, or is coming there
+    // from another open migration, is not free. This replica's own slot is not counted.
+    let Some(room) = fit.nodes.iter().find(|node| node.name == to) else {
+        return refuse(format!("node {to} is not known to the scheduler"));
+    };
+    let id = format!("{key}#{replica}");
+    let Some(me) = fit.replicas.iter().find(|r| r.id == id) else {
+        return refuse("it has no placement the scheduler can give it".into());
+    };
+    let used = fit
+        .replicas
+        .iter()
+        .filter(|r| r.id != id)
+        .filter(|r| r.bound.as_deref() == Some(to) || fit.incoming.get(&r.id).is_some_and(|node| node.as_str() == to))
+        .fold(kith_sched::Amount::default(), |used, r| kith_sched::Amount {
+            cpu: used.cpu + r.requests.cpu,
+            memory: used.memory + r.requests.memory,
+        });
+    if let Some(why) = kith_sched::reject(room, me, used) {
+        return refuse(format!("node {to} cannot take it: {why}"));
+    }
+    Ok(())
+}
+
+/// Whether a record is of a migration that is still going: one that failed is kept for its reason alone.
+pub(crate) fn is_open(record: &Value) -> bool {
+    record.is_object() && record["phase"] != "failed"
+}
+
+/// The placement of a Workload's replicas (`bound`, as the scheduler has it) once its `records` are taken
+/// into account: a replica that is moving stays on the node its status names while that node is `ready`,
+/// and one whose record is `completed` moves to the record's node. A record for a replica the spec no
+/// longer has (at or past `replicas`) is dropped. Returns the nodes and the records kept (what `RECORDS`
+/// then holds).
+pub(crate) fn switch(
+    status: &Value,
+    records: &Value,
+    mut bound: Value,
+    replicas: u64,
+    ready: &dyn Fn(&str) -> bool,
+) -> (Value, Value) {
+    let mut kept = serde_json::Map::new();
+    for (replica, record) in records.as_object().into_iter().flatten() {
+        if !replica.parse::<u64>().is_ok_and(|number| number < replicas) {
+            continue;
+        }
+        if record["phase"] == "completed" {
+            if let Some(to) = record["to"].as_str() {
+                bound[replica] = to.into();
+            }
+            continue;
+        }
+        kept.insert(replica.clone(), record.clone());
+        let now = status["nodes"][replica].as_str();
+        if let Some(now) = now.filter(|now| is_open(record) && ready(now)) {
+            bound[replica] = now.into();
+        }
+    }
+    (bound, Value::Object(kept))
+}
+
+/// What a drain asks of the VMs on its node (T-1135, slice D; an OS update empties a node by one too): a
+/// replica the scheduler takes off a drained node (`bound`: where to) is moved there as it runs, where it
+/// can be: a record is made for it in `records`, and it stays where it is till the switch. One that cannot
+/// move, or whose move failed lately, is stopped and started again there, as any other replica is; one is
+/// not asked for before every node takes the word of the others on it (format 11).
+pub(crate) fn drained(
+    store: &kith_api::store::Store,
+    resource: &kith_api::Resource,
+    bound: &mut Value,
+    records: &mut Value,
+    ready: &dyn Fn(&str) -> bool,
+    fit: &crate::sched::Decision,
+    now: u64,
+) {
+    let vms = resource.spec["template"]["vms"].as_array();
+    if resource.kind != "Workload" || vms.is_none_or(Vec::is_empty) || !store.moves() {
+        return;
+    }
+    let (key, status) = (resource.key(), resource.status.as_ref().unwrap_or(&Value::Null));
+    let draining = |node: &str| {
+        let node = store.get(&format!("Node/{node}"));
+        node.is_some_and(|node| crate::sched::has_record(&node.spec, kith_sched::DRAIN))
+    };
+    for (replica, from) in status["nodes"].as_object().into_iter().flatten() {
+        let (Ok(number), Some(from)) = (replica.parse::<u32>(), from.as_str()) else {
+            continue;
+        };
+        let Some(to) = bound[replica].as_str().filter(|to| *to != from).map(String::from) else {
+            continue;
+        };
+        let record = &records[replica];
+        let lately = record["at"]
+            .as_u64()
+            .is_some_and(|at| now.saturating_sub(at) <= 2 * Pace::LIVE.cap.as_secs());
+        if is_open(record) || lately || !draining(from) || !ready(from) {
+            continue;
+        }
+        if placement(store, &key, number, &to, Some(ready), fit).is_ok() {
+            records[replica] = asked(&to, &resource.spec, now);
+            bound[replica] = from.into();
+        }
+    }
+}
+
+/// A new record: replica to be moved to node `to`, of a Workload whose spec is `spec`.
+pub(crate) fn asked(to: &str, spec: &Value, now: u64) -> Value {
+    serde_json::json!({ "to": to, "phase": "asked", "at": now, "spec": spec })
+}
+
+/// The `open` records of the Workload at `key`, checked again (the scheduler runs this every pass): a record fails,
+/// with its reason, when the Workload's spec changed since the ask, when its replica can no longer move, when
+/// its `to` node is not Ready (`ready`: lost past the grace, or not known), or when it ran past the cap. A failed
+/// record stays, with its reason, until a new ask replaces it.
+pub(crate) fn recheck(
+    store: &kith_api::store::Store,
+    key: &str,
+    spec: &Value,
+    open: Value,
+    ready: &dyn Fn(&str) -> bool,
+    fit: &crate::sched::Decision,
+    now: u64,
+) -> Value {
+    let mut records = match open {
+        Value::Object(records) => records,
+        other => return other,
+    };
+    for (replica, record) in records.iter_mut() {
+        if record["phase"] == "failed" || !record.is_object() {
+            continue;
+        }
+        let Ok(number) = replica.parse::<u32>() else {
+            continue;
+        };
+        let to = record["to"].as_str().unwrap_or_default().to_string();
+        let why = if record["phase"] == "completed" {
+            // (All of it is there: the switch is what is left, whatever changed since, but to a node that is gone.)
+            if ready(&to) {
+                continue;
+            }
+            format!("node {to} was lost before the machine was its own")
+        } else if record["spec"] != *spec {
+            "the Workload's spec changed".to_string()
+        } else if let Err(e) = placement(store, key, number, &to, Some(ready), fit) {
+            e.to_string()
+        } else if record["at"]
+            .as_u64()
+            .is_some_and(|at| now.saturating_sub(at) > Pace::LIVE.cap.as_secs())
+        {
+            "the migration ran past its deadline".to_string()
+        } else {
+            continue;
+        };
+        record["phase"] = "failed".into();
+        record["reason"] = why.into();
+    }
+    Value::Object(records)
 }
 
 #[cfg(test)]
@@ -1130,14 +1677,73 @@ mod drive {
     }
 }
 
+/// The target's end of the switch: its machine, started paused, is started once the replica is its own.
+#[cfg(test)]
+mod switch {
+    use super::fakes::*;
+    use super::*;
+
+    /// A machine that waits for its cutover (the marker in its directory) is told `cont` and stops waiting: it
+    /// runs, and a pass after that asks it nothing. One that cannot be started keeps waiting, for the next pass.
+    #[tokio::test]
+    async fn migrate_switch_starts_the_paused_target_once_and_stops_waiting() {
+        let (state, owner) = (dir("cut"), "Workload/default/vm");
+        let machine_dir = incoming_dir(&state, owner, 0).unwrap();
+        let b = machine(false, "paused");
+        serve(&machine_dir, b.clone(), Role::Target { expect: 0 });
+        wait_for_cutover(&machine_dir, true).unwrap();
+        assert!(awaits_cutover(&state, owner, 0));
+        assert!(
+            !awaits_cutover(&state, owner, 1),
+            "another replica's directory has no marker"
+        );
+
+        b.lock().unwrap().refuse = Some("cont");
+        cutover(machine_dir.clone()).await;
+        assert!(
+            awaits_cutover(&state, owner, 0),
+            "a cont that was refused is tried again"
+        );
+        assert!(!b.lock().unwrap().running);
+
+        b.lock().unwrap().refuse = None;
+        cutover(machine_dir.clone()).await;
+        assert!(b.lock().unwrap().running, "the target was not started");
+        assert!(!awaits_cutover(&state, owner, 0));
+        let told = calls(&b).len();
+        // (No marker, no pass's call: `awaits_cutover` is what the controller asks first.)
+        wait_for_cutover(&machine_dir, false).unwrap();
+        assert_eq!(calls(&b).len(), told);
+    }
+
+    /// A machine a migration is still going into (its `Busy` held) is not started under it.
+    #[tokio::test]
+    async fn migrate_switch_leaves_a_machine_that_is_being_migrated_into() {
+        let (state, owner) = (dir("cutb"), "Workload/default/vm");
+        let machine_dir = incoming_dir(&state, owner, 0).unwrap();
+        let b = machine(false, "inmigrate");
+        let qmp = serve(&machine_dir, b.clone(), Role::Target { expect: 0 });
+        wait_for_cutover(&machine_dir, true).unwrap();
+        let busy = Busy::take(&qmp).unwrap();
+        cutover(machine_dir.clone()).await;
+        assert!(!has_cont(&b) && awaits_cutover(&state, owner, 0));
+        drop(busy);
+    }
+
+    fn has_cont(machine: &Machine) -> bool {
+        calls(machine).iter().any(|call| call == "cont")
+    }
+}
+
 #[cfg(test)]
 mod hop {
     use super::fakes::*;
-    use super::{hop, placed_on};
+    use super::{hop, migrate_out, placed_on, said};
     use crate::access::Caller;
     use crate::api::run::tests::World;
     use crate::pod_exec::{self, Spec};
     use crate::view::Upstream;
+    use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
 
     /// The private directory of replica 0 of Workload `owner` in `default` on `shared`'s node.
@@ -1213,6 +1819,151 @@ mod hop {
             .expect("audited");
         assert_eq!(entry["who"], "node a");
         assert_eq!(entry["ok"], true);
+    }
+
+    /// A record with its phase said: `to`, `at` and `spec` kept, `reason` only once failed.
+    #[test]
+    fn migrate_says_a_phase_with_its_reason_only_once_failed() {
+        use serde_json::{Value, json};
+        let Value::Object(record) = json!({ "to": "b", "phase": "listening", "at": 7, "spec": 2, "reason": "old" })
+        else {
+            panic!("an object")
+        };
+        let streaming = Value::Object(said(&record, "streaming", None));
+        assert_eq!(
+            streaming,
+            json!({ "to": "b", "phase": "streaming", "at": 7, "spec": 2 })
+        );
+        let failed = Value::Object(said(&record, "failed", Some("boom".into())));
+        assert_eq!(
+            failed,
+            json!({ "to": "b", "phase": "failed", "at": 7, "spec": 2, "reason": "boom" })
+        );
+        // Whatever a program said, the reason is one the store takes: a line of at most 1 KiB.
+        let long = said(&record, "failed", Some(format!("no\nroom\t{}", "é".repeat(1200))));
+        let long = long["reason"].as_str().unwrap();
+        assert!(long.starts_with("no room é") && long.len() <= 1024 && !long.contains(char::is_control));
+    }
+
+    /// The source's machine is paused from the end of its stream to the switch. Where the switch does not
+    /// come (the leader failed the record, or it is gone) it is started again, once; while the record is
+    /// `completed`, or the replica is the other node's by now, it is not: it would run in two places.
+    #[tokio::test]
+    async fn a_source_runs_on_when_its_move_does_not_happen_and_never_beside_the_copy() {
+        let world = World::new("migrate-settle").await;
+        let key = "Workload/default/vm".to_string();
+        place(&world, "vm", "b"); // (b is the source here: `place` writes b's store)
+        let (dir, source) = (replica(&world.b, "vm"), machine(false, "postmigrate"));
+        serve(&dir, source.clone(), Role::Target { expect: 0 });
+        std::fs::write(dir.join(super::LEAVING), b"").unwrap();
+        let state = world.b.logs.parent().unwrap().to_path_buf();
+        let marked = || super::leaving_dir(&state, &key, 0).is_some();
+        let says = |status: serde_json::Value| {
+            let mut state = world.b.store.lock().unwrap();
+            state.store.set_status(&key, Some(status)).unwrap();
+        };
+        let settle = || super::settle(world.b.clone(), key.clone(), 0, dir.clone());
+        let ran = || calls(&source).iter().any(|call| call == "cont");
+        let record = |phase: &str| serde_json::json!({ "0": { "to": "a", "phase": phase, "at": 1, "spec": 1 } });
+        says(serde_json::json!({ "nodes": { "0": "b" }, "migrations": record("completed") }));
+        settle().await;
+        assert!(!ran() && marked(), "the switch is next");
+        says(serde_json::json!({ "nodes": { "0": "a" }, "migrations": {} }));
+        settle().await;
+        assert!(!ran() && marked(), "the copy runs on a");
+        // A driver that is still going has the last word.
+        says(serde_json::json!({ "nodes": { "0": "b" }, "migrations": record("failed") }));
+        let driving = super::Busy::take(&dir.join(super::OUT)).unwrap();
+        settle().await;
+        assert!(!ran() && marked());
+        drop(driving);
+        source.lock().unwrap().refuse = Some("cont");
+        settle().await;
+        assert!(marked(), "one that could not be started is asked again");
+        source.lock().unwrap().refuse = None;
+        settle().await;
+        assert!(source.lock().unwrap().running && !marked());
+    }
+
+    /// The source's end says its phases as the migration goes: `streaming` once B's hop is let through and
+    /// `completed` only after QMP says so, and the bytes arrive at B. A migration that dies says `failed` with why.
+    #[tokio::test]
+    async fn migrate_out_says_streaming_then_completed_and_failed_with_why() {
+        let world = World::new("migrate-out-says").await;
+        place(&world, "vm", "a");
+        let data = payload(2 << 20);
+        let b = machine(false, "inmigrate");
+        serve(&replica(&world.b, "vm"), b.clone(), Role::Target { expect: data.len() });
+        let a = machine(true, "running");
+        serve(
+            &replica(&world.a, "vm"),
+            a.clone(),
+            Role::Source {
+                payload: data.clone(),
+                end: End::Complete,
+            },
+        );
+        let said = Mutex::new(Vec::new());
+        let say = |phase: &'static str, why: Option<String>| {
+            said.lock().unwrap().push((phase, why));
+            std::future::ready(())
+        };
+        let sent = migrate_out(&world.a, "default", "vm-0", "b", &b_of(&world), say).await;
+        assert_eq!(sent, Ok(data.len() as u64));
+        assert_eq!(
+            said.lock().unwrap().clone(),
+            vec![("streaming", None), ("completed", None)]
+        );
+        until("B has the stream", || b.lock().unwrap().migration == "completed").await;
+        assert!(b.lock().unwrap().received == data, "B got other bytes");
+
+        let world = World::new("migrate-out-dies").await;
+        place(&world, "vm", "a");
+        serve(
+            &replica(&world.b, "vm"),
+            machine(false, "inmigrate"),
+            Role::Target { expect: data.len() },
+        );
+        serve(
+            &replica(&world.a, "vm"),
+            machine(true, "running"),
+            Role::Source {
+                payload: data.clone(),
+                end: End::Die,
+            },
+        );
+        let said = Mutex::new(Vec::new());
+        let say = |phase: &'static str, why: Option<String>| {
+            said.lock().unwrap().push((phase, why));
+            std::future::ready(())
+        };
+        let sent = migrate_out(&world.a, "default", "vm-0", "b", &b_of(&world), say).await;
+        assert!(sent.as_ref().is_err_and(|why| why.contains("boom")), "{sent:?}");
+        let said = said.lock().unwrap().clone();
+        assert_eq!(said.first(), Some(&("streaming", None)), "{said:?}");
+        assert!(
+            matches!(said.last(), Some(("failed", Some(why))) if why.contains("boom")),
+            "{said:?}"
+        );
+    }
+
+    /// T-1270: a migration whose replica has no directory to be driven from says `failed` with why, once, so
+    /// its record does not stay `listening` for ever (no phase said was the old gap).
+    #[tokio::test]
+    async fn migrate_out_says_failed_when_its_replica_has_no_directory() {
+        let world = World::new("migrate-out-no-dir").await;
+        let said = Mutex::new(Vec::new());
+        let say = |phase: &'static str, why: Option<String>| {
+            said.lock().unwrap().push((phase, why));
+            std::future::ready(())
+        };
+        let sent = migrate_out(&world.a, "../escape", "vm-0", "b", &b_of(&world), say).await;
+        assert!(sent.is_err(), "{sent:?}");
+        let said = said.lock().unwrap().clone();
+        assert!(
+            matches!(said.as_slice(), [("failed", Some(why))] if !why.is_empty()),
+            "{said:?}"
+        );
     }
 
     #[tokio::test]
@@ -1330,5 +2081,318 @@ mod hop {
         let _first = ask(&world, "default", "vm-0").await.expect("the first is let through");
         let why = ask(&world, "default", "vm-0").await.unwrap_err();
         assert!(why.contains("already"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod asking {
+    use super::*;
+    use kith_api::Resource;
+    use kith_api::store::{Error, Store};
+    use serde_json::json;
+
+    const NODES: &str = "
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: a }
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: b }
+spec: {}
+---
+";
+
+    const VM: &str = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: vm }
+spec:
+  template:
+    vms: [{ name: machine, memory: 1Gi, disks: [{ path: /srv/os.img, readOnly: true }] }]
+";
+
+    /// The store with `nodes` and the Workload `vm` (YAML documents), its replica 0 on node a.
+    fn store(nodes: &str, vm: &str) -> Store {
+        let mut store = Store::default();
+        store.mark_moves();
+        for resource in Resource::from_source(&format!("{nodes}{vm}")).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        store
+            .set_status("Workload/default/vm", Some(json!({ "nodes": { "0": "a" } })))
+            .unwrap();
+        store
+    }
+
+    /// The room of every node: `a` and `b` as `ROOMY`, unless one is given another below.
+    const ROOMY: (f64, f64) = (8.0, 16e9);
+
+    /// The scheduler's view of `store` (every node Ready), with node `b` having `room` (cpu, memory).
+    fn fit_of(store: &Store, room: (f64, f64)) -> crate::sched::Decision {
+        let seen = |node: &str| -> (Option<(f64, f64)>, Option<std::time::Duration>) {
+            (Some(if node == "b" { room } else { ROOMY }), None)
+        };
+        crate::sched::decide(store, &seen, crate::members::GRACE, None)
+    }
+
+    /// The refusal of moving replica 0 of `vm` to `to`, every node Ready, or why it is refused.
+    fn refused(store: &Store, to: &str) -> String {
+        match refusal(store, "Workload/default/vm", 0, to, &|_| true, &fit_of(store, ROOMY)) {
+            Ok(()) => panic!("{to} is not refused"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn migrate_refused_takes_a_qemu_vm_with_no_writable_local_disk_to_a_ready_node() {
+        let store = store(NODES, VM);
+        assert!(refusal(&store, "Workload/default/vm", 0, "b", &|_| true, &fit_of(&store, ROOMY)).is_ok());
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_vm_that_is_not_qemu_is_refused() {
+        let vm = VM.replace("name: machine,", "name: machine, hypervisor: cloudHypervisor,");
+        assert!(refused(&store(NODES, &vm), "b").contains("not QEMU"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_passed_through_device_is_refused() {
+        let vm = VM.replace("  template:", "  template:\n    deviceClaims: [gpu]");
+        assert!(refused(&store(NODES, &vm), "b").contains("passed-through device"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_replicated_volume_disk_is_refused() {
+        let vm = VM.replace(
+            "disks: [{ path: /srv/os.img, readOnly: true }]",
+            "disks: [{ volume: data, size: 1Gi }]",
+        );
+        assert!(refused(&store(NODES, &vm), "b").contains("Volume"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_writable_local_disk_is_refused() {
+        let vm = VM.replace("readOnly: true", "readOnly: false");
+        assert!(refused(&store(NODES, &vm), "b").contains("writable local disk"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_replica_not_running_is_refused() {
+        let mut store = store(NODES, VM);
+        store
+            .set_status("Workload/default/vm", Some(json!({ "nodes": {} })))
+            .unwrap();
+        assert!(refused(&store, "b").contains("not running"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_the_same_node_is_refused() {
+        assert!(refused(&store(NODES, VM), "a").contains("already runs"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_cordoned_or_tainted_destination_is_refused() {
+        let cordoned = NODES.replace(
+            "metadata: { name: b }\nspec: {}",
+            "metadata: { name: b }\nspec: { unschedulable: true }",
+        );
+        assert!(refused(&store(&cordoned, VM), "b").contains("cordoned"));
+        let tainted = NODES.replace(
+            "metadata: { name: b }\nspec: {}",
+            "metadata: { name: b }\nspec: { taints: [{ key: kith.dev/other, effect: noSchedule }] }",
+        );
+        assert!(refused(&store(&tainted, VM), "b").contains("tainted"));
+    }
+
+    #[test]
+    fn migrate_refused_says_why_a_destination_that_is_not_ready_is_refused() {
+        let store = store(NODES, VM);
+        let why = refusal(
+            &store,
+            "Workload/default/vm",
+            0,
+            "b",
+            &|node| node != "b",
+            &fit_of(&store, ROOMY),
+        )
+        .unwrap_err();
+        assert!(why.to_string().contains("not Ready"), "{why}");
+    }
+
+    #[test]
+    fn migrate_refused_says_why_an_unknown_destination_is_refused() {
+        assert!(refused(&store(NODES, VM), "c").contains("not known"));
+    }
+
+    #[test]
+    fn migrate_refused_a_second_migration_of_a_replica_is_a_conflict() {
+        let mut store = store(NODES, VM);
+        store
+            .set_status(
+                "Workload/default/vm",
+                Some(json!({ "nodes": { "0": "a" }, "migrations": { "0": { "to": "b", "phase": "asked" } } })),
+            )
+            .unwrap();
+        let why = refusal(&store, "Workload/default/vm", 0, "b", &|_| true, &fit_of(&store, ROOMY)).unwrap_err();
+        assert!(matches!(why, Error::Conflict(_)), "{why}");
+    }
+
+    #[test]
+    fn migrate_refused_a_failed_record_does_not_block_a_new_ask() {
+        let mut store = store(NODES, VM);
+        store
+            .set_status(
+                "Workload/default/vm",
+                Some(json!({ "nodes": { "0": "a" }, "migrations": { "0": { "to": "b", "phase": "failed" } } })),
+            )
+            .unwrap();
+        assert!(refusal(&store, "Workload/default/vm", 0, "b", &|_| true, &fit_of(&store, ROOMY)).is_ok());
+    }
+
+    #[test]
+    fn migrate_refused_a_spec_edit_fails_the_open_record() {
+        let store = store(NODES, VM);
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let open = json!({ "0": { "to": "b", "phase": "asked", "at": 1, "spec": {} } });
+        let open = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            open,
+            &|_| true,
+            &fit_of(&store, ROOMY),
+            1,
+        );
+        assert_eq!(open["0"]["phase"], "failed", "{open}");
+        assert!(open["0"]["reason"].as_str().unwrap().contains("spec changed"), "{open}");
+    }
+
+    #[test]
+    fn migrate_refused_a_record_whose_vm_became_refused_fails() {
+        let store = store(NODES, &VM.replace("readOnly: true", "readOnly: false"));
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let open = json!({ "0": { "to": "b", "phase": "streaming", "at": 1, "spec": spec } });
+        let open = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            open,
+            &|_| true,
+            &fit_of(&store, ROOMY),
+            1,
+        );
+        assert!(
+            open["0"]["reason"].as_str().unwrap().contains("writable local disk"),
+            "{open}"
+        );
+    }
+
+    #[test]
+    fn migrate_refused_a_record_past_its_cap_fails_and_a_young_one_stays() {
+        let store = store(NODES, VM);
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let cap = super::Pace::LIVE.cap.as_secs();
+        let record = |at: u64| json!({ "0": { "to": "b", "phase": "asked", "at": at, "spec": spec } });
+        let fit = fit_of(&store, ROOMY);
+        let late = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            record(0),
+            &|_| true,
+            &fit,
+            cap + 1,
+        );
+        assert_eq!(late["0"]["phase"], "failed", "{late}");
+        let young = recheck(&store, "Workload/default/vm", &spec, record(0), &|_| true, &fit, cap);
+        assert_eq!(young["0"]["phase"], "asked", "{young}");
+    }
+
+    #[test]
+    fn migrate_refused_a_record_whose_to_is_not_ready_or_gone_fails() {
+        let store = store(NODES, VM);
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let record = |to: &str| json!({ "0": { "to": to, "phase": "streaming", "at": 1, "spec": spec } });
+        let lost = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            record("b"),
+            &|node| node != "b",
+            &fit_of(&store, ROOMY),
+            1,
+        );
+        assert_eq!(lost["0"]["phase"], "failed", "{lost}");
+        assert!(lost["0"]["reason"].as_str().unwrap().contains("not Ready"), "{lost}");
+        let gone = recheck(
+            &store,
+            "Workload/default/vm",
+            &spec,
+            record("c"),
+            &|_| true,
+            &fit_of(&store, ROOMY),
+            1,
+        );
+        assert!(gone["0"]["reason"].as_str().unwrap().contains("not known"), "{gone}");
+    }
+
+    #[test]
+    fn migrate_refused_a_destination_without_room_for_the_replica_is_refused() {
+        let store = store(NODES, VM);
+        // b has half a cpu: one VM (one cpu) does not fit.
+        let why = refusal(
+            &store,
+            "Workload/default/vm",
+            0,
+            "b",
+            &|_| true,
+            &fit_of(&store, (0.5, 16e9)),
+        )
+        .unwrap_err();
+        assert!(why.to_string().contains("cannot take it: not enough cpu"), "{why}");
+    }
+
+    #[test]
+    fn migrate_refused_a_slot_another_open_migration_takes_is_not_room() {
+        let mut store = store(NODES, &VM.replace("  template:", "  replicas: 2\n  template:"));
+        store
+            .set_status(
+                "Workload/default/vm",
+                Some(
+                    json!({ "nodes": { "0": "a", "1": "a" }, "migrations": { "0": { "to": "b", "phase": "asked" } } }),
+                ),
+            )
+            .unwrap();
+        // b has room for one VM (one cpu, 1Gi), not for two: the slot replica 0 is moving into is taken.
+        let fit = fit_of(&store, (1.0, 2e9));
+        let why = refusal(&store, "Workload/default/vm", 1, "b", &|_| true, &fit).unwrap_err();
+        assert!(why.to_string().contains("cannot take it: not enough cpu"), "{why}");
+    }
+
+    #[test]
+    fn migrate_recheck_keeps_a_record_whose_own_slot_fits_and_fails_one_that_does_not() {
+        let mut store = store(NODES, VM);
+        let spec = store.get("Workload/default/vm").unwrap().spec.clone();
+        let record = json!({ "to": "b", "phase": "streaming", "at": 1, "spec": spec });
+        store
+            .set_status(
+                "Workload/default/vm",
+                Some(json!({ "nodes": { "0": "a" }, "migrations": { "0": record.clone() } })),
+            )
+            .unwrap();
+        let open = json!({ "0": record });
+        // b has room for exactly this VM: its own slot is not counted against it.
+        let fit = fit_of(&store, (1.0, 2e9));
+        let kept = recheck(&store, "Workload/default/vm", &spec, open.clone(), &|_| true, &fit, 1);
+        assert_eq!(kept["0"]["phase"], "streaming", "{kept}");
+        let fit = fit_of(&store, (0.5, 2e9));
+        let failed = recheck(&store, "Workload/default/vm", &spec, open, &|_| true, &fit, 1);
+        assert_eq!(failed["0"]["phase"], "failed", "{failed}");
+        assert!(
+            failed["0"]["reason"].as_str().unwrap().contains("not enough cpu"),
+            "{failed}"
+        );
     }
 }

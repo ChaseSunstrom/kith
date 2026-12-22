@@ -99,6 +99,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/scan/{node}", get(crate::scan::scan))
         .route("/v1/metrics", get(crate::metrics::serve))
         .route("/v1/restart/{*key}", post(restart))
+        .route("/v1/migrate/{*key}", post(migrate))
         .route("/v1/blobs", axum::routing::put(crate::blobs::put))
         .route("/v1/backups/{namespace}/{name}/now", post(backup_now))
         .route(
@@ -1540,6 +1541,67 @@ pub(crate) async fn output(
         .map_err(|e| ApiError::Store(Error::Io(format!("reading {}: {e}", path.display()))))?;
     Ok(Json(
         serde_json::json!({ "data": data, "next": next, "more": more && !options.previous }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct MigrateOptions {
+    replica: u32,
+    to: String,
+}
+
+/// Asks for replica `replica` of the Workload at `key` to move to node `to` (a VM, live: T-1135). The
+/// record goes in the Workload's status, and the scheduler keeps the replica where it is until the
+/// stream is done. Asked of the leader only: its store is the one the scheduler writes.
+async fn migrate(
+    State(shared): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    Path(key): Path<String>,
+    Query(options): Query<MigrateOptions>,
+) -> Reply<serde_json::Value> {
+    permit_key(&shared, &caller, Verb::Apply, &key)?;
+    // One ask at a time: the refusal is read and the record written under this, so two asks cannot both pass it.
+    static ASKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _asking = ASKS.lock().await;
+    let metrics = shared.raft.metrics().borrow().clone();
+    if metrics.current_leader != Some(metrics.id) {
+        return Err(ApiError::Store(Error::Conflict(
+            "a migration is asked of the leader node".into(),
+        )));
+    }
+    let ready = |node: &str| {
+        shared.members.capacity(node).is_some() && shared.members.lost_for(node, std::time::Instant::now()).is_none()
+    };
+    let records = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        // The fit as the scheduler reads it now: what is bound to or coming to the destination is not free.
+        let seen = crate::sched::seen_at(&shared, std::time::Instant::now());
+        let fit = crate::sched::decide(&state.store, &seen, shared.lost_after, None);
+        crate::vm_migrate::refusal(&state.store, &key, options.replica, &options.to, &ready, &fit)
+            .map_err(ApiError::Store)?;
+        let status = state.store.get(&key).and_then(|resource| resource.status.clone());
+        let spec = state
+            .store
+            .get(&key)
+            .map_or(serde_json::Value::Null, |resource| resource.spec.clone());
+        let mut records = status
+            .as_ref()
+            .and_then(|status| status[crate::vm_migrate::RECORDS].as_object().cloned())
+            .unwrap_or_default();
+        records.insert(
+            options.replica.to_string(),
+            crate::vm_migrate::asked(&options.to, &spec, crate::vm_migrate::now_secs()),
+        );
+        records
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert(crate::vm_migrate::RECORDS.into(), serde_json::Value::Object(records));
+    let write = kith_store::Command::Patch {
+        statuses: vec![(key.clone(), fields)],
+    };
+    change(&shared, &caller, "migrate", vec![key.clone()], write).await?;
+    Ok(Json(
+        serde_json::json!({ "migrating": key, "replica": options.replica, "to": options.to }),
     ))
 }
 

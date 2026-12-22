@@ -893,6 +893,7 @@ async fn write(
                 | Command::MarkHooks
                 | Command::MarkRegistration
                 | Command::MarkDrain
+                | Command::MarkMoves
                     if format < kith_store::came_in(&command) =>
                 {
                     Some("the store's format: only the leader changes it")
@@ -1845,6 +1846,7 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::MarkHooks
         | Command::MarkRegistration
         | Command::MarkDrain
+        | Command::MarkMoves
         | Command::Register { .. } => false,
     }
 }
@@ -2067,6 +2069,7 @@ fn mark_for(wanted: u32) -> Option<Command> {
         Command::MarkHooks,
         Command::MarkRegistration,
         Command::MarkDrain,
+        Command::MarkMoves,
     ]
     .into_iter()
     .find(|mark| kith_store::came_in(mark) == wanted)
@@ -4425,6 +4428,7 @@ mod tests {
             (8, Some(Command::MarkHooks)),
             (9, Some(Command::MarkRegistration)),
             (10, Some(Command::MarkDrain)),
+            (11, Some(Command::MarkMoves)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
@@ -4455,6 +4459,7 @@ mod tests {
                     (8, Command::MarkHooks),
                     (9, Command::MarkRegistration),
                     (10, Command::MarkDrain),
+                    (11, Command::MarkMoves),
                 ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {
