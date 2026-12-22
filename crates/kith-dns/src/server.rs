@@ -235,7 +235,7 @@ async fn serve_udp(sock: UdpSocket, sh: Shared) {
                 };
                 let (query, sock, upstreams, sh) = (buf[..n].to_vec(), sock.clone(), sh.upstreams(), sh.clone());
                 tokio::spawn(async move {
-                    let reply = forward(&query, &upstreams, false, UPSTREAM_TIMEOUT).await;
+                    let (reply, _) = forward(&query, &upstreams, false, UPSTREAM_TIMEOUT).await;
                     sh.keep(key, &reply);
                     let _ = sock.send_to(&wire::truncate(reply, limit), from).await;
                     drop((permit, held));
@@ -296,7 +296,7 @@ async fn tcp_connection(mut s: TcpStream, from: SocketAddr, sh: Shared) -> io::R
                 Cached { hit: Some(hit), .. } => hit,
                 Cached { key, .. } => match sh.forwards.take(from.ip(), FORWARDS_PER_IP) {
                     Some(_held) => {
-                        let reply = forward(&query, &sh.upstreams(), true, UPSTREAM_TIMEOUT).await;
+                        let (reply, _) = forward(&query, &sh.upstreams(), true, UPSTREAM_TIMEOUT).await;
                         sh.keep(key, &reply);
                         reply
                     }
@@ -335,7 +335,7 @@ fn random_id() -> u16 {
 
 /// Asks each upstream in turn (over TCP when the client used it, so no truncation) and returns
 /// the first reply, or SERVFAIL. Each ask has its own random id; the reply gets the client's back.
-async fn forward(query: &[u8], upstreams: &[SocketAddr], tcp: bool, wait: Duration) -> Vec<u8> {
+async fn forward(query: &[u8], upstreams: &[SocketAddr], tcp: bool, wait: Duration) -> (Vec<u8>, Option<SocketAddr>) {
     for &up in upstreams {
         let Some(sent) = wire::for_upstream(query, random_id()) else {
             break;
@@ -350,25 +350,27 @@ async fn forward(query: &[u8], upstreams: &[SocketAddr], tcp: bool, wait: Durati
         match timeout(wait, ask).await {
             Ok(Ok(mut reply)) => {
                 reply[..2].copy_from_slice(&query[..2]);
-                return reply;
+                return (reply, Some(up));
             }
             failed if SILENT.ready(Instant::now()) => {
-                eprintln!("{}", unanswered(up, failed.ok().and_then(Result::err)));
+                eprintln!("{}", unanswered(up, wait, failed.ok().and_then(Result::err)));
             }
             _ => {}
         }
     }
-    servfail(query)
+    (servfail(query), None)
 }
 
 /// Holds the line about an upstream that gave nothing to one a minute, all upstreams together.
 static SILENT: Throttle = Throttle(Mutex::new(None));
 
 /// What is said (on stderr) of an upstream that gave no answer: which one, and why.
-pub(crate) fn unanswered(up: SocketAddr, why: Option<io::Error>) -> String {
-    let why = why.map_or(format!("no answer in {} s", UPSTREAM_TIMEOUT.as_secs()), |e| {
-        e.to_string()
-    });
+pub(crate) fn unanswered(up: SocketAddr, wait: Duration, why: Option<io::Error>) -> String {
+    let waited = match wait < Duration::from_secs(1) {
+        true => format!("{} ms", wait.as_millis()),
+        false => format!("{} s", wait.as_secs()),
+    };
+    let why = why.map_or(format!("no answer in {waited}"), |e| e.to_string());
     format!("kith-dns: upstream {up}: {why}: the next is asked, or the answer is SERVFAIL (said once a minute)")
 }
 
@@ -379,22 +381,22 @@ async fn chase(c: &Chase, upstreams: &[SocketAddr], tcp: bool) -> Vec<u8> {
     let ask = c.ask();
     // (Each upstream gets its share of the chase's time: a silent first one must not take all of it.)
     let wait = CHASE_TIMEOUT / upstreams.len().max(1) as u32;
-    let both = async {
-        let reply = forward(&ask, upstreams, tcp, wait).await;
-        // TC: the rest did not fit in a datagram. If TCP fails too, what UDP gave stays.
-        if !tcp && reply[2] & 0x02 != 0 {
-            let whole = forward(&ask, upstreams, true, wait).await;
-            if u16::from(whole[3] & 0xF) != wire::SERVFAIL {
-                return whole;
+    // (The CNAME is ours to give: it does not wait on every upstream's full patience.)
+    let Ok((reply, answered)) = timeout(CHASE_TIMEOUT, forward(&ask, upstreams, tcp, wait)).await else {
+        return c.plain();
+    };
+    // TC: the rest did not fit in a datagram. It is asked again over TCP of the upstream that answered,
+    // with its own time; if that does not answer, what UDP gave stays.
+    if !tcp && reply[2] & 0x02 != 0 {
+        if let Some(up) = answered {
+            if let Ok((whole, _)) = timeout(CHASE_TIMEOUT, forward(&ask, &[up], true, CHASE_TIMEOUT)).await {
+                if u16::from(whole[3] & 0xF) != wire::SERVFAIL {
+                    return c.finish(&whole);
+                }
             }
         }
-        reply
-    };
-    // (The CNAME is ours to give: it does not wait on every upstream's full patience.)
-    match timeout(CHASE_TIMEOUT, both).await {
-        Ok(reply) => c.finish(&reply),
-        Err(_) => c.plain(),
     }
+    c.finish(&reply)
 }
 
 /// Lets a message through at most once a minute.
