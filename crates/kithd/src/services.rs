@@ -5915,6 +5915,7 @@ fn a_refused_program_is_tried_again_a_minute_on_and_not_before() {
     assert_eq!(said.len(), 1, "passes again, said once: {said:?}");
 }
 
+#[cfg(test)]
 fn one_entry(address: &str, port: u16) -> connect::Entry {
     let address: IpAddr = address.parse().unwrap();
     connect::Entry {
