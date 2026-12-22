@@ -251,6 +251,9 @@ async fn append(
     Json(mut rpc): Json<AppendEntriesRequest<TypeConfig>>,
 ) -> Result<Answer<AppendEntriesResponse<NodeId>>, (StatusCode, String)> {
     use kith_store::PreviewError;
+    // A prefix negotiation can clear the commit sent to Raft below.
+    // The signing read still needs the leader's original position.
+    let commit = rpc.leader_commit.map(|id| id.index);
     let payload = !rpc.entries.is_empty();
     let batch = if payload {
         Some(shared.replication.clone().lock_owned().await)
@@ -336,11 +339,14 @@ async fn append(
     {
         answer = Ok(AppendEntriesResponse::Conflict);
     }
-    let leader = shared.raft.metrics().borrow().current_leader;
+    let (leader, last) = {
+        let m = shared.raft.metrics();
+        let m = m.borrow();
+        (m.current_leader, m.last_log_index.unwrap_or_default())
+    };
     if accepts(&answer, from, leader) {
-        *LEADER_HEARD
-            .lock()
-            .expect("nothing panics holding the leader's contact") = Some(Instant::now());
+        shared.recovery.leader(leader, last);
+        shared.recovery.contact(Instant::now(), commit, last);
     }
     Ok(Json(answer))
 }
@@ -363,10 +369,6 @@ pub(crate) fn accepts(
 /// How long a store may go without a sign from the cluster and still be taken as current: the
 /// ADR's 5 s, and a margin (levels.rs looks again every second while the people's device is up).
 pub const CURRENT: Duration = Duration::from_secs(10);
-
-/// When this node last took an append from a leader (entries or a heartbeat, not one from an
-/// older term): what a follower's freshness is read from (`current`).
-static LEADER_HEARD: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Is this node's store current? A single node is its own quorum. A leader is current while a
 /// quorum acknowledged it within `CURRENT`. A follower is current while it took an append from its
@@ -415,9 +417,7 @@ pub fn current(shared: &Shared) -> bool {
     let metrics = shared.raft.metrics().borrow().clone();
     let voters: Vec<NodeId> = metrics.membership_config.membership().voter_ids().collect();
     let solo = voters == [metrics.id];
-    let heard = *LEADER_HEARD
-        .lock()
-        .expect("nothing panics holding the leader's contact");
+    let heard = shared.recovery.heard();
     let now = Instant::now();
     let reached = voters
         .iter()
@@ -472,10 +472,13 @@ async fn snapshot(
                     .expect("nothing panics holding the store")
                     .check_snapshot(&snapshot, &shared.entry_check)
                     .map_err(|why| (StatusCode::FORBIDDEN, why))?;
-                let raft = shared.raft.clone();
                 let installed = tokio::spawn(async move {
                     let _turn = turn;
-                    raft.install_full_snapshot(from, snapshot).await
+                    let result = shared.raft.install_full_snapshot(from, snapshot).await;
+                    if result.is_ok() {
+                        shared.recovery.installed();
+                    }
+                    result
                 })
                 .await
                 .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Raft snapshot install stopped".into()))?;

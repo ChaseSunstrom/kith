@@ -744,7 +744,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 &servers,
                 WAIT,
                 heard(&shared),
-                set,
+                |to| shared.recovery.step_clock(|| set(to)),
                 set_rtc,
                 synced,
                 told,

@@ -2650,3 +2650,85 @@ fn a_failed_stdout_write_is_an_error_not_a_success() {
     );
     assert!(err.contains("stdout"), "the failed write is said on stderr: {err}");
 }
+
+#[test]
+fn a_deletion_reports_only_the_machines_that_have_not_confirmed_it() {
+    let sb = Sandbox::new("readback");
+    for (kind, name, key) in [("node", "elm", "Node/elm"), ("identity", "kit", "Identity/kit")] {
+        let (socket, seen) = fake_kithd(&sb, move |method, path, _| {
+            if method == "DELETE" {
+                let resource = if kind == "node" { "Node" } else { "Identity" };
+                return serde_json::json!({"apiVersion":"kith.dev/v1","metadata":{"name":name},"kind":resource,"spec":{}}).to_string();
+            }
+            if path == "/v1/access-readback" {
+                return r#"["cedar","willow"]"#.into();
+            }
+            "[]".into()
+        });
+        let (code, out, err) = kith_at(&socket.0, &["delete", kind, name]);
+        assert_eq!(code, 0, "{err}");
+        assert!(!out.is_empty());
+        assert!(
+            err.contains("not yet confirmed")
+                && err.contains("cedar")
+                && err.contains("willow")
+                && err.contains("this daemon"),
+            "{err}"
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("POST /v1/access-readback ") && s.contains(key))
+        );
+    }
+}
+
+#[test]
+fn readback_failure_does_not_turn_a_committed_withdrawal_into_a_failed_write() {
+    let sb = Sandbox::new("readback-unavailable");
+    let (socket, _) = fake_kithd(&sb, |method, _, _| {
+        if method == "DELETE" {
+            return r#"{"apiVersion":"kith.dev/v1","metadata":{"name":"elm"},"kind":"Node","spec":{}}"#.into();
+        }
+        "unavailable".into()
+    });
+    let (code, out, err) = kith_at(&socket.0, &["delete", "node", "elm"]);
+    assert_eq!(code, 0);
+    assert!(!out.is_empty());
+    assert!(
+        err.contains("write succeeded") && err.contains("could not confirm"),
+        "{err}"
+    );
+}
+
+#[test]
+fn normal_resource_deletion_has_no_extra_readback() {
+    let sb = Sandbox::new("readback-unrelated");
+    let (socket, seen) = fake_kithd(&sb, |_, _, _| {
+        r#"{"apiVersion":"kith.dev/v1","metadata":{"name":"map","namespace":"default"},"kind":"ConfigMap","spec":{}}"#
+            .into()
+    });
+    let (code, _, err) = kith_at(&socket.0, &["delete", "configmap", "map"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(seen.lock().unwrap().iter().all(|s| !s.contains("readback")));
+}
+
+#[test]
+fn closed_stderr_preserves_the_error_exit_code() {
+    let sb = Sandbox::new("closed-stderr");
+    let run = || {
+        let mut cmd = kith_command(sb.path());
+        cmd.env("KITH_STORE", sb.path().join("store.json"))
+            .args(["apply", "-f", "missing.yaml"]);
+        cmd
+    };
+    let ordinary = run().output().unwrap();
+    assert_eq!(ordinary.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ordinary.stderr).contains("missing.yaml"));
+    // Close the reader before spawning so even the first diagnostic gets EPIPE.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = run().stderr(writer).status().unwrap();
+    assert_eq!(status.code(), Some(2));
+}

@@ -21,6 +21,7 @@ mod cluster;
 // Nothing applies it to a live serving part yet (docs/adr-privilege.md, "Built so far").
 #[cfg(any(test, feature = "confine-probe"))]
 mod confine;
+mod continuity;
 mod controller;
 mod controllers;
 mod cron;
@@ -327,6 +328,7 @@ pub struct Shared {
     /// Use the apply verifier before giving a membership change to Raft.
     pub entry_check: kith_store::Check,
     pub local_log: kith_store::Log,
+    pub recovery: continuity::Recovery,
     /// Serialize snapshot installation with batches that need a store preview.
     pub replication: Arc<tokio::sync::Mutex<()>>,
     /// Serialize all appends, including heartbeats. Take after replication
@@ -869,7 +871,13 @@ async fn replica(
         .map_err(|e| format!("the cluster CA's fingerprint: {e}"))?;
     let check = access_sign::hook(id.clone(), audit.clone());
     let replica = kith_store::open(&state.join("raft"), kith_store::node_id(name), network, poke, check).await?;
+    let recovery = continuity::Recovery::open(
+        state,
+        replica.id,
+        &replica.state.lock().expect("nothing panics holding the store"),
+    );
     let shared = Arc::new(Shared {
+        recovery,
         store: replica.state,
         entry_check: access_sign::verifier(id, None),
         local_log: replica.log,
@@ -1627,6 +1635,7 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             tokio::join!(
                 say_serves(shared.clone(), says, ports.waiting(), stopping.clone()),
                 format,
+                continuity::tend(shared.clone(), stopping.clone()),
                 sampler,
                 clock
             );

@@ -182,52 +182,84 @@ const VERBS: [Verb; 6] = [
     Verb::Exec,
 ];
 
-/// Every kind `grants` lets its holder do anything with: kith's own, then the cluster's,
-/// each with the schema of a whole resource of it and what may be done (somewhere).
-fn kinds(store: &Store, grants: &Grants) -> Vec<Value> {
-    // What may be done with a kind is asked first: a schema is made only for a kind that is shown.
-    let may = |kind: &str| -> Option<Vec<&Verb>> {
-        let may: Vec<&Verb> = VERBS.iter().filter(|verb| grants.anywhere(verb, Some(kind))).collect();
-        (!may.is_empty()).then_some(may)
-    };
-    let own = KINDS.iter().filter_map(|kind| {
-        let may = may(kind.kind)?;
-        Some(json!({
-            "kind": kind.kind, "apiVersion": kith_api::API_VERSION, "namespaced": kind.namespaced,
-            "about": kind.about, "schema": kind.schema(), "columns": [], "may": may,
-        }))
-    });
-    let defined = store.list(Some("KindDefinition")).filter_map(|definition| {
-        let spec = &definition.spec;
-        let may = may(spec["kind"].as_str().unwrap_or_default())?;
-        let version = format!(
-            "{}/{}",
-            spec["group"].as_str().unwrap_or_default(),
-            spec["version"].as_str().unwrap_or_default()
-        );
-        // A resource of it is shaped like any other, around the spec its definition describes.
-        let mut schema = kith_api::kind("ConfigMap").expect("kith has ConfigMaps").schema();
-        schema["title"] = spec["kind"].clone();
-        schema["description"] = version.clone().into();
-        schema["properties"]["kind"] = json!({ "const": spec["kind"] });
-        schema["properties"]["apiVersion"] = json!({ "const": version });
-        schema["properties"]["spec"] = match &spec["schema"] {
-            Value::Null => json!({ "type": "object" }),
-            schema => schema.clone(),
-        };
-        Some(json!({
-            "kind": spec["kind"], "apiVersion": version, "namespaced": spec["namespaced"] != false,
-            "about": version, "schema": schema, "columns": spec["columns"].as_array().cloned().unwrap_or_default(),
-            "definition": definition.key(), "may": may,
-        }))
-    });
-    own.chain(defined).collect()
+/// Capture permissions and visible definitions from the same store revision.
+/// Expanding the schemas and encoding the reply need no store lock.
+struct VisibleKinds {
+    own: Vec<(&'static kith_api::KindInfo, Vec<&'static Verb>)>,
+    defined: Vec<(String, Value, Vec<&'static Verb>)>,
 }
 
-async fn schemas(State(shared): State<Arc<Shared>>, Extension(caller): Extension<Caller>) -> Json<Value> {
-    let state = shared.store.lock().expect("a handler panicked holding the store");
-    let kinds = kinds(&state.store, &Grants::of(&caller, &state.store));
-    Json(json!({ "caller": caller.to_string(), "kinds": kinds }))
+impl VisibleKinds {
+    fn read(store: &Store, grants: &Grants) -> Self {
+        let may = |kind: &str| {
+            let may: Vec<_> = VERBS.iter().filter(|verb| grants.anywhere(verb, Some(kind))).collect();
+            (!may.is_empty()).then_some(may)
+        };
+        let own = KINDS.iter().filter_map(|kind| Some((kind, may(kind.kind)?))).collect();
+        let defined = store
+            .list(Some("KindDefinition"))
+            .filter_map(|definition| {
+                let may = may(definition.spec["kind"].as_str().unwrap_or_default())?;
+                Some((definition.key(), definition.spec.clone(), may))
+            })
+            .collect();
+        Self { own, defined }
+    }
+
+    fn into_rows(self) -> Vec<Value> {
+        let schemas = kith_api::Schemas::default();
+        let own = self.own.into_iter().map(|(kind, may)| {
+            let mut row = json!({
+                "kind": kind.kind, "apiVersion": kith_api::API_VERSION, "namespaced": kind.namespaced,
+                "about": kind.about, "schema": null, "columns": [], "may": may,
+            });
+            // Move each expanded schema into place without serializing it a second time.
+            row["schema"] = schemas.get(kind);
+            row
+        });
+        let defined = self.defined.into_iter().map(|(key, mut spec, may)| {
+            let version = format!(
+                "{}/{}",
+                spec["group"].as_str().unwrap_or_default(),
+                spec["version"].as_str().unwrap_or_default()
+            );
+            // A resource of it is shaped like any other, around the spec its definition describes.
+            let mut schema = schemas.get(kith_api::kind("ConfigMap").expect("kith has ConfigMaps"));
+            schema["title"] = spec["kind"].clone();
+            schema["description"] = version.clone().into();
+            schema["properties"]["kind"] = json!({ "const": spec["kind"] });
+            schema["properties"]["apiVersion"] = json!({ "const": version });
+            schema["properties"]["spec"] = match spec["schema"].take() {
+                Value::Null => json!({ "type": "object" }),
+                schema => schema,
+            };
+            let mut row = json!({
+                "kind": spec["kind"], "apiVersion": version, "namespaced": spec["namespaced"] != false,
+                "about": version, "schema": null, "columns": spec["columns"].as_array().map_or(&[][..], Vec::as_slice),
+                "definition": key, "may": may,
+            });
+            row["schema"] = schema;
+            row
+        });
+        own.chain(defined).collect()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SchemaResponse {
+    caller: String,
+    kinds: Vec<Value>,
+}
+
+async fn schemas(State(shared): State<Arc<Shared>>, Extension(caller): Extension<Caller>) -> Json<SchemaResponse> {
+    let visible = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        VisibleKinds::read(&state.store, &Grants::of(&caller, &state.store))
+    };
+    Json(SchemaResponse {
+        caller: caller.to_string(),
+        kinds: visible.into_rows(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -315,6 +347,30 @@ mod tests {
             store.apply(resource.unwrap()).unwrap();
         }
         store
+    }
+
+    fn kinds(store: &Store, grants: &Grants) -> Vec<Value> {
+        VisibleKinds::read(store, grants).into_rows()
+    }
+
+    #[test]
+    fn ui_schema_catalogue_preserves_every_builtin_and_isolates_custom_kinds() {
+        let games = GAME
+            .replace("GameServer", "GameProxy")
+            .replace("gameserver", "gameproxy");
+        let store = store(&format!("{GAME}---\n{games}"));
+        let all = kinds(&store, &Grants::of(&Caller::Admin, &store));
+        assert_eq!(all.len(), KINDS.len() + 2);
+        for (row, kind) in all.iter().zip(KINDS) {
+            assert_eq!(row["kind"], kind.kind);
+            assert_eq!(row["schema"].to_string(), kind.schema().to_string(), "{}", kind.kind);
+        }
+        for name in ["GameServer", "GameProxy"] {
+            let row = all.iter().find(|row| row["kind"] == name).unwrap();
+            assert_eq!(row["schema"]["title"], name);
+            assert_eq!(row["schema"]["properties"]["kind"]["const"], name);
+            assert!(row["schema"]["$defs"]["Metadata"].is_object());
+        }
     }
 
     #[test]

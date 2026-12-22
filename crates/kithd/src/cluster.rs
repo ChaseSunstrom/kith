@@ -74,9 +74,18 @@ fn client(ca: &str, me: Option<Arc<pki::Live>>) -> Fallible<reqwest::Client> {
 
 /// A client that calls one node as `me`: no other node's certificate is taken at its address.
 pub(crate) fn client_for(ca: &str, me: Option<Arc<pki::Live>>, pin: Option<pki::Held>) -> Fallible<reqwest::Client> {
+    timed_client(ca, me, pin, Duration::from_secs(5))
+}
+
+fn timed_client(
+    ca: &str,
+    me: Option<Arc<pki::Live>>,
+    pin: Option<pki::Held>,
+    connect: Duration,
+) -> Fallible<reqwest::Client> {
     let builder = reqwest::Client::builder()
         .use_preconfigured_tls(pki::client_config(ca, me, pin)?)
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(connect)
         .no_proxy();
     builder.build().map_err(|e| format!("setting up the node client: {e}"))
 }
@@ -107,7 +116,23 @@ impl Cluster {
 
     /// [`Cluster::to`] of the node called `name` whose Node names the key `print`, if it does.
     pub fn to_name(&self, name: &str, print: Option<String>) -> Fallible<reqwest::Client> {
-        self.pin_to(name.to_string(), pki::Who::Name(name.to_string()), print)
+        self.pin_to(
+            name.to_string(),
+            pki::Who::Name(name.to_string()),
+            print,
+            Duration::from_secs(5),
+        )
+    }
+
+    /// Establish the pinned session before the comparison's request
+    /// deadline. A late HTTP reply must never count as a missing voter.
+    pub(crate) fn for_comparison(&self, name: &str, print: String) -> Fallible<reqwest::Client> {
+        self.pin_to(
+            format!("/{name}"),
+            pki::Who::Name(name.to_string()),
+            Some(print),
+            Duration::from_millis(750),
+        )
     }
 
     /// A client that calls the voter whose id in Raft is `id`, for a voter that has no Node in
@@ -116,17 +141,28 @@ impl Cluster {
     /// that is not the voter's cannot have it, as `join` refuses an id that is taken.
     pub fn to_voter(&self, id: kith_store::NodeId) -> Fallible<reqwest::Client> {
         // (Not a node name, so `forget_but` knows these apart.)
-        self.pin_to(format!("#{id}"), pki::Who::Id(id), None)
+        self.pin_to(format!("#{id}"), pki::Who::Id(id), None, Duration::from_secs(5))
     }
 
-    fn pin_to(&self, key: String, who: pki::Who, print: Option<String>) -> Fallible<reqwest::Client> {
+    fn pin_to(
+        &self,
+        key: String,
+        who: pki::Who,
+        print: Option<String>,
+        connect: Duration,
+    ) -> Fallible<reqwest::Client> {
         let mut made = self.pinned.lock().expect("nothing panics holding the pinned clients");
         if let Some((kept, client)) = made.get(&key)
             && *kept == print
         {
             return Ok(client.clone());
         }
-        let client = client_for(&self.me.ca, Some(self.live.clone()), Some((who, print.clone())))?;
+        let client = timed_client(
+            &self.me.ca,
+            Some(self.live.clone()),
+            Some((who, print.clone())),
+            connect,
+        )?;
         made.insert(key, (print, client.clone()));
         Ok(client)
     }
@@ -137,7 +173,7 @@ impl Cluster {
     /// only an admin's changes make.)
     pub fn forget_but(&self, is_node: impl Fn(&str) -> bool) {
         let mut made = self.pinned.lock().expect("nothing panics holding the pinned clients");
-        made.retain(|key, _| key.starts_with('#') || is_node(key));
+        made.retain(|key, _| key.starts_with('#') || is_node(key.strip_prefix('/').unwrap_or(key)));
     }
 }
 
@@ -829,7 +865,8 @@ async fn standing(State(shared): State<Arc<Shared>>, Query(asked): Query<Standin
 
 /// What a worker (`spec.trust`) is refused among the nodes' routes: the second hop of
 /// `kith run`, the one hop for a pod (`kubectl exec`, `cp` and `port-forward`) and Raft's own messages, which only one that votes or leads sends.
-const CONTROL_ONLY: [&str; 5] = [
+const CONTROL_ONLY: [&str; 6] = [
+    crate::continuity::PATH,
     "/v1/raft/append",
     "/v1/raft/vote",
     "/v1/raft/snapshot",
@@ -883,7 +920,9 @@ async fn members_only(
         Some(pki::Subject::Node(name, ..)) if let_in => {
             // A worker does not vote, is not followed, and its word for who asked is not taken.
             let worker = CONTROL_ONLY.contains(&path) && crate::access::worker(&shared, name);
-            if worker && (path == RUN_HOP || path == POD_HOP || !votes(&shared, name)) {
+            if worker
+                && (path == RUN_HOP || path == POD_HOP || path == crate::continuity::PATH || !votes(&shared, name))
+            {
                 let why = format!("node {name} is a worker: only a control node sends this");
                 if shared.audit.stranger() {
                     let who = crate::access::Caller::Node(name.clone());
@@ -963,6 +1002,10 @@ pub fn node_router(shared: Arc<Shared>) -> Router {
         .route("/v1/run-hop", post(api::run::hop))
         .route(POD_HOP, post(crate::pod_exec::hop))
         .route("/v1/raft/stands", get(standing))
+        .route(
+            crate::continuity::PATH,
+            get(crate::continuity::serve).post(crate::continuity::readback::observed),
+        )
         .route("/v1/renew-certificate", post(crate::renew::issue))
         .route("/v1/clock", get(crate::clock::serve))
         .route("/v1/view", get(crate::view::serve))
@@ -1312,6 +1355,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
         "leader": metrics.current_leader.map(name),
         "learners": by_name(learners.collect()),
         "voters": by_name(voters),
+        "accessWarning": shared.recovery.warning(),
         "applied": metrics.last_applied.map_or(0, |log| log.index),
         "mesh": shared.mesh.lock().expect("nothing panics holding the mesh").clone(),
     }))

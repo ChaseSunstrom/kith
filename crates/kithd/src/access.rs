@@ -176,7 +176,7 @@ impl Grants {
 
 /// What an Identity can reach on the TLS port. A new route is not open to them until it
 /// is named here: name it once its handler asks [`Grants`].
-const FOR_IDENTITIES: [&str; 30] = [
+const FOR_IDENTITIES: [&str; 31] = [
     // (The cluster's id and whether changes are signed: what `kith --server` signs by.)
     "/v1/signing",
     "/v1/duress",
@@ -207,6 +207,8 @@ const FOR_IDENTITIES: [&str; 30] = [
     "/v1/schemas",
     "/v1/convert",
     "/v1/diff",
+    // Reads need List on Node and Get on each requested record.
+    "/v1/access-readback",
     // The Kubernetes API's paths (kube.rs): the same callers, by the same rules.
     "/version",
     "/api",

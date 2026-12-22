@@ -3672,3 +3672,149 @@ fn the_mesh_patch_replays_across_the_mark_and_snapshots() {
         );
     }
 }
+
+#[test]
+fn continuity_distinguishes_records_and_nodes_at_the_same_position() {
+    use openraft::storage::RaftStateMachine;
+    let dir = Scratch::new();
+    let mut machine = Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+    let mut entries = fixture_7_entries();
+    block(async {
+        for reply in machine.apply(entries.drain(..)).await.unwrap() {
+            reply.unwrap();
+        }
+    });
+    let mut local = machine.state.lock().unwrap().clone();
+    let node = serde_json::from_value(serde_json::json!({
+        "apiVersion":"kith.dev/v1", "kind":"Node", "metadata":{"name":"orchard"},
+        "spec":{"trust":"control"}
+    }))
+    .unwrap();
+    local.store.apply(node).unwrap();
+    let joined = |print: &str| serde_json::json!({"raftId":"7", "certificate":print});
+    local.store.set_status("Node/orchard", Some(joined("first"))).unwrap();
+    let answer = |state: &crate::State| state.continuity(state.index()).unwrap().encode(1 << 20).unwrap();
+    let expected = answer(&local);
+    let mut other = local.clone();
+    other.authority = Default::default();
+    assert!(
+        answer(&other) != expected,
+        "same position, missing retained access decision"
+    );
+    let mut other = local.clone();
+    other.store.set_status("Node/orchard", Some(joined("second"))).unwrap();
+    assert!(answer(&other) != expected, "same position, different Node key");
+    other.store.delete("Node/orchard").unwrap();
+    assert!(answer(&other) != expected, "same position, deleted Node");
+    let mut worker = local.clone();
+    let mut node = worker.store.get("Node/orchard").unwrap().clone();
+    node.spec["trust"] = "worker".into();
+    worker.store.apply(node).unwrap();
+    let why = crate::Continuity::compare(&expected, &answer(&worker)).unwrap_err();
+    assert!(why.contains("Node/orchard") && !why.contains("first"));
+    assert!(crate::Continuity::compare(&expected, b"other").is_err());
+    let mut status = joined("first");
+    status["ready"] = true.into();
+    local.store.set_status("Node/orchard", Some(status)).unwrap();
+    assert!(answer(&local) == expected, "ordinary status is outside admission");
+}
+
+#[test]
+fn continuity_requires_an_available_cut_and_survives_a_restart() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftSnapshotBuilder};
+    let dir = Scratch::new();
+    let open = || Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+    let mut machine = open();
+    let entry = |i, command| Entry {
+        log_id: LogId::new(CommittedLeaderId::new(6, 7), i),
+        payload: EntryPayload::Normal(command),
+    };
+    let node = serde_json::from_value(serde_json::json!({
+        "apiVersion":"kith.dev/v1", "kind":"Node", "metadata":{"name":"orchard"},
+        "spec":{"trust":"control"}
+    }))
+    .unwrap();
+    let status = |ready, print| Command::Status {
+        statuses: vec![(
+            "Node/orchard".into(),
+            Some(serde_json::json!({
+                "raftId":"7","certificate":print,"ready":ready
+            })),
+        )],
+    };
+    let mut entries = fixture_7_entries();
+    let cut = entries.last().unwrap().log_id.index + 2;
+    entries.push(entry(
+        cut - 1,
+        Command::Apply {
+            resources: vec![node],
+            at: 1800,
+        },
+    ));
+    entries.push(entry(cut, status(false, "first")));
+    block(async {
+        for reply in machine.apply(entries).await.unwrap() {
+            reply.unwrap();
+        }
+        let at = machine.state.lock().unwrap().clone();
+        assert!(at.continuity(cut + 1).is_err());
+        let access = at.continuity(cut).unwrap();
+        let bytes = access.encode(1 << 20).unwrap();
+        assert!(access.encode(bytes.len() - 1).is_err());
+        assert!(crate::Continuity::compare(&bytes, &access.encode(bytes.len()).unwrap()).is_ok());
+        assert!(crate::Continuity::compare(&bytes, &bytes[..bytes.len() - 1]).is_err());
+        assert!(crate::Continuity::compare(&bytes[..bytes.len() - 1], &bytes).is_err());
+        let snapshot = machine.build_snapshot().await.unwrap();
+        let reopened = open();
+        let restarted = reopened.state.lock().unwrap().clone();
+        assert!(restarted.continuity(cut - 1).is_err());
+        let recovered = restarted.continuity(cut).unwrap().encode(1 << 20).unwrap();
+        crate::Continuity::compare(&bytes, &recovered).unwrap();
+        // Exercise the standard receiver, without another voter answering
+        // comparison requests. The comparison follows installation.
+        let other = Scratch::new();
+        let mut receiver = Machine::open(&other.0, Arc::new(|_| {}), any()).unwrap();
+        receiver
+            .state
+            .lock()
+            .unwrap()
+            .check_snapshot(&snapshot, &any())
+            .unwrap();
+        receiver
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        let installed = receiver
+            .state
+            .lock()
+            .unwrap()
+            .continuity(cut)
+            .unwrap()
+            .encode(1 << 20)
+            .unwrap();
+        crate::Continuity::compare(&bytes, &installed).unwrap();
+        machine
+            .apply([entry(cut + 1, status(true, "first"))])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let ahead = machine.state.lock().unwrap().clone();
+        let unchanged = ahead.continuity(cut).expect("readiness never changes a Node identity");
+        crate::Continuity::compare(&bytes, &unchanged.encode(1 << 20).unwrap()).unwrap();
+        machine
+            .apply([entry(cut + 2, status(true, "second"))])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let latest = machine.state.lock().unwrap().clone();
+        assert!(latest.continuity(cut).is_err());
+        let update = latest.continuity(cut + 2).unwrap().encode(1 << 20).unwrap();
+        let difference = crate::Continuity::compare(&bytes, &update).unwrap_err();
+        assert!(difference.contains("cut") && !difference.contains("second"));
+    });
+}

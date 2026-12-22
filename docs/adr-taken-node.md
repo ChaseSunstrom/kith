@@ -477,10 +477,18 @@ text above, the safe way was taken, and each is said here:
   over what arrives. The follower refuses a signed change on a route whose signature
   the leader cannot check. A Mark is the node's own and is allowed through. Unsigned,
   a restore still names the backup it chose with `at=`, and a write reaches the leader as
-  a store command. Where a hop rewrites a signed request (the logs hop's `here=true`, a
-  `kith run` spec, a lock's body, a volume file put), the leader refuses the mismatch
-  under `required`, so it fails closed. Sign at the node that has the thing, and the
+  a store command. Where a hop rewrites a signed request (a `kith run` spec, a lock's
+  body, a volume file put), the leader refuses the mismatch under `required`, so it fails closed. Sign at the node that has the thing, and the
   admin's Cluster changes at the node that leads, until those hops carry as well.
+- **`kith logs` carries a second signature, for the node the unit runs on** (T-1360,
+  `x-kith-signed-there`): over the path that node is asked, `here=true` included, and with it as
+  the target. The node called checks it, asks as its signer and passes it on as `x-kith-signed`, and
+  the node with the unit takes it by the rule it had: no rule of who is taken changed. The CLI makes it
+  only once the read was refused without it. It learns the node from the one it calls, which may lie:
+  a taken one gets one read for each the user makes (`logs -f` makes one a poll), all of the unit the
+  user named, at one node, and never a signature for `*`. The node called writes each that does not
+  hold to its audit log, and of those that do one a minute for each caller, signer and path.
+  Who may read the unit at the node called is still asked of the caller's own Roles.
 - **The admin signs over TLS too** (T-1360). With required signing, `kith --server`
   signs apply, delete and rollback. Format 10 adds drain and undrain. Each uses the
   same key and target as at the socket (`who=local socket`, target `*`).
@@ -775,18 +783,62 @@ They were weighed and are not part of this:
 - A cluster that is off past the certificate's life breaks. A home cluster switched off
   over a holiday must still come back.
 
+## When a voter returns
+
+An authentic sequence of signed requests can end before a withdrawal.
+Signatures link each operation to its author. Even a linked prefix needs
+independent evidence of where the history ends. Votes and acknowledgements
+of stored log entries cannot establish which changes a voter applied.
+A Node deletion withdraws machine access outside `ACCESS_KINDS`, so a check
+of signed access requests alone would miss it.
+
+With signing required, compare with every other voter on return. In a cluster
+of three, a returning voter cannot vouch for changes it missed. Asking both
+others assumes at most one compromised voter, previously trusted certificate
+pins and an independent honest copy that applied the change. Bootstrap still
+requires a trusted source. Keep previously confirmed pins locally across a
+restart. Also compare the voters seen after catch-up. An approved removal can
+retire a pin. Losing the file requires rebuilding from local applied state,
+which cannot independently prove what that state omitted.
+
+Normal admission checks still run for log replay and snapshot installation.
+The comparison runs separately against the applied state. It asks over
+mutually authenticated TLS for evidence at the same log position, including
+retained signed requests, access rules and Node identities. A machine behind
+that position cannot confirm it. One ahead can only answer if it still has
+the same access records and Node identities at the requested position. A
+restart, import or snapshot replacement resets that history. Each answer
+is limited to 16 MiB. Network waits happen outside the store lock.
+
+Repeat after a contact gap over ten seconds. Elapsed boot time includes
+host sleep. A paused virtual machine can have all clocks stopped until
+kithd corrects its wall clock. A forward correction over ten seconds
+therefore triggers comparison on contact too. Smaller local corrections
+and brief elections need no new comparison by themselves. A forward step
+by another program more than 250 ms beyond elapsed monotonic time also
+starts a comparison. The monotonic time of the last accepted append stays
+independent so these checks do not interrupt ordinary worker views.
+
+When the same warning persists, space further comparisons up to a minute
+apart. New contact, changed voter pins, another interruption or an installed
+snapshot starts a fresh round. Moving log positions update status without
+repeating the same warning in the log.
+
+**A returning machine can still act on old rights until it catches up.**
+An unavailable or disagreeing voter triggers a status warning and log entry.
+The signing route reports `current: false` during comparison or when the
+local policy is behind. This is advisory. A previous design held requests,
+worker views and snapshot installation pending every other voter's reply.
+That stopped a healthy majority after two restarts while a third machine
+was being repaired. Ordinary service and leadership now continue throughout.
+
 ## What stays open
 
-- **Continuity during catch-up.** A machine that missed a revocation cannot
-  establish from a snapshot or ordinary log replay alone that it has received
-  every change. Individual signatures establish which requests an admin signed.
-  A vote or an append acknowledgement does not attest what a voter applied.
-  Deleting a Node is how the owner shuts out that machine. Node is outside
-  `ACCESS_KINDS`, so the access history alone cannot establish which machines
-  still belong. Check the names, key prints and trust settings of live Nodes too.
-  In a three-voter cluster the returning voter cannot vouch for the history it
-  missed. Only the **other two** can supply independent answers. T-1819 tracks
-  checking with both of them before treating the returning machine as current.
+- **Independent evidence.** A peer holding the same incomplete history
+  cannot supply a missing withdrawal. Agreement at one position says nothing
+  about later changes. Check against independent trusted records. The CLI also
+  asks the daemon to read back access changes on the machines it knows.
+  That report cannot vouch for a compromised daemon or an omitted machine.
 
 - **The CA node mints.** Whoever takes the node with the CA key
   (crates/kithd/src/pki.rs:261-266, crates/kithd/src/pki.rs:275) can issue any certificate
