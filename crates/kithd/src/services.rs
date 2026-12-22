@@ -239,8 +239,15 @@ fn ready_on<'a>(workload: &'a Resource, down: &BTreeSet<&str>) -> BTreeMap<(u32,
 fn open_keys(
     listening: &BTreeMap<(IpAddr, u16), Vec<tokio::task::JoinHandle<()>>>,
     relay: Option<(IpAddr, u16)>,
+    held_by_ingress: &BTreeSet<(IpAddr, u16)>,
 ) -> Vec<(IpAddr, u16)> {
-    listening.keys().copied().filter(|key| Some(*key) != relay).collect()
+    // (The ingress's, of either family: it hands their connections on to the Services, as ours.)
+    listening
+        .keys()
+        .copied()
+        .filter(|key| Some(*key) != relay)
+        .chain(held_by_ingress.iter().copied())
+        .collect()
 }
 
 /// The keys of `keys` on ports 80 and 443 that the ingress has while `elsewhere`: it binds them
@@ -875,18 +882,24 @@ impl Proxy {
     }
 
     /// Whether a connection the ingress handed over from `from` (an IPv4-mapped one, for a host's
-    /// or a pod's IPv4 client) is served: a source `is_ours` takes, as the listeners' own check does.
-    fn stray_source_ours(&self, from: Ipv6Addr) -> bool {
-        self.is_ours(IpAddr::V6(from).to_canonical())
+    /// or a pod's IPv4 client) is served: a source the listeners take (`takes`, with the people's
+    /// ranges too, as the Service listeners take them), with the address in its IPv4 form.
+    fn stray_takes(&self, from: Ipv6Addr) -> bool {
+        self.takes(IpAddr::V6(from).to_canonical(), true)
     }
 
     /// A connection the ingress handed over for a Service address on this node: served for the
-    /// Service it is to, when its source is ours (`stray_source_ours`), and closed otherwise.
+    /// Service it is to, when its source is taken (`stray_takes`), and closed otherwise.
     async fn stray(&self, stream: TcpStream) {
         let (Ok(SocketAddr::V6(at)), Ok(SocketAddr::V6(from))) = (stream.local_addr(), stream.peer_addr()) else {
             return;
         };
-        if self.stray_source_ours(*from.ip()) {
+        self.stray_from(stream, at, *from.ip()).await;
+    }
+
+    /// [`Proxy::stray`] with the source the connection is from given, as the ingress reports it.
+    async fn stray_from(&self, stream: TcpStream, at: SocketAddrV6, from: Ipv6Addr) {
+        if self.stray_takes(from) {
             self.serve(stray_key(at), stream).await;
         }
     }
@@ -1863,10 +1876,7 @@ pub async fn run(
             listening.insert(key, tasks.collect());
         }
         // (Only what is listened on is open to the pods, the tables made again when that changes.)
-        // (The ingress's IPv4 ones are open to the pods as well: it hands them on to the Services.)
-        let mut open = open_keys(&listening, relay);
-        open.extend(held_by_ingress.iter().filter(|(at, _)| at.is_ipv4()).copied());
-        crate::pods::open_to(&shared, open);
+        crate::pods::open_to(&shared, open_keys(&listening, relay, &held_by_ingress));
         install(&mut kernel, entries, &listening);
         let again = Duration::from_millis(if waiting { 500 } else { 5000 });
         tokio::select! {
@@ -1887,6 +1897,8 @@ pub async fn run(
         .flatten()
         .chain(&stray)
         .for_each(tokio::task::JoinHandle::abort);
+    // (Nothing is listened on now: no pod may reach what was, the next run begins empty.)
+    crate::pods::open_to(&shared, Vec::new());
 }
 
 /// The Services' addresses on this node's loopback, with no mesh to carry them (and the IPv4 ones
@@ -2345,17 +2357,17 @@ mod tests {
         let backend = proxy.table.lock().unwrap().values().next().unwrap().clone();
         proxy.table.lock().unwrap().insert((IpAddr::V4(held), 443), backend);
         assert!(
-            proxy.stray_source_ours(held.to_ipv6_mapped()),
+            proxy.stray_takes(held.to_ipv6_mapped()),
             "a Service address held here is a source"
         );
         let peer = kith_mesh::node_address(proxy.prefix, "node-b");
-        assert!(proxy.stray_source_ours(peer), "a mesh peer is");
+        assert!(proxy.stray_takes(peer), "a mesh peer is");
         let loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
-        assert!(proxy.stray_source_ours(loopback), "this node's own IPv4 client is");
+        assert!(proxy.stray_takes(loopback), "this node's own IPv4 client is");
         let outside = "203.0.113.7".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped();
-        assert!(!proxy.stray_source_ours(outside), "an outside IPv4 client is not");
+        assert!(!proxy.stray_takes(outside), "an outside IPv4 client is not");
         assert!(
-            !proxy.stray_source_ours("2001:db8::7".parse().unwrap()),
+            !proxy.stray_takes("2001:db8::7".parse().unwrap()),
             "an outside IPv6 client is not"
         );
     }
@@ -2403,6 +2415,56 @@ mod tests {
         .await
         .expect("the connection ends");
         assert_eq!(heard, "answer");
+    }
+
+    /// A connection the ingress hands over from a person (of the people's ranges, with `--people`) is
+    /// served for its Service as the Service listeners serve a person: the ingress's port 443 and 80
+    /// are the people's too (T-1759 follow-up). Before, only the mesh and this node's own were let in.
+    #[tokio::test]
+    async fn a_handed_over_connection_from_a_person_is_served_for_its_service() {
+        let replica = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = replica.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut relay, _) = replica.accept().await.unwrap();
+            while relay.read_u8().await.unwrap() != b'\n' {}
+            relay.write_all(b"k").await.unwrap();
+            let mut said = Vec::new();
+            relay.read_to_end(&mut said).await.unwrap();
+            relay.write_all(b"answer").await.unwrap();
+            relay.shutdown().await.unwrap();
+        });
+        let mut proxy = proxy_to_b("handed-over-person", json!({ "port": 1 }), at).await;
+        let people64: Ipv6Addr = "fd12:3456:789a:1::".parse().unwrap();
+        proxy.people = Some(People::new(people64, SERVING));
+        let person: Ipv6Addr = "fd12:3456:789a:1::5".parse().unwrap();
+        let listener = TcpListener::bind("[::]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        proxy
+            .table
+            .lock()
+            .unwrap()
+            .insert((IpAddr::V4(Ipv4Addr::LOCALHOST), port), vec![on_b(AT_B)]);
+        let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let at = SocketAddrV6::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), port, 0, 0);
+        let asking = async {
+            client.write_all(b"ping").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut heard = String::new();
+            client.read_to_string(&mut heard).await.unwrap();
+            heard
+        };
+        let (_, heard) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(proxy.stray_from(stream, at, person), asking)
+        })
+        .await
+        .expect("the connection ends");
+        assert_eq!(
+            heard, "answer",
+            "a person's connection is served as the listeners serve one"
+        );
     }
 
     /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
@@ -4911,10 +4973,34 @@ async fn a_port_a_host_wildcard_listener_holds_is_not_open_to_pods() {
         !listening.contains_key(&at(taken)),
         "the bind next to a wildcard listener fails"
     );
+    // The pairs the ingress holds are open to the pods of either family, though kithd listens on none.
+    let (v4, v6) = (IpAddr::from([127, 0, 0, 1]), IpAddr::from(Ipv6Addr::LOCALHOST));
+    let held: BTreeSet<(IpAddr, u16)> = [(v4, 443), (v6, 443)].into_iter().collect();
     assert_eq!(
-        open_keys(&listening, Some(relay)),
-        vec![at(free)],
-        "not the held port, nor the relay's"
+        open_keys(&listening, Some(relay), &held),
+        vec![at(free), (v4, 443), (v6, 443)],
+        "not the held port that failed to bind, nor the relay's; the ingress's pairs, IPv6 too, are"
+    );
+}
+
+/// Stopping a run leaves nothing open to the pods: the set it last gave them is not kept (T-1335).
+#[tokio::test]
+async fn a_stopped_run_leaves_no_service_open_to_the_pods() {
+    let shared = crate::services::tests::state_with_web("stopped-run-open").await;
+    crate::pods::open_to(&shared, vec![(IpAddr::from([127, 0, 0, 1]), 9)]);
+    let (stop, stopping) = watch::channel(false);
+    let (strays_tx, strays) = mpsc::unbounded_channel::<TcpStream>();
+    let running = tokio::spawn(run(shared.clone(), false, Some(strays), stopping));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the run stops")
+        .unwrap();
+    drop(strays_tx);
+    assert!(
+        crate::pods::open_services(&shared).is_empty(),
+        "no Service is open to the pods once its run has stopped"
     );
 }
 

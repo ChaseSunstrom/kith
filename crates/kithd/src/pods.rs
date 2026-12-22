@@ -511,6 +511,14 @@ impl Pods {
 // connection takes one. (The kernel passing the connection on, services.rs's own note, when
 // a node's Services are busier than that.)
 pub async fn connect(pod: Option<(&Shared, &str)>, port: u16) -> std::io::Result<TcpStream> {
+    connect_with(pod, port, !nix::unistd::getuid().is_root()).await
+}
+
+/// [`connect`] with whether pods share the node's network given (`shared_network`, which is so
+/// where kithd is not root). Where they do, a pod that is not made is the node's own loopback, as
+/// its replica is there; where kithd is root, a pod with no network of its own yet (or between two
+/// makings) is an error, never this machine's loopback.
+async fn connect_with(pod: Option<(&Shared, &str)>, port: u16, shared_network: bool) -> std::io::Result<TcpStream> {
     let made = |shared: &Shared, id: &str| {
         let pods = shared.pods.lock().expect("nothing panics holding the pods");
         pods.made.contains_key(id)
@@ -520,6 +528,9 @@ pub async fn connect(pod: Option<(&Shared, &str)>, port: u16) -> std::io::Result
             let root = crate::root_part::Direct::today(&shared.pods, None);
             through(&root, &shared.pods, id, port).await
         }
+        Some(_) if !shared_network => Err(std::io::Error::other(
+            "the pod has no network on this node (not started, or starting again)",
+        )),
         _ => match TcpSocket::new_v4()?.connect((Ipv4Addr::LOCALHOST, port).into()).await {
             Ok(stream) => Ok(stream),
             Err(_) => TcpSocket::new_v6()?.connect((Ipv6Addr::LOCALHOST, port).into()).await,
@@ -636,6 +647,17 @@ pub fn hold_again(shared: &Shared, wanted: &BTreeMap<String, Option<Vec<kith_mes
         return;
     }
     pods.remake();
+}
+
+/// What the pods may reach of the Services now: the last set given to [`open_to`].
+#[cfg(test)]
+pub fn open_services(shared: &Shared) -> Vec<(IpAddr, u16)> {
+    shared
+        .pods
+        .lock()
+        .expect("nothing panics holding the pods")
+        .services
+        .clone()
 }
 
 /// The (address, port) pairs the Services' round listens on now (`services::open_keys`), the only
@@ -1871,6 +1893,29 @@ mod tests {
     }
 
     /// A pod that is not made has no way to its port: not the host's loopback, where something listens.
+    #[tokio::test]
+    async fn connect_to_a_pod_not_made_is_refused_where_kithd_is_root_and_the_loopback_where_pods_share() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = crate::cluster::pinned_peer::shared_with(
+            "connect-unmade",
+            crate::cluster::pinned_peer::node(&ca, "a"),
+            &[],
+        )
+        .await;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pod = Some((&*shared, "w_a_b_0"));
+        assert!(
+            connect_with(pod, port, false).await.is_err(),
+            "where kithd is root, a pod not made is not this machine's loopback"
+        );
+        assert!(
+            connect_with(pod, port, true).await.is_ok(),
+            "where pods share the node's network, the loopback is their replica's"
+        );
+        assert!(connect_with(None, port, false).await.is_ok(), "no pod: the loopback");
+    }
+
     #[tokio::test]
     async fn connect_made_refuses_a_pod_that_is_not_made_and_does_not_fall_back_to_the_loopback() {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
