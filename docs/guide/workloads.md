@@ -236,7 +236,12 @@ spec:
 - **Nothing more than that user.** No capabilities (on kith OS the one for ports below 1024 is
   kept) and `no_new_privs`, so a setuid program in the image is an ordinary program. Its image is
   read-only, with a tmpfs on `/tmp` and `/run`. Where kithd is root, a volume it mounts to write is
-  given to its user: two workloads that write one volume should be one user.
+  given to its user: two workloads that write one volume should be one user. That goes over every
+  file before the container starts, for at most 5 minutes a start, and the next start goes on. A
+  give cut short leaves the volume's top directory root's, so the next start, for the new user or
+  the old one again, gives all of it. Where no start can finish (15 minutes of files that need no
+  change, or directories more than 128 deep) the status says so: change the owner by hand, the top
+  directory last.
 - **Its users** depend on where it runs (its status says: `hostUsers: false` is a namespace of its
   own):
 

@@ -3049,7 +3049,9 @@ const GIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// is the bound on the whole walk, which the entries already right cross too (so a walk of a tree that
 /// is right already, or of one that holds its namespace's slots, cannot run without limit); `entries` is
 /// how many entries it may change. Past any of them the give fails, and the walk (idempotent) is done
-/// again by the next start, which goes on from where the last got to: each try makes its first change.
+/// again by the next start, which goes on from where the last got to: each try makes its first change,
+/// unless looking at the entries before it takes all of `crossing`. No start gets further then, and the
+/// give says so (see [`Budget::crossed`]).
 #[derive(Clone, Copy)]
 struct GiveLimit {
     time: std::time::Duration,
@@ -3260,6 +3262,10 @@ fn give_path(dir: &Path, namespace: &str, uid: u32, gid: u32) -> io::Result<u32>
 /// one file system, so a link a program made to a file of the node's is one of these): what is
 /// written beside it must not change its owner. The workload may then find such a file not its
 /// own, and the count is what the caller says of it.
+///
+/// While entries are being changed the top directory belongs to nobody a container runs as (see
+/// [`Budget::mark`]), so a give that was cut short, whoever it was for, is walked again by the next
+/// start: finished, or undone when the user was set back.
 fn give_fd(top: File, namespace: &str, uid: u32, gid: u32) -> io::Result<u32> {
     give_fd_in(give_slots(), GIVE_WAIT, namespace, top, uid, gid)
 }
@@ -3319,7 +3325,10 @@ fn give_fd_with(
             let kind = SFlag::from_bits_truncate(seen.st_mode) & SFlag::S_IFMT;
             if kind == SFlag::S_IFDIR {
                 if deeper == 0 {
-                    return Err(io::Error::other(format!("directories more than {GIVE_DEEP} deep")));
+                    return Err(io::Error::other(format!(
+                        "directories more than {GIVE_DEEP} deep: no start gives it, {}",
+                        by_hand((uid, gid))
+                    )));
                 }
                 // (Opened as an entry of this directory and never through a link.)
                 let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
@@ -3359,15 +3368,19 @@ fn give_fd_with(
     // (Taken before the walk opens a directory of its own, given back when it is done.)
     let _held = slots.take(namespace, wait)?;
     let mut skipped = 0;
+    let dir = Dir::from(top)?;
     let mut budget = Budget {
+        top: dir.as_raw_fd(),
+        to: (uid, gid),
         until: None,
         time: limit.time,
         crossing: std::time::Instant::now() + limit.crossing,
+        bound: limit.crossing,
         entries: limit.entries,
         visits: 0,
     };
     budget.crossed()?;
-    walk(Dir::from(top)?, (uid, gid), GIVE_DEEP, &mut skipped, &mut budget)?;
+    walk(dir, (uid, gid), GIVE_DEEP, &mut skipped, &mut budget)?;
     Ok(skipped)
 }
 
@@ -3375,9 +3388,14 @@ fn give_fd_with(
 /// (which is always made), and the bound on the whole walk is checked at the start, at each change, and
 /// every 256 entries looked at, so a tree of entries already right stops at it too.
 struct Budget {
+    /// The top directory (open for as long as the walk is), and who the volume is given to.
+    top: std::os::fd::RawFd,
+    to: (u32, u32),
     until: Option<std::time::Instant>,
     time: std::time::Duration,
     crossing: std::time::Instant,
+    /// How long after the start `crossing` is, to say it.
+    bound: std::time::Duration,
     entries: u64,
     visits: u64,
 }
@@ -3386,6 +3404,11 @@ fn past_its_budget(what: &str) -> io::Error {
     io::Error::other(format!(
         "the walk is past its budget ({what}): the next start walks it again"
     ))
+}
+
+/// What an admin does with a volume that no start can give.
+fn by_hand((uid, gid): (u32, u32)) -> String {
+    format!("so change the owner of all of it to {uid}:{gid} by hand, its top directory last")
 }
 
 impl Budget {
@@ -3398,12 +3421,37 @@ impl Budget {
         }
     }
 
-    /// The bound on the whole walk: what crossing the entries already right is held to.
+    /// The bound on the whole walk: what crossing the entries already right is held to. Where it passes
+    /// before the first change, the next start would come no further, so none is promised.
     fn crossed(&self) -> io::Result<()> {
-        match std::time::Instant::now() >= self.crossing {
-            true => Err(past_its_budget("its time, crossing the entries already right")),
-            false => Ok(()),
+        if std::time::Instant::now() < self.crossing {
+            return Ok(());
         }
+        if self.until.is_some() {
+            return Err(past_its_budget("its time, crossing the entries already right"));
+        }
+        Err(io::Error::other(format!(
+            "the walk is past its budget ({} s went by with nothing to change found yet): no later start gets \
+             further, {}",
+            self.bound.as_secs(),
+            by_hand(self.to)
+        )))
+    }
+
+    /// Makes the top directory root's, with the group `nobody`, before the first change below it. It is
+    /// given last and is what the next start looks at, so a walk that is cut short is then never taken
+    /// for one that was done, nor for one not begun, whoever that start is for: a volume is given to no
+    /// root, and a folder private to root is root's group's too.
+    //
+    // An owner, and not an attribute beside it: every file system a volume is on keeps one, no program
+    // in a container can take it off, and a kithd from before this reads it right (as not given yet).
+    fn mark(&self) -> io::Result<()> {
+        // (Only root gives a volume to another user. Where kithd is not root, all is its own user's.)
+        if !nix::unistd::geteuid().is_root() {
+            return Ok(());
+        }
+        nix::unistd::fchown(self.top, Some(0.into()), Some(NOBODY.into()))?;
+        Ok(())
     }
 
     /// A change: the time of the changes (from the first one, which is always made), then one of the
@@ -3411,13 +3459,15 @@ impl Budget {
     fn change(&mut self) -> io::Result<()> {
         self.crossed()?;
         let now = std::time::Instant::now();
-        match self.until {
-            None => self.until = Some(now + self.time),
-            Some(until) if now >= until => return Err(past_its_budget("its time for changes")),
-            Some(_) => {}
+        if self.until.is_some_and(|until| now >= until) {
+            return Err(past_its_budget("its time for changes"));
         }
         if self.entries == 0 {
             return Err(past_its_budget("its entries"));
+        }
+        if self.until.is_none() {
+            self.mark()?;
+            self.until = Some(now + self.time);
         }
         self.entries -= 1;
         Ok(())
@@ -5513,6 +5563,113 @@ mod tests {
         }
         assert_eq!(*served.lock().unwrap(), vec![0, 1, 2]);
         assert_eq!(slots.held.lock().unwrap().all, 0);
+    }
+
+    /// Whether this process is root over a range of users, as a kithd that is root is, so that it can
+    /// give to one user and to another. Where it is not, the test `name` is run again in a user
+    /// namespace where it is, and must pass there; `false` in the run that is not.
+    fn as_root(name: &str) -> bool {
+        if nix::unistd::getuid().is_root() {
+            return true;
+        }
+        let unshare = |program: &OsStr, args: &[&str]| {
+            let mut command = Command::new("unshare");
+            command.args(["-Ur", "--map-auto"]).arg(program).args(args);
+            command.output()
+        };
+        if !unshare(OsStr::new("true"), &[]).is_ok_and(|ran| ran.status.success()) {
+            report_skip("skipped: no user namespace with a range of users here (unshare -Ur --map-auto)");
+            return false;
+        }
+        let me = std::env::current_exe().unwrap();
+        let ran = unshare(me.as_os_str(), &["--exact", &this_test(name)]).unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            ran.status.success() && said.contains("1 passed"),
+            "{name} failed as root of a user namespace: {said}"
+        );
+        false
+    }
+
+    /// Everything in `dir` and itself, with who owns it.
+    fn owners(dir: &Path) -> Vec<(String, u32, u32)> {
+        let mut all: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+        all.push(dir.to_path_buf());
+        all.sort();
+        all.iter()
+            .map(|path| (path.display().to_string(), fs::symlink_metadata(path).unwrap()))
+            .map(|(path, has)| (path, has.uid(), has.gid()))
+            .collect()
+    }
+
+    /// A give that is cut short leaves the volume neither user's, so the next start gives all of it,
+    /// whoever that start is for: the user it was being taken from (the change was undone), the one it
+    /// was being given to, and root (a private folder's).
+    #[test]
+    fn give_that_was_cut_short_is_undone_or_finished_by_the_next_start() {
+        if !as_root("give_that_was_cut_short_is_undone_or_finished_by_the_next_start") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kith-give-cut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        let slots = GiveSlots::new(GIVE_COST);
+        let give = |entries: u64, uid: u32| {
+            let limit = GiveLimit { entries, ..GIVE_LIMIT };
+            let open = fs::OpenOptions::new().read(true).open(&dir).unwrap();
+            give_fd_with(&slots, std::time::Duration::from_millis(100), limit, "", open, uid, uid)
+        };
+        let all = |uid: u32| owners(&dir).iter().all(|(_, u, g)| (*u, *g) == (uid, uid));
+        assert_eq!(give(u64::MAX, 1000).unwrap(), 0);
+        for (from, to, next) in [
+            (1000, 2000, 1000),
+            (1000, 2000, 2000),
+            (2000, 0, 2000),
+            (2000, 0, 0),
+            (0, 1000, 0),
+        ] {
+            assert!(all(from), "{:?}", owners(&dir));
+            let said = give(2, to).unwrap_err().to_string();
+            assert!(said.contains("past its budget"), "{said}");
+            assert_eq!(give(u64::MAX, next).unwrap(), 0);
+            assert!(
+                all(next),
+                "{from} to {to}, cut short, then given to {next}: {:?}",
+                owners(&dir)
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A walk that found nothing to change in all the time it has is one no later start gets further
+    /// with: the error says that, and what to do, and does not promise the next start. One that changed
+    /// something says the next start goes on.
+    #[test]
+    fn give_that_no_start_can_finish_says_so_and_what_to_do() {
+        let budget = |until| Budget {
+            top: -1,
+            to: (1000, 1001),
+            until,
+            time: std::time::Duration::from_secs(300),
+            crossing: std::time::Instant::now(),
+            bound: std::time::Duration::from_secs(900),
+            entries: 1,
+            visits: 0,
+        };
+        let stuck = budget(None).change().unwrap_err().to_string();
+        assert!(
+            stuck.contains("900 s") && stuck.contains("no later start gets further"),
+            "{stuck}"
+        );
+        assert!(stuck.contains("1000:1001 by hand, its top directory last"), "{stuck}");
+        assert!(!stuck.contains("the next start walks it again"), "{stuck}");
+        let later = budget(Some(std::time::Instant::now()));
+        let later = later.crossed().unwrap_err().to_string();
+        assert!(later.contains("the next start walks it again"), "{later}");
+        assert!(!later.contains("by hand"), "{later}");
     }
 
     /// A tree whose entries are right already still stops at the bound on the whole walk: a bound that
