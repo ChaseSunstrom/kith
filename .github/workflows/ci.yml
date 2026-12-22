@@ -58,6 +58,12 @@ jobs:
           sudo loginctl enable-linger "$(id -un)"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           for _ in $(seq 50); do [ -S "/run/user/$(id -u)/systemd/private" ] && break; sleep 0.2; done
+      # The cgroup-dependent tests skip where the runner's cgroup takes no unit, which is the step above: a
+      # skip there passes. In the user's scope they run with KITH_REQUIRE_CGROUP=1, where a missing cgroup fails.
+      - name: The cgroup-dependent tests, in the user's scope (a missing cgroup fails)
+        run: |
+          systemd-run --user --scope --quiet env KITH_REQUIRE_CGROUP=1 cargo test -p kithd --test kube --test e2e
+          systemd-run --user --scope --quiet env KITH_REQUIRE_CGROUP=1 cargo test -p kith-runtime --test e2e --test reap
       - name: Budget checks can fail
         run: systemd-run --user --scope --quiet python3 ci/budgets.py --self-test
       - name: Binary-size and RSS budgets

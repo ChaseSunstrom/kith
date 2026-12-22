@@ -820,8 +820,7 @@ fn node_policy_refuses_what_the_node_turned_off() {
     assert!(said.contains("'hardned' is not a word of the policy"), "{said}");
     // Without a delegated cgroup kithd runs no workloads ("workloads will not run"), so nothing of
     // the Workload's status appears.
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return;
     }
     let daemon = Daemon::start_with("policy", &["--node-policy", "no-exec-units"]);

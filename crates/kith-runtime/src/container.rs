@@ -2191,6 +2191,32 @@ pub fn has_delegated_cgroup() -> bool {
     cgroup_parent().is_ok()
 }
 
+/// Whether a test that needs a delegated cgroup is skipped, because there is none here. It is
+/// noted (see [`skip_note`]); under `KITH_REQUIRE_CGROUP=1` that is a failure instead.
+pub fn skip_without_cgroup() -> bool {
+    if has_delegated_cgroup() {
+        return false;
+    }
+    skip_note("no delegated cgroup here");
+    true
+}
+
+/// Notes a skip of a test that needed a cgroup and did not get one. Under `KITH_REQUIRE_CGROUP=1` (CI's
+/// user scope, where the cgroup is there) it panics: the test is then not skipped, it fails.
+pub fn skip_note(why: &str) {
+    assert!(
+        !cgroup_skips_fail(std::env::var_os("KITH_REQUIRE_CGROUP").as_deref()),
+        "KITH_REQUIRE_CGROUP=1: a cgroup-dependent test must not skip, but it did: {why}"
+    );
+    // Straight to stderr: the harness captures eprintln! and drops a passing test's output.
+    let _ = writeln!(io::stderr(), "::warning title=SKIP::SKIP (not a pass): {why}");
+}
+
+/// Whether a skip for a missing cgroup is a failure, given the value of `KITH_REQUIRE_CGROUP`.
+fn cgroup_skips_fail(require: Option<&OsStr>) -> bool {
+    require == Some(OsStr::new("1"))
+}
+
 /// The directory (under the cgroup mount) that holds the cgroups of the units this runtime
 /// starts (`kith-ID` each), where [`Runtime::new`] puts them; for what reads their usage.
 /// None where there is no delegated cgroup.
@@ -3285,6 +3311,16 @@ mod tests {
             report_skip("skipped: no delegated cgroup here");
         }
         has
+    }
+
+    /// Under `KITH_REQUIRE_CGROUP=1` a skip for a missing cgroup is a failure; otherwise it is a
+    /// note. (The public skip is the one the cgroup-dependent tests call.)
+    #[test]
+    fn a_cgroup_skip_is_a_failure_only_under_require() {
+        assert!(cgroup_skips_fail(Some(OsStr::new("1"))));
+        for not in [None, Some(OsStr::new("0")), Some(OsStr::new(""))] {
+            assert!(!cgroup_skips_fail(not), "{not:?}");
+        }
     }
 
     /// A root has `/kith`; a user has the parent of its own cgroup unless that is the root: a path
