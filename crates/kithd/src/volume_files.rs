@@ -187,8 +187,11 @@ fn stage(from: impl Read, staged: &File, owner: (u32, u32), bound: u64, free: &d
                 let set = file.set_permissions(PermissionsExt::from_mode(mode));
                 set.and_then(|()| own(std::os::unix::fs::fchown(&file, uid, gid)))
                     .map_err(said)?;
-                if let Ok(at) = entry.header().mtime() {
-                    let _ = file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(at));
+                // (A time past the clock's range, as a tar's base-256 field can hold, is no time: `+` would panic.)
+                if let Ok(at) = entry.header().mtime()
+                    && let Some(at) = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(at))
+                {
+                    let _ = file.set_modified(at);
                 }
                 put.files += 1;
             }
@@ -886,6 +889,27 @@ mod tests {
         assert!(std::fs::symlink_metadata(into.join("data")).unwrap().is_file());
         assert_eq!(names(&outside), [""; 0]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A file whose time is past the clock's range (all ones in a GNU header: what a tar program
+    /// writes for a time before 1970) is put in with no time set. It does not end kithd.
+    #[test]
+    fn a_file_dated_past_the_clock_is_put_in_with_no_time_set() {
+        let root = temp("clock");
+        let into = root.join("volume");
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("late").unwrap();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(2);
+        header.set_mtime(u64::MAX);
+        header.set_cksum();
+        tar.append(&header, &b"hi"[..]).unwrap();
+        let tar = tar.into_inner().unwrap();
+        let put = sent(&tar, &into).unwrap();
+        assert_eq!((put.files, std::fs::read(into.join("late")).unwrap()), (1, b"hi".to_vec()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
