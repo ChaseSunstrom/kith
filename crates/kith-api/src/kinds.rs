@@ -1127,6 +1127,10 @@ spec! {
         /// A Job, in this namespace, that fills the volume: the image is made when it has succeeded.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub job: Option<String>,
+        /// An Image, in this namespace, to put the volume's files on: they are added to its own, or
+        /// take the place of the same path. Its entrypoint, variables and the like stay unless said here.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub from: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub entrypoint: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2151,6 +2155,9 @@ impl Spec for ImageSpec {
         let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
         if tag.is_empty() || tag.len() > 128 || !tag.bytes().all(plain) || tag.starts_with(['.', '-']) {
             return Err(format!("tag: `{tag}` is not a tag (letters, digits, `.`, `_`, `-`)"));
+        }
+        if let Some(from) = &self.from {
+            crate::check_name(from).map_err(|e| format!("from: the name of an Image here, not a reference: {e}"))?;
         }
         if let Some(bad) = self
             .env

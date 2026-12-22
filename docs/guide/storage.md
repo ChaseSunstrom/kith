@@ -522,6 +522,20 @@ spec:
       --set 'script=cc -static -o /out/hello /src/hello.c' | kith apply -f -
   ```
 
+- **On another image:** `from: NAME` puts the volume's files on the Image `NAME` of the namespace, as
+  a layer more: a file takes the place of the one at its path, and none can be taken away. The
+  entrypoint, arguments, variables and working directory are that Image's unless said here (an
+  `entrypoint` of its own does away with the other's `cmd`). When that Image is made again, so is
+  this one. Its Volume must be on a control node. An image from a registry becomes such a base with a
+  build that copies its own builder, once:
+
+  ```sh
+  kith package render packages/kith-build --name debian --set node=n1 --set pod=true \
+      --set builder=docker.io/library/debian:13-slim --set 'script=cp -ax / /out' | kith apply -f -
+  kith package render packages/kith-build --name app --set node=n1 --set from=debian-kith-build \
+      --set builder=registry.example/tools:1 --set 'script=cp /src/app /out/app' | kith apply -f -
+  ```
+
 - Kith builds an Image once per spec and Job run. Deleting and recreating the Job
   starts a new run even with the same spec. Nodes keep tags they have pulled, so use
   a new tag for a rollout.
@@ -531,8 +545,8 @@ spec:
 - What runs in a namespace runs that namespace's Images only: a template in `web` naming
   `localhost:5000/default/hello:1` is not started, and says why. Writing an Image takes leave to
   read its Volume, including when a Release or controller creates the Image.
-- Not yet: a base image under the layer (`FROM`); Dockerfiles; `docker push`; a registry other
-  machines can reach; deleting an Image leaves its Blobs. Not tested: a pull on another node.
+- Not yet: `docker push` into this registry (it takes nothing from outside kithd), or a registry other
+  machines can reach. A Dockerfile is built as below.
 
 ### Remote apps
 

@@ -2682,6 +2682,13 @@
           ],
           "description": "A Job, in this namespace, that fills the volume: the image is made when it has succeeded."
         },
+        "from": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "An Image, in this namespace, to put the volume's files on: they are added to its own, or take the place of the same path. Its entrypoint, variables and the like stay unless said here."
+        },
         "entrypoint": {
           "type": "array",
           "items": {

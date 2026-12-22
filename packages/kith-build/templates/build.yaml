@@ -39,6 +39,9 @@ spec:
   job: {{ name }}-build
   tag: {{ values.tag | tojson }}
   copies: {{ values.copies }}
+  {%- if values.from %}
+  from: {{ values.from | tojson }}
+  {%- endif %}
   {%- if values.entrypoint %}
   entrypoint: {{ values.entrypoint | tojson }}
   {%- endif %}
