@@ -996,6 +996,7 @@ fn failure_reason(refusal: Option<&str>, write_error: &str) -> String {
 /// `false` when nothing landed.
 async fn write_after_refusal<T, E, Fut>(
     fields: &Value,
+    refused: bool,
     refusal: Option<&str>,
     write_error: &str,
     now: u64,
@@ -1005,8 +1006,16 @@ async fn write_after_refusal<T, E, Fut>(
 where
     Fut: Future<Output = std::result::Result<T, E>>,
 {
-    if fields.get("oversize").is_some() && submit(without_oversize(fields)).await.is_ok() {
-        return true;
+    if fields.get("oversize").is_some() {
+        // (A leader built before the field refuses the Patch that names it: that refusal alone drops the field.
+        // Any other failure sends the same fields again, so a mark set now is not lost.)
+        let again = match refused {
+            true => without_oversize(fields),
+            false => fields.clone(),
+        };
+        if submit(again).await.is_ok() {
+            return true;
+        }
     }
     let why = failure_reason(refusal, write_error);
     write_failed(&why, now, clears_oversize, submit).await
@@ -1195,8 +1204,10 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 // (Refused whole, as a worker's that names a blob another node made is: said
                 // on it and tried again later, not made anew each round. The reason said is the
                 // archive's own when it was not made, not the refusal of the status.)
+                let refused = matches!(e, kith_api::store::Error::Invalid(_));
                 let written = write_after_refusal(
                     &fields,
+                    refused,
                     refusal.as_deref(),
                     &e.to_string(),
                     now,
@@ -1817,7 +1828,7 @@ mod tests {
             "oversize": null
         });
         let sent = std::sync::Mutex::new(Vec::new());
-        let landed = write_after_refusal(&made, None, "refused", 2000, true, |body: Value| {
+        let landed = write_after_refusal(&made, true, None, "refused", 2000, true, |body: Value| {
             let older_leader_refuses = body.get("oversize").is_some();
             sent.lock().unwrap().push(body);
             async move { if older_leader_refuses { Err("refused") } else { Ok(()) } }
@@ -1833,6 +1844,7 @@ mod tests {
         let sent = std::sync::Mutex::new(Vec::new());
         let landed = write_after_refusal(
             &too_big,
+            true,
             Some("the archive is too big"),
             "refused",
             2000,
@@ -1849,6 +1861,21 @@ mod tests {
             sent.into_inner().unwrap(),
             vec![json!({ "message": "the archive is too big", "tried": 2000 })]
         );
+    }
+
+    /// Only a refusal of the status drops `oversize`: any other failure sends the same fields again, so a mark
+    /// set by this Patch lands (K-43 review).
+    #[tokio::test]
+    async fn a_failure_other_than_a_refusal_resends_the_mark() {
+        let fields = json!({ "message": null, "tried": 2000, "oversize": true });
+        let sent = std::sync::Mutex::new(Vec::new());
+        let landed = write_after_refusal(&fields, false, None, "timed out", 2000, false, |body: Value| {
+            sent.lock().unwrap().push(body);
+            async { Ok::<(), &str>(()) }
+        })
+        .await;
+        assert!(landed);
+        assert_eq!(sent.into_inner().unwrap(), vec![fields]);
     }
 
     /// The reason a status says is the archive's own when it was not made, and the write's otherwise.
