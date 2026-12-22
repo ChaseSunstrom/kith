@@ -848,8 +848,7 @@ impl Runtime {
     /// Clears the last run of the id `id` before its unit is made (see [`clear_kept`]): with its state and
     /// bundle, the cgroups it may be in are looked at and removed, its own and the one an older kithd left.
     /// Says the cgroup the unit goes in: its own, never the older one again.
-    fn clear_last_run(&self, id: &str, state: &Path, bundle: &Path) -> Result<String> {
-        let sys = Path::new("/sys/fs/cgroup");
+    fn clear_last_run(&self, sys: &Path, id: &str, state: &Path, bundle: &Path) -> Result<String> {
         let own = format!("{}/kith-{id}", self.cgroup_parent);
         let cgroups: Vec<String> = std::iter::once(own.clone()).chain(self.legacy_unit(sys, id)).collect();
         let dirs: Vec<PathBuf> = cgroups.iter().map(|c| sys.join(c.trim_start_matches('/'))).collect();
@@ -878,12 +877,19 @@ impl Runtime {
         let old = format!("{}/kith-{id}", self.legacy_parent.as_ref()?);
         let own = format!("{}/kith-{id}", self.cgroup_parent);
         let there = |cgroup: &str| sys.join(cgroup.trim_start_matches('/')).is_dir();
-        let bundle = self.root.join("containers").join(id).join("config.json");
-        let named = Spec::load(bundle)
+        if !self.root.join("state").join(id).exists() || !there(&old) || there(&own) {
+            return None;
+        }
+        // A container's bundle names its cgroup. An exec unit has no bundle, only its marker in `state`,
+        // which names none: its old cgroup is the one it is in, and it is kept while that has processes.
+        let bundle = self.root.join("containers").join(id);
+        if !bundle.exists() {
+            return Some(old);
+        }
+        let named = Spec::load(bundle.join("config.json"))
             .ok()
             .and_then(|spec| spec.linux().as_ref()?.cgroups_path().clone());
-        let recorded = self.root.join("state").join(id).exists() && named.as_deref() == Some(Path::new(&old));
-        (recorded && there(&old) && !there(&own)).then_some(old)
+        (named.as_deref() == Some(Path::new(&old))).then_some(old)
     }
 
     /// [`Runtime::cleanup`], with the cgroups asked about under `sys`. What is left is each id
@@ -1013,7 +1019,9 @@ impl Runtime {
             .ctx(&what)?;
         let state = self.root.join("state").join(id);
         self.ensure_cgroup();
-        let cgroup = self.clear_last_run(id, &state, &bundle).ctx(&what)?;
+        let cgroup = self
+            .clear_last_run(Path::new("/sys/fs/cgroup"), id, &state, &bundle)
+            .ctx(&what)?;
         let (uid, gid) = (nix::unistd::getuid(), nix::unistd::getgid());
         let range = match uid.is_root().then(|| shifts(image, unit)) {
             Some(Ok(true)) => Some(take_range(&self.root.join("containers"), id).ctx(&what)?),
@@ -1231,7 +1239,9 @@ impl Runtime {
         // its state and its bundle: a kept id (see `discard_leftovers`) is taken only once it is gone.
         let marker = self.root.join("state").join(id);
         self.ensure_cgroup();
-        let cgroup = self.clear_last_run(id, &marker, &marker).ctx(&what)?;
+        let cgroup = self
+            .clear_last_run(Path::new("/sys/fs/cgroup"), id, &marker, &marker)
+            .ctx(&what)?;
         fs::create_dir(&marker).ctx(&what)?;
         let child = Command::new(&self.shim)
             .arg(SHIM)
@@ -6977,6 +6987,47 @@ mod tests {
         assert_eq!(
             kept.handle.cgroup,
             sys.join(parent.trim_start_matches('/')).join("kith-old")
+        );
+    }
+
+    /// An exec unit has no bundle, only its marker in `state`. One an older kithd left under the delegated
+    /// parent is found by its marker, kept while its processes run, and a new copy is not started over it
+    /// (review: it was taken for a unit with no cgroup, and swept or run again).
+    #[test]
+    fn a_legacy_exec_unit_is_found_by_its_marker_and_kept_while_it_runs() {
+        let root = TempDir(std::env::temp_dir().join(format!("kith-legacy-exec-{}", std::process::id())));
+        let parent = format!("/kith-test-legacy-exec-{}", std::process::id());
+        let runtime = Runtime {
+            root: root.0.clone(),
+            cgroup_parent: format!("{parent}/runtime-0123456789abcdef"),
+            legacy_parent: Some(parent.clone()),
+            images: ImageStore::new(root.0.join("images")).unwrap(),
+            shim: "/proc/self/exe".into(),
+            records: None,
+            overlay_refused: AtomicBool::new(false),
+        };
+        let state = root.0.join("state/exec");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(root.0.join("containers")).unwrap();
+        let sys = root.0.join("sys");
+        let old = sys.join(parent.trim_start_matches('/')).join("kith-exec");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("cgroup.events"), "populated 1\n").unwrap();
+        assert_eq!(
+            runtime.unit_cgroup(&sys, "exec"),
+            format!("{parent}/kith-exec"),
+            "found by its marker"
+        );
+        let (removed, left) = runtime.sweep_left(&sys, &BTreeSet::new()).unwrap();
+        assert_eq!(removed, 0, "kept while its processes run");
+        let [kept] = &left[..] else {
+            panic!("the exec unit is kept, got {}", left.len())
+        };
+        assert_eq!(kept.handle.cgroup, old);
+        let bundle = root.0.join("containers/exec");
+        assert!(
+            runtime.clear_last_run(&sys, "exec", &state, &bundle).is_err(),
+            "a new copy is not started over the old one"
         );
     }
 
