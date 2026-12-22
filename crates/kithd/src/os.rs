@@ -1613,6 +1613,41 @@ mod tests {
         assert!(said.unwrap_err().contains("directory that is a link"));
     }
 
+    /// The modules build has already unpacked the files. Check the whole link plan
+    /// before creating the first link, including when reusing a populated cache.
+    #[test]
+    fn all_firmware_uses_the_same_link_plan_and_keeps_the_unpacked_files() {
+        let dir = crate::scratch::Scratch::new("kithd-all-firmware");
+        let whence = dir.join("WHENCE");
+        let unpacked = dir.join("board,model.bin");
+        std::fs::write(&unpacked, "board").unwrap();
+        let plan = "Link: radio/x -> ../board,model.bin\nLink: radio/y -> x\n";
+        let run = || {
+            std::process::Command::new("sh")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../os/firmware.sh"))
+                .arg("--all")
+                .arg(&*dir)
+                .output()
+                .unwrap()
+        };
+        std::fs::write(&whence, format!("{plan}Link: dirlink -> radio\nLink: dirlink/z -> x\n")).unwrap();
+        let refused = run();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("directory that is a link"));
+        assert!(!dir.join("radio").exists());
+        std::fs::write(&whence, plan).unwrap();
+        for _ in 0..2 {
+            let built = run();
+            assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+            assert_eq!(pointing(&dir, "radio/x").as_deref(), Some("../board,model.bin"));
+            assert_eq!(std::fs::read_to_string(dir.join("radio/y")).unwrap(), "board");
+            assert_eq!(std::fs::read_to_string(&whence).unwrap(), plan);
+        }
+        std::fs::write(&whence, "Link: radio/z -> missing\n").unwrap();
+        assert!(!run().status.success());
+        assert!(pointing(&dir, "radio/z").is_none());
+    }
+
     /// A glob that matches only a directory takes nothing (tar does not recurse here): an error that
     /// says so, not an empty directory and a build without its firmware.
     #[test]

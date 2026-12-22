@@ -479,16 +479,10 @@ if [ -n "$mfw" ]; then
     fi
     # The links linux-firmware's WHENCE lists (a driver asks for iwlwifi-cc-a0-77.ucode, the
     # file is intel/iwlwifi/iwlwifi-cc-a0-77.ucode): made as its own copy-firmware.sh does.
-    if ! [ -e "$fwall/.kith-links" ]; then
-        sed -n 's/^Link: \([^ ]*\) *-> \([^ ]*\)$/\1 \2/p' "$fwall/WHENCE" | while read -r name target; do
-            # (The tarball is checked against its hash; still, no link out of the tree.)
-            case $name in /* | *..*) continue ;; esac
-            case $target in /*) continue ;; esac
-            # (Nor a `..` that climbs past the top, however deep the link sits.)
-            case $(realpath -ms --relative-to="$fwall" "$fwall/$(dirname "$name")/$target") in .. | ../* | /*) continue ;; esac
-            [ -e "$fwall/$name" ] || [ -h "$fwall/$name" ] || { mkdir -p "$fwall/$(dirname "$name")" && ln -s "$target" "$fwall/$name"; }
-        done
-        : >"$fwall/.kith-links"
+    # Recheck caches marked by the old loop, which did not validate link directories.
+    if ! [ -e "$fwall/.kith-links-v2" ]; then
+        sh "$root/os/firmware.sh" --all "$fwall" || die "cannot lay out all firmware links"
+        : >"$fwall/.kith-links-v2"
     fi
     # NVIDIA's GSP firmware, the two files the modules load as nvidia/VERSION/gsp_*.bin: from the
     # release's .run (423 MB, a shell header and a zstd tar behind it, the line it starts at in
