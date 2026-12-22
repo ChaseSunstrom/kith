@@ -975,6 +975,8 @@ fn turning_signing_on_is_signed_with_the_admins_key() {
     ] {
         let (done, said, changes) = kithd.kith(args, &typed);
         assert!(done && all_signed(&kithd, &changes), "{args:?}: {said} {changes:?}");
+        let told = format!("as kithd tells it: spec.adminKey stays {key}; spec.signing becomes required (now open)");
+        assert_eq!(said.contains(&told), args[0] == "rollback", "{args:?}: {said}");
     }
     let dry = kithd.kith(&["apply", "--dry-run", "-f", "cluster.yaml"], "");
     cluster_file(&kithd, json!({ "adminKey": key, "lanDomains": ["lan"] }));
@@ -1071,4 +1073,22 @@ fn logs_of_another_nodes_unit_are_signed_for_that_node() {
         );
         assert!(got.iter().all(|got| got.there.is_none()), "{got:?}");
     }
+}
+
+/// A rollback of the Cluster names a number: what that does to who signs is said before it is signed, as the
+/// word of the node asked.
+#[cfg(feature = "remote")]
+#[test]
+fn over_tls_a_rollback_of_the_cluster_says_what_it_does_to_who_signs() {
+    let kithd = Kithd::over_tls("cluster-back", false);
+    let typed = format!("{PASSPHRASE}\n");
+    let (done, said, changes) = kithd.kith(&["rollback", "cluster/home", "--to", "1"], &typed);
+    assert!(done && all_signed(&kithd, &changes), "{said} {changes:?}");
+    let told = format!(
+        "as {} tells it: spec.adminKey stays unset; spec.signing becomes open (now required)",
+        kithd.at[1]
+    );
+    assert!(said.contains(&told), "{said}");
+    let (_, said, _) = kithd.kith(&["rollback", "cluster/home", "--to", "9"], &typed);
+    assert!(said.contains("does not show what this rollback"), "{said}");
 }

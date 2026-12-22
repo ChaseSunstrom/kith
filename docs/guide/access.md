@@ -321,8 +321,10 @@ admin's key; or set `spec.signing: open` first, and back after.
 **Turning it on.** Set the admin's key once with `kith admin key`, then `kith apply` the Cluster with
 that `adminKey` and `signing: required`, on a node or with `--server`. A change of `spec.signing`, either
 way, and of a key that is set is taken only signed with the key that is there, on an open cluster too:
-`kith` asks for its passphrase, and for no other change to an open cluster. With no key set, no passphrase
-or another one it says so and sends nothing. `kith admin key` on a cluster that has a key asks for the
+`kith` asks for its passphrase, and for no other change to an open cluster (through a node that has not
+caught up, and cannot say how the cluster is set, it asks too: an empty line sends the change unsigned).
+With no key set, no passphrase or another one it says so, and nothing changes. A rollback of the Cluster
+first says what it does to the key and to `signing`, as the node you call tells it. `kith admin key` on a cluster that has a key asks for the
 new passphrase, then for the one until now.
 
 What the cluster writes for itself is signed by the node's own key and held to what it comes
