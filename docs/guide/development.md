@@ -214,12 +214,19 @@ MB with it (`python3 ci/budgets.py`; budget 9.00 MB).
 
 ### Developing from inside the cluster
 
-[`packages/kith-dev`](../../packages/kith-dev) is a workspace to work on kith in, on a kith OS
-node (beside a desktop seat, if it has one): a Volume for the checkout and the home, on `node`
-(one plain copy on that node by default; see below), and one long-lived pod that mounts it at `mountPath` (also
-`HOME`), as the `user` you name, holding 2 CPUs and 4Gi of memory on its node and bound to 50Gi of writes outside the Volume (`reserve`). The image is
-yours (your agent, the Rust toolchain, git, `sh`): kith ships none, and no credential or Secret is
-made or named here; put yours in a Secret and add it to the pod yourself.
+[`packages/kith-dev`](../../packages/kith-dev) runs a development workspace on a kith OS node,
+alongside a desktop seat if it has one. Choose a node from `kith get nodes` and pass its name
+with `--set node=alpha`. **The node is required.** An omitted or empty name stops the render
+before it writes any resources.
+
+The Volume holds your checkout and home directory. By default it has one plain copy on that
+node and no size limit from the package. With `encrypted=true`, the Volume defaults to **20Gi**.
+One long-lived pod mounts it at `mountPath` (also `HOME`) and runs as the `user` you name.
+Even when idle, the pod reserves **2 CPUs and 4Gi of memory**. By default it can write up to
+50Gi outside the Volume (`reserve`).
+
+Supply your own image with a shell, git, your toolchain and your agent. The package creates
+no credentials. If you need them, put them in a Secret and add it to the pod.
 
 **Not there yet** (captured as T-1624; the package does none of it):
 

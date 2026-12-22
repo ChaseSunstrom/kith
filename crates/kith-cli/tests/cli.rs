@@ -838,18 +838,11 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     // An empty node is refused: the Volume would begin nowhere.
     let (code, _, _) = render_dev(&sandbox, package, "dev", &["node="]);
     assert_ne!(code, 0, "a render with an empty node must fail");
-    // The package's own node is a placeholder that no node has. It renders (`package lint` renders
-    // the defaults and must stay clean), but the notes say the Volume begins on no node; a node
-    // named does not say so.
-    let (code, _, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "--set", "image=x:1"]);
-    assert_eq!(code, 0, "{notes}");
-    assert!(
-        notes.contains("WARNING: node is still the placeholder your-node"),
-        "{notes}"
-    );
-    let (code, _, notes) = render_dev(&sandbox, package, "dev", &[]);
-    assert_eq!(code, 0, "{notes}");
-    assert!(!notes.contains("your-node"), "{notes}");
+    // A caller piping the output to apply must supply a node, even though lint has an example.
+    let (code, out, err) = sandbox.kith(&["package", "render", package, "--name", "dev", "--set", "image=x:1"]);
+    assert_ne!(code, 0, "rendered a Volume without a node");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("values.node: is required"), "{err}");
     // By default the Volume is one plain copy (no token is spread to other disks) and the pod
     // asks for the node's /dev/kvm claim, ci-kvm-NODE, as ci/remote.sh names it.
     let (code, out, err) = render_dev(&sandbox, package, "dev", &[]);

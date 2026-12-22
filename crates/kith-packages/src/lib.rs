@@ -489,7 +489,7 @@ impl Package {
 
     /// Everything wrong with the package that shows without installing it: what
     /// `package.yaml` says, the schema, and what the templates render to with the
-    /// default values.
+    /// defaults and examples for required values that have no default.
     pub fn lint(&self) -> Vec<String> {
         let mut wrong = Vec::new();
         let numbers = self.meta.version.split(['-', '+']).next().unwrap_or_default();
@@ -514,17 +514,30 @@ impl Package {
         } else if let Err(e) = self.resource() {
             wrong.push(format!("package.yaml: {e}"));
         }
+        let mut examples = serde_json::Map::new();
         if let Some(schema) = &self.schema {
             unknown_keywords(schema, "values.schema.json", &mut wrong);
             // (The shapes a KindDefinition is refused for, at the same point: a values schema that kith
             // cannot check is not one a package may carry.)
             kith_api::schema::malformed(schema, "values.schema.json", &mut wrong);
+            // Only lint supplies examples. A caller must still provide each missing value,
+            // and a bad default (including null) must still fail validation here.
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for name in required.iter().filter_map(Value::as_str) {
+                    if self.defaults.get(name).is_none()
+                        && let Some(example) = schema["properties"][name]["examples"].get(0)
+                    {
+                        examples.entry(name).or_insert_with(|| example.clone());
+                    }
+                }
+            }
         }
         let release = Release {
             name: "lint",
             namespace: "default",
         };
-        match self.render(release, &[]) {
+        let layer = (!examples.is_empty()).then_some(Value::Object(examples));
+        match self.render(release, layer.as_slice()) {
             Ok(rendered) if rendered.resources.is_empty() => wrong.push("templates: nothing is rendered".into()),
             Ok(_) => {}
             Err(e) => wrong.push(e),

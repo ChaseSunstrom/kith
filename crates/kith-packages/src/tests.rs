@@ -221,6 +221,29 @@ fn values_merge_and_toyaml() {
 /// A values schema kith cannot check is linted, as a KindDefinition's is refused: a tuple `items`, a
 /// `false` property, and a type name kith does not know.
 #[test]
+fn lint_examples_fill_only_missing_required_values_and_never_ship_as_defaults() {
+    let mut package = example();
+    package.defaults.as_object_mut().unwrap().remove("image");
+    assert!(!package.lint().is_empty());
+    package.schema.as_mut().unwrap()["properties"]["image"]["examples"] = json!(["", "web:1"]);
+    assert!(!package.lint().is_empty(), "a bad first example must fail validation");
+    package.schema.as_mut().unwrap()["properties"]["image"]["examples"] = json!(["web:1"]);
+    assert_eq!(package.lint(), Vec::<String>::new());
+    assert!(package.values(&[]).unwrap_err().contains("values.image: is required"));
+    assert!(package.render(SHOP, &[]).is_err());
+    assert!(package.render(SHOP, &[json!({"image": "mine:1"})]).is_ok());
+
+    // Neither an invalid default nor an optional setting should be filled in from examples.
+    for bad in [json!(null), json!("")] {
+        package.defaults["image"] = bad;
+        assert!(!package.lint().is_empty());
+    }
+    package.defaults["image"] = json!("web:1");
+    package.schema.as_mut().unwrap()["properties"]["optional"] = json!({"type": "string", "examples": [false]});
+    assert_eq!(package.lint(), Vec::<String>::new());
+}
+
+#[test]
 fn a_values_schema_kith_cannot_check_is_linted() {
     for schema in [
         json!({ "items": [{ "type": "string" }] }),
