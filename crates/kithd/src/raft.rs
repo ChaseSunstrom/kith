@@ -249,7 +249,20 @@ type Answer<A, E = kith_store::openraft::error::Infallible> = Json<Result<A, Raf
 async fn append(
     State(shared): State<Arc<Shared>>,
     Json(rpc): Json<AppendEntriesRequest<TypeConfig>>,
-) -> Answer<AppendEntriesResponse<NodeId>> {
+) -> Result<Answer<AppendEntriesResponse<NodeId>>, (StatusCode, String)> {
+    use kith_store::openraft::EntryPayload;
+    if rpc
+        .entries
+        .iter()
+        .any(|entry| matches!(entry.payload, EntryPayload::Membership(_)))
+    {
+        shared
+            .store
+            .lock()
+            .expect("nothing panics holding the store")
+            .check_append(&rpc.entries, &shared.entry_check)
+            .map_err(|why| (StatusCode::FORBIDDEN, why))?;
+    }
     let from = rpc.vote.leader_id().voted_for();
     let answer = shared.raft.append_entries(rpc).await;
     let leader = shared.raft.metrics().borrow().current_leader;
@@ -258,7 +271,7 @@ async fn append(
             .lock()
             .expect("nothing panics holding the leader's contact") = Some(Instant::now());
     }
-    Json(answer)
+    Ok(Json(answer))
 }
 
 /// Is an append from `from` one this node takes from its leader now (`leader`)? Accepted (`Success`)
@@ -363,8 +376,36 @@ async fn vote(State(shared): State<Arc<Shared>>, Json(rpc): Json<VoteRequest<Nod
 async fn snapshot(
     State(shared): State<Arc<Shared>>,
     Json(rpc): Json<InstallSnapshotRequest<TypeConfig>>,
-) -> Answer<InstallSnapshotResponse<NodeId>, InstallSnapshotError> {
-    Json(shared.raft.install_snapshot(rpc).await)
+) -> Result<Answer<InstallSnapshotResponse<NodeId>, InstallSnapshotError>, (StatusCode, String)> {
+    use kith_store::openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
+    let vote = match shared.raft.with_raft_state(|state| *state.vote_ref()).await {
+        Ok(vote) => vote,
+        Err(fatal) => return Ok(Json(Err(fatal.into()))),
+    };
+    if rpc.vote >= vote {
+        let from = rpc.vote;
+        // Use the usual OpenRaft streaming transport. Validate the completed file
+        // before install_full_snapshot can publish its membership or retire the log.
+        let received = {
+            let mut streaming = shared.receiving.lock().await;
+            Chunked::receive_snapshot(&mut *streaming, &shared.raft, rpc).await
+        };
+        match received {
+            Err(e) => return Ok(Json(Err(e))),
+            Ok(None) => {}
+            Ok(Some(snapshot)) => {
+                shared
+                    .store
+                    .lock()
+                    .expect("nothing panics holding the store")
+                    .check_snapshot(&snapshot, &shared.entry_check)
+                    .map_err(|why| (StatusCode::FORBIDDEN, why))?;
+                let installed = shared.raft.install_full_snapshot(from, snapshot).await;
+                return Ok(Json(installed.map(Into::into).map_err(Into::into)));
+            }
+        }
+    }
+    Ok(Json(Ok(InstallSnapshotResponse { vote })))
 }
 
 /// The empty writes (the controller's barrier before it starts a unit) each worker last sent.
@@ -754,7 +795,7 @@ async fn write(
             return Json(None::<(Reply, u64)>).into_response();
         }
         // The store's format is the leader's own to change (`tend_format`, where it leads): a
-        // Mark, MarkSigned, MarkChecked, MarkTimed or MarkGuarded sent here is taken only as a no-op,
+        // Mark, MarkSigned, MarkChecked, MarkTimed, MarkGuarded or MarkWitnessed sent here is taken only as a no-op,
         // the barrier an older follower's relayed write waits for (T-0779): one whose format is below
         // the one its command came in at (`came_in`) is refused, whatever the mark. A signed entry is the leader's own
         // to write, from a signed request it checked (`Shared::write_as`): never taken from
@@ -770,6 +811,7 @@ async fn write(
                 | Command::MarkChecked
                 | Command::MarkTimed
                 | Command::MarkGuarded
+                | Command::MarkWitnessed
                     if format < kith_store::came_in(&command) =>
                 {
                     Some("the store's format: only the leader changes it")
@@ -1473,7 +1515,8 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::MarkSigned
         | Command::MarkChecked
         | Command::MarkTimed
-        | Command::MarkGuarded => false,
+        | Command::MarkGuarded
+        | Command::MarkWitnessed => false,
     }
 }
 
@@ -1688,6 +1731,7 @@ fn mark_for(wanted: u32) -> Option<Command> {
         Command::MarkChecked,
         Command::MarkTimed,
         Command::MarkGuarded,
+        Command::MarkWitnessed,
     ]
     .into_iter()
     .find(|mark| kith_store::came_in(mark) == wanted)
@@ -2020,9 +2064,16 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
             .filter_map(id)
             .collect()
     };
-    let Some(mut change) = next_change(
-        metrics.id, &wanted, &known, &voters, &current, &lost, &roaming, &workers,
-    ) else {
+    let decide = |there: &BTreeSet<NodeId>| {
+        let proposed = next_change(metrics.id, &wanted, &known, &voters, there, &lost, &roaming, &workers);
+        let approved = shared
+            .store
+            .lock()
+            .expect("nothing panics holding the store")
+            .voter_policy();
+        membership_change(proposed, approved, &voters, &wanted, there, &workers, metrics.id)
+    };
+    let Some(mut change) = decide(&current) else {
         return Ok(());
     };
     // Having the log says a node was there, not that it is: ask the ones about to vote.
@@ -2035,7 +2086,7 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
                 there.remove(id);
             }
         }
-        match next_change(metrics.id, &wanted, &known, &voters, &there, &lost, &roaming, &workers) {
+        match decide(&there) {
             Some(with_those_there) => change = with_those_there,
             None => return Ok(()),
         }
@@ -2046,6 +2097,41 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
     match tokio::time::timeout(PATIENCE, changing).await {
         Ok(changed) => changed.map(drop).map_err(|e| e.to_string()),
         Err(_) => Err("not agreed on in time: too few of the voting nodes answer".into()),
+    }
+}
+
+/// Leave learner and address maintenance automatic. Under required signing a
+/// proposed change of voters must be the entire signed set, even after probing.
+fn membership_change(
+    proposed: Option<ChangeMembers<NodeId, BasicNode>>,
+    approved: Option<BTreeSet<NodeId>>,
+    voters: &BTreeSet<NodeId>,
+    wanted: &BTreeMap<NodeId, BasicNode>,
+    current: &BTreeSet<NodeId>,
+    workers: &BTreeSet<NodeId>,
+    me: NodeId,
+) -> Option<ChangeMembers<NodeId, BasicNode>> {
+    let Some(approved) = approved else {
+        return proposed;
+    };
+    if matches!(proposed, Some(ChangeMembers::AddNodes(_) | ChangeMembers::SetNodes(_))) {
+        return proposed;
+    }
+    if !approved.is_empty()
+        && approved != *voters
+        && approved.is_disjoint(workers)
+        && approved
+            .iter()
+            .all(|id| wanted.contains_key(id) && (*id == me || current.contains(id)))
+    {
+        return Some(ChangeMembers::ReplaceAllVoters(approved));
+    }
+    match proposed {
+        Some(ChangeMembers::RemoveNodes(mut ids)) => {
+            ids.retain(|id| !voters.contains(id));
+            (!ids.is_empty()).then_some(ChangeMembers::RemoveNodes(ids))
+        }
+        _ => None,
     }
 }
 
@@ -2947,7 +3033,7 @@ mod tests {
     /// member to say it reads 3: one that reads 2 holds back 3, not 2.
     #[test]
     fn store_format_3_waits_for_every_member_to_say_it_reads_it() {
-        assert_eq!(kith_store::FORMAT, 6);
+        assert_eq!(kith_store::WITNESSED, 7);
         let now = Instant::now() + Duration::from_secs(3600);
         let ago = |seconds: u64| now - Duration::from_secs(seconds);
         let set = |ids: &[u64]| ids.iter().copied().collect::<BTreeSet<_>>();
@@ -2970,6 +3056,8 @@ mod tests {
         kith_store::run(&mut store, Command::MarkTimed).unwrap();
         assert_eq!(kith_store::format_of(&store) + 1, 6);
         kith_store::run(&mut store, Command::MarkGuarded).unwrap();
+        assert_eq!(kith_store::format_of(&store) + 1, 7);
+        kith_store::run(&mut store, Command::MarkWitnessed).unwrap();
         assert_eq!(kith_store::format_of(&store), kith_store::FORMAT);
     }
 
@@ -3008,17 +3096,20 @@ mod tests {
         assert_eq!(format(&shared), 4);
         mark(&shared, &mut said, false).await.unwrap();
         assert_eq!(format(&shared), 5);
-        // Format 6, the newest, waits for the same member to say it reads 6.
-        HEARD.lock().unwrap().insert(id, (5, Instant::now()));
-        mark(&shared, &mut said, false).await.unwrap();
-        assert_eq!(format(&shared), 5);
-        HEARD.lock().unwrap().insert(id, (6, Instant::now()));
-        mark(&shared, &mut said, false).await.unwrap();
-        assert_eq!(format(&shared), 6);
+        // Every later mark waits for the same member. In particular a format 6
+        // member keeps the format 7 rules dormant throughout the rolling update.
+        for wanted in 6..=kith_store::FORMAT {
+            HEARD.lock().unwrap().insert(id, (wanted - 1, Instant::now()));
+            mark(&shared, &mut said, false).await.unwrap();
+            assert_eq!(format(&shared), wanted - 1);
+            HEARD.lock().unwrap().insert(id, (wanted, Instant::now()));
+            mark(&shared, &mut said, false).await.unwrap();
+            assert_eq!(format(&shared), wanted);
+        }
         // A second look after the last mark must not wait for a nonexistent format.
         mark(&shared, &mut said, false).await.unwrap();
         assert!(said.is_empty(), "{said:?}");
-        assert_eq!(format(&shared), 6);
+        assert_eq!(format(&shared), kith_store::FORMAT);
     }
 
     /// A leader whose own slot is still on trial does not move the store's format: if the slot
@@ -3037,7 +3128,7 @@ mod tests {
         tend_format_once(&shared).await;
         assert_eq!(format(&shared), before + 1);
         // Another leader's mark can arrive after tend_format reads the format.
-        shared.write(Command::MarkTimed).await.unwrap();
+        shared.write(mark_for(kith_store::FORMAT - 1).unwrap()).await.unwrap();
         mark(&shared, &mut Vec::new(), false).await.unwrap();
         assert_eq!(format(&shared), kith_store::FORMAT);
     }
@@ -3095,6 +3186,32 @@ mod tests {
         };
         let said = shared.submit_node(command).await.unwrap_err().to_string();
         assert!(said.contains("cannot sign its own write"), "{said}");
+    }
+
+    #[test]
+    fn membership_proposal_requires_the_exact_admin_set_and_live_control_nodes() {
+        let current = BTreeSet::from([1, 2, 3]);
+        let goal = BTreeSet::from([1, 2, 4]);
+        let known = BTreeMap::from([1, 2, 3, 4].map(|id| (id, BasicNode::new(format!("n{id}")))));
+        let automatic = || Some(ChangeMembers::ReplaceAllVoters(goal.clone()));
+        let decide = |proposed, approved, present, workers| {
+            membership_change(proposed, approved, &current, &known, &present, &workers, 1)
+        };
+        let none = BTreeSet::new;
+        assert_eq!(decide(automatic(), None, goal.clone(), none()), automatic());
+        assert_eq!(decide(automatic(), Some(none()), goal.clone(), none()), None);
+        assert_eq!(decide(None, Some(goal.clone()), goal.clone(), none()), automatic());
+        assert_eq!(decide(automatic(), Some(goal.clone()), current.clone(), none()), None);
+        assert_eq!(decide(automatic(), Some(goal.clone()), goal.clone(), [4].into()), None);
+        assert_eq!(
+            decide(
+                Some(ChangeMembers::RemoveNodes([3, 4].into())),
+                Some(none()),
+                goal,
+                none()
+            ),
+            Some(ChangeMembers::RemoveNodes([4].into()))
+        );
     }
 
     #[test]
@@ -3708,6 +3825,7 @@ mod tests {
             (4, Some(Command::MarkChecked)),
             (5, Some(Command::MarkTimed)),
             (6, Some(Command::MarkGuarded)),
+            (7, Some(Command::MarkWitnessed)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
@@ -3734,6 +3852,7 @@ mod tests {
                     (4, Command::MarkChecked),
                     (5, Command::MarkTimed),
                     (6, Command::MarkGuarded),
+                    (7, Command::MarkWitnessed),
                 ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {

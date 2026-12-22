@@ -18,8 +18,10 @@ type Failed = StorageError<u64>;
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct State {
     pub store: Store,
+    #[serde(default, skip_serializing_if = "crate::authority::Authority::empty")]
+    pub(crate) authority: crate::authority::Authority,
     applied: Option<LogId<u64>>,
-    membership: StoredMembership<u64, BasicNode>,
+    pub(crate) membership: StoredMembership<u64, BasicNode>,
     /// (Not in a snapshot: a node that starts, or is sent one, knows of no change before it.)
     #[serde(skip)]
     touched: Touched,
@@ -40,6 +42,98 @@ struct Touched {
 }
 
 impl State {
+    /// Run one write. Also used by the membership preview, which must see exactly
+    /// the same successful writes and the same refusals as apply.
+    fn execute(
+        &mut self,
+        id: LogId<u64>,
+        command: crate::Command,
+        check: &crate::Check,
+        keys: &mut Option<Vec<String>>,
+    ) -> Reply {
+        let leader = id.leader_id.node_id;
+        // Before format 3 nothing is asked: old logs apply as before.
+        if crate::format_of(&self.store) >= 3
+            && let Err(refused) = check(&self.store, &command, leader)
+        {
+            *keys = Some(Vec::new());
+            return Err(refused);
+        }
+        let signed = matches!(command, crate::Command::Signed { .. });
+        let witness = crate::authority::witness(&self.store, &command);
+        self.store.entry(id.index);
+        let reply = run(&mut self.store, command);
+        self.store.entry(0);
+        if reply.is_ok()
+            && let Some(request) = witness
+        {
+            self.authority.record(id.index, leader, request);
+        }
+        // A refused signed entry changed no keys. Its readers read nothing again.
+        if signed && reply.is_err() {
+            *keys = Some(Vec::new());
+        }
+        reply
+    }
+
+    /// OpenRaft can use a new voter set as soon as the entry is appended, before
+    /// apply. Preview only batches containing a configuration, on a private copy.
+    pub fn check_append(&self, entries: &[Entry<TypeConfig>], check: &crate::Check) -> Result<(), String> {
+        let Some(last) = entries
+            .iter()
+            .rposition(|e| matches!(e.payload, EntryPayload::Membership(_)))
+        else {
+            return Ok(());
+        };
+        let mut view = self.clone();
+        for entry in &entries[..=last] {
+            if entry.log_id.index <= self.index() {
+                if let EntryPayload::Membership(next) = &entry.payload {
+                    self.allow_membership(next)?;
+                }
+                continue;
+            }
+            match &entry.payload {
+                EntryPayload::Blank => {}
+                EntryPayload::Normal(command) => {
+                    // A refusal applies nothing, just as it will in the real log.
+                    let _ = view.execute(entry.log_id, command.clone(), check, &mut None);
+                }
+                EntryPayload::Membership(next) => {
+                    view.allow_membership(next)?;
+                    view.membership = StoredMembership::new(Some(entry.log_id), next.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a bad snapshot before handing its membership or bytes to Raft. The
+    /// state machine checks again when installing, against its then current state.
+    pub fn check_snapshot(&self, snapshot: &Snapshot<TypeConfig>, check: &crate::Check) -> Result<(), String> {
+        if !crate::required(&self.store) {
+            return Ok(());
+        }
+        let mut next: State =
+            serde_json::from_slice(snapshot.snapshot.get_ref()).map_err(|e| format!("reading snapshot: {e}"))?;
+        self.authorize(&snapshot.meta, &mut next, check)
+    }
+
+    fn authorize(
+        &self,
+        meta: &SnapshotMeta<u64, BasicNode>,
+        next: &mut State,
+        check: &crate::Check,
+    ) -> Result<(), String> {
+        if !crate::required(&self.store) {
+            return Ok(());
+        }
+        if next.applied != meta.last_log_id || next.membership != meta.last_membership {
+            return Err("snapshot membership or position differs from its description".into());
+        }
+        crate::authority::check_snapshot(self, next, check)
+    }
+
     /// How far into the log this state is.
     pub fn index(&self) -> u64 {
         self.applied.map_or(0, |id| id.index)
@@ -261,32 +355,7 @@ impl RaftStateMachine<TypeConfig> for Machine {
                         if matches!(crate::inner(&command), crate::Command::Import { .. }) {
                             carried.extend(crate::held(&state.store));
                         }
-                        // (Before format 3 nothing is asked: an old log applies as it did.)
-                        let leader = entry.log_id.leader_id.node_id;
-                        let checked = match crate::format_of(&state.store) >= 3 {
-                            true => (self.check)(&state.store, &command, leader),
-                            false => Ok(()),
-                        };
-                        let reply = match checked {
-                            Ok(()) => {
-                                let signed = matches!(command, crate::Command::Signed { .. });
-                                state.store.entry(entry.log_id.index);
-                                let reply = run(&mut state.store, command);
-                                state.store.entry(0);
-                                // (A signed entry refused, whatever it wraps, changed no key:
-                                // refused before it ran, or by what it ran, which changes
-                                // nothing when it fails. Its readers read nothing again.)
-                                if signed && reply.is_err() {
-                                    keys = Some(Vec::new());
-                                }
-                                reply
-                            }
-                            // Refused: nothing on every node, and nothing changed.
-                            Err(refused) => {
-                                keys = Some(Vec::new());
-                                Err(refused)
-                            }
-                        };
+                        let reply = state.execute(entry.log_id, command, &self.check, &mut keys);
                         let keys: Option<Vec<String>> =
                             keys.map(|named| named.into_iter().chain(crate::changed(&reply)).collect());
                         match (&keys, moved.as_mut()) {
@@ -302,10 +371,13 @@ impl RaftStateMachine<TypeConfig> for Machine {
                         }
                         reply
                     }
-                    EntryPayload::Membership(membership) => {
-                        state.membership = StoredMembership::new(Some(entry.log_id), membership);
-                        Ok(crate::Done::Nothing)
-                    }
+                    EntryPayload::Membership(membership) => match state.allow_membership(&membership) {
+                        Ok(()) => {
+                            state.membership = StoredMembership::new(Some(entry.log_id), membership);
+                            Ok(crate::Done::Nothing)
+                        }
+                        Err(why) => Err(kith_api::store::Error::Invalid(why)),
+                    },
                 });
             }
             (self.changed)(moved);
@@ -344,7 +416,13 @@ impl RaftStateMachine<TypeConfig> for Machine {
         }
         // (From a node on a build from before a NodeKey kept one revision.)
         state.store.cut_node_key_histories();
-        // The description is what Raft agreed on; the state has to say the same.
+        // Check the file before copying any fields from its description.
+        self.state()
+            .authorize(meta, &mut state, &self.check)
+            .map_err(|why| -> Failed {
+                StorageIOError::read_snapshot(Some(meta.signature()), AnyError::error(std::io::Error::other(why)))
+                    .into()
+            })?;
         state.applied = meta.last_log_id;
         state.membership = meta.last_membership.clone();
         let saved = Saved {

@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 kith-api = { workspace = true, features = ["signing"] }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 openraft = { version = "0.9", default-features = false, features = ["serde", "storage-v2"] }
 redb = "4"

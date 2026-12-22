@@ -1149,8 +1149,13 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     cannot change or clear them. Each member checks a node’s own signed writes against
     the operations that node may perform. The replicated store tracks signed command
     nonces. Request checks at the receiving node have a separate in-memory nonce
-    cache that resets on restart. See docs/adr-taken-node.md for the upgrade order
-    and the limits of these checks on snapshots and membership. One Cluster that
+    cache that resets on restart. A follower under required signing checks changes
+    to access in a snapshot against the admin keys it already trusts. Format 7 keeps
+    signed access requests in replica snapshots, including the body of a mixed apply.
+    The admin must sign the complete voter list in `Cluster.spec.voters` before it
+    changes. The initial copy of the store and ordinary workload data in snapshots
+    still depend on a trusted source. See docs/adr-taken-node.md for upgrade and
+    catch-up limits. One Cluster that
     says `required` makes every node require a signature, and every Cluster's `adminKey`
     signs as the admin. A key whose private half no one has (mistyped), set by a signed write
     under `required`, leaves no one able to sign as the admin. The CLI derives the admin’s

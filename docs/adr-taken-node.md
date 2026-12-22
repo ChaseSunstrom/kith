@@ -22,8 +22,9 @@ signer's expiry and from the time used for resource revisions.
   updates can still travel without a signature.
 
 When a node signs its own work, each member also checks what that node may write.
-Every control node can still read the store, including Secrets. The command checks
-do not authenticate an installed snapshot or decide who joins the Raft group.
+Every control node can still read the store, including Secrets. Under required signing,
+followers verify changes to access on snapshot install. At format 7 an admin must also
+approve changes to the voter set. See [Snapshots and voters](#snapshots-and-voters).
 
 **Compatibility rule.** Widening the set of commands refused at apply requires a new store format.
 Keep the old decision until every member supports the new rule and the replicated
@@ -83,8 +84,8 @@ Each door, with where it is.
    worker's writes, by contrast, go through `checked` (crates/kithd/src/worker.rs:501).
 5. **Feed the log.** Append, vote and snapshot are open to any control node
    (crates/kithd/src/raft.rs:231-259, crates/kithd/src/cluster.rs:606-607). A taken node
-   that wins a vote leads, and the state machine applies every entry it is sent with no
-   check (crates/kith-store/src/machine.rs:223-266), membership entries too.
+   that wins a vote leads. Members now check signed commands at apply. Under required
+   signing they also check access changes in snapshots and, from format 7, voter changes.
 6. **Be the controllers.** The leader alone runs the scheduler
    (crates/kithd/src/sched.rs:448), cron (crates/kithd/src/cron.rs:186), updates
    (crates/kithd/src/update.rs:259), Releases (crates/kithd/src/releases.rs:725), Sources
@@ -309,8 +310,37 @@ it is derived from:
 
 What a taken leader still can with layer 3: pick among the choices that pass. Put a Pod on
 itself if it fits, render a Release wrong within its writer's rights, get a certificate for
-a host already routed. Membership entries are applied by openraft, not by our state
-machine, and a snapshot is the leader's word for the whole store: both stay open.
+a host already routed. The voter and access checks below restrict what the leader can change
+when another replica catches up.
+
+## Snapshots and voters
+
+`MarkWitnessed` starts format 7 after all members report support. The replica keeps the
+signed request behind a successful write of a Cluster, Role, RoleBinding, Identity or
+KindDefinition. One copy covers a whole apply. Status reports leave it in place. The
+log and replica snapshots hold these requests, including their bodies. Protect those
+files like the store itself. The resource export does not include the requests.
+
+A follower whose **local** Cluster requires signing checks the completed snapshot
+before handing it to Raft. It checks again at install, before replacing the saved file
+or live state. It starts with the admin keys, signed entry times and nonce records it
+already holds. It replays later access requests in log order with the same verifier used
+at apply. Every access revision that could become live on rollback must match. A status
+change alone needs no new signature. The sender cannot choose the initial key or waive
+these checks by changing its own signing setting.
+
+The replica retains the latest request for each live access object and up to 100 recent
+access requests, including deletes. An older gap, a missing signature or a change that
+cannot be verified from the local state can prevent catch-up by snapshot. In that case
+keep the local copy and retry from a member with the intervening log. Before the mark,
+a required-signing follower can take a snapshot only if its protected state still agrees.
+
+At format 7, required signing freezes the current voters until the admin signs a Cluster
+apply naming the complete set in `spec.voters`. A list left over from an earlier format
+does not count. The leader waits for the requested control nodes to catch up and probes
+new voters. A follower checks the proposed configuration before append and again at
+apply. It checks the old and new majorities separately during joint consensus. A snapshot
+can cover both steps. Adding a learner or changing an address leaves the votes alone.
 
 ## Rolling updates
 
@@ -538,8 +568,8 @@ nodes too, and a replay decides alike.
   `worker::checked`, which refuses one); the guard is for a taken leader's append. Without
   `required` the writes stay bare, as before.
 - **What stays bare:** a status `Patch`, a `Status`, a `Report` (but for a Node's
-  certificate or raft id, above), a snapshot and a
-  membership entry, as before. The forge VM test is slice 4; slice 5 adds a bare
+  certificate or raft id, above). Snapshots and membership entries have separate checks
+  described above. The forge VM test is slice 4. Slice 5 adds a bare
   Node-certificate Patch and a signed scheduler Volume to it.
 - **Slice 6 (T-0850): the rest of the spec writes.**
   - **What is signed.** Under `required` the node's own controllers sign what they derive
@@ -665,7 +695,7 @@ They were weighed and are not part of this:
   Nothing here changes that. adr-workers.md does it for workers only.
 - **A passphrase typed at a taken node.** It is the admin key, taken. Layers 1 to 3 stop a
   taken node the admin does not sign at.
-- **Snapshots and membership.** A taken leader can send a forged snapshot, and add or
-  remove voters. Checking a snapshot means carrying a signed hash of the store with it.
-  Not decided here.
+- **Other snapshot contents.** The access and voter checks cover only part of a snapshot.
+  The leader still supplies workloads, status and ordinary resource data. A new replica
+  needs a trusted first copy. Losing contact with a majority can still stop writes.
 - **Choices within the rules.** A taken leader schedules and renders within what passes.

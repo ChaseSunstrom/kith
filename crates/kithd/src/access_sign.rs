@@ -233,12 +233,7 @@ fn admin_keys<'a>(clusters: impl Iterator<Item = &'a serde_json::Value>) -> BTre
     keys.map(str::to_string).collect()
 }
 
-/// Does a Cluster say `spec.signing: required`?
-pub fn required(store: &Store) -> bool {
-    store
-        .list(Some("Cluster"))
-        .any(|cluster| cluster.spec["signing"] == "required")
-}
+pub use kith_store::required;
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
     let digit = |b: u8| (b as char).to_digit(16);
@@ -625,7 +620,8 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         | Command::MarkSigned
         | Command::MarkChecked
         | Command::MarkTimed
-        | Command::MarkGuarded => return Ok(()),
+        | Command::MarkGuarded
+        | Command::MarkWitnessed => return Ok(()),
     };
     // (The command first: the scan of the store for `required` only runs for such a write.)
     match store.checking() && required(store) {
@@ -651,7 +647,8 @@ fn targets(command: &Command) -> Vec<String> {
         | Command::MarkSigned
         | Command::MarkChecked
         | Command::MarkTimed
-        | Command::MarkGuarded => Vec::new(),
+        | Command::MarkGuarded
+        | Command::MarkWitnessed => Vec::new(),
     }
 }
 
@@ -1133,7 +1130,8 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::MarkSigned
         | Command::MarkChecked
         | Command::MarkTimed
-        | Command::MarkGuarded => return Ok(None),
+        | Command::MarkGuarded
+        | Command::MarkWitnessed => return Ok(None),
     }
     Ok(Some(after))
 }
@@ -1928,6 +1926,93 @@ mod tests {
             admit(store, CLUSTER, command, leader).is_ok() && kith_store::run(store, command.clone()).is_ok()
         };
         log.iter().map(|command| taken(store, command)).collect()
+    }
+
+    /// Exercise the real signing and replay hooks between independent replicas. Only
+    /// the leader receives the admin apply. The follower catches up from its snapshot.
+    #[tokio::test]
+    async fn membership_and_access_follow_the_admin_across_a_snapshot_and_restart() {
+        use crate::scratch::Scratch;
+        use kith_store::openraft::storage::RaftStateMachine;
+        use kith_store::openraft::{
+            BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership, RaftSnapshotBuilder,
+        };
+        let dirs = [Scratch::new("kith-authority"), Scratch::new("kith-authority")];
+        let open = |dir: &Scratch| {
+            let audit = Arc::new(crate::audit::Audit::new(dir.join("audit.log")));
+            kith_store::Machine::open(dir, Arc::new(|_| {}), hook(Some(CLUSTER.into()), audit)).unwrap()
+        };
+        let (mut leader, mut follower) = (open(&dirs[0]), open(&dirs[1]));
+        let id = kith_store::node_id;
+        let entry = |index, payload| Entry {
+            log_id: LogId::new(CommittedLeaderId::new(1, id(LEADER)), index),
+            payload,
+        };
+        let members = |configs| {
+            let nodes = [LEADER, "second", "third"].map(|n| (id(n), BasicNode::new(n)));
+            EntryPayload::Membership(Membership::new(configs, BTreeMap::from(nodes)))
+        };
+        let before = BTreeSet::from([id(LEADER)]);
+        let after = BTreeSet::from([id(LEADER), id("second"), id("third")]);
+        for replica in [&mut leader, &mut follower] {
+            replica
+                .apply([entry(1, members(vec![before.clone()]))])
+                .await
+                .unwrap()
+                .remove(0)
+                .unwrap();
+            let mut store = required_store();
+            kith_store::run(&mut store, Command::MarkWitnessed).unwrap();
+            replica.state.lock().unwrap().store = store;
+        }
+        let mut cluster = required_store().get("Cluster/home").unwrap().clone();
+        cluster.spec["voters"] = serde_json::json!([LEADER, "second", "third"]);
+        let batch = vec![cluster];
+        let body = serde_json::to_vec(&batch).unwrap();
+        let mut signed = by_admin_entry("*", NOW, &nonce(41), &body, &body, applies(batch));
+        if let Command::Signed { proposed_at, .. } = &mut signed {
+            *proposed_at = Some(NOW);
+        }
+        let changes = [
+            entry(2, EntryPayload::Normal(signed)),
+            entry(3, members(vec![before, after.clone()])),
+            entry(4, members(vec![after.clone()])),
+        ];
+        let audit = Arc::new(crate::audit::Audit::new(dirs[1].join("preview.log")));
+        let verify = hook(Some(CLUSTER.into()), audit);
+        {
+            let before = follower.state.lock().unwrap();
+            assert!(before.check_append(&changes[1..], &verify).is_err());
+            before.check_append(&changes, &verify).unwrap();
+            assert!(before.voter_policy().unwrap().is_empty());
+        }
+        for reply in leader.apply(changes).await.unwrap() {
+            reply.unwrap();
+        }
+        let snapshot = leader.build_snapshot().await.unwrap();
+        follower
+            .state
+            .lock()
+            .unwrap()
+            .check_snapshot(&snapshot, &verify)
+            .unwrap();
+        follower
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        drop(follower);
+        let mut reopened = open(&dirs[1]);
+        let votes = reopened
+            .applied_state()
+            .await
+            .unwrap()
+            .1
+            .voter_ids()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(votes, after);
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(state.store, leader.state.lock().unwrap().store);
+        assert_eq!(state.voter_policy(), Some(after));
     }
 
     #[test]

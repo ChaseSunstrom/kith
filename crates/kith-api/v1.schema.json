@@ -1602,7 +1602,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Names of the nodes that vote in Raft. Kept and not acted on: who votes is said\nwhen a node joins (`kith node token`)."
+          "description": "Complete Raft voter set requested by an admin-signed apply when signing\nis required at format 7. Empty keeps the current set. Otherwise automatic."
         },
         "updatePolicy": {
           "anyOf": [

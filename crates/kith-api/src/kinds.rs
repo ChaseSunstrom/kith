@@ -212,8 +212,8 @@ spec! {
         /// DNS domain for public names. Kept and not acted on: nothing reads it.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub domain: Option<String>,
-        /// Names of the nodes that vote in Raft. Kept and not acted on: who votes is said
-        /// when a node joins (`kith node token`).
+        /// Complete Raft voter set requested by an admin-signed apply when signing
+        /// is required at format 7. Empty keeps the current set. Otherwise automatic.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub voters: Vec<String>,
         /// Kept and not acted on: an update is an `OSRelease`.

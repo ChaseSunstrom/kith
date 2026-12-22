@@ -29,12 +29,24 @@ join token": update the joiner first.)
 - Every node keeps its own copy of the store (Raft, log in `<state>/raft`). A change made
   anywhere goes to the leader and is answered once more than half the voters have it on disk.
   Reads come from the node's own copy, which can be a moment behind.
-- From three nodes on, three vote: lose one and the other two elect a leader within seconds.
+- With automatic voter selection, three nodes give you three voters. If one fails, the other two elect a leader within seconds.
   With two nodes (or after one of three is deleted) one votes, since two would stop when either
   did; losing it stops changes until it is back. A node votes only once it has the store.
 - Every node tells every other, every two seconds, whom it has heard from. One unheard for ten
   seconds is `unreachable` in `kith get node`, `ready` again when back. A voter unreachable for
-  a minute hands its vote to a node that is there, if there is a spare.
+  a minute hands its vote to a spare node when voter selection is automatic.
+- **Required signing changes voter selection at store format 7.** Kith keeps the current
+  voters until the admin signs an apply of the Cluster with the complete list of names
+  in `spec.voters`, for example `voters: [alpha, beta, gamma]`. Use the names of your own
+  control nodes. Keep the rest of the Cluster spec, including the admin key and
+  `signing: required`. A list stored before the upgrade needs a fresh signed apply.
+  An omitted or empty list keeps the current voters. Workers cannot vote.
+  If you have several Cluster resources, the latest signed apply of a live Cluster
+  decides. Conflicting lists in one apply keep the current voters.
+- Check the voters with `kith node status`. Join a replacement first and wait for it
+  to catch up. Apply the new list while the old voters still have a majority.
+  Wait until the new list appears on the other nodes before removing the old node.
+  With only one voter, changes stop whenever that node is down.
 - `kith delete node/NAME` removes a member. From the next request its certificate is refused
   (`401`, on the API and between nodes) and it leaves the mesh; nothing restarts. To have it
   back, join it again with a new token (the old certificate stays refused). What it already

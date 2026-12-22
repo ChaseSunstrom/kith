@@ -648,23 +648,110 @@ fn format_6_state_is_read_whole_by_this_build() {
 #[test]
 #[ignore = "writes fixtures/format-6, once"]
 fn format_6_fixture_is_written() {
+    write_fixture(FIXTURE_6, fixture_6_entries(), SNAPSHOT_6);
+}
+
+fn write_fixture(path: &str, entries: Vec<openraft::Entry<TypeConfig>>, snapshot: usize) {
     use openraft::RaftSnapshotBuilder;
     use openraft::storage::{RaftLogStorage, RaftStateMachine};
-    let dir = std::path::Path::new(FIXTURE_6);
+    let dir = std::path::Path::new(path);
     std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
     std::fs::create_dir(dir).expect("this format's fixture is there already, and stays as it was written");
     let mut log = Log::open(&dir.join("log.redb")).unwrap();
     let mut machine = Machine::open(dir, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
-    let entries = fixture_6_entries();
     log.put(entries.clone()).unwrap();
     block(async {
         log.save_vote(&fixture_vote()).await.unwrap();
         log.save_committed(entries.last().map(|entry| entry.log_id))
             .await
             .unwrap();
-        machine.apply(entries[..SNAPSHOT_6].to_vec()).await.unwrap();
+        machine.apply(entries[..snapshot].to_vec()).await.unwrap();
         machine.build_snapshot().await.unwrap();
         log.purge(entries[PURGED - 1].log_id).await.unwrap();
+    });
+}
+
+const FIXTURE_7: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/format-7");
+const SNAPSHOT_7: usize = 30;
+
+fn required_cluster() -> kith_api::Resource {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": {"name": "home"},
+        "spec": {"signing": "required", "adminKey": "ab".repeat(32)}
+    }))
+    .unwrap()
+}
+
+fn fixture_7_entries() -> Vec<openraft::Entry<TypeConfig>> {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let mut entries = fixture_6_entries();
+    let cluster = Command::Apply {
+        resources: vec![required_cluster()],
+        at: 1700,
+    };
+    for payload in [
+        EntryPayload::Normal(Command::MarkWitnessed),
+        EntryPayload::Normal(timed(signed("local socket", 1800, 6, cluster), 1700)),
+        EntryPayload::Blank,
+    ] {
+        let log_id = LogId::new(CommittedLeaderId::new(6, 7), entries.len() as u64 + 1);
+        entries.push(Entry { log_id, payload });
+    }
+    entries
+}
+
+/// Comparing a restarted store with a live one must detect a missing format mark.
+#[test]
+fn store_equality_distinguishes_each_signing_mark() {
+    let mut current = Store::default();
+    for mark in [
+        Command::MarkSigned,
+        Command::MarkChecked,
+        Command::MarkTimed,
+        Command::MarkGuarded,
+        Command::MarkWitnessed,
+    ] {
+        let previous = current.clone();
+        run(&mut current, mark.clone()).unwrap();
+        assert!(previous != current, "{mark:?}");
+    }
+}
+
+#[test]
+fn format_7_state_is_read_whole_by_this_build() {
+    let (read, dir) = read_whole(FIXTURE_7, fixture_7_entries(), SNAPSHOT_7);
+    assert!(read.witnessed() && read.guarded());
+    assert_eq!(read.entry_time(), Some(1700));
+    assert_eq!(read.get("Cluster/home").unwrap().spec["signing"], "required");
+    assert_eq!(formats(&dir.0), (7, 7));
+}
+
+#[test]
+#[ignore = "writes fixtures/format-7, once"]
+fn format_7_fixture_is_written() {
+    write_fixture(FIXTURE_7, fixture_7_entries(), SNAPSHOT_7);
+}
+
+#[test]
+fn signed_header_survives_status_and_snapshot() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftSnapshotBuilder};
+    let dir = Scratch::new();
+    let mut machine = Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+    let mut entries = fixture_7_entries();
+    entries.push(Entry {
+        log_id: LogId::new(CommittedLeaderId::new(6, 7), entries.len() as u64 + 1),
+        payload: EntryPayload::Normal(Command::Status {
+            statuses: vec![("Cluster/home".into(), Some(serde_json::json!({"state": "ready"})))],
+        }),
+    });
+    block(async {
+        for reply in machine.apply(entries).await.unwrap() {
+            reply.unwrap();
+        }
+        let saved = machine.build_snapshot().await.unwrap();
+        let text = std::str::from_utf8(saved.snapshot.get_ref()).unwrap();
+        assert_eq!(text.matches("v1; who=local socket; target=*; expires=1800").count(), 1);
     });
 }
 
@@ -2327,6 +2414,7 @@ fn slot(command: &Command) -> usize {
         Command::MarkTimed => 11,
         Command::MarkGuarded => 12,
         Command::DeleteVolume { .. } => 13,
+        Command::MarkWitnessed => 14,
     }
 }
 
@@ -2338,7 +2426,7 @@ fn every_command_has_a_format() {
     // Raise this with each variant added: `samples` and `pinned` are typed by it, so a sample or
     // a pin missing after the raise is a compile error, and the set check below fails a sample
     // whose slot is not one of 0..VARIANTS.
-    const VARIANTS: usize = 14;
+    const VARIANTS: usize = 15;
     let one = || vec![("Config/default/a".to_string(), None)];
     let samples: [Command; VARIANTS] = [
         Command::Apply {
@@ -2369,6 +2457,7 @@ fn every_command_has_a_format() {
         Command::DeleteVolume {
             key: "Volume/default/k".into(),
         },
+        Command::MarkWitnessed,
     ];
     let slots: std::collections::BTreeSet<usize> = samples.iter().map(slot).collect();
     let all: std::collections::BTreeSet<usize> = (0..VARIANTS).collect();
@@ -2381,7 +2470,7 @@ fn every_command_has_a_format() {
     );
     // The format each sample came in, written out by hand in the order of `samples`: every
     // variant is held to its own number, not only the marks (a change to `came_in` alone fails).
-    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6];
+    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7];
     for (sample, format) in samples.iter().zip(pinned) {
         assert_eq!(came_in(sample), format, "{sample:?} came in at another format");
     }
@@ -2396,7 +2485,12 @@ fn every_command_has_a_format() {
     for mark in samples.iter().filter(|c| {
         matches!(
             c,
-            Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded
+            Command::Mark
+                | Command::MarkSigned
+                | Command::MarkChecked
+                | Command::MarkTimed
+                | Command::MarkGuarded
+                | Command::MarkWitnessed
         )
     }) {
         let scratch = Scratch::new();
@@ -2413,7 +2507,7 @@ fn every_command_has_a_format() {
     }
 }
 
-/// Each command's edge inputs, run on a fixed store in each mark state (format 1 to 5): what each
+/// Each command's edge inputs, run on a fixed store in each mark state (format 1 to 7): what each
 /// leaves, as its reply, the statuses of two resources and the store's format, against literals.
 /// The literals are today's meaning. A change to one fails here, and what it needs is a new format
 /// (a mark and `came_in`), not an edit of these literals: an older build would read the new meaning
@@ -2422,13 +2516,14 @@ fn every_command_has_a_format() {
 fn every_command_keeps_its_meaning_in_each_format() {
     use serde_json::{Value, json};
     // (format, the marks that bring the store to it)
-    let states: [(u32, Vec<Command>); 6] = [
+    let states: [(u32, Vec<Command>); 7] = [
         (1, vec![]),
         (2, vec![Command::Mark]),
         (3, vec![Command::MarkSigned]),
         (4, vec![Command::MarkChecked]),
         (5, vec![Command::MarkTimed]),
         (6, vec![Command::MarkTimed, Command::MarkGuarded]),
+        (7, vec![Command::MarkWitnessed]),
     ];
     // Each row: a name, the command, and what it leaves for the store's format `n` (the signed
     // row is refused below 3 and at 5, where its proposal time is missing).
@@ -2752,4 +2847,242 @@ fn a_batch_tells_what_it_changed() {
         *told.lock().unwrap(),
         vec![Some(both.map(String::from).to_vec()), Some(Vec::new()), None]
     );
+}
+
+#[test]
+fn install_snapshot_keeps_required_local_authority_without_evidence_of_a_change() {
+    use openraft::RaftSnapshotBuilder;
+    use openraft::storage::RaftStateMachine;
+
+    let scratch = Scratch::new();
+    let open = || Machine::open(&scratch.0, Arc::new(|_| {}), any()).unwrap();
+    let mut follower = open();
+    let mut store = Store::default();
+    let cluster = required_cluster();
+    let key = cluster.key();
+    run(&mut store, Command::MarkGuarded).unwrap();
+    run(
+        &mut store,
+        Command::Apply {
+            resources: vec![cluster],
+            at: 1,
+        },
+    )
+    .unwrap();
+    follower.state.lock().unwrap().store = store.clone();
+    block(async {
+        let saved = follower.build_snapshot().await.unwrap();
+        let before = std::fs::read(scratch.0.join("snapshot.json")).unwrap();
+        let mut next: crate::State = serde_json::from_slice(saved.snapshot.get_ref()).unwrap();
+        next.store.delete(&key).unwrap();
+        let incoming = std::io::Cursor::new(serde_json::to_vec(&next).unwrap());
+        let refused = follower.install_snapshot(&saved.meta, Box::new(incoming)).await;
+        assert!(
+            refused.is_err(),
+            "an unsigned snapshot removed the locally required Cluster"
+        );
+        assert!(refused.unwrap_err().to_string().contains("Cluster"));
+        assert_eq!(follower.state.lock().unwrap().store, store);
+        assert_eq!(std::fs::read(scratch.0.join("snapshot.json")).unwrap(), before);
+        assert_eq!(open().state.lock().unwrap().store, store);
+    });
+}
+
+#[test]
+fn membership_requires_an_admin_decision_before_the_voters_change() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    let members = std::collections::BTreeMap::from([(7, BasicNode::new("n1")), (8, BasicNode::new("n2"))]);
+    let change = Entry {
+        log_id: LogId::new(CommittedLeaderId::new(6, 7), 32),
+        payload: EntryPayload::Membership(Membership::new(vec![[7, 8].into()], members)),
+    };
+    block(async {
+        for witnessed in [false, true] {
+            let dir = Scratch::new();
+            let mut machine = Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+            let mut entries = fixture_7_entries();
+            if !witnessed {
+                entries[28].payload = EntryPayload::Blank;
+            }
+            for reply in machine.apply(entries).await.unwrap() {
+                reply.unwrap();
+            }
+            let mut replies = machine.apply([change.clone()]).await.unwrap();
+            let reply = replies.remove(0);
+            let voters: Vec<_> = machine.applied_state().await.unwrap().1.voter_ids().collect();
+            if witnessed {
+                assert!(matches!(reply, Err(kith_api::store::Error::Invalid(why)) if why.contains("voters")));
+                assert_eq!(voters, [7]);
+            } else {
+                reply.unwrap();
+                assert_eq!(voters, [7, 8]);
+            }
+        }
+    });
+}
+
+/// The older Cluster/home in the fixture has no voters. It must not hide the newer
+/// decision just because its name sorts first. A subsequent omission clears the grant.
+#[test]
+fn voter_policy_follows_log_order_across_cluster_names() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    for name in ["alpha", "work"] {
+        let dir = Scratch::new();
+        let mut machine = Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+        let mut other = required_cluster();
+        other.metadata.name = name.to_owned();
+        other.spec["voters"] = serde_json::json!(["n1"]);
+        let apply = |i, resources| {
+            let update = Command::Apply { resources, at: 1800 };
+            Entry {
+                log_id: LogId::new(CommittedLeaderId::new(6, 7), i),
+                payload: EntryPayload::Normal(timed(signed("local socket", 1900, i as u8, update), 1800)),
+            }
+        };
+        block(async {
+            let mut entries = fixture_7_entries();
+            entries.push(apply(32, vec![other.clone()]));
+            for reply in machine.apply(entries).await.unwrap() {
+                reply.unwrap();
+            }
+            let decision = machine.state.lock().unwrap().voter_policy();
+            assert_eq!(decision, Some([crate::node_id("n1")].into()), "{name}");
+            let mut home = required_cluster();
+            machine
+                .apply([apply(33, vec![home.clone()])])
+                .await
+                .unwrap()
+                .remove(0)
+                .unwrap();
+            assert_eq!(machine.state.lock().unwrap().voter_policy(), Some(Default::default()));
+            home.spec["voters"] = serde_json::json!(["n2"]);
+            machine
+                .apply([apply(34, vec![home, other])])
+                .await
+                .unwrap()
+                .remove(0)
+                .unwrap();
+            assert_eq!(machine.state.lock().unwrap().voter_policy(), Some(Default::default()));
+        });
+    }
+}
+
+/// A signed decision in a later log entry cannot authorize an earlier voter set.
+#[test]
+fn install_snapshot_needs_voter_approval_before_the_membership_entry() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership, StoredMembership};
+    let dir = Scratch::new();
+    let mut machine = Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+    let mut entries = fixture_7_entries();
+    let local = block(async {
+        for reply in machine.apply(entries.drain(..)).await.unwrap() {
+            reply.unwrap();
+        }
+        machine.state.lock().unwrap().clone()
+    });
+    let id = |i| LogId::new(CommittedLeaderId::new(6, 7), i);
+    let mut cluster = required_cluster();
+    cluster.spec["voters"] = serde_json::json!(["n1"]);
+    let apply = Command::Apply {
+        resources: vec![cluster],
+        at: 1800,
+    };
+    let signed = timed(signed("local socket", 1900, 7, apply), 1800);
+    block(async {
+        machine
+            .apply([
+                Entry {
+                    log_id: id(32),
+                    payload: EntryPayload::Blank,
+                },
+                Entry {
+                    log_id: id(33),
+                    payload: EntryPayload::Normal(signed),
+                },
+                Entry {
+                    log_id: id(34),
+                    payload: EntryPayload::Blank,
+                },
+            ])
+            .await
+            .unwrap()
+            .remove(1)
+            .unwrap();
+    });
+    let goal = crate::node_id("n1");
+    let node = std::collections::BTreeMap::from([(goal, BasicNode::new("n1"))]);
+    let voters = Membership::new(vec![[goal].into()], node);
+    let mut next = machine.state.lock().unwrap().clone();
+    for (position, approved) in [(32, false), (33, false), (34, true), (35, false)] {
+        next.membership = StoredMembership::new(Some(id(position)), voters.clone());
+        let check = crate::authority::check_snapshot(&local, &mut next, &any());
+        assert_eq!(check.is_ok(), approved, "membership at {position}: {check:?}");
+    }
+}
+
+#[test]
+fn membership_needs_joint_consensus_in_the_log_even_with_an_admin_decision() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    let dir = Scratch::new();
+    let mut machine = Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+    let id = |i| LogId::new(CommittedLeaderId::new(6, 7), i);
+    let mut cluster = required_cluster();
+    cluster.spec["voters"] = serde_json::json!(["n1"]);
+    let apply = Command::Apply {
+        resources: vec![cluster],
+        at: 1800,
+    };
+    let request = timed(signed("local socket", 1900, 7, apply), 1800);
+    let goal = crate::node_id("n1");
+    let member = |index, configs| {
+        let nodes = std::collections::BTreeMap::from([(7, BasicNode::new("n0")), (goal, BasicNode::new("n1"))]);
+        Entry {
+            log_id: id(index),
+            payload: EntryPayload::Membership(Membership::new(configs, nodes)),
+        }
+    };
+    block(async {
+        let mut entries = fixture_7_entries();
+        entries.push(Entry {
+            log_id: id(32),
+            payload: EntryPayload::Normal(request),
+        });
+        for reply in machine.apply(entries).await.unwrap() {
+            reply.unwrap();
+        }
+        let joint = member(33, vec![[7].into(), [goal].into()]);
+        let finish = member(34, vec![[goal].into()]);
+        let view = machine.state.lock().unwrap();
+        assert!(view.check_append(std::slice::from_ref(&finish), &any()).is_err());
+        assert!(
+            view.check_append(&[member(33, vec![[goal].into(), [7].into()])], &any())
+                .is_err()
+        );
+        view.check_append(&[joint, finish], &any()).unwrap();
+    });
+}
+
+#[test]
+fn install_snapshot_compares_the_position_before_replacing_the_file() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{CommittedLeaderId, LogId, RaftSnapshotBuilder};
+    let dir = Scratch::new();
+    let mut replica = Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+    block(async {
+        for reply in replica.apply(fixture_7_entries()).await.unwrap() {
+            reply.unwrap();
+        }
+        let mut saved = replica.build_snapshot().await.unwrap();
+        let before = std::fs::read(dir.0.join("snapshot.json")).unwrap();
+        let index = replica.state.lock().unwrap().index();
+        saved.meta.last_log_id = Some(LogId::new(CommittedLeaderId::new(6, 7), index + 1));
+        assert!(replica.state.lock().unwrap().check_snapshot(&saved, &any()).is_err());
+        assert!(replica.install_snapshot(&saved.meta, saved.snapshot).await.is_err());
+        assert_eq!(replica.state.lock().unwrap().index(), index);
+        assert_eq!(std::fs::read(dir.0.join("snapshot.json")).unwrap(), before);
+    });
 }

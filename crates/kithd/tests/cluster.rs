@@ -1061,13 +1061,10 @@ fn join_when_the_ca_node_does_not_lead() {
     assert_no_own_write_refused(&alpha, leader, &[&alpha, &beta, &gamma, &delta]);
 }
 
-/// At format 6 the CA can pass a signed request with a public key to the leader.
-/// Earlier formats are exercised on fixed stores in access_sign and raft.
-#[test]
-fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_member() {
+/// Three disposable voters and the initial trusted admin, before enabling required signing.
+fn three_with_admin(test: &str) -> (Node, Node, Node, String, String) {
     use ring::signature::KeyPair;
-    let (test, signed) = ("cert_follower", "x-kith-signed");
-    let mut alpha = Node::start(test, "alpha", &[]);
+    let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
         alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
     });
@@ -1094,23 +1091,82 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_memb
         format!("apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: {key} }}\n");
     std::fs::write(alpha.dir.join("cluster.yaml"), cluster).unwrap();
     alpha.ok(&["apply", "-f", "cluster.yaml"]);
+    wait_for("all three to hold the admin key", || {
+        [&alpha, &beta, &gamma]
+            .iter()
+            .all(|node| node.kith(&["get", "cluster/home", "-o", "json"]).1.contains(&key))
+    });
+    (alpha, beta, gamma, id, key)
+}
+
+fn as_admin(node: &Node, id: &str, path: &str, nonce: u32, body: &str) -> (String, String) {
+    let header = signed_by_admin(id, "*", "POST", path, body.as_bytes(), nonce);
+    let mut curl = Command::new("curl");
+    curl.current_dir(&node.dir).args(["--unix-socket", "kithd.sock"]);
+    let body = (!body.is_empty()).then_some(body);
+    ask(
+        curl,
+        "POST",
+        &format!("http://kithd{path}"),
+        &[("x-kith-signed", &header)],
+        body,
+    )
+}
+
+#[test]
+fn signed_membership_changes_reach_every_replica() {
+    let (alpha, beta, gamma, id, key) = three_with_admin("signed_voters");
+    let nodes = [&alpha, &beta, &gamma];
+    wait_for("all three logs to hold the format 7 mark", || {
+        nodes.iter().all(|node| {
+            running_log_entries(node).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkWitnessed"}"#))
+        })
+    });
+    let status = |node: &Node| node.kith(&["node", "status"]).1;
+    let lead = status(&alpha);
+    let leader = ["alpha", "beta", "gamma"]
+        .into_iter()
+        .find(|name| lead.contains(&format!("leader:    {name}")))
+        .expect("one leader");
+    let change = |nonce, voters: &[&str]| {
+        let body = serde_json::json!([{ "apiVersion":"kith.dev/v1", "kind":"Cluster", "metadata":{"name":"home"},
+            "spec":{"adminKey":key, "signing":"required", "voters":voters} }])
+        .to_string();
+        let (code, _) = as_admin(&beta, &id, "/v1/apply", nonce, &body);
+        assert_eq!(code, "200");
+    };
+    // Learners keep receiving the store. With three eligible candidates the normal
+    // policy would immediately promote both again without the signed decision.
+    change(1, &[leader]);
+    wait_for("the one requested voter", || {
+        nodes
+            .iter()
+            .all(|node| status(node).contains(&format!("voters:    {leader}\n")))
+    });
+    change(2, &["alpha", "beta", "gamma"]);
+    wait_for("the three requested voters", || {
+        nodes
+            .iter()
+            .all(|node| status(node).contains("voters:    alpha, beta, gamma"))
+    });
+}
+
+/// At format 6 the CA can pass a signed request with a public key to the leader.
+/// Earlier formats are exercised on fixed stores in access_sign and raft.
+#[test]
+fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_member() {
+    let (mut alpha, beta, gamma, id, key) = three_with_admin("cert_follower");
+    let status = |node: &Node| node.kith(&["node", "status"]).1;
     let guarded = r#""payload":{"Normal":"MarkGuarded"}"#;
     wait_for("all three logs to hold the format 6 mark", || {
         [&alpha, &beta, &gamma]
             .iter()
             .all(|node| running_log_entries(node).is_some_and(|log| log.contains(guarded)))
     });
-    let at = |node: &Node, method: &str, path: &str, target: &str, nonce: u32, body: &str| {
-        let header = signed_by_admin(&id, target, method, path, body.as_bytes(), nonce);
-        let mut curl = Command::new("curl");
-        curl.current_dir(&node.dir).args(["--unix-socket", "kithd.sock"]);
-        let body = (!body.is_empty()).then_some(body);
-        ask(curl, method, &format!("http://kithd{path}"), &[(signed, &header)], body)
-    };
     let required = serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" },
         "spec": { "adminKey": key, "signing": "required" } }])
     .to_string();
-    let (code, said) = at(&beta, "POST", "/v1/apply", "*", 1, &required);
+    let (code, said) = as_admin(&beta, &id, "/v1/apply", 1, &required);
     assert_eq!(code, "200", "{said}");
 
     // alpha goes; another leads; alpha, back, follows it.
@@ -1136,7 +1192,7 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_memb
     };
     let issue = |name: &str, nonce: u32, body: &str| {
         let path = format!("/v1/identities/{name}/certificate");
-        let (code, said) = at(&alpha, "POST", &path, "*", nonce, body);
+        let (code, said) = as_admin(&alpha, &id, &path, nonce, body);
         assert_eq!(code, "200", "certificate request for {name} failed");
         assert!(follows(&alpha), "alpha led during the certificate: {}", status(&alpha));
         let reply: serde_json::Value = serde_json::from_str(&said).unwrap();

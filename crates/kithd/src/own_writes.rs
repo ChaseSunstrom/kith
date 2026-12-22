@@ -82,7 +82,7 @@ fn class(kind: &str) -> Result<(), String> {
 }
 
 /// The kinds that decide who may do what (`raft::changes_access` holds a write of one alone).
-pub(crate) const ACCESS_KINDS: [&str; 5] = ["Role", "RoleBinding", "Identity", "KindDefinition", "Cluster"];
+pub(crate) use kith_store::ACCESS_KINDS;
 /// The kinds that decide who joins the mesh and at what level, and what traffic flows.
 const NETWORK_KINDS: [&str; 4] = ["AccessLevel", "RemotePeer", "NetworkPolicy", "Exit"];
 
@@ -337,7 +337,12 @@ fn rules(
         // an older follower's relayed write ends with, a no-op, and taken (this build's is an
         // empty Patch). A signed entry is the leader's to write from the request it checked:
         // never another node's own write.
-        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded => {
+        Command::Mark
+        | Command::MarkSigned
+        | Command::MarkChecked
+        | Command::MarkTimed
+        | Command::MarkGuarded
+        | Command::MarkWitnessed => {
             let made = kith_store::came_in(&command);
             match kith_store::format_of(store) >= made {
                 true => Ok(command),

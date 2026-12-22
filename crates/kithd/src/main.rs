@@ -324,6 +324,11 @@ pub struct Shared {
     /// This node's copy of the store, to read. Changes go through [`Shared::submit`].
     pub store: Arc<Mutex<kith_store::State>>,
     pub raft: kith_store::Raft,
+    /// Use the apply verifier before giving a membership change to Raft.
+    pub entry_check: kith_store::Check,
+    pub receiving: tokio::sync::Mutex<
+        Option<kith_store::openraft::network::snapshot_transport::Streaming<kith_store::TypeConfig>>,
+    >,
     /// Poked after every change to the store, so the controller reconciles at once.
     pub changed: Arc<Notify>,
     /// Where the output of every unit goes: `<unit id>.out` and `.err`.
@@ -848,9 +853,18 @@ async fn replica(
         .transpose()
         .map_err(|e| format!("the cluster CA's fingerprint: {e}"))?;
     let check = access_sign::hook(id, audit.clone());
-    let replica = kith_store::open(&state.join("raft"), kith_store::node_id(name), network, poke, check).await?;
+    let replica = kith_store::open(
+        &state.join("raft"),
+        kith_store::node_id(name),
+        network,
+        poke,
+        check.clone(),
+    )
+    .await?;
     let shared = Arc::new(Shared {
         store: replica.state,
+        entry_check: check,
+        receiving: tokio::sync::Mutex::new(None),
         raft: replica.raft,
         changed,
         logs: state.join("logs"),

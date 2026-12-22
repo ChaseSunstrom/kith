@@ -148,6 +148,10 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     guarded: bool,
+    /// Format 7 records the admin requests behind changes to access and voters.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    witnessed: bool,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -159,8 +163,11 @@ pub struct Store {
 impl PartialEq for Store {
     fn eq(&self, other: &Self) -> bool {
         #[cfg(feature = "signing")]
-        if self.signers != other.signers {
-            return false;
+        {
+            let marks = |store: &Store| (store.checked, store.entry_time, store.guarded, store.witnessed);
+            if self.signers != other.signers || marks(self) != marks(other) {
+                return false;
+            }
         }
         self.resources == other.resources
             && self.clock == other.clock
@@ -440,6 +447,64 @@ impl Store {
         self.checked = from.checked;
         self.entry_time = from.entry_time;
         self.guarded = from.guarded;
+        self.witnessed = from.witnessed;
+    }
+
+    /// From the format 7 mark on, keep the signed requests with the replicated state.
+    #[cfg(feature = "signing")]
+    pub fn witness(&mut self) {
+        self.witnessed = true;
+    }
+
+    #[cfg(feature = "signing")]
+    pub fn witnessed(&self) -> bool {
+        self.witnessed
+    }
+
+    /// Every access revision, including ones a later rollback could select, must
+    /// follow from the follower's own state and the requests it verified. A status
+    /// is controller-owned. Compare the actual map keys as well as their contents.
+    #[cfg(feature = "signing")]
+    pub fn verify_access(&self, expected: &Store, kinds: &[&str]) -> Result<(), String> {
+        for (key, history) in self.resources.iter().chain(&expected.resources) {
+            if !kinds.contains(&kind_of(key)) && !history.iter().any(|r| kinds.contains(&r.resource.kind.as_str())) {
+                continue;
+            }
+            let same = self
+                .resources
+                .get(key)
+                .zip(expected.resources.get(key))
+                .is_some_and(|(a, b)| {
+                    a.len() == b.len()
+                        && a.iter().zip(b).all(|(a, b)| {
+                            let (a, b) = (&a.resource, &b.resource);
+                            a.kind == b.kind
+                                && a.api_version == b.api_version
+                                && a.metadata == b.metadata
+                                && a.spec == b.spec
+                        })
+                });
+            if !same {
+                return Err(format!(
+                    "{key}: snapshot changes access without the local admin's authorization"
+                ));
+            }
+        }
+        if self.entry_time < expected.entry_time || (expected.checked && !self.checked) {
+            return Err("snapshot would turn back signed entry checks".into());
+        }
+        for (who, old) in expected.signers.iter().flatten() {
+            let new = self.signers.as_ref().and_then(|s| s.get(who));
+            if !new.is_some_and(|new| {
+                new.0 >= old.0
+                    && old.1.iter().all(|(nonce, expires)| {
+                        expires.saturating_add(SIGNED_SKEW) <= new.0 || new.1.get(nonce) == Some(expires)
+                    })
+            }) {
+                return Err("snapshot would forget signed requests".into());
+            }
+        }
+        Ok(())
     }
 
     /// Would [`Store::nonce`] take `nonce`? The same refusals, nothing changed.

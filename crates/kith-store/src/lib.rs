@@ -13,11 +13,13 @@
 // openraft's storage error is what its traits return; boxing it here would only move it.
 #![allow(clippy::result_large_err)]
 
+mod authority;
 mod log;
 mod machine;
 #[cfg(test)]
 mod tests;
 
+pub use authority::{ACCESS_KINDS, required};
 pub use log::Log;
 pub use machine::{Machine, State};
 pub use openraft;
@@ -37,13 +39,17 @@ use std::sync::{Arc, Mutex};
 /// cluster's one [`Command::Mark`], so a kithd started on a format 1 state leaves it one an
 /// older kithd reads, and going back is possible until every member has the newer. Format 3
 /// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], 5 after
-/// [`Command::MarkTimed`], and 6 after [`Command::MarkGuarded`].
-pub const FORMAT: u32 = 6;
+/// [`Command::MarkTimed`], 6 after [`Command::MarkGuarded`], and 7 after [`Command::MarkWitnessed`].
+pub const FORMAT: u32 = 7;
+
+/// The first format that retains authority for snapshots and voter changes.
+pub const WITNESSED: u32 = 7;
 
 /// The format that brings the rules of format 6 into force ([`Command::MarkGuarded`]).
 pub const GUARDED: u32 = 6;
 
-/// The format `store` is written in: 6 once it runs the rules of format 6 ([`Command::MarkGuarded`]),
+/// The format `store` is written in: 7 once it keeps signed requests for snapshots,
+/// 6 once it runs the rules of format 6 ([`Command::MarkGuarded`]),
 /// 5 once it keeps leader proposal times,
 /// 4 once every node checks signed entries (a format 3
 /// build refuses every one, and would part from the others on the first: T-0783), 3 once it
@@ -51,6 +57,9 @@ pub const GUARDED: u32 = 6;
 /// 2 once it keeps when each resource was first made (an older build would drop that, and
 /// order by what is left), 1 before.
 pub fn format_of(store: &Store) -> u32 {
+    if store.witnessed() {
+        return WITNESSED;
+    }
     if store.guarded() {
         return GUARDED;
     }
@@ -217,6 +226,8 @@ pub enum Command {
     /// keeps for a node's own signed writes. Once, after [`Command::MarkTimed`] (it brings that
     /// in too, if the store lacks it), proposed by the leader when every member reads format 6.
     MarkGuarded,
+    /// All members can now check snapshot authority and signed voter changes.
+    MarkWitnessed,
     /// Delete a Volume, unless a Workload, Job, CronJob or NodeWorkload in its namespace uses it, by
     /// any name kithd resolves (see `mounted_by`): decided here, in the log's order, so a mount and a
     /// removal racing from two clients end in one of the two, never a mount without its Volume.
@@ -305,6 +316,7 @@ pub fn came_in(command: &Command) -> u32 {
         Command::MarkTimed => 5,
         Command::MarkChecked => 4,
         Command::MarkGuarded | Command::DeleteVolume { .. } => 6,
+        Command::MarkWitnessed => WITNESSED,
     }
 }
 
@@ -397,6 +409,11 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.mark();
             store.sign();
             store.check();
+            Ok(Done::Nothing)
+        }
+        Command::MarkWitnessed => {
+            run(store, Command::MarkGuarded)?;
+            store.witness();
             Ok(Done::Nothing)
         }
         Command::MarkGuarded => {
@@ -577,6 +594,7 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
         | Command::MarkChecked
         | Command::MarkTimed
         | Command::MarkGuarded
+        | Command::MarkWitnessed
         | Command::DeleteVolume { .. } => Vec::new(),
     })
 }

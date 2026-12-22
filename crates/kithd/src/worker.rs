@@ -1036,9 +1036,12 @@ pub fn checked(store: &Store, who: &Worker, command: Command) -> Result<Command,
         Command::Delete { key } => delete(store, who, &key).map(|()| Command::Delete { key }),
         Command::Rollback { key, .. } => Err(refused(key, "a rollback is asked of a control node")),
         Command::Import { .. } => Err(refused("a whole store", "only a control node brings one in")),
-        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded => {
-            Err(refused("the store's format", "only the leader changes it"))
-        }
+        Command::Mark
+        | Command::MarkSigned
+        | Command::MarkChecked
+        | Command::MarkTimed
+        | Command::MarkGuarded
+        | Command::MarkWitnessed => Err(refused("the store's format", "only the leader changes it")),
         Command::DeleteVolume { key } => Err(refused(key, "a worker does not delete a volume")),
         Command::Signed { .. } => Err(refused("a signed entry", "no worker writes one")),
     }
