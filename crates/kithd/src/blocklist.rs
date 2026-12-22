@@ -74,7 +74,8 @@ struct Good {
 #[derive(Default)]
 struct Held {
     spec: Option<DnsBlockListSpec>,
-    /// The revision of the ConfigMap last read.
+    /// The ConfigMap's version last read: its birth mark and its revision. The revision alone starts again
+    /// at 1 when the ConfigMap is made again, so the birth mark is kept with it.
     seen: Option<Version>,
     good: Option<Good>,
     error: Option<String>,
