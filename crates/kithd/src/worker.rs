@@ -18,6 +18,25 @@ pub const MADE_ON: &str = "kith.dev/made-on";
 use crate::blobs::{BACKUP, IMAGE, MADE_BY};
 const DISCOVERED: &str = "kith.dev/discovered";
 
+// (What a report may say of a unit: `hostUsers` is whether a container keeps the node's users, which
+// the node says of its own unit; `gen` is which generation of a replica it is, the second where a
+// rolling update started it beside the old; `pull` is how far the pull of its image is, said while it
+// goes on. A stored unit's `node` and the leader's `restarted` are not in it.)
+pub(crate) const UNIT: [&str; 12] = [
+    "pull",
+    "gen",
+    "name",
+    "replica",
+    "state",
+    "ready",
+    "restarts",
+    "revision",
+    "exitCode",
+    "message",
+    "address",
+    "hostUsers",
+];
+
 /// Who sent the write, as the node that checks it knows them.
 pub struct Worker<'a> {
     /// The name in its certificate.
@@ -670,23 +689,6 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
     };
     let units = said.remove("containers");
     let units: Vec<Value> = units.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
-    // (`hostUsers`: whether a container keeps the node's users, which the node says of its own unit.)
-    // (`gen`: which generation of a replica it is, the second where a rolling update started it beside the old.)
-    // (`pull`: how far the pull of its image is, which the node says while it goes on.)
-    const UNIT: [&str; 12] = [
-        "pull",
-        "gen",
-        "name",
-        "replica",
-        "state",
-        "ready",
-        "restarts",
-        "revision",
-        "exitCode",
-        "message",
-        "address",
-        "hostUsers",
-    ];
     for unit in &units {
         match unit.as_object() {
             Some(unit) => {

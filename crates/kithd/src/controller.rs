@@ -1166,9 +1166,12 @@ fn pulling_from(
         .cloned()
         .collect();
     let stale = ours.iter().any(|other| other.get("pull").is_some());
+    // (Each unit as a worker may report it: the store's `node` and the leader's `restarted` are not
+    // the node's to send back, and `worker::report` refuses the whole report for either. The `pull`
+    // is taken off here and given below.)
     for other in &mut ours {
         if let Some(other) = other.as_object_mut() {
-            other.remove("pull");
+            other.retain(|field, _| field.as_str() != "pull" && crate::worker::UNIT.contains(&field.as_str()));
         }
     }
     let Some(pull) = pull else {
@@ -4339,6 +4342,49 @@ mod tests {
         let held = pulling(None, "a", false, &unit, Some(vast)).unwrap();
         assert_eq!(held["containers"][0]["pull"]["bytesTotal"], 1u64 << 50, "{held}");
         assert_eq!(held["containers"][0]["pull"]["layers"], 1u64 << 16, "{held}");
+    }
+
+    /// The status a pull writes is sent as a report of this node (`own_writes`), which `worker::report`
+    /// checks: a unit the store kept with its `node` and the leader's `restarted` is refused whole, so
+    /// the pull's report, telling it and clearing it, must be accepted. Through the store, as it is.
+    #[test]
+    fn a_pull_report_of_a_stored_unit_is_accepted_by_worker_report() {
+        let source = "\
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: web }
+spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
+";
+        let mut store = kith_api::store::Store::default();
+        for resource in Resource::from_source(source).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        let key = "Workload/default/web";
+        let stored = json!({ "replicas": 1, "containers": [
+            { "name": "web", "replica": 0, "state": "running", "ready": true, "restarts": 0, "restarted": 7 },
+        ]});
+        let said = kith_store::reported(Some(json!({ "nodes": { "0": "a" } })), "a", Some(stored));
+        store.set_status(key, Some(said)).unwrap();
+        let live = store.get(key).and_then(|live| live.status.clone());
+        let unit = json!({ "name": "web", "replica": 0, "state": "starting", "ready": false, "restarts": 0 });
+        let pull = kith_runtime::Progress {
+            layers: 1,
+            layers_total: 2,
+            bytes: 3,
+            bytes_total: 4,
+        };
+        let nothing = |_: &str| false;
+        let who = crate::worker::Worker {
+            name: "a",
+            prefix: None,
+            held: &nothing,
+        };
+        let told = pulling_from(live.as_ref(), "a", false, &unit, Some(pull), false).unwrap();
+        let accepted = crate::worker::report(&store, &who, key, Some(told));
+        assert!(accepted.is_ok(), "the pull's report was refused: {accepted:?}");
+        let cleared = pulling_from(live.as_ref(), "a", false, &unit, None, true).unwrap();
+        let accepted = crate::worker::report(&store, &who, key, Some(cleared));
+        assert!(accepted.is_ok(), "the clear of the pull was refused: {accepted:?}");
     }
 
     /// A pull is said when another layer is done, when the bytes moved by a twentieth, or after five seconds.
