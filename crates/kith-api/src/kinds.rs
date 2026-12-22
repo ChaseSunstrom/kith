@@ -722,7 +722,7 @@ spec! {
         pub memory: Option<bool>,
         /// Of a `scratch`: the container's user's alone (that user's, with mode `0700`), as a
         /// home directory is. The user is the one the container runs as, by `runAsUser` or its
-        /// image. Containers that share it each say so, and run as the same user.
+        /// image. Containers that share it each say so, and each the same `runAsUser`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub private: Option<bool>,
     }
@@ -2683,8 +2683,12 @@ impl Template {
                     .or_insert((c, private));
                 let why = if private != was {
                     "is private in one mount and not in another"
-                } else if private && first.run_as_user != c.run_as_user {
-                    "is private, and they do not run as the same `runAsUser`"
+                } else if private
+                    && first.name != c.name
+                    && (c.run_as_user.is_none() || first.run_as_user != c.run_as_user)
+                {
+                    // (What their images say is not known here: two that say nothing may be two users.)
+                    "is private, so each has to say the same `runAsUser`"
                 } else {
                     continue;
                 };

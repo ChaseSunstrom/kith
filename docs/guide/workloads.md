@@ -239,9 +239,14 @@ spec:
   given to its user: two workloads that write one volume should be one user. That goes over every
   file before the container starts, for at most 5 minutes a start, and the next start goes on. A
   give cut short leaves the volume's top directory root's, so the next start, for the new user or
-  the old one again, gives all of it. Where no start can finish (15 minutes of files that need no
-  change, or directories more than 128 deep) the status says so: change the owner by hand, the top
-  directory last.
+  the old one again, gives all of it. The top directory is taken at the first change, so before you
+  change the user of a volume or of a private scratch, stop every container that still uses it as
+  the old one: it can make no file there while the give goes on, nor after one that failed.
+  A tree with directories more than 128 deep is not given and nothing of it is changed: set the old
+  user back, or change the owner by hand. One so big that a start spends 15 minutes on files that
+  need no change is never finished either, and there setting the old user back does not help, since
+  a part of it may be the new user's. The status says so. By hand, with the container stopped:
+  `chown -hR UID:GID` on what is in the volume's directory, and then on the directory itself.
 - **Its users** depend on where it runs (its status says: `hostUsers: false` is a namespace of its
   own):
 
@@ -695,9 +700,11 @@ spec:
   `resources.storage`; in memory, as the memory of the container that wrote it.
   `private: true` makes it the container's user's alone (that user's, mode `0700`), as a home
   directory is: `runAsUser`'s, or the one the image names. When that user changes, what is in it is
-  given to the new one before the container starts. Containers that share a private scratch each say
-  so, with the same `runAsUser` (or none, and images of one user), or it is refused when applied. A
-  copy of a NodeWorkload has its own, as any replica has.
+  given to the new one before the container starts, though a copy of the old user still runs: stop
+  that first. Containers that share a private scratch each say so, and each the same `runAsUser`, or
+  it is refused when applied. A copy of a NodeWorkload has its own, as any replica has. A kithd from
+  before `private` cannot read a template that has it, and stops the copies it runs: bring every
+  node up to date before you apply one, and take the field out again before a node goes back.
 - **`envFrom`** gives every key of a ConfigMap or a Secret as a variable; a variable in `env` of
   the same name wins, and a changed value replaces the container. **`field`** is the replica's
   own: `name` (`web-0`), `namespace`, `node`, or `address` (a pod's own; otherwise its node's on

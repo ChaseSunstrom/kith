@@ -65,8 +65,9 @@ kith exec sampo-worker-n1 -- sh -c 'cd /work && python3 -m pytest -q tests/a'
     - { scratch: home, path: /home/worker, private: true }    # memory: true keeps it off the disk
   ```
 
-  It outlives a restarted container and goes with the copy. A kithd from before `private` refuses
-  the template, naming the field, so bring every node up to date first.
+  It outlives a restarted container and goes with the copy. A kithd from before `private` cannot read
+  the template and stops the copies it runs, so bring every node up to date before you apply it, and
+  take the field out again before a node goes back.
 - **Out of the way.** `priority: idle` gives each copy `cpu.idle`, the lowest `io.weight` and a
   `memory.high` at its `resources.memory` ([idle work](workloads.md#idle-work)), so the node's
   own programs come first; `resources.cpu` is a hard `cpu.max` on top, on every node alike.

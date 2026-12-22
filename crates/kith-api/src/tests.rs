@@ -2470,7 +2470,7 @@ fn a_template_says_what_a_pod_says() {
     let home = "volumeMounts: [{ scratch: h, path: /h, private: true }]";
     let open = "volumeMounts: [{ scratch: h, path: /h }]";
     let kept = "volumeMounts: [{ scratch: h, path: /h, memory: true }]";
-    share(home, home).unwrap();
+    job("restartPolicy: never", home).unwrap();
     share(&format!("{home}, runAsUser: 7"), &format!("{home}, runAsUser: 7")).unwrap();
     // (Of one name, and in memory: another directory.)
     share(home, kept).unwrap();
@@ -2488,12 +2488,18 @@ fn a_template_says_what_a_pod_says() {
         (
             format!("{home}, runAsUser: 7"),
             format!("{home}, runAsUser: 8"),
-            "do not run as the same `runAsUser`",
+            "each has to say the same `runAsUser`",
         ),
         (
             format!("{home}, runAsUser: 7"),
             home.to_string(),
-            "do not run as the same `runAsUser`",
+            "each has to say the same `runAsUser`",
+        ),
+        // (Their images may name two users, which is not known where this is checked.)
+        (
+            home.to_string(),
+            home.to_string(),
+            "each has to say the same `runAsUser`",
         ),
     ] {
         let refused = share(&first, &second).unwrap_err();
