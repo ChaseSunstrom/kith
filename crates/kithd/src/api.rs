@@ -1736,68 +1736,45 @@ spec: {size: 1Gi}
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Deleting a Release marks it and keeps it: the controller removes it once its hooks ran and
-    /// its resources are gone ([`crate::releases::plan`]). Asked again, it is marked still.
+    /// Below the guarded format a Delete of a Release with delete hooks removes it, as it did before
+    /// the hooks: the hooks run once every node is updated.
     #[tokio::test]
-    async fn deleting_a_release_marks_it_and_keeps_it() {
+    async fn deleting_a_release_below_the_guarded_format_removes_it() {
         let dir = std::env::temp_dir().join(format!("kithd-release-delete-{}", std::process::id()));
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
         let release = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
         applied(&shared, &Caller::Admin, vec![release]).await.ok().unwrap();
         let key = "Release/shop/mine";
-        let kept = |shared: &Arc<Shared>| shared.store.lock().unwrap().store.get(key).cloned();
-        // (Its install says it has delete hooks: the mark, not a removal, is what a Delete makes.)
         let has_hooks = serde_json::json!({ "deleteHooks": true }).as_object().unwrap().clone();
         let statuses = vec![(key.to_string(), has_hooks)];
         shared.submit(Command::Patch { statuses }).await.ok().unwrap();
-        let marked = deleted(&shared, &Caller::Admin, key.into()).await.ok().unwrap();
+        assert!(!kith_store::guarded(&shared.store.lock().unwrap().store));
+        let gone = deleted(&shared, &Caller::Admin, key.into()).await.ok().unwrap();
         assert_eq!(
-            marked.status.as_ref().map(|status| &status["deleting"]),
+            gone.status.as_ref().map(|status| &status["deleteHooks"]),
             Some(&serde_json::json!(true))
         );
-        assert_eq!(
-            kept(&shared).and_then(|release| release.status.map(|s| s["deleting"].clone())),
-            Some(serde_json::json!(true))
+        assert!(
+            shared.store.lock().unwrap().store.get(key).is_none(),
+            "removed, as before the hooks"
         );
-        deleted(&shared, &Caller::Admin, key.into()).await.ok().unwrap();
-        assert!(kept(&shared).is_some(), "asked again, it is still kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `kith delete --now` skips a Release's delete hooks: it is removed at once. Without it, the same
-    /// Release with delete hooks is only marked.
+    /// Below the guarded format a Delete removes a Release with delete hooks, with or without `--now`:
+    /// the hooks run only once every node is updated, so `--now` is not an error there.
     #[tokio::test]
-    async fn delete_now_skips_the_delete_hooks_of_a_release() {
+    async fn delete_now_below_the_guarded_format_removes_the_release() {
         let dir = std::env::temp_dir().join(format!("kithd-release-now-{}", std::process::id()));
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
         let key = "Release/shop/mine";
         let with_hooks = serde_json::json!({ "deleteHooks": true }).as_object().unwrap().clone();
-        let there = |shared: &Arc<Shared>| shared.store.lock().unwrap().store.get(key).cloned();
-        let release = || kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
-        applied(&shared, &Caller::Admin, vec![release()]).await.ok().unwrap();
-        shared
-            .submit(Command::Patch {
-                statuses: vec![(key.to_string(), with_hooks.clone())],
-            })
-            .await
-            .ok()
-            .unwrap();
-        let plain = DeleteOptions { now: false };
-        let _ = delete(
-            State(shared.clone()),
-            Extension(Caller::Admin),
-            Path(key.into()),
-            Query(plain),
-        )
-        .await
-        .ok()
-        .unwrap();
-        assert_eq!(
-            there(&shared).and_then(|r| r.status).map(|s| s["deleting"].clone()),
-            Some(serde_json::json!(true))
-        );
+        let release = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        applied(&shared, &Caller::Admin, vec![release]).await.ok().unwrap();
+        let statuses = vec![(key.to_string(), with_hooks)];
+        shared.submit(Command::Patch { statuses }).await.ok().unwrap();
         let now = DeleteOptions { now: true };
         let _ = delete(
             State(shared.clone()),
@@ -1808,7 +1785,10 @@ spec: {size: 1Gi}
         .await
         .ok()
         .unwrap();
-        assert!(there(&shared).is_none(), "skipping the hooks removes it at once");
+        assert!(
+            shared.store.lock().unwrap().store.get(key).is_none(),
+            "removed below the guarded format"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1835,6 +1815,9 @@ spec: {size: 1Gi}
             panic!("a Release being deleted is not applied over");
         };
         assert!(why.contains("being deleted"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A rollback that goes through the apply path (a base, or a Release, Source, KindDefinition
     /// or Package) is audited as the rollback it is, what it went back to and a refusal too; a
     /// plain apply is still audited as an apply (T-1726).
