@@ -4736,7 +4736,10 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{body}");
         go.send(()).unwrap();
         // A refusal is the whole answer (its code, its reason and its words): the patch must be refused.
-        let no = patch.await.unwrap().expect_err("the patch was applied over the write that landed");
+        let no = patch
+            .await
+            .unwrap()
+            .expect_err("the patch was applied over the write that landed");
         assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
         assert_eq!(no.reason, "Conflict", "{}", no.why);
         let (code, now) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
