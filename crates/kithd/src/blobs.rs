@@ -106,12 +106,11 @@ impl Incoming {
             return Err(format!("the bytes are those of {name}"));
         }
         let to = self.path.with_file_name(&name);
-        // (The same bytes are there already: nothing to do, and the file in the way goes.)
-        let kept = match std::fs::File::options().write(true).open(&to) {
-            // (Its age is what keeps a file no Blob names yet from being removed.)
-            Ok(there) => there.set_modified(SystemTime::now()),
-            Err(_) => self.file.sync_all().and_then(|()| std::fs::rename(&self.path, &to)),
-        };
+        // Renamed over a file already there too: the bytes hashed to its name, so a copy that
+        // rotted is replaced, not kept (the scrub would find it and remove it). The rename is
+        // atomic, and readers with the old file open keep it; a new mtime keeps the file from
+        // being removed as one no Blob names yet.
+        let kept = self.file.sync_all().and_then(|()| std::fs::rename(&self.path, &to));
         kept.map_err(|e| format!("{}: {e}", to.display()))?;
         Ok((name, self.size))
     }
@@ -1023,6 +1022,19 @@ mod tests {
         // An upload that never ends leaves no file either.
         drop(Incoming::new(&dir).unwrap());
         assert_eq!(held(&dir).1.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blob_stored_again_over_a_rotted_copy_replaces_it_with_the_good_bytes() {
+        let dir = temp("rotted");
+        let (name, _) = put(&dir, b"the good bytes", None).unwrap();
+        // The copy rotted on disk and the scrub has not reached it yet.
+        std::fs::write(dir.join(&name), b"the bad bytes").unwrap();
+        assert_eq!(put(&dir, b"the good bytes", Some(&name)).unwrap().0, name);
+        assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"the good bytes");
+        let (blobs, others) = held(&dir);
+        assert_eq!((blobs.len(), others.len()), (1, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

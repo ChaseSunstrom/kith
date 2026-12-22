@@ -1080,6 +1080,17 @@ pub(crate) async fn restart_replica(
             .store
             .get(key)
             .ok_or_else(|| ApiError::Store(Error::NotFound(key.to_string())))?;
+        // (Only a replica with a unit can be restarted: with none, the restart would be queued and
+        // answered as done while nothing stops. `status.nodes` may be absent on a daemon with no
+        // cluster, where "" is both its name and a replica's missing node, so it cannot say this.)
+        let runs = resource
+            .status
+            .as_ref()
+            .and_then(|status| status["containers"].as_array())
+            .is_some_and(|units| units.iter().any(|unit| unit["replica"] == replica));
+        if !runs {
+            return Err(ApiError::Store(Error::NotFound(format!("{key} replica {replica}"))));
+        }
         let node = resource
             .status
             .as_ref()
@@ -2360,6 +2371,40 @@ spec: {role: reader, subjects: [gateway]}
         assert_eq!(changes[0].action, kith_api::store::Action::Created);
         assert_eq!(shared.dry_runs.available_permits(), 1);
         assert!(shared.store.lock().unwrap().store.get("ConfigMap/default/c").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restarting_a_replica_that_runs_nothing_is_not_found_on_a_daemon_with_no_cluster() {
+        let dir = std::env::temp_dir().join(format!("kithd-restart-none-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let source = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: {name: web, namespace: default}
+spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
+";
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(source).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            // One unit, of replica 0: the only replica this daemon runs.
+            let running = serde_json::json!({ "containers": [{ "name": "c", "replica": 0, "state": "running" }] });
+            state.store.set_status("Workload/default/web", Some(running)).unwrap();
+        }
+        let key = "Workload/default/web";
+        // Replica 999 runs nowhere. It must be refused, not queued and answered as restarting.
+        let refused = restart_replica(&shared, &Caller::Admin, key, 999, false).await;
+        let answered_ok = refused.is_ok();
+        assert!(
+            matches!(refused, Err(ApiError::Store(Error::NotFound(_)))),
+            "answered ok: {answered_ok}"
+        );
+        assert!(shared.restarts.lock().unwrap().is_empty());
+        // Replica 0 runs here, so it is still restarted.
+        assert!(restart_replica(&shared, &Caller::Admin, key, 0, false).await.is_ok());
+        assert!(shared.restarts.lock().unwrap().contains(&(key.to_string(), 0)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
