@@ -146,6 +146,18 @@ impl Log {
         Ok(())
     }
 
+    /// Does this log hold the entry `id`, or end its purged part with it? (A log that cannot be read holds none.)
+    pub fn holds(&self, id: &LogId<u64>) -> bool {
+        let held = || -> Option<bool> {
+            let txn = self.db.begin_read().ok()?;
+            let table = txn.open_table(LOG).ok()?;
+            let entry = table.get(id.index).ok()??;
+            let entry: Entry<TypeConfig> = serde_json::from_slice(entry.value()).ok()?;
+            Some(entry.log_id == *id)
+        };
+        held().unwrap_or(false) || self.meta::<LogId<u64>>("purged").ok().flatten().as_ref() == Some(id)
+    }
+
     /// Read a single consistent prefix. A different term or a short log means
     /// Raft must negotiate the preceding entry before we can judge this batch.
     pub(crate) fn prefix(

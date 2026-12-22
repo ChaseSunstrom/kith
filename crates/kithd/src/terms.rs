@@ -9,7 +9,12 @@
 //! step by step is then refused by the others, for good.
 
 use kith_store::NodeId;
-use kith_store::openraft::Vote;
+use kith_store::openraft::{LogId, Vote};
+
+tokio::task_local! {
+    /// The node whose certificate the Raft message this task serves came with (`cluster::members_only`).
+    pub static SENDER: String;
+}
 
 /// The ceiling in 1970. An election a second takes over 500 billion years to get here.
 const BASE: u64 = u64::MAX - (1 << 60);
@@ -48,24 +53,42 @@ pub fn refused(own: u64, vote: &Vote<NodeId>) -> Option<String> {
     })
 }
 
+/// The first of the log positions `ids`, named in a message with `vote`, that is of a later term than its
+/// sender's. No leader's log has one: a node's term is never behind its log's. Log ids are ordered by their
+/// term first, so one of the last term, once it is taken for committed, is ahead of all that any later leader
+/// writes, and nothing is committed again.
+pub fn past(
+    vote: &Vote<NodeId>,
+    ids: impl IntoIterator<Item = Option<LogId<NodeId>>>,
+) -> impl Iterator<Item = LogId<NodeId>> {
+    let term = vote.leader_id().term;
+    ids.into_iter().flatten().filter(move |id| id.leader_id.term > term)
+}
+
 /// What to say as this node starts with the stored term `own`, if the others do not take it.
 pub fn stored(own: u64) -> Option<String> {
     (own > ceiling(kith_api::store::now())).then(|| {
         format!(
             "the stored Raft term {own} is higher than other nodes take: a voter that is faulty or was taken sent it, or \
-             this node's clock is far behind. Set the clock right first. If this stays and the other voters go on \
-             without this node, delete its Node and join it again with an empty state; if they do not, restore the \
-             store of every voter from one backup (docs/guide/cluster.md)"
+             this node's clock is far behind. Set the clock right first. If this stays, look at the logs of the other \
+             voters. If they do not say this too and go on without this node, delete its Node and join it again with an \
+             empty state. If they do, a new node cannot join them: see `When the voters cannot go on together` in the \
+             guide (docs/guide/cluster.md)"
         )
     })
 }
 
-/// Say in the log that a message in the name of `who` was refused: a line a minute, however many come.
-pub fn say(who: &str, why: &str) {
-    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Say in the log that a Raft message was refused, with the node whose certificate it came with: a line a minute
+/// for each, however many come.
+pub fn say(why: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let who = SENDER.try_with(String::clone).unwrap_or_else(|_| "unknown".into());
     let minute = kith_api::store::now() / 60;
-    if SAID.swap(minute, std::sync::atomic::Ordering::Relaxed) != minute {
-        eprintln!("kithd: a Raft message in the name of {who} is refused: {why}");
+    let mut said = SAID.lock().expect("nothing panics holding what was said");
+    said.retain(|_, at| *at == minute);
+    if said.insert(who.clone(), minute).is_none() {
+        eprintln!("kithd: a Raft message from node {who} is refused: {why}");
     }
 }
 
@@ -78,7 +101,8 @@ mod tests {
     use crate::{Shared, pki};
     use kith_store::openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
     use kith_store::openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
-    use kith_store::openraft::{BasicNode, CommittedLeaderId, LogId, SnapshotMeta};
+    use kith_store::openraft::storage::RaftLogStorage;
+    use kith_store::openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, SnapshotMeta, StoredMembership};
     use kith_store::{Command, TypeConfig};
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -111,6 +135,20 @@ mod tests {
         assert!(takes(high + 1, high, NOW) && !takes(high + 1, 0, NOW));
         assert!(!takes(high + NEAR + 1, high, NOW));
         assert!(stored(high).is_some() && stored(1 << 62).is_none());
+    }
+
+    /// Not held (docs/adr-taken-node.md): a voter whose clock was a year ahead when it was pushed to its ceiling.
+    /// Its clock set right again changes nothing; the others take its term once theirs get there.
+    #[test]
+    fn a_voter_pushed_with_its_clock_ahead_is_out_of_reach_until_the_others_get_there() {
+        let pushed = ceiling(NOW + YEAR);
+        assert!(takes(pushed, 5, NOW + YEAR), "its own clock says so");
+        assert!(!takes(pushed + 1, 5, NOW) && !takes(pushed + 1, 5, NOW + YEAR - 1));
+        assert!(takes(pushed + 1, 5, NOW + YEAR + 1));
+        assert!(
+            takes(pushed + 1, pushed, NOW),
+            "it goes on by itself, as its own cluster would"
+        );
     }
 
     /// Voters over the real routes and certificates: `x` and `y`, a third, `m`, which is then taken: its kithd is
@@ -170,8 +208,12 @@ mod tests {
 
     /// Does one of `nodes` lead soon, and take a write named `name`?
     async fn write(nodes: &[(Arc<Shared>, String)], name: &str) -> bool {
+        write_within(nodes, name, Duration::from_secs(60)).await
+    }
+
+    async fn write_within(nodes: &[(Arc<Shared>, String)], name: &str, long: Duration) -> bool {
         let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(60) {
+        while since.elapsed() < long {
             for (shared, _) in nodes {
                 let metrics = shared.raft.metrics().borrow().clone();
                 if metrics.current_leader != Some(metrics.id) {
@@ -312,6 +354,92 @@ mod tests {
         }
         assert!(voters.go_on("after").await);
         assert!(voters.term(1) > 1 << 30);
+    }
+
+    /// An entry of the last term that a taken voter, at an ordinary term of its own, says is committed: every later
+    /// leader's entries are behind it, and nothing would be committed again. So in each place that a message names
+    /// a log position.
+    #[tokio::test]
+    async fn a_position_past_its_senders_term_is_refused() {
+        let voters = voters("term-position").await;
+        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
+        let vote = Vote::new_committed(term, id);
+        for n in [0, 1] {
+            let prev = voters.nodes[n]
+                .0
+                .local_log
+                .clone()
+                .get_log_state()
+                .await
+                .unwrap()
+                .last_log_id;
+            let past = LogId::new(CommittedLeaderId::new(u64::MAX, id), prev.unwrap().index + 1);
+            let entry = Entry::<TypeConfig> {
+                log_id: past,
+                payload: EntryPayload::Blank,
+            };
+            let mut messages = Vec::new();
+            for (prev_log_id, entries, leader_commit) in [
+                (prev, vec![entry], Some(past)),
+                (Some(past), vec![], None),
+                (prev, vec![], Some(past)),
+            ] {
+                let rpc = AppendEntriesRequest::<TypeConfig> {
+                    vote,
+                    prev_log_id,
+                    entries,
+                    leader_commit,
+                };
+                messages.push(("append", json!(rpc)));
+            }
+            let mut with = snapshot(vote);
+            with.meta.last_log_id = Some(past);
+            messages.push(("snapshot", json!(with)));
+            let mut with = snapshot(vote);
+            with.meta.last_membership = StoredMembership::new(Some(past), Default::default());
+            messages.push(("snapshot", json!(with)));
+            for (what, rpc) in messages {
+                let (code, said) = voters.send(n, what, rpc).await;
+                assert!(code == 403 && said.contains("of a later term"), "{what}: {code} {said}");
+            }
+        }
+        assert!(voters.go_on("after").await);
+    }
+
+    /// Both logs hold an entry of a later term than their leader's, not committed, from before this was asked: the
+    /// one that leads names it, and is followed.
+    #[tokio::test]
+    async fn a_cluster_that_holds_such_an_entry_goes_on() {
+        // (A build with debug assertions stops at such an entry inside openraft: a release has none.)
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let voters = voters("term-held").await;
+        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
+        for (shared, _) in &voters.nodes {
+            let prev = shared.local_log.clone().get_log_state().await.unwrap().last_log_id;
+            let mut told = append(Vote::new_committed(term, id));
+            told.prev_log_id = prev;
+            told.entries = vec![Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1 << 62, id), prev.unwrap().index + 1),
+                payload: EntryPayload::Blank,
+            }];
+            shared.raft.append_entries(told).await.unwrap();
+        }
+        assert!(voters.go_on("after").await);
+    }
+
+    /// Not held (docs/adr-taken-node.md): over the ceiling, two that are further apart than [`NEAR`] do not come
+    /// together. Under it, in `a_voter_far_ahead_of_the_other_is_followed`, they do.
+    #[tokio::test]
+    async fn over_the_ceiling_two_far_apart_stay_apart() {
+        let voters = voters("term-far").await;
+        let high = u64::MAX - (1 << 50);
+        for (n, (shared, _)) in voters.nodes.iter().enumerate() {
+            let told = append(Vote::new_committed(high + n as u64 * 100 * NEAR, voters.id()));
+            shared.raft.append_entries(told).await.unwrap();
+        }
+        assert!(!write_within(&voters.nodes, "after", Duration::from_secs(12)).await);
     }
 
     /// A cluster that was over the ceiling before there was one goes on as it did.

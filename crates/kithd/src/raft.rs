@@ -30,7 +30,7 @@ use kith_store::openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse, VoteRequest,
     VoteResponse,
 };
-use kith_store::openraft::{BasicNode, ChangeMembers, Vote};
+use kith_store::openraft::{BasicNode, ChangeMembers, LogId, Vote};
 use kith_store::{Command, Done, NodeId, Reply, TypeConfig};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -262,18 +262,24 @@ pub fn router(shared: Arc<Shared>) -> Router {
 
 type Answer<A, E = kith_store::openraft::error::Infallible> = Json<Result<A, RaftError<NodeId, E>>>;
 
-/// Refuses a message whose term is not one to take ([`crate::terms`]).
-fn fits(shared: &Shared, vote: &Vote<NodeId>) -> Result<(), (StatusCode, String)> {
+/// Refuses a message whose term is not one to take, or that names a log position of a later term than its own
+/// ([`crate::terms`]). But for one this log holds already: a cluster that took such an entry before this was
+/// asked, and goes on, names it. (One that is behind and does not hold it is refused it, until a snapshot is past.)
+fn fits(
+    shared: &Shared,
+    vote: &Vote<NodeId>,
+    positions: impl IntoIterator<Item = Option<LogId<NodeId>>>,
+) -> Result<(), (StatusCode, String)> {
     let own = shared.raft.metrics().borrow().current_term;
-    let Some(why) = crate::terms::refused(own, vote) else {
-        return Ok(());
-    };
-    let voter = vote.leader_id().voted_for();
-    let name = voter.and_then(|id| voter_name(shared, id));
-    crate::terms::say(
-        &name.map_or("a voter with no Node here".into(), |name| format!("node {name}")),
-        &why,
-    );
+    let why = crate::terms::refused(own, vote).or_else(|| {
+        let id = crate::terms::past(vote, positions).find(|id| !shared.local_log.holds(id))?;
+        let term = vote.leader_id().term;
+        Some(format!(
+            "it names the log position {id}, of a later term than its own, {term}: its sender is faulty or was taken"
+        ))
+    });
+    let Some(why) = why else { return Ok(()) };
+    crate::terms::say(&why);
     Err((StatusCode::FORBIDDEN, why))
 }
 
@@ -285,7 +291,8 @@ async fn append(
     // A prefix negotiation can clear the commit sent to Raft below.
     // The signing read still needs the leader's original position.
     let commit = rpc.leader_commit.map(|id| id.index);
-    fits(&shared, &rpc.vote)?;
+    let entries = rpc.entries.iter().map(|entry| Some(entry.log_id));
+    fits(&shared, &rpc.vote, entries.chain([rpc.prev_log_id, rpc.leader_commit]))?;
     let payload = !rpc.entries.is_empty();
     let batch = if payload {
         Some(shared.replication.clone().lock_owned().await)
@@ -476,7 +483,8 @@ async fn vote(
     State(shared): State<Arc<Shared>>,
     Json(rpc): Json<VoteRequest<NodeId>>,
 ) -> Result<Answer<VoteResponse<NodeId>>, (StatusCode, String)> {
-    fits(&shared, &rpc.vote)?;
+    // (What its log ends with is asked by nobody but this vote: nothing of it is kept.)
+    fits(&shared, &rpc.vote, [])?;
     Ok(Json(shared.raft.vote(rpc).await))
 }
 
@@ -485,7 +493,11 @@ async fn snapshot(
     Json(rpc): Json<InstallSnapshotRequest<TypeConfig>>,
 ) -> Result<Answer<InstallSnapshotResponse<NodeId>, InstallSnapshotError>, (StatusCode, String)> {
     use kith_store::openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
-    fits(&shared, &rpc.vote)?;
+    fits(
+        &shared,
+        &rpc.vote,
+        [rpc.meta.last_log_id, *rpc.meta.last_membership.log_id()],
+    )?;
     let vote = match shared.raft.with_raft_state(|state| *state.vote_ref()).await {
         Ok(vote) => vote,
         Err(fatal) => return Ok(Json(Err(fatal.into()))),
