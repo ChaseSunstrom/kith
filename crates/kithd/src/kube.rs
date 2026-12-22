@@ -1598,10 +1598,10 @@ fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
     }
 }
 
-/// Whether two items of a list have one key: their `by`, and for a port under server-side
-/// apply (`ssa`) their protocol too, so 53/UDP and 53/TCP are two ports.
+/// Whether two items of a list have one key: their `by`, and under server-side apply (`ssa`) the
+/// rest of their key too (a port's protocol, a constraint's `whenUnsatisfiable`).
 fn same_key(a: &Value, b: &Value, by: &str, ssa: bool) -> bool {
-    a[by] == b[by] && (!ssa || !is_port(by) || protocol(a) == protocol(b))
+    a[by] == b[by] && (!ssa || item_key(by, a) == item_key(by, b))
 }
 
 /// The list of a strategic patch merged into the list that is there: each item into the
@@ -1853,6 +1853,16 @@ fn is_port(by: &str) -> bool {
     matches!(by, "port" | "containerPort")
 }
 
+/// Whether a list's items are keyed by `by` and one more field as well, under server-side apply:
+/// a topology spread constraint is by its topology key and its `whenUnsatisfiable`, so two may
+/// share the key (the strategic merge patch of Kubernetes still names them by the key alone).
+fn second_key(by: &str) -> Option<&'static str> {
+    match by {
+        "topologyKey" => Some("whenUnsatisfiable"),
+        _ => None,
+    }
+}
+
 /// A port's protocol, TCP when it says none.
 fn protocol(item: &Value) -> &str {
     item["protocol"].as_str().unwrap_or("TCP")
@@ -1864,12 +1874,17 @@ fn item_key(by: &str, item: &Value) -> String {
     if is_port(by) {
         key.insert("protocol".into(), protocol(item).into());
     }
+    if let Some(field) = second_key(by).filter(|field| !item[*field].is_null()) {
+        key.insert(field.into(), item[field].clone());
+    }
     Value::Object(key).to_string()
 }
 
 /// A field path as this build writes it. A port's key from before ports had protocols names it by
 /// its number alone (`k:{"port":53}`): it is given the protocol of the live port with that number
-/// (TCP when it has none), so an owner's paths and the paths a config sets compare exactly.
+/// (TCP when it has none), so an owner's paths and the paths a config sets compare exactly. A
+/// topology constraint's key from before `whenUnsatisfiable` was in it is given the live
+/// constraint's, for the same reason: one key was all a topology key could have then.
 fn renamed(object: &Value, at: &Path) -> Path {
     let mut here = object;
     let mut out = Path::with_capacity(at.len());
@@ -1893,6 +1908,13 @@ fn renamed(object: &Value, at: &Path) -> Path {
         {
             let protocol = items.iter().find(|item| item[by] == key[by]).map_or("TCP", protocol);
             key.insert("protocol".into(), protocol.into());
+        }
+        if let Some(field) = second_key("topologyKey").filter(|field| !key.contains_key(*field))
+            && let Some(by) = key.get("topologyKey")
+            && let Some(live) = items.iter().find(|item| item["topologyKey"] == *by)
+            && !live[field].is_null()
+        {
+            key.insert(field.into(), live[field].clone());
         }
         let key = Value::Object(key);
         here = items
@@ -2044,7 +2066,6 @@ fn shown(path: &Path) -> String {
     path.iter().map(step).collect()
 }
 
-/// Kubernetes's words for fields another manager has and the apply would change.
 /// The paths of `fields` that overlap `at`: one above it (a prefix of it), or one under it.
 fn overlapping(fields: &BTreeSet<Path>, at: &Path) -> Vec<Path> {
     let above = (1..at.len())
@@ -2090,6 +2111,7 @@ fn expanded(object: &Value, at: Path) -> Vec<Path> {
     out
 }
 
+/// Kubernetes's words for fields another manager has and the apply would change.
 fn conflicts(found: &[(String, String, Path)]) -> No {
     let mut by_manager: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for (name, version, path) in found {
@@ -2146,6 +2168,14 @@ fn unset(value: &mut Value, path: &[String]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `fields` has `at` or a path under it: a field another manager holds, in any part of it.
+fn held_under(fields: &BTreeSet<Path>, at: &Path) -> bool {
+    fields
+        .range(at.clone()..)
+        .next()
+        .is_some_and(|theirs| theirs.starts_with(at))
 }
 
 /// Whether `at` is the key of an item that other managers still have fields of: the item
@@ -2205,10 +2235,6 @@ fn whole_items(
     whole
 }
 
-/// What `live` (none: not there) comes to when `who` applies `config` to it: the fields `who`
-/// sets, over what is there; the fields `who` set before and leaves out of it taken out, where
-/// no other manager has them. Another manager's field `who` would change is a conflict, but
-/// with `force`, when it is `who`'s.
 /// Refuses a keyed list the API server would: an item with no key, or two with one key (a port's
 /// key is its number and protocol). Under apply such a list cannot be merged item by item, and
 /// is not written whole either, so the refusal names the key.
@@ -2234,6 +2260,10 @@ fn unique_keys(list: &str, value: &Value) -> Result<(), String> {
     }
 }
 
+/// What `live` (none: not there) comes to when `who` applies `config` to it: the fields `who`
+/// sets, over what is there; the fields `who` set before and leaves out of it taken out, where
+/// no other manager has them. Another manager's field `who` would change is a conflict, but
+/// with `force`, when it is `who`'s.
 fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bool) -> Result<Value, No> {
     unique_keys("", &config).map_err(invalid)?;
     let mut live = live.unwrap_or_else(|| json!({}));
@@ -2249,10 +2279,13 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
                 found.push((other.name.clone(), other.version.clone(), at.clone()));
             }
             // (A path that overlaps this one, above it or under it, is another manager's too: a
-            // list set empty over its items, or a leaf set over a mapping that has fields.)
+            // list set empty over its items, or a leaf set over a mapping that has fields. An
+            // empty mapping sets nothing under it, so the fields under it are no conflict.)
+            let empty_map = value.as_object().is_some_and(|map| map.is_empty());
             found.extend(
                 overlapping(&other.fields, at)
                     .into_iter()
+                    .filter(|theirs| !(empty_map && theirs.len() > at.len()))
                     .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
             );
         }
@@ -2279,7 +2312,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     let mut gone: Vec<&Path> = mine
         .iter()
         .filter(|at| !sets.contains_key(*at) && !under.contains(*at))
-        .filter(|at| !others.iter().any(|other| other.fields.contains(*at)))
+        .filter(|at| !others.iter().any(|other| held_under(&other.fields, at)))
         .filter(|at| !shielded(at, &others))
         .collect();
     gone.sort_by_key(|at| std::cmp::Reverse(at.len()));
@@ -6275,7 +6308,73 @@ spec: {role: writer, subjects: [carol]}
         let no = apply(Some(b.clone()), web(json!([])), "a", "v1", false).unwrap_err();
         assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
         assert!(no.why.contains("with \"b\""), "{}", no.why);
-        assert!(apply(Some(b), web(json!([])), "a", "v1", true).is_ok());
+        let forced = apply(Some(b), web(json!([])), "a", "v1", true).unwrap();
+        // With force the items are a's: b loses the paths under them, and keeps the fields it has
+        // that a also sets (the container's name and image).
+        let left: Vec<String> = who(&forced)
+            .into_iter()
+            .filter(|(name, _)| name == "b")
+            .flat_map(|(_, fields)| fields)
+            .collect();
+        assert!(left.iter().all(|path| !path.contains("f:env")), "{left:?}");
+        assert!(left.iter().any(|path| path.ends_with("/f:image")), "{left:?}");
+    }
+
+    /// Two constraints may share a topology key when they differ in `whenUnsatisfiable`: under
+    /// server-side apply Kubernetes keys them by both. An object applied before that was keyed by
+    /// the key alone still has its constraint's fields when it is applied again.
+    #[test]
+    fn two_topology_spread_constraints_on_one_key_are_two_items() {
+        let pod = |constraints: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "topologySpreadConstraints": constraints } })
+        };
+        let spread =
+            |when: &str, skew: u64| json!({ "topologyKey": "zone", "whenUnsatisfiable": when, "maxSkew": skew });
+        let two = json!([spread("DoNotSchedule", 1), spread("ScheduleAnyway", 2)]);
+        let made = apply(None, pod(two.clone()), "m", "v1", false).unwrap();
+        assert_eq!(made["spec"]["topologySpreadConstraints"], two, "{made}");
+        let again = apply(Some(made), pod(two.clone()), "m", "v1", false).unwrap();
+        assert_eq!(again["spec"]["topologySpreadConstraints"], two, "{again}");
+        // Two with one key and one `whenUnsatisfiable` are one key, refused as the server refuses them.
+        let same = json!([spread("DoNotSchedule", 1), spread("DoNotSchedule", 2)]);
+        let no = apply(None, pod(same), "m", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::UNPROCESSABLE_ENTITY, "{}", no.why);
+
+        let owned = json!({ "manager": "m", "operation": "Apply", "apiVersion": "v1", "time": "2001-01-01T00:00:00Z",
+            "fieldsType": "FieldsV1", "fieldsV1": { "f:spec": { "f:topologySpreadConstraints": {
+                "k:{\"topologyKey\":\"zone\"}": { "f:maxSkew": {}, "f:topologyKey": {}, "f:whenUnsatisfiable": {} } } } } });
+        let stored = json!({ "apiVersion": "v1", "kind": "Pod",
+            "metadata": { "name": "p", "managedFields": [owned] },
+            "spec": { "topologySpreadConstraints": [spread("DoNotSchedule", 1)] } });
+        let one = json!([spread("DoNotSchedule", 1)]);
+        let next = apply(Some(stored), pod(one.clone()), "m", "v1", false).unwrap();
+        assert_eq!(next["spec"]["topologySpreadConstraints"], one, "{next}");
+    }
+
+    /// An empty mapping (`emptyDir: {}`) sets only itself: another manager's field under it is no
+    /// conflict, and it keeps that field when its own apply leaves the mapping out.
+    #[test]
+    fn an_empty_mapping_sets_nothing_under_it() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let b = apply(None, pod(json!({ "medium": "Memory" })), "b", "v1", false).unwrap();
+        let a = apply(Some(b.clone()), pod(json!({})), "a", "v1", false).unwrap_or_else(|no| panic!("{}", no.why));
+        assert_eq!(
+            a["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]),
+            "{a}"
+        );
+        let bare = json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+            "spec": { "volumes": [{ "name": "data" }] } });
+        let left = apply(Some(a), bare, "a", "v1", false).unwrap_or_else(|no| panic!("{}", no.why));
+        assert_eq!(
+            left["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]),
+            "{left}"
+        );
     }
 
     /// Ownership of a whole list from before its items were keyed is its items' keyed leaves when
