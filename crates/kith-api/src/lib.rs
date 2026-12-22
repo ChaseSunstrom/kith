@@ -529,6 +529,13 @@ impl Resource {
                 if let Ok(spec) = serde_json::from_value::<kinds::KindDefinitionSpec>(self.spec.clone()) {
                     spec.submitted()?;
                 }
+                if let Some(shape) = self.spec.get("schema") {
+                    let mut found = Vec::new();
+                    schema::malformed(shape, "spec.schema", &mut found);
+                    if let Some(first) = found.into_iter().next() {
+                        return Err(first);
+                    }
+                }
             }
             _ => {}
         }

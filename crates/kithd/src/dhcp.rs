@@ -110,17 +110,27 @@ pub fn reply(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<(u8, Lease)> {
     }
     let a = lease.address;
     let usable = !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast());
-    (usable && (1..=32).contains(&lease.bits)).then_some((kind?, lease))
+    // (A NAK carries no address or mask: it is the refusal itself, not a lease, so it is read.)
+    (kind == Some(6) || (usable && (1..=32).contains(&lease.bits))).then_some((kind?, lease))
 }
 
-async fn hear(socket: &UdpSocket, xid: u32, mac: [u8; 6], wanted: u8, secs: u64) -> Result<Lease> {
+async fn hear(
+    socket: &UdpSocket,
+    xid: u32,
+    mac: [u8; 6],
+    wanted: u8,
+    secs: u64,
+    nak_from: Option<Ipv4Addr>,
+) -> Result<Lease> {
     let answer = async {
         let mut packet = [0; 1500];
         loop {
             let read = socket.recv(&mut packet).await?;
             match reply(&packet[..read], xid, mac) {
                 Some((kind, lease)) if kind == wanted => return Ok(lease),
-                Some((6, _)) => return Err(Error::other("the DHCP server refused")),
+                Some((6, lease)) if nak_from == Some(lease.server) => {
+                    return Err(Error::other("the DHCP server refused the address it offered"));
+                }
                 _ => {}
             }
         }
@@ -187,13 +197,13 @@ pub async fn ask(card: &Card, hostname: &str) -> Result<Lease> {
     let offer = loop {
         broadcast(card, &discover)?;
         tries += 1;
-        let heard = hear(&socket, xid, card.mac, OFFER, 1).await;
+        let heard = hear(&socket, xid, card.mac, OFFER, 1, None).await;
         if !resend(&heard, tries) {
             break heard?;
         }
     };
     broadcast(card, &message(REQUEST, xid, card.mac, hostname, Some(&offer)))?;
-    hear(&socket, xid, card.mac, ACK, 4).await
+    hear(&socket, xid, card.mac, ACK, 4, Some(offer.server)).await
 }
 
 /// Send `message` to every server on `card`'s network, from no address: as a frame of its
@@ -344,6 +354,49 @@ mod tests {
         // Recorded as the holder already: not told again.
         assert!(!tell(false, true, true));
         assert!(!tell(false, false, true));
+    }
+
+    /// A server's refusal of `xid` for `mac`: option 53 = 6, from `server`, with no address, mask or
+    /// lease, as a NAK is sent.
+    fn nak(xid: u32, mac: [u8; 6], server: Ipv4Addr) -> Vec<u8> {
+        let mut packet = vec![0u8; 240];
+        packet[0] = 2;
+        packet[4..8].copy_from_slice(&xid.to_be_bytes());
+        packet[28..34].copy_from_slice(&mac);
+        packet[236..240].copy_from_slice(&MAGIC);
+        packet.extend([53, 1, 6, 54, 4]);
+        packet.extend(server.octets());
+        packet.push(255);
+        packet
+    }
+
+    #[test]
+    fn init_dhcp_a_nak_is_recognised_without_an_address() {
+        let (xid, mac, server) = (7, [2, 0, 0, 0, 0, 1], Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(reply(&nak(xid, mac, server), xid, mac).map(|(kind, _)| kind), Some(6));
+    }
+
+    /// A NAK to our REQUEST, from the server whose offer it is, ends the wait at once. A NAK heard
+    /// while an OFFER is waited for is another server's or a stray one: it does not end that wait.
+    #[tokio::test]
+    async fn init_dhcp_a_nak_to_the_request_ends_the_wait_and_a_stray_one_does_not_end_an_offer_wait() {
+        let (xid, mac, server) = (7, [2, 0, 0, 0, 0, 1], Ipv4Addr::new(10, 0, 0, 1));
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(sender.local_addr().unwrap()).await.unwrap();
+        sender.connect(client.local_addr().unwrap()).await.unwrap();
+        sender.send(&nak(xid, mac, server)).await.unwrap();
+        let started = std::time::Instant::now();
+        let refused = hear(&client, xid, mac, ACK, 4, Some(server)).await.unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(refused.to_string().contains("refused"), "{refused}");
+        sender.send(&nak(xid, mac, server)).await.unwrap();
+        let offer = hear(&client, xid, mac, OFFER, 1, None).await.unwrap_err();
+        assert_eq!(offer.kind(), ErrorKind::TimedOut, "{offer}");
     }
 
     #[test]

@@ -1054,6 +1054,35 @@ impl Backend {
         }
     }
 
+    /// Applies one resource, and only if it creates it: `None` when the object is there already
+    /// (the resource's revision says what it is based on: 0 is none).
+    fn create(&self, resource: Resource) -> Result<Option<Change>, String> {
+        resource.submitted()?;
+        match self {
+            Backend::Local(path) => {
+                let mut file_store = FileStore::open(path).or_else(fail)?;
+                let changes = match file_store.store.apply_all(vec![resource]) {
+                    Ok(changes) => changes,
+                    Err(store::Error::Conflict(_)) => return Ok(None),
+                    Err(e) => return fail(e),
+                };
+                file_store.save().or_else(fail)?;
+                Ok(changes.into_iter().next())
+            }
+            Backend::Daemon(socket) => {
+                let body = serde_json::to_vec(&[resource]).or_else(fail)?;
+                match raw_status(socket, "POST", "/v1/apply", &body) {
+                    Ok((_, reply)) => {
+                        let changes: Vec<Change> = serde_json::from_slice(&reply).or_else(fail)?;
+                        Ok(changes.into_iter().next())
+                    }
+                    Err((409, _)) => Ok(None),
+                    Err((_, why)) => Err(why),
+                }
+            }
+        }
+    }
+
     /// Have kithd do something with a registry: `kith` itself speaks to none.
     fn registry<T: serde::de::DeserializeOwned>(&self, verb: &str, asked: &serde_json::Value) -> Result<T, String> {
         match self {
@@ -1633,13 +1662,22 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
 
 /// The same, the reply's body as it came.
 fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    raw_status(kithd, method, path, body)
+        .map(|(_, reply)| reply)
+        .map_err(|(_, why)| why)
+}
+
+/// The same, with kithd's status: the reply's status and body, or a refusal's status (0 when
+/// kithd was not reached) and why.
+fn raw_status(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), (u16, String)> {
     use std::io::Write;
+    let plain = |e: String| (0u16, e);
     // (Before the connection: a signed write first asks kithd for its cluster's id.)
-    let signed = match signed(kithd, method, path, body)? {
+    let signed = match signed(kithd, method, path, body).map_err(plain)? {
         Some(header) => format!("{}: {header}\r\n", signing::SIGNED),
         None => String::new(),
     };
-    let mut stream = connect(kithd)?;
+    let mut stream = connect(kithd).map_err(plain)?;
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: kithd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{signed}\r\n",
         body.len()
@@ -1649,34 +1687,40 @@ fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, 
     // kithd may refuse a request before reading all of it (too large): its reply still explains why.
     let read = stream.read_to_end(&mut reply);
     let sent = if reply.is_empty() { sent } else { Ok(()) };
-    sent.and(read).or_else(|e| match e.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-            let secs = kithd.timeout.as_secs();
-            // A change that timed out may still have landed: say so rather than imply it did not.
-            let maybe = if method == "GET" {
-                ""
-            } else {
-                "; the change may still have been applied"
-            };
-            fail(format!(
-                "kithd has not answered for {secs} s (--timeout sets how long to wait){maybe}"
-            ))
-        }
-        _ => fail(format!("talking to kithd: {e}")),
-    })?;
+    sent.and(read)
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                let secs = kithd.timeout.as_secs();
+                // A change that timed out may still have landed: say so rather than imply it did not.
+                let maybe = if method == "GET" {
+                    ""
+                } else {
+                    "; the change may still have been applied"
+                };
+                fail(format!(
+                    "kithd has not answered for {secs} s (--timeout sets how long to wait){maybe}"
+                ))
+            }
+            _ => fail(format!("talking to kithd: {e}")),
+        })
+        .map_err(plain)?;
 
     let split = reply
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or("error: kithd sent no reply")?;
+        .ok_or((0, "error: kithd sent no reply".to_string()))?;
     let head = String::from_utf8_lossy(&reply[..split]).to_ascii_lowercase();
     let body = &reply[split + 4..];
     if head.contains("transfer-encoding") {
-        return fail("kithd sent a chunked reply, which this kith cannot read");
+        return fail("kithd sent a chunked reply, which this kith cannot read").map_err(plain);
     }
-    let ok = head.split(' ').nth(1).is_some_and(|status| status.starts_with('2'));
-    if !ok {
-        return fail(refusal(body));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err((status, format!("error: {}", refusal(body))));
     }
     // (A reply cut short is not the reply: a blob that came through another node, say.)
     let said = head.lines().find_map(|line| line.strip_prefix("content-length:"));
@@ -1684,9 +1728,9 @@ fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, 
         .and_then(|length| length.trim().parse().ok())
         .is_some_and(|length: usize| length != body.len())
     {
-        return fail("kithd's reply was cut short");
+        return fail("kithd's reply was cut short").map_err(plain);
     }
-    Ok(body.to_vec())
+    Ok((status, body.to_vec()))
 }
 
 fn run(cli: Cli) -> Result<ExitCode, String> {

@@ -930,7 +930,9 @@ spec:
   under it; `answer: unspecified` gives `0.0.0.0`/`::` instead of NXDOMAIN. The cluster's own
   names are answered first.
 - `kith get dnsblocklist` says `loaded` or why not; `-o yaml` gives names, skipped lines and
-  last read. A failed fetch or a `sha256` mismatch keeps the last good list.
+  last read. A failed fetch or a `sha256` mismatch keeps the last good list. A list that holds names
+  but does not fit the node's bound, as the lists before it in order fill it, says `error` and is not
+  served; it is served again when room frees. A ConfigMap list is read again when its ConfigMap changes.
 - Fetches are https only, never to the node's own networks, no redirects, 32 MiB at most; the
   list's host sees each node ask. At most 1,000,000 names per node (8 bytes each), memory only.
   A CNAME alias of a listed name is not blocked unless listed too.

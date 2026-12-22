@@ -1144,12 +1144,16 @@ fn the_chase_slot_log_speaks_once_a_minute() {
 #[test]
 fn a_silent_upstream_is_named_with_why() {
     let up = "192.0.2.1:53".parse().unwrap();
-    let slow = crate::server::unanswered(up, None);
+    let slow = crate::server::unanswered(up, Duration::from_secs(2), None);
     assert!(
         slow.contains("192.0.2.1:53") && slow.contains("no answer in 2 s"),
         "{slow}"
     );
-    let refused = crate::server::unanswered(up, Some(std::io::ErrorKind::ConnectionRefused.into()));
+    let refused = crate::server::unanswered(
+        up,
+        Duration::from_secs(2),
+        Some(std::io::ErrorKind::ConnectionRefused.into()),
+    );
     assert!(refused.contains("connection refused"), "{refused}");
 }
 
@@ -1784,4 +1788,224 @@ async fn cache_is_not_asked_about_names_a_list_blocks_or_zones_hold() {
         assert_eq!(udp_ask(u, &query(id, "web.default.kith", A, None)).await.rcode(), 0);
     }
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// The first upstream never answers (a host that is down, not one that refuses): the CNAME's
+/// target must still come from the second one within the chase's time.
+#[tokio::test]
+async fn a_cname_chase_reaches_the_second_upstream_when_the_first_is_silent() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let up = canned_upstream(0, 1, rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let (u, _t, _tx) = start(zones(), vec![silent_addr, up]).await;
+    let r = udp_ask(u, &query(0x56, "out.kith", A, None)).await;
+    assert_eq!(r.rcode(), 0);
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!(
+        address.as_deref(),
+        Some(&[9, 9, 9, 9][..]),
+        "the CNAME alone: {} records",
+        r.an.len()
+    );
+    drop(silent);
+}
+
+/// An upstream that takes its questions and never answers, over UDP and over TCP (a host that is
+/// up but silent, which refuses nothing).
+async fn silent_upstream() -> SocketAddr {
+    let (tcp, udp) = loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            break (tcp, udp);
+        }
+    };
+    let addr = udp.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _udp = udp;
+        let mut held = Vec::new();
+        loop {
+            let (s, _) = tcp.accept().await.unwrap();
+            held.push(s);
+        }
+    });
+    addr
+}
+
+/// A reply to `q` with `flags`, `an` answers and `records`.
+fn reply_with(q: &[u8], flags: u16, an: u16, records: &[u8]) -> Vec<u8> {
+    let mut r = [u16_at(q, 0), flags, 1, an, 0, 0]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect::<Vec<_>>();
+    r.extend(&q[12..]);
+    r.extend(records);
+    r
+}
+
+/// An upstream that cuts its UDP answers short (the TC bit, with `udp`'s answers in them), and
+/// answers over TCP with `tcp` when it is given (and holds the connection, unanswered, when not).
+async fn cut_short_upstream(udp: (u16, Vec<u8>), tcp: Option<(u16, Vec<u8>)>) -> SocketAddr {
+    let (tcp_listener, udp_socket) = loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            break (tcp, udp);
+        }
+    };
+    let addr = udp_socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0; 512];
+        loop {
+            let (n, from) = udp_socket.recv_from(&mut buf).await.unwrap();
+            let r = reply_with(&buf[..n], 0x8380, udp.0, &udp.1);
+            udp_socket.send_to(&r, from).await.unwrap();
+        }
+    });
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (mut s, _) = tcp_listener.accept().await.unwrap();
+            let Some((an, records)) = tcp.clone() else {
+                held.push(s);
+                continue;
+            };
+            let mut len = [0; 2];
+            s.read_exact(&mut len).await.unwrap();
+            let mut q = vec![0; usize::from(u16::from_be_bytes(len))];
+            s.read_exact(&mut q).await.unwrap();
+            let r = reply_with(&q, 0x8180, an, &records);
+            s.write_all(&[&(r.len() as u16).to_be_bytes()[..], &r].concat())
+                .await
+                .unwrap();
+        }
+    });
+    addr
+}
+
+/// The chase of a CNAME cut short by UDP is retried over TCP at the upstream that answered: a silent
+/// upstream in front of it does not take the retry's time, and the address comes back.
+#[tokio::test]
+async fn a_chase_cut_short_is_retried_over_tcp_at_the_upstream_that_answered() {
+    let silent = silent_upstream().await;
+    let up = cut_short_upstream((0, vec![]), Some((1, rr("example.com", A, 300, &[9, 9, 9, 9])))).await;
+    let (u, _t, _tx) = start(zones(), vec![silent, up]).await;
+    let r = udp_ask(u, &query(0x57, "out.kith", A, None)).await;
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!(address.as_deref(), Some(&[9, 9, 9, 9][..]), "{} records", r.an.len());
+}
+
+/// When the TCP retry does not answer in time, the UDP answer (cut short, but with records) stays.
+#[tokio::test]
+async fn a_chase_whose_tcp_retry_does_not_answer_keeps_the_udp_answer() {
+    // A silent upstream in front: the retry must not go to it, and nothing may take the UDP answer.
+    let silent = silent_upstream().await;
+    let up = cut_short_upstream((1, rr("example.com", A, 300, &[9, 9, 9, 9])), None).await;
+    let (u, _t, _tx) = start(zones(), vec![silent, up]).await;
+    let r = udp_ask(u, &query(0x58, "out.kith", A, None)).await;
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!(address.as_deref(), Some(&[9, 9, 9, 9][..]), "{} records", r.an.len());
+}
+
+/// An upstream that answers `records` for `delay` after each question (a slow link, not a dead one).
+async fn delayed_upstream(delay: Duration, records: Vec<u8>) -> SocketAddr {
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = udp.local_addr().unwrap();
+    let udp = std::sync::Arc::new(udp);
+    tokio::spawn(async move {
+        let mut buf = [0; 512];
+        loop {
+            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+            let r = reply_with(&buf[..n], 0x8180, 1, &records);
+            let udp = udp.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                udp.send_to(&r, from).await.unwrap();
+            });
+        }
+    });
+    addr
+}
+
+/// A chase whose first upstream is silent and whose second answers in 600 ms: the second fits in the
+/// chase's one second, and its answer is the address (the silent one does not take the time).
+#[tokio::test]
+async fn a_chase_asks_the_upstreams_together_so_a_slow_second_one_still_answers() {
+    let silent = silent_upstream().await;
+    let slow = delayed_upstream(Duration::from_millis(600), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let (u, _t, _tx) = start(zones(), vec![silent, slow]).await;
+    let r = udp_ask(u, &query(0x59, "out.kith", A, None)).await;
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!(address.as_deref(), Some(&[9, 9, 9, 9][..]), "{} records", r.an.len());
+}
+
+/// A fast refusal from a later upstream is passed over while the earlier one is still inside its time:
+/// the client gets the first upstream's answer, within the chase's second.
+#[tokio::test]
+async fn a_fast_refusal_from_a_later_upstream_does_not_beat_a_good_answer_from_an_earlier_one() {
+    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let refused = canned_upstream(5, 0, vec![]).await;
+    let (u, _t, _tx) = start(zones(), vec![good, refused]).await;
+    let started = std::time::Instant::now();
+    let r = udp_ask(u, &query(0x5b, "out.kith", A, None)).await;
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!((r.rcode(), address.as_deref()), (0, Some(&[9, 9, 9, 9][..])));
+}
+
+/// The same for a fast NXDOMAIN from a later upstream: an empty answer does not beat one still in time.
+#[tokio::test]
+async fn a_fast_nxdomain_from_a_later_upstream_does_not_beat_a_good_answer_from_an_earlier_one() {
+    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let nxdomain = canned_upstream(3, 0, vec![]).await;
+    let (u, _t, _tx) = start(zones(), vec![good, nxdomain]).await;
+    let started = std::time::Instant::now();
+    let r = udp_ask(u, &query(0x5c, "out.kith", A, None)).await;
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!((r.rcode(), address.as_deref()), (0, Some(&[9, 9, 9, 9][..])));
+}
+
+/// A SERVFAIL from the first upstream is passed over at once: the second is asked then, and its answer
+/// is the client's.
+#[tokio::test]
+async fn a_servfail_from_the_first_upstream_is_passed_over_for_the_second_at_once() {
+    let servfail = canned_upstream(2, 0, vec![]).await;
+    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let (u, _t, _tx) = start(zones(), vec![servfail, good]).await;
+    let started = std::time::Instant::now();
+    let r = udp_ask(u, &query(0x5d, "out.kith", A, None)).await;
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!((r.rcode(), address.as_deref()), (0, Some(&[9, 9, 9, 9][..])));
+}
+
+/// When the only upstream refuses, the refusal is the last resort, and the client gets the chase's CNAME
+/// alone (NOERROR), as it does when no upstream answers at all.
+#[tokio::test]
+async fn a_refusal_nothing_else_answers_leaves_the_cname_alone() {
+    let refused = canned_upstream(5, 0, vec![]).await;
+    let (u, _t, _tx) = start(zones(), vec![refused]).await;
+    let r = udp_ask(u, &query(0x5e, "out.kith", A, None)).await;
+    assert_eq!((r.rcode(), r.an.len(), r.an[0].ty), (0, 1, CNAME));
+}
+
+/// The line names the wait that was given to the silent upstream: from when it was asked to the deadline.
+#[test]
+fn a_silent_upstream_is_named_with_the_wait_that_was_used() {
+    let up = "192.0.2.1:53".parse().unwrap();
+    let shared = crate::server::unanswered(up, Duration::from_millis(500), None);
+    assert!(shared.contains("no answer in 500 ms"), "{shared}");
+}
+
+/// With no upstream to ask, a chase answers at once: it does not wait out the one second for nobody.
+#[tokio::test]
+async fn a_chase_with_no_upstream_answers_at_once() {
+    let (u, _t, _tx) = start(zones(), vec![]).await;
+    let started = std::time::Instant::now();
+    let r = udp_ask(u, &query(0x5f, "out.kith", A, None)).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!((r.rcode(), r.an.len(), r.an[0].ty), (0, 1, CNAME));
 }
