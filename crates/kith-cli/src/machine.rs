@@ -318,7 +318,7 @@ pub fn run(command: Machine, backend: &dyn Fn() -> Result<Backend, String>) -> R
                 keys.push(key("Volume", &volume));
             }
             let backend = backend.agreed(|| {
-                let lines = keys.iter().map(|key| format!("DELETE {}\n", crate::shown(key)));
+                let lines = keys.iter().map(|key| format!("DELETE {}\n", crate::escaped(key)));
                 lines.collect()
             })?;
             for key in &keys {

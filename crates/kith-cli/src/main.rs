@@ -1042,7 +1042,7 @@ impl Backend {
             && let Route::Node { server, .. } = &kithd.route
         {
             let status = signing_status(kithd)?;
-            if status["signing"] == "required" || status["unsure"] == true {
+            if status["signing"] == "required" || (status["unsure"] == true && at_a_terminal()) {
                 agree(server, &what())?;
                 return Ok(self.typed());
             }
@@ -1758,6 +1758,12 @@ fn signing_status(kithd: &Kithd) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "clusterId": own, "signing": signing, "unsure": unsure }))
 }
 
+/// Is there a terminal to show something at, and to be answered at?
+fn at_a_terminal() -> bool {
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty");
+    tty.is_ok()
+}
+
 /// Shows `what`, a change made of what the node `server` answered, whole, and has the user say yes at the
 /// terminal before it is signed as the admin's. With no terminal nobody has seen it: refused.
 fn agree(server: &str, what: &str) -> Result<(), String> {
@@ -1776,7 +1782,8 @@ fn agree(server: &str, what: &str) -> Result<(), String> {
     };
     let asked = format!(
         "This is what will be signed as the admin's. It is made of what {server} answered: read it.\n\n{what}\n\
-         Sign it? (yes or no) "
+         Sign it, all {} lines above? (yes or no) ",
+        what.lines().count()
     );
     tty.write_all(asked.as_bytes())
         .or_else(|e| fail(format!("/dev/tty: {e}")))?;
@@ -1786,29 +1793,94 @@ fn agree(server: &str, what: &str) -> Result<(), String> {
     }
 }
 
-/// `method path` with `body` as [`agree`] shows it: each resource whole, as it is sent. A value too long
-/// to read (a module's bytes) is its length and its SHA-256.
-fn change_text(method: &str, path: &str, body: &[u8]) -> String {
+/// The values of this command that are out of the user's own files (a module's bytes), each with its
+/// file's name: the only ones [`change_text`] shortens, for no node had a word in them.
+static OWN_FILES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The most text a person is asked to read before a yes: past it a node could hide what it likes in the
+/// middle of it.
+const READABLE: usize = 64 << 10;
+
+/// `method path` with `body` as [`agree`] shows it: each resource whole, as it is sent, and nothing of
+/// the node's left out. A string over 4 KiB is where it stands only as its length, and whole after the
+/// rest, by its path. More than [`READABLE`] of it all is not shown to be agreed to, but refused.
+fn change_text(method: &str, path: &str, body: &[u8]) -> Result<String, String> {
     use serde_json::Value;
-    fn brief(value: &mut Value) {
+    /// Takes the long strings out of `value`, which is at `at`, into `long`.
+    fn part(value: &mut Value, at: &str, own: &[(String, String)], long: &mut Vec<(String, String)>) {
         match value {
             Value::String(text) if text.len() > 4096 => {
-                *text = format!("({} bytes, SHA-256 {})", text.len(), signing::sha256(text.as_bytes()));
+                let bytes = text.len();
+                match own.iter().find(|(own, _)| own == text) {
+                    Some((_, file)) => {
+                        let print = signing::sha256(text.as_bytes());
+                        *text = format!("({bytes} bytes, of your {file}, SHA-256 {print})");
+                    }
+                    None => {
+                        let whole = std::mem::replace(text, format!("({bytes} bytes: whole below, as {at})"));
+                        long.push((at.to_string(), whole));
+                    }
+                }
             }
-            Value::Array(all) => all.iter_mut().for_each(brief),
-            Value::Object(all) => all.values_mut().for_each(brief),
+            Value::Array(all) => {
+                for (n, value) in all.iter_mut().enumerate() {
+                    part(value, &format!("{at}[{n}]"), own, long);
+                }
+            }
+            Value::Object(all) => {
+                for (name, value) in all {
+                    part(value, &format!("{at}.{name}"), own, long);
+                }
+            }
             _ => {}
         }
     }
-    let mut lines = vec![format!("{method} {path}")];
-    let resources: Vec<Value> = serde_json::from_slice(body).unwrap_or_default();
-    for mut resource in resources {
-        brief(&mut resource);
-        lines.push(serde_json::to_string_pretty(&resource).unwrap_or_default());
+    let own = OWN_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut long = Vec::new();
+    let mut texts = vec![format!("{method} {path}")];
+    // (A body that is not read is not shown, and so not agreed to.)
+    let resources: Vec<Resource> = match body {
+        b"" => Vec::new(),
+        body => serde_json::from_slice(body).or_else(fail)?,
+    };
+    let mut keys = Vec::new();
+    for resource in resources {
+        let key = resource.key();
+        let mut value = serde_json::to_value(&resource).or_else(fail)?;
+        part(&mut value, &key, &own, &mut long);
+        texts.push(serde_json::to_string_pretty(&value).or_else(fail)?);
+        keys.push(key);
+    }
+    for (at, whole) in &long {
+        texts.push(format!("\n{at}, {} bytes:", whole.len()));
+        texts.push(serde_json::to_string(whole).or_else(fail)?);
     }
     // (JSON writes a line break in a value as two characters: each line here is one of its own.)
-    let lines = lines.iter().flat_map(|text| text.lines()).map(shown);
-    lines.map(|line| line + "\n").collect()
+    let lines = texts.iter().flat_map(|text| text.lines()).map(escaped);
+    let text: String = lines.map(|line| line + "\n").collect();
+    if text.len() > READABLE {
+        let key = keys.first().map_or(String::new(), |key| escaped(key));
+        return fail(format!(
+            "what this would sign was read from the node, and is {} KiB: too much to be read before a yes, so it is not \
+             signed. Nothing was sent. Save it (kith get {key} -o yaml > FILE), read and change it there, and \
+             kith apply -f FILE",
+            text.len().div_ceil(1024)
+        ));
+    }
+    Ok(text)
+}
+
+/// `text` for a terminal with nothing left out: a character that would move or hide text (see [`shown`])
+/// is written as its number.
+fn escaped(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c.is_control() || is_format(c) {
+            true => line.extend(c.escape_unicode()),
+            false => line.push(c),
+        }
+    }
+    line
 }
 
 /// What a refusal of a signature, or for want of one, leaves the user to look at.
@@ -1818,14 +1890,16 @@ fn refusal_hint(kithd: &Kithd, signed: bool, why: &str) -> String {
     };
     match signed {
         true => signature_hint(why).into(),
-        // (Refused as unsigned, or for want of a Role where the admin's signature would have done.)
+        // (Refused as unsigned, here or by the leader it was passed to, or for want of a Role where the
+        // admin's signature would have done.)
         false
             if why.contains("is refused under spec.signing: required")
+                || why.contains("an unsigned caller passed on by node")
                 || (OLDER.load(std::sync::atomic::Ordering::SeqCst) && why.contains("no Role bound to it")) =>
         {
             format!(
-                "\n{server} did not ask for the admin's signature: its kithd is older than signing over --server, or \
-                 is behind. To sign this, update it or ask another control node"
+                "\n{server} did not ask for the admin's signature, which this needs. It may only be behind: ask another \
+                 control node. If {server} goes on so, its kithd is older than signing over --server: update it"
             )
         }
         false => String::new(),
@@ -1867,7 +1941,11 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
     if let Route::Node { server, .. } = &kithd.route
         && !kithd.typed
     {
-        agree(server, &change_text(method, path, body))?;
+        // (Nobody is there to be shown it: it goes unsigned, as to an open cluster, and kithd decides.)
+        if unsure && !at_a_terminal() {
+            return Ok(None);
+        }
+        agree(server, &change_text(method, path, body)?)?;
     }
     // (The key is derived once per run: PBKDF2 at 600000 rounds is the slow part, and a follow polls.)
     let key = match KEY.get() {
@@ -2003,7 +2081,12 @@ fn exchange(
         .unwrap_or(0);
     if !(200..300).contains(&status) {
         let why = refusal(body);
-        return Err((status, format!("error: {why}{}", refusal_hint(kithd, is_signed, &why))));
+        // (A restore is asked unsigned first, whatever the node: `raw_status` says what is to be done.)
+        let hint = match !is_signed && is_restore(path) {
+            true => String::new(),
+            false => refusal_hint(kithd, is_signed, &why),
+        };
+        return Err((status, format!("error: {why}{hint}")));
     }
     // (A reply cut short is not the reply: a blob that came through another node, say.)
     let said = head.lines().find_map(|line| line.strip_prefix("content-length:"));
@@ -3085,7 +3168,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             for (role, file) in [("controller", controller), ("admission", admission)] {
                 let Some(file) = file else { continue };
                 let module = std::fs::read(&file).map_err(|e| format!("error: reading {}: {e}", file.display()))?;
-                definition.spec[role] = serde_json::json!({ "wasm": base64(&module) });
+                let module_text = base64(&module);
+                OWN_FILES
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((module_text.clone(), file.display().to_string()));
+                definition.spec[role] = serde_json::json!({ "wasm": module_text });
                 said.push(format!(
                     "{}: {role} is {} ({} bytes)",
                     definition.key(),

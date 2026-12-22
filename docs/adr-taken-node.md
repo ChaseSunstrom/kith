@@ -500,7 +500,8 @@ text above, the safe way was taken, and each is said here:
     (`switch`, `machine rm`) signs what the node answered, and a taken one answers with what
     it wants signed. So the CLI holds each answer to the kind, namespace and name it asked
     for, shows the whole change and signs it after a `yes` at a terminal; without one it
-    sends nothing. A verb is of this sort unless its code says its words are the user's own
+    sends nothing. Nothing the node said is shortened: only a value out of the user's own
+    file is shown as its size and print, and a change of more than 64 KiB is refused. A verb is of this sort unless its code says its words are the user's own
     (`Backend::typed`). `kith docker serve --server` has nobody to show it to: it serves reads.
   - The key of the certificate itself signs nothing yet.
 - **"node:<name>" as a signer** (slice 5): taken only through `own_writes::admit`, with the

@@ -722,7 +722,7 @@ fn remote_tls_signs_a_restore_only_where_the_roles_are_not_enough() {
 #[test]
 fn remote_tls_says_what_a_refused_signature_leaves_to_look_at() {
     let cluster = ca("kith test cluster");
-    let required = says(&cluster, "required");
+    let (required, open) = (says(&cluster, "required"), says(&cluster, "open"));
     let older = r#"{"error":"not for an Identity"}"#.to_string();
     for (tag, status, said, why, hint) in [
         (
@@ -751,14 +751,23 @@ fn remote_tls_says_what_a_refused_signature_leaves_to_look_at() {
             403,
             &older,
             "refused: a bare write that writes a spec is refused under spec.signing: required",
-            "its kithd is older",
+            "ask another control node. If",
+        ),
+        // A node that says `open` as it is behind, and passed the change on to a leader that is not.
+        (
+            "hint-behind",
+            200,
+            &open,
+            "the leader at 127.0.0.1:7 refused (403 Forbidden): refused: an unsigned caller passed on by node n2; this \
+             cluster requires a signed one (spec.signing: required), so update kith on n2",
+            "ask another control node. If",
         ),
         (
             "hint-older-role",
             403,
             &older,
             "laptop may not apply Node n2: no Role bound to it allows that",
-            "its kithd is older",
+            "ask another control node. If",
         ),
     ] {
         let (server, _) = start_refusing(&cluster, status, said.clone(), Some(why));
