@@ -994,6 +994,18 @@ pub fn deleting(release: &Resource) -> bool {
     release.status.as_ref().is_some_and(|status| status[DELETING] == true)
 }
 
+/// Is `release` one the leader may remove now: marked, its hooks finished (`hooksFinished`), and
+/// nothing it made left in the store? Its Delete is then the leader's own write
+/// ([`crate::own_writes`]).
+pub fn finishing(store: &Store, release: &Resource) -> bool {
+    let finished = release
+        .status
+        .as_ref()
+        .is_some_and(|status| status["hooksFinished"] == true);
+    let key = release.key();
+    deleting(release) && finished && !store.list(None).any(|resource| owner(resource) == Some(key.as_str()))
+}
+
 /// The version, the hooks a Release being deleted runs, and what it skips, from the render it has.
 /// A hook is skipped when it is no Job at a known point ([`hook_problem`]), or when the Release's
 /// writer, or the pusher of a package not fetched, may not apply it; what is skipped is named, and
@@ -1111,6 +1123,16 @@ fn plan_deletion(
     if post.waiting.is_some() || !post.apply.is_empty() || !post.delete.is_empty() {
         let message = post.waiting.as_ref().map(|job| format!("waiting for {job}"));
         return (post.apply, post.delete, status("deleting", message));
+    }
+    if !release
+        .status
+        .as_ref()
+        .is_some_and(|status| status["hooksFinished"] == true)
+    {
+        // (Set first, in a step of its own: the store takes the Delete only once it is set.)
+        let mut said = status("deleting", None).unwrap_or_default();
+        said.insert("hooksFinished".into(), true.into());
+        return (Vec::new(), Vec::new(), Some(said));
     }
     (Vec::new(), vec![key], None)
 }

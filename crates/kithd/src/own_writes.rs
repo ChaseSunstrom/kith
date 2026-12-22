@@ -569,6 +569,8 @@ fn takes_away(store: &Store, leads: bool, key: &str) -> Option<Result<(), String
     let of = crate::releases::owner(held);
     let for_claim = held.kind == "Volume" && held.metadata.annotations.contains_key(crate::volumes::MADE_FOR_CLAIM);
     let decided: Result<(), String> = match of {
+        // (The last step of a Release's deletion: its hooks finished and nothing it made is left.)
+        _ if held.kind == "Release" && crate::releases::finishing(store, held) => Ok(()),
         _ if for_claim => match store.get(&key.replacen("Volume", "VolumeClaim", 1)) {
             None => Ok(()),
             Some(_) => Err("its claim is there".into()),
@@ -1961,6 +1963,46 @@ mod tests {
         ] {
             assert!(deleted(owner).is_err(), "{owner}");
         }
+    }
+
+    /// The leader's Delete of a Release that is marked `deleting` is signed and taken once its hooks
+    /// finished (`hooksFinished`) and nothing it made is left. Before that, and while anything of it
+    /// is there, the same Delete is refused.
+    #[test]
+    fn own_writes_signed_deletes_of_a_finished_release_are_the_leaders() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a"]);
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let leader = kith_store::node_id("a");
+        let key = "Release/shop/mine";
+        let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
+        store
+            .apply(kith_api::Resource::from_source(text).unwrap().remove(0).unwrap())
+            .unwrap();
+        let delete = |store: &kith_api::store::Store| {
+            let entry = sign(&nodes[0], &id, &Command::Delete { key: key.into() }).unwrap();
+            crate::access_sign::admit(store, &id, &entry, leader)
+        };
+        let status = |store: &mut kith_api::store::Store, fields: serde_json::Value| {
+            store.set_status(key, Some(fields)).unwrap();
+        };
+        assert!(delete(&store).is_err(), "not marked: refused, as a Release always was");
+        status(&mut store, serde_json::json!({ "deleting": true }));
+        assert!(delete(&store).is_err(), "marked, its hooks not finished: refused");
+        status(
+            &mut store,
+            serde_json::json!({ "deleting": true, "hooksFinished": true }),
+        );
+        let owned = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: c, namespace: shop, annotations: { 'kith.dev/owned-by': 'Release/shop/mine' } }\nspec: { data: {} }\n";
+        store
+            .apply(kith_api::Resource::from_source(owned).unwrap().remove(0).unwrap())
+            .unwrap();
+        assert!(
+            delete(&store).is_err(),
+            "finished, but what it made is still there: refused"
+        );
+        store.delete("ConfigMap/shop/c").unwrap();
+        assert_eq!(delete(&store), Ok(()), "finished and nothing left: the leader's");
     }
 
     /// A try again of a write whose answer was lost (`raft.rs` `write_as` signs at each try) is
