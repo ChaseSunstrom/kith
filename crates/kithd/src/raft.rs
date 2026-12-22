@@ -1264,7 +1264,10 @@ impl Shared {
         command: &Command,
         who: Option<&Caller>,
     ) -> Result<Option<Box<dyn Send + '_>>, Error> {
-        let alone = changes_access(command);
+        // Two nodes may both have seen the same idle Service. Only one can
+        // record its start before the other checks the committed status.
+        let order = crate::ingress::starting_order(command);
+        let alone = order.is_some() || changes_access(command);
         let caller = who.filter(|who| who.identity().is_some());
         if caller.is_none() && !alone {
             return Ok(None);
@@ -1274,10 +1277,10 @@ impl Shared {
                 true => Box::new(self.order.write().await),
                 false => Box::new(self.order.read().await),
             };
-            if caller.is_some() {
+            if caller.is_some() || order.is_some() {
                 let last = self.raft.metrics().borrow().last_log_index;
                 let wait = self.raft.wait(None);
-                wait.applied_index_at_least(last, "access decided again")
+                wait.applied_index_at_least(last, "check the previous write")
                     .await
                     .map_err(unavailable)?;
             }
@@ -1285,6 +1288,15 @@ impl Shared {
         };
         let late = unavailable("an access change before this write is not applied yet; try again");
         let held = tokio::time::timeout(PATIENCE, asked).await.map_err(|_| late)??;
+        if let Some(service) = order {
+            let leader = self.raft.metrics().borrow().current_leader;
+            if let Some(leader) = leader {
+                let state = self.store.lock().expect("a handler panicked holding the store");
+                if crate::ingress::order_busy(&state.store, service, leader, kith_api::store::now()) {
+                    return Err(Error::Conflict(format!("{service}: a certificate was just requested")));
+                }
+            }
+        }
         let refused = caller.and_then(|caller| {
             let state = self.store.lock().expect("a handler panicked holding the store");
             crate::api::refused(&state.store, caller, command)

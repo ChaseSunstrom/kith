@@ -17,8 +17,8 @@
 // with either is read request by request with hyper (its parser, its framing, its
 // limits) and each request is sent on by hyper's client, so a backend only ever sees
 // requests framed by kith. Either way, to a NetworkPolicy the connection comes from this
-// node, to a Service's address, as any other: the Service's proxy decides. Two nodes can order for one host at the same moment
-// (both then get one; the later Secret stays). A connection is cut after a time with no
+// node, to a Service's address, as any other: the Service's proxy decides.
+// A connection is cut after a time with no
 // byte either way, but one that trickles a byte inside that time keeps its place in the
 // room (port 80 has no limit on how slowly a request may come, only on how many). A source
 // (an IPv4 address, an IPv6 /64) holds at most `PER_SOURCE` of a port's places: many
@@ -1466,6 +1466,45 @@ pub async fn keep_lan_only(shared: Arc<Shared>, mut stopping: watch::Receiver<bo
     }
 }
 
+/// Only the start of an order takes a write turn, not progress or other status patches.
+pub(crate) fn starting_order(command: &kith_store::Command) -> Option<&str> {
+    let kith_store::Command::Patch { statuses } = command else {
+        return None;
+    };
+    let [(key, fields)] = statuses.as_slice() else {
+        return None;
+    };
+    (key.starts_with("Service/") && fields.get("tls")?["state"] == "ordering").then_some(key)
+}
+
+/// The local issuer and the leader use the same last order. A cluster certificate
+/// cost no external order. An issuer that left cannot finish its outstanding order.
+fn last_order(store: &Store, tls: &Value, leader: Option<kith_store::NodeId>) -> Option<u64> {
+    if tls["source"] == "cluster" && tls["state"] == "ready" {
+        return None;
+    }
+    if tls["state"] == "ordering" {
+        let by = tls["by"].as_str()?;
+        if leader != Some(kith_store::node_id(by)) {
+            let status = store.get(&format!("Node/{by}"))?.status.as_ref()?;
+            if status["serves"]["ingress"] != true || status["state"] == "unreachable" {
+                return None;
+            }
+        }
+    }
+    tls["at"].as_u64()
+}
+
+/// Check again after the previous start has reached the store. The turn ends
+/// before contacting the authority. A lost issuer can hold no lock on the node.
+pub(crate) fn order_busy(store: &Store, service: &str, leader: kith_store::NodeId, at: u64) -> bool {
+    let asked = store
+        .get(service)
+        .and_then(|service| service.status.as_ref())
+        .and_then(|s| last_order(store, &s["tls"], Some(leader)));
+    asked_lately(None, asked, at, ORDER_LIMIT)
+}
+
 /// Say in the Service's status how its certificate is coming along.
 async fn say(shared: &Shared, service: &str, tls: Value) -> bool {
     let mut fields = serde_json::Map::new();
@@ -1503,41 +1542,16 @@ async fn order(
             .and_then(|service| service.status.clone())
             .map(|status| status["tls"].clone())
             .unwrap_or_default();
-        // (An `ordering` is no ask where the node that wrote it does not order any more: it lost the lead and
-        // serves no ingress, or it is dead (`unreachable`).)
-        let ordering = tls["state"] == "ordering";
-        let by = tls["by"].as_str().unwrap_or_default();
-        let orders = leader == Some(kith_store::node_id(by))
-            || state
-                .store
-                .get(&format!("Node/{by}"))
-                .and_then(|node| node.status.as_ref())
-                .is_some_and(|status| status["serves"]["ingress"] == true && status["state"] != "unreachable");
-        // (This node's own `ordering`, that this process has asked for nothing of (a restart, a lost lead:
-        // `tried` is then empty), holds for the order limit at most: an order runs no longer than that.)
-        let left_by_us = ordering && by == me && !tried.contains_key(host);
+        let asked = last_order(&state.store, &tls, leader);
+        // This process has no order in flight after a restart.
+        let left_by_us = tls["state"] == "ordering" && tls["by"] == me && !tried.contains_key(host);
         let issued_at = state
             .store
             .get(&key_of)
             .filter(|old| !old.metadata.annotations.contains_key(ISSUED))
             .and_then(|_| tls.get("issuedAt").unwrap_or(&tls["at"]).as_u64());
-        // Moving from the cluster issuer can happen immediately. Its last issuance
-        // was a local operation and used no order at the external authority.
-        let asked = if (ordering && !orders) || (tls["source"] == "cluster" && tls["state"] == "ready") {
-            None
-        } else {
-            tls["at"].as_u64()
-        };
-        (
-            revision,
-            issued_at,
-            asked,
-            if left_by_us && orders {
-                between.min(ORDER_LIMIT)
-            } else {
-                between
-            },
-        )
+        let pause = if left_by_us { between.min(ORDER_LIMIT) } else { between };
+        (revision, issued_at, asked, pause)
     };
     // (Whatever the store says or cannot be told: this node asks once in that time at most.)
     if asked_lately(tried.get(host).copied(), asked, now(), between) {
@@ -4803,6 +4817,48 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         shared
     }
 
+    #[tokio::test]
+    async fn competing_orders_share_one_turn() {
+        let host = "shop.example.org";
+        let shared = leader_with_services("competing-orders", &exposed_service("web", host)).await;
+        let service = "Service/shop/web";
+        let at = now();
+        let start = |by: &str| json!({"state": "ordering", "at": at, "by": by});
+        let (a, b) = tokio::join!(say(&shared, service, start("a")), say(&shared, service, start("edge")));
+        assert_ne!(a, b, "only one start should be committed");
+        let leader = shared.raft.metrics().borrow().id;
+        {
+            let state = shared.store.lock().unwrap();
+            assert!(order_busy(&state.store, service, leader, at + ORDER_LIMIT - 1));
+            assert!(!order_busy(&state.store, service, leader, at + ORDER_LIMIT));
+        }
+        let done = json!({"state":"error", "at": at, "by": if a { "a" } else { "edge" }});
+        assert!(
+            say(&shared, service, done).await,
+            "finishing never waits for the order limit"
+        );
+        assert!(
+            !say(&shared, service, start("a")).await,
+            "a late starter sees the previous attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn competing_orders_contact_the_authority_once() {
+        let host = "shop.example.org";
+        let shared = leader_with_services("competing-requests", &exposed_service("web", host)).await;
+        let of = exposed_of(&shared, host);
+        let refuser = refuser(false).await;
+        let account = acme::Account::from_pkcs8(&acme::Account::generate().unwrap()).unwrap();
+        let (mut first, mut second) = (BTreeMap::new(), BTreeMap::new());
+        let (a, b) = tokio::join!(
+            order(&shared, &refuser.base, &account, host, &of, &mut first, BETWEEN_ORDERS),
+            order(&shared, &refuser.base, &account, host, &of, &mut second, BETWEEN_ORDERS)
+        );
+        assert_ne!(a, b);
+        assert_eq!(refuser.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// A Service `name` of namespace shop that exposes `host` by ACME, as a document of a source.
     fn exposed_service(name: &str, host: &str) -> String {
         format!(
@@ -5170,13 +5226,15 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
     #[tokio::test]
     async fn this_nodes_own_leftover_ordering_holds_its_host_for_the_order_limit_only() {
         let host = "leftover.example.org";
-        let shared = leader_with_services("leftover-own", &exposed_service("nas", host)).await;
-        let me = shared.members.me().to_string();
-        let of = exposed_of(&shared, host);
         let refuser = refuser(false).await;
         let account = acme::Account::from_pkcs8(&acme::Account::generate().unwrap()).unwrap();
-        let mut tried = BTreeMap::new();
+        // Independent starts. Replacing a live claim with an older one is itself refused.
         for (age, asked_expected) in [(100_u64, false), (ORDER_LIMIT + 100, true)] {
+            let tag = format!("leftover-own-{age}");
+            let shared = leader_with_services(&tag, &exposed_service("nas", host)).await;
+            let me = shared.members.me().to_string();
+            let of = exposed_of(&shared, host);
+            let mut tried = BTreeMap::new();
             let said = kith_store::Command::Patch {
                 statuses: vec![(
                     "Service/shop/nas".to_string(),
