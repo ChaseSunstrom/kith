@@ -1214,10 +1214,19 @@ fn plan(store: &Store, renders: &Renders, upgrades: &Renders, newer: &Newer, now
                 let following = release.spec["autoUpgrade"] == true && release.spec["package"]["repo"].is_string();
                 let unlooked = following.then(|| supplied(store, release).err()).flatten();
                 let message = unlooked.map(|why| format!("no newer Package is looked for: {why}"));
+                // (Whether its version declares a delete hook: the log's Delete reads it, so that a
+                // Release with one is kept until its hooks ran, on every node alike.)
+                let deleted_by_hooks = output.resources.iter().any(|r| {
+                    is_hook(r)
+                        && r.metadata
+                            .annotations
+                            .get(HOOK)
+                            .is_some_and(|at| at.ends_with("-delete"))
+                });
                 let mut status = json!({
                     "state": "installed", "message": message, "version": output.version,
                     "resources": done.kept, "notes": output.notes, "observedRevision": release.metadata.revision,
-                    "pinned": pinned(store, release).is_some(),
+                    "pinned": pinned(store, release).is_some(), "deleteHooks": deleted_by_hooks,
                 });
                 // (Left out when not known yet or unchanged: the status is written when a field differs.)
                 if let Some(pending) = upgrade_of(store, release, &output, upgrades, newer) {
@@ -1985,6 +1994,8 @@ mod tests {
         apply(&mut store, RELEASE);
         settle(&mut store, &mut renders);
         assert_eq!(maps(&store), 2);
+        // The install says so in the status, where the log's Delete reads it.
+        assert_eq!(status_of(&store)["deleteHooks"], true);
         mark_deleting(&mut store, "Release/shop/mine");
         settle(&mut store, &mut renders);
         // The pre hook runs first, and the Release and what it made are still there.

@@ -905,42 +905,6 @@ pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) 
             access::control_stays(store, &[(node, None)]).map_err(Error::Invalid)
         })?;
     }
-    // A Release is marked and kept: kithd removes it once its delete hooks ran and its resources
-    // are gone ([`crate::releases::plan_deletion`]). Marked again, it is marked still.
-    let there = shared
-        .store
-        .lock()
-        .expect("a handler panicked holding the store")
-        .store
-        .get(&key)
-        .cloned();
-    if let (true, Some(release)) = (key.starts_with("Release/"), there) {
-        if !crate::releases::deleting(&release) {
-            let fields = serde_json::json!({ crate::releases::DELETING: true });
-            let fields = fields.as_object().cloned().unwrap_or_default();
-            let said = shared
-                .submit(Command::Patch {
-                    statuses: vec![(key.clone(), fields)],
-                })
-                .await;
-            let what = vec![key.clone()];
-            shared.audit.record(
-                caller,
-                "delete",
-                what,
-                said.as_ref().map(drop).map_err(|e| e.to_string()),
-            );
-            said.map_err(ApiError::Store)?;
-        }
-        let kept = shared
-            .store
-            .lock()
-            .expect("a handler panicked holding the store")
-            .store
-            .get(&key)
-            .cloned();
-        return kept.ok_or_else(|| ApiError::Store(Error::NotFound(key)));
-    }
     match change(shared, caller, "delete", vec![key.clone()], Command::Delete { key }).await? {
         Done::Deleted(resource) => Ok(*resource),
         _ => Err(odd()),
@@ -1573,6 +1537,10 @@ spec: {size: 1Gi}
         applied(&shared, &Caller::Admin, vec![release]).await.ok().unwrap();
         let key = "Release/shop/mine";
         let kept = |shared: &Arc<Shared>| shared.store.lock().unwrap().store.get(key).cloned();
+        // (Its install says it has delete hooks: the mark, not a removal, is what a Delete makes.)
+        let has_hooks = serde_json::json!({ "deleteHooks": true }).as_object().unwrap().clone();
+        let statuses = vec![(key.to_string(), has_hooks)];
+        shared.submit(Command::Patch { statuses }).await.ok().unwrap();
         let marked = deleted(&shared, &Caller::Admin, key.into()).await.ok().unwrap();
         assert_eq!(
             marked.status.as_ref().map(|status| &status["deleting"]),

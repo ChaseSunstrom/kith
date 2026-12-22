@@ -253,6 +253,31 @@ pub type NodeId = u64;
 
 /// Run `command` against `store`. Deterministic: the same store and command give the
 /// same store and reply on every node.
+/// What a Delete does where the log applies it. A Release whose install says it has delete hooks
+/// (`deleteHooks`) is kept and marked `deleting`, and a Delete of it again changes nothing: it goes
+/// when the leader has set `hooksFinished`. Anything else is removed, as it always was.
+fn delete_or_mark(store: &mut Store, key: &str) -> Result<Resource, Error> {
+    let release = store.get(key).filter(|resource| resource.kind == "Release").cloned();
+    let Some(release) = release else {
+        return store.delete(key);
+    };
+    let flag = |name: &str| release.status.as_ref().is_some_and(|status| status[name] == true);
+    if flag("deleting") {
+        return if flag("hooksFinished") {
+            store.delete(key)
+        } else {
+            Ok(release)
+        };
+    }
+    if !flag("deleteHooks") {
+        return store.delete(key);
+    }
+    let mut status = release.status.clone().unwrap_or_else(|| serde_json::json!({}));
+    status["deleting"] = true.into();
+    store.set_status(key, Some(status))?;
+    store.get(key).cloned().ok_or_else(|| Error::NotFound(key.into()))
+}
+
 pub fn run(store: &mut Store, command: Command) -> Reply {
     match command {
         Command::Apply { resources, at } => {
@@ -261,7 +286,7 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.at(None);
             changes.map(Done::Changes)
         }
-        Command::Delete { key } => store.delete(&key).map(|gone| Done::Deleted(Box::new(gone))),
+        Command::Delete { key } => delete_or_mark(store, &key).map(|gone| Done::Deleted(Box::new(gone))),
         Command::Rollback { key, to, at } => {
             store.at(Some(at));
             let change = store.rollback(&key, to);

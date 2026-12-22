@@ -1821,3 +1821,69 @@ fn import_over_a_key_scrubs_the_log() {
         assert!(!holds(&dir.0, WRAPPED).await);
     });
 }
+
+/// A Release applied, with the status its install gives it, to be deleted or kept.
+fn release_with(store: &mut Store, status: serde_json::Value) {
+    let source = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
+    let release = kith_api::Resource::from_source(source).unwrap().remove(0).unwrap();
+    run(
+        store,
+        Command::Apply {
+            resources: vec![release],
+            at: 0,
+        },
+    )
+    .unwrap();
+    let fields = status.as_object().unwrap().clone();
+    run(
+        store,
+        Command::Patch {
+            statuses: vec![("Release/shop/mine".into(), fields)],
+        },
+    )
+    .unwrap();
+}
+
+/// A Release with no delete hooks goes at once on a Delete, as it always did.
+#[test]
+fn a_delete_of_a_release_without_delete_hooks_removes_it() {
+    let mut store = Store::default();
+    release_with(&mut store, serde_json::json!({ "deleteHooks": false }));
+    run(
+        &mut store,
+        Command::Delete {
+            key: "Release/shop/mine".into(),
+        },
+    )
+    .unwrap();
+    assert!(store.get("Release/shop/mine").is_none());
+}
+
+/// A Release with delete hooks is kept on a Delete and marked `deleting`; a Delete again changes
+/// nothing; it goes once the leader says its hooks finished.
+#[test]
+fn a_delete_of_a_release_with_delete_hooks_marks_it_until_they_finish() {
+    let mut store = Store::default();
+    release_with(&mut store, serde_json::json!({ "deleteHooks": true }));
+    let key = "Release/shop/mine";
+    let Done::Deleted(marked) = run(&mut store, Command::Delete { key: key.into() }).unwrap() else {
+        panic!("a Delete answers as one");
+    };
+    assert_eq!(marked.status.as_ref().unwrap()["deleting"], true);
+    assert_eq!(store.get(key).unwrap().status.as_ref().unwrap()["deleting"], true);
+    run(&mut store, Command::Delete { key: key.into() }).unwrap();
+    assert!(store.get(key).is_some(), "a Delete again changes nothing");
+    let fields = serde_json::json!({ "hooksFinished": true })
+        .as_object()
+        .unwrap()
+        .clone();
+    run(
+        &mut store,
+        Command::Patch {
+            statuses: vec![(key.into(), fields)],
+        },
+    )
+    .unwrap();
+    run(&mut store, Command::Delete { key: key.into() }).unwrap();
+    assert!(store.get(key).is_none(), "the Delete goes once the hooks finished");
+}
