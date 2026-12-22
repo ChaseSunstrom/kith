@@ -2189,6 +2189,81 @@ mod tests {
         assert!(String::from_utf8_lossy(&refused.body).contains("docker exec -i"));
     }
 
+    /// A container that writes nothing: its client, attached, goes away for good. The attach must end
+    /// then, while the container still runs (a write would show it, and none comes).
+    #[test]
+    fn a_quiet_attach_ends_when_its_client_has_fully_hung_up() {
+        use std::io::BufRead as _;
+        let rig = live(None);
+        assert_eq!(
+            call(
+                &rig.c,
+                "POST",
+                "/containers/create?name=quiet",
+                r#"{"Image":"alpine","AttachStdout":true,"HostConfig":{"RestartPolicy":{"Name":"no"}}}"#
+            )
+            .0,
+            201
+        );
+        let (c, mem) = (&rig.c, rig.mem.clone());
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        let ended = std::thread::scope(|scope| {
+            let attach = scope.spawn(move || {
+                let mut reader = BufReader::new(Clocked {
+                    stream: server,
+                    until: Instant::now() + Duration::from_secs(60),
+                });
+                let _ = c.stream(
+                    "POST",
+                    "/containers/quiet/attach",
+                    "stream=1&stdout=1",
+                    b"",
+                    &mut reader,
+                );
+                let _ = ended_tx.send(());
+            });
+            // The upgrade's head comes first, before the container starts: the attach is the one under test.
+            // It is read whole: a client that closes with unread bytes resets the connection, and that
+            // is an error the attach sees, not the quiet close this test is about.
+            let mut client = BufReader::new(client);
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut first = String::new();
+            client.read_line(&mut first).unwrap();
+            assert!(
+                first.starts_with("HTTP/1.1 101"),
+                "the attach was refused, not upgraded: {first}"
+            );
+            let mut line = String::new();
+            while client.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            assert_eq!(call(c, "POST", "/containers/quiet/start", "").0, 204);
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(
+                ended_rx.try_recv().is_err(),
+                "the attach ended while its client was still there"
+            );
+            drop(client);
+            let ended = ended_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+            if !ended {
+                // (Let the attach go, so that the test ends and says what it saw.)
+                let mut job = mem.get("Job/docker/quiet").unwrap().unwrap();
+                job["status"] = json!({"state": "succeeded"});
+                mem.apply(job).unwrap();
+            }
+            attach.join().unwrap();
+            ended
+        });
+        assert!(
+            ended,
+            "the attach still waited on a container that writes nothing, its client gone"
+        );
+    }
+
     #[test]
     fn a_wait_for_the_next_exit_answers_its_head_at_once_and_the_code_after_the_start() {
         let rig = live(None);

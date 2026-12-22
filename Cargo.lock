@@ -1359,6 +1359,7 @@ dependencies = [
 name = "kith-docker"
 version = "1.0.0"
 dependencies = [
+ "nix 0.29.0",
  "ring",
  "serde_json",
 ]
