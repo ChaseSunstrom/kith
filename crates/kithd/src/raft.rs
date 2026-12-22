@@ -845,6 +845,16 @@ const PATIENCE: Duration = Duration::from_secs(10);
 tokio::task_local! {
     /// Set while a node's own write is made (`Shared::submit_node`).
     static OWN: ();
+    /// Set while a write is for this node's log only (`Shared::submit_node_here`): not passed on.
+    static HERE: ();
+}
+
+/// What a write planned as the leader says when this node no longer leads (`submit_node_here`).
+const NO_LONGER_LEADS: &str = "this node no longer leads";
+
+/// Run `work` (a `submit_node_here`) as a write that is put in this node's log or not at all.
+async fn here<F: std::future::Future>(work: F) -> F::Output {
+    HERE.scope((), work).await
 }
 
 /// Run `work` (a `submit`, `write` or `write_at`) as this node's own write: signed by its key
@@ -921,6 +931,17 @@ impl Shared {
             Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => Ok(false),
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("no majority in time".into()),
+        }
+    }
+
+    /// [`Shared::submit_node`] for what this node planned as the leader: put in the log here and
+    /// nowhere else. `Ok(false)`: this node leads no more, and nothing was written (a new leader
+    /// must not take a plan made from this node's view of the store).
+    pub async fn submit_node_here(&self, command: Command) -> Result<bool, Error> {
+        match as_node(here(self.submit_as_logged(command, None))).await.0 {
+            Ok(_) => Ok(true),
+            Err(Error::Io(why)) if why == NO_LONGER_LEADS => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
@@ -1067,7 +1088,13 @@ impl Shared {
                     *logged = true;
                     return written.data.map(|done| (done, written.log_id.index));
                 }
-                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => to.leader_id.zip(to.leader_node),
+                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => {
+                    // (Planned from this node's view as the leader: not sent on, nor waited for.)
+                    if HERE.try_with(|_| ()).is_ok() {
+                        return Err(Error::Io(NO_LONGER_LEADS.into()));
+                    }
+                    to.leader_id.zip(to.leader_node)
+                }
                 Ok(Err(e)) => return Err(unavailable(e)),
                 Err(_) => return Err(no_majority(refused)),
             };
@@ -2851,6 +2878,29 @@ mod tests {
         .await;
         assert_eq!(other.write_here(apply(map("not-kept"))).await, Ok(false));
         assert!(!holds(&other, "ConfigMap/default/not-kept"));
+    }
+
+    #[tokio::test]
+    async fn submit_node_here_is_put_by_the_leader_and_left_at_once_by_one_that_leads_no_more() {
+        let (leader, ca) = leading("node-here", &[]).await;
+        let apply = |resource| Command::Apply {
+            resources: vec![resource],
+            at: kith_api::store::now(),
+        };
+        assert_eq!(leader.submit_node_here(apply(map("kept-here"))).await.ok(), Some(true));
+        assert!(holds(&leader, "ConfigMap/default/kept-here"));
+        // A node whose raft was never started leads nothing: its planned write is left, not sent on
+        // (a new leader would overwrite what it planned from its own view), and not waited for.
+        let other = crate::cluster::pinned_peer::shared_with(
+            "node-here-other",
+            crate::cluster::pinned_peer::node(&ca, "node-here-other"),
+            &[],
+        )
+        .await;
+        let started = std::time::Instant::now();
+        assert_eq!(other.submit_node_here(apply(map("not-kept-here"))).await.ok(), Some(false));
+        assert!(started.elapsed() < Duration::from_secs(5), "left after {:?}", started.elapsed());
+        assert!(!holds(&other, "ConfigMap/default/not-kept-here"));
     }
 
     fn map(name: &str) -> kith_api::Resource {

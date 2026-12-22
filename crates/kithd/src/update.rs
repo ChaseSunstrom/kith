@@ -711,9 +711,10 @@ async fn write_cordon(
         node.spec = spec;
         let at = kith_api::store::now();
         let sent = shared
-            .submit_node(Command::Apply {
+            .submit_node_here(Command::Apply {
                 resources: vec![node],
                 at,
+        // (Decided from the leader's view: not written, nor sent on, once this node leads no more.)
             })
             .await;
         match sent {
@@ -845,11 +846,14 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
             }
         }
         for command in commands {
-            if let Err(e) = shared.submit(command).await {
-                eprintln!("kithd: writing down an update plan's step: {e}");
+            match shared.write_here(command).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => eprintln!("kithd: writing down an update plan's step: {e}"),
             }
         }
         for (name, cordoned, plan) in cordons {
+        // (Decided from this node's view as the leader: put here, or left to the leader that is.)
             write_cordon(
                 &shared,
                 &name,

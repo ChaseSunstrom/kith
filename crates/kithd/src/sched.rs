@@ -774,14 +774,9 @@ pub async fn run(shared: Arc<Shared>, grace: Duration, mut stopping: watch::Rece
             resources: vec![volume],
             at: kith_api::store::now(),
         });
-        for command in gone.chain(made) {
-            let said = match command {
-                Command::Apply { .. } | Command::Delete { .. } => shared.submit_node(command).await,
-                _ => shared.submit(command).await,
-            };
-            if let Err(e) = said {
-                eprintln!("kithd: a Volume for a claim: {e}");
-            }
+        let writes: Vec<Command> = gone.chain(made).collect();
+        if !put_here(&shared, writes, "a Volume for a claim", false).await {
+            continue;
         }
         let mut commands = Vec::new();
         for (node, key) in left {
@@ -797,18 +792,62 @@ pub async fn run(shared: Arc<Shared>, grace: Duration, mut stopping: watch::Rece
         if !fields.is_empty() {
             commands.push(Command::Patch { statuses: fields });
         }
-        for command in commands {
-            if let Err(e) = shared.submit(command).await {
-                eprintln!("kithd: scheduling: {e}");
-                break;
+        if !put_here(&shared, commands, "scheduling", true).await {
+            continue;
+        }
+    }
+}
+
+/// Puts a round's writes in the log, in order, as the leader that planned them: never passed on
+/// to a new leader, which would overwrite what it did from its own view. `false` once this node
+/// leads no more: nothing after that is written, and the next round plans again from its view. A
+/// write that fails is said (`what`), and ends the writes when `stop`.
+pub(crate) async fn put_here(shared: &Shared, writes: Vec<Command>, what: &str, stop: bool) -> bool {
+    for command in writes {
+        let leads = match command {
+            Command::Apply { .. } | Command::Delete { .. } => {
+                shared.submit_node_here(command).await.map_err(|e| e.to_string())
+            }
+            _ => shared.write_here(command).await,
+        };
+        match leads {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                eprintln!("kithd: {what}: {e}");
+                if stop {
+                    break;
+                }
             }
         }
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_round_planned_by_a_node_that_leads_no_more_writes_nothing() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = crate::cluster::pinned_peer::shared_with(
+            "sched-lost",
+            crate::cluster::pinned_peer::node(&ca, "sched-lost"),
+            &[],
+        )
+        .await;
+        let text = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {name: planned}\nspec: {data: {a: b}}\n";
+        let planned = Resource::from_source(text).unwrap().remove(0).unwrap();
+        let apply = Command::Apply {
+            resources: vec![planned],
+            at: kith_api::store::now(),
+        };
+        let started = Instant::now();
+        assert!(!put_here(&shared, vec![apply], "test", true).await, "the round went on");
+        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+        assert!(shared.store.lock().unwrap().store.get("ConfigMap/default/planned").is_none());
+    }
 
     // Most scheduling tests only inspect placement.
     fn plan(store: &Store, seen: Seen, grace: Duration) -> Writes {

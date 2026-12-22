@@ -205,15 +205,9 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         let last = (!step.last.is_empty()).then_some(Command::Patch { statuses: step.last });
         // (The Jobs are this node's own writes, signed by its key: `own_writes`.)
         // ponytail: a Job Apply signs per entry; the nonce book holds 4096 per node in 5 minutes.
-        for command in deletes.chain(makes).chain(last) {
-            let said = match command {
-                Command::Apply { .. } | Command::Delete { .. } => shared.submit_node(command).await,
-                _ => shared.submit(command).await,
-            };
-            if let Err(e) = said {
-                eprintln!("kithd: a CronJob's Jobs: {e}");
-            }
-        }
+        // (Planned from this node's view as the leader: put here, or left to the leader that is.)
+        let writes: Vec<Command> = deletes.chain(makes).chain(last).collect();
+        crate::sched::put_here(&shared, writes, "a CronJob's Jobs", false).await;
     }
 }
 
