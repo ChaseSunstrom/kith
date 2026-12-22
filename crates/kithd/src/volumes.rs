@@ -750,8 +750,7 @@ pub fn dir(store: &Store, namespace: &str, name: &str) -> Option<Dir> {
 
 /// How many bytes the Volume `name` of `namespace` says it holds, if it says.
 pub fn size(store: &Store, namespace: &str, name: &str) -> Option<u64> {
-    let vol = volume(store, namespace, name)?;
-    vol.size.map(|size| size as u64)
+    size_of(store, namespace, name).ok().flatten()
 }
 
 /// As `size`, but a Volume that is not in the store, or whose spec does not parse, is an error
@@ -962,6 +961,22 @@ spec: { node: a, path: tiny, size: 1Gi }
         store.delete("Volume/team/fast").unwrap();
         assert_eq!(size(&store, "team", "fast"), None);
         assert!(super::dir(&store, "team", "fast").is_none());
+    }
+
+    #[test]
+    fn size_answers_what_size_of_does_without_its_error_for_every_kind_of_volume() {
+        // (A spec the store will not hold, such as a size that is not a quantity, is refused at apply:
+        // there is no stored Volume that is unparseable to test here.)
+        let store = store(
+            "apiVersion: kith.dev/v1\nkind: Volume\nmetadata: {name: plain}\nspec: {node: a, path: p}\n\
+             ---\napiVersion: kith.dev/v1\nkind: Volume\nmetadata: {name: refused}\nspec: {node: a, path: r, size: 1Gi, shared: true, replicas: 2}\n",
+        );
+        let answers = |name: &str| (size(&store, "default", name), size_of(&store, "default", name));
+        assert_eq!(answers("tiny"), (Some(1 << 30), Ok(Some(1 << 30))));
+        assert_eq!(answers("plain"), (None, Ok(None)));
+        assert_eq!(answers("refused"), (Some(1 << 30), Ok(Some(1 << 30))));
+        assert_eq!(answers("gone").0, None);
+        assert!(answers("gone").1.is_err());
     }
 
     fn res(kind: &str, namespace: &str, name: &str, spec: &str) -> String {
