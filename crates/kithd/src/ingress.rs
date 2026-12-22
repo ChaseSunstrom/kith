@@ -188,7 +188,8 @@ pub fn exposed(store: &Store, prefix: Ipv6Addr) -> (BTreeMap<String, Exposed>, B
 pub(crate) fn lan_domains(store: &Store) -> Vec<String> {
     let said = store.list(Some("Cluster")).filter_map(|cluster| {
         let domains = serde_json::from_value::<Vec<String>>(cluster.spec["lanDomains"].clone()).ok()?;
-        (!domains.is_empty()).then(|| (cluster.key(), domains))
+        // (A public domain an older binary logged is not read: `kinds::lan_domains` leaves it out.)
+        (!domains.is_empty()).then(|| (cluster.key(), kith_api::kinds::lan_domains(&domains)))
     });
     said.min().map(|(_, domains)| domains).unwrap_or_default()
 }
@@ -3719,5 +3720,20 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         let (hosts, refused) = exposed(&store.borrow(), prefix);
         assert_eq!(hosts.keys().collect::<Vec<_>>(), ["shop.example.net"]);
         assert!(refused["Service/a/ok"].contains("LAN domains"), "{refused:?}");
+    }
+
+    /// A stored Cluster that names a public domain (an older binary took it) is read without it:
+    /// the ingress names only the domains the CA may sign for, and none of a public one.
+    #[test]
+    fn a_stored_public_lan_domain_is_left_out_of_the_ingress_domains() {
+        let mut store = kith_api::store::Store::default();
+        let cluster = kith_api::Resource::from_source(
+            "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: { name: home }\nspec: { lanDomains: [com, corp.example] }\n",
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        store.apply_all(vec![cluster]).unwrap();
+        assert_eq!(lan_domains(&store), ["corp.example"]);
     }
 }

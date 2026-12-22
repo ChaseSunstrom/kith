@@ -352,14 +352,51 @@ pub(crate) fn permit_key(shared: &Shared, caller: &Caller, verb: Verb, key: &str
     allowed(shared, caller, |_| vec![right_of(verb, key)])
 }
 
+/// Whether a KindDefinition stored under the name of the pseudo-right `Unconfined` (an older binary
+/// logged it, and replay keeps it). A role's grant on that name is then not the right.
+pub(crate) fn stored_unconfined(store: &Store) -> bool {
+    store.list(Some("KindDefinition")).any(|definition| {
+        definition.spec["kind"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case(kith_api::kinds::UNCONFINED))
+    })
+}
+
+/// The keys of the stored KindDefinitions named as a pseudo-right ([`kith_api::kinds::RESERVED_RIGHTS`]):
+/// kithd says each at start, with what to do, since nothing refuses them any more.
+pub(crate) fn reserved_definitions(store: &Store) -> Vec<String> {
+    store
+        .list(Some("KindDefinition"))
+        .filter(|definition| {
+            definition.spec["kind"].as_str().is_some_and(|kind| {
+                kith_api::kinds::RESERVED_RIGHTS
+                    .iter()
+                    .any(|right| right.eq_ignore_ascii_case(kind))
+            })
+        })
+        .map(|definition| definition.key())
+        .collect()
+}
+
+/// The first of `rights` that is not held: one `may` does not give, or the pseudo-right while a
+/// KindDefinition of its name is stored (`stored`), which no grant gives.
+fn first_unheld(rights: Vec<Right>, stored: bool, may: impl Fn(&Right) -> bool) -> Option<Right> {
+    rights
+        .into_iter()
+        .find(|right| (stored && right.1 == kith_api::kinds::UNCONFINED) || !may(right))
+}
+
 /// A refusal, with the reason, unless `caller` has each of `rights`. The refusal goes in
 /// the audit log.
 fn allowed(shared: &Shared, caller: &Caller, rights: impl FnOnce(&Store) -> Vec<Right>) -> Result<(), ApiError> {
-    let refused = {
+    let (refused, stored) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let grants = Grants::of(caller, &state.store);
-        let mut rights = rights(&state.store).into_iter();
-        rights.find(|(verb, kind, namespace, name)| !grants.may(verb, kind, namespace.as_deref(), name.as_deref()))
+        let stored = stored_unconfined(&state.store);
+        let refused = first_unheld(rights(&state.store), stored, |(verb, kind, namespace, name)| {
+            grants.may(verb, kind, namespace.as_deref(), name.as_deref())
+        });
+        (refused, stored)
     };
     let Some((verb, kind, namespace, name)) = refused else {
         return Ok(());
@@ -367,7 +404,13 @@ fn allowed(shared: &Shared, caller: &Caller, rights: impl FnOnce(&Store) -> Vec<
     let verb = word(&verb);
     let place = namespace.map_or(String::new(), |namespace| format!(" in namespace {namespace}"));
     let called = name.map_or(String::new(), |name| format!(" {name}"));
-    let why = format!("{caller} may not {verb} {kind}{called}{place}: no Role bound to it allows that");
+    let why = match stored && kind == kith_api::kinds::UNCONFINED {
+        true => format!(
+            "{caller} may not {verb} a container without its seccomp filter: a KindDefinition named `Unconfined` \
+             is stored, and no role grants that right until it is renamed or deleted"
+        ),
+        false => format!("{caller} may not {verb} {kind}{called}{place}: no Role bound to it allows that"),
+    };
     shared
         .audit
         .record(caller, &verb, vec![format!("{kind}{called}{place}")], Err(why.clone()));
@@ -2564,4 +2607,57 @@ async fn pull(
     package
         .map(|package| Json(package.files))
         .map_err(|e| ApiError::Store(Error::Invalid(e)))
+}
+
+#[cfg(test)]
+mod stored_pseudo_right_tests {
+    use super::*;
+
+    fn right(kind: &str) -> Right {
+        (Verb::Apply, kind.to_string(), None, None)
+    }
+
+    /// A stored KindDefinition named `Unconfined` holds back that right whatever the grants say:
+    /// a role on that name is not the right, and the other rights are as the grants give them.
+    #[test]
+    fn a_stored_unconfined_kind_gives_no_one_the_unconfined_right() {
+        let everything = |_: &Right| true;
+        let unconfined = right(kith_api::kinds::UNCONFINED);
+        assert_eq!(first_unheld(vec![unconfined.clone()], false, everything), None);
+        assert_eq!(
+            first_unheld(vec![unconfined.clone()], true, everything),
+            Some(unconfined.clone())
+        );
+        assert_eq!(first_unheld(vec![right("Workload")], true, everything), None);
+        let nothing_but_workloads = |r: &Right| r.1 == "Workload";
+        assert_eq!(
+            first_unheld(vec![right("Workload")], false, nothing_but_workloads),
+            None
+        );
+        assert_eq!(
+            first_unheld(vec![right("Job")], false, nothing_but_workloads),
+            Some(right("Job"))
+        );
+    }
+
+    /// A KindDefinition stored under a pseudo-right's name is found by `stored_unconfined` and named by
+    /// `reserved_definitions`, so an admin is told at start; an ordinary kind is neither.
+    #[test]
+    fn a_stored_pseudo_right_kind_is_found_and_named() {
+        let definition = |kind: &str| {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: {{ name: {} }}\nspec: {{ group: games.example.com, version: v1, kind: {kind}, schema: {{ type: object }} }}\n",
+                kind.to_lowercase()
+            );
+            kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap()
+        };
+        let mut store = kith_api::store::Store::default();
+        store.apply_all(vec![definition("GameServer")]).unwrap();
+        assert!(!stored_unconfined(&store));
+        assert!(reserved_definitions(&store).is_empty());
+        // Replay takes it: the check that refuses it is the submission's.
+        store.apply_all(vec![definition("Unconfined")]).unwrap();
+        assert!(stored_unconfined(&store));
+        assert_eq!(reserved_definitions(&store), ["KindDefinition/unconfined"]);
+    }
 }
