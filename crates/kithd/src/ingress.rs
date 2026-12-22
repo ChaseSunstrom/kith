@@ -210,7 +210,7 @@ fn exposed_in(store: &Store, prefix: Ipv6Addr, view: bool) -> (BTreeMap<String, 
         let spec = serde_json::from_value::<NamespaceSpec>(namespace.spec.clone()).ok()?;
         (!spec.hosts.is_empty()).then_some((namespace.metadata.name.as_str(), spec))
     });
-    let kept: BTreeMap<&str, NamespaceSpec> = kept.collect();
+    let kept = crate::resource_index(kept);
     let mut services: Vec<&Resource> = store.list(Some("Service")).collect();
     // (Stable: of the same age, by key.)
     services.sort_by_key(|service| born(service));

@@ -46,10 +46,8 @@
     truncate -s 4096 "$work/lock"
     printf 'kith-inplace pending v1\n' >"$work/marker"
     truncate -s 4096 "$work/marker"
-    # A file of known bytes in the state, big enough to span where the cut falls (the pass is cut at its
-    # first progress line, a second in; a chunk is 256 KiB): after the pass the host decrypts it from the disk and
-    # compares, so a chunk lost or doubled at the resume shows. Where its blocks are is read while the
-    # state is still plain (the ext4 is not readable after).
+    # The host will compare every sector of this file after the interrupted pass.
+    # Read its extents now, while the file system is still plain.
     head -c 67108864 /dev/urandom >"$work/blob"
     debugfs -w -R "write $work/blob blob" "$work/disk.raw?offset=$((state_at * 512))" >/dev/null 2>&1 || fail "debugfs could not write the blob into the plain state"
     debugfs -R 'ex blob' "$work/disk.raw?offset=$((state_at * 512))" 2>/dev/null | awk 'NF >= 11 && $6 == "-" && $9 == "-" { print $5, $8, $11 }' >"$work/extents"
@@ -58,10 +56,33 @@
     dd if="$work/lock" of="$work/disk.raw" bs=512 seek=$((config_at + 1032)) conv=notrunc status=none
     dd if="$work/marker" of="$work/disk.raw" bs=512 seek=$((config_at + 128)) conv=notrunc status=none
 
-    # The power goes a little way into the pass.
+    # Cut while the pass is inside the file. On a fast disk the first
+    # progress report (a second in) can come after all 64 MiB have changed.
     boot
     heard 'kithd: init: encrypting the state in place: [0-9]* chunks of 256 KiB'
-    heard 'kithd: init: encrypting the state in place: [0-9]*% of [0-9]* MB'
+    python3 -I - "$work" "$state_at" "$vm" <<'PYTHON' || fail "did not see the pass enter the test file"
+import os
+import pathlib
+import sys
+import time
+
+work = pathlib.Path(sys.argv[1])
+with open(work / "extents") as extents:
+    spans = sorted((tuple(map(int, row.split())) for row in extents), key=lambda span: span[1])
+# A quarter of the way through the file in physical block order, even when fragmented.
+offset = sum(length for _, _, length in spans) // 4
+for logical, physical, length in spans:
+    if offset < length:
+        break
+    offset -= length
+with open(work / "blob", "rb") as blob, open(work / "disk.raw", "rb", buffering=0) as disk:
+    blob.seek((logical + offset) * 4096)
+    plain = blob.read(4096)
+    at = int(sys.argv[2]) * 512 + (physical + offset) * 4096
+    while os.pread(disk.fileno(), 4096, at) == plain:
+        os.kill(int(sys.argv[3]), 0)  # the guest has its own timeout
+        time.sleep(0.005)
+PYTHON
     echo quit | socat - "unix-connect:$work/keys" >/dev/null 2>&1 || :
     wait "$vm" || :
     ! said 'the state is encrypted in place' || fail "the pass ended before it was cut: the disk is too short for the test"
@@ -74,6 +95,7 @@
     heard 'kithd: init: encrypting the state in place, resumed at chunk '
     up
     cp "$work/log" "$work/log.resumed"
+    said 'kithd: init: encrypting the state in place: [0-9]*% of [0-9]* MB' || fail "no progress report on resume"
     said 'kithd: init: the state is encrypted in place' || fail "the pass did not end at the resumed start"
     said "kithd: init: the key of this node's encrypted state is still on its disk" || fail "the node was not opened as an encrypted one"
     ! said 'the state is not opened' || fail "init refused the resumed pass"
