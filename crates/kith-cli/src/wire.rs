@@ -204,6 +204,10 @@ impl Link {
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            // Waiting for kithd's reply sends what a write left in TLS: kithd answers only once it
+            // has all of the request. A send that fails is left to the reads, which still take
+            // whatever kithd sent before it refused.
+            let _ = self.send();
             match self.tls.conn.reader().read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 done => return done,
@@ -468,5 +472,109 @@ mod tests {
             start.elapsed() < Duration::from_secs(2),
             "the tries end with the patience"
         );
+    }
+
+    /// A write takes what the socket has: when it is full, the rest of its piece waits in TLS. Only
+    /// the next write sends that, so a request whose last piece is left there waits for a reply
+    /// that kithd cannot send without it. A read (the wait for the reply) must send it first.
+    #[test]
+    fn a_read_sends_what_a_write_left_in_tls() {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+        use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+        use std::net::{TcpListener, TcpStream};
+
+        // A cluster CA and a node certificate for `kith`, as the remote tests make them.
+        let ca_params = || {
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::DigitalSignature];
+            params
+        };
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca = ca_params().self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params(), &ca_key);
+        let node_key = rcgen::KeyPair::generate().unwrap();
+        let node = rcgen::CertificateParams::new(vec!["kith".to_string()])
+            .unwrap()
+            .signed_by(&node_key, &issuer)
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server = Arc::new(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![node.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(node_key.serialize_der())),
+                )
+                .unwrap(),
+        );
+        let client = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        // kithd: it takes the handshake, then reads nothing until the test says so.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (drain, go) = std::sync::mpsc::channel::<()>();
+        let kithd = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = ServerConnection::new(server).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).unwrap();
+            }
+            let mut tls = StreamOwned::new(conn, tcp);
+            go.recv().unwrap();
+            let (mut total, mut buf) = (0, vec![0u8; 64 << 10]);
+            while let Ok(n) = tls.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        let mut conn = ClientConnection::new(client, ServerName::try_from("kith").unwrap()).unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp).unwrap();
+        }
+        tcp.set_nonblocking(true).unwrap();
+        let mut link = Link {
+            tls: StreamOwned::new(conn, tcp),
+            patience: None,
+            quiet_since: Instant::now(),
+        };
+
+        // Writes until one leaves part of its piece in TLS: nothing reads, so the socket fills.
+        let piece = vec![7u8; PIECE];
+        let mut written = 0;
+        for _ in 0..4096 {
+            written += link.write(&piece).unwrap();
+            if link.tls.conn.wants_write() {
+                break;
+            }
+        }
+        assert!(link.tls.conn.wants_write(), "the socket never filled, so nothing was left to send");
+
+        // kithd reads again; the wait for its reply must send what is left.
+        drain.send(()).unwrap();
+        let started = Instant::now();
+        let mut reply = [0u8; 1];
+        while link.tls.conn.wants_write() && started.elapsed() < Duration::from_secs(5) {
+            let _ = link.read(&mut reply);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!link.tls.conn.wants_write(), "a read left part of the request in TLS, unsent");
+        drop(link);
+        assert_eq!(kithd.join().unwrap(), written, "kithd got every byte kith wrote");
     }
 }
