@@ -673,7 +673,8 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
     // (`hostUsers`: whether a container keeps the node's users, which the node says of its own unit.)
     // (`gen`: which generation of a replica it is, the second where a rolling update started it beside the old.)
     // (`pull`: how far the pull of its image is, which the node says while it goes on.)
-    const UNIT: [&str; 12] = [
+    // (`restarted`: when a `kubectl delete` restarted the replica, in seconds: the controller's.)
+    const UNIT: [&str; 13] = [
         "pull",
         "gen",
         "name",
@@ -686,11 +687,15 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
         "message",
         "address",
         "hostUsers",
+        "restarted",
     ];
     for unit in &units {
         match unit.as_object() {
             Some(unit) => {
                 only(key, unit, &UNIT)?;
+                if unit.get("restarted").is_some_and(|at| at.as_u64().is_none()) {
+                    return Err(refused(key, "`restarted` is a time in seconds"));
+                }
                 if let Some(pull) = unit.get("pull") {
                     // Four counts, each a small number: it is shown as it is.
                     let counts = pull.as_object().filter(|p| p.len() == 4);
@@ -1589,6 +1594,31 @@ spec: { volume: there, every: 1d }
         ] {
             assert!(try_pull(bad.clone()).is_err(), "{bad}");
         }
+    }
+
+    /// A unit carries every optional field the controller writes of a replica (`restarted` of a
+    /// hand restart among them): the node's report is not refused for any of them, but for a
+    /// `restarted` that is not a time.
+    #[test]
+    fn a_report_may_carry_every_field_the_controller_writes_of_a_unit() {
+        let store = store();
+        let said = |restarted: Value| {
+            let unit = unit(
+                0,
+                json!({
+                    "exitCode": 1,
+                    "restarted": restarted,
+                    "message": "m",
+                    "gen": 1,
+                    "hostUsers": true,
+                    "pull": { "layers": 1, "layersTotal": 2, "bytes": 5, "bytesTotal": 10 },
+                }),
+            );
+            report_of("w", "Workload/default/web", json!({ "containers": [unit] }))
+        };
+        let taken = reported(try_as(&store, "w", said(json!(1_700_000_000))).unwrap()).unwrap();
+        assert_eq!(taken["containers"][0]["restarted"], json!(1_700_000_000));
+        assert!(try_as(&store, "w", said(json!("yesterday"))).is_err());
     }
 
     #[test]
