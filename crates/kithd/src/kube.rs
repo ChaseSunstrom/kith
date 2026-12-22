@@ -1548,7 +1548,8 @@ fn merge_key(list: &str, item: &Value) -> Option<&'static str> {
 
 /// `patch` laid over `live`: a JSON merge patch, or with `strategic` Kubernetes's own (the
 /// lists of [`MERGED`] item by item, and its `$` directives).
-fn patched(live: &mut Value, patch: Value, strategic: bool) {
+/// With `ssa` (server-side apply, which is strategic) a port's key has its protocol as well.
+fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
     let Value::Object(patch) = patch else {
         *live = patch;
         return;
@@ -1576,11 +1577,11 @@ fn patched(live: &mut Value, patch: Value, strategic: bool) {
         let by = value.as_array().and_then(|items| merge_key(&field, items.first()?));
         match (value, by.filter(|_| strategic)) {
             (Value::Null, _) => drop(into.remove(&field)),
-            (Value::Array(items), Some(by)) => merged(into.entry(field).or_insert(Value::Null), items, by),
+            (Value::Array(items), Some(by)) => merged(into.entry(field).or_insert(Value::Null), items, by, ssa),
             (Value::Object(part), _) if strategic && part.get("$patch").is_some_and(|how| how == "delete") => {
                 into.remove(&field);
             }
-            (part @ Value::Object(_), _) => patched(into.entry(field).or_insert(Value::Null), part, strategic),
+            (part @ Value::Object(_), _) => patched(into.entry(field).or_insert(Value::Null), part, strategic, ssa),
             (value, _) => drop(into.insert(field, value)),
         }
     }
@@ -1597,23 +1598,29 @@ fn patched(live: &mut Value, patch: Value, strategic: bool) {
     }
 }
 
+/// Whether two items of a list have one key: their `by`, and for a port under server-side
+/// apply (`ssa`) their protocol too, so 53/UDP and 53/TCP are two ports.
+fn same_key(a: &Value, b: &Value, by: &str, ssa: bool) -> bool {
+    a[by] == b[by] && (!ssa || !is_port(by) || protocol(a) == protocol(b))
+}
+
 /// The list of a strategic patch merged into the list that is there: each item into the
 /// one that has its `by`, or added; `$patch: delete` takes one out, `replace` them all.
-fn merged(have: &mut Value, items: Vec<Value>, by: &str) {
+fn merged(have: &mut Value, items: Vec<Value>, by: &str, ssa: bool) {
     if !have.is_array() || items.iter().any(|item| item["$patch"] == "replace") {
         *have = json!([]);
     }
     let Some(have) = have.as_array_mut() else { return };
     for item in items {
-        let at = have.iter().position(|had| !item[by].is_null() && had[by] == item[by]);
+        let at = have.iter().position(|had| !item[by].is_null() && same_key(had, &item, by, ssa));
         match (item["$patch"].as_str().map(|how| how == "delete"), at) {
             (Some(true), Some(at)) => drop(have.remove(at)),
             // (`replace` is of the list, and was done; what is to go and is not there is gone.)
             (Some(_), _) => {}
-            (None, Some(at)) => patched(&mut have[at], item, true),
+            (None, Some(at)) => patched(&mut have[at], item, true, ssa),
             (None, None) => {
                 let mut new = Value::Null;
-                patched(&mut new, item, true);
+                patched(&mut new, item, true, ssa);
                 have.push(new);
             }
         }
@@ -1856,14 +1863,27 @@ struct Manager {
 fn keyed(list: &str, items: &[Value]) -> Option<&'static str> {
     let by = merge_key(list, items.first()?)?;
     let mut seen = BTreeSet::new();
-    let unique = items
-        .iter()
-        .all(|item| !item[by].is_null() && seen.insert(item[by].to_string()));
+    let unique = items.iter().all(|item| !item[by].is_null() && seen.insert(item_key(by, item)));
     unique.then_some(by)
 }
 
+/// Whether `by` names a port, which server-side apply keys by its number and its protocol.
+fn is_port(by: &str) -> bool {
+    matches!(by, "port" | "containerPort")
+}
+
+/// A port's protocol, TCP when it says none.
+fn protocol(item: &Value) -> &str {
+    item["protocol"].as_str().unwrap_or("TCP")
+}
+
+/// The key of a keyed item as `fieldsV1` writes it: its merge key, and for a port its protocol.
 fn item_key(by: &str, item: &Value) -> String {
-    Value::Object([(by.to_string(), item[by].clone())].into_iter().collect()).to_string()
+    let mut key: serde_json::Map<String, Value> = [(by.to_string(), item[by].clone())].into_iter().collect();
+    if is_port(by) {
+        key.insert("protocol".into(), protocol(item).into());
+    }
+    Value::Object(key).to_string()
 }
 
 /// The fields `value` sets, each by its path: a field with a value of its own (a scalar, an
@@ -2038,9 +2058,14 @@ fn unset(value: &mut Value, path: &[String]) -> bool {
         }
         (Value::Array(items), Some(("k", key))) => {
             let key: Value = serde_json::from_str(key).unwrap_or_default();
+            // (A port with no protocol is TCP, as its key says.)
             let named = |item: &Value| {
-                key.as_object()
-                    .is_some_and(|key| key.iter().all(|(by, is)| item.get(by) == Some(is)))
+                key.as_object().is_some_and(|key| {
+                    key.iter().all(|(by, is)| match item.get(by) {
+                        Some(have) => have == is,
+                        None => by == "protocol" && is.as_str() == Some("TCP"),
+                    })
+                })
             };
             if let Some(at) = items.iter().position(named)
                 && unset(&mut items[at], rest)
@@ -2130,6 +2155,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
         .collect();
     gone.sort_by_key(|at| std::cmp::Reverse(at.len()));
     let mut object = live.clone();
+    patched(&mut object, config, true, true);
     // (An item that goes whole goes first: its key is found while it is whole, and no field of it
     // is then left to look for by a key that a removal has just taken out.)
     let whole = whole_items(&mine, &gone, &sets, &others);
@@ -2836,7 +2862,7 @@ async fn write(
             (How::Create | How::Apply, _) | (How::Replace, Some(_)) => body,
             (_, None) => return Err(not_found(kind, &name)),
             (How::Patch { strategic }, Some((_, mut before))) => {
-                patched(&mut before, body, strategic);
+                patched(&mut before, body, strategic, false);
                 before
             }
             // A refused operation refuses the whole patch: what is there is not written.
@@ -3981,7 +4007,7 @@ spec: {role: writer, subjects: [carol]}
             ],
         } } } });
         let mut strategic = live.clone();
-        patched(&mut strategic, patch.clone(), true);
+        patched(&mut strategic, patch.clone(), true, false);
         let want = json!({ "spec": { "template": { "spec": { "containers": [
             { "name": "side", "image": "busybox" },
             { "name": "web", "image": "nginx:2", "env": [{ "name": "B", "value": "2" }, { "name": "C", "value": "3" }] },
@@ -3991,6 +4017,7 @@ spec: {role: writer, subjects: [carol]}
         patched(
             &mut merge,
             json!({ "spec": { "template": { "spec": { "containers": [{ "name": "one" }] } } } }),
+            false,
             false,
         );
         assert_eq!(
@@ -4005,8 +4032,8 @@ spec: {role: writer, subjects: [carol]}
             json!({ "spec": [{ "$patch": "replace" }] }),
             json!({ "$retainKeys": 3 }),
         ] {
-            patched(&mut live.clone(), odd.clone(), true);
-            patched(&mut json!(7), odd, true);
+            patched(&mut live.clone(), odd.clone(), true, false);
+            patched(&mut json!(7), odd, true, false);
         }
     }
 
@@ -5924,6 +5951,20 @@ spec: {role: writer, subjects: [carol]}
         .unwrap();
         let one = apply(Some(both), svc(json!([{ "name": "http", "port": 80, "targetPort": 8080 }])), "m", "v1", false).unwrap();
         assert_eq!(one["spec"]["ports"], json!([{ "name": "http", "port": 80, "targetPort": 8080 }]), "{one}");
+    }
+
+    /// A number on UDP and on TCP is two ports, as server-side apply keys them: a DNS Service on
+    /// 53/UDP and 53/TCP keeps both, and dropping one keeps the other (TCP when no protocol says).
+    #[test]
+    fn apply_keeps_a_number_on_udp_and_tcp_as_two_ports() {
+        let dns = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" }, "spec": { "ports": ports } });
+        let both = json!([{ "name": "dns", "port": 53, "protocol": "UDP" }, { "name": "dns-tcp", "port": 53 }]);
+        let first = apply(None, dns(both.clone()), "m", "v1", false).unwrap();
+        assert_eq!(first["spec"]["ports"], both, "{first}");
+        let again = apply(Some(first.clone()), dns(both.clone()), "m", "v1", false).unwrap();
+        assert_eq!(again["spec"]["ports"], both, "{again}");
+        let tcp = apply(Some(first), dns(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])), "m", "v1", false).unwrap();
+        assert_eq!(tcp["spec"]["ports"], json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]), "{tcp}");
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
