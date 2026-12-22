@@ -75,6 +75,8 @@ struct Held {
     error: Option<String>,
     /// When a URL list is fetched next.
     next: Option<Instant>,
+    /// The room it had when it was refused for want of room: read again once the room grows.
+    short: Option<usize>,
 }
 
 pub struct Lists {
@@ -87,6 +89,8 @@ pub struct Lists {
     /// The lists last given to the server.
     published: Vec<Block>,
     max: usize,
+    /// The lists that hold names but are not served, as the bound fills before them.
+    unserved: std::collections::BTreeSet<String>,
 }
 
 impl Default for Lists {
@@ -97,6 +101,7 @@ impl Default for Lists {
             cache: Value::Null,
             published: Vec::new(),
             max: MAX_NAMES,
+            unserved: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -107,6 +112,8 @@ pub struct Round {
     pub blocks: Option<Vec<Block>>,
     /// Statuses to write.
     pub statuses: Vec<(String, Option<Value>)>,
+    /// Another pass is due at once: a list refused for room is read again, the room having grown.
+    pub again: bool,
 }
 
 fn hash_of(text: &str) -> u64 {
@@ -195,6 +202,7 @@ impl Lists {
         self.written.retain(|key, _| live.contains_key(key));
         let mut used = 0;
         let mut reloaded = false;
+        let mut again = false;
         for (want, _) in &wants {
             let held = self.held.entry(want.key.clone()).or_default();
             if held.spec.as_ref() != Some(&want.spec) {
@@ -207,6 +215,13 @@ impl Lists {
             }
             let room = self.max.saturating_sub(used);
             let before_names = held.good.as_ref().map(|g| Arc::as_ptr(&g.names));
+            // Refused for room, and the room before it has grown: read again (a ConfigMap's text is
+            // asked for at the next pass, a URL fetched now), as it was not when it was refused.
+            if held.short.is_some_and(|was| room > was) {
+                held.seen = None;
+                held.next = None;
+                again = true;
+            }
             match &want.source {
                 Source::Text { hash, text } => match text {
                     Ok(Some(text)) => {
@@ -214,7 +229,12 @@ impl Lists {
                         load(held, text, room, self.max);
                     }
                     Ok(None) => {}
-                    Err(e) => held.error = Some(e.clone()),
+                    // (The text is read again when it is back, even with the hash it had: the
+                    // ConfigMap was deleted, and its error is the one to clear.)
+                    Err(e) => {
+                        held.error = Some(e.clone());
+                        held.seen = None;
+                    }
                 },
                 Source::Url => {
                     if held.next.is_none_or(|next| next <= now) {
@@ -239,9 +259,13 @@ impl Lists {
                 }
             }
             reloaded |= before_names != held.good.as_ref().map(|g| Arc::as_ptr(&g.names));
-            used += held.good.as_ref().map_or(0, |g| g.names.len());
+            // Only the names served count: a list pushed out of the bound holds none of the room.
+            if let Some((names, _)) = served(held, &want.spec, used, self.max) {
+                used += names.len();
+            }
         }
-        let after = self.blocks(&wants);
+        let (after, unserved) = self.blocks(&wants);
+        self.unserved = unserved;
         let blocks = (!same(&self.published, &after)).then(|| {
             self.published = after.clone();
             after
@@ -260,39 +284,38 @@ impl Lists {
                 statuses.push((want.key.clone(), Some(status)));
             }
         }
-        Round { blocks, statuses }
+        Round {
+            blocks,
+            statuses,
+            again,
+        }
     }
 
     /// The lists as the server takes them: those that hold names and fit the bound, in order.
-    fn blocks(&self, wants: &[(Want, Option<Value>)]) -> Vec<Block> {
+    fn blocks(&self, wants: &[(Want, Option<Value>)]) -> (Vec<Block>, std::collections::BTreeSet<String>) {
         let mut used = 0;
         let mut blocks = Vec::new();
+        let mut unserved = std::collections::BTreeSet::new();
         for (want, _) in wants {
-            let Some(good) = self.held.get(&want.key).and_then(|held| held.good.as_ref()) else {
+            let Some(held) = self.held.get(&want.key) else {
                 continue;
             };
-            if used + good.names.len() > self.max {
-                continue;
+            match served(held, &want.spec, used, self.max) {
+                Some((names, nets)) => {
+                    used += names.len();
+                    blocks.push(Block {
+                        nets,
+                        names,
+                        null: want.spec.answer == Some(DnsBlockAnswer::Unspecified),
+                    });
+                }
+                None if held.good.is_some() => {
+                    unserved.insert(want.key.clone());
+                }
+                None => {}
             }
-            // A network this cannot read (an apply refuses one) would leave the list with fewer
-            // clients than it names, or with none, which is everyone: such a list is not served.
-            let Ok(nets) = want
-                .spec
-                .clients
-                .iter()
-                .map(|net| net.parse::<Cidr>())
-                .collect::<Result<Vec<_>, _>>()
-            else {
-                continue;
-            };
-            used += good.names.len();
-            blocks.push(Block {
-                nets,
-                names: good.names.clone(),
-                null: want.spec.answer == Some(DnsBlockAnswer::Unspecified),
-            });
         }
-        blocks
+        (blocks, unserved)
     }
 
     fn status(&self, key: &str, node: &str) -> Value {
@@ -304,7 +327,8 @@ impl Lists {
             let message = format!("clients: `{net}` is not a network: the list is not served");
             return json!({ "state": "error", "node": node, "message": message });
         }
-        let mut status = json!({ "state": if held.error.is_some() || held.good.is_none() { "error" } else { "loaded" }, "node": node });
+        let unserved = self.unserved.contains(key);
+        let mut status = json!({ "state": if held.error.is_some() || held.good.is_none() || unserved { "error" } else { "loaded" }, "node": node });
         if let Some(good) = &held.good {
             status["names"] = good.names.len().into();
             status["skipped"] = good.skipped.into();
@@ -316,19 +340,46 @@ impl Lists {
             (None, None) => status["message"] = "not read yet".into(),
             (None, Some(_)) => {}
         }
+        if unserved && held.error.is_none() {
+            status["message"] = format!(
+                "not served: the lists before it in order take this node's {} names",
+                self.max
+            )
+            .into();
+        }
         status["cache"] = self.cache.clone();
         status
     }
+}
+
+/// The names of `held` this node serves when `used` names are served before it, and the networks
+/// the list is for; `None` when it is not served: it holds no names, does not fit the bound, or
+/// names a network this cannot read (an apply refuses one; the list would have fewer clients than
+/// it names, or with none, which is everyone).
+fn served(held: &Held, spec: &DnsBlockListSpec, used: usize, max: usize) -> Option<(Arc<Names>, Vec<Cidr>)> {
+    let good = held.good.as_ref()?;
+    if used + good.names.len() > max {
+        return None;
+    }
+    let nets = spec
+        .clients
+        .iter()
+        .map(|net| net.parse::<Cidr>())
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    Some((good.names.clone(), nets))
 }
 
 /// Reads `text` as the list: it replaces the one held unless it is over the bound.
 fn load(held: &mut Held, text: &str, room: usize, max: usize) {
     let parsed = parse_list(text, room);
     if parsed.over {
+        held.short = Some(room);
         held.error = Some(format!(
             "more names than this node holds in all its lists ({max}, {room} of them left for this one)"
         ));
     } else {
+        held.short = None;
         held.error = None;
         held.good = Some(Good {
             names: Arc::new(parsed.names),
@@ -408,6 +459,10 @@ pub async fn run(shared: Arc<Shared>, cache: Arc<Cache>, out: watch::Sender<Arc<
                 eprintln!("kithd: reporting on block lists: {e}");
                 lists.unwritten();
             }
+        }
+        // A list read again at once (see `Round::again`): the next pass starts now.
+        if round.again {
+            continue;
         }
         let due = lists.due();
         tokio::select! {
@@ -767,5 +822,113 @@ mod tests {
         assert_eq!(again.statuses[0].1, said);
         // The cache's numbers are in it.
         assert!(said.unwrap()["cache"]["entries"].is_u64());
+    }
+
+    /// The source a pass gets from `wants`: a ConfigMap's text only when `needs` asks for it.
+    fn as_wants(lists: &Lists, (mut want, status): (Want, Option<Value>)) -> (Want, Option<Value>) {
+        if let Source::Text { hash, text } = &mut want.source {
+            if lists.needs(&want.key, &want.spec, *hash) {
+                return (want, status);
+            }
+            *text = Ok(None);
+        }
+        (want, status)
+    }
+
+    /// A list refused for room is loaded once the names before it fall, as the run loop reads again.
+    #[tokio::test]
+    async fn blocklist_a_list_refused_for_room_is_loaded_once_room_is_freed() {
+        let (cache, now) = (Cache::default(), Instant::now());
+        let mut lists = Lists {
+            max: 3,
+            ..Lists::default()
+        };
+        let on = |s: &mut DnsBlockListSpec| {
+            s.answer = Some(DnsBlockAnswer::Unspecified);
+            s.clients = vec!["192.168.0.0/16".into()];
+        };
+        let a = || text_list("a", "one.example\ntwo.example\n", on);
+        let b = || text_list("b", "three.example\nfour.example\n", on);
+        let first = lists.round(vec![a(), b()], now, &cache, "alpha").await;
+        assert_eq!(first.blocks.unwrap().len(), 1, "b is refused for room");
+        // The operator removes a: passes run again until none is due, as `run` does.
+        let mut blocks = None;
+        let mut again = true;
+        while again {
+            let round = lists.round(vec![as_wants(&lists, b())], now, &cache, "alpha").await;
+            again = round.again;
+            blocks = round.blocks.or(blocks);
+        }
+        let blocks = blocks.expect("b is published");
+        assert_eq!(blocked(&blocks, "four.example"), Some(true));
+    }
+
+    /// A list pushed out of the bound by one earlier in order is not served, and says so; a list
+    /// after it is counted only for the names that are served, so it still fits.
+    #[tokio::test]
+    async fn blocklist_a_list_pushed_out_by_an_earlier_one_is_not_reported_loaded() {
+        let (cache, now) = (Cache::default(), Instant::now());
+        let mut lists = Lists {
+            max: 3,
+            ..Lists::default()
+        };
+        let on = |s: &mut DnsBlockListSpec| {
+            s.answer = Some(DnsBlockAnswer::Unspecified);
+            s.clients = vec!["192.168.0.0/16".into()];
+        };
+        let first = lists
+            .round(
+                vec![text_list("b", "three.example\nfour.example\n", on)],
+                now,
+                &cache,
+                "alpha",
+            )
+            .await;
+        assert_eq!(first.blocks.unwrap().len(), 1);
+        let wanted = vec![
+            as_wants(&lists, text_list("a", "one.example\ntwo.example\n", on)),
+            as_wants(&lists, text_list("b", "three.example\nfour.example\n", on)),
+            as_wants(&lists, text_list("c", "five.example\n", on)),
+        ];
+        let round = lists.round(wanted, now, &cache, "alpha").await;
+        let blocks = round.blocks.unwrap();
+        assert_eq!(blocked(&blocks, "two.example"), Some(true));
+        assert_eq!(blocked(&blocks, "four.example"), None, "b is not served");
+        assert_eq!(
+            blocked(&blocks, "five.example"),
+            Some(true),
+            "c fits in the names served"
+        );
+        assert_ne!(lists.status("DNSBlockList/b", "alpha")["state"], "loaded");
+    }
+
+    /// A ConfigMap that is deleted and comes back with the same text is in use again, with no error.
+    #[tokio::test]
+    async fn blocklist_a_config_map_that_comes_back_clears_its_error() {
+        let (cache, now) = (Cache::default(), Instant::now());
+        let mut lists = Lists::default();
+        let text = "ads.example\n";
+        let loaded = lists
+            .round(vec![text_list("hosts", text, |_| {})], now, &cache, "alpha")
+            .await;
+        assert_eq!(loaded.statuses[0].1.as_ref().unwrap()["state"], "loaded");
+        let (mut gone, _) = text_list("hosts", text, |_| {});
+        gone.source = Source::Text {
+            hash: 0,
+            text: Err("there is no key `hosts` in the ConfigMap".into()),
+        };
+        let missing = lists.round(vec![(gone, None)], now, &cache, "alpha").await;
+        assert_eq!(missing.statuses[0].1.as_ref().unwrap()["state"], "error");
+        let back = lists
+            .round(
+                vec![as_wants(&lists, text_list("hosts", text, |_| {}))],
+                now,
+                &cache,
+                "alpha",
+            )
+            .await;
+        let status = back.statuses[0].1.clone().expect("a status");
+        assert_eq!(status["state"], "loaded", "{status}");
+        assert!(status.get("message").is_none(), "{status}");
     }
 }
