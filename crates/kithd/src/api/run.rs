@@ -522,7 +522,7 @@ fn sweep(cgroups: Option<&Path>, tmps: &[&Path], owner: &str) {
 /// Names this kithd's runs after its `state` directory, and [`sweep`]s where runs go.
 pub(crate) fn sweep_stale(state: &Path) {
     let owner = OWNER.get_or_init(|| owner_of(state));
-    let cgroups = kith_runtime::units_cgroup_dir();
+    let cgroups = kith_runtime::delegated_cgroup_dir();
     let temp = std::env::temp_dir();
     // (`Dir::make` falls back to /tmp for a long temp dir.)
     sweep(cgroups.as_deref(), &[&temp, Path::new("/tmp")], owner);
@@ -682,6 +682,8 @@ sys.exit(subprocess.run(args[4:], stdin=s, stdout=s).returncode)
         pub(crate) a_port: u16,
         pub(crate) b_port: u16,
         ca: Ca,
+        /// Each user's key, as the PEM its certificate was made with (see [`World::key_of`]).
+        keys: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
         /// Removed with the world.
         dir: crate::scratch::Scratch,
     }
@@ -770,6 +772,7 @@ spec: {role: other-jobber, subjects: [carol]}
                 a_port,
                 b_port,
                 ca,
+                keys: Default::default(),
                 dir,
             };
             world.node("a", "", Some(a_port));
@@ -808,6 +811,7 @@ spec: {role: other-jobber, subjects: [carol]}
         /// A client that shows the certificate of the Identity `name` (made now, on `a`).
         pub(crate) fn user(&self, name: &str) -> reqwest::Client {
             let (cert, key, public) = self.ca.issue_user(name).unwrap();
+            self.keys.lock().unwrap().insert(name.into(), key.clone());
             let identity = json!({
                 "apiVersion": kith_api::API_VERSION, "kind": "Identity",
                 "metadata": {"name": name}, "spec": {"publicKey": public},
@@ -823,6 +827,17 @@ spec: {role: other-jobber, subjects: [carol]}
                 key,
             };
             Self::client(pki::client_config(&me.ca, Some(pki::Live::new(&me).unwrap()), None).unwrap())
+        }
+
+        /// The key `user(name)` made, as the PEM its certificate was made with: for a test that signs a
+        /// request as that user, where `spec.signing: required` asks for it.
+        pub(crate) fn key_of(&self, name: &str) -> String {
+            self.keys
+                .lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .expect("the user is made first")
         }
 
         fn client(config: rustls::ClientConfig) -> reqwest::Client {

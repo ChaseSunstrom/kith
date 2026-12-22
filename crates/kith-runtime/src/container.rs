@@ -105,9 +105,44 @@ pub fn container_nofile(hard: u64) -> (u64, u64) {
     (hard.min(1024), hard)
 }
 
+/// The open-file limit (both soft and hard) a process entered into a container is given: the one its
+/// container was made with, but never above kithd's own hard limit, which a process that is not
+/// root cannot raise (T-1397: a stored one above it failed every enter once kithd's was lowered).
+fn tenant_nofile(stored: u64, kithd_hard: u64) -> u64 {
+    stored.min(kithd_hard)
+}
+
+/// Saves `spec` as the bundle's config.json, whole or not at all: it is written beside it as
+/// config.json.new, fsynced, and renamed over it, then the directory is fsynced (`take_range` reads
+/// a config.json that is torn as a bundle that names no range, T-1207). A failed write removes the
+/// new file and leaves the config.json there was as it was, so a plug can be retried.
+fn save_spec(bundle: &Path, spec: &Spec) -> Result<()> {
+    let (new, live) = (bundle.join("config.json.new"), bundle.join("config.json"));
+    let written = spec
+        .save(&new)
+        .ctx("writing its config")
+        .and_then(|()| {
+            File::open(&new)
+                .and_then(|file| file.sync_all())
+                .ctx("writing its config")
+        })
+        .and_then(|()| fs::rename(&new, &live).ctx("writing its config"));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&new);
+        return Err(e);
+    }
+    File::open(bundle)
+        .and_then(|dir| dir.sync_all())
+        .ctx("writing its config")
+}
+
 pub struct Runtime {
     root: PathBuf,
+    /// Where the cgroups of this runtime's units go: `kith-ID` below it (see [`Runtime::unit_cgroup`]).
     cgroup_parent: String,
+    /// The delegated parent a rootless runtime's units were under before each runtime had a cgroup
+    /// of its own (T-1337): where a unit it recorded may still be (see [`Runtime::unit_cgroup`]).
+    legacy_parent: Option<String>,
     pub images: ImageStore,
     /// The program [`Runtime::exec`] starts as its helper: this one, which must call [`exec_shim`].
     pub shim: PathBuf,
@@ -622,16 +657,18 @@ impl Runtime {
         let images = ImageStore::new(&root)?;
         fs::create_dir_all(root.join("containers")).ctx("creating the runtime directory")?;
         fs::create_dir_all(root.join("state")).ctx("creating the runtime directory")?;
-        // (Copies of an init's spec an enter of a kithd that was killed never removed.)
-        for entry in fs::read_dir(&root).ctx("creating the runtime directory")?.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(SCRATCH) {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+        sweep_scratch(&root).ctx("creating the runtime directory")?;
         nix::sys::prctl::set_child_subreaper(true).ctx("becoming a child subreaper")?;
+        let delegated = cgroup_parent()?;
+        let (cgroup_parent, legacy_parent) = if nix::unistd::getuid().is_root() {
+            (delegated, None)
+        } else {
+            (runtime_cgroup(&delegated, &root), Some(delegated))
+        };
         Ok(Runtime {
             root,
-            cgroup_parent: cgroup_parent()?,
+            cgroup_parent,
+            legacy_parent,
             images,
             // Not `current_exe()`: after an upgrade replaces the file, that names a path that is gone.
             shim: "/proc/self/exe".into(),
@@ -705,7 +742,7 @@ impl Runtime {
                 gone();
                 continue;
             };
-            let cgroup = format!("{}/kith-{id}", self.cgroup_parent);
+            let cgroup = self.unit_cgroup(Path::new("/sys/fs/cgroup"), &id);
             let in_its_cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|own| {
                 own.lines().any(|line| {
                     line.strip_prefix("0::")
@@ -794,6 +831,25 @@ impl Runtime {
     /// [`Runtime::cleanup`], with the cgroups asked about under `sys`. What is left is each id
     /// with state, and each bundle with none: a container being made when kithd stopped, whose
     /// config.json may be empty after a power cut (and so give no range: see `take_range`).
+    /// The cgroup of the unit `id` (a container or an exec unit) as a path from the cgroup mount `sys`:
+    /// `kith-ID` below this runtime's `cgroup_parent`. A unit an older kithd started directly under the
+    /// delegated parent (before each runtime had a cgroup of its own, T-1337) is still the one there,
+    /// while this runtime records it (its state is there) and its cgroup is there and this one is not:
+    /// so it is adopted, swept and deleted like any other, and no other runtime's unit is reached.
+    fn unit_cgroup(&self, sys: &Path, id: &str) -> String {
+        let own = format!("{}/kith-{id}", self.cgroup_parent);
+        let Some(legacy) = &self.legacy_parent else {
+            return own;
+        };
+        let old = format!("{legacy}/kith-{id}");
+        let there = |cgroup: &str| sys.join(cgroup.trim_start_matches('/')).is_dir();
+        if !there(&own) && there(&old) && self.root.join("state").join(id).exists() {
+            old
+        } else {
+            own
+        }
+    }
+
     fn sweep_left(&self, sys: &Path, kept: &BTreeSet<String>) -> Result<(usize, Vec<Left>)> {
         let (states, bundles) = (self.root.join("state"), self.root.join("containers"));
         let mut left = BTreeSet::new();
@@ -805,7 +861,7 @@ impl Runtime {
         let (mut removed, mut stuck) = (0, Vec::new());
         for name in left.into_iter().filter(|name| !kept.contains(&*name.to_string_lossy())) {
             let state = states.join(&name);
-            let cgroup = format!("{}/kith-{}", self.cgroup_parent, name.to_string_lossy());
+            let cgroup = self.unit_cgroup(sys, &name.to_string_lossy());
             let path = sys.join(cgroup.trim_start_matches('/'));
             let swept = sweep(&state, &bundles.join(&name), &path, || {
                 // State we cannot load (or none) is removed along with the bundle.
@@ -911,7 +967,7 @@ impl Runtime {
         crate::timeline::mark("create");
         let what = format!("creating container `{id}`");
         let bundle = self.root.join("containers").join(id);
-        let cgroup = format!("{}/kith-{id}", self.cgroup_parent);
+        let cgroup = self.unit_cgroup(Path::new("/sys/fs/cgroup"), id);
 
         // Validate the id before it is used as a directory name.
         ContainerBuilder::new(id.into(), SyscallType::Linux)
@@ -1006,13 +1062,9 @@ impl Runtime {
             }
             // (From here the bundle names its range: no other container takes it. Written beside
             // it, on the disk, and renamed, so `take_range` never reads half of one.)
-            let new = bundle.join("config.json.new");
-            spec.save(&new).ctx(&what)?;
-            // (Both fsyncs stay for every container, T-1207: a config.json torn by a power cut
-            // gives no range to any container, `take_range`, whether or not its own names one.)
-            File::open(&new).and_then(|file| file.sync_all()).ctx(&what)?;
-            fs::rename(&new, bundle.join("config.json")).ctx(&what)?;
-            File::open(&bundle).and_then(|dir| dir.sync_all()).ctx(&what)?;
+            // (From here the bundle names its range: no other container takes it. Written beside
+            // it, on the disk, and renamed, so `take_range` never reads half of one.)
+            save_spec(&bundle, &spec).ctx(&what)?;
             crate::timeline::mark("spec");
             if let Some(base) = shift {
                 stage(image, unit, &bundle, base).ctx(format!("{what}: mounting its image and volumes id-mapped"))?;
@@ -1141,7 +1193,7 @@ impl Runtime {
             return err(format!("{what}: no command was given"));
         };
         let limits = resources(unit).ctx(&what)?;
-        let cgroup = format!("{}/kith-{id}", self.cgroup_parent);
+        let cgroup = self.unit_cgroup(Path::new("/sys/fs/cgroup"), id);
         // Marks the id as taken, and tells `cleanup` about the cgroup after a crash. Its marker is
         // its state and its bundle: a kept id (see `discard_leftovers`) is taken only once it is gone.
         let marker = self.root.join("state").join(id);
@@ -1317,12 +1369,43 @@ fn init_process(spec: &oci_spec::runtime::Spec) -> std::result::Result<&oci_spec
 /// [`Runtime::new`]: a kithd killed in an enter leaves one).
 const SCRATCH: &str = "enter-scratch-";
 
+/// The pid that made the scratch directory `name` (`enter-scratch-PID-N`, see [`Scratch::new`]), or None
+/// for a name it cannot have.
+fn scratch_pid(name: &str) -> Option<u32> {
+    let mut parts = name.strip_prefix(SCRATCH)?.split('-');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    parts.next()?.parse::<u64>().ok()?;
+    parts.next().is_none().then_some(pid)
+}
+
+/// Removes the scratch directories under `root` that no enter in progress can be using. One is kept
+/// when its pid is this process, or a live process running this same program (the enter of a kithd
+/// still running beside this one, which is not dead). Its pid being free, or a program that is not
+/// this one's, its directory is left by a kithd that ended, and removed (T-1395: before, every one was,
+/// a live enter's included). A name no [`Scratch::new`] made is removed too.
+fn sweep_scratch(root: &Path) -> io::Result<()> {
+    let ours = fs::read_link("/proc/self/exe").ok();
+    for entry in fs::read_dir(root)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(SCRATCH) {
+            continue;
+        }
+        let in_use = scratch_pid(&name).is_some_and(|pid| {
+            pid == std::process::id() || (ours.is_some() && fs::read_link(format!("/proc/{pid}/exe")).ok() == ours)
+        });
+        if !in_use {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
+}
+
 /// The init's `spec` for a tenant to be validated against: the same but for the groups of its
 /// user (a user namespace refuses them, and the tenant is given its own), and a root path that
 /// is relative to the init's `bundle` made absolute (the copy is kept somewhere else).
 /// Namespaces, capabilities and the seccomp filter are not touched: the tenant joins the init's.
 ///
-/// A root under [`STAGE`] (a shifted pod's: mounted in the init's own mount namespace, which the
+/// A root at `STAGE/root` (a shifted pod's: mounted in the init's own mount namespace, which the
 /// node never sees) is not a path libcontainer can canonicalize from here, and it fails the
 /// tenant ("oci spec error") before anything runs. The tenant joins the init's mount namespace
 /// and never pivots into the root it is told, so it is told `/`.
@@ -1338,7 +1421,9 @@ fn scratch_spec(spec: &Spec, bundle: &Path) -> Spec {
         if root.path().is_relative() {
             root.set_path(bundle.join(root.path()));
         }
-        if root.path().starts_with(STAGE) {
+        // (Exactly the image's root `STAGE/root`, not any path beneath `STAGE`: a volume's is
+        // not the root, and a root named there by another path is left as it is.)
+        if root.path() == &Path::new(STAGE).join("root") {
             root.set_path("/".into());
         }
         copy.set_root(Some(root));
@@ -1356,6 +1441,47 @@ fn with_sources(e: &dyn std::error::Error) -> String {
         cause = inner.source();
     }
     text
+}
+
+/// The innermost cause of `e` (or `e` itself when it has none): the one line that says what is
+/// wrong, which is all a caller of `enter` is told (see [`refusal`]).
+fn last_cause(e: &dyn std::error::Error) -> String {
+    let mut last = e.to_string();
+    let mut cause = e.source();
+    while let Some(inner) = cause {
+        last = inner.to_string();
+        cause = inner.source();
+    }
+    last
+}
+
+/// What `enter` says of a process it could not start, from the helper's payload: its innermost cause
+/// and the whole chain (the init's log included), NUL-separated. The caller is told the cause, with
+/// the scratch directory `scratch` (kithd's own, and in the path of what it names) replaced by a
+/// fixed word; the node logs the whole, so nothing is lost there. Returns `(whole, told)`.
+fn refusal(payload: &[u8], scratch: &str) -> (String, String) {
+    let text = String::from_utf8_lossy(payload).into_owned();
+    let (told, whole) = text.split_once('\0').unwrap_or((text.as_str(), text.as_str()));
+    let told = if scratch.is_empty() {
+        told.to_string()
+    } else {
+        told.replace(scratch, "the scratch directory")
+    };
+    (whole.to_string(), told)
+}
+
+/// Writes `bytes` as the new file `name` in `dir`: created exclusively, mode 0600, and never through a
+/// link planted at its name (`O_EXCL` refuses one, and `O_NOFOLLOW` says so for the one that is
+/// there). Used for every file of a scratch directory.
+fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(dir.join(name))?;
+    file.write_all(bytes)
 }
 
 /// A private copy of an init's state.json and config.json for a tenant's libcontainer to read
@@ -1383,26 +1509,20 @@ impl Scratch {
     /// One at `dir`, which must not exist (`mkdir` and `O_EXCL` follow no link, and the 0700
     /// directory is nobody else's to put a link in).
     fn at(dir: PathBuf, id: &str, state: &libcontainer::container::State, spec: &Spec) -> io::Result<Scratch> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::fs::DirBuilderExt;
         let made = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path);
         made(&dir)?;
         let scratch = Scratch(dir); // (from here a failure removes what was made)
         let inner = scratch.0.join(id);
         made(&inner)?;
-        let write = |name: &str, bytes: Vec<u8>| {
-            let flags = nix::libc::O_NOFOLLOW;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(flags)
-                .open(inner.join(name))?;
-            file.write_all(&bytes)
-        };
         let mut state = state.clone();
         let bundle = std::mem::replace(&mut state.bundle, inner.clone());
-        write("state.json", serde_json::to_vec(&state)?)?;
-        write("config.json", serde_json::to_vec(&scratch_spec(spec, &bundle))?)?;
+        write_private(&inner, "state.json", &serde_json::to_vec(&state)?)?;
+        write_private(
+            &inner,
+            "config.json",
+            &serde_json::to_vec(&scratch_spec(spec, &bundle))?,
+        )?;
         Ok(scratch)
     }
 
@@ -1551,14 +1671,16 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         process.set_user(who);
     }
     if let Some(limits) = process.rlimits().clone() {
+        let (_, ours) = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE).ctx(&what)?;
         let limits = limits.into_iter().map(|limit| {
             if limit.typ() != oci_spec::runtime::PosixRlimitType::RlimitNofile {
                 return Ok(limit);
             }
+            let hard = tenant_nofile(limit.hard(), ours);
             oci_spec::runtime::PosixRlimitBuilder::default()
                 .typ(limit.typ())
-                .soft(limit.hard())
-                .hard(limit.hard())
+                .soft(hard)
+                .hard(hard)
                 .build()
         });
         process.set_rlimits(Some(limits.collect::<std::result::Result<_, _>>().ctx(&what)?));
@@ -1570,7 +1692,12 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
     let scratch = Scratch::new(root, id, &container.state, &made).ctx(&what)?;
     // (In the scratch directory, which is this process's alone, and removed with it.)
     let tenant = scratch.root().join("process.json");
-    fs::write(&tenant, serde_json::to_vec(&process).ctx(&what)?).ctx(&what)?;
+    write_private(
+        scratch.root(),
+        "process.json",
+        &serde_json::to_vec(&process).ctx(&what)?,
+    )
+    .ctx(&what)?;
     let builder = ContainerBuilder::new(id.into(), SyscallType::Linux)
         .with_root_path(scratch.root())
         .ctx(&what)?
@@ -1607,16 +1734,29 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
     let said = {
         let forked = kith_dm_sys::fork_start(|| {
             let refused = AtomicBool::new(false);
+            // (The innermost cause of the build's error, which is what the caller is told; the
+            // whole chain goes with it for the node's log. See `refusal`.)
+            let mut last = None;
             let built = || {
                 if let Some(user) = &user {
-                    nix::sched::setns(user, nix::sched::CloneFlags::CLONE_NEWUSER)
-                        .map_err(|e| format!("joining its user namespace: {e}"))?;
+                    nix::sched::setns(user, nix::sched::CloneFlags::CLONE_NEWUSER).map_err(|e| {
+                        let why = format!("joining its user namespace: {e}");
+                        last = Some(why.clone());
+                        why
+                    })?;
                 }
-                builder.build().map_err(|e| with_sources(&e))
+                builder.build().map_err(|e| {
+                    last = Some(last_cause(&e));
+                    with_sources(&e)
+                })
             };
             match logged_build(dispatch, &log, &refused, built) {
                 Ok(pid) => [&[0][..], &pid.as_raw().to_le_bytes()].concat(),
-                Err(e) => [&[1][..], e.to_string().as_bytes()].concat(),
+                Err(e) => {
+                    let whole = e.to_string();
+                    let told = last.unwrap_or_else(|| whole.clone());
+                    [&[1][..], format!("{told}\0{whole}").as_bytes()].concat()
+                }
             }
         })
         .ctx(&what)?;
@@ -1624,10 +1764,15 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         forked.collect(HELPER_DEADLINE).ctx(&what)?
     };
     // (The tenant has read the copy by now, or failed to: nothing of it is needed past this.)
+    let scratch_dir = scratch.root().display().to_string();
     drop(scratch);
     let pid = match said.split_first() {
         Some((0, pid)) if pid.len() == 4 => Pid::from_raw(i32::from_le_bytes(pid.try_into().expect("four bytes"))),
-        Some((_, text)) => return err(format!("{what}: {}", String::from_utf8_lossy(text))),
+        Some((_, payload)) => {
+            let (whole, told) = refusal(payload, &scratch_dir);
+            eprintln!("kith: {what}: {whole}");
+            return err(format!("{what}: {told}"));
+        }
         None => return err(format!("{what}: the process making it ended before it said how")),
     };
     awaited.push(pid.as_raw());
@@ -1888,8 +2033,7 @@ impl Handle {
         if nix::unistd::getuid().is_root() {
             devfilter::attach(&self.cgroup, &allowed)?;
         }
-        made.save(self.bundle.join("config.json"))
-            .ctx("keeping the container's device rules")
+        save_spec(&self.bundle, &made).ctx("keeping the container's device rules")
     }
 
     /// A memory limit that swap could stretch is no limit. The OCI resources cannot say
@@ -2157,6 +2301,39 @@ fn cgroup_parent() -> Result<String> {
     Ok(parent)
 }
 
+/// The cgroup a rootless runtime at `root` puts its units in: a child of the delegated `parent`, named
+/// from a hash of `root`'s canonical path (the same for the same runtime on every start), made now
+/// with the controllers of `parent` handed down to it. So two runtimes of one user never share a unit's
+/// `kith-ID` cgroup, and one of them cleaning up never ends the other's unit of the same id (T-1337).
+/// Best effort: where it cannot be made, the units' own creation says so.
+fn runtime_cgroup(parent: &str, root: &Path) -> String {
+    let child = runtime_child(parent, root);
+    let dir = Path::new("/sys/fs/cgroup").join(child.trim_start_matches('/'));
+    match fs::create_dir(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            eprintln!("kith: making the cgroup {} for its units: {e}", dir.display());
+        }
+        _ => hand_down_controllers(&dir),
+    }
+    child
+}
+
+/// The path of the cgroup [`runtime_cgroup`] makes for the runtime at `root` (not made here).
+fn runtime_child(parent: &str, root: &Path) -> String {
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let hash = crate::keyless::hex(&crate::keyless::sha256(canonical.as_os_str().as_encoded_bytes()));
+    format!("{parent}/runtime-{}", &hash[..16])
+}
+
+/// Hands the controllers its parent has to the cgroup `dir`, so the cgroups under it have them: as far
+/// as this process may, one by one (a controller it may not give is left out).
+fn hand_down_controllers(dir: &Path) {
+    let given = fs::read_to_string(dir.join("cgroup.controllers")).unwrap_or_default();
+    for controller in given.split_whitespace() {
+        let _ = fs::write(dir.join("cgroup.subtree_control"), format!("+{controller}"));
+    }
+}
+
 /// Tests only (T-1185): this process's own child of the delegated parent, so two test runs at once
 /// (a merge gate and a builder's) never share a container's `kith-ID` cgroup and kill each other's
 /// containers. Its controllers are handed down one by one; empty ones of ended runs are removed
@@ -2169,6 +2346,10 @@ fn test_parent(root: &Path, parent: &str) -> String {
         if let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("kith-test-"))
             && !Path::new("/proc").join(pid).exists()
         {
+            // (Its runtimes' cgroups, empty once their units are gone, go first; a unit still in one is kept.)
+            for child in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+                let _ = fs::remove_dir(child.path());
+            }
             let _ = fs::remove_dir(entry.path()); // (refused while it has containers: left)
         }
     }
@@ -2177,10 +2358,7 @@ fn test_parent(root: &Path, parent: &str) -> String {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return parent.to_string(), // (as before)
         _ => {}
     }
-    let given = fs::read_to_string(dir.join(&name).join("cgroup.controllers")).unwrap_or_default();
-    for controller in given.split_whitespace() {
-        let _ = fs::write(dir.join(&name).join("cgroup.subtree_control"), format!("+{controller}"));
-    }
+    hand_down_controllers(&dir.join(&name));
     format!("{parent}/{name}")
 }
 
@@ -2191,10 +2369,22 @@ pub fn has_delegated_cgroup() -> bool {
     cgroup_parent().is_ok()
 }
 
-/// The directory (under the cgroup mount) that holds the cgroups of the units this runtime
-/// starts (`kith-ID` each), where [`Runtime::new`] puts them; for what reads their usage.
-/// None where there is no delegated cgroup.
-pub fn units_cgroup_dir() -> Option<PathBuf> {
+/// The directory (under the cgroup mount) that holds the cgroups of the units the runtime at `root`
+/// starts (`kith-ID` each), where [`Runtime::new`] puts them; for what reads their usage. None where
+/// there is no delegated cgroup.
+pub fn units_cgroup_dir(root: &Path) -> Option<PathBuf> {
+    let parent = cgroup_parent().ok()?;
+    let parent = if nix::unistd::getuid().is_root() {
+        parent
+    } else {
+        runtime_child(&parent, root)
+    };
+    Some(Path::new("/sys/fs/cgroup").join(parent.trim_start_matches('/')))
+}
+
+/// The directory (under the cgroup mount) that the delegated cgroup of this user holds: the parent of
+/// every runtime's cgroup, where the runs of kithd are made ([`leaf_cgroup`]). None where there is none.
+pub fn delegated_cgroup_dir() -> Option<PathBuf> {
     let parent = cgroup_parent().ok()?;
     Some(Path::new("/sys/fs/cgroup").join(parent.trim_start_matches('/')))
 }
@@ -4745,6 +4935,85 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A bundle with a config.json for `allow` to change, and the handle that changes it, under a
+    /// directory of its own named for `name` (kithd is not root in these tests).
+    fn allow_fixture(name: &str) -> (PathBuf, Handle) {
+        let root = std::env::temp_dir().join(format!("kith-allow-{name}-{}", std::process::id()));
+        let (bundle, cgroup) = (root.join("bundle"), root.join("cgroup"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&bundle).unwrap();
+        fs::create_dir_all(&cgroup).unwrap();
+        let image = Image {
+            entrypoint: vec!["/bin/true".into()],
+            ..Image::default()
+        };
+        let made = spec("a", &image, &Unit::default(), "/kith/a", Path::new("/b")).unwrap();
+        made.save(bundle.join("config.json")).unwrap();
+        let handle = Handle {
+            container: None,
+            go: None,
+            pid: Pid::from_raw(0),
+            reaped: true,
+            bundle: bundle.clone(),
+            cgroup,
+            range: None,
+            adopted: None,
+            note: None,
+        };
+        (bundle, handle)
+    }
+
+    /// A grant whose config.json cannot be written is an error, and the config.json there was stays
+    /// whole and loads (T-1529, found by reading `allow`: it saved over the live file, so a failed
+    /// write tore it). Here `config.json.new` is a directory, so the write cannot be made.
+    #[test]
+    fn allow_that_cannot_write_keeps_the_config_it_had() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let (bundle, handle) = allow_fixture("cannot-write");
+        let before = Spec::load(bundle.join("config.json")).unwrap();
+        fs::create_dir(bundle.join("config.json.new")).unwrap();
+        let null = nix::sys::stat::makedev(1, 3);
+        let refused = handle.allow(before, Path::new("/dev/null"), Some(null));
+        assert!(refused.is_err(), "a config.json that cannot be written is an error");
+        let after = Spec::load(bundle.join("config.json")).expect("the config.json it had still loads");
+        let nodes = after.linux().as_ref().unwrap().devices().clone().unwrap_or_default();
+        assert!(
+            nodes.iter().all(|node| node.path() != Path::new("/dev/null")),
+            "the failed grant is not in it: {nodes:?}"
+        );
+    }
+
+    /// A reader of config.json never sees it torn while grants and takings are saved (T-1529): every
+    /// load parses, and no config.json.new is left behind.
+    #[test]
+    fn allow_saves_are_whole_for_a_reader_at_every_moment() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let (bundle, handle) = allow_fixture("whole");
+        let config = bundle.join("config.json");
+        let done = AtomicBool::new(false);
+        let null = nix::sys::stat::makedev(1, 3);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    Spec::load(&config).expect("a load while a grant is saved parses");
+                }
+            });
+            for n in 0..200 {
+                let spec = Spec::load(&config).unwrap();
+                handle
+                    .allow(spec, Path::new("/dev/null"), (n % 2 == 0).then_some(null))
+                    .unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            reader.join().unwrap();
+        });
+        assert!(!bundle.join("config.json.new").exists(), "no temp file is left behind");
+    }
+
     /// Where kithd is not root there is no device filter to put on the cgroup, so `allow` puts none
     /// and does not fail for want of one; the spec the bundle keeps still takes the grant and its
     /// taking back.
@@ -5091,10 +5360,18 @@ mod tests {
         if !delegated_or_skip() {
             return;
         }
-        let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
         if hard < 4096 {
             return report_skip("skipped: this process's hard open-file limit is under 4096");
         }
+        // (Put back when the test ends however it ends: the other tests of this process run with it.)
+        struct Restore(u64, u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = setrlimit(Resource::RLIMIT_NOFILE, self.0, self.1);
+            }
+        }
+        let _restore = Restore(soft, hard);
         setrlimit(Resource::RLIMIT_NOFILE, hard, hard).unwrap();
         let cap = fs::read_to_string("/proc/sys/fs/nr_open")
             .unwrap()
@@ -5513,6 +5790,158 @@ mod tests {
         );
     }
 
+    /// What a caller of `enter` is told of a refusal is its innermost cause, and never the scratch
+    /// directory's path (kithd's, T-1557); the node's log keeps the whole chain. The cause here is a
+    /// real one, from a config that is not there under a scratch directory.
+    #[test]
+    fn enter_refusal_tells_the_last_cause_and_no_scratch_path() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "oci spec error")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let scratch = std::env::temp_dir().join("enter-scratch-4242-7");
+        let inner = scratch.join("c").join("config.json");
+        let cause = Outer(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no such file: {}", inner.display()),
+        ));
+        let whole = with_sources(&cause);
+        let payload = format!("{}\0{whole}", last_cause(&cause));
+        let (logged, told) = refusal(payload.as_bytes(), &scratch.display().to_string());
+        assert_eq!(logged, whole, "the node's log keeps the whole chain");
+        assert_eq!(told, "no such file: the scratch directory/c/config.json");
+    }
+
+    /// A tenant's open-file limit is the stored one, and never above kithd's hard limit, which a process
+    /// that is not root cannot raise (T-1397), in either direction.
+    #[test]
+    fn tenant_nofile_is_the_stored_limit_but_no_higher_than_kithds() {
+        assert_eq!(
+            tenant_nofile(4096, 65536),
+            4096,
+            "a stored limit kithd can hold is kept"
+        );
+        assert_eq!(
+            tenant_nofile(65536, 4096),
+            4096,
+            "a stored one above kithd's is cut to it"
+        );
+        assert_eq!(tenant_nofile(1024, 1024), 1024);
+    }
+
+    /// A file of a scratch directory is written new, 0600, and never through a link planted at its name:
+    /// the link is refused and its target left alone. process.json is written this way (T-1397).
+    #[test]
+    fn scratch_files_are_written_new_private_and_never_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kith-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        fs::write(&elsewhere, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("process.json")).unwrap();
+        assert!(
+            write_private(&dir, "process.json", b"{}").is_err(),
+            "a planted link is refused"
+        );
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"untouched");
+        write_private(&dir, "state.json", b"{}").unwrap();
+        let mode = fs::metadata(dir.join("state.json")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The sweep of the runtime's directory keeps the scratch directory of an enter in progress (this
+    /// process's own) and removes one a pid that is gone left, one with a name no scratch has, and
+    /// leaves what is not a scratch directory alone (T-1395: it removed every one).
+    #[test]
+    fn scratch_sweep_keeps_a_live_enter_and_removes_the_rest() {
+        let root = std::env::temp_dir().join(format!("kith-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let state = libcontainer::container::State {
+            id: "c".into(),
+            bundle: "/old/bundle".into(),
+            ..Default::default()
+        };
+        let init = init_spec_with_groups();
+        let live = Scratch::new(&root, "c", &state, &init).unwrap();
+        let live_dir = live.root().to_path_buf();
+        let dead = root.join("enter-scratch-4000000000-0");
+        fs::create_dir_all(dead.join("c")).unwrap();
+        let stale = root.join("enter-scratch-not-a-name");
+        fs::create_dir_all(&stale).unwrap();
+        let other = root.join("not-a-scratch");
+        fs::create_dir_all(&other).unwrap();
+        sweep_scratch(&root).unwrap();
+        assert!(live_dir.exists(), "a live enter's directory is kept");
+        assert!(!dead.exists(), "a dead pid's directory is removed");
+        assert!(!stale.exists(), "a name no scratch has is removed");
+        assert!(other.exists(), "what is not a scratch directory is left alone");
+        drop(live);
+        assert!(!live_dir.exists(), "its own directory goes when it is dropped");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Two enters at once get two scratch directories, each removed when its enter is done (T-1395).
+    #[test]
+    fn concurrent_scratch_dirs_are_distinct_and_removed_on_drop() {
+        let root = std::env::temp_dir().join(format!("kith-concurrent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let state = libcontainer::container::State {
+            id: "c".into(),
+            bundle: "/old/bundle".into(),
+            ..Default::default()
+        };
+        let init = init_spec_with_groups();
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| Scratch::new(&root, "c", &state, &init).unwrap());
+            let b = scope.spawn(|| Scratch::new(&root, "c", &state, &init).unwrap());
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a.root(), b.root(), "two directories, not one");
+        let (pa, pb) = (a.root().to_path_buf(), b.root().to_path_buf());
+        drop(a);
+        drop(b);
+        assert!(!pa.exists() && !pb.exists(), "both are removed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An enter of a process with no process of its own (none in its spec) gets a copy with none
+    /// (`scratch_spec` does not make one up).
+    #[test]
+    fn scratch_spec_with_no_process_has_none() {
+        let mut init = init_spec_with_groups();
+        init.set_process(None);
+        assert!(scratch_spec(&init, &std::env::temp_dir()).process().is_none());
+    }
+
+    /// Only the image's root `STAGE/root` is told `/` (T-1557: a prefix match rewrote any root under
+    /// `STAGE`); another root there stays as it is.
+    #[test]
+    fn enter_scratch_spec_keeps_a_root_that_is_not_the_images() {
+        let mut init = init_spec_with_groups();
+        let other = Path::new(STAGE).join("other");
+        init.set_root(Some(
+            RootBuilder::default()
+                .path(other.clone())
+                .readonly(true)
+                .build()
+                .unwrap(),
+        ));
+        let copy = scratch_spec(&init, &std::env::temp_dir());
+        assert_eq!(copy.root().as_ref().unwrap().path(), other.as_path());
+    }
+
     /// The scratch directory is private to this process's user (0700, its own), holds the copied
     /// state.json (naming the copy as the bundle) and config.json and nothing else, never follows
     /// a link (one planted at its name is refused and its target left alone), and is gone when
@@ -5832,6 +6261,7 @@ mod tests {
         let runtime = Runtime {
             root: root.clone(),
             cgroup_parent: format!("/kith-test-adopt-{}", std::process::id()),
+            legacy_parent: None,
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: Some(records.clone()),
@@ -6232,6 +6662,7 @@ mod tests {
         let runtime = Runtime {
             root: root.clone(),
             cgroup_parent: format!("/kith-test-freed-{}", std::process::id()),
+            legacy_parent: None,
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
@@ -6340,6 +6771,7 @@ mod tests {
         let runtime = Runtime {
             root: root.clone(),
             cgroup_parent: parent.clone(),
+            legacy_parent: None,
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
@@ -6368,6 +6800,95 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Two rootless runtimes of one user, with the same unit id, keep their cgroups apart: one of them
+    /// cleaning up leaves the other's unit running (T-1337: both had the one `kith-ID` cgroup, so the
+    /// sweep of one ended the other's container).
+    #[test]
+    fn two_runtimes_of_one_user_keep_a_unit_of_one_id_apart() {
+        if nix::unistd::getuid().is_root() || !delegated_or_skip() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("kith-two-runtimes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let a = Runtime::new(base.join("a")).unwrap();
+        let b = Runtime::new(base.join("b")).unwrap();
+        assert_ne!(a.cgroup_parent, b.cgroup_parent, "each runtime has a cgroup of its own");
+        let dir = |rt: &Runtime| {
+            Path::new("/sys/fs/cgroup").join(format!("{}/kith-same", rt.cgroup_parent).trim_start_matches('/'))
+        };
+        let (dir_a, dir_b) = (dir(&a), dir(&b));
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let mut alive = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        fs::write(dir_a.join("cgroup.procs"), alive.id().to_string()).unwrap();
+        // The unit b recorded under that id: its state and bundle, and an empty cgroup.
+        fs::create_dir_all(base.join("b/state/same")).unwrap();
+        fs::create_dir_all(base.join("b/containers/same")).unwrap();
+        b.cleanup().unwrap();
+        let still_running = alive.try_wait().unwrap().is_none();
+        let _ = alive.kill();
+        let _ = alive.wait();
+        assert!(still_running, "a's unit's process is not ended by b's cleanup");
+        assert!(dir_a.is_dir(), "a's unit's cgroup is not removed by b");
+        let _ = fs::remove_dir(&dir_a);
+        let _ = fs::remove_dir(&dir_b);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A unit an older kithd started directly under the delegated parent is found there, and swept or
+    /// kept where it is, while this runtime records it; a unit it does not record, or with no such cgroup,
+    /// is its own (T-1337: upgrading a kithd must not orphan the containers it started).
+    #[test]
+    fn a_unit_an_older_kithd_started_is_found_where_it_is_while_recorded() {
+        let root = std::env::temp_dir().join(format!("kith-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let parent = format!("/kith-test-legacy-{}", std::process::id());
+        let runtime = Runtime {
+            root: root.clone(),
+            cgroup_parent: format!("{parent}/runtime-0123456789abcdef"),
+            legacy_parent: Some(parent.clone()),
+            images: ImageStore::new(root.join("images")).unwrap(),
+            shim: "/proc/self/exe".into(),
+            records: None,
+            overlay_refused: AtomicBool::new(false),
+        };
+        fs::create_dir_all(root.join("state")).unwrap();
+        let sys = root.join("sys");
+        let old = sys.join(parent.trim_start_matches('/')).join("kith-old");
+        fs::create_dir_all(&old).unwrap();
+        let own = |id: &str| format!("{parent}/runtime-0123456789abcdef/kith-{id}");
+        assert_eq!(
+            runtime.unit_cgroup(&sys, "old"),
+            own("old"),
+            "not recorded here: its own"
+        );
+        fs::create_dir_all(root.join("state/old")).unwrap();
+        assert_eq!(
+            runtime.unit_cgroup(&sys, "old"),
+            format!("{parent}/kith-old"),
+            "recorded and there"
+        );
+        assert_eq!(
+            runtime.unit_cgroup(&sys, "new"),
+            own("new"),
+            "with no cgroup there: its own"
+        );
+        // Kept while its processes run, with the cgroup it is in.
+        fs::write(old.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::create_dir_all(root.join("containers/old")).unwrap();
+        fs::write(root.join("containers/old/config.json"), "").unwrap();
+        let (removed, left) = runtime.sweep_left(&sys, &BTreeSet::new()).unwrap();
+        assert_eq!(removed, 0);
+        let [kept] = &left[..] else {
+            panic!("one unit kept, got {}", left.len())
+        };
+        assert_eq!(
+            kept.handle.cgroup,
+            sys.join(parent.trim_start_matches('/')).join("kith-old")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A unit left behind whose cgroup still has processes is given back, with the device nodes
     /// its bundle gave it and a handle that deletes it once they are gone (an earlier kithd's
     /// stuck unit holds its id and its devices till then); one that is gone is not.
@@ -6380,6 +6901,7 @@ mod tests {
         let runtime = Runtime {
             root: root.clone(),
             cgroup_parent: parent.clone(),
+            legacy_parent: None,
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
@@ -6437,6 +6959,7 @@ mod tests {
         let runtime = Runtime {
             root: root.clone(),
             cgroup_parent: parent.clone(),
+            legacy_parent: None,
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
