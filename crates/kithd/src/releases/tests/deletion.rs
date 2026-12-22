@@ -915,8 +915,6 @@ async fn delete_hooks_from_install_to_gone_through_the_log_unsigned_and_signed()
             Command::Delete { key: job },
         )
         .await;
-        // (The run is told apart by the second it was made in.)
-        tokio::time::sleep(Duration::from_millis(1100)).await;
         passes(&shared).await;
         assert_eq!(
             status_in(&shared)["state"],
@@ -997,6 +995,77 @@ async fn delete_hooks_are_recorded_though_the_prune_beside_them_is_refused() {
             "{tag}: {status}"
         );
     }
+}
+
+/// A post-delete Job the store does not take is passed over as one that failed is, and the one beside it runs.
+/// A pre-delete one the store does not take holds, with nothing removed.
+#[tokio::test]
+async fn delete_hooks_a_job_the_store_refuses_holds_before_and_is_passed_over_after() {
+    for (point, tag) in [(PRE_DELETE, "refused-pre"), (POST_DELETE, "refused-post")] {
+        let shared = node_at(Command::MarkHooks, tag, false, package("1.0.0", &[("map.yaml", MAP)])).await;
+        let mut bad = hook(point, "a");
+        bad.spec = json!({ "template": 5 });
+        let status = json!({ "version": "1.0.0", "deleteJobs": [bad, hook(point, "b")] });
+        let statuses = vec![(KEY.to_string(), status.as_object().unwrap().clone())];
+        shared.write(Command::Patch { statuses }).await.unwrap();
+        shared.write(Command::Delete { key: KEY.into() }).await.unwrap();
+        passes(&shared).await;
+        let status = status_in(&shared);
+        let message = status["message"].as_str().unwrap();
+        if point == PRE_DELETE {
+            assert_eq!((&status["state"], keys_of(&shared, "Job").len()), (&json!("error"), 0));
+            assert!(message.contains("--now"), "{message}");
+            continue;
+        }
+        assert_eq!(keys_of(&shared, "Job"), ["Job/shop/b"], "{message}");
+        assert_eq!(status["hooksDone"], json!(["Job/shop/a"]), "{message}");
+        assert!(message.contains("passed over: Job/shop/a was refused"), "{message}");
+        let run = {
+            let state = shared.store.lock().unwrap();
+            state.store.get("Job/shop/b").unwrap().metadata.annotations[HOOK_RUN].clone()
+        };
+        let said = json!({ "state": "succeeded", "hookRun": run });
+        let statuses = vec![("Job/shop/b".to_string(), said.as_object().unwrap().clone())];
+        shared.write(Command::Patch { statuses }).await.unwrap();
+        passes(&shared).await;
+        assert_eq!(status_in(&shared), Value::Null, "it is gone");
+    }
+}
+
+/// What `--now` leaves because only a person removes it is named in the log once, and not proposed; it goes
+/// as any other once signing is open.
+#[tokio::test]
+async fn delete_hooks_what_only_a_person_removes_is_left_and_said_once() {
+    let shared = node_at(
+        Command::MarkHooks,
+        "left-signed",
+        true,
+        package("1.0.0", &[("map.yaml", MAP)]),
+    )
+    .await;
+    let left = "NetworkPolicy/shop/np";
+    let policy = json!({
+        "apiVersion": kith_api::API_VERSION, "kind": "NetworkPolicy", "spec": {},
+        "metadata": { "name": "np", "namespace": "shop", "annotations": { OWNER: "Release/shop/gone" } },
+    });
+    let policy: Resource = serde_json::from_value(policy).unwrap();
+    shared.store.lock().unwrap().store.put(policy);
+    let index = || shared.raft.metrics().borrow().last_log_index;
+    let (before, memo) = (index(), format!("{ORPHAN}{left}"));
+    carry_out(&shared, Vec::new(), vec![left.into()]).await;
+    let first = shared.refused.lock().unwrap()[&memo].at;
+    carry_out(&shared, Vec::new(), vec![left.into()]).await;
+    assert_eq!(shared.refused.lock().unwrap()[&memo].at, first, "said once");
+    assert_eq!(index(), before, "nothing proposed");
+    {
+        let mut state = shared.store.lock().unwrap();
+        assert!(state.store.get(left).is_some());
+        let mut open = state.store.list(Some("Cluster")).next().unwrap().clone();
+        open.spec["signing"] = json!("open");
+        state.store.put(open);
+    }
+    carry_out(&shared, Vec::new(), vec![left.into()]).await;
+    assert!(shared.store.lock().unwrap().store.get(left).is_none());
 }
 
 /// Under `spec.signing: required` a kind only a person signs is not the leader's to take away: the deletion

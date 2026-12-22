@@ -55,8 +55,8 @@ const POINTS: [&str; 6] = [
 /// The points of the delete hooks: before a Release's resources go, and after.
 const PRE_DELETE: &str = "pre-delete";
 const POST_DELETE: &str = "post-delete";
-/// The annotation on the Job of a delete hook: the log's entry that marked the Release, a dash, and when
-/// the leader made the Job. No other Job has it, by whatever name, so what a node says of a Job is of
+/// The annotation on the Job of a delete hook: the log's entry that marked the Release, a dash, and a
+/// number drawn for this Job. No other Job has it, by whatever name, so what a node says of a Job is of
 /// this one only where it says this too (`hookRun` in its status, `controller.rs`).
 pub const HOOK_RUN: &str = "kith.dev/hook-run";
 /// Is a Release being deleted: marked by the log's Delete, and kept until its delete hooks ran?
@@ -1126,7 +1126,8 @@ fn came(store: &Store, release: &Resource, hook: &Resource, now: u64) -> Came {
             return Came::Stuck(why, way.into(), true);
         }
         let mut hook = hook.clone();
-        let run = format!("{marked}-{now}");
+        // (Drawn at random: one made again at once is still another run.)
+        let run = [marked.to_string(), crate::pki::hex(&crate::crypt::random::<8>())].join("-");
         hook.metadata.annotations.insert(HOOK_RUN.into(), run);
         return Came::Wanted(Box::new(hook));
     };
@@ -1160,10 +1161,29 @@ fn came(store: &Store, release: &Resource, hook: &Resource, now: u64) -> Came {
 }
 
 /// How a Release goes without its delete hooks, for every word of one that is held.
-fn now_way(key: &str) -> String {
+fn now_way(store: &Store, key: &str) -> String {
+    let but = match store.checking() && crate::access_sign::required(store) {
+        true => " (but for a kind only a person removes under spec.signing: required: delete that signed)",
+        false => "",
+    };
     format!(
-        "`kith delete {key} --now`, asked of any control node, removes it and what it made without its delete hooks"
+        "`kith delete {key} --now`, asked of any control node, removes it and what it made without its delete hooks{but}"
     )
+}
+
+/// The status of the Release `key`, being deleted, once the store refused (`why`) the Job of its
+/// post-delete hook `at`: passed over, as one that does not end well is. There is nothing left to keep.
+fn refused_post(store: &Store, key: &str, at: &str, why: &str) -> Option<Map<String, Value>> {
+    let release = store.get(key).filter(|release| deleting(release))?;
+    let (mut done, mut notes) = (listed(release, "hooksDone"), listed(release, "hookNotes"));
+    done.push(at.to_string());
+    notes.push(format!(
+        "its {POST_DELETE} hook was passed over: {at} was refused: {why}"
+    ));
+    let status = json!({
+        "state": "deleting", "message": notes.join("; "), "hooksDone": done, "hookNotes": notes, "hold": null,
+    });
+    status.as_object().cloned()
 }
 
 /// The next step of the deletion of `release`, from the store alone: so a leader that comes new to it, or
@@ -1205,7 +1225,7 @@ fn plan_deletion(store: &Store, release: &Resource, now: u64) -> Step {
             let why = format!(
                 "{why}: whether something is to run before what it holds goes is not known, so nothing is removed. \
                  Once you have what you need of it, {}",
-                now_way(&key)
+                now_way(store, &key)
             );
             step.status = say("error", why, &done, &notes, none());
             return step;
@@ -1231,6 +1251,8 @@ fn plan_deletion(store: &Store, release: &Resource, now: u64) -> Step {
         for hook in hooks.iter().filter(open).collect::<Vec<_>>() {
             let at = hook.key();
             match came(store, release, hook, now) {
+                // (One post-delete Job at a time is put to the store: what it refuses is that one's.)
+                Came::Wanted(_) if after && !step.apply.is_empty() => {}
                 Came::Well => {
                     done.push(at);
                     ended = true;
@@ -1259,7 +1281,7 @@ fn plan_deletion(store: &Store, release: &Resource, now: u64) -> Step {
         if let Some((why, way, writer)) = held {
             let why = format!(
                 "its {point} hook did not end well, so nothing it made is removed: {why}. To go on: {way}. Or {}",
-                now_way(&key)
+                now_way(store, &key)
             );
             let hold = if writer { json!("writer") } else { Value::Null };
             step.status = say("error", why, &done, &notes, ("hold", hold));
@@ -1588,7 +1610,7 @@ fn inputs_digest(
         .get(owner)
         .and_then(|resource| resource.metadata.revision)
         .hash(&mut hasher);
-    // (Without the time in a delete hook's mark: the same Job, refused, is not a new one a second later.)
+    // (Without the mark of a delete hook's run, drawn anew each time: the same Job, refused, is not a new one.)
     let mut apply = std::borrow::Cow::Borrowed(apply);
     if apply.iter().any(|job| job.metadata.annotations.contains_key(HOOK_RUN)) {
         for job in apply.to_mut() {
@@ -1642,16 +1664,15 @@ fn held(refused: &BTreeMap<String, Refusal>, key: &str, digest: u64) -> Option<M
 
 /// Says on the Release's or Source's status that the store refused its step, and remembers it.
 fn refused_step(shared: &Shared, step: &mut Step, why: &str, digest: Option<u64>, logged: bool) {
-    let held = {
+    let why = {
         let state = shared.store.lock().expect("nothing panics holding the store");
-        state.store.get(&step.release).is_some_and(deleting)
-    };
-    let why = match held {
-        true => format!(
-            "{why}. It is being deleted, and this is tried again; or {}",
-            now_way(&step.release)
-        ),
-        false => why.to_string(),
+        match state.store.get(&step.release).is_some_and(deleting) {
+            true => format!(
+                "{why}. It is being deleted, and this is tried again; or {}",
+                now_way(&state.store, &step.release)
+            ),
+            false => why.to_string(),
+        }
     };
     let Value::Object(status) = failed(&why, None) else {
         unreachable!("an object")
@@ -1891,9 +1912,29 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
             }
         }
         let blocked = state.store.checking() && crate::access_sign::required(&state.store);
+        // (What only a person removes stays, and the Release that could say so in its status is gone: said
+        // here, once for each while it is there.)
+        let mut orphans = orphans;
+        orphans.retain(|key| {
+            let theirs = blocked && crate::own_writes::never_signed(&Command::Delete { key: key.clone() });
+            let memo = format!("{ORPHAN}{key}");
+            if theirs && !refused.contains_key(&memo) {
+                eprintln!(
+                    "kithd: releases: {key} is left of an owner that is gone, and under spec.signing: required \
+                     only a person removes it: delete it signed (`kith delete {key}`)"
+                );
+                let said = Refusal {
+                    digest: 0,
+                    status: Map::new(),
+                    at: std::time::Instant::now(),
+                    count: 0,
+                };
+                refused.insert(memo, said);
+            }
+            !theirs
+        });
         let orphans: Vec<String> = orphans
             .into_iter()
-            .filter(|key| !(blocked && crate::own_writes::never_signed(&Command::Delete { key: key.clone() })))
             .filter(|key| {
                 let memo = format!("{ORPHAN}{key}");
                 let digest = inputs_digest(&state.store, kinds, key, (&[], None), std::slice::from_ref(key));
@@ -1918,8 +1959,21 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
         let record = records.remove(&step.release);
         if !step.apply.is_empty() || record.is_some() {
             let resources = std::mem::take(&mut step.apply);
+            let post = |job: &&Resource| at_point(job, POST_DELETE) && job.metadata.annotations.contains_key(HOOK_RUN);
+            let post = resources.iter().find(post).map(Resource::key);
             let (applied, logged) = install(shared, &step.release, resources, record).await;
+            let passed = match (&applied, post) {
+                (Err(Error::Invalid(why) | Error::Conflict(why)), Some(at)) => {
+                    let state = shared.store.lock().expect("nothing panics holding the store");
+                    refused_post(&state.store, &step.release, &at, why)
+                }
+                _ => None,
+            };
             match applied {
+                Err(_) if passed.is_some() => {
+                    forget(shared, &step.release);
+                    step.status = passed;
+                }
                 Err(Error::Invalid(why) | Error::Conflict(why)) => {
                     refused_step(shared, &mut step, &why, digest, logged);
                     step.delete.clear();
