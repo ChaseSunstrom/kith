@@ -180,6 +180,52 @@ def test_nested_when_vm_sh_skips_with_status_0_is_77():
     assert status == 77 and not any(line.startswith("nested ") for line in lines), (status, lines)
 
 
+class Steps:
+    """An api whose inventory moves on one state per call: the last state once they run out."""
+
+    def __init__(self, states):
+        self.states, self.calls = states, 0
+
+    def inventory(self):
+        self.calls += 1
+        return self.states[min(self.calls, len(self.states)) - 1]
+
+
+def inventory_of(names, backends, ready):
+    return [{"kind": "Service", "metadata": {"name": n}, "status": {"backends": backends[n]}} for n in names] + \
+        [{"kind": "Workload", "metadata": {"name": n}, "status": {"ready": ready[n]}} for n in names]
+
+
+def test_backends_becoming_ready_one_by_one_do_not_stall_the_services_wait():
+    # Three Services of three replicas: each replica, then each backend, becomes ready in turn. No Service is
+    # complete until its last backend is, so only the progress counts moving; a stall limit shorter than the
+    # whole run must not stop it.
+    names = ["web0", "web1", "web2"]
+    backends, ready, states = {n: 0 for n in names}, {n: 0 for n in names}, []
+    states.append(inventory_of(names, backends, ready))
+    for n in names:
+        for _ in range(3):
+            ready[n] += 1
+            states.append(inventory_of(names, backends, ready))
+        for _ in range(3):
+            backends[n] += 1
+            states.append(inventory_of(names, backends, ready))
+    api = Steps(states)
+    seconds = sw.wait("the Services to have their three backends", lambda: sw.services(api, names), 3, stall=0.2, every=0.05)
+    assert api.calls == len(states) and seconds > 0.2, (api.calls, seconds)
+
+
+def test_nothing_moving_is_still_a_limit():
+    names = ["web0", "web1", "web2"]
+    still = inventory_of(names, {n: 1 for n in names}, {n: 1 for n in names})
+    try:
+        sw.wait("the Services to have their three backends", lambda: sw.services(Steps([still]), names), 3, stall=0.2, every=0.05)
+    except sw.Limit as stop:
+        assert str(stop).startswith("the Services to have their three backends: 0 of 3 after "), str(stop)
+        return
+    raise AssertionError("a wait with nothing moving did not stop")
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):
