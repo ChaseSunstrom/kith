@@ -2915,6 +2915,7 @@ async fn delete(
     // A Pod that is a bare one is deleted as what it is held as, by that holder's own right; any
     // other Pod name is a replica's, and a delete restarts it.
     let mut kind = kind;
+    let dry = call.asked.contains_key("dryRun") || options["dryRun"].is_array();
     if kind.kind == "Pod" {
         // (Before the store is looked at, for a bare Pod's name or any other: who holds no right to
         // delete a Job or a Workload, or to restart a replica, is told that and nothing of which names exist.)
@@ -2932,12 +2933,11 @@ async fn delete(
             // (A caller who may not delete what holds it is told 404, as of a nothing, Apply or not.)
             Some(row) if call.allowed(row, place, Verb::Delete).is_ok() => kind = row,
             Some(_) => return Err(not_found(kind, name)),
-            None => return delete_pod(call, kind, namespace, name, hints).await,
+            None => return delete_pod(call, kind, namespace, name, hints, dry, options).await,
         }
     }
     // (Asked first: who may not delete here is not told what is there.)
     call.allowed(kind, namespace, Verb::Delete)?;
-    let dry = call.asked.contains_key("dryRun") || options["dryRun"].is_array();
     let primary = key(kind, namespace, name);
     let (keys, said, stay) = {
         let state = call.shared.store.lock().expect("a handler panicked holding the store");
@@ -2949,14 +2949,7 @@ async fn delete(
         let said = live.as_ref().map(|(_, object)| object["metadata"]["uid"].clone());
         // Asked to delete this one only as it was seen: another by its name, or it changed, stays.
         // (Looked at here and deleted below: a change in between is not seen.)
-        for field in ["uid", "resourceVersion"] {
-            let (wanted, live) = (&options["preconditions"][field], live.as_ref());
-            let is = live.map_or(&Value::Null, |(_, object)| &object["metadata"][field]);
-            if !wanted.is_null() && live.is_some() && wanted != is {
-                let why = format!("preconditions.{field}: {primary} is not {wanted} but {is}");
-                return Err(status(StatusCode::CONFLICT, "Conflict", why));
-            }
-        }
+        seen_as_asked(options, live.as_ref().map(|(_, object)| object), &primary)?;
         match (kind.kind, live.is_some()) {
             // A namespace goes with all that was made in it here; what kith's own files put there stays.
             ("Namespace", there) => {
@@ -2984,17 +2977,35 @@ async fn delete(
             keys.iter().map(place).collect()
         };
         api::permit(&call.shared, &call.caller, Verb::Delete, places).map_err(refusal)?;
-        for key in keys {
-            api::deleted(&call.shared, &call.caller, key).await.map_err(refusal)?;
-        }
-        // The Services an Ingress exposed are read again without it.
+        // An Ingress's Services are written without it before it is deleted, and only those that change:
+        // who may not apply a Service is refused with nothing deleted, and a failure after is repeated as a no-op.
         if kind.kind == "Ingress" {
             let place = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
-            let left = {
+            let changed = {
                 let state = call.shared.store.lock().expect("a handler panicked holding the store");
-                translated(&state.store, exposed(&state.store, place, "", true), None).resources
+                let store = &state.store;
+                let left = translated(store, exposed(store, place, &primary, true), None).resources;
+                left.into_iter()
+                    .filter(|resource| {
+                        store.get(&resource.key()).is_none_or(|live| {
+                            (&live.spec, &live.metadata.labels, &live.metadata.annotations)
+                                != (
+                                    &resource.spec,
+                                    &resource.metadata.labels,
+                                    &resource.metadata.annotations,
+                                )
+                        })
+                    })
+                    .collect::<Vec<_>>()
             };
-            api::applied(&call.shared, &call.caller, left).await.map_err(refusal)?;
+            if !changed.is_empty() {
+                api::applied(&call.shared, &call.caller, changed)
+                    .await
+                    .map_err(refusal)?;
+            }
+        }
+        for key in keys {
+            api::deleted(&call.shared, &call.caller, key).await.map_err(refusal)?;
         }
     }
     let done = json!({
@@ -3036,6 +3047,8 @@ async fn delete_pod(
     namespace: Option<&str>,
     name: &str,
     hints: Vec<String>,
+    dry: bool,
+    options: &Value,
 ) -> Result<Response, No> {
     let namespace = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
     let owned = pod_owner(name);
@@ -3066,31 +3079,57 @@ async fn delete_pod(
     })
     .map_err(|_| not_found(kind, name))?;
     let key = format!("Workload/{namespace}/{owner}");
-    let running = {
+    // (The replica as a GET shows it, from the Workload it is a pod of: what a delete asked with a uid or
+    // resourceVersion is checked against, as a bare pod's is.)
+    let (running, seen) = {
         let state = call.shared.store.lock().expect("a handler panicked holding the store");
-        state
-            .store
-            .get(&key)
-            .filter(|held| raw(held).is_some())
-            .is_some_and(|held| {
-                held.status.as_ref().is_some_and(|status| {
+        match state.store.get(&key).filter(|held| raw(held).is_some()) {
+            Some(held) => {
+                let running = held.status.as_ref().is_some_and(|status| {
                     status["containers"]
                         .as_array()
                         .is_some_and(|units| units.iter().any(|u| u["replica"] == replica))
-                })
-            })
+                });
+                let seen = served(held).and_then(|(_, owner)| {
+                    pods(&owner, held)
+                        .into_iter()
+                        .find(|pod| pod["metadata"]["name"] == name)
+                });
+                (running, seen)
+            }
+            None => (false, None),
+        }
     };
     if !running {
         return Err(not_found(kind, name));
     }
-    let _ = api::restart_replica(&call.shared, &call.caller, &key, replica, false)
-        .await
-        .map_err(refusal)?;
+    seen_as_asked(options, seen.as_ref(), &format!("pod {namespace}/{name}"))?;
     let done = json!({
         "kind": "Status", "apiVersion": "v1", "status": "Success",
         "details": { "name": name, "group": kind.group, "kind": kind.plural },
     });
+    // (A dry run says what a delete would do, and does none of it: the replica is not restarted.)
+    if dry {
+        return Ok(Written(StatusCode::OK, Some(done), hints).into_response());
+    }
+    let _ = api::restart_replica(&call.shared, &call.caller, &key, replica, false)
+        .await
+        .map_err(refusal)?;
     Ok(Written(StatusCode::OK, Some(done), hints).into_response())
+}
+
+/// Refuses a delete of `what` asked with preconditions (its `uid` or `resourceVersion` as it was seen) once
+/// `live`, the object now there, is no longer as seen. Nothing is refused when nothing is there.
+fn seen_as_asked(options: &Value, live: Option<&Value>, what: &str) -> Result<(), No> {
+    for field in ["uid", "resourceVersion"] {
+        let wanted = &options["preconditions"][field];
+        let is = live.map_or(&Value::Null, |object| &object["metadata"][field]);
+        if !wanted.is_null() && live.is_some() && wanted != is {
+            let why = format!("preconditions.{field}: {what} is not {wanted} but {is}");
+            return Err(status(StatusCode::CONFLICT, "Conflict", why));
+        }
+    }
+    Ok(())
 }
 
 /// What a watch has told its client, and what is still to tell.
@@ -3309,6 +3348,14 @@ fn watch(call: Call, kind: &'static Kind, namespace: Option<String>) -> Result<R
                 () = tokio::time::sleep_until(watch.until) => watch.over = true,
             }
             if !watch.call.stands() {
+                // (As a followed log's end is: an Identity deleted or re-keyed is written down, not silent.)
+                let why = "this certificate does not stand for its Identity any more".to_string();
+                let what = format!("{} {}", watch.kind.plural, watch.namespace.as_deref().unwrap_or("all"));
+                watch
+                    .call
+                    .shared
+                    .audit
+                    .record(&watch.call.caller, "watch", vec![what], Err(why));
                 return None;
             }
             drop(watch.generation.borrow_and_update());
@@ -3386,7 +3433,7 @@ async fn log(call: &Call, namespace: &str, pod: &str) -> Result<Response, No> {
         }
         loop {
             // A followed log is long: an Identity deleted, or given another key, meanwhile is read to
-            // no more, as a watch is told no more; unlike a watch's, this end is written in the audit log.
+            // no more, as a watch is told no more; as a watch's end is, this one is written in the audit log.
             if follow && !own.0.stands() {
                 let why = "this certificate does not stand for its Identity any more".to_string();
                 own.0
@@ -4674,6 +4721,243 @@ spec: {role: writer, subjects: [carol]}
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A watch open as alice ends once her Identity is deleted and the store moves on, and that end is audited.
+    #[tokio::test]
+    async fn a_watch_ends_when_its_identity_no_longer_stands_and_is_audited() {
+        use rustls::pki_types::pem::PemObject;
+        let dir = std::env::temp_dir().join(format!("kithd-kube-watch-ends-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
+        let reader = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: watcher}\nspec:\n  rules:\n    - {kinds: ['*'], verbs: [get, list, watch]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-watcher}\nspec: {role: watcher, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
+        let reader = reader.replace("PUBLIC", &serde_json::to_string(&public).unwrap());
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(&reader).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let der = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes()).unwrap();
+        let call = Call {
+            shared: shared.clone(),
+            caller: Caller::Identity("alice".into()),
+            certificate: Some(Certificate(crate::pki::Subject::User(
+                "alice".into(),
+                der.as_ref().to_vec(),
+            ))),
+            asked: Asked::new(),
+            table: false,
+        };
+        let configmaps = KINDS.iter().find(|kind| kind.plural == "configmaps").unwrap();
+        let answer = watch(call, configmaps, None).unwrap_or_else(|no| panic!("{}", no.why));
+        let mut chunks: Chunks = Box::pin(answer.into_body().into_data_stream());
+        shared.store.lock().unwrap().store.delete("Identity/alice").unwrap();
+        shared.generation.send_modify(|g| *g += 1);
+        // (What is due before the end is read; the end is the stream's None, within 10 s of each chunk.)
+        while next_of(&mut chunks).await.is_some() {}
+        let entries = shared.audit.tail(10).unwrap();
+        let said = entries
+            .iter()
+            .any(|e| e["verb"] == "watch" && e["who"] == "alice" && e["ok"] == false);
+        assert!(said, "{entries:?}");
+        drop(chunks);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A StatefulSet whose replica names `NAME-N` pass 63 characters is refused by name, as a
+    /// Deployment's is, and one whose names fit is made (it is a Workload too, T-1543).
+    #[tokio::test]
+    async fn a_statefulset_with_a_replica_name_over_63_characters_is_refused_by_name() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-long-sts-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let named = |name: &str| {
+            json!({
+                "apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": { "name": name },
+                "spec": { "replicas": 1, "selector": { "matchLabels": { "app": "x" } }, "template": {
+                    "metadata": { "labels": { "app": "x" } },
+                    "spec": { "containers": [{ "name": "main", "image": "example.org/web" }] },
+                } },
+            })
+        };
+        let path = "namespaces/default/statefulsets";
+        let long = "a".repeat(63);
+        let (code, said) = sent_as(&shared, "POST", "application/json", path, &[], named(&long)).await;
+        assert_ne!(code, StatusCode::CREATED, "{said}");
+        assert!(
+            said.to_string().contains(&long) && said.to_string().contains("replica name"),
+            "{said}"
+        );
+        let (code, said) = sent_as(&shared, "POST", "application/json", path, &[], named(&"a".repeat(60))).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kubectl delete pod x-0 --dry-run=server` on a replica restarts nothing and answers 200; a delete
+    /// asked with a uid it was not seen with is a 409 and restarts nothing; the same delete as it was
+    /// seen restarts that replica.
+    #[tokio::test]
+    async fn a_dry_run_or_a_stale_delete_of_a_replica_restarts_nothing() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-dry-delete-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        two_replicas_of_x(&shared).await;
+        let marked = |shared: &Arc<crate::Shared>| shared.restarts.lock().unwrap().len();
+        let pod = "namespaces/default/pods/x-0";
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "",
+            pod,
+            json!({ "dryRun": ["All"] }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        assert_eq!(marked(&shared), 0, "a dry run restarted a replica");
+        let (code, seen) = answer_as(shared.clone(), Caller::Admin, "GET", "", pod, Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{seen}");
+        let uid = serde_json::from_str::<Value>(&seen).unwrap()["metadata"]["uid"].clone();
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "",
+            pod,
+            json!({ "preconditions": { "uid": "not-the-uid-it-saw" } }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT, "{said}");
+        assert_eq!(marked(&shared), 0, "a delete of a pod it did not see restarted it");
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "",
+            pod,
+            json!({ "preconditions": { "uid": uid } }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        assert_eq!(marked(&shared), 1, "the delete of the pod it saw did not restart it");
+        // A bare pod's dry run deletes nothing: it is still there after it.
+        let (code, said) = send_pod(&shared, Caller::Admin, a_pod("bare", None)).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let bare = "namespaces/default/pods/bare";
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "",
+            bare,
+            json!({ "dryRun": ["All"] }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        let (code, said) = pods_of(&shared, bare).await;
+        assert_eq!(code, StatusCode::OK, "a dry run deleted a bare pod: {said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A caller who may delete Ingresses but may not apply Services is refused, and the Ingress and its
+    /// Services' `expose` stay: the Services are written without the Ingress before it is deleted.
+    #[tokio::test]
+    async fn an_ingress_is_kept_when_its_services_cannot_be_written_without_it() {
+        use rustls::pki_types::pem::PemObject;
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
+        let deleter = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: deleter}\nspec:\n  rules:\n    - {kinds: [KubeObject], verbs: [get, list, delete]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-deleter}\nspec: {role: deleter, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
+        let deleter = deleter.replace("PUBLIC", &serde_json::to_string(&public).unwrap());
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(&deleter).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let service = json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": { "name": "web" },
+            "spec": { "selector": { "app": "web" }, "ports": [{ "port": 80 }] },
+        });
+        let (code, said) = sent_as(
+            &shared,
+            "POST",
+            "application/json",
+            "namespaces/default/services",
+            &[],
+            service,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let ingress = json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": { "name": "web" },
+            "spec": { "rules": [{ "host": "web.example.org", "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": "web", "port": { "number": 80 } } },
+            }] } }] },
+        });
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "POST",
+            "networking.k8s.io",
+            "namespaces/default/ingresses",
+            ingress,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let exposed = |shared: &Arc<crate::Shared>| {
+            let state = shared.store.lock().unwrap();
+            state
+                .store
+                .get("Service/default/web")
+                .is_some_and(|svc| !svc.spec["expose"].is_null())
+        };
+        let kept = |shared: &Arc<crate::Shared>| {
+            let state = shared.store.lock().unwrap();
+            state
+                .store
+                .list(Some("KubeObject"))
+                .any(|r| r.spec["object"]["kind"] == "Ingress")
+        };
+        assert!(
+            exposed(&shared),
+            "the Ingress exposes no Service: this would prove nothing"
+        );
+        assert!(kept(&shared), "the Ingress is not kept");
+        let mut request = axum::http::Request::builder().method("DELETE").body(()).unwrap();
+        request.extensions_mut().insert(Caller::Identity("alice".into()));
+        let der = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes()).unwrap();
+        request.extensions_mut().insert(Certificate(crate::pki::Subject::User(
+            "alice".into(),
+            der.as_ref().to_vec(),
+        )));
+        let (parts, ()) = request.into_parts();
+        let answer = serve(
+            shared.clone(),
+            parts,
+            "networking.k8s.io",
+            "namespaces/default/ingresses/web",
+            Asked::new(),
+            b"{}",
+        )
+        .await;
+        let code = match answer {
+            Ok(answer) => answer.status(),
+            Err(no) => no.code,
+        };
+        assert_ne!(
+            code,
+            StatusCode::OK,
+            "a delete without the right to write the Services went through"
+        );
+        assert!(
+            kept(&shared),
+            "the Ingress was deleted although its Services were not written"
+        );
+        assert!(exposed(&shared), "a Service lost its expose in a refused delete");
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Deployment `x` of two replicas, both running here, and the pods of it by name.
     async fn two_replicas_of_x(shared: &Arc<crate::Shared>) {
         let deployment = json!({
@@ -5843,7 +6127,10 @@ spec: {role: writer, subjects: [carol]}
         request.extensions_mut().insert(Caller::Admin);
         let (parts, ()) = request.into_parts();
         let asked: Asked = asked.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let group = if rest.contains("deployments") || rest.contains("replicasets") {
+        let group = if ["deployments", "replicasets", "statefulsets"]
+            .iter()
+            .any(|plural| rest.contains(plural))
+        {
             "apps"
         } else {
             ""
