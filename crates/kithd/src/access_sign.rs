@@ -279,10 +279,7 @@ fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]
             if key.starts_with("NodeKey/") {
                 return Err("a NodeKey is not rolled back".into());
             }
-            if !["Release/", "Source/", "KindDefinition/", "Package/"]
-                .iter()
-                .any(|kind| key.starts_with(kind))
-            {
+            if !crate::api::writer_key(&key) {
                 return Ok(Command::Rollback { key, to, at: 0 });
             }
             let history = store.history(&key).map_err(|e| e.to_string())?;
@@ -2060,6 +2057,21 @@ mod tests {
         let secret = resource("apiVersion: kith.dev/v1\nkind: Secret\nmetadata: { name: s }\nspec: { data: {} }\n");
         let said = admit(&store, CLUSTER, &by_alice(2, vec![secret]), leader).unwrap_err();
         assert!(said.contains("may not"), "{said}");
+    }
+
+    /// A signed rollback of a Repository goes back as an apply of its earlier revision, as a
+    /// Package's does, and not as a Rollback command: `derived` and `rolled_back` name the writers'
+    /// kinds, which include a Repository (api.rs `WRITER_KINDS`).
+    #[test]
+    fn signed_repository_rollback_is_an_apply_of_its_earlier_revision() {
+        let mut store = signing_store();
+        for url in ["a", "b"] {
+            let text = format!("apiVersion: kith.dev/v1\nkind: Repository\nmetadata: {{ name: hub }}\nspec: {{ url: 'oci://127.0.0.1:1/{url}' }}\n");
+            store.apply(resource(&text)).unwrap();
+        }
+        let back = "/v1/rollback/Repository/hub?to=1";
+        let command = derived(&store, &crate::access::Caller::Admin, "POST", back, b"").unwrap();
+        assert!(matches!(command, Command::Apply { .. }), "a Repository rollback is not an apply");
     }
 
     /// A signer's book of nonces holds at most [`SIGNED_NONCES`] at once: past that its entries

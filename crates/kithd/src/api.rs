@@ -511,6 +511,17 @@ fn writer(caller: &Caller) -> &Caller {
 /// credentials Secret is read with no more than its writer's rights) written down as
 /// `caller`'s, and, for an Identity, the print of the key it has in `store`: what the client
 /// said of either is not taken. (None, as the local socket's: it acts for no key.)
+/// The kinds acted on for their writer: `stamped` writes who applied one, and a rollback of
+/// one is an apply as whoever goes back (`rolled_back`, `access_sign.rs`).
+pub(crate) const WRITER_KINDS: [&str; 5] = ["Release", "Source", "KindDefinition", "Package", "Repository"];
+
+/// Whether `key` is of a [`WRITER_KINDS`] kind.
+pub(crate) fn writer_key(key: &str) -> bool {
+    WRITER_KINDS
+        .iter()
+        .any(|kind| key.strip_prefix(kind).is_some_and(|rest| rest.starts_with('/')))
+}
+
 pub(crate) fn stamped(store: &Store, caller: &Caller, mut resources: Vec<Resource>) -> Vec<Resource> {
     let who = writer(caller);
     let print = match who {
@@ -518,10 +529,7 @@ pub(crate) fn stamped(store: &Store, caller: &Caller, mut resources: Vec<Resourc
         _ => None,
     };
     for resource in &mut resources {
-        if matches!(
-            resource.kind.as_str(),
-            "Release" | "Source" | "KindDefinition" | "Package" | "Repository"
-        ) {
+        if WRITER_KINDS.contains(&resource.kind.as_str()) {
             let annotations = &mut resource.metadata.annotations;
             annotations.insert(crate::releases::WRITER.into(), who.to_string());
             match &print {
@@ -940,11 +948,7 @@ pub(crate) async fn rolled_back(
     // is laid over, and every build's store refuses it as a conflict if the head moved since;
     // a Rollback entry names no revision, so it cannot say that (and a new field on it is one
     // an old build would not know).
-    if base.is_some()
-        || ["Release/", "Source/", "KindDefinition/", "Package/"]
-            .iter()
-            .any(|kind| key.starts_with(kind))
-    {
+    if base.is_some() || writer_key(&key) {
         let Json(was) = read(shared, |store| {
             let history = store.history(&key)?;
             let was = history.iter().find(|was| was.resource.metadata.revision == Some(to));
@@ -1897,7 +1901,7 @@ spec: {}
             let mut state = shared.store.lock().unwrap();
             bob_is(&mut state.store, 0);
             let role = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: makers}\n\
-                        spec: {rules: [{kinds: [KindDefinition, Package], verbs: [apply]}]}\n---\n\
+                        spec: {rules: [{kinds: [KindDefinition, Package, Repository], verbs: [apply]}]}\n---\n\
                         apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-makers}\n\
                         spec: {role: makers, subjects: [bob]}\n";
             for resource in kith_api::Resource::from_source(role).unwrap() {
@@ -1922,8 +1926,19 @@ spec: {}
             let by_admin = applied(&shared, &Caller::Admin, made(files, schema));
             tokio::time::timeout(within, by_admin).await.unwrap().ok().unwrap();
         }
+        // (A Repository is acted on for its writer too: its revision 1 and 2 are the admin's.)
+        let hub = |url: &str| -> Vec<Resource> {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: Repository\nmetadata: {{name: hub}}\nspec: {{url: 'oci://{url}'}}\n"
+            );
+            Resource::from_source(&text).unwrap().into_iter().map(Result::unwrap).collect()
+        };
+        for url in ["127.0.0.1:1/a", "127.0.0.1:1/b"] {
+            let by_admin = applied(&shared, &Caller::Admin, hub(url));
+            tokio::time::timeout(within, by_admin).await.unwrap().ok().unwrap();
+        }
         let bob = Caller::Identity("bob".into());
-        for key in ["Package/maps-1.0.0", "KindDefinition/gameserver"] {
+        for key in ["Package/maps-1.0.0", "KindDefinition/gameserver", "Repository/hub"] {
             let was = |key: &str| {
                 let state = shared.store.lock().unwrap();
                 let annotations = state.store.get(key).unwrap().metadata.annotations.clone();
