@@ -429,13 +429,23 @@ pub fn interview(disks: &[Disk], mut ask: impl FnMut(usize, &str) -> String) -> 
         address,
         token: ask(3, "The join token (`kith node token` there)?"),
     });
-    let encrypt = ask(
+    // (Yes or no in any case; anything else is asked again, never taken as no.)
+    let encrypt = match ask(
         4,
         "Keep its state encrypted, the key held by its cluster (yes, or empty: no)?",
-    ) == "yes";
+    )
+    .trim()
+    .to_ascii_lowercase()
+    .as_str()
+    {
+        "yes" | "y" => true,
+        "" | "no" | "n" => false,
+        other => return Err(format!("`{other}` is not yes or no for the state's encryption: nothing was written")),
+    };
+    let state = if encrypt { "encrypted" } else { "NOT encrypted" };
     let again = ask(
         5,
-        &format!("Everything on {chosen} will be erased. Type its name again to go on:"),
+        &format!("Everything on {chosen} will be erased, its state {state}. Type its name again to go on:"),
     );
     if again != disk && again != chosen.name {
         return Err(format!("`{again}` is not `{disk}`: nothing was written"));
@@ -1675,6 +1685,26 @@ mod tests {
         assert!(interview(&two, |_, _| lines.next().unwrap().to_string()).is_err());
         let refused = interview(&two, |_, _| "serial:NONE".into()).unwrap_err();
         assert!(refused.contains("no disk with serial NONE"), "{refused}");
+    }
+
+    /// The encryption answer is yes or no in any case: `Yes`, `y` and `YES` are yes; an empty
+    /// answer, `n` and `No` are no. Anything else is asked again, and is never taken as no.
+    #[test]
+    fn install_encryption_answer_is_yes_or_no_and_anything_else_is_asked_again() {
+        let two = [disk("sda", 8), disk("sdb", 16)];
+        let told = |answer: &str| {
+            let mut lines = ["sda", "", "", "", answer, "sda"].into_iter();
+            interview(&two, |_, _| lines.next().unwrap_or("").to_string())
+        };
+        for yes in ["yes", "Yes", "YES", "y", "Y"] {
+            assert!(told(yes).unwrap().encrypt, "{yes:?} is yes");
+        }
+        for no in ["", "no", "No", "n"] {
+            assert!(!told(no).unwrap().encrypt, "{no:?} is no");
+        }
+        for other in ["yess", "maybe", "ye s"] {
+            assert!(told(other).is_err(), "{other:?} is not an answer");
+        }
     }
 
     #[test]

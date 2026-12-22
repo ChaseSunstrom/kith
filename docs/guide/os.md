@@ -643,8 +643,13 @@ The node's name (empty: one made from its network card's address)?
 Its address, as 10.0.0.5/24,10.0.0.1 (empty: ask the network)?
 Join a cluster? The address of one of its nodes, as 10.0.0.7:7443 (empty: start a new cluster)
 The join token (`kith node token` there)?
-Everything on nvme0n1 (256.1 GB, Samsung SSD 970, serial S4EWNX0R123456) will be erased. Type its name again to go on:
+Keep its state encrypted, the key held by its cluster (yes, or empty: no)?
+Everything on nvme0n1 (256.1 GB, Samsung SSD 970, serial S4EWNX0R123456) will be erased, its state NOT encrypted. Type its name again to go on:
 ```
+
+The encryption answer is `yes` or `y` (in any case) for yes, and empty, `no` or `n` for no; any
+other answer is asked again, never taken as no. The last question says whether the state is
+encrypted, so the answer is seen before the disk is written.
 
 The disk it was started from is never listed. A removable disk is installed on when named, but
 `only` never means one. The disk's size is read again just before it is written, and a disk of
