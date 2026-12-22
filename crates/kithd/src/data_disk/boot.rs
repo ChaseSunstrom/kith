@@ -254,6 +254,50 @@ mod mountinfo_tests {
         assert!(!mounts_from(text, at, device, "kith-disk-sdb2"));
         assert!(!mounts_from(text, Path::new("/mnt/other"), device, "kith-disk-sdb1"));
     }
+
+    #[test]
+    fn failed_shutdown_finds_an_inherited_disk_once() {
+        let at = dir_of(Path::new(crate::init::STATE), &[7; 16]).join("data");
+        let line = format!("36 25 253:7 / {} rw - ext4 /dev/dm-7 rw\n", at.display());
+        let lookup = |dev: &str| (dev == "253:7").then(|| seed::mapping("vdb"));
+        let found = shutdown_mounts(vec![], &line, lookup);
+        assert_eq!(found, vec![("vdb".to_owned(), at)]);
+        assert_eq!(shutdown_mounts(found.clone(), &line, lookup), found);
+        assert_eq!(
+            shutdown_mounts(found.clone(), "", |_| panic!("no inherited mounts")),
+            found
+        );
+    }
+
+    #[test]
+    fn failed_shutdown_skips_foreign_or_ambiguous_mounts() {
+        let state = Path::new(crate::init::STATE);
+        let at = dir_of(state, &[7; 16]).join("data");
+        let line = format!("36 25 253:7 / {} rw - ext4 /dev/dm-7 rw\n", at.display());
+        let foreign = line.replace("253:7", "253:8");
+        let lookup = |dev: &str| {
+            Some(if dev == "253:7" {
+                seed::mapping("vdb")
+            } else {
+                "another-disk".into()
+            })
+        };
+        for other in [
+            foreign.clone(),
+            line.clone() + &foreign,
+            foreign + &line,
+            line.replace(" / ", " /subdir "),
+            line.replace(" /var/lib/kith/", " /other/"),
+            line.replace(&crate::pki::hex(&[7; 16]), "unknown"),
+            line.replace("/data ", "/data/lower "),
+            line.replace("ext4", "tmpfs"),
+            line.replace("253:7", "../other"),
+        ] {
+            assert!(shutdown_mounts(vec![], &other, lookup).is_empty(), "{other}");
+        }
+        assert!(shutdown_mounts(vec![], &line, |_| None).is_empty());
+        assert!(shutdown_mounts(vec![], &line, |_| Some(seed::mapping("bad/name"))).is_empty());
+    }
 }
 
 /// The disks mounted, as (kernel name, mount point): what [`close`] lets go of.
@@ -302,10 +346,68 @@ pub fn offered(verity: bool, ours: Option<&str>, state_disk: Option<&str>) -> Ve
         .collect()
 }
 
+/// After the keeper gives up, a fresh daemon can inherit mounts without any
+/// OPEN_NOW entries. Only consider a unique mount of the whole filesystem at
+/// the exact path used by this node's data disks. A stacked mount is ambiguous.
+fn shutdown_mounts(
+    mut open: Vec<(String, PathBuf)>,
+    text: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, PathBuf)> {
+    let prefix = format!("{}/disks/", crate::init::STATE);
+    let mut mounts = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut fields = before.split_ascii_whitespace().skip(2);
+        let (Some(dev), Some(root), Some(at)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if at
+            .strip_prefix(&prefix)
+            .and_then(|p| p.strip_suffix("/data"))
+            .and_then(hex_id)
+            .is_none()
+        {
+            continue;
+        }
+        let whole = root == "/" && after.starts_with("ext4 ");
+        mounts
+            .entry(at)
+            .and_modify(|device| *device = None)
+            .or_insert(whole.then_some(dev));
+    }
+    for (at, device) in mounts {
+        let Some(dev) = device else { continue };
+        let Some((major, minor)) = dev.split_once(':') else {
+            continue;
+        };
+        if major.parse::<u32>().is_err() || minor.parse::<u32>().is_err() {
+            continue;
+        }
+        let Some(mapping) = lookup(dev) else { continue };
+        let Some(name) = mapping.trim_end_matches('\n').strip_prefix("kith-disk-") else {
+            continue;
+        };
+        if RealDisk::new(name, false).is_none() || open.iter().any(|(disk, path)| disk == name || path == Path::new(at))
+        {
+            continue;
+        }
+        open.push((name.to_owned(), PathBuf::from(at)));
+    }
+    open
+}
+
 /// Unmount the data disks and remove their mappings: before the state is unmounted (they are
 /// mounted under it), at the end of the machine's run. Each is tried, and one that is busy is said.
-pub fn close() {
-    let open = std::mem::take(&mut *OPEN_NOW.lock().unwrap_or_else(|e| e.into_inner()));
+pub fn close(failed: bool) {
+    let mut open = std::mem::take(&mut *OPEN_NOW.lock().unwrap_or_else(|e| e.into_inner()));
+    if failed && let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") {
+        open = shutdown_mounts(open, &mounts, |dev| {
+            std::fs::read_to_string(format!("/sys/dev/block/{dev}/dm/name")).ok()
+        });
+    }
     for (name, at) in open {
         let Some(disk) = RealDisk::new(&name, false) else {
             continue;

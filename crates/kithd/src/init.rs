@@ -2286,7 +2286,7 @@ pub fn end(failed: bool) -> ! {
     nix::unistd::sync();
     // (What is mounted from a file of the state, first, and the data disks: both are under it.)
     crate::encrypted::close(std::path::Path::new(STATE));
-    crate::data_disk::boot::close();
+    crate::data_disk::boot::close(failed);
     // (EINVAL: nothing is mounted there, as in the installer.)
     if let Err(e) = nix::mount::umount(STATE).or_else(|e| if e == nix::errno::Errno::EINVAL { Ok(()) } else { Err(e) })
     {
