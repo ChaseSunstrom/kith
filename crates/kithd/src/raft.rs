@@ -851,7 +851,7 @@ tokio::task_local! {
 }
 
 /// What a write planned as the leader says when this node no longer leads (`submit_node_here`).
-const NO_LONGER_LEADS: &str = "this node no longer leads";
+pub(crate) const NO_LONGER_LEADS: &str = "this node no longer leads";
 
 /// Run `work` (a `submit_node_here`) as a write that is put in this node's log or not at all.
 async fn here<F: std::future::Future>(work: F) -> F::Output {
@@ -985,11 +985,18 @@ impl Shared {
     /// nowhere else. `Ok(false)`: this node leads no more, and nothing was written (a new leader
     /// must not take a plan made from this node's view of the store).
     pub async fn submit_node_here(&self, command: Command) -> Result<bool, Error> {
-        match as_node(here(self.submit_as_logged(command, None))).await.0 {
+        self.submit_node_here_logged(command).await.0
+    }
+
+    /// [`Shared::submit_node_here`], and whether the change reached the log (`write_as`).
+    pub async fn submit_node_here_logged(&self, command: Command) -> (Result<bool, Error>, bool) {
+        let (done, logged) = as_node(here(self.submit_as_logged(command, None))).await;
+        let done = match done {
             Ok(_) => Ok(true),
             Err(Error::Io(why)) if why == NO_LONGER_LEADS => Ok(false),
             Err(e) => Err(e),
-        }
+        };
+        (done, logged)
     }
 
     /// [`Shared::submit`] for the blob store's own Blobs: the bytes were just put.

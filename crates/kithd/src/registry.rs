@@ -769,8 +769,13 @@ pub async fn run(shared: Arc<Shared>, poll: Duration, mut stopping: watch::Recei
                             Some(package) => {
                                 let at = kith_api::store::now();
                                 let resources = vec![package];
-                                let stored = shared.submit_node(Command::Apply { resources, at }).await;
-                                stored.map(|_| ()).map_err(|e| e.to_string())
+                                // (Planned from this node's view as the leader: left here, and the round ends, once
+                                // this node leads no more.)
+                                match shared.submit_node_here(Command::Apply { resources, at }).await {
+                                    Ok(true) => Ok(()),
+                                    Ok(false) => return,
+                                    Err(e) => Err(e.to_string()),
+                                }
                             }
                         };
                         match (stored, passed.is_empty()) {
@@ -814,10 +819,13 @@ async fn report(shared: &Shared, said: BTreeMap<String, (&str, Option<String>)>)
             }
         }
     }
-    if !statuses.is_empty()
-        && let Err(e) = shared.submit(Command::Patch { statuses }).await
-    {
-        eprintln!("kithd: repositories: {e}");
+    if !statuses.is_empty() {
+        match shared.write_here(Command::Patch { statuses }).await {
+            Ok(true) => {}
+            // (This node leads no more: the next leader says the statuses.)
+            Ok(false) => {}
+            Err(e) => eprintln!("kithd: repositories: {e}"),
+        }
     }
 }
 
