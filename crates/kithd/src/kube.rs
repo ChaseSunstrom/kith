@@ -1577,10 +1577,7 @@ fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
         let by = value.as_array().and_then(|items| merge_key(&field, items.first()?));
         match (value, by.filter(|_| strategic)) {
             (Value::Null, _) => drop(into.remove(&field)),
-            // (Under apply a list no key names one item by is one field, set whole, as its owner sent it.)
-            (Value::Array(items), Some(by)) if !ssa || items.is_empty() || keyed(&field, &items).is_some() => {
-                merged(into.entry(field).or_insert(Value::Null), items, by, ssa);
-            }
+            (Value::Array(items), Some(by)) => merged(into.entry(field).or_insert(Value::Null), items, by, ssa),
             (Value::Object(part), _) if strategic && part.get("$patch").is_some_and(|how| how == "delete") => {
                 into.remove(&field);
             }
@@ -1615,7 +1612,9 @@ fn merged(have: &mut Value, items: Vec<Value>, by: &str, ssa: bool) {
     }
     let Some(have) = have.as_array_mut() else { return };
     for item in items {
-        let at = have.iter().position(|had| !item[by].is_null() && same_key(had, &item, by, ssa));
+        let at = have
+            .iter()
+            .position(|had| !item[by].is_null() && same_key(had, &item, by, ssa));
         match (item["$patch"].as_str().map(|how| how == "delete"), at) {
             (Some(true), Some(at)) => drop(have.remove(at)),
             // (`replace` is of the list, and was done; what is to go and is not there is gone.)
@@ -1843,7 +1842,9 @@ struct Manager {
 fn keyed(list: &str, items: &[Value]) -> Option<&'static str> {
     let by = merge_key(list, items.first()?)?;
     let mut seen = BTreeSet::new();
-    let unique = items.iter().all(|item| !item[by].is_null() && seen.insert(item_key(by, item)));
+    let unique = items
+        .iter()
+        .all(|item| !item[by].is_null() && seen.insert(item_key(by, item)));
     unique.then_some(by)
 }
 
@@ -1878,7 +1879,9 @@ fn renamed(object: &Value, at: &Path) -> Path {
             out.push(step.clone());
             continue;
         }
-        let key = step.strip_prefix("k:").and_then(|key| serde_json::from_str::<Value>(key).ok());
+        let key = step
+            .strip_prefix("k:")
+            .and_then(|key| serde_json::from_str::<Value>(key).ok());
         let Some(Value::Object(mut key)) = key else {
             here = &Value::Null;
             out.push(step.clone());
@@ -1892,7 +1895,10 @@ fn renamed(object: &Value, at: &Path) -> Path {
             key.insert("protocol".into(), protocol.into());
         }
         let key = Value::Object(key);
-        here = items.iter().find(|item| matches_key(item, &key)).unwrap_or(&Value::Null);
+        here = items
+            .iter()
+            .find(|item| matches_key(item, &key))
+            .unwrap_or(&Value::Null);
         out.push(format!("k:{key}"));
     }
     out
@@ -1984,7 +1990,10 @@ fn managers(object: &Value) -> Vec<Manager> {
         let text = |field: &str| entry[field].as_str().unwrap_or_default().to_string();
         let mut paths = BTreeSet::new();
         owned(&entry["fieldsV1"], &mut Vec::new(), &mut paths);
-        let fields: BTreeSet<Path> = paths.iter().map(|at| renamed(object, at)).collect();
+        let fields: BTreeSet<Path> = paths
+            .iter()
+            .flat_map(|at| expanded(object, renamed(object, at)))
+            .collect();
         let (name, version, time) = (entry["manager"].as_str()?.to_string(), text("apiVersion"), text("time"));
         Some(Manager {
             name,
@@ -2036,6 +2045,51 @@ fn shown(path: &Path) -> String {
 }
 
 /// Kubernetes's words for fields another manager has and the apply would change.
+/// The paths of `fields` that overlap `at`: one above it (a prefix of it), or one under it.
+fn overlapping(fields: &BTreeSet<Path>, at: &Path) -> Vec<Path> {
+    let above = (1..at.len())
+        .map(|end| at[..end].to_vec())
+        .filter(|prefix| fields.contains(prefix));
+    let under = fields
+        .range(at.clone()..)
+        .take_while(|path| path.starts_with(at))
+        .filter(|path| path.len() > at.len())
+        .cloned();
+    above.chain(under).collect()
+}
+
+/// The value at a path of an object, by its fields and the items its keys name.
+fn value_at<'a>(object: &'a Value, at: &Path) -> Option<&'a Value> {
+    at.iter().try_fold(object, |here, step| match step.strip_prefix("f:") {
+        Some(field) => here.get(field),
+        None => {
+            let key: Value = serde_json::from_str(step.strip_prefix("k:")?).ok()?;
+            here.as_array()?.iter().find(|item| matches_key(item, &key))
+        }
+    })
+}
+
+/// The paths a manager owns for a list it owned whole (from before its items were keyed) become
+/// the keyed leaves of the list's items as they are now: each item its manager owns, so one it
+/// leaves out goes, and another manager's change to one of them is a conflict.
+fn expanded(object: &Value, at: Path) -> Vec<Path> {
+    let name = at.last().and_then(|step| step.strip_prefix("f:")).map(str::to_string);
+    let items = value_at(object, &at).and_then(Value::as_array);
+    let (Some(name), Some(items)) = (name, items) else {
+        return vec![at];
+    };
+    let Some(by) = keyed(&name, items) else { return vec![at] };
+    let mut out = Vec::new();
+    for item in items {
+        let mut under = at.clone();
+        under.push(format!("k:{}", item_key(by, item)));
+        let mut leaf = BTreeMap::new();
+        leaves(&mut under, "", item, &mut leaf);
+        out.extend(leaf.into_keys());
+    }
+    out
+}
+
 fn conflicts(found: &[(String, String, Path)]) -> No {
     let mut by_manager: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for (name, version, path) in found {
@@ -2128,14 +2182,21 @@ fn whole_items(
                 continue;
             }
             // (The paths under an item are one run of the sorted set, so each is found from its start.)
-            let mut own = mine.range(item.to_vec()..).take_while(|path| path.starts_with(item)).peekable();
+            let mut own = mine
+                .range(item.to_vec()..)
+                .take_while(|path| path.starts_with(item))
+                .peekable();
             let alone = own.peek().is_some()
                 && own.all(|path| dropped.contains(path))
                 && !under.contains(item)
                 && !sets.contains_key(item)
-                && !others
-                    .iter()
-                    .any(|other| other.fields.range(item.to_vec()..).next().is_some_and(|path| path.starts_with(item)));
+                && !others.iter().any(|other| {
+                    other
+                        .fields
+                        .range(item.to_vec()..)
+                        .next()
+                        .is_some_and(|path| path.starts_with(item))
+                });
             if alone {
                 whole.push(item.to_vec());
             }
@@ -2148,7 +2209,33 @@ fn whole_items(
 /// sets, over what is there; the fields `who` set before and leaves out of it taken out, where
 /// no other manager has them. Another manager's field `who` would change is a conflict, but
 /// with `force`, when it is `who`'s.
+/// Refuses a keyed list the API server would: an item with no key, or two with one key (a port's
+/// key is its number and protocol). Under apply such a list cannot be merged item by item, and
+/// is not written whole either, so the refusal names the key.
+fn unique_keys(list: &str, value: &Value) -> Result<(), String> {
+    match value {
+        Value::Array(items) => {
+            if let Some(by) = items.first().and_then(|first| merge_key(list, first)) {
+                let mut seen = BTreeSet::new();
+                for item in items {
+                    if item[by].is_null() {
+                        return Err(format!("{list}: an item has no {by}, which names it"));
+                    }
+                    let key = item_key(by, item);
+                    if !seen.insert(key.clone()) {
+                        return Err(format!("{list}: two items have the key {key}"));
+                    }
+                }
+            }
+            items.iter().try_for_each(|item| unique_keys("", item))
+        }
+        Value::Object(map) => map.iter().try_for_each(|(field, child)| unique_keys(field, child)),
+        _ => Ok(()),
+    }
+}
+
 fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bool) -> Result<Value, No> {
+    unique_keys("", &config).map_err(invalid)?;
     let mut live = live.unwrap_or_else(|| json!({}));
     let mut all = managers(&live);
     if let Some(meta) = live.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -2161,8 +2248,17 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
             if other.fields.contains(at) && held.get(at) != Some(value) {
                 found.push((other.name.clone(), other.version.clone(), at.clone()));
             }
+            // (A path that overlaps this one, above it or under it, is another manager's too: a
+            // list set empty over its items, or a leaf set over a mapping that has fields.)
+            found.extend(
+                overlapping(&other.fields, at)
+                    .into_iter()
+                    .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
+            );
         }
     }
+    found.sort();
+    found.dedup();
     if !found.is_empty() && !force {
         return Err(conflicts(&found));
     }
@@ -5964,7 +6060,10 @@ spec: {role: writer, subjects: [carol]}
         .unwrap();
         let next = apply(
             Some(first),
-            deployment(json!([{ "name": "A", "value": "1" }]), json!([{ "name": "x", "mountPath": "/x" }])),
+            deployment(
+                json!([{ "name": "A", "value": "1" }]),
+                json!([{ "name": "x", "mountPath": "/x" }]),
+            ),
             "m",
             "v1",
             false,
@@ -5982,8 +6081,19 @@ spec: {role: writer, subjects: [carol]}
             false,
         )
         .unwrap();
-        let one = apply(Some(both), svc(json!([{ "name": "http", "port": 80, "targetPort": 8080 }])), "m", "v1", false).unwrap();
-        assert_eq!(one["spec"]["ports"], json!([{ "name": "http", "port": 80, "targetPort": 8080 }]), "{one}");
+        let one = apply(
+            Some(both),
+            svc(json!([{ "name": "http", "port": 80, "targetPort": 8080 }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            one["spec"]["ports"],
+            json!([{ "name": "http", "port": 80, "targetPort": 8080 }]),
+            "{one}"
+        );
     }
 
     /// A number on UDP and on TCP is two ports, as server-side apply keys them: a DNS Service on
@@ -5996,8 +6106,19 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(first["spec"]["ports"], both, "{first}");
         let again = apply(Some(first.clone()), dns(both.clone()), "m", "v1", false).unwrap();
         assert_eq!(again["spec"]["ports"], both, "{again}");
-        let tcp = apply(Some(first), dns(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])), "m", "v1", false).unwrap();
-        assert_eq!(tcp["spec"]["ports"], json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]), "{tcp}");
+        let tcp = apply(
+            Some(first),
+            dns(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            tcp["spec"]["ports"],
+            json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]),
+            "{tcp}"
+        );
     }
 
     /// Managed fields stored before ports had protocols in their keys (`k:{"port":80}`) still
@@ -6005,7 +6126,9 @@ spec: {role: writer, subjects: [carol]}
     #[test]
     fn an_apply_from_before_ports_had_protocols_keeps_its_ports() {
         let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "s" }, "spec": { "ports": ports } });
-        let config = svc(json!([{ "name": "http", "port": 80, "targetPort": 8080 }, { "name": "metrics", "port": 9100, "targetPort": 9100 }]));
+        let config = svc(
+            json!([{ "name": "http", "port": 80, "targetPort": 8080 }, { "name": "metrics", "port": 9100, "targetPort": 9100 }]),
+        );
         let made = apply(None, config.clone(), "m", "v1", false).unwrap();
         let text = made.to_string().replace(r#",\"protocol\":\"TCP\""#, "");
         assert!(text.contains(r#"k:{\"port\":80}"#), "{text}");
@@ -6016,7 +6139,10 @@ spec: {role: writer, subjects: [carol]}
 
     /// The object as an apply before ports had protocols left it: no port key says its protocol.
     fn before_protocols(object: &Value) -> Value {
-        let text = object.to_string().replace(r#",\"protocol\":\"TCP\""#, "").replace(r#",\"protocol\":\"UDP\""#, "");
+        let text = object
+            .to_string()
+            .replace(r#",\"protocol\":\"TCP\""#, "")
+            .replace(r#",\"protocol\":\"UDP\""#, "");
         serde_json::from_str(&text).unwrap()
     }
 
@@ -6036,17 +6162,32 @@ spec: {role: writer, subjects: [carol]}
         });
         let next = apply(Some(live), svc(both.clone()), "m", "v1", false).unwrap();
         let ports = next["spec"]["ports"].as_array().unwrap();
-        assert!(ports.len() == 2 && both.as_array().unwrap().iter().all(|port| ports.contains(port)), "{next}");
+        assert!(
+            ports.len() == 2 && both.as_array().unwrap().iter().all(|port| ports.contains(port)),
+            "{next}"
+        );
 
         // Two managers, both of port 80 from before ports had protocols.
-        let http = |target: u16| svc(json!([{ "name": "http", "port": 80, "targetPort": target }, { "name": "other", "port": 81 }]));
+        let http = |target: u16| {
+            svc(json!([{ "name": "http", "port": 80, "targetPort": target }, { "name": "other", "port": 81 }]))
+        };
         let a = apply(None, http(8080), "a", "v1", false).unwrap();
         let ab = apply(Some(a), http(8080), "b", "v1", false).unwrap();
         let old = before_protocols(&ab);
         // (a drops port 80 and keeps 81: b still owns it, so it stays)
-        let dropped = apply(Some(old.clone()), svc(json!([{ "name": "other", "port": 81 }])), "a", "v1", false).unwrap();
+        let dropped = apply(
+            Some(old.clone()),
+            svc(json!([{ "name": "other", "port": 81 }])),
+            "a",
+            "v1",
+            false,
+        )
+        .unwrap();
         assert!(
-            dropped["spec"]["ports"].as_array().unwrap().contains(&json!({ "name": "http", "port": 80, "targetPort": 8080 })),
+            dropped["spec"]["ports"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "name": "http", "port": 80, "targetPort": 8080 })),
             "{dropped}"
         );
         // (a changes port 80's target: b owns it at 8080, so that is a conflict)
@@ -6064,7 +6205,11 @@ spec: {role: writer, subjects: [carol]}
         };
         let first = apply(None, pod(json!({})), "m", "v1", false).unwrap();
         let next = apply(Some(first), pod(json!({ "medium": "Memory" })), "m", "v1", false).unwrap();
-        assert_eq!(next["spec"]["volumes"], json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]), "{next}");
+        assert_eq!(
+            next["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]),
+            "{next}"
+        );
     }
 
     /// A port from before protocols that was UDP alone, and is now TCP alone, is the UDP port
@@ -6072,23 +6217,96 @@ spec: {role: writer, subjects: [carol]}
     #[test]
     fn an_old_udp_port_changed_to_tcp_is_replaced() {
         let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" }, "spec": { "ports": ports } });
-        let udp = apply(None, svc(json!([{ "name": "dns", "port": 53, "protocol": "UDP" }])), "m", "v1", false).unwrap();
+        let udp = apply(
+            None,
+            svc(json!([{ "name": "dns", "port": 53, "protocol": "UDP" }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
         let old = before_protocols(&udp);
-        let tcp = apply(Some(old), svc(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])), "m", "v1", false).unwrap();
-        assert_eq!(tcp["spec"]["ports"], json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]), "{tcp}");
+        let tcp = apply(
+            Some(old),
+            svc(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            tcp["spec"]["ports"],
+            json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]),
+            "{tcp}"
+        );
     }
 
-    /// A list whose items no key tells apart (two variables with one name) is one field, set
-    /// whole as its owner sent it: it is not merged item by item into one.
+    /// Two items with one key in an applied list are refused with a 422 that names the key, as the
+    /// API server refuses them: a list is never written whole over another manager's items.
     #[test]
-    fn an_apply_sets_a_list_with_no_key_whole() {
+    fn an_apply_refuses_two_items_with_one_key_as_the_server_does() {
         let web = |env: Value| {
             json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web" },
                 "spec": { "template": { "spec": { "containers": [{ "name": "c", "image": "i", "env": env }] } } } })
         };
-        let sent = json!([{ "name": "A", "value": "1" }, { "name": "A", "value": "2" }]);
-        let got = apply(None, web(sent.clone()), "m", "v1", false).unwrap();
-        assert_eq!(got["spec"]["template"]["spec"]["containers"][0]["env"], sent, "{got}");
+        let twice = json!([{ "name": "A", "value": "1" }, { "name": "A", "value": "2" }]);
+        let no = apply(None, web(twice.clone()), "m", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::UNPROCESSABLE_ENTITY, "{}", no.why);
+        assert!(no.why.contains("\"name\":\"A\""), "{}", no.why);
+        // With another manager's B in the object, the same refusal, and not a write over B.
+        let b = apply(None, web(json!([{ "name": "B", "value": "2" }])), "b", "v1", false).unwrap();
+        let no = apply(Some(b), web(twice), "a", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::UNPROCESSABLE_ENTITY, "{}", no.why);
+        // A port keyed by number and protocol is not a duplicate: 53/UDP and 53/TCP are two.
+        let dns = json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" },
+            "spec": { "ports": [{ "name": "u", "port": 53, "protocol": "UDP" }, { "name": "t", "port": 53, "protocol": "TCP" }] } });
+        assert!(apply(None, dns, "m", "v1", false).is_ok());
+    }
+
+    /// A list set empty over another manager's items is a conflict, as a leaf set over a mapping is:
+    /// the paths overlap, one above the other. With force the items are taken.
+    #[test]
+    fn an_apply_over_items_another_manager_has_is_a_conflict() {
+        let web = |env: Value| {
+            json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web" },
+                "spec": { "template": { "spec": { "containers": [{ "name": "c", "image": "i", "env": env }] } } } })
+        };
+        let b = apply(None, web(json!([{ "name": "B", "value": "2" }])), "b", "v1", false).unwrap();
+        let no = apply(Some(b.clone()), web(json!([])), "a", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
+        assert!(no.why.contains("with \"b\""), "{}", no.why);
+        assert!(apply(Some(b), web(json!([])), "a", "v1", true).is_ok());
+    }
+
+    /// Ownership of a whole list from before its items were keyed is its items' keyed leaves when
+    /// it is read: a port the owner leaves out goes, and another manager's change to one of its
+    /// ports is a conflict rather than an overwrite.
+    #[test]
+    fn old_whole_list_ownership_is_read_as_its_items() {
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" }, "spec": { "ports": ports } });
+        let owned = |manager: &str| {
+            json!({ "manager": manager, "operation": "Apply", "apiVersion": "v1", "time": "2001-01-01T00:00:00Z",
+                "fieldsType": "FieldsV1", "fieldsV1": { "f:spec": { "f:ports": {} } } })
+        };
+        let three = json!([
+            { "name": "dns", "port": 53, "protocol": "UDP" },
+            { "name": "dns-tcp", "port": 53, "protocol": "TCP" },
+            { "name": "metrics", "port": 9153, "protocol": "TCP" },
+        ]);
+        let stored = json!({ "apiVersion": "v1", "kind": "Service",
+            "metadata": { "name": "dns", "managedFields": [owned("m")] }, "spec": { "ports": three } });
+        let two = json!([{ "name": "dns", "port": 53, "protocol": "UDP" }, { "name": "dns-tcp", "port": 53, "protocol": "TCP" }]);
+        let next = apply(Some(stored), svc(two.clone()), "m", "v1", false).unwrap();
+        assert_eq!(next["spec"]["ports"], two, "{next}");
+
+        // Two managers: b owns port 53 whole from before, and a changes its target without force.
+        let stored = json!({ "apiVersion": "v1", "kind": "Service",
+            "metadata": { "name": "dns", "managedFields": [owned("b")] },
+            "spec": { "ports": [{ "name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": 53 }] } });
+        let changed = json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": 5353 }]);
+        let no = apply(Some(stored), svc(changed), "a", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
+        assert!(no.why.contains("conflict with \"b\""), "{}", no.why);
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and

@@ -428,8 +428,15 @@ impl Resource {
     /// names by leaving this check outside `validated`.
     pub fn submitted(&self) -> Result<(), String> {
         // (Every route that submits a resource comes here: the API, the Kubernetes API, Releases.)
-        if nesting(&serde_json::to_value(self).expect("resources serialize to JSON"), MAX_DEPTH) > MAX_DEPTH {
-            return Err(format!("{}/{}: nests past {MAX_DEPTH} levels", self.kind, self.metadata.name));
+        if nesting(
+            &serde_json::to_value(self).expect("resources serialize to JSON"),
+            MAX_DEPTH,
+        ) > MAX_DEPTH
+        {
+            return Err(format!(
+                "{}/{}: nests past {MAX_DEPTH} levels",
+                self.kind, self.metadata.name
+            ));
         }
         let one_label = |what: &str, name: &str| match name.contains('.') {
             true => Err(format!("{what} names are one DNS label: no `.` in `{name}`")),
