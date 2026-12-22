@@ -529,6 +529,26 @@ fn says_take(me: &str, name: &str, rotating: bool) -> bool {
     !rotating || name < me
 }
 
+/// The `takes` this node says of the `nexts` it is shown: the keys it holds (`held`) that
+/// `says_take` allows, at most 64 (the rest are said on the next pass they are not). A node whose own
+/// rotation has switched says none: the peers that take its `next` are what it waits for, and its
+/// `takes` would let an earlier-named node switch too (audit: both switched).
+fn takes_said(
+    me: &str,
+    nexts: &BTreeMap<String, Key>,
+    rotation: Option<&Rotation>,
+    held: impl Fn(&Key) -> bool,
+) -> Vec<String> {
+    let rotating = rotation.is_some();
+    let switched = rotation.is_some_and(|active| active.switched.is_some());
+    nexts
+        .iter()
+        .filter(|(name, key)| !switched && says_take(me, name, rotating) && held(key))
+        .take(64)
+        .map(|(_, key)| hex(key))
+        .collect()
+}
+
 /// Whether a rotation of this node that has not switched yields to an earlier-named node's `next`
 /// (`says_take`): its key is taken away, and it waits for that one, as at a start.
 fn yields_to(me: &str, nexts: &BTreeMap<String, Key>) -> bool {
@@ -692,14 +712,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                     .as_ref()
                     .is_some_and(|(peers, _): &Told| peers.iter().any(|p| p.key == *key))
             };
-            // (At most 64: what a node may say of it; the rest are taken on the next pass they are not.)
-            let rotating = rotation.is_some();
-            let takes: Vec<String> = nexts
-                .iter()
-                .filter(|(name, key)| says_take(me, name, rotating) && held(key))
-                .take(64)
-                .map(|(_, key)| hex(key))
-                .collect();
+            let takes = takes_said(me, &nexts, rotation.as_ref(), held);
             if !takes.is_empty() {
                 mine["takes"] = json!(takes);
             }
@@ -1197,6 +1210,28 @@ mod spec_tests {
         let (_stop, stopping) = watch::channel(false);
         run(shared.clone(), options, stopping).await;
         assert_eq!(*shared.mesh_port.borrow(), None);
+    }
+
+    /// Which `takes` a node says: all it holds when it is not rotating, the earlier-named ones' while
+    /// it is, and none once its own rotation has switched (audit: two rotations were switched at once).
+    #[test]
+    fn a_switched_rotation_says_no_takes() {
+        let nexts = BTreeMap::from([("node-a".to_string(), [1u8; 32]), ("node-c".to_string(), [2u8; 32])]);
+        let held = |_: &Key| true;
+        assert_eq!(takes_said("node-b", &nexts, None, held).len(), 2);
+        let rotating = Rotation {
+            id: "r".into(),
+            next: [9; 32],
+            need: Vec::new(),
+            since: Instant::now(),
+            switched: None,
+        };
+        assert_eq!(takes_said("node-b", &nexts, Some(&rotating), held), [hex(&[1u8; 32])]);
+        let switched = Rotation {
+            switched: Some(Instant::now()),
+            ..rotating
+        };
+        assert!(takes_said("node-b", &nexts, Some(&switched), held).is_empty());
     }
 
     /// Two nodes whose rotations begin in one apply (`a` named first), each with the other's `next`
