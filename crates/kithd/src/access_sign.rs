@@ -52,8 +52,10 @@ const BODY_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
 const ROOM_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
 
 /// The rate, in bytes a second, a signed body must at least keep up to be read whole: its whole
-/// deadline is [`BODY_PATIENCE`] plus its declared size at this rate.
-const MIN_RATE: usize = if cfg!(test) { 16 << 10 } else { 1 << 20 };
+/// deadline is [`BODY_PATIENCE`] plus its declared size at this rate. A slow honest upload over a
+/// WAN link still passes (a 64 MiB body at 256 KiB/s takes 256 s, its deadline 271 s); at 1 MiB/s it
+/// was cut off (K-11 review).
+const MIN_RATE: usize = if cfg!(test) { 16 << 10 } else { 256 << 10 };
 
 /// The deadline a signed body of `most` bytes has for all of it (see [`read`]).
 fn body_deadline(most: usize) -> std::time::Duration {
