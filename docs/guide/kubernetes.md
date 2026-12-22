@@ -230,7 +230,8 @@ The Docker Engine API in front of kith, begun: `kith docker serve [--listen PATH
 replaced, one in use is refused) and the `docker` command talks to it with
 `DOCKER_HOST=unix://PATH`. It is in the `kith-remote` build (cargo feature `docker`), not in the
 default `kith`. kithd provides DNS for containers on named networks. Against a kithd with `signing: required`
-it asks for the admin's passphrase once, before it serves (at a terminal, or one line on stdin),
+it asks for the admin's passphrase once, before it serves (at a terminal, or one line on stdin; over
+`--server` it asks for none and serves reads alone),
 and refuses to start without it; it never asks in the middle of a call.
 
 Today it answers `docker version`, `docker info` and these container calls, each under any

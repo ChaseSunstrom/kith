@@ -200,6 +200,8 @@ pub fn run(command: Machine, backend: &dyn Fn() -> Result<Backend, String>) -> R
             sudo,
         } => {
             let (user, uid) = caller()?;
+            // (A node nobody named is the one the cluster says it has: that is shown before it is signed.)
+            let named = node.is_some();
             let node = match node {
                 Some(node) => node,
                 None => match &backend.list(Some("Node"))?[..] {
@@ -230,6 +232,7 @@ pub fn run(command: Machine, backend: &dyn Fn() -> Result<Backend, String>) -> R
                     }
                 }
             }
+            let backend = if named { backend.typed() } else { backend };
             for change in backend.apply(new, false)? {
                 println!(
                     "{} {}",
@@ -310,11 +313,16 @@ pub fn run(command: Machine, backend: &dyn Fn() -> Result<Backend, String>) -> R
                 }
             }
             // The Workload first (they come first), so nothing runs on the Volume as it goes.
-            for r in ours {
-                backend.delete(&r.key())?;
-            }
+            let mut keys: Vec<String> = ours.iter().map(|r| r.key()).collect();
             if purge && home.is_some() {
-                backend.delete(&key("Volume", &volume))?;
+                keys.push(key("Volume", &volume));
+            }
+            let backend = backend.agreed(|| {
+                let lines = keys.iter().map(|key| format!("DELETE {}\n", crate::escaped(key)));
+                lines.collect()
+            })?;
+            for key in &keys {
+                backend.delete(key)?;
             }
             println!(
                 "machine {name} deleted{}",

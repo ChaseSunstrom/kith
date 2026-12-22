@@ -350,6 +350,7 @@ c.sendall(tag + c.makefile("rb").readline().upper())
         let kithd = Kithd {
             route: crate::wire::Route::Socket(path),
             timeout: Duration::from_secs(10),
+            typed: false,
         };
         let served = std::thread::spawn(move || {
             let read_head = |conn: &mut UnixStream| {
@@ -432,6 +433,7 @@ c.sendall(tag + c.makefile("rb").readline().upper())
         let kithd = Kithd {
             route: crate::wire::Route::Socket("/nonexistent/kithd.sock".into()),
             timeout: Duration::from_secs(1),
+            typed: false,
         };
         let said = run(&kithd, "b", Some("/nonexistent/waypipe"), &["true".to_string()]).unwrap_err();
         assert!(said.contains("/nonexistent/waypipe is not installed here"), "{said}");

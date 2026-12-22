@@ -67,6 +67,36 @@ fn key_enrol_timeouts_leave_room_for_a_reply_at_each_hop() {
     assert_eq!(seconds, [120, 360, 390, 420]);
 }
 
+/// Each route that takes the admin's signature over TLS, a row; and some that never do.
+#[test]
+fn signed_over_tls_is_one_list_for_kithd_and_the_cli() {
+    for (method, path) in [
+        ("POST", "/v1/apply"),
+        ("DELETE", "/v1/resources/Release/shop/web?now=true"),
+        ("POST", "/v1/rollback/Node/n1?to=1"),
+        ("POST", "/v1/backups/team/nightly/restore?replace=true"),
+        ("POST", "/v1/backups/team/nightly/restore-to/spare"),
+    ] {
+        assert!(signed_over_tls(method, path), "{method} {path}");
+        // (A node that does not lead, or has not the volume, passes each on with its signature.)
+        assert!(passed_on(method, path), "{method} {path}");
+    }
+    for (method, path) in [
+        ("POST", "/v1/run"),
+        ("POST", "/v1/tokens"),
+        ("POST", "/v1/lock/n1/passphrase"),
+        ("POST", "/v1/backups/team/nightly/now"),
+        ("GET", "/v1/resources/Node/n1"),
+        ("GET", "/v1/backups/team/nightly/restore"),
+        ("PUT", "/v1/apply"),
+        ("POST", "/v1/apply/more"),
+        ("DELETE", "/v1/resources"),
+        ("POST", "/apply"),
+    ] {
+        assert!(!signed_over_tls(method, path), "{method} {path}");
+    }
+}
+
 #[test]
 fn passed_on_is_one_list_for_the_nodes_and_the_cli() {
     assert!(passed_on(

@@ -481,6 +481,31 @@ text above, the safe way was taken, and each is said here:
   `kith run` spec, a lock's body, a volume file put), the leader refuses the mismatch
   under `required`, so it fails closed. Sign at the node that has the thing, and the
   admin's Cluster changes at the node that leads, until those hops carry as well.
+- **The admin signs over TLS too** (T-1360): `kith --server` signs an apply, a delete and a
+  rollback with the passphrase's key, as at the socket (`who=local socket`, target `*`), and
+  the TLS port takes that signature under the certificate of any Identity
+  (`access_sign::direct`): the request is then the admin's, relayed and logged as one from a
+  socket is, so format 7 can check its access changes in a snapshot. The audit log names the
+  Identity it came under, and has a line for one that does not hold too.
+  - **On those three and a restore alone.** The signature is for every node, and on a route
+    whose nonce no log entry keeps a taken node could send it again to another: a `kith run`,
+    and hold what it runs. Any other route refuses it over an Identity's connection, before
+    the body is read.
+  - **A restore writes no spec**, so kithd takes it from an Identity by its Roles at the
+    volume's own node, unsigned, under `required` too. The CLI asks so first, and signs only
+    where kithd refuses that (another node's volume, or no such Role).
+  - **What the node says is not signed unseen.** The laptop takes the cluster's id from its
+    own `ca.crt`. From `/v1/signing` it takes only whether to sign: a lie there gets an
+    unsigned change, which the cluster refuses. But a verb that reads and writes back
+    (`switch`, `machine rm`) signs what the node answered, and a taken one answers with what
+    it wants signed. So the CLI holds each answer to the kind, namespace and name it asked
+    for, shows the whole change and signs it after a `yes` at a terminal; without one it
+    sends nothing. Nothing the node said is shortened: only a value out of the user's own
+    file is shown as its size and print, and a change of more than 64 KiB is refused. A Secret's
+    values alone are not put on a terminal unasked: they are said to be the node's, by length
+    and print, and `show` prints them before the `yes`. A verb is of this sort unless its code says its words are the user's own
+    (`Backend::typed`). `kith docker serve --server` has nobody to show it to: it serves reads.
+  - The key of the certificate itself signs nothing yet.
 - **"node:<name>" as a signer** (slice 5): taken only through `own_writes::admit`, with the
   node's own certificate key; see "A node signs its own writes".
 - **`required` is not refused while older nodes report**: kithd does not yet say its
@@ -491,7 +516,12 @@ text above, the safe way was taken, and each is said here:
   holds room: one MiB where it is empty (a GET), what its `Content-Length` says, or 96 MiB
   where it says none, given back once it is read. The TLS port's room is 128 MiB, and one
   node may hold 96 MiB of it, so no one node fills it for the others; the admin's socket has
-  a room of its own that no peer shares. A body that stops arriving for 15 s is let go (408),
+  a room of its own that no peer shares. Identities (people and pods) have a third, of 64 MiB,
+  of which one may hold 16 MiB, the most of one body they may send: they take no room from
+  the nodes, and one that stalls takes none but its own. Four that stall together fill it, for
+  up to 79 s at a time, so a body that says it is of one MiB at most has a room apart, of
+  16 MiB, 2 for each. The header is asked first: a pod's, one that is not the admin's, is for
+  another node or is out of time is refused with no body read and no room held. A body that stops arriving for 15 s is let go (408),
   and a request that waits 15 s for room is answered 503 (sent again).
 - The first `adminKey` is written unsigned, while the cluster is `open`; after that the
   key and `spec.signing` change only by a write the admin signed.

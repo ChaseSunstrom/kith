@@ -1197,6 +1197,69 @@ fn signed_membership_changes_reach_every_replica() {
     );
 }
 
+/// A laptop with an Identity that has no Role, and the admin's signature: over the TLS port of a node
+/// that does not lead, it turns signing on and deletes a third node (a taken one), at format 7. Every
+/// other member holds both. (Not behind KITH_E2E: it pulls nothing.)
+#[test]
+fn a_node_is_deleted_from_a_laptop_through_a_follower_under_required_signing() {
+    let (alpha, beta, gamma, id, key) = three_with_admin("signed_laptop");
+    let nodes = [("alpha", &alpha), ("beta", &beta), ("gamma", &gamma)];
+    wait_for("all three logs to hold the format 7 mark", || {
+        let marked = |log: String| log.contains(r#""payload":{"Normal":"MarkWitnessed"}"#);
+        nodes
+            .iter()
+            .all(|(_, node)| running_log_entries(node).is_some_and(marked))
+    });
+    // The CA is alpha's, and so is the certificate.
+    let laptop = alpha.dir.join("laptop");
+    std::fs::create_dir(&laptop).unwrap();
+    alpha.ok(&["identity", "cert", "alice", "--out", "laptop"]);
+    let said = alpha.kith(&["node", "status"]).1;
+    let leads = |name: &str| said.contains(&format!("leader:    {name}\n"));
+    // (Not alpha: it holds the CA key.)
+    let (through, taken) = match leads("beta") {
+        true => (&gamma, "beta"),
+        false => (&beta, "gamma"),
+    };
+    wait_for("the follower to know alice", || {
+        through
+            .kith(&["get", "identity/alice", "-o", "json"])
+            .1
+            .contains("publicKey")
+    });
+    let over_tls = |method: &str, path: &str, nonce: Option<u32>, body: Option<&str>| {
+        let mut curl = Command::new("curl");
+        curl.arg("--cert").arg(laptop.join("alice.crt"));
+        curl.arg("--key").arg(laptop.join("alice.key"));
+        let bytes = body.unwrap_or_default().as_bytes();
+        let header = nonce.map(|nonce| signed_by_admin(&id, "*", method, path, bytes, nonce));
+        let headers: Vec<(&str, &str)> = header.iter().map(|header| ("x-kith-signed", header.as_str())).collect();
+        let url = format!("https://{}{path}", through.address());
+        ask(curl, method, &url, &headers, body)
+    };
+    let required = serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" },
+        "spec": { "adminKey": key, "signing": "required" } }])
+    .to_string();
+    let (code, said) = over_tls("POST", "/v1/apply", Some(1), Some(&required));
+    assert_eq!(code, "200", "{said}");
+    wait_for("the follower to require signatures", || {
+        over_tls("GET", "/v1/signing", None, None).1.contains("\"required\"")
+    });
+    let path = format!("/v1/resources/Node/{taken}");
+    let (code, said) = over_tls("DELETE", &path, None, None);
+    assert_eq!(code, "403", "{said}");
+    let (code, said) = over_tls("DELETE", &path, Some(2), None);
+    assert_eq!(code, "200", "{said}");
+    let (code, said) = over_tls("DELETE", &path, Some(2), None);
+    assert!(code == "401" && said.contains("used already"), "{code} {said}");
+    wait_for("the other two to hold no such node", || {
+        nodes
+            .iter()
+            .filter(|(name, _)| *name != taken)
+            .all(|(_, node)| node.nodes().len() == 2)
+    });
+}
+
 /// Required signing at format 7 needs the public key in the signed body.
 /// Earlier formats are exercised on fixed stores in access_sign and raft.
 #[test]

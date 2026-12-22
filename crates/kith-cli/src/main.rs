@@ -830,7 +830,10 @@ enum DiskCommand {
 fn is_format(c: char) -> bool {
     matches!(c,
         '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'
+        // (Not of that category, and seen no better: fillers, a blank of Braille, and what picks a variant.)
+        | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{2800}'
+        | '\u{180b}'..='\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// `text` as a terminal shows it: a control or format character (a newline, an escape, a bidi
@@ -1036,6 +1039,42 @@ enum Backend {
 }
 
 impl Backend {
+    /// This cluster, for a change that is all the user's own words: what is typed, or in a file they gave.
+    /// Over `--server` such a change alone is signed with no more asked. One made of what the node
+    /// answered is not (a taken node answers what it likes, and every node takes what is signed): it is
+    /// shown whole first, and signed once the user has said so ([`agree`]).
+    fn typed(mut self) -> Backend {
+        if let Backend::Daemon(kithd) = &mut self {
+            kithd.typed = true;
+        }
+        self
+    }
+
+    /// Was anything signed yet, in this run, and sent to a node over TLS?
+    fn has_signed_over_tls(&self) -> bool {
+        matches!(self, Backend::Daemon(kithd) if matches!(kithd.route, Route::Node { .. })) && KEY.get().is_some()
+    }
+
+    /// For changes that go one by one, to be signed over `--server`: shows them all (`what`) and asks once,
+    /// and then each is signed with no more asked. Where the node says now that nothing is signed they
+    /// are left as they are: one that says otherwise a moment later has each of them shown.
+    fn agreed(self, what: impl FnOnce() -> String) -> Result<Backend, String> {
+        if let Backend::Daemon(kithd) = &self
+            && let Route::Node { server, .. } = &kithd.route
+        {
+            let status = signing_status(kithd)?;
+            if status["signing"] == "required" || (status["unsure"] == true && at_a_terminal()) {
+                let what = Shown {
+                    text: what(),
+                    secrets: 0,
+                };
+                agree(server, &what, || fail("there is no Secret in it"))?;
+                return Ok(self.typed());
+            }
+        }
+        Ok(self)
+    }
+
     /// Local changes go through here: nothing is saved unless `change` succeeds.
     fn local<T>(
         path: &Path,
@@ -1117,7 +1156,16 @@ impl Backend {
             Backend::Local(path) => Self::local(path, false, |store| Ok(store.list(kind).cloned().collect())),
             Backend::Daemon(socket) => {
                 let query = kind.map(|k| format!("?kind={k}")).unwrap_or_default();
-                request(socket, "GET", &format!("/v1/resources{query}"), b"")
+                let found: Vec<Resource> = request(socket, "GET", &format!("/v1/resources{query}"), b"")?;
+                let another = |r: &&Resource| kind.is_some_and(|kind| !r.kind.eq_ignore_ascii_case(kind));
+                match found.iter().find(another) {
+                    Some(r) => fail(format!(
+                        "kithd was asked for each {} and answered {}: that is not taken",
+                        kind.unwrap_or_default(),
+                        shown(&r.key())
+                    )),
+                    None => Ok(found),
+                }
             }
         }
     }
@@ -1128,7 +1176,11 @@ impl Backend {
                 let found = |store: &mut Store| store.get(key).cloned().ok_or(store::Error::NotFound(key.into()));
                 Self::local(path, false, found)
             }
-            Backend::Daemon(socket) => request(socket, "GET", &format!("/v1/resources/{}", escape(key)), b""),
+            Backend::Daemon(socket) => {
+                let found: Resource = request(socket, "GET", &format!("/v1/resources/{}", escape(key)), b"")?;
+                is_the_one_asked(&found, key)?;
+                Ok(found)
+            }
         }
     }
 
@@ -1162,10 +1214,24 @@ impl Backend {
     }
 }
 
+/// kithd answers for the resource it was asked for: one of another kind, namespace or name is not taken
+/// for it (what is read is written back, by the key it says).
+fn is_the_one_asked(found: &Resource, key: &str) -> Result<(), String> {
+    match found.key() == key {
+        true => Ok(()),
+        false => fail(format!(
+            "kithd was asked for {key} and answered {}: that is not taken",
+            shown(&found.key())
+        )),
+    }
+}
+
 struct Kithd {
     route: Route,
     /// How long it may stay silent.
     timeout: std::time::Duration,
+    /// What is changed is the user's own words ([`Backend::typed`]).
+    typed: bool,
 }
 
 /// The node name occupies one segment, even for the lock operations that use a query.
@@ -1347,8 +1413,15 @@ fn older_socket_hint() -> String {
 }
 
 /// What a reply that is not a yes says: API errors are `{"error": "..."}`; anything else
-/// (a malformed request) is plain text.
+/// (a malformed request) is plain text. It is a node's text, and goes to a terminal: as [`shown`], and a
+/// line of it after the first is set in, so that none passes for one of kith's own.
 fn refusal(body: &[u8]) -> String {
+    let said = said_in(body);
+    let lines: Vec<String> = said.trim_end().lines().map(shown).collect();
+    lines.join("\n  ")
+}
+
+fn said_in(body: &[u8]) -> String {
     let message = serde_json::from_slice::<serde_json::Value>(body).ok();
     let message = message.as_ref().and_then(|m| m["error"].as_str()).map(String::from);
     message.unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
@@ -1598,14 +1671,23 @@ static NO_PROMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// For a verb that serves: where kithd needs the admin's signature, ask for the passphrase now,
 /// once, before the first request (never in a request thread), and derive the key. A passphrase
-/// that comes out empty (no terminal, nothing on stdin) is refused here with a clear message.
+/// that comes out empty (no terminal, nothing on stdin) is refused here with a clear message. Whether
+/// what it serves is signed. Over `--server` nothing is: a Docker client's start, stop or removal
+/// writes back what the node said was there, and there is nobody to show that to ([`agree`]).
 #[cfg(feature = "docker")]
-fn sign_before_serving(backend: &Backend) -> Result<(), String> {
+fn sign_before_serving(backend: &Backend) -> Result<bool, String> {
+    let mut signs = false;
     if let Backend::Daemon(kithd) = backend {
         // (A kithd that is not up yet is no reason not to serve: its calls fail as they come.)
-        match request::<serde_json::Value>(kithd, "GET", "/v1/cluster", b"") {
+        match signing_status(kithd) {
             Err(e) => eprintln!("kith: kithd does not answer yet ({e}): serving; calls fail until it does"),
-            Ok(_) => {
+            Ok(status) if matches!(kithd.route, Route::Node { .. }) => {
+                if status["signing"] == "required" {
+                    eprintln!("kith: only reads are served: {SERVES_READS}");
+                }
+            }
+            Ok(status) => {
+                signs = status["signing"] == "required";
                 if let Err(e) = signed(kithd, "POST", "/v1/apply", b"") {
                     // (`fail` puts its `error: ` in front of what it is given: the same text, as `signed` says it.)
                     return fail(if e == format!("error: {NO_PASSPHRASE}") {
@@ -1618,8 +1700,13 @@ fn sign_before_serving(backend: &Backend) -> Result<(), String> {
         }
     }
     NO_PROMPT.store(true, std::sync::atomic::Ordering::SeqCst);
-    Ok(())
+    Ok(signs)
 }
+
+/// Why `kith docker serve --server` changes nothing under `signing: required`.
+#[cfg(feature = "docker")]
+const SERVES_READS: &str = "this cluster requires the admin's signature on a change (spec.signing: required), and kith docker serve \
+     signs none over --server. Run it on a node for that";
 
 /// The Cluster's `spec.adminKey` as kithd holds it, if it holds one.
 fn stored_admin_key(kithd: &Kithd) -> Result<Option<String>, String> {
@@ -1651,23 +1738,322 @@ fn made_of_empty(stored: Option<&str>, cluster: &str) -> bool {
 /// The admin's key from it, for the cluster kithd named: one cluster per run.
 static KEY: std::sync::OnceLock<ring::signature::Ed25519KeyPair> = std::sync::OnceLock::new();
 
-/// The signature a request to kithd's socket carries where the cluster says `signing: required`
-/// (none for a node over TLS, an open cluster, or a read of the node's own: kithd reads those as
-/// its own). A read another node may pass on is signed: the logs and a volume's files (kithd's
-/// and this crate's `passed_on`, kith-api). Its key is the passphrase's, salted with the cluster id kithd gives.
+/// Whether a request to a node over TLS is signed where the cluster says `signing: required`: what kithd
+/// takes the admin's signature with there ([`kith_api::signed_over_tls`]), but for a dry run, and for a
+/// restore only once kithd refused it unsigned ([`raw_status`]). All else is asked by the Roles of the
+/// Identity whose certificate this is:
+/// - a read, a dry run and `kith run` write no spec, and the certificate says who asks;
+/// - a volume's files, a blob, a disk, netboot, a token and `backup now` are the node's to write;
+/// - a peer, a drain, a lock and duress write a spec that no entry carries a person's signature for:
+///   signed or not, at the socket too, the cluster refuses them under `required`;
+/// - an Identity's certificate, the CA's, the node's status and a volume's move are the socket's alone.
+fn signed_over_tls(method: &str, path: &str) -> bool {
+    kith_api::signed_over_tls(method, path) && path != "/v1/apply?dryRun=true"
+}
+
+fn is_restore(path: &str) -> bool {
+    path.starts_with("/v1/backups/") && kith_api::signed_over_tls("POST", path)
+}
+
+/// Set where a node over TLS was asked whether to sign, and is of a kithd that does not know.
+static OLDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What kithd says of its cluster's id (`clusterId`) and of whether changes are signed (`signing`). A
+/// node over TLS says those alone, and `required` only once a change that is not signed is refused. Its
+/// id is not taken from it: the passphrase is stretched with the id, so a taken node is not to choose
+/// one. It is that of the CA the node's certificate was just checked against, and a node that says
+/// another is refused. `unsure`: the node says it is not `current` (it came back, and has not caught
+/// up), so that it knows of no signing may be old.
+fn signing_status(kithd: &Kithd) -> Result<serde_json::Value, String> {
+    let Route::Node { server, identity } = &kithd.route else {
+        return request(kithd, "GET", "/v1/cluster", b"");
+    };
+    let status: serde_json::Value = match raw_status(kithd, "GET", "/v1/signing", b"") {
+        Ok((_, said)) => serde_json::from_slice(&said).or_else(|e| fail(format!("reading kithd's reply: {e}")))?,
+        // (A kithd from before this route checks no signature here: it is asked as it always was.)
+        Err((403 | 404, _)) => {
+            OLDER.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(serde_json::json!({}));
+        }
+        Err((_, why)) => return Err(why),
+    };
+    let own = wire::cluster_id(identity).or_else(fail)?;
+    if status["clusterId"].as_str().is_some_and(|said| said != own) {
+        return fail(format!(
+            "{server} says it is of another cluster than {}: nothing is signed for it. Ask another node, and look at that one",
+            identity.join("ca.crt").display()
+        ));
+    }
+    let required = status["signing"] == "required" && status["bareRefused"] != false;
+    let signing = if required { "required" } else { "open" };
+    let unsure = !required && status["current"] == false;
+    Ok(serde_json::json!({ "clusterId": own, "signing": signing, "unsure": unsure }))
+}
+
+/// Is there a terminal to show something at, and to be answered at?
+fn at_a_terminal() -> bool {
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty");
+    tty.is_ok()
+}
+
+/// Shows `what`, a change made of what the node `server` answered, whole, and has the user say yes at the
+/// terminal before it is signed as the admin's. A Secret's values are not in it, and it says so: `show`
+/// has them printed (`whole`), and asks again. With no terminal nobody has seen it: refused.
+fn agree(server: &str, what: &Shown, whole: impl Fn() -> Result<Shown, String>) -> Result<(), String> {
+    use std::io::Write;
+    #[cfg(feature = "docker")]
+    if NO_PROMPT.load(std::sync::atomic::Ordering::SeqCst) {
+        return fail(SERVES_READS);
+    }
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty");
+    let Ok(mut tty) = tty else {
+        return fail(format!(
+            "this change is made of what {server} answered, and a node that was taken answers what it likes: it is \
+             signed only once you have seen it, at a terminal. Nothing was sent. Run this at a terminal, or on a \
+             node; in a script, write the change to a file and `kith apply -f` it"
+        ));
+    };
+    let mut say = |text: &str| {
+        let said = tty.write_all(text.as_bytes());
+        said.or_else(|e| fail(format!("/dev/tty: {e}")))
+    };
+    let ask = |what: &Shown| match what.secrets {
+        0 => format!(
+            "\n{}\nSign it, all {} lines above? (yes or no) ",
+            what.text,
+            what.text.lines().count()
+        ),
+        n => format!(
+            "\n{}\n{n} values of this Secret came from node {server} and are not shown. Type show to print them, or yes \
+             to sign them as they are. ",
+            what.text
+        ),
+    };
+    say(&format!(
+        "This is what will be signed as the admin's. It is made of what {server} answered: read it.\n"
+    ))?;
+    say(&ask(what))?;
+    let answers = std::fs::File::open("/dev/tty").or_else(|e| fail(format!("/dev/tty: {e}")))?;
+    let mut answers = std::io::BufReader::new(answers);
+    let mut answer = one_line(&mut answers);
+    if what.secrets > 0 && answer.as_deref() == Ok("show") {
+        say(&ask(&whole()?))?;
+        answer = one_line(&mut answers);
+    }
+    match answer.as_deref() {
+        Ok("yes") => Ok(()),
+        _ => fail("not signed: nothing was sent"),
+    }
+}
+
+/// The values of this command that no node had a word in, each with where it is from: `your FILE` (a
+/// module's bytes), or that kith made it. [`change_text`] says so of them, and shortens no others.
+static OWN_VALUES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Says that `value`, about to be sent, is from `whence` (as [`OWN_VALUES`] has it) and not from a node.
+fn own_value(value: &str, whence: String) {
+    let mut own = OWN_VALUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    own.push((value.to_string(), whence));
+}
+
+/// The most text a person is asked to read before a yes: past it a node could hide what it likes in the
+/// middle of it.
+const READABLE: usize = 64 << 10;
+
+/// A change as [`agree`] shows it.
+struct Shown {
+    text: String,
+    /// How many values of a Secret in it came from the node, and are said by their length and SHA-256.
+    secrets: usize,
+}
+
+/// `method path` with `body` as [`agree`] shows it: each resource whole, as it is sent, and nothing of
+/// the node's left out. A string over 4 KiB is where it stands only as its length, and whole after the
+/// rest, by its path. The values of a Secret alone are not put on a terminal unasked: each is said by its
+/// name, length and SHA-256, and that it came from the node, unless `bare`. `was` is the Secret as the
+/// node's history has it last. More than [`READABLE`] of it all is not shown to be agreed to, but refused.
+fn change_text(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    bare: bool,
+    was: impl Fn(&str) -> Option<Resource>,
+) -> Result<Shown, String> {
+    use serde_json::Value;
+    let print = |text: &str| format!("{} bytes, SHA-256 {}", text.len(), signing::sha256(text.as_bytes()));
+    /// Takes the long strings out of `value`, which is at `at`, into `long`.
+    fn part(value: &mut Value, at: &str, short: &dyn Fn(&str) -> Option<String>, long: &mut Vec<(String, String)>) {
+        match value {
+            Value::String(text) if text.len() > 4096 => match short(text) {
+                Some(said) => *text = said,
+                None => {
+                    let said = format!("({} bytes: whole below, as {at})", text.len());
+                    long.push((at.to_string(), std::mem::replace(text, said)));
+                }
+            },
+            Value::Array(all) => {
+                for (n, value) in all.iter_mut().enumerate() {
+                    part(value, &format!("{at}[{n}]"), short, long);
+                }
+            }
+            Value::Object(all) => {
+                for (name, value) in all {
+                    part(value, &format!("{at}.{name}"), short, long);
+                }
+            }
+            _ => {}
+        }
+    }
+    let own = OWN_VALUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let short = |text: &str| {
+        let (_, whence) = own.iter().find(|(own, _)| own == text)?;
+        Some(format!("({}, from {whence})", print(text)))
+    };
+    let (mut long, mut keys, mut secrets) = (Vec::new(), Vec::new(), 0);
+    let mut texts = vec![format!("{method} {path}")];
+    // (A body that is not read is not shown, and so not agreed to.)
+    let resources: Vec<Resource> = match body {
+        b"" => Vec::new(),
+        body => serde_json::from_slice(body).or_else(fail)?,
+    };
+    for resource in resources {
+        let key = resource.key();
+        let mut value = serde_json::to_value(&resource).or_else(fail)?;
+        if resource.kind == "Secret" && !bare {
+            let was = was(&key);
+            for part in ["data", "stringData"] {
+                let Some(entries) = value["spec"][part].as_object_mut() else {
+                    continue;
+                };
+                for (name, entry) in entries {
+                    let text = entry.as_str().map_or_else(|| entry.to_string(), String::from);
+                    if let Some(said) = short(&text) {
+                        *entry = said.into();
+                        continue;
+                    }
+                    secrets += 1;
+                    let known = was.as_ref().and_then(|was| {
+                        let then = &was.spec[part][name];
+                        let revision = was.metadata.revision?;
+                        let how = match then {
+                            Value::Null => "is not in",
+                            then if then == &*entry => "is the same in",
+                            _ => "differs from",
+                        };
+                        Some(format!("; it {how} revision {revision}, as the node tells it"))
+                    });
+                    *entry = format!("({}, from the node{})", print(&text), known.unwrap_or_default()).into();
+                }
+            }
+        }
+        part(&mut value, &key, &short, &mut long);
+        texts.push(serde_json::to_string_pretty(&value).or_else(fail)?);
+        keys.push(key);
+    }
+    for (at, whole) in &long {
+        texts.push(format!("\n{at}, {} bytes:", whole.len()));
+        texts.push(serde_json::to_string(whole).or_else(fail)?);
+    }
+    // (JSON writes a line break in a value as two characters: each line here is one of its own.)
+    let lines = texts.iter().flat_map(|text| text.lines()).map(escaped);
+    let text: String = lines.map(|line| line + "\n").collect();
+    if text.len() > READABLE {
+        let key = keys.first().map_or(String::new(), |key| escaped(key));
+        return fail(format!(
+            "what this would sign was read from the node, and is {} KiB: too much to be read before a yes, so it is not \
+             signed. Nothing was sent. Save it (kith get {key} -o yaml > FILE), read and change it there, and \
+             kith apply -f FILE",
+            text.len().div_ceil(1024)
+        ));
+    }
+    Ok(Shown { text, secrets })
+}
+
+/// `text` for a terminal with nothing left out: a character that would move or hide text (see [`shown`])
+/// is written as its number.
+fn escaped(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c.is_control() || is_format(c) {
+            true => line.extend(c.escape_unicode()),
+            false => line.push(c),
+        }
+    }
+    line
+}
+
+/// What a refusal of a signature, or for want of one, leaves the user to look at.
+fn refusal_hint(kithd: &Kithd, signed: bool, why: &str) -> String {
+    let Route::Node { server, .. } = &kithd.route else {
+        return signature_hint(why).into();
+    };
+    match signed {
+        true => signature_hint(why).into(),
+        // (Refused as unsigned, here or by the leader it was passed to, or for want of a Role where the
+        // admin's signature would have done.)
+        false
+            if why.contains("is refused under spec.signing: required")
+                || why.contains("an unsigned caller passed on by node")
+                || (OLDER.load(std::sync::atomic::Ordering::SeqCst) && why.contains("no Role bound to it")) =>
+        {
+            format!(
+                "\n{server} did not ask for the admin's signature, which this needs. It may only be behind: ask another \
+                 control node. If {server} goes on so, its kithd is older than signing over --server: update it"
+            )
+        }
+        false => String::new(),
+    }
+}
+
+fn signature_hint(why: &str) -> &'static str {
+    if why.contains("the signature is not local socket's over this request") {
+        "\nIs the passphrase right? It is not the one this cluster's admin key was made of"
+    } else if why.contains("the signature expired") || why.contains("the signature lasts past this node's clock") {
+        "\nCheck this machine's clock: a signature says when it was made, and holds for five minutes"
+    } else {
+        ""
+    }
+}
+
+/// The signature a request carries where the cluster says `signing: required` (none for an open
+/// cluster, or a read of the node's own: kithd reads those as its own). At kithd's socket a read
+/// another node may pass on is signed: the logs and a volume's files (kithd's and this crate's
+/// `passed_on`, kith-api). Over TLS, what [`signed_over_tls`] says. Its key is the passphrase's, salted
+/// with the cluster's id ([`signing_status`]).
 fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option<String>, String> {
-    if (matches!(method, "GET" | "HEAD") && !kith_api::passed_on(method, path))
-        || !matches!(kithd.route, Route::Socket(_))
-    {
+    let asked_for = match kithd.route {
+        Route::Socket(_) => !matches!(method, "GET" | "HEAD") || kith_api::passed_on(method, path),
+        Route::Node { .. } => signed_over_tls(method, path),
+    };
+    if !asked_for {
         return Ok(None);
     }
-    let status: serde_json::Value = request(kithd, "GET", "/v1/cluster", b"")?;
-    if status["signing"] != "required" && !SIGN_ANYWAY.load(std::sync::atomic::Ordering::SeqCst) {
+    let status = signing_status(kithd)?;
+    // (Where the node cannot say, a passphrase at hand signs, and with none kithd decides.)
+    let unsure = status["unsure"] == true;
+    if status["signing"] != "required" && !unsure && !SIGN_ANYWAY.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
     }
     let Some(cluster) = status["clusterId"].as_str() else {
         return fail("kithd gave no cluster id to sign with: update kithd");
     };
+    if let Route::Node { server, .. } = &kithd.route
+        && !kithd.typed
+    {
+        // (Nobody is there to be shown it: it goes unsigned, as to an open cluster, and kithd decides.)
+        if unsure && !at_a_terminal() {
+            return Ok(None);
+        }
+        // (What the Secret was is the same node's word, and is said to be.)
+        let was = |key: &str| {
+            let all: Vec<Revision> =
+                request(kithd, "GET", &format!("/v1/history/{}", escape(key)), b"").unwrap_or_default();
+            let last = all.into_iter().max_by_key(|was| was.resource.metadata.revision);
+            last.map(|was| was.resource).filter(|was| was.key() == key)
+        };
+        let show = |bare| change_text(method, path, body, bare, was);
+        agree(server, &show(false)?, || show(true))?;
+    }
     // (The key is derived once per run: PBKDF2 at 600000 rounds is the slow part, and a follow polls.)
     let key = match KEY.get() {
         Some(key) => key,
@@ -1678,7 +2064,11 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
                         "this cluster began requiring the admin's signature after kith docker serve started: restart it",
                     );
                 }
-                let typed = admin_passphrase("The admin's passphrase, which signs this change: ", false)?;
+                let typed = match admin_passphrase("The admin's passphrase, which signs this change: ", false) {
+                    Ok(typed) if unsure && typed.is_empty() => return Ok(None),
+                    Err(_) if unsure => return Ok(None),
+                    typed => typed?,
+                };
                 // (An empty one signs only a cluster whose key an older kith made of it, so that cluster keeps
                 // its writes until its owner sets a real key. `kith admin key` makes no new empty one.)
                 if typed.is_empty() && !made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster) {
@@ -1718,13 +2108,42 @@ fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, 
 /// The same, with kithd's status: the reply's status and body, or a refusal's status (0 when
 /// kithd was not reached) and why.
 fn raw_status(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), (u16, String)> {
+    let sign = || signed(kithd, method, path, body);
+    if matches!(kithd.route, Route::Socket(_)) || !(method == "POST" && is_restore(path)) {
+        // (Before the connection: a signed write first asks kithd for its cluster's id.)
+        return exchange(kithd, method, path, body, sign().map_err(|e| (0, e))?);
+    }
+    // A restore writes no spec, so kithd takes it from an Identity whose Roles allow it, at the node
+    // that has the volume. The passphrase is asked for only once kithd has said that is not enough.
+    let (status, why) = match exchange(kithd, method, path, body, None) {
+        Err((status, why)) if status == 403 || why.contains("an unsigned caller passed on by node") => (status, why),
+        done => return done,
+    };
+    match sign() {
+        Ok(Some(signature)) => exchange(kithd, method, path, body, Some(signature)),
+        Ok(None) => Err((status, why)),
+        Err(e) => Err((
+            status,
+            format!(
+                "{why}\nThe admin's signature would do, but {}",
+                e.trim_start_matches("error: ")
+            ),
+        )),
+    }
+}
+
+/// One request and its answer, with the signature it carries, if any.
+fn exchange(
+    kithd: &Kithd,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    signature: Option<String>,
+) -> Result<(u16, Vec<u8>), (u16, String)> {
     use std::io::Write;
     let plain = |e: String| (0u16, e);
-    // (Before the connection: a signed write first asks kithd for its cluster's id.)
-    let signed = match signed(kithd, method, path, body).map_err(plain)? {
-        Some(header) => format!("{}: {header}\r\n", signing::SIGNED),
-        None => String::new(),
-    };
+    let is_signed = signature.is_some();
+    let signed = signature.map_or(String::new(), |header| format!("{}: {header}\r\n", signing::SIGNED));
     let mut stream = connect(kithd).map_err(plain)?;
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: kithd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{signed}\r\n",
@@ -1768,7 +2187,13 @@ fn raw_status(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<(u
         .and_then(|status| status.parse::<u16>().ok())
         .unwrap_or(0);
     if !(200..300).contains(&status) {
-        return Err((status, format!("error: {}", refusal(body))));
+        let why = refusal(body);
+        // (A restore is asked unsigned first, whatever the node: `raw_status` says what is to be done.)
+        let hint = match !is_signed && is_restore(path) {
+            true => String::new(),
+            false => refusal_hint(kithd, is_signed, &why),
+        };
+        return Err((status, format!("error: {why}{hint}")));
     }
     // (A reply cut short is not the reply: a blob that came through another node, say.)
     let said = head.lines().find_map(|line| line.strip_prefix("content-length:"));
@@ -1816,12 +2241,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 Some(identity) => Ok(Backend::Daemon(Kithd {
                     route: Route::Node { server, identity },
                     timeout,
+                    typed: false,
                 })),
                 None => fail("--server needs --identity DIR: the identity kithd is to see (kith identity makes one)"),
             },
             (None, None, Some(socket)) => Ok(Backend::Daemon(Kithd {
                 route: Route::Socket(socket),
                 timeout,
+                typed: false,
             })),
             (None, None, None) => {
                 fail("no kithd socket: set --socket, --server or --context, or --store for a store file")
@@ -1855,7 +2282,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             // (The backend first: one that cannot be reached makes no socket.)
             let backend = backend()?;
-            sign_before_serving(&backend)?;
+            let signs = sign_before_serving(&backend)?;
             let store = docker_store::DockerStore(backend, node);
             let listener = kith_docker::listen(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             eprintln!(
@@ -1863,6 +2290,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 path.display(),
                 path.display()
             );
+            if signs {
+                eprintln!(
+                    "kith: every change asked for there is signed as the admin's while this runs: whoever may open {} is the admin",
+                    path.display()
+                );
+            }
             kith_docker::serve_with(listener, Some(Box::new(store)));
             return Ok(ExitCode::SUCCESS);
         }
@@ -1898,7 +2331,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             return Ok(ExitCode::from(u8::from(counts[0] + counts[1] > 0)));
         }
         Command::Apply { files, dry_run } => {
-            for change in backend()?.apply(load(&files)?, dry_run)? {
+            for change in backend()?.typed().apply(load(&files)?, dry_run)? {
                 let what = match change.action {
                     Action::Created => "created",
                     Action::Updated => "updated",
@@ -2026,7 +2459,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
         Command::Delete { target, now } => {
             let key = target.key(&backend)?;
-            let answer = backend()?.delete_with(&key, now)?;
+            let answer = backend()?.typed().delete_with(&key, now)?;
             println!("{}", deletion_message(&key, &answer, now));
         }
         Command::Run { on, via, argv } => {
@@ -2057,7 +2490,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             stream_logs(&kithd, &path, tail, follow, &mut std::io::stdout())?;
         }
-        Command::Launch(launch) => return launch::launch(launch, &backend()?),
+        Command::Launch(launch) => return launch::launch(launch, &backend()?.typed()),
         Command::Ps(ps) => launch::ps(&ps, &backend()?)?,
         Command::History { target } => {
             let history = backend()?.history(&target.key(&backend)?)?;
@@ -2070,7 +2503,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Rollback { target, to, base } => {
             let key = target.key(&backend)?;
             let change = match base {
-                None => backend()?.rollback(&key, to)?,
+                None => backend()?.typed().rollback(&key, to)?,
                 Some(base) => {
                     // (The revision `to` as it was, laid over the head that was read: the store refuses it if that moved.)
                     let backend = backend()?;
@@ -2080,6 +2513,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         .find(|was| was.resource.metadata.revision == Some(to))
                         .ok_or_else(|| format!("error: {key} has no revision {to}"))?;
                     let mut resource = was.resource;
+                    is_the_one_asked(&resource, &key)?;
                     resource.metadata.revision = Some(base);
                     backend
                         .apply(vec![resource], false)?
@@ -2185,7 +2619,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     replace,
                 },
         } => {
-            let Backend::Daemon(kithd) = backend()? else {
+            let Backend::Daemon(kithd) = backend()?.typed() else {
                 return fail("a backup is restored by kithd: leave out --store");
             };
             let mut path = format!(
@@ -2720,7 +3154,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let Backend::Daemon(kithd) = &backend else {
                 return fail("the admin's key is set through kithd: leave out --store");
             };
-            let status: serde_json::Value = request(kithd, "GET", "/v1/cluster", b"")?;
+            let status: serde_json::Value = signing_status(kithd)?;
             let Some(cluster_id) = status["clusterId"].as_str() else {
                 return fail("kithd gave no cluster id to derive the key with: update kithd");
             };
@@ -2759,6 +3193,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("certificates are made by kithd: leave out --store");
             };
+            if let Route::Node { server, .. } = &kithd.route {
+                return fail(format!(
+                    "kithd makes certificates at its own socket alone, not over --server {server}: run kith identity cert on the node that holds the CA"
+                ));
+            }
             // The key is made here: only its public half is sent, which kithd signs, and the private
             // half never leaves this machine (T-1407). A kithd older than this makes the key itself,
             // and says so by its reply's key, which is then the one written.
@@ -2856,7 +3295,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             for (role, file) in [("controller", controller), ("admission", admission)] {
                 let Some(file) = file else { continue };
                 let module = std::fs::read(&file).map_err(|e| format!("error: reading {}: {e}", file.display()))?;
-                definition.spec[role] = serde_json::json!({ "wasm": base64(&module) });
+                let module_text = base64(&module);
+                own_value(&module_text, format!("your {}", file.display()));
+                definition.spec[role] = serde_json::json!({ "wasm": module_text });
                 said.push(format!(
                     "{}: {role} is {} ({} bytes)",
                     definition.key(),
@@ -3026,7 +3467,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 println!("{pushed} pushed ({signed})");
                 return Ok(ExitCode::SUCCESS);
             }
-            for change in backend()?.apply(vec![package.resource().or_else(fail)?], false)? {
+            for change in backend()?
+                .typed()
+                .apply(vec![package.resource().or_else(fail)?], false)?
+            {
                 let what = match change.action {
                     Action::Created => "created",
                     Action::Updated => "updated",
