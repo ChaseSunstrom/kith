@@ -409,6 +409,14 @@ enum BlobCommand {
 
 #[derive(Subcommand)]
 enum VolumeCommand {
+    /// Hand a replicated volume to an existing copy after a final sync
+    Move {
+        name: String,
+        #[arg(long, value_name = "NODE")]
+        to: String,
+        #[arg(short, long, default_value = DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
     /// Copy what is in the directory PATH (or the file PATH) into the Volume NAME, beside
     /// what is there; with - as PATH, a tar from standard input
     Put {
@@ -2071,6 +2079,42 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let route =
                 |namespace: &str, name: &str| format!("/v1/volumes/{}/{}/files", escape(namespace), escape(name));
             match command {
+                VolumeCommand::Move { name, to, namespace } => {
+                    for part in [&name, &namespace, &to] {
+                        kith_api::check_name(part)?;
+                    }
+                    let mut client = kithd;
+                    let start = std::time::Instant::now();
+                    let path = format!("/v1/volume-move/{namespace}/{name}?to={to}");
+                    let _: serde_json::Value = request(&client, "POST", &path, b"")?;
+                    let path = format!("/v1/resources/Volume/{namespace}/{name}");
+                    loop {
+                        client.timeout = timeout.saturating_sub(start.elapsed());
+                        if client.timeout.is_zero() {
+                            return fail(format!(
+                                "{name}: still waiting for {to} to become primary (--timeout). Check the Volume status before retrying"
+                            ));
+                        }
+                        let result: serde_json::Value = request(&client, "GET", &path, b"")?;
+                        let status = &result["status"];
+                        if status["primary"] == to {
+                            println!("{name}: {to} is now primary");
+                            break;
+                        }
+                        let error = &status["move-error"];
+                        if error["to"] == to {
+                            return fail(format!(
+                                "{name}: {}",
+                                error["why"].as_str().unwrap_or("handover failed")
+                            ));
+                        }
+                        std::thread::sleep(
+                            timeout
+                                .saturating_sub(start.elapsed())
+                                .min(std::time::Duration::from_secs(1)),
+                        );
+                    }
+                }
                 VolumeCommand::Put { name, path, namespace } => {
                     let route = route(&namespace, &name);
                     let done = if path.as_os_str() == "-" {

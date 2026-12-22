@@ -133,6 +133,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         )
         .route("/v1/duress", post(crate::crypt::duress_all))
         .route("/v1/seats/{name}/activity", post(crate::seats::activity))
+        .route("/v1/volume-move/{namespace}/{name}", post(volume_move))
         .route("/v1/drain/{name}", get(drain_plan).post(drain_set))
         // (The network boot file is 40 MB.)
         .route(
@@ -714,6 +715,57 @@ fn drains_here(shared: &Shared) -> Result<(), ApiError> {
         )),
         false => Ok(()),
     }
+}
+
+#[derive(Deserialize)]
+struct Move {
+    to: String,
+}
+
+/// Request the same final sync as a drain. Only the scheduler may switch
+/// the primary after checking the placement and the replica's answer.
+async fn volume_move(
+    State(shared): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    Path((namespace, name)): Path<(String, String)>,
+    Query(Move { to }): Query<Move>,
+) -> Reply<serde_json::Value> {
+    if !matches!(caller, Caller::Admin) || shared.view.borrow().is_some() {
+        return Err(ApiError::Refused(
+            "ask a control node as an administrator to move a Volume".into(),
+        ));
+    }
+    for part in [&namespace, &name, &to] {
+        kith_api::check_name(part).map_err(|why| ApiError::Store(Error::Invalid(why)))?;
+    }
+    let key = format!("Volume/{namespace}/{name}");
+    let _ = read(&shared, |store| {
+        let volume = store.get(&key).ok_or_else(|| Error::NotFound(key.clone()))?;
+        let status = volume.status.as_ref().unwrap_or(&serde_json::Value::Null);
+        if status["move"].is_string() || !status["handover"].is_null() {
+            return Err(Error::Conflict(format!("{key} already has a handover in progress")));
+        }
+        let dir = crate::volumes::dir(store, &namespace, &name)
+            .ok_or_else(|| Error::Invalid(format!("{key} cannot be mounted")))?;
+        if dir.node == to
+            || volume.spec["replicas"].as_u64().unwrap_or(1) < 2
+            || !status["replicas"]
+                .as_array()
+                .is_some_and(|copies| copies.iter().any(|copy| *copy == to))
+        {
+            return Err(Error::Invalid(format!(
+                "{key}: {to} must hold a replica and cannot be the primary"
+            )));
+        }
+        Ok(())
+    })?;
+    let fields = serde_json::Map::from_iter([
+        ("move".into(), to.clone().into()),
+        ("move-error".into(), serde_json::Value::Null),
+    ]);
+    let statuses = vec![(key.clone(), fields)];
+    change(&shared, &caller, "volume move", vec![key], Command::Patch { statuses }).await?;
+    Ok(Json(serde_json::json!({"to":to})))
 }
 
 /// What `kith node drain` would do to what runs on the node (`GET /v1/drain/NAME`): one line
@@ -2620,6 +2672,49 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
     /// A drain is an apply of the Node: who may not apply Nodes drains none, who may only
     /// read sees the plan and changes nothing, both are in the audit log; a node that does
     /// not exist is not an empty node, and a worker's view is not asked for a plan.
+    #[tokio::test]
+    async fn replicas_move_rejects_a_non_replica_and_requires_an_administrator() {
+        let root = std::env::temp_dir().join(format!("kith-volume-move-{}", std::process::id()));
+        let shared = crate::replica(None, &root, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        let key = "Volume/default/data";
+        {
+            let mut state = shared.store.lock().unwrap();
+            let volume = serde_json::json!({
+                "apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"data"},
+                "spec":{"node":"a","path":"dir","replicas":2}
+            });
+            state.store.apply(serde_json::from_value(volume).unwrap()).unwrap();
+            state
+                .store
+                .set_status(key, Some(serde_json::json!({"primary":"a","replicas":["b"]})))
+                .unwrap();
+        }
+        let ask = |who, to: &str| {
+            volume_move(
+                State(shared.clone()),
+                Extension(who),
+                Path(("default".into(), "data".into())),
+                Query(Move { to: to.into() }),
+            )
+        };
+        assert!(matches!(
+            ask(Caller::Identity("bob".into()), "b").await,
+            Err(ApiError::Refused(_))
+        ));
+        assert!(ask(Caller::Admin, "a").await.is_err());
+        assert!(ask(Caller::Admin, "c").await.is_err());
+        assert!(ask(Caller::Admin, "b").await.is_ok());
+        {
+            let state = shared.store.lock().unwrap();
+            let status = state.store.get(key).unwrap().status.as_ref().unwrap();
+            assert_eq!(status["move"], "b");
+            assert_eq!(status["primary"], "a");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn drain_is_an_apply_of_the_node_by_who_may_and_is_audited() {
         let dir = std::env::temp_dir().join(format!("kithd-drain-may-{}", std::process::id()));

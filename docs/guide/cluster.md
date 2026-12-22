@@ -95,6 +95,10 @@ the plan allowed 0.3 ms).
   `--mesh`, or listening on one address) stays at its LAN address, and so does a worker; a node
   with no mesh key does not hold the others back, but the leader stays on the LAN while a control
   node has none.
+- A blob transfer tries the mesh address first. If the connection fails, it can
+  reach the same holder at the LAN address the leader kept. An encrypted node
+  also saves both contacts for its next boot, when its tunnel may still be down.
+  A roaming node has no LAN fallback.
 - The move is reversible: when a moved node stops saying it serves the API on the mesh (it
   restarted without `--mesh`, or with a `--listen` of its own), or the leader's handshake with it
   is more than six minutes old (or missing, once the leader has been looking for six minutes),
@@ -722,6 +726,13 @@ program's. `sh ci/vm.sh --test pods` runs this around a drain: the Job waits whi
 drained, then resumes from the step it left.
 
 ### Encrypting a node that was installed plain
+
+**Check both boot slots.** Every installed kith OS image, including the fallback, must
+declare that it can resume encryption after a power cut. A fresh install with one image
+only needs that image. If the command names an older image, update the node until
+both slots have a compatible release, then retry. The check runs before writing the
+key and again at the next boot before the first chunk. A conversion already under
+way resumes from its journal.
 
 ```sh
 kith node drain n1                # nothing may be left running on n1

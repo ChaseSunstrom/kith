@@ -2203,3 +2203,52 @@ fn backup_restore_into_and_replace_are_explicit_on_the_wire() {
         ]
     );
 }
+
+#[test]
+fn replicas_move_waits_until_the_selected_copy_is_primary() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let sb = Sandbox::short("volume-move");
+    let polls = AtomicUsize::new(0);
+    let (socket, seen) = fake_kithd(&sb, move |method, _, _| {
+        if method == "POST" {
+            return r#"{"to":"b"}"#.into();
+        }
+        let primary = if polls.fetch_add(1, Ordering::Relaxed) == 0 {
+            "a"
+        } else {
+            "b"
+        };
+        serde_json::json!({"status":{"primary":primary}}).to_string()
+    });
+    let (code, out, err) = kith_at(
+        &socket.0,
+        &["volume", "move", "data", "--to", "b", "-n", "team", "--timeout", "5"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("primary") && out.contains("data") && out.contains('b'),
+        "{out}"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "POST /v1/volume-move/team/data?to=b ",
+            "GET /v1/resources/Volume/team/data ",
+            "GET /v1/resources/Volume/team/data "
+        ]
+    );
+}
+
+#[test]
+fn replicas_move_surfaces_the_failure_instead_of_claiming_success() {
+    let sb = Sandbox::short("volume-move-error");
+    let (socket, _) = fake_kithd(&sb, |method, _, _| {
+        if method == "POST" {
+            return r#"{"to":"b"}"#.into();
+        }
+        r#"{"status":{"primary":"a","move-error":{"to":"b","why":"sync was refused"}}}"#.into()
+    });
+    let (code, _, err) = kith_at(&socket.0, &["volume", "move", "data", "--to", "b", "--timeout", "2"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("sync was refused"), "{err}");
+}

@@ -1634,6 +1634,7 @@ impl Controller {
             let crate::claims::Granted {
                 devices,
                 seat,
+                sockets,
                 classes,
                 dmem,
                 refused: unusable,
@@ -1817,7 +1818,12 @@ impl Controller {
                         Run::Exec(_) => Vec::new(),
                     };
                     let said = env.iter().map(value).collect::<Result<Vec<_>, String>>()?;
-                    Ok(from.into_iter().chain(said).collect::<Vec<_>>())
+                    let mut values = from;
+                    values.extend(said);
+                    if matches!(unit, Run::Container(_)) {
+                        seat_env(&mut values, &sockets);
+                    }
+                    Ok(values)
                 })
                 .collect();
             let files: Vec<_> = units.iter().map(|unit| files_of(shared, &namespace, unit)).collect();
@@ -3450,6 +3456,16 @@ fn env_value(shared: &Shared, namespace: &str, var: &EnvVar) -> Result<String, S
     ))
 }
 
+/// Add the seat's defaults after envFrom and explicit variables. A value
+/// from the workload, even an empty one, takes precedence.
+fn seat_env(env: &mut Vec<(String, String)>, sockets: &[(&str, String)]) {
+    for (name, socket) in sockets {
+        if !env.iter().any(|(set, _)| set == name) {
+            env.push(((*name).into(), format!("/run/seat/{socket}")));
+        }
+    }
+}
+
 /// The variables a container's `envFrom` comes to: every key of each map, in their order.
 fn env_from(shared: &Shared, namespace: &str, c: &Container) -> Result<Vec<(String, String)>, String> {
     let mut env = Vec::new();
@@ -3550,7 +3566,8 @@ fn hides_resolv(mounts: &[kith_runtime::Mount]) -> Option<String> {
         let at = Path::new(&m.container);
         Path::new(RESOLV).starts_with(at) && at != Path::new(RESOLV) && at != Path::new("/")
     };
-    // (The runtime binds mounts in order: its own file's mount must come after the one over it.)
+    // (The runtime binds mounts in the order `bind_order` gives: its own file's mount must come
+    // after the one over it.)
     let at = mounts.iter().position(over)?;
     let hiding = &mounts[at];
     (!mounts[at..].iter().any(own)).then(|| {
@@ -3560,6 +3577,12 @@ fn hides_resolv(mounts: &[kith_runtime::Mount]) -> Option<String> {
             hiding.container.trim_end_matches('/')
         )
     })
+}
+
+/// Puts `mounts` in the order the runtime binds them: parents first, so a mount over a directory
+/// never hides a mount made under it. Stable, so mounts at one depth keep the order they came in.
+fn bind_order(mounts: &mut [kith_runtime::Mount]) {
+    mounts.sort_by_key(|m| Path::new(&m.container).components().count());
 }
 
 /// What a unit of replica `replica` mounts, from the Volumes its workload's mounts come to: only a
@@ -3899,16 +3922,19 @@ async fn prepare(
             }
         }
     }
-    if matches!(slot.run, Run::Container(_))
-        && let Some(why) = hides_resolv(&unit.mounts)
-    {
-        return Err(why);
-    }
     if let Some(Resources { cpu, memory, .. }) = resources {
         unit.memory_bytes = memory.as_ref().map(|q| q.value() as u64);
         unit.cpu_millis = cpu.as_ref().map(|q| (q.value() * 1000.0).round() as u64);
     }
     mount_input(state, Path::new("/sys"), id, slot, &mut unit)?;
+    // (Last, once every mount is in: the runtime binds them in this order, and `hides_resolv`
+    // reads it as the runtime will.)
+    bind_order(&mut unit.mounts);
+    if matches!(slot.run, Run::Container(_))
+        && let Some(why) = hides_resolv(&unit.mounts)
+    {
+        return Err(why);
+    }
     let log = |ext: &str| {
         let path = logs.join(format!("{id}.{ext}"));
         File::options()
@@ -4106,6 +4132,33 @@ fn signers(rules: &[(String, Vec<String>)], image: &str, template: &[String]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claims_seat_env_sets_wayland_and_pipewire_unless_the_workload_does() {
+        let sockets = [
+            ("WAYLAND_DISPLAY", "wayland-2".into()),
+            ("PIPEWIRE_REMOTE", "pw_1".into()),
+        ];
+        let mut env = Vec::new();
+        seat_env(&mut env, &sockets);
+        assert_eq!(
+            env,
+            [
+                ("WAYLAND_DISPLAY".into(), "/run/seat/wayland-2".into()),
+                ("PIPEWIRE_REMOTE".into(), "/run/seat/pw_1".into())
+            ]
+        );
+        let mut custom = vec![
+            ("WAYLAND_DISPLAY".into(), String::new()),
+            ("XDG_RUNTIME_DIR".into(), "/custom".into()),
+        ];
+        seat_env(&mut custom, &sockets);
+        seat_env(&mut custom, &sockets);
+        assert_eq!(custom.len(), 3);
+        assert_eq!(custom[0].1, "");
+        assert_eq!(custom[1].1, "/custom");
+        assert_eq!(custom[2], env[1]);
+    }
 
     fn rolling_owner(status: &Value) -> Resource {
         serde_json::from_value(json!({
@@ -5450,6 +5503,38 @@ mod tests {
         // Before it, the file is hidden by the mount over it.
         assert!(hides_resolv(&[at("/etc/resolv.conf"), at("/etc")]).is_some());
         assert_eq!(hides_resolv(&[]), None);
+    }
+
+    /// A mount over a directory hides the mounts made under it that come before it: the runtime
+    /// binds parents first, whatever order a template lists its mounts in.
+    #[test]
+    fn mounts_are_bound_parents_first() {
+        let at = |container: &str| kith_runtime::Mount {
+            host: "/h".into(),
+            container: container.into(),
+            read_only: false,
+            give: false,
+            part: None,
+            held: None,
+        };
+        let names = |mounts: &[kith_runtime::Mount]| mounts.iter().map(|m| m.container.clone()).collect::<Vec<_>>();
+        // A Volume at /data/db listed before the scratch at /data.
+        let mut mounts = vec![at("/data/db"), at("/data")];
+        bind_order(&mut mounts);
+        assert_eq!(names(&mounts), ["/data", "/data/db"]);
+        // Two nested Volumes listed child first.
+        let mut mounts = vec![at("/data/cache"), at("/data")];
+        bind_order(&mut mounts);
+        assert_eq!(names(&mounts), ["/data", "/data/cache"]);
+        // Mounts at one depth keep their order, and a deeper one comes after its parent.
+        let mut mounts = vec![at("/b/deep/x"), at("/b"), at("/a")];
+        bind_order(&mut mounts);
+        assert_eq!(names(&mounts), ["/b", "/a", "/b/deep/x"]);
+        // Once sorted, a mount at the resolver file is bound after the one over its directory,
+        // so nothing hides it.
+        let mut mounts = vec![at("/etc/resolv.conf"), at("/etc")];
+        bind_order(&mut mounts);
+        assert_eq!(hides_resolv(&mounts), None);
     }
 
     #[test]

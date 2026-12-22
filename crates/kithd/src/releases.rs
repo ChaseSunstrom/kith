@@ -646,7 +646,7 @@ fn newers(store: &Store) -> Newer<'_> {
         let found = inputs(store, release, true).ok()?;
         (found.1.spec["version"] != installed).then(|| (release.key(), found))
     };
-    store.list(Some("Release")).filter_map(upgrade).collect()
+    crate::resource_index(store.list(Some("Release")).filter_map(upgrade))
 }
 
 /// Drop the renders of what is gone, and the upgrade of each Release that has none to preview.

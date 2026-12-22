@@ -1491,6 +1491,34 @@ fn a_backup_says_how_often_and_sends_keys_over_tls_only() {
 }
 
 #[test]
+fn seat_socket_names_have_no_slashes() {
+    let seat = |field: &str, name: &str| {
+        let name = serde_json::to_string(name).unwrap();
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Seat\nmetadata: {{ name: desk }}\nspec: {{ node: a, {field}: {name} }}\n"
+        );
+        Resource::from_source(&text).unwrap().remove(0).map_err(|e| e.msg)
+    };
+    for field in ["wayland", "pipewire"] {
+        for name in ["wayland-1", "pw_3.sock", &"a".repeat(97)] {
+            assert_eq!(seat(field, name).unwrap().spec[field], name);
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "/outside",
+            "../escape",
+            "bad\nname",
+            &"a".repeat(98),
+        ] {
+            assert!(seat(field, bad).unwrap_err().contains(field), "{field} {bad:?}");
+        }
+    }
+}
+
+#[test]
 fn a_volumes_replicas_are_at_least_itself_and_synced_no_more_often_than_every_ten_seconds() {
     let volume = |spec: &str| {
         let text = format!("apiVersion: kith.dev/v1\nkind: Volume\nmetadata: {{ name: data }}\nspec: {spec}\n");
@@ -1498,6 +1526,14 @@ fn a_volumes_replicas_are_at_least_itself_and_synced_no_more_often_than_every_te
         read.map(drop).map_err(|e| e.msg)
     };
     volume("{ node: a, path: d, replicas: 2, sync: 10s }").unwrap();
+    volume("{ node: a, path: d, replicas: 2, keepPrevious: 30d }").unwrap();
+    for bad in ["0s", "never", "1.5h"] {
+        assert!(
+            volume(&format!("{{ node: a, path: d, replicas: 2, keepPrevious: {bad} }}"))
+                .unwrap_err()
+                .contains("keepPrevious")
+        );
+    }
     assert!(
         volume("{ node: a, path: d, replicas: 0 }")
             .unwrap_err()

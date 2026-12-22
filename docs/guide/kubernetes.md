@@ -229,7 +229,8 @@ Today it answers `docker version`, `docker info` and these container calls, each
   `--since` and `--until` are 501, and a container that is a stopped Workload (`replicas: 0`) has
   no logs for kithd to read (one that never started has none to show).
 - `docker run IMAGE CMD` without `-d` (and with `-t`): it prints the output as it comes and
-  exits with the container's exit code. With `-t` the output is raw, as it is on a terminal.
+  exits with the container's exit code. With `-t` the output is raw, as it is on a terminal. A
+  container with no restart policy runs once: a failure is reported at once, not retried.
 - `docker exec [-i] [-t] NAME CMD`, and `docker exec -it NAME sh` on a terminal: the command runs in
   the container's unit through kithd's exec connection, its input is what you type (with `-i`), the
   window size follows your terminal, and its exit code is the command's. Not carried: `exec -d`,
