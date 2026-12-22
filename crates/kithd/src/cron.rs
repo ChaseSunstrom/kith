@@ -126,7 +126,9 @@ pub fn job_for(cron: &Resource, name: String) -> Resource {
     }
 }
 
-fn plan(store: &Store, at: u64) -> Step {
+/// `asked` is what a write of these resources is asked of the store (`Shared::asked_of`): a Job it
+/// refuses is not made.
+fn plan(store: &Store, at: u64, asked: &dyn Fn(&Store, &[Resource]) -> Result<(), String>) -> Step {
     let mut step = Step::default();
     // The Jobs that were made for something, by its key.
     let mut jobs: BTreeMap<&str, Vec<&Resource>> = BTreeMap::new();
@@ -152,28 +154,35 @@ fn plan(store: &Store, at: u64) -> Step {
                 .extend(jobs[..jobs.len().saturating_sub(kept)].iter().map(|job| job.key()));
         }
         let due = schedule(cron);
+        let mut why = due.as_ref().err().cloned();
+        let minute = due.ok().and_then(|schedule| minute(cron, &schedule, at));
+        if let Some(minute) = minute {
+            let name = format!("{}-{minute}", meta.name);
+            let forbidden = cron.spec["concurrency"].as_str() == Some("forbid") && !running.is_empty();
+            if !forbidden && !running.iter().chain(&done).any(|job| job.metadata.name == name) {
+                let made = job_for(cron, name);
+                match asked(store, std::slice::from_ref(&made)) {
+                    // Refused, it is not made, and what runs for it (`replace`) is not removed: the
+                    // refusal is said in the CronJob's status instead.
+                    Err(refused) => why = Some(refused),
+                    Ok(()) => {
+                        if cron.spec["concurrency"].as_str() == Some("replace") {
+                            step.delete.extend(running.iter().map(|job| job.key()));
+                        }
+                        step.make.push(made);
+                        let last = json!({ "last": rfc3339(minute * 60) });
+                        step.last.extend(last.as_object().map(|last| (key.clone(), last.clone())));
+                    }
+                }
+            }
+        }
         // What it says of that, where it does not say it already (nothing, where it runs).
-        let why = due.as_ref().err().map_or(Value::Null, |why| json!(why));
+        let why = why.map_or(Value::Null, |why| json!(why));
         let says = cron.status.as_ref().map_or(&Value::Null, |status| &status["message"]);
         if *says != why {
             step.last
                 .push((key.clone(), Map::from_iter([("message".to_string(), why)])));
         }
-        let Some(minute) = due.ok().and_then(|schedule| minute(cron, &schedule, at)) else {
-            continue;
-        };
-        let name = format!("{}-{minute}", meta.name);
-        if running.iter().chain(&done).any(|job| job.metadata.name == name) {
-            continue;
-        }
-        match cron.spec["concurrency"].as_str() {
-            Some("forbid") if !running.is_empty() => continue,
-            Some("replace") => step.delete.extend(running.iter().map(|job| job.key())),
-            _ => {}
-        }
-        step.make.push(job_for(cron, name));
-        let last = json!({ "last": rfc3339(minute * 60) });
-        step.last.extend(last.as_object().map(|last| (key, last.clone())));
     }
     step
 }
@@ -195,19 +204,48 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         looked = at / 60;
         let step = {
             let state = shared.store.lock().expect("nothing panics holding the store");
-            plan(&state.store, at)
+            plan(&state.store, at, &|store: &Store, resources: &[Resource]| shared.asked_of(store, resources))
         };
-        let deletes = step.delete.into_iter().map(|key| Command::Delete { key });
-        let makes = step.make.into_iter().map(|job| Command::Apply {
-            resources: vec![job],
-            at,
-        });
-        let last = (!step.last.is_empty()).then_some(Command::Patch { statuses: step.last });
-        // (The Jobs are this node's own writes, signed by its key: `own_writes`.)
-        // ponytail: a Job Apply signs per entry; the nonce book holds 4096 per node in 5 minutes.
         // (Planned from this node's view as the leader: put here, or left to the leader that is.)
-        let writes: Vec<Command> = deletes.chain(makes).chain(last).collect();
-        crate::sched::put_here(&shared, writes, "a CronJob's Jobs", false).await;
+        // The removals first: a Job is not made beside one that could not be removed (`replace`), and
+        // the others wait for the minute after. Then each Job, signed by this node's key (`own_writes`).
+        // ponytail: a Job Apply signs per entry; the nonce book holds 4096 per node in 5 minutes.
+        let mut removed = true;
+        for key in step.delete {
+            match shared.submit_node_here(Command::Delete { key }).await {
+                Ok(true) | Err(kith_api::store::Error::NotFound(_)) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    eprintln!("kithd: a CronJob's Jobs: {e}");
+                    removed = false;
+                }
+            }
+        }
+        // A CronJob's `last` is written once its Job is in (or was in already): one refused or failed is
+        // made again at the next minute it is due, rather than counted as run.
+        let mut made = Vec::new();
+        if removed {
+            for job in step.make {
+                let of = owner(&job).map(str::to_string);
+                match shared.submit_node_here(Command::Apply { resources: vec![job], at }).await {
+                    Ok(true) | Err(kith_api::store::Error::Conflict(_)) => made.extend(of),
+                    Ok(false) => return,
+                    Err(e) => eprintln!("kithd: a CronJob's Jobs: {e}"),
+                }
+            }
+        }
+        let statuses: Vec<(String, Map<String, Value>)> = step
+            .last
+            .into_iter()
+            .filter(|(key, says)| !says.contains_key("last") || made.contains(key))
+            .collect();
+        if !statuses.is_empty() {
+            match shared.write_here(Command::Patch { statuses }).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => eprintln!("kithd: a CronJob's status: {e}"),
+            }
+        }
     }
 }
 
@@ -218,6 +256,45 @@ mod tests {
     fn resource(kind: &str, name: &str, spec: Value) -> Resource {
         let text = json!({ "apiVersion": "kith.dev/v1", "kind": kind, "metadata": { "name": name }, "spec": spec });
         serde_json::from_value(text).unwrap()
+    }
+
+    fn ok(_: &Store, _: &[Resource]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A `replace` CronJob whose Job is refused (what the Job's Apply is asked) keeps the Job running
+    /// now: nothing is removed for it, nothing made, and the refusal is said in its status once.
+    #[test]
+    fn a_refused_replace_keeps_the_running_job_and_says_why() {
+        // Friday 2026-11-13 09:30:10; a Job made for the minute before is still running.
+        let (at, minute) = (1_794_562_210, 1_794_562_200 / 60);
+        let job = json!({ "template": { "exec": [{ "name": "tick", "command": ["true"] }] } });
+        let cron = resource("CronJob", "anew", json!({ "schedule": "* * * * *", "concurrency": "replace", "job": job }));
+        let mut store = Store::default();
+        store.apply(cron).unwrap();
+        // (Made from the CronJob as the store holds it: its namespace is the default's.)
+        let cron = store.list(Some("CronJob")).next().unwrap().clone();
+        let running = job_for(&cron, format!("anew-{}", minute - 1));
+        store.apply(running.clone()).unwrap();
+        let refused = |_: &Store, _: &[Resource]| Err("the Job's exec is refused".to_string());
+        let step = plan(&store, at, &refused);
+        assert!(step.make.is_empty(), "{:?}", step.make.iter().map(|job| &job.metadata.name).collect::<Vec<_>>());
+        assert!(step.delete.is_empty(), "the running Job is removed for one that is refused: {:?}", step.delete);
+        let said: Vec<String> = step
+            .last
+            .iter()
+            .filter_map(|(_, says)| says.get("message").map(|message| message.to_string()))
+            .collect();
+        assert!(said.iter().any(|said| said.contains("the Job's exec is refused")), "{said:?}");
+        // Accepted, the Job it replaces is removed, and the new one made.
+        let held: Vec<(String, Option<&str>)> = store
+            .list(Some("Job"))
+            .map(|job| (job.key(), owner(job)))
+            .collect();
+        assert_eq!(held.len(), 1, "{held:?}");
+        let step = plan(&store, at, &ok);
+        assert_eq!(step.delete, [running.key()]);
+        assert_eq!(step.make.len(), 1);
     }
 
     #[test]
@@ -238,7 +315,7 @@ mod tests {
         ] {
             store.apply(cron).unwrap();
         }
-        let step = plan(&store, at);
+        let step = plan(&store, at, &ok);
         let made: Vec<&str> = step.make.iter().map(|job| job.metadata.name.as_str()).collect();
         let name = |of: &str| format!("{of}-{minute}");
         assert_eq!(made, [name("anew"), name("often"), name("waits")]);
@@ -256,7 +333,7 @@ mod tests {
         ] {
             wrong.apply(cron).unwrap();
         }
-        let unread = plan(&wrong, at);
+        let unread = plan(&wrong, at, &ok);
         assert_eq!(unread.make.len(), 1, "the one that can be read");
         let said: Vec<String> = unread
             .last
@@ -280,7 +357,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            plan(&wrong, at).last.iter().all(|(key, _)| !key.ends_with("berlin")),
+            plan(&wrong, at, &ok).last.iter().all(|(key, _)| !key.ends_with("berlin")),
             "said once"
         );
         let made = &step.make[1];
@@ -295,11 +372,11 @@ mod tests {
         for job in step.make {
             store.apply(job).unwrap();
         }
-        let step = plan(&store, at + 20);
+        let step = plan(&store, at + 20, &ok);
         assert!(step.make.is_empty() && step.delete.is_empty());
         // The next minute: the one that waits has a Job still running, the one that
         // replaces has its own removed, and `often` is not due.
-        let step = plan(&store, at + 60);
+        let step = plan(&store, at + 60, &ok);
         let made: Vec<&str> = step.make.iter().map(|job| job.metadata.name.as_str()).collect();
         assert_eq!(made, [format!("anew-{}", minute + 1), format!("later-{}", minute + 1)]);
         assert_eq!(step.delete, [format!("Job/default/{}", name("anew"))]);
@@ -315,7 +392,7 @@ mod tests {
             store.set_status(&done, Some(state)).unwrap();
         }
         let key = |name: &str| format!("Job/default/{name}");
-        let step = plan(&store, at + 3600);
+        let step = plan(&store, at + 3600, &ok);
         assert_eq!(step.delete, [key("often-1")]);
         // A CronJob that says how many of each are kept keeps that many: one that succeeded,
         // none that failed.
@@ -323,7 +400,7 @@ mod tests {
         few.spec["successfulJobsHistoryLimit"] = 1.into();
         few.spec["failedJobsHistoryLimit"] = 0.into();
         store.apply(few).unwrap();
-        let mut deleted = plan(&store, at + 3600).delete;
+        let mut deleted = plan(&store, at + 3600, &ok).delete;
         deleted.sort();
         assert_eq!(
             deleted,
@@ -353,7 +430,7 @@ mod tests {
             }
         }
         let minute = nine_thirty / 60;
-        let step = plan(&store, at);
+        let step = plan(&store, at, &ok);
         let made: Vec<&str> = step.make.iter().map(|job| job.metadata.name.as_str()).collect();
         assert_eq!(
             made,
@@ -369,15 +446,15 @@ mod tests {
         store
             .set_status("CronJob/default/late", Some(json!({ "last": rfc3339(nine_thirty) })))
             .unwrap();
-        assert!(plan(&store, at + 60).make.is_empty());
+        assert!(plan(&store, at + 60, &ok).make.is_empty());
         // Nor is the minute of a last run made again in that same minute, its Job gone
         // already (a history limit of 0): `done` ran at 09:30 and has no Job. (The four that
         // last ran at 09:00, or never, run at 09:30 on time.)
-        let again = plan(&store, nine_thirty + 5);
+        let again = plan(&store, nine_thirty + 5, &ok);
         let again: Vec<&str> = again.make.iter().map(|job| job.metadata.name.as_str()).collect();
         assert_eq!(again.len(), 4, "{again:?}");
         assert!(!again.contains(&format!("done-{minute}").as_str()), "{again:?}");
-        let on_time = plan(&store, nine_thirty + 600 + 5);
+        let on_time = plan(&store, nine_thirty + 600 + 5, &ok);
         assert_eq!(
             on_time.make.len(),
             6,

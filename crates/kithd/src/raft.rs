@@ -929,7 +929,7 @@ impl Shared {
 
     /// What a write that puts `resources` in place is asked of the store, before it is put in the log
     /// (`submit_as_logged`): the same for an Apply and for a Rollback of the revision it restores.
-    fn asked_of(&self, store: &kith_api::store::Store, resources: &[kith_api::Resource]) -> Result<(), String> {
+    pub(crate) fn asked_of(&self, store: &kith_api::store::Store, resources: &[kith_api::Resource]) -> Result<(), String> {
         crate::blobs::put_first(store, resources)
             .and_then(|()| crate::exits::admitted(store, resources))
             .and_then(|()| crate::ingress::lan_admitted(store, resources))
