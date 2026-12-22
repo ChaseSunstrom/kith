@@ -713,6 +713,7 @@ pub fn unsplittable(flags: &[(&str, bool)], state: &Path) -> Option<String> {
     let kept = [
         ("encrypted", "encrypted Volumes"),
         ("volume-copies", "copies of other nodes' Volumes"),
+        ("volume-keys", "keys of other nodes' encrypted Volumes"),
         ("vm-images", "VMs' disks"),
         ("disks", "a second disk"),
     ];
@@ -1614,6 +1615,10 @@ mod tests {
         // (Empty, as a start with --split makes it, it says nothing.)
         std::fs::create_dir_all(dir.join("encrypted/default")).unwrap();
         assert!(unsplittable(&[], &dir).unwrap().contains("encrypted Volumes"));
+        // (The copy of another node's key is asked of this one when that node has started again.)
+        std::fs::remove_dir_all(dir.join("encrypted")).unwrap();
+        std::fs::create_dir_all(dir.join("volume-keys/default")).unwrap();
+        assert!(unsplittable(&[], &dir).unwrap().contains("keys of other nodes"));
     }
 
     #[test]
