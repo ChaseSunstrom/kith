@@ -68,31 +68,39 @@ fn idle() -> Duration {
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-/// Sessions per caller, by who the first node says asked.
-static SESSIONS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+/// The port-forward sessions open on one node, by the caller that asked (`Shared::forwards`): each
+/// node has its own, so its cap is that node's, and nodes in one process do not share a caller's places.
+#[derive(Default)]
+pub struct Forwards(Mutex<BTreeMap<String, usize>>);
 
 /// A place among a caller's sessions, given back when dropped.
-struct Held(String);
+struct Held {
+    forwards: Arc<Forwards>,
+    who: String,
+}
 
 impl Held {
-    fn take(who: &str) -> Option<Held> {
-        let mut held = SESSIONS.lock().expect("nothing panics holding the sessions");
+    fn take(forwards: &Arc<Forwards>, who: &str) -> Option<Held> {
+        let mut held = forwards.0.lock().expect("nothing panics holding the sessions");
         let count = held.entry(who.to_string()).or_default();
         if *count >= SESSIONS_MAX {
             return None;
         }
         *count += 1;
-        Some(Held(who.to_string()))
+        Some(Held {
+            forwards: forwards.clone(),
+            who: who.to_string(),
+        })
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut held = SESSIONS.lock().expect("nothing panics holding the sessions");
-        if let Some(count) = held.get_mut(&self.0) {
+        let mut held = self.forwards.0.lock().expect("nothing panics holding the sessions");
+        if let Some(count) = held.get_mut(&self.who) {
             *count -= 1;
             if *count == 0 {
-                held.remove(&self.0);
+                held.remove(&self.who);
             }
         }
     }
@@ -163,7 +171,7 @@ fn decide(
         return Err(status(StatusCode::BAD_REQUEST, "BadRequest", why));
     };
     let who = call.caller.to_string();
-    let Some(held) = Held::take(&who) else {
+    let Some(held) = Held::take(&call.shared.forwards, &who) else {
         let why = format!("{who} has {SESSIONS_MAX} port-forward sessions at this node: one has to end first");
         return Err(status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", why));
     };
@@ -600,13 +608,17 @@ mod tests {
 
     #[test]
     fn portforward_a_caller_has_as_many_sessions_as_the_bound_and_a_place_is_given_back() {
+        let node = Arc::new(Forwards::default());
         let held: Vec<_> = (0..SESSIONS_MAX)
-            .map(|_| Held::take("test-caller").expect("within the bound"))
+            .map(|_| Held::take(&node, "test-caller").expect("within the bound"))
             .collect();
-        assert!(Held::take("test-caller").is_none());
-        assert!(Held::take("test-other").is_some(), "another caller's own");
+        assert!(Held::take(&node, "test-caller").is_none());
+        assert!(Held::take(&node, "test-other").is_some(), "another caller's own");
         drop(held);
-        assert!(Held::take("test-caller").is_some());
+        assert!(Held::take(&node, "test-caller").is_some());
+        // Another node's places are its own: the same caller has all of them there.
+        let other = Arc::new(Forwards::default());
+        assert!((0..SESSIONS_MAX).all(|_| Held::take(&other, "test-caller").is_some()));
     }
 
     #[tokio::test]
