@@ -1681,16 +1681,25 @@ pub async fn follow_lease(
                 if status.is_some_and(|s| s["certificate"].is_string() && s["certificate"] != print) {
                     return;
                 }
-                status
-                    .filter(|s| s["certificate"] == print)
-                    .and_then(|s| s["address"].as_str()?.parse().ok())
+                status.filter(|s| s["certificate"] == print).and_then(|s| {
+                    let active: SocketAddr = s["address"].as_str()?.parse().ok()?;
+                    // to_mesh moves the LAN endpoint aside while the API
+                    // uses the tunnel. Keep the tunnel address in place.
+                    if active.is_ipv6()
+                        && active.port() == port
+                        && let Some(lan) = s["lan"].as_str().and_then(|at| at.parse().ok())
+                    {
+                        return Some(("lan", lan));
+                    }
+                    Some(("address", active))
+                })
             };
             match held {
                 // A fresh follower can still be waiting for its registration.
                 None => retry = true,
-                Some(old) if lease_moves(old, port, ip) => {
+                Some((field, old)) if lease_moves(old, port, ip) => {
                     let address = SocketAddr::from((ip, port)).to_string();
-                    let fields = serde_json::Map::from_iter([("address".into(), address.clone().into())]);
+                    let fields = serde_json::Map::from_iter([(field.into(), address.clone().into())]);
                     let write = shared.submit_node(Command::Patch {
                         statuses: vec![(key.clone(), fields)],
                     });
@@ -2284,6 +2293,40 @@ pub(crate) mod pinned_peer {
         let status = state.store.get("Node/a").unwrap().status.as_ref().unwrap();
         assert_eq!(status["address"], replacement);
         assert_eq!(status["certificate"], "another-key");
+    }
+
+    #[tokio::test]
+    async fn a_moved_lease_updates_the_lan_fallback_while_the_api_uses_the_mesh() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let ca = pki::Ca::create().unwrap();
+        let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let shared = shared_of("lease-fallback", cluster, &[]).await;
+        let port = 7000;
+        let old = Ipv4Addr::LOCALHOST;
+        let new = Ipv4Addr::from(u32::from(old) + 1);
+        let mesh = SocketAddr::from((Ipv6Addr::LOCALHOST, port)).to_string();
+        let at = |ip: Ipv4Addr| SocketAddr::from((ip, port)).to_string();
+        let print = pki::print_of(&shared.cluster.as_ref().unwrap().me.cert).unwrap();
+        register(
+            &shared,
+            "a",
+            &mesh,
+            kith_store::node_id("a"),
+            &print,
+            serde_json::json!({"lan":at(old),"mesh":{"api":true}}),
+        )
+        .await
+        .unwrap();
+        let (lease, hears) = tokio::sync::watch::channel(Some(new));
+        drop(lease);
+        let (_stop, stopping) = tokio::sync::watch::channel(false);
+        follow_lease(&shared, "a", port, hears, stopping).await;
+        let state = shared.store.lock().unwrap();
+        let status = state.store.get("Node/a").unwrap().status.as_ref().unwrap();
+        assert_eq!(status["address"], mesh);
+        assert_eq!(status["mesh"]["api"], true);
+        assert_eq!(status["lan"], at(new));
+        assert_eq!(status["certificate"], print);
     }
 
     #[tokio::test]

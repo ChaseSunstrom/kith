@@ -37,8 +37,10 @@ As process 1, kithd:
   drops its address. The next boot card with a lease can then name the node. If the
   card with `kith.ip` returns before that choice, its address takes precedence.
   After registration, a control node follows its DHCP lease. When the selected IPv4
-  address changes, the node reports the new address on the same port. While there is
-  no lease, the cluster keeps the last address. This needs a listener on all addresses.
+  address changes, the node reports the new address on the same port. While the
+  API uses the mesh, the new lease updates the LAN fallback in `status.lan`.
+  The mesh address stays in place. While there is no lease, the cluster keeps the
+  last address. This needs a listener on all addresses.
   A fixed address, an explicit `--advertise`, a roaming node’s mesh address and a
   worker’s address stay as configured.
   A veth, bridge or tunnel that kithd makes is never asked. (The kernel has PCIe hot-plug, so a card
