@@ -462,7 +462,8 @@ a build that reads format 10 or restore the backup from before the upgrade.
 
 **Format 11** starts at `MarkMoves`. From then on a node says which virtual
 machines it can run (`status.vms` of its Node) and how far a machine's move is
-(`status.migrations` of a Workload). Until every member reads it, a drain stops
+(`status.migrations` of a Workload), and the leader keeps which ones switched
+themselves off (`status.off`). Until every member reads it, a drain stops
 and starts VMs as before. After the mark, use a build that reads format 11 or
 restore the backup from before the upgrade.
 

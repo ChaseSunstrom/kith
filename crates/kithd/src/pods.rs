@@ -11,6 +11,7 @@
 // removes what an earlier one left), so with no pods.
 
 use crate::Shared;
+use kith_api::kinds::NodePort;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -1038,49 +1039,51 @@ fn chosen(
     wanted
 }
 
-/// The ports (UDP, and the number) a Workload's or Job's pods publish.
-fn ports_of(resource: &kith_api::Resource) -> Vec<(bool, u16)> {
+/// The ports of a node that a Workload's or Job's pods publish, or that its machines have (a
+/// NodeWorkload's machines too).
+fn ports_of(resource: &kith_api::Resource) -> Vec<NodePort> {
     let Ok((template, _)) = crate::controller::template_of(resource) else {
         return Vec::new();
     };
-    let ports = template.containers().flat_map(|c| &c.ports);
-    let udp = |p: &kith_api::kinds::Port| p.protocol == Some(kith_api::kinds::Protocol::Udp);
+    let mut ports = template.node_ports();
+    ports.retain(|port| port.vm || resource.kind != "NodeWorkload");
     ports
-        .filter(|p| p.publish == Some(true))
-        .map(|p| (udp(p), p.port))
-        .collect()
 }
 
-/// Refuse a Workload or Job of `resources` that publishes a port another namespace's does:
-/// on whichever node they meet, one namespace never has another's port. (Within one, the
-/// node's pod that has it keeps it.)
+/// Refuse a Workload, Job or NodeWorkload of `resources` that asks for a port of the node another
+/// namespace's does: on whichever node they meet, one namespace never has another's port. (Within
+/// one, the node's pod that has it keeps it, and the scheduler keeps machines apart: refused is
+/// what meets on every node.)
 pub fn unshared(store: &kith_api::store::Store, resources: &[kith_api::Resource]) -> Result<(), String> {
-    let namespace = |resource: &kith_api::Resource| resource.metadata.namespace.clone().unwrap_or_default();
-    let publishing = |resource: &kith_api::Resource| ["Workload", "Job"].contains(&resource.kind.as_str());
-    let asking: Vec<_> = resources
-        .iter()
-        .filter(|r| publishing(r))
-        .map(|r| (r, ports_of(r)))
-        .collect();
-    if asking.iter().all(|(_, ports)| ports.is_empty()) {
+    const KINDS: [&str; 3] = ["Workload", "Job", "NodeWorkload"];
+    let asking = |r: &&kith_api::Resource| KINDS.contains(&r.kind.as_str());
+    let asked: Vec<_> = resources.iter().filter(asking).map(|r| (r, ports_of(r))).collect();
+    if asked.iter().all(|(_, ports)| ports.is_empty()) {
         return Ok(());
     }
     let keys: Vec<String> = resources.iter().map(kith_api::Resource::key).collect();
-    let stored = ["Workload", "Job"].into_iter().flat_map(|kind| store.list(Some(kind)));
+    let stored = KINDS.into_iter().flat_map(|kind| store.list(Some(kind)));
     let others: Vec<_> = stored
         .filter(|other| !keys.contains(&other.key()))
-        .chain(resources.iter().filter(|r| publishing(r)))
-        .map(|other| (namespace(other), ports_of(other)))
+        .chain(resources.iter().filter(asking))
+        .map(|other| (other, ports_of(other)))
         .collect();
-    for (resource, ports) in asking {
-        for (udp, port) in ports {
-            // (Not said whose: a namespace learns nothing of another's by it.)
-            let taken = others
-                .iter()
-                .any(|(of, theirs)| *of != namespace(resource) && theirs.contains(&(udp, port)));
-            if taken {
-                let protocol = if udp { "UDP" } else { "TCP" };
-                return Err(format!("{}: {protocol} port {port} is not available", resource.key()));
+    let everywhere = |r: &kith_api::Resource| {
+        r.kind == "NodeWorkload" && r.spec["selector"].as_object().is_none_or(|labels| labels.is_empty())
+    };
+    for (resource, ports) in &asked {
+        for (other, theirs) in &others {
+            if other.metadata.namespace != resource.metadata.namespace {
+                // (Not said whose: a namespace learns nothing of another's by it.)
+                let same = |port: &&NodePort| theirs.iter().any(|had| (had.udp, had.port) == (port.udp, port.port));
+                if let Some(port) = ports.iter().find(same) {
+                    return Err(format!("{}: {port} is not available", resource.key()));
+                }
+            } else if other.key() != resource.key()
+                && (everywhere(resource) || everywhere(other))
+                && let Some(port) = NodePort::clash(ports, theirs)
+            {
+                return Err(format!("{}: {port} is {}'s on every node", resource.key(), other.key()));
             }
         }
     }

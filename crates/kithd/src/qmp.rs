@@ -938,6 +938,41 @@ mod tests {
         assert!(qemu.0.wait().unwrap().success(), "a restart is no failure of QEMU's");
     }
 
+    /// A real QEMU that is told to end by a signal ends well too, and says that it was no guest of its: under
+    /// `onFailure` it is started again. Skipped without QEMU.
+    #[tokio::test]
+    async fn vm_shutdown_reason_of_a_real_machine_that_is_told_to_end() {
+        let root = dir("real-term");
+        let mut line: Vec<String> = ["qemu-system-x86_64", "-nodefaults", "-no-user-config", "-display", "none"]
+            .map(String::from)
+            .into();
+        crate::vm::tells(&mut line, &root, "vm").unwrap();
+        crate::vm::control(&mut line, &root.join(crate::vm::CONTROL), false).unwrap();
+        let mut command = Command::new(&line[0]);
+        let quiet = command.args(&line[1..]).stdin(Stdio::null()).stdout(Stdio::null());
+        let (short, Ok(child)) = (root.as_os_str().len() < 80, quiet.spawn()) else {
+            println!("skipped: qemu-system-x86_64 is not on this machine");
+            return;
+        };
+        let mut qemu = Qemu(child);
+        if !short {
+            println!("skipped: TMPDIR is too long for a socket path");
+            return;
+        }
+        let told = crate::vm::told(&root, "vm").unwrap();
+        // (It answers here once the other socket is heard too.)
+        let mut qmp = Qmp::connect(&root.join(crate::vm::CONTROL), SECOND * 20, SECOND * 60).unwrap();
+        assert!(qmp.status().unwrap().running);
+        tokio::time::sleep(SECOND).await;
+        let pid = nix::unistd::Pid::from_raw(qemu.0.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        let told = tokio::time::timeout(SECOND * 60, told).await.expect("it ends");
+        let code = qemu.0.wait().unwrap().code().unwrap();
+        assert_eq!((told.as_deref(), code), (Ok("host-signal"), 0));
+        let (off, said) = crate::controller::machine_end(told.as_deref().ok(), code);
+        assert!(!off && said.unwrap().contains("host-signal"));
+    }
+
     /// A real QEMU answers the client: the handshake, query-status, the migration commands, and
     /// a machine started with `-incoming defer` says it waits for one. Skipped without QEMU.
     #[test]

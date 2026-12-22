@@ -641,9 +641,9 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
             if fields.contains_key(crate::vm_migrate::RECORDS)
                 && crate::own_writes::decided_at(store, kith_store::MOVES) =>
         {
-            // A replica's migration record, said by the node that holds the replica: its phase moves
-            // on (streaming, completed, or failed with why), `to`, `at` and `spec` stay as they were,
-            // one replica at a time, and no record is dropped.
+            // A replica's migration record, said by the two nodes it is between: its phase moves
+            // on (or it failed, with why), what was asked stays as it was, one replica at a time, and no
+            // record is dropped.
             only(key, fields, &[crate::vm_migrate::RECORDS])?;
             let status = live.status.as_ref();
             let empty = Map::new();
@@ -669,35 +669,35 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
             let Some(stored) = was.get(replica.as_str()) else {
                 return Err(refused(key, "there is no migration of this replica to say"));
             };
-            let moves = matches!(
-                (stored["phase"].as_str(), record["phase"].as_str()),
-                (Some("asked"), Some("listening" | "failed"))
-                    | (Some("listening"), Some("streaming" | "failed"))
-                    | (Some("streaming"), Some("completed" | "failed"))
-            );
-            // From `asked` on, the target says it (its incoming replica runs, or cannot); every later phase is
-            // the holder's (T-1270).
-            let target = record["to"].as_str() == Some(node);
-            let by = if stored["phase"] == "asked" { target } else { held };
-            let same = ["to", "at", "spec"]
-                .iter()
-                .all(|field| record[*field] == stored[*field]);
-            // (Text a terminal shows: `kith get` prints it, so no control character.)
-            let text = |why: &Value| {
-                why.as_str()
-                    .is_some_and(|why| why.len() <= 1024 && !why.chars().any(char::is_control))
-            };
-            let reason = match (record["phase"].as_str(), record.get("reason")) {
-                (Some("failed"), Some(why)) => text(why) && record.as_object().is_some_and(|r| r.len() == 5),
-                (Some("failed"), None) => false,
-                (_, None) => record.as_object().is_some_and(|r| r.len() == 4),
+            // The target (the node the record names) says that it waits, that the machine runs once it is
+            // its own, and, at any point before that, that it cannot; the holder says the stream (T-1270).
+            let target = stored["to"] == node;
+            let moves = match (stored["phase"].as_str(), record["phase"].as_str()) {
+                (Some("asked"), Some("listening")) | (Some("starting"), Some("running")) => target,
+                (Some("listening"), Some("streaming")) | (Some("streaming"), Some("completed")) => held,
+                (Some("asked" | "completed" | "starting"), Some("failed")) => target,
+                (Some("listening" | "streaming"), Some("failed")) => target || held,
                 _ => false,
             };
-            match by && moves && same && reason {
+            // (All else of it is as it was: `to`, `at`, `spec`, and once it is switched `from`.)
+            let rest = |record: &Value| {
+                let fields = record.as_object().into_iter().flatten();
+                let fields = fields.filter(|(field, _)| !["phase", "reason"].contains(&field.as_str()));
+                fields.map(|(field, value)| (field.clone(), value.clone())).collect::<Map<_, _>>()
+            };
+            // (Text a terminal shows: `kith get` prints it, so no control character.)
+            let reason = match record.get("reason") {
+                Some(why) => why
+                    .as_str()
+                    .is_some_and(|why| why.len() <= 1024 && !why.chars().any(char::is_control)),
+                None => true,
+            };
+            let failed = record["phase"] == "failed";
+            match moves && rest(record) == rest(stored) && reason && record.get("reason").is_some() == failed {
                 true => Ok(()),
                 false => Err(refused(
                     key,
-                    "a replica's migration is said by the node that holds it, phase by phase",
+                    "a replica's migration is said by its two nodes, phase by phase",
                 )),
             }
         }
@@ -2745,6 +2745,50 @@ spec: { volume: there, every: 1d }
             )
             .is_err()
         );
+    }
+
+    /// What came of the machine is the target's word: that it runs, once it is its own, or that it cannot, at any
+    /// point before. The source says how its stream went, and nothing once it is switched.
+    #[test]
+    fn the_target_says_that_a_moved_machine_runs_or_cannot() {
+        let mut store = store();
+        store.mark_moves();
+        let web = "Workload/default/web";
+        let record = |phase: &str| {
+            let mut record = json!({ "to": "a", "phase": phase, "at": 1000, "spec": 1 });
+            if phase == "failed" {
+                record["reason"] = "boom".into();
+            }
+            record
+        };
+        // (The node that holds it, the phase, who says what: the target a, the source w, and b, neither.)
+        for (held, was, said, may) in [
+            ("w", "asked", "failed", "a"),
+            ("w", "listening", "failed", "a w"),
+            ("w", "streaming", "failed", "a w"),
+            ("w", "streaming", "running", ""),
+            ("w", "completed", "failed", "a"),
+            ("w", "completed", "running", ""),
+            ("a", "starting", "running", "a"),
+            ("a", "starting", "failed", "a"),
+            ("a", "starting", "completed", ""),
+            ("a", "running", "failed", ""),
+        ] {
+            let (mut before, mut after) = (record(was), record(said));
+            if held == "a" {
+                (before["from"], after["from"]) = ("w".into(), "w".into());
+            }
+            let status = json!({ "nodes": { "0": held }, "replicas": 1, "migrations": { "0": before } });
+            store.set_status(web, Some(status)).unwrap();
+            for node in ["a", "w", "b"] {
+                let says = |record: &Value| try_as(&store, node, patch_of(web, json!({ "migrations": { "0": record } })));
+                assert_eq!(says(&after).is_ok(), may.contains(node), "{node}: {was}, then {said}");
+                // Where it came from is the leader's to say.
+                let mut other = after.clone();
+                other["from"] = "b".into();
+                assert!(says(&other).is_err());
+            }
+        }
     }
 
     #[test]

@@ -36,7 +36,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
@@ -158,27 +158,103 @@ pub(crate) fn wait_for_cutover(dir: &Path, on: bool) -> Result<(), String> {
 /// Whether the machine of the replica `replica` of `owner` was started paused and not started since.
 #[cfg(test)]
 pub(crate) fn awaits_cutover(state: &Path, owner: &str, replica: u32) -> bool {
-    waiting_dir(state, owner, replica).is_some()
-}
-
-/// The directory of the machine that awaits its cutover, if it does.
-pub(crate) fn waiting_dir(state: &Path, owner: &str, replica: u32) -> Option<PathBuf> {
-    Some(own_dir(state, owner, replica)).filter(|dir| dir.join(RESUME).exists())
+    own_dir(state, owner, replica).join(RESUME).exists()
 }
 
 /// The target's cutover (T-1270): the machine in `dir`, which the store now places on this node, is started
-/// (`cont`), and no longer waits once it is. A machine that cannot be started yet (or at all) is tried again at the
-/// next pass; one a migration is still going into is left to that. A running machine takes `cont` as no change.
-pub(crate) async fn cutover(dir: PathBuf) {
+/// (`cont`), and its replica's record says `running` once QEMU says it runs: till then the source keeps its
+/// own. One that got nothing (`inmigrate`: QEMU takes `cont` there too, and waits on), or that does not run
+/// after `cont`, is quit, and `tend` says so of a machine that is gone. One that cannot be asked is tried
+/// again at the next pass, and killed (`pid`) after `STUCK`; one a migration is still going into is left to that.
+async fn cutover(shared: Arc<Shared>, key: String, replica: u32, dir: PathBuf, pid: i32) {
     let qmp_path = dir.join(crate::vm::CONTROL);
     let Some(_busy) = Busy::take(&qmp_path) else { return };
-    match ask(&qmp_path, |qmp| qmp.cont()).await {
-        Ok(()) => {
-            if let Err(e) = wait_for_cutover(&dir, false) {
+    let runs = async {
+        let mut status = ask(&qmp_path, |qmp| qmp.status()).await?;
+        if !status.running && status.state != "inmigrate" {
+            status = ask(&qmp_path, |qmp| qmp.cont().and_then(|()| qmp.status())).await?;
+        }
+        Ok::<_, String>(status)
+    };
+    let runs = runs.await;
+    let record = record_of(&shared, &key, replica).filter(|record| record["phase"] == "starting");
+    match runs {
+        Ok(status) if status.running => {
+            if (record.is_none() || say_phase(&shared, &key, replica, "running", None).await)
+                && let Err(e) = wait_for_cutover(&dir, false)
+            {
                 eprintln!("kithd: {e}");
             }
         }
-        Err(e) => eprintln!("kithd: starting the migrated machine at {}: {e}", qmp_path.display()),
+        Ok(status) => quit(&qmp_path, &format!("it is {} and does not run", status.state)).await,
+        Err(e) => {
+            eprintln!("kithd: starting the migrated machine at {}: {e}", qmp_path.display());
+            // (It says nothing, and nobody else may run it: its end gives it back to the source.)
+            if record.is_some_and(|record| record["at"].as_u64().is_some_and(|at| at + STUCK < now_secs())) {
+                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
+            }
+        }
+    }
+}
+
+/// The seconds a machine that arrived is asked to start before it is given up.
+const STUCK: u64 = 120;
+
+/// What this node has of a replica that is moving, beside what the store places on it. Only a machine that
+/// is asked for is started: one that ends later is not started over, for its copy may run by then.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Part {
+    /// The target's, asked for: started paused, to wait for the stream.
+    Asked,
+    /// The target's, that waits or is streamed into.
+    Target,
+    /// The target's own by now, all of it there: to be started, and that it runs to be said.
+    Starting,
+    /// The source's, from its stream on until the target's runs.
+    Source,
+}
+
+/// Which part of the move of `replica` the node `me` has, by the Workload's `status`.
+pub(crate) fn part(status: &Value, replica: u32, me: &str) -> Option<Part> {
+    let replica = replica.to_string();
+    let record = &status[RECORDS][&replica];
+    let (here, target) = (status["nodes"][&replica] == *me, record["to"] == *me);
+    match record["phase"].as_str()? {
+        "starting" if record["from"] == *me => Some(Part::Source),
+        "starting" => (here && target).then_some(Part::Starting),
+        "streaming" | "completed" if here => Some(Part::Source),
+        "asked" => (target && !here).then_some(Part::Asked),
+        "listening" | "streaming" | "completed" => (target && !here).then_some(Part::Target),
+        _ => None,
+    }
+}
+
+/// What the controller does each pass for a replica that has a part in a move here, or whose machine was
+/// left waiting (`RESUME`) or paused (`LEAVING`) by one: `pid` is its hypervisor's while it runs. `over`: it
+/// does not, and is not to be started.
+pub(crate) fn tend(shared: &Arc<Shared>, key: &str, replica: u32, part: Option<Part>, pid: Option<i32>, over: bool) {
+    let (shared, key) = (shared.clone(), key.to_string());
+    let dir = own_dir(shared.logs.parent().unwrap_or(&shared.logs), &key, replica);
+    let waits = |marker| pid.is_some() && dir.join(marker).exists();
+    match part {
+        // (Each pass till the record has it: a word with no leader to take it is lost.)
+        Some(Part::Asked) if pid.is_some() => {
+            tokio::spawn(async move { say_phase(&shared, &key, replica, "listening", None).await });
+        }
+        Some(_) if over => {
+            // (A source's machine that ended with all of it at the target is the target's to run.)
+            if part != Some(Part::Source) || phase_of(&shared, &key, replica).as_deref() == Some("streaming") {
+                let why = Some("its machine ended while it moved".to_string());
+                tokio::spawn(async move { say_phase(&shared, &key, replica, "failed", why).await });
+            }
+        }
+        None | Some(Part::Starting) if waits(RESUME) => {
+            tokio::spawn(cutover(shared, key, replica, dir, pid.unwrap_or_default()));
+        }
+        None | Some(Part::Source) if waits(LEAVING) => {
+            tokio::spawn(settle(shared, key, replica, dir));
+        }
+        _ => {}
     }
 }
 
@@ -186,17 +262,12 @@ pub(crate) async fn cutover(dir: PathBuf) {
 /// over it is paused. It is this node's to run on until the store says the replica is the other node's.
 const LEAVING: &str = "leaving";
 
-/// The directory of a machine a move out of here left its marker in, if there is one.
-pub(crate) fn leaving_dir(state: &Path, owner: &str, replica: u32) -> Option<PathBuf> {
-    Some(own_dir(state, owner, replica)).filter(|dir| dir.join(LEAVING).exists())
-}
-
 /// Ends, on the source, what a move left open, asked each pass while the marker is in `dir`. The machine is
 /// paused from the end of its stream to the switch, and a driver that ended (with its kithd, say) or a
 /// record the leader failed meanwhile leaves nobody to start it again: with no driver going, a record still
 /// `streaming` is said to have failed, and a machine whose record is not on its way to the other node runs
 /// on. (Only the switch, which takes a `completed` record, starts the copy there: never both.)
-pub(crate) async fn settle(shared: Arc<Shared>, key: String, replica: u32, dir: PathBuf) {
+async fn settle(shared: Arc<Shared>, key: String, replica: u32, dir: PathBuf) {
     let Some(_driving) = Busy::take(&dir.join(OUT)) else {
         return;
     };
@@ -271,32 +342,23 @@ fn replica_dir(shared: &Shared, namespace: &str, pod: &str) -> Result<PathBuf, (
     Ok(dir)
 }
 
-/// Carries bytes both ways between `a` and `b` until one side is done (EOF, or an error): what it sent is
-/// delivered and the other side is told (its write end is shut), and the other direction has `grace` to finish
-/// before it is let go. The first error is the result.
-pub(crate) async fn relay<A, B>(a: A, b: B, grace: Duration) -> io::Result<()>
+/// What the target says over the hop once its QEMU has loaded all of the machine.
+const ARRIVED: u8 = b'+';
+
+/// Sends what QEMU writes (`from`) to the target and waits for its word that it has the machine: QEMU here
+/// is done once its last bytes are sent, and the target's may fail on them. (The caller bounds the wait.)
+async fn send<A, B>(mut from: A, mut far: B) -> io::Result<()>
 where
-    A: AsyncRead + AsyncWrite + Unpin,
+    A: AsyncRead + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let ((mut a_read, mut a_write), (mut b_read, mut b_write)) = (tokio::io::split(a), tokio::io::split(b));
-    let up = async {
-        let carried = tokio::io::copy(&mut a_read, &mut b_write).await;
-        let _ = b_write.shutdown().await;
-        carried
-    };
-    let down = async {
-        let carried = tokio::io::copy(&mut b_read, &mut a_write).await;
-        let _ = a_write.shutdown().await;
-        carried
-    };
-    tokio::pin!(up, down);
-    let (first, second) = tokio::select! {
-        done = &mut up => (done, timeout(grace, &mut down).await),
-        done = &mut down => (done, timeout(grace, &mut up).await),
-    };
-    // (The one that did not end in time is dropped with the sockets: its side sees the end.)
-    first.and(second.unwrap_or(Ok(0))).map(drop)
+    tokio::io::copy(&mut from, &mut far).await?;
+    far.shutdown().await?;
+    let mut said = [0];
+    match far.read_exact(&mut said).await {
+        Ok(_) if said[0] == ARRIVED => Ok(()),
+        _ => Err(io::Error::other("the target did not say that it has the machine")),
+    }
 }
 
 /// Quit the QEMU at `path` (what a migration into it that did not happen leaves), and say so.
@@ -379,9 +441,10 @@ async fn incoming(qmp_path: &Path, busy: Busy) -> Result<(UnixStream, Option<Bus
 }
 
 /// The target's, once it listens: the stream between the source (`near`, the other end of the hop) and the
-/// QEMU is carried, and B's progress is read until it is `completed` (the machine is then B's to start: the
-/// cutover is slice C2's). Any other end (QEMU says failed, a QMP call fails, the time is up, kithd is stopping,
-/// the stream ended with nothing completed) quits the QEMU.
+/// QEMU is carried, and B's progress is read until it is `completed`: that B has it is said to the source,
+/// which says `completed` in the record on that word alone. Any other end (QEMU says failed, a QMP call
+/// fails, the time is up, kithd is stopping, the stream ended with nothing completed, the source is gone)
+/// quits the QEMU.
 async fn finish<S>(
     qmp_path: PathBuf,
     qemu: UnixStream,
@@ -391,7 +454,13 @@ async fn finish<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let relaying = tokio::spawn(async move { relay(qemu, near.await?, pace.end).await });
+    let mut relaying = tokio::spawn(async move {
+        let (mut qemu, mut near) = (qemu, near.await?);
+        tokio::io::copy(&mut near, &mut qemu).await?;
+        // (Its end is told; a QEMU that has all of it may have hung up.)
+        let _ = qemu.shutdown().await;
+        Ok::<_, io::Error>(near)
+    });
     let (start, mut ended) = (Instant::now(), None);
     let why = loop {
         tokio::select! {
@@ -402,7 +471,15 @@ async fn finish<S>(
             break format!("not finished in {} s", pace.cap.as_secs());
         }
         match ask(&qmp_path, |qmp| qmp.migration()).await {
-            Ok(got) if got.status == "completed" => return,
+            Ok(got) if got.status == "completed" => {
+                if let Ok(Ok(Ok(mut near))) = timeout(pace.end, &mut relaying).await
+                    && near.write_all(&[ARRIVED]).await.is_ok()
+                    && near.shutdown().await.is_ok()
+                {
+                    return;
+                }
+                break "the source was gone before it heard that all of it came".to_string();
+            }
             Ok(got) if got.status == "failed" => break format!("failed: {}", got.error.unwrap_or_default()),
             Ok(_) => {}
             Err(e) => break e,
@@ -555,7 +632,7 @@ where
         };
         undo.relaying = Some(tokio::spawn(async move {
             let (qemu, _) = listener.accept().await?;
-            relay(qemu, far, pace.end).await
+            send(qemu, far).await
         }));
         let (start, mut sent) = (Instant::now(), 0);
         loop {
@@ -595,7 +672,7 @@ where
                 Ok(Err(e)) => Err(format!("the stream's task: {e}")),
                 Err(_) => {
                     carrying.abort();
-                    Err(format!("the stream did not drain in {} ms", pace.end.as_millis() * 2))
+                    Err(format!("the target did not say in {} ms that it has the machine", pace.end.as_millis() * 2))
                 }
             }
         }
@@ -779,10 +856,15 @@ pub(crate) async fn drive_out(shared: Arc<Shared>, key: String, replica: u32) {
 const SAY_AGAIN: Duration = Duration::from_secs(2);
 
 /// How far this node's store says the move of a replica is.
-pub(crate) fn phase_of(shared: &Shared, key: &str, replica: u32) -> Option<String> {
+fn phase_of(shared: &Shared, key: &str, replica: u32) -> Option<String> {
+    Some(record_of(shared, key, replica)?["phase"].as_str()?.to_string())
+}
+
+/// The record of the move of a replica, as this node's store has it.
+fn record_of(shared: &Shared, key: &str, replica: u32) -> Option<Value> {
     let state = shared.store.lock().expect("a handler panicked holding the store");
     let status = state.store.get(key)?.status.as_ref()?;
-    status[RECORDS][replica.to_string()]["phase"].as_str().map(String::from)
+    Some(status[RECORDS][replica.to_string()].clone())
 }
 
 /// Says a replica's record in `phase` (with `why` once failed): this node's own write, which `worker::patch`
@@ -943,6 +1025,10 @@ fn placement(
     {
         return refuse("it is not QEMU".into());
     }
+    let off = |vm: &kith_api::kinds::VmUnit| !crate::controller::off_as(status, replica, &vm.name).is_null();
+    if template.vms.iter().any(off) {
+        return refuse("its guest switched itself off".into());
+    }
     if !template.device_claims.is_empty() {
         return refuse("it holds a passed-through device".into());
     }
@@ -988,16 +1074,21 @@ fn placement(
     let Some(me) = fit.replicas.iter().find(|r| r.id == id) else {
         return refuse("it has no placement the scheduler can give it".into());
     };
-    let used = fit
-        .replicas
+    let others: Vec<_> = {
+        let incoming = fit.incoming.borrow();
+        let there = |r: &&kith_sched::Replica| {
+            r.id != id && (r.bound.as_deref() == Some(to) || incoming.get(&r.id).is_some_and(|node| node == to))
+        };
+        fit.replicas.iter().filter(there).collect()
+    };
+    let used = others
         .iter()
-        .filter(|r| r.id != id)
-        .filter(|r| r.bound.as_deref() == Some(to) || fit.incoming.get(&r.id).is_some_and(|node| node.as_str() == to))
         .fold(kith_sched::Amount::default(), |used, r| kith_sched::Amount {
             cpu: used.cpu + r.requests.cpu,
             memory: used.memory + r.requests.memory,
         });
-    if let Some(why) = kith_sched::reject(room, me, used) {
+    let ports: Vec<_> = others.iter().flat_map(|r| r.ports.iter().copied()).collect();
+    if let Some(why) = kith_sched::reject(room, me, used, &ports) {
         return refuse(format!("node {to} cannot take it: {why}"));
     }
     Ok(())
@@ -1009,33 +1100,52 @@ pub(crate) fn is_open(record: &Value) -> bool {
 }
 
 /// The placement of a Workload's replicas (`bound`, as the scheduler has it) once its `records` are taken
-/// into account: a replica that is moving stays on the node its status names while that node is `ready`,
-/// and one whose record is `completed` moves to the record's node. A record for a replica the spec no
-/// longer has (at or past `replicas`) is dropped. Returns the nodes and the records kept (what `RECORDS`
-/// then holds).
+/// into account: a replica that is moving stays on the node its status names while that node is `ready`.
+/// One whose record is `completed` (the target says it has all of the machine) moves to the record's node,
+/// and its record goes on as `starting`, with the node it came `from`: that one keeps its own machine, as
+/// it stopped, until the target says that the copy runs (`running`: the move is over, and its record goes).
+/// Where the target says it cannot (`failed`), or is `gone`, the replica is the node's it came from again.
+/// A record for a replica the spec no longer has (at or past `replicas`) is dropped. Returns the nodes and
+/// the records kept (what `RECORDS` then holds).
 pub(crate) fn switch(
     status: &Value,
     records: &Value,
     mut bound: Value,
     replicas: u64,
     ready: &dyn Fn(&str) -> bool,
+    gone: &dyn Fn(&str) -> bool,
+    now: u64,
 ) -> (Value, Value) {
     let mut kept = serde_json::Map::new();
     for (replica, record) in records.as_object().into_iter().flatten() {
         if !replica.parse::<u64>().is_ok_and(|number| number < replicas) {
             continue;
         }
-        if record["phase"] == "completed" {
-            if let Some(to) = record["to"].as_str() {
+        let mut record = record.clone();
+        let to = record["to"].as_str().unwrap_or_default().to_string();
+        let at = &status["nodes"][replica];
+        match record["phase"].as_str() {
+            Some("running") => continue,
+            Some("completed") => {
+                (record["from"], record["phase"], record["at"]) = (at.clone(), "starting".into(), now.into());
                 bound[replica] = to.into();
             }
-            continue;
+            Some("starting") if !gone(&to) => bound[replica] = to.into(),
+            Some("starting" | "failed") => {
+                if let Some(from) = record.as_object_mut().and_then(|record| record.remove("from")) {
+                    if from.as_str().is_some_and(|from| !gone(from)) {
+                        bound[replica] = from;
+                    }
+                    if record["phase"] == "starting" {
+                        record["reason"] = format!("node {to} was lost before it said that the machine runs").into();
+                        record["phase"] = "failed".into();
+                    }
+                }
+            }
+            _ if at.as_str().is_some_and(ready) => bound[replica] = at.clone(),
+            _ => {}
         }
-        kept.insert(replica.clone(), record.clone());
-        let now = status["nodes"][replica].as_str();
-        if let Some(now) = now.filter(|now| is_open(record) && ready(now)) {
-            bound[replica] = now.into();
-        }
+        kept.insert(replica.clone(), record);
     }
     (bound, Value::Object(kept))
 }
@@ -1074,9 +1184,7 @@ pub(crate) fn drained(
         let lately = record["at"]
             .as_u64()
             .is_some_and(|at| now.saturating_sub(at) <= 2 * Pace::LIVE.cap.as_secs());
-        // (One that arrived is on its way to its new node in this very pass: not asked for again.)
-        let arrived = status[RECORDS][replica]["phase"] == "completed";
-        if arrived || is_open(record) || lately || !draining(from) || !ready(from) {
+        if is_open(record) || lately || !draining(from) || !ready(from) {
             continue;
         }
         // (Another node will do where that one cannot take it as it runs: one with this one's processor.)
@@ -1087,6 +1195,7 @@ pub(crate) fn drained(
             .filter(|other| *other != to);
         let takes = |to: &String| placement(store, &key, number, to, Some(ready), fit).is_ok();
         if let Some(to) = std::iter::once(to.clone()).chain(others).find(takes) {
+            fit.incoming.borrow_mut().insert(format!("{key}#{replica}"), to.clone());
             records[replica] = asked(&to, &resource.spec, now);
             bound[replica] = from.into();
         }
@@ -1116,7 +1225,9 @@ pub(crate) fn recheck(
         other => return other,
     };
     for (replica, record) in records.iter_mut() {
-        if record["phase"] == "failed" || !record.is_object() {
+        // (Once the replica is the target's, that node's word ends the move, or its loss: `switch`.)
+        let over = |phase| record["phase"] == phase;
+        if !record.is_object() || ["failed", "starting", "running"].into_iter().any(over) {
             continue;
         }
         let Ok(number) = replica.parse::<u32>() else {
@@ -1176,6 +1287,8 @@ mod fakes {
     pub enum Role {
         Source { payload: Vec<u8>, end: End },
         Target { expect: usize },
+        /// A target that is gone once it has read so many bytes.
+        Dies { after: usize },
     }
 
     pub struct Sim {
@@ -1191,6 +1304,8 @@ mod fakes {
         pub refuse: Option<&'static str>,
         /// A command it takes its time (ms) to answer, and has not recorded until then.
         pub slow: Option<(&'static str, u64)>,
+        /// Its process has ended: it answers nobody.
+        pub gone: bool,
     }
 
     pub type Machine = Arc<Mutex<Sim>>;
@@ -1206,6 +1321,7 @@ mod fakes {
             received: Vec::new(),
             refuse: None,
             slow: None,
+            gone: false,
         }))
     }
 
@@ -1267,7 +1383,10 @@ mod fakes {
     }
 
     fn talk(mut stream: UnixStream, machine: &Machine, role: &Role) {
-        writeln!(stream, "{GREETING}").unwrap();
+        if machine.lock().unwrap().gone {
+            return;
+        }
+        let _ = writeln!(stream, "{GREETING}");
         let (mut buf, mut chunk) = (Vec::new(), [0u8; 1024]);
         loop {
             match stream.read(&mut chunk) {
@@ -1300,12 +1419,21 @@ mod fakes {
         if command != "qmp_capabilities" {
             sim.calls.push(command.to_string());
         }
+        if sim.gone {
+            return Err("it is gone".into());
+        }
         if sim.refuse == Some(command) {
             return Err(format!("{command} refused"));
         }
         let socket = || PathBuf::from(arguments["uri"].as_str().unwrap().strip_prefix("unix:").unwrap());
         match (command, role) {
             ("query-status", _) => Ok(json!({ "running": sim.running, "status": sim.state })),
+            // (As QEMU: taken, and it waits on.)
+            ("cont", _) if sim.state == "inmigrate" => Ok(json!({})),
+            ("quit", _) => {
+                (sim.gone, sim.running) = (true, false);
+                Ok(json!({}))
+            }
             ("cont", _) => {
                 (sim.running, sim.state) = (true, "running");
                 Ok(json!({}))
@@ -1331,6 +1459,13 @@ mod fakes {
                 sim.migration = "active";
                 let (machine, payload, end, socket) = (machine.clone(), payload.clone(), *end, socket());
                 std::thread::spawn(move || send(&machine, &payload, end, &socket));
+                Ok(json!({}))
+            }
+            ("migrate-incoming", Role::Dies { after }) => {
+                let listener = UnixListener::bind(socket()).map_err(|e| e.to_string())?;
+                sim.migration = "active";
+                let (machine, after) = (machine.clone(), *after);
+                std::thread::spawn(move || dies(&machine, &listener, after));
                 Ok(json!({}))
             }
             ("migrate-incoming", Role::Target { expect }) => {
@@ -1375,104 +1510,70 @@ mod fakes {
         let mut got = Vec::new();
         let _ = stream.read_to_end(&mut got);
         let mut sim = machine.lock().unwrap();
-        sim.migration = if got.len() == expect { "completed" } else { "failed" };
+        (sim.migration, sim.state) = match got.len() == expect {
+            true => ("completed", "paused"),
+            false => ("failed", "inmigrate"),
+        };
         sim.received = got;
+    }
+
+    /// The target's QEMU that is gone (it cannot load what comes, or was killed) once it has read `after` bytes.
+    fn dies(machine: &Machine, listener: &UnixListener, after: usize) {
+        let Ok((mut stream, _)) = listener.accept() else { return };
+        let _ = stream.read_exact(&mut vec![0; after]);
+        let mut sim = machine.lock().unwrap();
+        (sim.gone, sim.running) = (true, false);
     }
 }
 
 #[cfg(test)]
-mod relay {
+mod sending {
     use super::*;
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const MIB4: usize = 4 << 20;
-
-    /// Several MiB each way cross the relay unchanged, at once; one side closing ends it.
+    /// Several MiB cross unchanged and their end is told; the stream is sent once the target says that it has
+    /// the machine, and not before.
     #[tokio::test]
-    async fn relay_carries_several_mib_unchanged_in_both_directions() {
-        let (mut left, a) = tokio::io::duplex(1 << 16);
-        let (b, mut right) = tokio::io::duplex(1 << 16);
-        let relaying = tokio::spawn(relay(a, b, Duration::from_millis(200)));
-        let (up, down) = (fakes::payload(MIB4), fakes::payload(MIB4 + 7));
-        let (up_in, down_in) = (up.clone(), down.clone());
-        let (mut left_r, mut left_w) = tokio::io::split(&mut left);
-        let (mut right_r, mut right_w) = tokio::io::split(&mut right);
-        let (mut got_up, mut got_down) = (Vec::new(), Vec::new());
-        let sent = async {
-            tokio::join!(
-                async {
-                    left_w.write_all(&up_in).await.unwrap();
-                    left_w.shutdown().await.unwrap();
-                },
-                async {
-                    right_w.write_all(&down_in).await.unwrap();
-                    right_w.shutdown().await.unwrap();
-                },
-                async { right_r.read_to_end(&mut got_up).await.unwrap() },
-                async { left_r.read_to_end(&mut got_down).await.unwrap() },
-            )
-        };
-        tokio::time::timeout(Duration::from_secs(20), sent)
+    async fn send_carries_several_mib_unchanged_and_waits_for_the_targets_word() {
+        let (mut qemu, a) = tokio::io::duplex(1 << 16);
+        let (b, mut target) = tokio::io::duplex(1 << 16);
+        let sending = tokio::spawn(send(a, b));
+        let memory = fakes::payload(4 << 20);
+        let (out, mut got) = (memory.clone(), Vec::new());
+        tokio::spawn(async move {
+            qemu.write_all(&out).await.unwrap();
+            qemu.shutdown().await.unwrap();
+        });
+        target.read_to_end(&mut got).await.unwrap();
+        assert!(got == memory, "the stream is changed");
+        sleep(Duration::from_millis(100)).await;
+        assert!(!sending.is_finished(), "the target has said nothing yet");
+        target.write_all(&[ARRIVED]).await.unwrap();
+        timeout(Duration::from_secs(5), sending)
             .await
-            .expect("the relay carried it");
-        assert!(got_up == up, "left to right is changed");
-        assert!(got_down == down, "right to left is changed");
-        tokio::time::timeout(Duration::from_secs(5), relaying)
-            .await
-            .expect("the relay ended")
+            .expect("it is sent")
             .unwrap()
             .unwrap();
     }
 
-    /// One direction ending cleanly and the other failing (within the grace) is a failure: a hop that breaks over the
-    /// tail of the stream must not read as delivered.
+    /// A target that hangs up on the stream, or after all of it without its word, or that says something else,
+    /// has not the machine.
     #[tokio::test]
-    async fn relay_fails_when_one_direction_ends_well_and_the_other_breaks() {
-        let (mut left, a) = tokio::io::duplex(1 << 12);
-        let (b, mut right) = tokio::io::duplex(1 << 12);
-        let relaying = tokio::spawn(relay(a, b, Duration::from_secs(5)));
-        left.shutdown().await.unwrap(); // (left to right ends: Ok)
-        drop(left); // (and nothing can be written to left any more)
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        right.write_all(b"too late").await.unwrap(); // (right to left: a broken pipe)
-        let ended = tokio::time::timeout(Duration::from_secs(5), relaying)
-            .await
-            .expect("the relay ended in its grace")
-            .unwrap();
-        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-    }
-
-    /// Either side hanging up ends the relay (the other, still open, is given the grace and then let go),
-    /// and what the closed side had sent is delivered first.
-    #[tokio::test]
-    async fn relay_ends_cleanly_when_either_side_closes() {
-        for closing_left in [true, false] {
-            let (mut left, a) = tokio::io::duplex(1 << 12);
-            let (b, mut right) = tokio::io::duplex(1 << 12);
-            let relaying = tokio::spawn(relay(a, b, Duration::from_millis(100)));
-            let (closes, other) = if closing_left {
-                (&mut left, &mut right)
-            } else {
-                (&mut right, &mut left)
-            };
-            closes.write_all(b"last words").await.unwrap();
-            closes.shutdown().await.unwrap();
-            let mut heard = vec![0u8; 10];
-            other.read_exact(&mut heard).await.unwrap();
-            assert_eq!(heard, b"last words");
-            // (The side that did not close stays open and says nothing.)
-            let ended = tokio::time::timeout(Duration::from_secs(5), relaying).await;
-            assert!(
-                ended.expect("the relay ends").unwrap().is_ok(),
-                "left closing: {closing_left}"
-            );
-            let mut rest = Vec::new();
-            assert_eq!(
-                other.read_to_end(&mut rest).await.unwrap(),
-                0,
-                "the open side sees the end"
-            );
+    async fn send_fails_where_the_target_does_not_say_that_it_has_the_machine() {
+        for (reads, says) in [(3, &b""[..]), (1 << 20, b""), (1 << 20, b"-")] {
+            let (mut qemu, a) = tokio::io::duplex(1 << 12);
+            let (b, mut target) = tokio::io::duplex(1 << 12);
+            let sending = tokio::spawn(send(a, b));
+            tokio::spawn(async move {
+                let _ = qemu.write_all(&fakes::payload(1 << 20)).await;
+                let _ = qemu.shutdown().await;
+            });
+            let mut got = vec![0; reads];
+            target.read_exact(&mut got).await.unwrap();
+            target.write_all(says).await.unwrap();
+            drop(target);
+            let ended = timeout(Duration::from_secs(5), sending).await.expect("it ends").unwrap();
+            assert!(ended.is_err(), "read {reads}, said {says:?}");
         }
     }
 }
@@ -1500,6 +1601,18 @@ mod drive {
         cancel_after_ms: Option<u64>,
         tweak: impl FnOnce(&mut Sim),
     ) -> Rig {
+        migrate_into(None, name, end, cap_ms, cancel_after_ms, tweak).await
+    }
+
+    /// The same, with another stand-in for B than the one that takes all of it.
+    async fn migrate_into(
+        into: Option<Role>,
+        name: &str,
+        end: End,
+        cap_ms: u64,
+        cancel_after_ms: Option<u64>,
+        tweak: impl FnOnce(&mut Sim),
+    ) -> Rig {
         let data = payload(3 << 20);
         let (a_dir, b_dir) = (dir(&format!("{name}-a")), dir(&format!("{name}-b")));
         let (a, b) = (machine(true, "running"), machine(false, "inmigrate"));
@@ -1512,7 +1625,7 @@ mod drive {
                 end,
             },
         );
-        let b_qmp = serve(&b_dir, b.clone(), Role::Target { expect: data.len() });
+        let b_qmp = serve(&b_dir, b.clone(), into.unwrap_or(Role::Target { expect: data.len() }));
         let pace = Pace {
             tick: Duration::from_millis(20),
             cap: Duration::from_millis(cap_ms),
@@ -1576,6 +1689,43 @@ mod drive {
         assert!(has(&a, "migrate_cancel") && has(&a, "cont"), "A was not resumed: {a:?}");
         assert!(rig.a.lock().unwrap().running);
         assert!(has(&b, "quit"), "B was not quit: {b:?}");
+    }
+
+    /// A target whose QEMU is gone before, during or right after the last bytes: A says completed all the same
+    /// (they were in the socket), and the move fails, for the target never said that it has the machine.
+    #[tokio::test]
+    async fn drive_a_target_that_dies_at_any_byte_resumes_a() {
+        let all = 3 << 20;
+        for after in [0, all / 2, all - 1, all] {
+            let into = Some(Role::Dies { after });
+            let rig = migrate_into(into, &format!("dies{after}"), End::Complete, 10_000, None, |_| {}).await;
+            assert!(rig.result.is_err(), "gone after {after} bytes: {:?}", rig.result);
+            let a = calls(&rig.a);
+            assert!(has(&a, "cont") && rig.a.lock().unwrap().running, "{after}: {a:?}");
+            assert!(!rig.b.lock().unwrap().running);
+        }
+    }
+
+    /// The source that is gone before it hears the word: it would run on, so B is quit, with all of it there.
+    #[tokio::test]
+    async fn drive_a_source_that_is_gone_before_the_word_leaves_no_copy() {
+        let b_dir = dir("unheard");
+        let (b, data) = (machine(false, "inmigrate"), payload(1 << 20));
+        let b_qmp = serve(&b_dir, b.clone(), Role::Target { expect: data.len() });
+        let pace = Pace {
+            tick: Duration::from_millis(20),
+            cap: Duration::from_secs(10),
+            end: Duration::from_millis(500),
+        };
+        let (qemu, _busy) = incoming(&b_qmp, Busy::take(&b_qmp).unwrap()).await.unwrap();
+        let (mut near_end, far_end) = tokio::io::duplex(1 << 16);
+        let (_stop, stop_rx) = watch::channel(false);
+        let b_side = tokio::spawn(finish(b_qmp, qemu, async move { Ok(far_end) }, pace, stop_rx));
+        near_end.write_all(&data).await.unwrap();
+        drop(near_end);
+        b_side.await.unwrap();
+        assert_eq!(b.lock().unwrap().migration, "completed");
+        assert!(has(&calls(&b), "quit"), "{:?}", calls(&b));
     }
 
     #[tokio::test]
@@ -1717,13 +1867,19 @@ mod drive {
 mod switch {
     use super::fakes::*;
     use super::*;
+    use crate::api::run::tests::World;
+
+    /// (No process has it: nothing is killed by it.)
+    const NOBODY: i32 = i32::MAX;
 
     /// A machine that waits for its cutover (the marker in its directory) is told `cont` and stops waiting: it
     /// runs, and a pass after that asks it nothing. One that cannot be started keeps waiting, for the next pass.
     #[tokio::test]
     async fn migrate_switch_starts_the_paused_target_once_and_stops_waiting() {
+        let world = World::new("cut").await;
         let (state, owner) = (dir("cut"), "Workload/default/vm");
         let machine_dir = incoming_dir(&state, owner, 0).unwrap();
+        let cutover = || super::cutover(world.b.clone(), owner.into(), 0, machine_dir.clone(), NOBODY);
         let b = machine(false, "paused");
         serve(&machine_dir, b.clone(), Role::Target { expect: 0 });
         wait_for_cutover(&machine_dir, true).unwrap();
@@ -1734,7 +1890,7 @@ mod switch {
         );
 
         b.lock().unwrap().refuse = Some("cont");
-        cutover(machine_dir.clone()).await;
+        cutover().await;
         assert!(
             awaits_cutover(&state, owner, 0),
             "a cont that was refused is tried again"
@@ -1742,7 +1898,7 @@ mod switch {
         assert!(!b.lock().unwrap().running);
 
         b.lock().unwrap().refuse = None;
-        cutover(machine_dir.clone()).await;
+        cutover().await;
         assert!(b.lock().unwrap().running, "the target was not started");
         assert!(!awaits_cutover(&state, owner, 0));
         let told = calls(&b).len();
@@ -1751,22 +1907,382 @@ mod switch {
         assert_eq!(calls(&b).len(), told);
     }
 
-    /// A machine a migration is still going into (its `Busy` held) is not started under it.
+    /// A machine a migration is still going into (its `Busy` held) is not started under it. One that got
+    /// nothing takes `cont` and waits on: it is quit, not taken for one that runs.
     #[tokio::test]
     async fn migrate_switch_leaves_a_machine_that_is_being_migrated_into() {
+        let world = World::new("cutb").await;
         let (state, owner) = (dir("cutb"), "Workload/default/vm");
         let machine_dir = incoming_dir(&state, owner, 0).unwrap();
+        let cutover = || super::cutover(world.b.clone(), owner.into(), 0, machine_dir.clone(), NOBODY);
         let b = machine(false, "inmigrate");
         let qmp = serve(&machine_dir, b.clone(), Role::Target { expect: 0 });
         wait_for_cutover(&machine_dir, true).unwrap();
         let busy = Busy::take(&qmp).unwrap();
-        cutover(machine_dir.clone()).await;
-        assert!(!has_cont(&b) && awaits_cutover(&state, owner, 0));
+        cutover().await;
+        assert!(!has(&b, "cont") && awaits_cutover(&state, owner, 0));
         drop(busy);
+        cutover().await;
+        assert!(has(&b, "quit") && !b.lock().unwrap().running);
+        assert!(awaits_cutover(&state, owner, 0), "it never ran");
     }
 
-    fn has_cont(machine: &Machine) -> bool {
-        calls(machine).iter().any(|call| call == "cont")
+    fn has(machine: &Machine, command: &str) -> bool {
+        calls(machine).iter().any(|call| call == command)
+    }
+}
+
+/// Two real QEMUs, small and without a guest to speak of. Skipped without QEMU, or where a socket's path is too long.
+#[cfg(test)]
+mod real {
+    use super::fakes::dir;
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    struct Qemu(Child);
+    impl Drop for Qemu {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn start(dir: &Path, incoming: bool, more: &[&str]) -> Option<Qemu> {
+        let words = "qemu-system-x86_64 -nodefaults -no-user-config -display none -m 32 -accel kvm -accel tcg";
+        let mut line: Vec<String> = words.split(' ').chain(more.iter().copied()).map(String::from).collect();
+        crate::vm::control(&mut line, &dir.join(crate::vm::CONTROL), incoming).unwrap();
+        let mut command = Command::new(&line[0]);
+        let command = command.args(&line[1..]).stdin(Stdio::null()).stdout(Stdio::null());
+        match command.stderr(Stdio::null()).spawn() {
+            Ok(child) if dir.as_os_str().len() + 20 < PATH_MAX => Some(Qemu(child)),
+            _ => {
+                println!("skipped: qemu-system-x86_64 is not on this machine, or TMPDIR is too long");
+                None
+            }
+        }
+    }
+
+    /// A target that lacks a device of the source's reads all of the stream and ends on the last of it. The
+    /// source's QEMU says `completed` all the same; the move does not, and the source runs on. The same move to
+    /// one that has the device arrives, and runs once it is told to; one that waits for a stream does not.
+    #[tokio::test]
+    async fn a_real_target_that_cannot_load_the_machine_leaves_the_source_running() {
+        let pace = Pace {
+            tick: Duration::from_millis(50),
+            cap: Duration::from_secs(60),
+            end: Duration::from_secs(5),
+        };
+        let device = ["-device", "virtio-rng-pci"];
+        for (name, has, arrives) in [("lacks", &device[..0], false), ("has", &device[..], true)] {
+            let (a_dir, b_dir) = (dir(&format!("ra-{name}")), dir(&format!("rb-{name}")));
+            let (Some(_a), Some(mut b)) = (start(&a_dir, false, &device), start(&b_dir, true, has)) else {
+                return;
+            };
+            let (a_qmp, b_qmp) = (a_dir.join(crate::vm::CONTROL), b_dir.join(crate::vm::CONTROL));
+            // (A real QEMU takes `cont` while it waits, and waits on.)
+            let waits = ask(&b_qmp, |qmp| qmp.cont().and_then(|()| qmp.status())).await.unwrap();
+            assert_eq!((waits.running, waits.state.as_str()), (false, "inmigrate"));
+            assert!(ask(&a_qmp, |qmp| qmp.status()).await.unwrap().running);
+            let (qemu, _busy) = incoming(&b_qmp, Busy::take(&b_qmp).unwrap()).await.unwrap();
+            let (near_end, far_end) = tokio::io::duplex(1 << 16);
+            let (_stop, stop_rx) = watch::channel(false);
+            let target = tokio::spawn(finish(b_qmp.clone(), qemu, async move { Ok(far_end) }, pace, stop_rx));
+            let (_cancel, cancel) = watch::channel(false);
+            let busy = Busy::take(&a_qmp).unwrap();
+            let moved = near(&a_qmp, &a_dir.join(OUT), near_end, pace, cancel, busy).await;
+            target.await.unwrap();
+            assert_eq!(moved.is_ok(), arrives, "{name}: {moved:?}");
+            assert_eq!(ask(&a_qmp, |qmp| qmp.status()).await.unwrap().running, !arrives, "{name}");
+            if arrives {
+                let runs = ask(&b_qmp, |qmp| qmp.cont().and_then(|()| qmp.status())).await.unwrap();
+                assert!(runs.running, "{runs:?}");
+            } else {
+                assert!(!b.0.wait().unwrap().success(), "it could not load it");
+            }
+        }
+    }
+}
+
+/// Whole moves between two kithds, each with a store of its own here: what the leader does (`sched::plan`), what
+/// each node says of a move (through its own checked write) and what its controller does each pass (`tend`).
+#[cfg(test)]
+mod moves {
+    use super::fakes::*;
+    use super::*;
+    use crate::api::run::tests::World;
+    use kith_store::openraft::BasicNode;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    const VM: &str = "Workload/default/vm";
+    const LEN: usize = 2 << 20;
+
+    struct Move {
+        world: World,
+        a: Machine,
+        b: Machine,
+        /// How often the leader was asked: each time the other node's store is the leader's.
+        rounds: usize,
+    }
+
+    fn state(shared: &Shared) -> &Path {
+        shared.logs.parent().unwrap()
+    }
+
+    impl Move {
+        /// VM runs on a, and is asked to go to b, whose QEMU is as `into` has it.
+        async fn new(tag: &str, into: Role) -> Move {
+            let world = World::new(tag).await;
+            let text = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: vm }\nspec:\n  template:\n    \
+                        vms: [{ name: machine, memory: 1Gi, disks: [{ path: /srv/os.img, readOnly: true }] }]\n";
+            for shared in [&world.a, &world.b] {
+                let id = shared.raft.metrics().borrow().id;
+                let one = BTreeMap::from([(id, BasicNode::new(""))]);
+                shared.raft.initialize(one).await.unwrap();
+                let leads = shared.raft.wait(Some(Duration::from_secs(20)));
+                leads.current_leader(id, "leads").await.unwrap();
+                let mut state = shared.store.lock().unwrap();
+                state.store.mark_moves();
+                let vm = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+                state.store.apply(vm).unwrap();
+                for node in ["Node/a", "Node/b"] {
+                    if state.store.get(node).is_none() {
+                        let name = node.trim_start_matches("Node/");
+                        let text = format!("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {{ name: {name} }}\nspec: {{}}\n");
+                        let node = kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap();
+                        state.store.apply(node).unwrap();
+                    }
+                    let mut status = state.store.get(node).unwrap().status.clone().unwrap_or(json!({}));
+                    status["vms"] = json!({ "cpu": "1f", "qemu": "9.1.0" });
+                    state.store.set_status(node, Some(status)).unwrap();
+                }
+            }
+            let (a, b) = (machine(true, "running"), machine(false, "inmigrate"));
+            let source = Role::Source {
+                payload: payload(LEN),
+                end: End::Complete,
+            };
+            serve(&incoming_dir(state(&world.a), VM, 0).unwrap(), a.clone(), source);
+            let waits = incoming_dir(state(&world.b), VM, 0).unwrap();
+            serve(&waits, b.clone(), into);
+            wait_for_cutover(&waits, true).unwrap();
+            let spec = world.a.store.lock().unwrap().store.get(VM).unwrap().spec.clone();
+            let ask = json!({ "0": asked("b", &spec, now_secs()) });
+            let mv = Move { world, a, b, rounds: 0 };
+            mv.both(json!({ "nodes": { "0": "a" }, RECORDS: ask }));
+            mv
+        }
+
+        fn status(&self, shared: &Arc<Shared>) -> Value {
+            let state = shared.store.lock().unwrap();
+            state.store.get(VM).unwrap().status.clone().unwrap()
+        }
+
+        fn both(&self, status: Value) {
+            for shared in [&self.world.a, &self.world.b] {
+                let mut state = shared.store.lock().unwrap();
+                state.store.set_status(VM, Some(status.clone())).unwrap();
+            }
+            self.one_runs();
+        }
+
+        fn one_runs(&self) {
+            let runs = [&self.a, &self.b].map(|machine| machine.lock().unwrap().running);
+            assert_ne!(runs, [true, true], "two run");
+        }
+
+        fn phase(&self, shared: &Arc<Shared>) -> String {
+            phase_of(shared, VM, 0).unwrap_or_default()
+        }
+
+        /// The controller's pass on `shared`'s node: its QEMU is there unless it is gone, and one that is gone
+        /// is not started. What it says is then in the other's store too.
+        async fn pass(&self, shared: &Arc<Shared>, until_phase: &str) {
+            let on_a = Arc::ptr_eq(shared, &self.world.a);
+            let machine = if on_a { &self.a } else { &self.b };
+            let part = part(&self.status(shared), 0, if on_a { "a" } else { "b" });
+            let gone = machine.lock().unwrap().gone;
+            tend(shared, VM, 0, part, (!gone).then_some(i32::MAX), gone);
+            until(until_phase, || self.phase(shared) == until_phase).await;
+            self.both(self.status(shared));
+        }
+
+        /// The source's driver, from its first word to its last.
+        async fn drive(&self) {
+            drive_out(self.world.a.clone(), VM.into(), 0).await;
+            self.both(self.status(&self.world.a));
+        }
+
+        /// A round of the leader, another node each time (a new one goes on from the store alone), after a report
+        /// of each node (which takes nothing of the move away). `lost`: not heard from for longer than the grace.
+        fn lead(&mut self, lost: &[&str]) -> Value {
+            let shared = [&self.world.a, &self.world.b][self.rounds % 2].clone();
+            self.rounds += 1;
+            let grace = Duration::from_secs(300);
+            let seen = |node: &str| {
+                let gone = lost.contains(&node).then_some(grace * 2);
+                (Some((4.0, 8e9)), gone)
+            };
+            let mut state = shared.store.lock().unwrap();
+            for node in ["a", "b"] {
+                let statuses = vec![(VM.to_string(), Some(json!({ "replicas": 1, "containers": [] })))];
+                let node = node.to_string();
+                kith_store::run(&mut state.store, kith_store::Command::Report { node, statuses }).unwrap();
+            }
+            let ((statuses, _), _) = crate::sched::plan(&state.store, &seen, grace);
+            kith_store::run(&mut state.store, kith_store::Command::Patch { statuses }).unwrap();
+            drop(state);
+            let status = self.status(&shared);
+            self.both(status.clone());
+            status
+        }
+
+        /// The move up to where the target has all of it, and the leader has switched.
+        async fn arrived(&mut self) {
+            self.pass(&self.world.b, "listening").await;
+            assert_eq!(self.lead(&[])["nodes"]["0"], "a");
+            self.drive().await;
+            assert_eq!(self.phase(&self.world.a), "completed");
+            assert!(!self.a.lock().unwrap().running && !self.b.lock().unwrap().running);
+            let status = self.lead(&[]);
+            assert_eq!(status["nodes"]["0"], "b", "{status}");
+            assert_eq!(status[RECORDS]["0"]["phase"], "starting", "{status}");
+            assert_eq!(part(&status, 0, "a"), Some(Part::Source), "a keeps what it has: {status}");
+        }
+
+        /// The replica is a's again: its record says why, b has no part in it, and the machine goes on.
+        async fn a_goes_on(&mut self, lost: &[&str], why: &str) {
+            let status = self.lead(lost);
+            assert_eq!(status["nodes"]["0"], "a", "{status}");
+            let record = &status[RECORDS]["0"];
+            assert_eq!(
+                (&record["phase"], &record["from"]),
+                (&json!("failed"), &Value::Null),
+                "{status}"
+            );
+            assert!(record["reason"].as_str().unwrap().contains(why), "{status}");
+            assert_eq!((part(&status, 0, "a"), part(&status, 0, "b")), (None, None));
+            self.b.lock().unwrap().running = false; // (Not b's to run: its unit is stopped.)
+            self.pass(&self.world.a, "failed").await;
+            until("a goes on", || self.a.lock().unwrap().running).await;
+            self.one_runs();
+            assert_eq!(self.lead(lost)["nodes"]["0"], "a", "and stays");
+        }
+    }
+
+    #[tokio::test]
+    async fn move_ends_once_the_target_says_that_the_machine_runs() {
+        let mut mv = Move::new("mv-good", Role::Target { expect: LEN }).await;
+        mv.arrived().await;
+        assert_eq!(mv.lead(&[])["nodes"]["0"], "b", "a round more changes nothing");
+        // (The source is asked nothing: it has the machine, stopped, till the end.)
+        tend(&mv.world.a, VM, 0, Some(Part::Source), Some(i32::MAX), false);
+        mv.pass(&mv.world.b, "running").await;
+        assert!(mv.b.lock().unwrap().running && !mv.a.lock().unwrap().running);
+        until("it waits no more", || !awaits_cutover(state(&mv.world.b), VM, 0)).await;
+        let status = mv.lead(&[]);
+        assert_eq!((&status["nodes"]["0"], &status[RECORDS]), (&json!("b"), &json!({})));
+        assert_eq!(part(&status, 0, "a"), None, "a's is stopped now");
+    }
+
+    /// The target's QEMU is gone before it reads anything, in the middle, and right after the last byte.
+    #[tokio::test]
+    async fn move_whose_target_dies_during_the_stream_leaves_the_source_running() {
+        for after in [0, LEN / 2, LEN] {
+            let mut mv = Move::new(&format!("mv-{after}"), Role::Dies { after }).await;
+            mv.pass(&mv.world.b, "listening").await;
+            mv.drive().await;
+            assert_eq!(mv.phase(&mv.world.a), "failed", "gone after {after}");
+            assert!(mv.a.lock().unwrap().running, "gone after {after}");
+            mv.a_goes_on(&[], "").await;
+        }
+    }
+
+    /// The target's QEMU is gone once all of it was there: before the leader's switch, and after it.
+    #[tokio::test]
+    async fn move_whose_target_dies_after_the_stream_gives_the_machine_back() {
+        let mut mv = Move::new("mv-early", Role::Target { expect: LEN }).await;
+        mv.pass(&mv.world.b, "listening").await;
+        mv.drive().await;
+        mv.b.lock().unwrap().gone = true;
+        mv.pass(&mv.world.b, "failed").await;
+        mv.a_goes_on(&[], "ended while it moved").await;
+
+        let mut mv = Move::new("mv-late", Role::Target { expect: LEN }).await;
+        mv.arrived().await;
+        mv.b.lock().unwrap().gone = true;
+        mv.pass(&mv.world.b, "failed").await;
+        mv.a_goes_on(&[], "ended while it moved").await;
+    }
+
+    /// One that has nothing takes `cont` and waits on: it does not run, is quit, and the source goes on.
+    #[tokio::test]
+    async fn move_whose_target_waits_after_cont_gives_the_machine_back() {
+        let mut mv = Move::new("mv-waits", Role::Target { expect: LEN }).await;
+        mv.arrived().await;
+        mv.b.lock().unwrap().state = "inmigrate";
+        let part = part(&mv.status(&mv.world.b), 0, "b");
+        assert_eq!(part, Some(Part::Starting));
+        tend(&mv.world.b, VM, 0, part, Some(i32::MAX), false);
+        until("it is quit", || mv.b.lock().unwrap().gone).await;
+        assert_eq!(mv.phase(&mv.world.b), "starting", "it said nothing of running");
+        mv.pass(&mv.world.b, "failed").await;
+        mv.a_goes_on(&[], "ended while it moved").await;
+    }
+
+    /// The target's node is lost with the machine not said to run: the source has it again. The source's is
+    /// lost instead: the target goes on.
+    #[tokio::test]
+    async fn move_goes_on_with_whichever_node_is_left() {
+        let mut mv = Move::new("mv-lost-b", Role::Target { expect: LEN }).await;
+        mv.arrived().await;
+        mv.a_goes_on(&["b"], "node b was lost").await;
+
+        let mut mv = Move::new("mv-lost-a", Role::Target { expect: LEN }).await;
+        mv.arrived().await;
+        assert_eq!(mv.lead(&["a"])["nodes"]["0"], "b");
+        mv.pass(&mv.world.b, "running").await;
+        assert_eq!(mv.lead(&["a"])["nodes"]["0"], "b");
+        assert!(mv.b.lock().unwrap().running);
+    }
+
+    /// The source's QEMU is gone in the middle: no driver says so any more, its node does, and the replica
+    /// stays that node's, to be started anew. Lost with its node, it is another's.
+    #[tokio::test]
+    async fn move_whose_source_dies_is_over_and_the_replica_is_started_anew() {
+        let mut mv = Move::new("mv-source", Role::Target { expect: LEN }).await;
+        mv.pass(&mv.world.b, "listening").await;
+        let mut status = mv.status(&mv.world.a);
+        status[RECORDS]["0"]["phase"] = "streaming".into();
+        mv.both(status);
+        {
+            let mut a = mv.a.lock().unwrap();
+            (a.gone, a.running) = (true, false);
+        }
+        mv.pass(&mv.world.a, "failed").await;
+        let status = mv.lead(&[]);
+        assert_eq!(status["nodes"]["0"], "a", "{status}");
+        assert_eq!((part(&status, 0, "a"), part(&status, 0, "b")), (None, None));
+        assert_eq!(mv.lead(&["a"])["nodes"]["0"], "b");
+    }
+
+    /// A target whose monitor answers nobody after it arrived is killed once it had its time: its end is what
+    /// gives the machine back, so that it cannot run beside the source.
+    #[tokio::test]
+    async fn move_whose_target_cannot_be_asked_is_ended_in_time() {
+        let mut mv = Move::new("mv-stuck", Role::Target { expect: LEN }).await;
+        mv.arrived().await;
+        mv.b.lock().unwrap().refuse = Some("query-status");
+        let mut qemu = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let (dir, pid) = (own_dir(state(&mv.world.b), VM, 0), qemu.id() as i32);
+        let cutover = || cutover(mv.world.b.clone(), VM.into(), 0, dir.clone(), pid);
+        cutover().await;
+        assert!(qemu.try_wait().unwrap().is_none(), "it has its time");
+        let mut status = mv.status(&mv.world.b);
+        status[RECORDS]["0"]["at"] = (now_secs() - STUCK - 5).into();
+        mv.both(status);
+        cutover().await;
+        assert!(!qemu.wait().unwrap().success());
     }
 }
 
@@ -1891,8 +2407,7 @@ mod hop {
         let (dir, source) = (replica(&world.b, "vm"), machine(false, "postmigrate"));
         serve(&dir, source.clone(), Role::Target { expect: 0 });
         std::fs::write(dir.join(super::LEAVING), b"").unwrap();
-        let state = world.b.logs.parent().unwrap().to_path_buf();
-        let marked = || super::leaving_dir(&state, &key, 0).is_some();
+        let marked = || dir.join(super::LEAVING).exists();
         let says = |status: serde_json::Value| {
             let mut state = world.b.store.lock().unwrap();
             state.store.set_status(&key, Some(status)).unwrap();

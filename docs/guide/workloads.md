@@ -580,9 +580,8 @@ What each restart of the node costs:
   one, not a point it chose.
 - **No Kubernetes and no VM.** Kith runs no Kubernetes and no virtual machine for this: the session
   is a container kithd starts, in the cluster's own scheduler, and a restart is the container
-  started again on another node. Live migration of a VM workload (the memory, devices and the
-  running process of a `vms` unit carried to another node) is a later, separate feature, and the
-  costs above are for a container, not a VM.
+  started again on another node. Some virtual machines [move as they
+  run](hardware.md#virtual-machines); a container does not.
 
 #### Dev machines
 

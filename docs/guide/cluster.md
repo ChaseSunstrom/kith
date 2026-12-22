@@ -357,9 +357,11 @@ served ingress before views keeps getting the store, with a warning, until rejoi
 A Workload, Job or NodeWorkload that uses a field a node's kithd does not know (written for a newer
 one, or the node was taken back to its earlier version) goes on running there as it was started, and
 each of its units says which field it is. That node starts and changes nothing of it until it is
-updated: a replica that ends there after a kithd restart stays down. A node whose own policy
-refuses anything (`--node-policy`) does not take such units back after a kithd restart: it cannot
-tell what they ask for.
+updated: a replica that ends there after a kithd restart stays down. On kith OS such units also run on
+over a restart of kithd, unless its node policy (`--node-policy`) now refuses something it allowed
+before: kithd cannot tell whether they use it, and stops them. Elsewhere a restart of kithd stops
+every unit, and these are not started again until the node can read them. The status of each says
+which it is before you restart, and why afterwards.
 
 ### Services across nodes
 

@@ -408,7 +408,14 @@ Only the newest version is fixed. There are no security releases of older ones.
   migration stream arrives over `/v1/pod-hop` from a node (a person is refused); the target
   reads its own store's placement of that replica and refuses (403, audited) any other sending
   node, and a pod with no placement, before it looks at the VM's control socket, so a node with
-  a valid certificate cannot overwrite a replica waiting for its migration.
+  a valid certificate cannot overwrite a replica waiting for its migration. That node's stream
+  is read by QEMU, which is not made to withstand a hostile one: a control or worker node that
+  is taken could attack the target through the machines it holds.
+- **A virtual machine's published port asks no NetworkPolicy.** `ports` of a `vms` unit are QEMU's
+  own listeners on the node: with `publish: true` at every IPv4 address, for whoever reaches the
+  node, and otherwise at 127.0.0.1, for every process of the node and for a Service. Whoever may
+  write a machine in a namespace may take any free port from 1024 up (one below only where the
+  node's policy lists it), and none on a node whose policy refuses `nodeNetwork`.
 - **The web UI's Terminal tab is `kubectl exec` over a WebSocket, `GET /v1/exec/NAMESPACE/POD`,
   and asks the same.** The `exec` right on the owning Workload or Job (and on `Node` for a
   NodeWorkload) is asked before anything of the request is read, again on the replica's node
@@ -1893,7 +1900,11 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   (`recoverySeen`: by `kith node recovery`, or typed at its console) is not "kept": a
   key shown and lost opens nothing either. It has run in VMs on disk files only.
 - **Confidential machines (SEV-SNP, TDX) and device passthrough** have never been run on
-  real hardware.
+  real hardware. `confidential: true` is no protection from a node you do not trust: there is
+  no attestation. The scheduler places such a machine by the node's own word that it has the
+  processor (`status.vms.confidential`), and nothing checks that word or the guest's
+  measurement, so a node that lies runs it in the clear unnoticed. The machine's disk is not
+  encrypted by it: the node reads the image.
 - **On kith OS what kithd started outlives it, and the next kithd takes it back.** Process 1
   is the kithd binary keeping kithd (`crates/kithd/src/keeper.rs`). It acts on its own
   arguments, its children's exits and the signals that stop a machine, and reads nothing

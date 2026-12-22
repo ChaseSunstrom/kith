@@ -248,6 +248,25 @@ impl Policy {
         }
     }
 
+    /// The policy as the next kithd reads it: what it takes back was started under this one.
+    pub fn record(&self) -> serde_json::Value {
+        serde_json::json!({ "off": self.off, "devices": self.devices, "low": self.low_ports })
+    }
+
+    /// Does it refuse anything that the policy with the record `was` allowed? (Of a kithd that left none,
+    /// all of it was allowed for what is known here.)
+    pub fn stricter_than(&self, was: &serde_json::Value) -> bool {
+        let has = |list: &str, one: serde_json::Value| was[list].as_array().is_some_and(|list| list.contains(&one));
+        let devices = self.devices.as_ref().is_some_and(|now| {
+            let known = CLASSES.iter().map(|(name, _)| *name);
+            let could = |name: &&str| !was["devices"].is_array() || has("devices", (*name).into());
+            known.filter(could).any(|name| !now.contains(name))
+        });
+        let low = was["low"].as_array().into_iter().flatten();
+        let mut low = low.filter_map(|port| u16::try_from(port.as_u64()?).ok());
+        self.off.iter().any(|key| !has("off", (*key).into())) || devices || low.any(|port| !self.low_ports.contains(&port))
+    }
+
     /// The ports below 1024 this policy lists (`low-ports=`): the ones a pod may publish there.
     pub fn low_ports(&self) -> &BTreeSet<u16> {
         &self.low_ports

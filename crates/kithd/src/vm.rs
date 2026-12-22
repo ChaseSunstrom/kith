@@ -27,7 +27,7 @@
 // runs on a node that has neither.
 //
 // ponytail: QEMU's options as its documentation gives them, never run on such a processor
-// here; the scheduler does not know which nodes have one (a `placement` says), and nobody
+// here; the scheduler goes by the node's own word that it has one (`says`), and nobody
 // outside is shown the guest's measurement (attestation). Those are next.
 
 use crate::volumes::Dir;
@@ -362,8 +362,7 @@ pub fn command(vm: &VmUnit, pci: &[String], guard: Option<Guard>) -> Vec<String>
             }
             // (A later `-machine` adds to the first.)
             match guard {
-                // ponytail: the C bit is bit 51 on every processor that has SEV-SNP so far
-                // (EPYC Milan, Genoa, Turin); CPUID 0x8000001F says where it is on another.
+                // (Where the bit that says a page is encrypted is: `encryption_bit_here`.)
                 Some(Guard::SevSnp) => {
                     let hashes = if vm.kernel.is_some() { ",kernel-hashes=on" } else { "" };
                     let ram = format!(
@@ -436,6 +435,24 @@ fn forwards(ports: &[kith_api::kinds::VmPort]) -> String {
         format!(",hostfwd={protocol}:{at}:{}-:{guest}", port.port)
     };
     ports.iter().map(forward).collect()
+}
+
+/// The first port of the node that the machine of `line` would have (`forwards`) and that something has
+/// already: its QEMU would end at once, and say why in its log alone.
+pub fn port_taken(line: &[String]) -> Option<kith_api::kinds::NodePort> {
+    let nic = line.iter().skip_while(|word| *word != "-nic").nth(1)?;
+    nic.split(",hostfwd=").skip(1).find_map(|forward| {
+        let (protocol, at) = forward.split_once(':')?;
+        let at: std::net::SocketAddr = at.split_once("-:")?.0.parse().ok()?;
+        let udp = protocol == "udp";
+        let had = match udp {
+            true => std::net::UdpSocket::bind(at).err(),
+            false => std::net::TcpListener::bind(at).err(),
+        };
+        let taken = had.is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+        let port = at.port();
+        taken.then_some(kith_api::kinds::NodePort { vm: true, udp, port })
+    })
 }
 
 /// Takes from `vm` what of its published ports the node's policy lists not: a port below 1024 is the

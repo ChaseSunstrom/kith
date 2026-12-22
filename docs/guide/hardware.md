@@ -427,11 +427,19 @@ spec:
   said; `protocol: udp` for UDP). A Service with `targetPort: ssh` reaches it from the whole
   cluster. `publish: true` opens the port at every IPv4 address of the node, for whoever reaches
   the node: a NetworkPolicy is not asked, and a port below 1024 needs the node's policy to list it
-  (`--node-policy low-ports=443`). These are ports of the node, so two machines of one node cannot
-  have the same, and a node whose policy refuses `nodeNetwork` runs none that names any.
-- **Restarts.** A guest that switches itself off and one that restarts both end QEMU. kithd asks
-  which it was: with `restartPolicy: onFailure` a guest that restarted is started again and one
-  that switched itself off stays off. With `always`, the default, both are started again.
+  (`--node-policy low-ports=443`). These are ports of the node, so one machine of a node has each:
+  the scheduler puts machines that want the same port (two replicas of one, for example), or a
+  machine and a pod that publishes it, on different nodes, and `status.unschedulable` says which
+  port is missing and whose it is. A port of another namespace is refused at apply. Where
+  something else on the node has the port, the unit's status says so and QEMU is not started. A
+  node whose policy refuses `nodeNetwork` runs no machine that names ports.
+- **Restarts.** With `restartPolicy: always`, the default, a machine that ends is started again.
+  With `onFailure` only a guest that switched itself off stays off: one that restarted, and a QEMU
+  that was ended by a signal or did not say why it ended, are started again, and the unit's status
+  gives the reason. What is off stays off when kithd or its node restarts, and on another node
+  after a drain or the loss of its node, until you apply a change to the Workload or restart the
+  replica (`kubectl delete pod`). A guest that switches itself off while no kithd runs on its node
+  is not heard, and is started again.
 - **Bringing in a disk** (a Proxmox VM's, for one). Make it raw where it is, put it in a Volume
   under the name the machine gives it, and start the machine with `size` at least the disk's:
 
@@ -444,13 +452,19 @@ spec:
   emptied for an OS update, a machine moves to another node without a restart if it is the only
   unit of its Workload's template, its disks are read-only images that are on both nodes, it holds
   no device and is not confidential, and both nodes have the same processor and QEMU (`status.vms`
-  of a Node says which). `status.migrations` of the Workload says how far it is, or why it failed;
-  a move has 30 minutes. Any other machine, and one whose move failed, is stopped and started on
-  the other node. A machine that writes to its disk is not moved as it runs yet. Every control
+  of a Node says which). The image must be the same file on both: kith does not compare them.
+  `status.migrations` of the Workload says how far it is, or why it failed; the stream has 30
+  minutes. The first node keeps its machine, stopped, until the second says that the copy runs; if
+  it cannot run it, or is lost before it says so, the first one's goes on where it stopped. A
+  machine whose move failed, and any other machine, is stopped and started on the other node by
+  the drain. A machine that writes to its disk is not moved as it runs yet. Every control
   node must run a kithd that knows this ([store format 11](os.md#what-an-update-keeps-the-format-of-the-store)).
+  One machine is moved by hand on the node that leads the cluster, as root (there is no `kith`
+  command for it): `curl -X POST --unix-socket /run/kith/kithd.sock
+  'http://kith/v1/migrate/Workload/default/windows?replica=0&to=NODE'`.
 - Firecracker and automatic driver binding are unavailable. The test covers neither
-  cloud-hypervisor nor a physical GPU, and **moving a machine between two real nodes is tested
-  only against a stand-in for QEMU**.
+  cloud-hypervisor nor a physical GPU, and **moving a machine between two real nodes is not
+  tested**: two QEMUs of one machine are, and the rest against a stand-in for QEMU.
 
 ### Switching one GPU
 
@@ -477,7 +491,12 @@ kith switch gpu desktop   # return the claim to the session
 
 ### Confidential machines
 
-`confidential: true` runs a template's machines in memory the node cannot read (SEV-SNP, TDX):
+`confidential: true` asks the node's processor to encrypt the memory of a template's machines
+(SEV-SNP, TDX). **It is no protection from a node you do not trust.** The node itself says that it
+has such a processor, and nothing checks it: there is no attestation, so a node that lies runs the
+machine in the clear and you are not told. Nor is the machine's disk encrypted by it: the node reads
+the image below. What it adds, on a node whose word you take, is that other software there does not
+read the machine's memory.
 
 ```yaml
 apiVersion: kith.dev/v1
@@ -496,7 +515,7 @@ spec:
 
 - A node runs it only if its KVM has SEV-SNP or TDX (`kvm_amd/parameters/sev_snp` or
   `kvm_intel/parameters/tdx` in `/sys/module` reads `Y`). **A node with neither runs none of
-  it** and says why in the status' `notes`; nothing falls back to memory in the clear. Only
+  it** and says why in the status' `notes`: a kithd as it is made here never falls back. Only
   `vms` units with a `firmware`, under QEMU: any other unit here is refused at apply.
 - The scheduler places it only on a node that says it has one (`status.vms.confidential` of the
   Node: `sev-snp` or `tdx`), and says so where there is none. A node of an older kithd does not

@@ -1597,15 +1597,13 @@ async fn migrate(
             "a migration is asked of the leader node".into(),
         )));
     }
-    let ready = |node: &str| {
-        shared.members.capacity(node).is_some() && shared.members.lost_for(node, std::time::Instant::now()).is_none()
-    };
     let records = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         // The fit as the scheduler reads it now: what is bound to or coming to the destination is not free.
         let seen = crate::sched::seen_at(&shared, std::time::Instant::now());
         let fit = crate::sched::decide(&state.store, &seen, shared.lost_after, None);
-        crate::vm_migrate::refusal(&state.store, &key, options.replica, &options.to, &ready, &fit)
+        let known = |name: &str| fit.nodes.iter().any(|node| node.name == name && node.lost_for.is_none());
+        crate::vm_migrate::refusal(&state.store, &key, options.replica, &options.to, &known, &fit)
             .map_err(ApiError::Store)?;
         let status = state.store.get(&key).and_then(|resource| resource.status.clone());
         let spec = state
@@ -3750,6 +3748,77 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
             "{}",
             older.is_ok()
         );
+    }
+
+    /// A move is asked through its route, as the local socket serves it, of a leader that hears from its nodes:
+    /// the record is in the status. A node not heard from, or lost, takes none.
+    #[tokio::test]
+    async fn a_move_is_asked_through_its_route_of_a_leader_that_hears_from_its_nodes() {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        use std::time::Instant;
+        let ca = crate::pki::Ca::create().unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let shared = shared_with("api-migrate", node(&ca, "a"), &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        let one = std::collections::BTreeMap::from([(id, kith_store::openraft::BasicNode::new(""))]);
+        shared.raft.initialize(one).await.unwrap();
+        let leads = shared.raft.wait(Some(Duration::from_secs(20)));
+        leads.current_leader(id, "leads").await.unwrap();
+        let key = "Workload/default/vm";
+        let source = "
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: a }
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: b }
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: vm }
+spec: { template: { vms: [{ name: machine, memory: 16Mi, disks: [{ path: /srv/os.img, readOnly: true }] }] } }
+";
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(source).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            state.store.mark_moves();
+            let vms = serde_json::json!({ "vms": { "cpu": "1f", "qemu": "9.1.0" } });
+            for node in ["Node/a", "Node/b"] {
+                state.store.set_status(node, Some(vms.clone())).unwrap();
+            }
+            let on_a = serde_json::json!({ "nodes": { "0": "a" } });
+            state.store.set_status(key, Some(on_a)).unwrap();
+        }
+        let local = router(shared.clone()).layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            crate::access_sign::local,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { drop(axum::serve(listener, local).await) });
+        let ask = || async {
+            let url = format!("http://{at}/v1/migrate/{key}?replica=0&to=b");
+            let reply = reqwest::Client::new().post(url).send().await.unwrap();
+            (reply.status().as_u16(), reply.text().await.unwrap())
+        };
+        let (status, said) = ask().await;
+        assert!(status == 422 && said.contains("node b is not Ready"), "{status}: {said}");
+        shared.members.hear("b", Instant::now() - crate::members::GRACE * 2);
+        let (status, said) = ask().await;
+        assert!(status == 422 && said.contains("node b is not Ready"), "{status}: {said}");
+        shared.members.hear("b", Instant::now());
+        let (status, said) = ask().await;
+        assert_eq!(status, 200, "{said}");
+        let record = shared.store.lock().unwrap().store.get(key).unwrap().status.clone().unwrap();
+        let record = &record["migrations"]["0"];
+        assert_eq!((record["to"].as_str(), record["phase"].as_str()), (Some("b"), Some("asked")));
+        let (status, said) = ask().await;
+        assert!(status == 409 && said.contains("already migrating"), "{status}: {said}");
     }
 
     /// What a node's answer to a passed-on request is here: a 404 is the other node's word that the
