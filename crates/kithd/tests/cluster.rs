@@ -604,7 +604,6 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
 /// (Not behind KITH_E2E: it pulls nothing.)
 #[test]
 fn forgotten_key_is_on_no_control_nodes_disk() {
-    use ring::signature::KeyPair;
     // (Short: the socket's path is under it, and a socket's path has 107 bytes at most.)
     let test = "forgot";
     let alpha = Node::start(test, "alpha", &[]);
@@ -623,29 +622,25 @@ fn forgotten_key_is_on_no_control_nodes_disk() {
             .all(|node| node.ok(&["node", "status"]).contains("voters:    alpha, beta, gamma"))
     });
 
-    let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let code = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-    let all = hex(code.public_key().as_ref());
+    // Each node writes its own key, as its disk gives it: its id and wrapped key, and its
+    // recovery key shown. A NodeKey applied by the admin is refused, so none is (T-1339).
     let (one, other) = ("a1".repeat(32), "b2".repeat(32));
     let (first, second, again) = ("5ea1ed01".repeat(8), "5ea1ed02".repeat(8), "5ea1ed03".repeat(8)); // pragma: allowlist secret
-    let key = |name: &str, id: &str, wrapped: &str| {
-        format!(
-            "---\napiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {{ name: {name} }}\nspec: {{ id: {id}, wrapped: {wrapped}, duressAll: {all} }}\n"
-        )
-    };
-    let keys = key("disk-a", &one, &first) + &key("disk-b", &other, &second);
-    std::fs::write(nodes[0].dir.join("keys.yaml"), keys).unwrap();
-    nodes[0].ok(&["apply", "-f", "keys.yaml"]);
+    own_key(&nodes[0], &nodes[1], "beta", &one, &first);
+    own_key(&nodes[0], &nodes[2], "gamma", &other, &second);
     let pki = |node: &Node| node.dir.join("state/pki");
     let handed = |node: &Node, id: &str| {
         let body = format!("{{\"id\":\"{id}\"}}");
         ask_as_node(&node.address(), &pki(node), "POST", "/v1/unlock", Some(&body)).1
     };
-    wait_for("gamma to hand out disk-b's key", || {
+    wait_for("gamma to hand out its key", || {
         handed(&nodes[2], &other).contains(&second)
     });
 
-    // The cluster's code, typed at disk-a: disk-a is wiped and disk-b forgotten.
+    // The cluster's code, made by the admin over every key, and typed at beta: beta is wiped and
+    // gamma forgotten.
+    let printed = nodes[0].ok(&["node", "duress", "--all"]);
+    let code = duress_key_of(&printed);
     let (status, said) = forget_signed(&nodes[1], &code, &one);
     assert_eq!(status, "200", "{said}");
     // Every control node snapshots the store as it is now.
@@ -662,11 +657,10 @@ fn forgotten_key_is_on_no_control_nodes_disk() {
     }
     assert!(!handed(&nodes[2], &other).contains(&second));
 
-    // disk-b, opened with its recovery key, gives the cluster its key to hold again.
-    nodes[2].ok(&["node", "unlock", "disk-b"]);
-    std::fs::write(nodes[2].dir.join("again.yaml"), key("disk-b", &other, &again)).unwrap();
-    nodes[2].ok(&["apply", "-f", "again.yaml"]);
-    wait_for("alpha to hand out disk-b's new key", || {
+    // gamma, opened with its recovery key, gives the cluster its key to hold again: as a new node.
+    nodes[2].ok(&["node", "unlock", "gamma"]);
+    own_key(&nodes[0], &nodes[2], "gamma", &other, &again);
+    wait_for("alpha to hand out gamma's new key", || {
         handed(&nodes[0], &other).contains(&again)
     });
 
@@ -805,6 +799,42 @@ fn forget_signed(at: &Node, code: &ring::signature::Ed25519KeyPair, id: &str) ->
     ))
 }
 
+/// `node`'s own NodeKey, `name`, as its disk gives it (its id and its wrapped key, and no more),
+/// written to `leader` by `node` itself; then its recovery key shown, as the node says it.
+/// Both writes are answered `Ok`, or the test stops here.
+fn own_key(leader: &Node, node: &Node, name: &str, id: &str, wrapped: &str) {
+    let pki = node.dir.join("state/pki");
+    let apply = format!(
+        "{{\"Apply\":{{\"resources\":[{{\"apiVersion\":\"kith.dev/v1\",\"kind\":\"NodeKey\",\"metadata\":{{\"name\":\"{name}\"}},\"spec\":{{\"id\":\"{id}\",\"wrapped\":\"{wrapped}\"}}}}],\"at\":0}}}}"
+    );
+    let (_, said) = ask_as_node(&leader.address(), &pki, "POST", "/v1/raft/write", Some(&apply));
+    assert!(said.contains("Ok"), "{name}'s own key was refused: {said}");
+    let seen = format!("{{\"Status\":{{\"statuses\":[[\"NodeKey/{name}\",{{\"recoverySeen\":true}}]]}}}}");
+    let (_, said) = ask_as_node(&leader.address(), &pki, "POST", "/v1/raft/write", Some(&seen));
+    assert!(said.contains("Ok"), "{name}'s recovery key was not said: {said}");
+}
+
+/// The duress key a code printed by `kith node duress` makes (crypt.rs `duress_key`: HKDF-SHA256
+/// over the code's 16 bytes, with the salt `kith-lock duress` and the info `sign`).
+fn duress_key_of(printed: &str) -> ring::signature::Ed25519KeyPair {
+    let code = printed
+        .split_whitespace()
+        .find(|word| word.len() == 39 && word.matches('-').count() == 7)
+        .expect("the printed duress code");
+    let digits = code.replace('-', "");
+    let bytes: Vec<u8> = (0..digits.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&digits[at..at + 2], 16).unwrap())
+        .collect();
+    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"kith-lock duress").extract(&bytes);
+    let mut seed = [0u8; 32];
+    prk.expand(&[b"sign"], ring::hkdf::HKDF_SHA256)
+        .unwrap()
+        .fill(&mut seed)
+        .unwrap();
+    ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap()
+}
+
 /// The leader's own-write deny list (`own_writes`) says so on the console when it refuses a
 /// control node's write: no node of `nodes` said it. And a control check that it would say it:
 /// `sender` (a control node that does not lead) writes a Namespace as itself to `leader`, which
@@ -858,24 +888,10 @@ fn crypt_writes_at_a_follower() {
         beta.kith(&["node", "status"]).1.contains("leader:    alpha") && beta.nodes().len() == 2
     });
 
-    // beta's own NodeKey, as its disk would give it, and the recovery key shown (what only the node
-    // itself says of its key: as itself, to the leader).
-    let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let code = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-    let all = hex(code.public_key().as_ref());
-    let (id, wrapped) = ("a1".repeat(32), "5ea1ed01".repeat(8)); // pragma: allowlist secret
-    let key = |duress: &str| {
-        format!(
-            "apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {{ name: beta }}\nspec: {{ id: {id}, wrapped: {wrapped}{duress} }}\n"
-        )
-    };
-    std::fs::write(alpha.dir.join("key.yaml"), key("")).unwrap();
-    alpha.ok(&["apply", "-f", "key.yaml"]);
-    let betas = beta.dir.join("state/pki");
-    let seen = r#"{"Status":{"statuses":[["NodeKey/beta",{"recoverySeen":true}]]}}"#;
-    // (A 200 says little: a node that does not lead, or a refused write, answers 200 too. What
-    // counts is the NodeKey showing it, below.)
-    ask_as_node(&alpha.address(), &betas, "POST", "/v1/raft/write", Some(seen));
+    // beta's own NodeKey, as its disk gives it, and the recovery key shown: both written by beta
+    // itself to the leader. A NodeKey applied by the admin is refused, so none is (T-1339).
+    let id = "a1".repeat(32);
+    own_key(&alpha, &beta, "beta", &id, &"5ea1ed01".repeat(8)); // pragma: allowlist secret
 
     // A NodeKey as `node` holds it, if it holds one: beta writes from its own copy (crypt's `set`
     // and `forget` read the local store), so each step waits for beta to have what the last made.
@@ -929,30 +945,35 @@ fn crypt_writes_at_a_follower() {
     assert!(held().get("duressAll").is_none(), "{}", held());
     synced();
 
-    // A forget typed at beta (the cluster's code, here one the test holds the key of): the
-    // leader forgets the key, as the admin.
-    // (A second key, `other`: the one typed at is wiped, any other is forgotten.)
-    let other = format!(
-        "---\napiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {{ name: other }}\nspec: {{ id: {}, wrapped: {}, duressAll: {all} }}\n",
-        "b2".repeat(32),
-        "5ea1ed02".repeat(8) // pragma: allowlist secret
-    );
-    std::fs::write(alpha.dir.join("key.yaml"), key(&format!(", duressAll: {all}")) + &other).unwrap();
-    alpha.ok(&["apply", "-f", "key.yaml"]);
+    // A second node, gamma, writes its own key too. Then the cluster's code is made again, over
+    // both keys, and typed at beta: beta's key is wiped and gamma's forgotten.
+    let token = alpha.ok(&["node", "token"]);
+    let gamma = Node::start(test, "gamma", &["--join", &alpha.address(), "--token", token.trim()]);
+    wait_for("gamma to follow alpha", || gamma.nodes().len() == 3);
+    let other = "b2".repeat(32);
+    own_key(&alpha, &gamma, "gamma", &other, &"5ea1ed02".repeat(8)); // pragma: allowlist secret
+    wait_for("beta to hold gamma's key", || named_at(&beta, "gamma").is_some());
+    let shown = beta.ok(&["node", "duress", "--all"]);
+    let code = duress_key_of(&shown);
+    let public: String = code
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     synced();
-    wait_for("beta to hold the other key", || named_at(&beta, "other").is_some());
-    assert_eq!(held()["duressAll"], all.as_str());
+    assert_eq!(held()["duressAll"], public.as_str());
     let (status, said) = forget_signed(&beta, &code, &id);
     assert_eq!(status, "200", "{said}");
     assert!(held().get("wrapped").is_none() && held()["wiped"] == true, "{}", held());
     synced();
 
-    // Forgotten, the other key goes when asked to be unlocked: a Delete, at the leader, as the admin.
-    let forgotten = |node: &Node| named_at(node, "other").is_some_and(|key| key["spec"]["forgotten"] == true);
-    wait_for("beta to see the other key forgotten", || forgotten(&beta));
+    // Forgotten, gamma's key goes when asked to be unlocked: a Delete, at the leader, as the admin.
+    let forgotten = |node: &Node| named_at(node, "gamma").is_some_and(|key| key["spec"]["forgotten"] == true);
+    wait_for("beta to see gamma's key forgotten", || forgotten(&beta));
     assert!(forgotten(&alpha));
-    beta.ok(&["node", "unlock", "other"]);
-    assert!(named_at(&alpha, "other").is_none(), "{:?}", named_at(&alpha, "other"));
+    beta.ok(&["node", "unlock", "gamma"]);
+    assert!(named_at(&alpha, "gamma").is_none(), "{:?}", named_at(&alpha, "gamma"));
 
     // beta followed alpha throughout: it was a follower that wrote.
     assert!(beta.kith(&["node", "status"]).1.contains("leader:    alpha"));
@@ -1019,6 +1040,107 @@ fn join_when_the_ca_node_does_not_lead() {
     };
     assert!(follows(&alpha), "alpha led during the certificate: {}", status(&alpha));
     assert_no_own_write_refused(&alpha, leader, &[&alpha, &beta, &gamma, &delta]);
+}
+
+/// A certificate the admin signs for a key the person made (a body with `publicKey`), asked of a CA
+/// node that does not lead, is refused at format 4 (the build before this one refuses every such
+/// entry, so the log could not carry it), and the same request with no body, the node's own key,
+/// still goes through the follower to the leader and is held by every member. (Format 7 is where the
+/// key is taken; no store is there yet.)
+#[test]
+fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_is_refused_at_format_4() {
+    use ring::signature::KeyPair;
+    let (test, signed) = ("cert_follower", "x-kith-signed");
+    let mut alpha = Node::start(test, "alpha", &[]);
+    wait_for("alpha to list itself", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let join = |name: &str, at: &Node| {
+        let token = at.ok(&["node", "token"]);
+        Node::start(test, name, &["--join", &at.address(), "--token", token.trim()])
+    };
+    let token = alpha.ok(&["node", "token"]);
+    let id = token.trim().split('.').nth(2).unwrap().to_string();
+    let (beta, gamma) = (join("beta", &alpha), join("gamma", &alpha));
+    let status = |node: &Node| node.kith(&["node", "status"]).1;
+    wait_for("three voters", || {
+        [&alpha, &beta, &gamma]
+            .iter()
+            .all(|node| status(node).contains("voters:    alpha, beta, gamma"))
+    });
+    let key = admin_key()
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let cluster =
+        format!("apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: {key} }}\n");
+    std::fs::write(alpha.dir.join("cluster.yaml"), cluster).unwrap();
+    alpha.ok(&["apply", "-f", "cluster.yaml"]);
+    let checked = r#""payload":{"Normal":"MarkChecked"}"#;
+    wait_for("all three logs to hold the format 4 mark", || {
+        [&alpha, &beta, &gamma]
+            .iter()
+            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(checked)))
+    });
+    let at = |node: &Node, method: &str, path: &str, target: &str, nonce: u32, body: &str| {
+        let header = signed_by_admin(&id, target, method, path, body.as_bytes(), nonce);
+        let mut curl = Command::new("curl");
+        curl.current_dir(&node.dir).args(["--unix-socket", "kithd.sock"]);
+        let body = (!body.is_empty()).then_some(body);
+        ask(curl, method, &format!("http://kithd{path}"), &[(signed, &header)], body)
+    };
+    let required = serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" },
+        "spec": { "adminKey": key, "signing": "required" } }])
+    .to_string();
+    let (code, said) = at(&beta, "POST", "/v1/apply", "*", 1, &required);
+    assert_eq!(code, "200", "{said}");
+
+    // alpha goes; another leads; alpha, back, follows it.
+    alpha.stop();
+    wait_for("another to lead", || {
+        let said = status(&beta);
+        said.contains("leader:    beta") || said.contains("leader:    gamma")
+    });
+    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
+    let follows = |alpha: &Node| {
+        let said = status(alpha);
+        said.contains("leader:    beta") || said.contains("leader:    gamma")
+    };
+    wait_for("alpha to follow", || follows(&alpha));
+
+    // The CA node, not leading, is asked for a certificate for a key the person made: refused where
+    // the format is 4, before anything is passed on, and nothing is written.
+    let path = "/v1/identities/dana/certificate";
+    let made = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let body = serde_json::json!({ "publicKey": made.public_key_pem() }).to_string();
+    let (code, said) = at(&alpha, "POST", path, "*", 2, &body);
+    assert!(
+        code == "409" && said.contains("store format") && said.contains("raised"),
+        "{code} {said}"
+    );
+    assert!(follows(&alpha), "alpha led during the refusal: {}", status(&alpha));
+    assert!(
+        beta.kith(&["get", "Identity/dana"]).0 != 0,
+        "a refused certificate writes nothing"
+    );
+
+    // The same request with no key of its own (the node makes it) goes through the follower to the
+    // leader, and every member holds the Identity with the key the node made.
+    let (code, said) = at(&alpha, "POST", path, "*", 3, "");
+    assert_eq!(code, "200", "{said}");
+    assert!(follows(&alpha), "alpha led during the certificate: {}", status(&alpha));
+    let public = |node: &Node| {
+        let said = node.kith(&["get", "identity/dana", "-o", "json"]).1;
+        let (begin, end) = ("-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----");
+        let from = said.find(begin)?;
+        said.find(end).map(|to| said[from..to].to_string())
+    };
+    wait_for("beta and gamma to hold dana's key", || {
+        let (one, two) = (public(&beta), public(&gamma));
+        one.is_some() && one == public(&alpha) && two == one
+    });
 }
 
 #[test]
@@ -1718,12 +1840,23 @@ fn signed_hops_alone_stand_once_signing_is_required() {
         "{code} {said}"
     );
 
-    // The local socket reads, and a write it makes with a passphrase that is not the admin's is
-    // refused: kith signs with the passphrase it is given (none here).
+    // A local read still works. With required signing and no passphrase, the CLI
+    // refuses the write before sending it. Detach from any developer terminal so
+    // that the command sees EOF on stdin even when cargo test runs interactively.
     assert!(alpha.ok(&["get", "cluster/home"]).contains("home"));
-    let (code, _, err) = alpha.kith(&["apply", "-f", "cluster.yaml"]);
+    let kith = Path::new(env!("CARGO_BIN_EXE_kithd")).with_file_name("kith");
+    let out = Command::new("setsid")
+        .arg(kith)
+        .args(["apply", "-f", "cluster.yaml"])
+        .current_dir(&alpha.dir)
+        .env("KITH_SOCKET", "kithd.sock")
+        .env_remove("KITH_STORE")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
     assert!(
-        code != 0 && err.contains("not local socket's over this request"),
+        !out.status.success() && err.contains("no passphrase was given"),
         "{err}"
     );
 }

@@ -296,10 +296,10 @@ spec! {
         pub cidr: Option<String>,
         /// The switch: `true` and every node of the cluster that was not started with `--mesh`
         /// brings the WireGuard mesh up (on `port`, 51820 without); off or left out, it does not.
-        /// A kith OS node takes it with no reinstall. The rest of this kind is kept and not
-        /// acted on.
+        /// A kith OS node takes it with no reinstall. `cidr` and `ipv4` are kept and not acted on.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub enabled: Option<bool>,
+        /// Kept and not acted on, like `cidr`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub ipv4: Option<bool>,
         /// The UDP port of the mesh's interface, with `enabled`.
@@ -364,7 +364,8 @@ spec! {
         /// characters), made once for each new one. The node makes a new key, the nodes it is
         /// connected to take it, and the old key stays in force until they have shaken hands on
         /// the new one; none that do, and it stays. The node's status says the last one made
-        /// (`status.mesh.rotated`).
+        /// (`status.mesh.rotated`). Two nodes named in one apply do not both switch: the one
+        /// named first goes on, the other waits and then goes on under its own name.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub rotate: Option<String>,
     }
@@ -539,6 +540,15 @@ spec! {
         /// is the node's root.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub user_namespaces: Option<bool>,
+        /// The container's `/sys/fs/cgroup` is read-write, and its cgroup's directory and the
+        /// files that make a child cgroup and move a process into it are its user's, so a
+        /// program in it (a runtime for containers of its own) can make cgroups below its
+        /// own and move itself into them. It cannot leave its subtree, and the limits stay
+        /// the node's, on the container. It makes cgroups on the node: off unless said,
+        /// refused where the node has no `unconfined`, and for a container that is the
+        /// node's root.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub cgroup_delegation: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub resources: Option<Resources>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1255,7 +1265,9 @@ spec! {
         pub nodes: Vec<String>,
     }
 
-    pub enum DeviceClass { Gpu, Display, Input, Audio, Usb, Camera, Other }
+    // `pci` is a PCI device set aside for a VM (bound to `vfio-pci`): its path is its sysfs
+    // directory, and it has no device node.
+    pub enum DeviceClass { Gpu, Display, Input, Audio, Usb, Camera, Pci, Other }
 
     /// Exactly one of `seat` or `device`, or a `selector` over device labels.
     pub struct DeviceClaimSpec {
@@ -1736,6 +1748,31 @@ pub fn ntp_server(word: &str) -> Option<std::net::SocketAddr> {
         .filter(|server: &SocketAddr| server.port() != 0)
 }
 
+impl ClusterSpec {
+    /// What a new Cluster must meet beyond its shape (`Resource::submitted`, not `check`: replay
+    /// runs `check` again and takes a stored one as it was). The LAN CA signs for these names in
+    /// every phone's trust, so a public domain must not be one: a single label is a whole
+    /// top-level domain, and a public suffix is many sites.
+    pub fn submitted(&self) -> Result<(), String> {
+        for domain in &self.lan_domains {
+            let domain = domain.to_ascii_lowercase();
+            if !domain.contains('.') && !LAN_DOMAINS.contains(&domain.as_str()) {
+                return Err(format!(
+                    "spec.lanDomains: `{domain}` is a single label, which would let the LAN CA sign for a whole \
+                     public top-level domain: name a domain you own, like `home.example` (or one of {LAN_DOMAINS:?})"
+                ));
+            }
+            if PUBLIC_SUFFIXES.contains(&domain.as_str()) {
+                return Err(format!(
+                    "spec.lanDomains: `{domain}` is a public suffix, under which the LAN CA would sign for \
+                     every site: name a domain you own, like `home.example`"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Spec for ClusterSpec {
     fn check(&self) -> Result<(), String> {
         if let Some(ntp) = self.ntp.as_deref().filter(|ntp| ntp_server(ntp).is_none()) {
@@ -2150,6 +2187,21 @@ impl Spec for BackupSpec {
             return Err(format!("s3.endpoint: `{}` must start with https://", s3.endpoint));
         }
         Ok(())
+    }
+}
+
+impl KindDefinitionSpec {
+    /// What a new KindDefinition must meet beyond its shape (`Resource::submitted`, not `check`:
+    /// replay runs `check` again, and an older binary logged one of these). A kind named as a
+    /// pseudo-right would be granted that right by a role, so none may take one.
+    pub fn submitted(&self) -> Result<(), String> {
+        match RESERVED_RIGHTS
+            .iter()
+            .find(|right| right.eq_ignore_ascii_case(&self.kind))
+        {
+            Some(right) => Err(format!("kind: `{}` is reserved for the `{right}` right", self.kind)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -3066,11 +3118,39 @@ pub const LAN_DOMAINS: [&str; 4] = ["home.arpa", "lan", "internal", "local"];
 /// and no Namespace or Cluster may hand them out.
 pub const RESERVED_ZONES: [&str; 2] = ["kith", "cluster.local"];
 
-/// The domains a Cluster's `spec.lanDomains` names, lower case; [`LAN_DOMAINS`] where it names none.
+/// Public suffixes of two labels that a `spec.lanDomains` must not be: the LAN CA would sign for
+/// every site under one. A short list, not the Public Suffix List: a suffix not here is not
+/// detected, which the docs say (`docs/guide/cluster.md`).
+pub const PUBLIC_SUFFIXES: [&str; 12] = [
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "com.cn", "co.in",
+];
+
+/// Names of the pseudo-rights a role may grant, which no kind of a KindDefinition may take: `Audit`
+/// reads the audit log, and `Unconfined` runs a container with no seccomp filter.
+pub const RESERVED_RIGHTS: [&str; 2] = [AUDIT, UNCONFINED];
+/// The right to read the audit log, by the role resource `Audit`.
+pub const AUDIT: &str = "Audit";
+/// The right to run a container with its seccomp filter off, by the pseudo-kind `Unconfined`.
+pub const UNCONFINED: &str = "Unconfined";
+
+/// Whether a `spec.lanDomains` entry (lower case) is one the LAN CA must never sign for: a single
+/// label that is no LAN domain, or a public suffix. [`ClusterSpec::submitted`] refuses it; replay
+/// may hold one an older binary logged, so the readers leave it out ([`lan_domains`]).
+pub fn public_domain(domain: &str) -> bool {
+    (!domain.contains('.') && !LAN_DOMAINS.contains(&domain)) || PUBLIC_SUFFIXES.contains(&domain)
+}
+
+/// The domains a Cluster's `spec.lanDomains` names, lower case, without any public one (a stored
+/// one is not read); [`LAN_DOMAINS`] where it names none, or only public ones.
 pub fn lan_domains(named: &[String]) -> Vec<String> {
-    match named.is_empty() {
+    let kept: Vec<String> = named
+        .iter()
+        .map(|d| d.to_ascii_lowercase())
+        .filter(|d| !public_domain(d))
+        .collect();
+    match kept.is_empty() {
         true => LAN_DOMAINS.iter().map(|d| d.to_string()).collect(),
-        false => named.iter().map(|d| d.to_ascii_lowercase()).collect(),
+        false => kept,
     }
 }
 
@@ -3109,6 +3189,23 @@ fn dns_name(name: &str) -> bool {
     let label =
         |l: &str| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     name.len() <= 253 && name.split('.').all(label)
+}
+
+impl DnsZoneSpec {
+    /// What a new zone must meet beyond `check` (`Resource::submitted`, not `check`: replay takes a
+    /// zone an older binary logged, and refusing it there would undo its whole batch): a domain
+    /// under one of the cluster's own zones (`cluster.local` among them) is refused. A zone stored
+    /// that way is not served (kithd's `zones_serving`).
+    pub fn submitted(&self) -> Result<(), String> {
+        let domain = self.domain.to_ascii_lowercase();
+        match RESERVED_ZONES.iter().find(|zone| under_zone(&domain, zone)) {
+            Some(zone) => Err(format!(
+                "domain: `{}` is under `{zone}`, a zone of the cluster's own",
+                self.domain
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Spec for DnsZoneSpec {
@@ -3254,8 +3351,49 @@ pub fn device_path(path: &str) -> bool {
         .is_some_and(|rest| !rest.contains('\0') && rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
 }
 
+/// The address of a PCI device from its sysfs directory, `/sys/bus/pci/devices/0000:01:00.0`: the
+/// domain is four hex digits, or more behind some bridges (`10000:e0:00.0`), then bus, device and
+/// function, and nothing else.
+pub fn pci_address(path: &str) -> Option<&str> {
+    let address = path.strip_prefix("/sys/bus/pci/devices/")?;
+    let (domain, rest) = address.split_once(':')?;
+    let shaped = (4..=8).contains(&domain.len())
+        && domain.bytes().all(|b| b.is_ascii_hexdigit())
+        && rest.len() == 7
+        && rest.bytes().enumerate().all(|(at, b)| match at {
+            2 => b == b':',
+            5 => b == b'.',
+            _ => b.is_ascii_hexdigit(),
+        });
+    shaped.then_some(address)
+}
+
+impl DeviceSpec {
+    /// What a new device must meet beyond its shape (`Resource::submitted`, not `check`: replay
+    /// runs `check` again, and takes a stored one as it was). A pci device is the sysfs directory
+    /// of a PCI device, and has no device node.
+    pub fn submitted(&self) -> Result<(), String> {
+        if self.class != DeviceClass::Pci {
+            return Ok(());
+        }
+        if !self.nodes.is_empty() {
+            return Err("spec.nodes: a pci device has no device node".into());
+        }
+        match self.path.as_deref().map(pci_address) {
+            Some(Some(_)) => Ok(()),
+            _ => {
+                Err("spec.path: expected a PCI device's sysfs directory, like /sys/bus/pci/devices/0000:01:00.0".into())
+            }
+        }
+    }
+}
+
 impl Spec for DeviceSpec {
     fn check(&self) -> Result<(), String> {
+        // (A pci device's path is no /dev path: `submitted` says what it is.)
+        if self.class == DeviceClass::Pci {
+            return Ok(());
+        }
         if self.path.as_deref().is_some_and(|path| !device_path(path)) {
             return Err("spec.path: expected a plain path under /dev/".into());
         }

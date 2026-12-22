@@ -44,6 +44,9 @@ pub struct Disk {
     pub serial: String,
     /// A stick or a card reader (`removable` in sysfs): never the disk `only` means.
     pub removable: bool,
+    /// The logical sector size, in bytes (`queue/logical_block_size`): kith OS is written for 512;
+    /// 0 where the disk says nothing.
+    pub logical_block: u64,
 }
 
 impl std::fmt::Display for Disk {
@@ -83,6 +86,7 @@ pub fn disks(sys: &Path, booted: Option<&str>) -> Vec<Disk> {
                 model: said(&entry.path(), "device/model"),
                 serial: serial(&entry.path()),
                 removable: said(&entry.path(), "removable") != "0",
+                logical_block: said(&entry.path(), "queue/logical_block_size").parse().unwrap_or(0),
                 name,
                 bytes,
             })
@@ -300,6 +304,21 @@ pub fn plan(answers: &Answers, disks: &[Disk], image: u64, room: u64) -> Result<
             _ => format!("no disk {name} to install on; there is: {}", listed()),
         })?,
     };
+    // (Refused before anything is erased: kith OS's partition table is laid out for 512-byte
+    // sectors, and on a disk of others it would not be found, the install said done.)
+    match disk.logical_block {
+        512 => {}
+        0 => {
+            return Err(format!(
+                "{disk}: its sector size cannot be read, so kith OS cannot be written to it"
+            ));
+        }
+        bytes => {
+            return Err(format!(
+                "{disk} has {bytes}-byte sectors: kith OS is written for 512-byte sectors, and would not start from it"
+            ));
+        }
+    }
     if let Some(size) = answers.size.filter(|size| *size != disk.bytes) {
         return Err(format!(
             "{disk} is not the disk that was named: that one held {size} bytes. This kernel names the disks otherwise"
@@ -388,8 +407,8 @@ pub fn plan(answers: &Answers, disks: &[Disk], image: u64, room: u64) -> Result<
         None => words.push("--claim".into()),
     }
     let config = words.join(" ");
-    if config.len() as u64 >= room {
-        return Err("the answers are longer than the node's config partition".into());
+    if config.len() as u64 >= config_room(room) {
+        return Err("the answers are longer than the node's config partition (64 KiB at most)".into());
     }
     Ok((disk.clone(), config))
 }
@@ -429,13 +448,27 @@ pub fn interview(disks: &[Disk], mut ask: impl FnMut(usize, &str) -> String) -> 
         address,
         token: ask(3, "The join token (`kith node token` there)?"),
     });
-    let encrypt = ask(
+    // (Yes or no in any case; anything else is asked again, never taken as no.)
+    let encrypt = match ask(
         4,
         "Keep its state encrypted, the key held by its cluster (yes, or empty: no)?",
-    ) == "yes";
+    )
+    .trim()
+    .to_ascii_lowercase()
+    .as_str()
+    {
+        "yes" | "y" => true,
+        "" | "no" | "n" => false,
+        other => {
+            return Err(format!(
+                "`{other}` is not yes or no for the state's encryption: nothing was written"
+            ));
+        }
+    };
+    let state = if encrypt { "encrypted" } else { "NOT encrypted" };
     let again = ask(
         5,
-        &format!("Everything on {chosen} will be erased. Type its name again to go on:"),
+        &format!("Everything on {chosen} will be erased, its state {state}. Type its name again to go on:"),
     );
     if again != disk && again != chosen.name {
         return Err(format!("`{again}` is not `{disk}`: nothing was written"));
@@ -503,13 +536,21 @@ fn found(image: &File, wanted: &str) -> Result<(u64, u64, u64), String> {
     Err(bad(&format!("no partition named {wanted}")))
 }
 
+/// What the disk's write is doing: the copy of the image, or the clearing of what a reused disk
+/// held past it (`zero_after`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Copying,
+    Clearing,
+}
+
 /// Copy the image to the disk, read it back, and write the node's config. `said` is told
-/// how far the copy is, in percent, each time it moves on.
-pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnMut(u64)) -> Result<(), String> {
+/// which step is going on and how far it is, in percent, each time it moves on.
+pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnMut(Step, u64)) -> Result<(), String> {
     use ring::digest::{Context, SHA256};
     let (length, at, room) = layout(image)?;
-    if config.len() as u64 >= room {
-        return Err("the answers are longer than the node's config partition".into());
+    if config.len() as u64 >= config_room(room) {
+        return Err("the answers are longer than the node's config partition (64 KiB at most)".into());
     }
     let io = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
     image.seek(SeekFrom::Start(0)).map_err(io("reading the image"))?;
@@ -521,7 +562,7 @@ pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnM
         disk.write_all(&block[..some]).map_err(io("writing the disk"))?;
         wrote.update(&block[..some]);
         if (copied + some as u64) * 100 / length > copied * 100 / length {
-            said((copied + some as u64) * 100 / length);
+            said(Step::Copying, (copied + some as u64) * 100 / length);
         }
         copied += some as u64;
     }
@@ -548,17 +589,33 @@ pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnM
                 .into(),
         );
     }
-    zero_after(disk, length, &mut block).map_err(io("clearing the disk past kith OS"))?;
+    zero_after(disk, length, &mut block, CLEAR_STEP, |percent| {
+        said(Step::Clearing, percent)
+    })
+    .map_err(io("clearing the disk past kith OS"))?;
     put_config(disk, at, room, config)
 }
 
+/// The longest a node's config may be, and the room it has: what its first start reads back
+/// (`init`), so a longer config is refused where it is made, never cut to fit.
+const CONFIG_MAX: u64 = 64 << 10;
+
+/// How long a config may be in a partition `room` long.
+fn config_room(room: u64) -> u64 {
+    room.min(CONFIG_MAX)
+}
+
 /// Write `config` at `at` in the config partition (`room` long), and read it back. It is
-/// padded with zeros to the partition's end (or 64 KiB): a config written before this one
-/// would otherwise show through.
+/// padded with zeros to the config's room (64 KiB at most): a config written before this one
+/// would otherwise show through. A config as long as that room, or longer, is refused.
 fn put_config(file: &File, at: u64, room: u64, config: &str) -> Result<(), String> {
     let io = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
+    let limit = config_room(room);
+    if config.len() as u64 >= limit {
+        return Err("the answers are longer than the node's config partition (64 KiB at most)".into());
+    }
     let mut text = config.as_bytes().to_vec();
-    text.resize(room.min(64 << 10) as usize, 0);
+    text.resize(limit as usize, 0);
     file.write_all_at(&text, at).map_err(io("writing the node's config"))?;
     file.sync_all().map_err(io("writing the node's config"))?;
     let mut back = vec![0; text.len()];
@@ -601,36 +658,82 @@ pub fn config_image(image: &File, yaml: &str) -> Result<String, String> {
         model: String::new(),
         serial: wanted.strip_prefix("serial:").unwrap_or_default().trim().into(),
         removable: false,
+        logical_block: 512,
     };
     let (_, config) = plan(&answers, &[stand_in], length, room)?;
     put_config(image, at, room, &config)?;
     Ok(config)
 }
 
+/// Tell `said` the percent `now` if it has moved since `told` was last told: the caller redraws
+/// the screen on each call, so a call per block (a step of a few MiB on a big disk) is too many.
+fn tell_moved(told: &mut Option<u64>, now: u64, said: &mut impl FnMut(u64)) {
+    if *told != Some(now) {
+        *told = Some(now);
+        said(now);
+    }
+}
+
+/// The most a reused disk clears in one step (`zero_after`): a second or so on most disks.
+const CLEAR_STEP: u64 = 1 << 30;
+
 /// What a reused disk held past `from` (an older install's state, someone's files) made to
 /// read as zeros, so the state partition grown over it later shows none of it. The disk
 /// clears the range itself where it can (unmapped, then zeroed in place); else it is written.
-fn zero_after(disk: &mut File, from: u64, block: &mut [u8]) -> std::io::Result<()> {
+/// Done in steps of `step` bytes, and `said` is told how far it is, in percent, after each (a
+/// disk that clears slowly is not silent for hours).
+fn zero_after(
+    disk: &mut File,
+    from: u64,
+    block: &mut [u8],
+    step: u64,
+    mut said: impl FnMut(u64),
+) -> std::io::Result<()> {
     use nix::fcntl::{FallocateFlags as F, fallocate};
     let end = disk.seek(SeekFrom::End(0))?;
     let Some(len) = end.checked_sub(from).filter(|len| *len > 0) else {
         return Ok(());
     };
-    let (at, len) = (from as i64, len as i64);
-    let cleared = [
+    let percent = |at: u64| (at - from) * 100 / len;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&*disk);
+    let modes = [
         F::FALLOC_FL_PUNCH_HOLE | F::FALLOC_FL_KEEP_SIZE,
         F::FALLOC_FL_ZERO_RANGE,
-    ]
-    .into_iter()
-    .any(|how| fallocate(std::os::fd::AsRawFd::as_raw_fd(&*disk), how, at, len).is_ok());
-    if !cleared {
-        block.fill(0);
-        let mut at = from;
-        while at < end {
-            let some = block.len().min((end - at) as usize);
-            disk.write_all_at(&block[..some], at)?;
-            at += some as u64;
+    ];
+    // (The first step tells how this disk clears a range; each step after is cleared that way.)
+    let mut how = None;
+    // (`said` is told each change of the percent and no other: the caller redraws on each call.)
+    let mut told = None;
+    let mut at = from;
+    while at < end {
+        let some = step.min(end - at);
+        let cleared = match how {
+            Some(mode) => fallocate(fd, mode, at as i64, some as i64).is_ok(),
+            None => match modes
+                .into_iter()
+                .find(|mode| fallocate(fd, *mode, at as i64, some as i64).is_ok())
+            {
+                Some(mode) => {
+                    how = Some(mode);
+                    true
+                }
+                None => false,
+            },
+        };
+        if !cleared {
+            // (The disk clears no range: zeros are written from here on.)
+            block.fill(0);
+            let mut written = at;
+            while written < end {
+                let part = (block.len() as u64).min(end - written) as usize;
+                disk.write_all_at(&block[..part], written)?;
+                written += part as u64;
+                tell_moved(&mut told, percent(written), &mut said);
+            }
+            break;
         }
+        at += some;
+        tell_moved(&mut told, percent(at), &mut said);
     }
     disk.sync_all()
 }
@@ -695,6 +798,26 @@ static SCREEN: std::sync::Mutex<Option<fb::Device>> = std::sync::Mutex::new(None
 
 fn screen() -> std::sync::MutexGuard<'static, Option<fb::Device>> {
     SCREEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Hold a recovery key that was just shown, where the install is answered at the console: on
+/// the screen, if there is one, until a line is typed or `wait` goes by, then cleared.
+fn hold_recovery_key(
+    screen: &mut Option<fb::Device>,
+    recovery: &str,
+    typed: &std::sync::mpsc::Receiver<String>,
+    wait: std::time::Duration,
+) -> std::io::Result<()> {
+    let Some(device) = screen.as_mut() else {
+        // (Text only: the key is held at the console, where the install was typed, until a line
+        // is typed, so that it can be written down before the machine powers off.)
+        eprintln!("kithd: install: Write this key down, then press Enter.");
+        return wait_for_key_line(typed, wait);
+    };
+    let mut frame = device.frame();
+    let key = format!("Recovery key:\n{recovery}");
+    fb::draw_question(&mut frame, &fb::STOPS, fb::STOPS.len() - 1, &key, fb::KEY);
+    fb::hold_until_key(device, &frame, || wait_for_key_line(typed, wait))
 }
 
 /// Take the framebuffer if there is one (and it is not held yet): whether one is held.
@@ -980,9 +1103,21 @@ pub async fn run(source: String) -> ! {
         let line = format!("Writing kith OS to {}.", planned.name);
         let mut tenth = u64::MAX;
         show(&rail_here, AT_WRITING, Some(0), "Installing kith OS", &line, FOOT);
-        if let Err(e) = write(&mut image, &mut disk, &config, |percent| {
-            // The bar moves with each percent; the log says each tenth once.
-            show(&rail_here, AT_WRITING, Some(percent), "Installing kith OS", &line, FOOT);
+        let mut phase = Step::Copying;
+        if let Err(e) = write(&mut image, &mut disk, &config, |step, percent| {
+            // The bar moves with each percent; the log says each tenth once, and the clearing
+            // after the copy says what it is (T-1354).
+            if step != phase {
+                (phase, tenth) = (step, u64::MAX);
+                if step == Step::Clearing {
+                    eprintln!("kithd: install: clearing the disk past kith OS");
+                }
+            }
+            let words = match step {
+                Step::Copying => line.as_str(),
+                Step::Clearing => "Clearing the disk past kith OS.",
+            };
+            show(&rail_here, AT_WRITING, Some(percent), "Installing kith OS", words, FOOT);
             if percent / 10 != tenth {
                 tenth = percent / 10;
                 eprintln!("kithd: install: {}%", tenth * 10)
@@ -1042,19 +1177,13 @@ pub async fn run(source: String) -> ! {
                     // goes by), then cleared.
                     let held = tokio::task::spawn_blocking(move || {
                         let mut held = screen();
-                        let Some(device) = held.as_mut() else {
-                            return Ok(());
-                        };
-                        let mut frame = device.frame();
-                        let key = format!("Recovery key:\n{recovery}");
-                        fb::draw_question(&mut frame, &fb::STOPS, fb::STOPS.len() - 1, &key, fb::KEY);
                         let typed = typed.lock().expect("nothing panics holding the keyboard");
-                        fb::hold_until_key(device, &frame, || wait_for_key_line(&typed, KEY_WAIT))
+                        hold_recovery_key(&mut held, &recovery, &typed, KEY_WAIT)
                     });
                     match held.await {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) => eprintln!("kithd: install: the recovery key's screen: {e}"),
-                        Err(e) => eprintln!("kithd: install: the recovery key's screen: {e}"),
+                        Ok(Err(e)) => eprintln!("kithd: install: the recovery key's hold: {e}"),
+                        Err(e) => eprintln!("kithd: install: the recovery key's hold: {e}"),
                     }
                 }
             }
@@ -1282,6 +1411,7 @@ mod tests {
             model: "Test".into(),
             serial: String::new(),
             removable: false,
+            logical_block: 512,
         }
     }
 
@@ -1324,7 +1454,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sys);
         for name in ["nvme0n1", "vda", "sda", "sdb"] {
             std::fs::create_dir_all(sys.join(name).join("device")).unwrap();
+            std::fs::create_dir_all(sys.join(name).join("queue")).unwrap();
             std::fs::write(sys.join(name).join("size"), "2048").unwrap();
+            std::fs::write(sys.join(name).join("queue/logical_block_size"), "512").unwrap();
         }
         // Where each says it: NVMe its controller, VirtIO's block disk itself, a SCSI or
         // SATA disk its page 0x80 (four bytes of header, then the serial, padded).
@@ -1384,7 +1516,9 @@ mod tests {
             ("sdc", "128000000", "1"),
         ] {
             std::fs::create_dir_all(sys.join(name).join("device")).unwrap();
+            std::fs::create_dir_all(sys.join(name).join("queue")).unwrap();
             std::fs::write(sys.join(name).join("size"), size).unwrap();
+            std::fs::write(sys.join(name).join("queue/logical_block_size"), "512").unwrap();
             std::fs::write(sys.join(name).join("ro"), "0").unwrap();
             std::fs::write(sys.join(name).join("removable"), removable).unwrap();
         }
@@ -1677,6 +1811,26 @@ mod tests {
         assert!(refused.contains("no disk with serial NONE"), "{refused}");
     }
 
+    /// The encryption answer is yes or no in any case: `Yes`, `y` and `YES` are yes; an empty
+    /// answer, `n` and `No` are no. Anything else is asked again, and is never taken as no.
+    #[test]
+    fn install_encryption_answer_is_yes_or_no_and_anything_else_is_asked_again() {
+        let two = [disk("sda", 8), disk("sdb", 16)];
+        let told = |answer: &str| {
+            let mut lines = ["sda", "", "", "", answer, "sda"].into_iter();
+            interview(&two, |_, _| lines.next().unwrap_or("").to_string())
+        };
+        for yes in ["yes", "Yes", "YES", "y", "Y"] {
+            assert!(told(yes).unwrap().encrypt, "{yes:?} is yes");
+        }
+        for no in ["", "no", "No", "n"] {
+            assert!(!told(no).unwrap().encrypt, "{no:?} is no");
+        }
+        for other in ["yess", "maybe", "ye s"] {
+            assert!(told(other).is_err(), "{other:?} is not an answer");
+        }
+    }
+
     #[test]
     fn install_asks_each_question_at_its_stop_on_the_rail() {
         let two = [disk("sda", 8), disk("sdb", 16)];
@@ -1691,23 +1845,148 @@ mod tests {
         assert_eq!(stops, [0, 1, 2, 3, 3, 4, 5]);
     }
 
+    /// An encrypted install's recovery key is held at the console when there is no screen, until a
+    /// line is typed or the wait goes by: it is not released at once, where nobody could copy it
+    /// down (the key is shown once, and the machine powers off after the hold).
+    #[test]
+    fn a_recovery_key_with_no_screen_is_held_until_a_line_is_typed() {
+        let (lines, typed) = std::sync::mpsc::channel::<String>();
+        let mut none: Option<fb::Device> = None;
+        let started = std::time::Instant::now();
+        hold_recovery_key(&mut none, "0000-0000", &typed, std::time::Duration::from_millis(200)).unwrap();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(200),
+            "the key was released with nobody typing"
+        );
+        lines.send(String::new()).unwrap();
+        let started = std::time::Instant::now();
+        hold_recovery_key(&mut none, "0000-0000", &typed, std::time::Duration::from_secs(10)).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a line did not release the key"
+        );
+    }
+
+    /// A disk whose logical sectors are not 512 bytes, or whose size of them cannot be read, is
+    /// refused by the plan, which names the sector size, before anything on it is erased: kith
+    /// OS's table is laid out for 512 (a 4Kn disk would boot to nothing, and say it installed).
+    #[test]
+    fn a_disk_of_other_than_512_byte_sectors_is_refused_by_the_plan() {
+        let mut big = disk("sda", 8);
+        big.logical_block = 4096;
+        let why = plan(
+            &answers("disk: sda\n").unwrap(),
+            std::slice::from_ref(&big),
+            300 << 20,
+            1 << 20,
+        )
+        .unwrap_err();
+        assert!(why.contains("4096"), "{why}");
+        let mut unknown = disk("sdb", 8);
+        unknown.logical_block = 0;
+        let why = plan(
+            &answers("disk: sdb\n").unwrap(),
+            std::slice::from_ref(&unknown),
+            300 << 20,
+            1 << 20,
+        )
+        .unwrap_err();
+        assert!(why.contains("sector"), "{why}");
+        let mut usual = disk("sdc", 8);
+        usual.logical_block = 512;
+        assert!(
+            plan(
+                &answers("disk: sdc\n").unwrap(),
+                std::slice::from_ref(&usual),
+                300 << 20,
+                1 << 20
+            )
+            .is_ok()
+        );
+    }
+
+    /// The sector size is read from the disk's own queue file, where the kernel says it.
+    #[test]
+    fn disks_read_the_logical_sector_size_from_sysfs() {
+        let dir = std::env::temp_dir().join(format!("kith-install-sys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, queue) in [("sda", Some("4096")), ("sdb", None)] {
+            let block = dir.join(name);
+            std::fs::create_dir_all(block.join("queue")).unwrap();
+            std::fs::write(block.join("size"), "16777216\n").unwrap();
+            if let Some(queue) = queue {
+                std::fs::write(block.join("queue/logical_block_size"), format!("{queue}\n")).unwrap();
+            }
+        }
+        let found = disks(&dir, None);
+        let size = |name: &str| found.iter().find(|disk| disk.name == name).unwrap().logical_block;
+        assert_eq!((size("sda"), size("sdb")), (4096, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A disk image of 64 sectors with a GPT whose third partition is `config`, 4 sectors at sector 40.
     fn image(named: &str) -> Vec<u8> {
-        let mut image: Vec<u8> = (0..64 * 512).map(|at| (at % 251) as u8).collect();
+        image_of(named, 64, 40, 43)
+    }
+
+    /// A disk image of `total` sectors whose partition `named` is sectors `first` to `last`.
+    fn image_of(named: &str, total: u64, first: u64, last: u64) -> Vec<u8> {
+        let mut image: Vec<u8> = (0..total * 512).map(|at| (at % 251) as u8).collect();
         let header = &mut image[512..1024];
         header[..8].copy_from_slice(b"EFI PART");
-        header[32..40].copy_from_slice(&63u64.to_le_bytes());
+        header[32..40].copy_from_slice(&(total - 1).to_le_bytes());
         header[72..80].copy_from_slice(&2u64.to_le_bytes());
         header[80..84].copy_from_slice(&4u32.to_le_bytes());
         header[84..88].copy_from_slice(&128u32.to_le_bytes());
         image[1024..1024 + 4 * 128].fill(0);
         let entry = &mut image[1024 + 2 * 128..1024 + 3 * 128];
-        entry[32..40].copy_from_slice(&40u64.to_le_bytes());
-        entry[40..48].copy_from_slice(&43u64.to_le_bytes());
+        entry[32..40].copy_from_slice(&first.to_le_bytes());
+        entry[40..48].copy_from_slice(&last.to_le_bytes());
         for (at, unit) in named.encode_utf16().enumerate() {
             entry[56 + at * 2..58 + at * 2].copy_from_slice(&unit.to_le_bytes());
         }
         image
+    }
+
+    /// A config is written whole or not at all: one as long as a node's config may be (64 KiB,
+    /// what it reads back) is refused before the disk is touched where the partition is longer,
+    /// and one a byte under it is written and reads back whole (T-1574).
+    #[test]
+    fn a_config_of_64_kib_or_more_is_refused_and_one_under_is_written_whole() {
+        let dir = std::env::temp_dir().join(format!("kith-install-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A 1 MiB disk, and a config partition of 256 KiB at sector 40.
+        std::fs::write(dir.join("image"), image_of("config", 2048, 40, 551)).unwrap();
+        std::fs::write(dir.join("disk"), vec![0x5a; 1 << 20]).unwrap();
+        let open = |name: &str| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join(name))
+                .unwrap()
+        };
+        let long = format!("kith.hostname={}", "a".repeat(64 << 10));
+        let why = write(&mut open("image"), &mut open("disk"), &long, |_, _| ()).unwrap_err();
+        assert!(why.contains("longer than"), "{why}");
+        assert!(
+            std::fs::read(dir.join("disk"))
+                .unwrap()
+                .iter()
+                .all(|byte| *byte == 0x5a),
+            "the disk was touched"
+        );
+        let under = format!("kith.hostname={}", "a".repeat((64 << 10) - 1 - "kith.hostname=".len()));
+        assert_eq!(under.len(), (64 << 10) - 1);
+        write(&mut open("image"), &mut open("disk"), &under, |_, _| ()).unwrap();
+        let wrote = std::fs::read(dir.join("disk")).unwrap();
+        let at = 40 * 512;
+        assert_eq!(
+            &wrote[at..at + under.len()],
+            under.as_bytes(),
+            "the config was cut or moved"
+        );
+        assert!(wrote[at + under.len()..at + (64 << 10)].iter().all(|byte| *byte == 0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A reused disk: what it held past the image (an older install's state, someone's
@@ -1727,10 +2006,76 @@ mod tests {
                 .open(dir.join(name))
                 .unwrap()
         };
-        write(&mut open("image"), &mut open("disk"), "kith.hostname=alpha", |_| ()).unwrap();
+        let mut steps = Vec::new();
+        write(
+            &mut open("image"),
+            &mut open("disk"),
+            "kith.hostname=alpha",
+            |step, percent| steps.push((step, percent)),
+        )
+        .unwrap();
+        // Clearing is a step of its own, reported as it goes, to 100 (the installer says it on
+        // the screen and the console: a disk that clears slowly is not silent for hours, T-1354).
+        let clearing: Vec<u64> = steps
+            .iter()
+            .filter(|(step, _)| *step == Step::Clearing)
+            .map(|(_, percent)| *percent)
+            .collect();
+        assert_eq!(
+            clearing.last(),
+            Some(&100),
+            "the clearing was not reported to 100: {steps:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|(step, percent)| *step == Step::Copying && *percent == 100)
+        );
         let wrote = std::fs::read(dir.join("disk")).unwrap();
         assert_eq!(wrote.len(), (3 << 20) + 777);
         assert!(wrote[64 * 512..].iter().all(|byte| *byte == 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The caller is told each change of the percent, and no other call: a block that moves the
+    /// percent not at all is silent (a slow disk's clearing made about 4 million redraws otherwise).
+    #[test]
+    fn tell_moved_calls_said_only_when_the_percent_changes() {
+        let mut told = None;
+        let mut heard = Vec::new();
+        for now in [0, 0, 0, 1, 1, 2, 2, 2, 100, 100] {
+            tell_moved(&mut told, now, &mut |percent| heard.push(percent));
+        }
+        assert_eq!(heard, [0, 1, 2, 100]);
+    }
+
+    /// Clearing goes in steps of `step` bytes, each reported as it is done: on a disk with 3 MiB
+    /// past the image, with 1 MiB steps, the percents rise to 100, the tail reads as zeros and
+    /// the image itself is not touched (T-1354).
+    #[test]
+    fn zero_after_reports_each_step_up_to_100() {
+        let dir = std::env::temp_dir().join(format!("kith-install-clear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("disk"), vec![0x5a; (3 << 20) + 777]).unwrap();
+        let mut disk = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("disk"))
+            .unwrap();
+        let mut block = vec![0; 1 << 20];
+        let mut said = Vec::new();
+        zero_after(&mut disk, 64 * 512, &mut block, 1 << 20, |percent| said.push(percent)).unwrap();
+        assert!(
+            said.len() >= 3 && said.windows(2).all(|pair| pair[0] < pair[1]),
+            "{said:?}"
+        );
+        assert_eq!(said.last(), Some(&100));
+        let wrote = std::fs::read(dir.join("disk")).unwrap();
+        assert!(wrote[64 * 512..].iter().all(|byte| *byte == 0));
+        assert!(
+            wrote[..64 * 512].iter().all(|byte| *byte == 0x5a),
+            "the image was touched"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1752,9 +2097,17 @@ mod tests {
         // A disk bigger than the image, with something on it, also where the config goes.
         let mut disk = open("disk", &vec![0xee; 100 * 512]);
         let mut percents = Vec::new();
-        write(&mut from, &mut disk, "kith.hostname=alpha -- --claim", |percent| {
-            percents.push(percent)
-        })
+        // (The copy's percents: the clearing after it is a step of its own, checked elsewhere.)
+        write(
+            &mut from,
+            &mut disk,
+            "kith.hostname=alpha -- --claim",
+            |step, percent| {
+                if step == Step::Copying {
+                    percents.push(percent)
+                }
+            },
+        )
         .unwrap();
         assert_eq!(percents.last(), Some(&100));
         assert!(percents.windows(2).all(|pair| pair[0] < pair[1]), "{percents:?}");
@@ -1775,7 +2128,7 @@ mod tests {
         // Answers too long for the partition, an image without one, a disk too small: said, not half done.
         let long = "x".repeat(4 * 512);
         assert!(
-            write(&mut from, &mut disk, &long, |_| ())
+            write(&mut from, &mut disk, &long, |_, _| ())
                 .unwrap_err()
                 .contains("longer than")
         );
@@ -1833,7 +2186,7 @@ mod tests {
         assert_eq!(said, planned);
         // ...and writes to a disk: the two files are the same, byte for byte.
         let mut disk = opened(&dir, "disk", &vec![0xee; 64 * 512]);
-        write(&mut opened(&dir, "image", &source), &mut disk, &planned, |_| ()).unwrap();
+        write(&mut opened(&dir, "image", &source), &mut disk, &planned, |_, _| ()).unwrap();
         assert_eq!(
             std::fs::read(dir.join("made")).unwrap(),
             std::fs::read(dir.join("disk")).unwrap()
@@ -2005,7 +2358,7 @@ mod tests {
                 .unwrap()
         };
         let (mut from, mut disk) = (open("image"), open("disk"));
-        write(&mut from, &mut disk, "kith.hostname=alpha", |_| ()).unwrap();
+        write(&mut from, &mut disk, "kith.hostname=alpha", |_, _| ()).unwrap();
         drop(disk);
         let device = dir.join("disk");
         let before = std::fs::read(&device).unwrap();
@@ -2126,6 +2479,7 @@ mod mesh_answer {
             name: "sda".into(),
             bytes: 8 << 30,
             removable: false,
+            logical_block: 512,
             model: String::new(),
             serial: String::new(),
         }];

@@ -11,7 +11,10 @@
                                           token shown once, as OUT/ui-install-WIDTH-SCHEME.png
                                           and OUT/ui-token-WIDTH-SCHEME.png; Add a peer, its question
                                           and the QR code it shows once, as OUT/ui-peer-WIDTH-SCHEME.png
-                                          and OUT/ui-qr-WIDTH-SCHEME.png
+                                          and OUT/ui-qr-WIDTH-SCHEME.png; the shell of web (Terminal)
+                                          and the files of the data Volume (Files), at 1440 and 390 px,
+                                          light and dark, as OUT/ui-terminal-WIDTH-SCHEME.png and
+                                          OUT/ui-files-WIDTH-SCHEME.png
     python3 ci/ui_shots.py OUT --serve    the same cluster left up at the printed address, to look
                                           at by hand; Enter ends it
 
@@ -85,8 +88,26 @@ if (scene === 'Dash') {
     if (document.documentElement.scrollWidth > innerWidth) throw new Error(`sideways overflow: ${document.documentElement.scrollWidth} > ${innerWidth}`);
   });
 }
+if (scene === 'Terminal' || scene === 'Files') {
+  // The page draws its tabs a moment after the watch answers, so each step waits for what it needs; a step
+  // that never gets it is told to the script. The tab is clicked, then for Terminal the shell is opened, and
+  // the photograph waits for the shell's prompt or the listing's rows. A sideways scroll fails too.
+  const fails = (what) => fetch(`failed?${encodeURIComponent(`${scene}: ${what}`)}`);
+  const when = (ready, act, tries = 0) => {
+    if (ready()) return act();
+    if (tries < 100) return setTimeout(() => when(ready, act, tries + 1), 100);
+    return fails('the page drew nothing in time');
+  };
+  const button = (text) => [...document.querySelectorAll('button')].find((one) => one.textContent === text);
+  when(() => button(scene), () => button(scene).click());
+  if (scene === 'Terminal') when(() => button('Open a shell'), () => button('Open a shell').click());
+  when(() => (scene === 'Terminal' ? document.querySelector('.logs-box pre')?.textContent.includes('$ ') : document.querySelectorAll('.files tbody tr').length >= 3),
+    () => {
+      if (document.documentElement.scrollWidth > innerWidth) fails(`sideways overflow: ${document.documentElement.scrollWidth} > ${innerWidth}`);
+    });
+}
 step(1500, () => {
-  if (['Install', 'Token', 'Peer', 'Qr', 'Dash'].includes(scene)) return;
+  if (['Install', 'Token', 'Peer', 'Qr', 'Dash', 'Terminal', 'Files'].includes(scene)) return;
   if (scene !== 'Review') return scene && scene !== 'Empty' && tab(scene);
   const replicas = [...document.querySelectorAll('.field')].find((field) => field.querySelector('label')?.textContent.startsWith('replicas')).querySelector('input');
   replicas.value = '5';
@@ -136,6 +157,35 @@ if (scene === 'Peer' || scene === 'Qr') {
     return new Response(JSON.stringify(json), { status: got.status, headers: got.headers });
   };
 }
+if (scene === 'Terminal') {
+  // The proxy passes no upgrade, so the shell's socket is faked: it opens, and prints one prompt.
+  window.WebSocket = class {
+    constructor() {
+      this.readyState = 0;
+      setTimeout(() => {
+        this.readyState = 1;
+        this.onopen?.({});
+        this.onmessage?.({ data: new Uint8Array([1, ...new TextEncoder().encode('ready\\n$ ')]).buffer });
+      }, 300);
+    }
+    send() {}
+    close() { this.readyState = 3; this.onclose?.({}); }
+  };
+}
+if (scene === 'Files') {
+  // The listing of the Volume's root: a directory, a file and a link, with fixed times for the photograph.
+  const real = window.fetch;
+  window.fetch = async (url, init = {}) => {
+    if (!new URL(String(url), location.href).pathname.endsWith('/ls')) return real(url, init);
+    const mtime = 1765000000;
+    const entries = [
+      { name: 'app', kind: 'dir', mtime },
+      { name: 'notes.txt', kind: 'file', size: 2048, mtime },
+      { name: 'current', kind: 'link', to: 'app/v2', mtime },
+    ];
+    return new Response(JSON.stringify({ entries, truncated: false }), { headers: { 'content-type': 'application/json' } });
+  };
+}
 """
 # And a still hand: what waits blinks, and a photograph would catch it at any point of that.
 STILL = b".wait, .wait::before { animation: none !important; }"
@@ -175,6 +225,11 @@ kind: AccessLevel
 metadata: { name: family }
 spec:
   networks: [10.1.0.0/24]
+---
+apiVersion: kith.dev/v1
+kind: Volume
+metadata: { name: data }
+spec: { node: alpha, path: data }
 """
 
 
@@ -290,13 +345,15 @@ def main():
         views += [(width, height, scheme, scene) for scene in ("Install", "Token") for width, height in ((1440, 1500), (390, 2400)) for scheme in ("light", "dark")]
         # (Add a peer: its question, and the configuration it shows once, at both widths.)
         views += [(width, height, scheme, scene) for scene in ("Peer", "Qr") for width, height in ((1440, 900), (390, 1500)) for scheme in ("light", "dark")]
+        # (The shell of a Workload, and the files of a Volume, at both widths: the panes a user reads.)
+        views += [(width, height, scheme, scene) for scene in ("Terminal", "Files") for width, height in ((1440, 900), (390, 1500)) for scheme in ("light", "dark")]
         for width, height, scheme, scene in views:
-            shot = out / (f"ui-{scene.lower()}-{width}-{scheme}.png" if scene in ("Install", "Token", "Peer", "Qr", "Dash") else f"ui-{scene.lower() or width}-{scheme}.png")
+            shot = out / (f"ui-{scene.lower()}-{width}-{scheme}.png" if scene in ("Install", "Token", "Peer", "Qr", "Dash", "Terminal", "Files") else f"ui-{scene.lower() or width}-{scheme}.png")
             flags = ["--no-sandbox", "--disable-gpu", "--hide-scrollbars", f"--window-size={width},{height}", f"--screenshot={shot}"]
             if scheme == "dark":
                 flags.append("--blink-settings=preferredColorScheme=0")
             # (Empty: a kind the scene has none of, open with nothing in it.)
-            opened = {"Dash": "#/", "Empty": "#/Secret", "Install": "#/install", "Token": "#/install", "Peer": "#/RemotePeer", "Qr": "#/RemotePeer"}.get(scene)
+            opened = {"Dash": "#/", "Empty": "#/Secret", "Install": "#/install", "Token": "#/install", "Peer": "#/RemotePeer", "Qr": "#/RemotePeer", "Files": "#/Volume/default/data"}.get(scene)
             url = address.replace("scene=", f"scene={scene}")
             if opened:
                 url = url.replace("#/Workload/default/web", opened)

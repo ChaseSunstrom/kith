@@ -12,6 +12,7 @@ runs the same workloads on both, and writes the tables to
 
 The same middle runs, a pair of bars for each row that both systems have a number for, read
 from [docs/numbers.json](../numbers.json) in the browser. Under the bars, the same numbers as a table.
+These timings were measured on {{measured}}; the counts and limits on the page were read from the sources on {{counted}}.
 
 ## What each row is
 

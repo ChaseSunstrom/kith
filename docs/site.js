@@ -37,7 +37,8 @@ function count(el) {
 }
 
 // Bars: a value over its budget.
-for (const row of $$(".row[data-v]")) row.style.setProperty("--v", Math.min(1, N[row.dataset.v] / N[row.dataset.of]) || 0);
+// (An older size, measured against an earlier limit, gets no fill: site_numbers.py marks it data-older.)
+for (const row of $$(".row[data-v]:not([data-older])")) row.style.setProperty("--v", Math.min(1, N[row.dataset.v] / N[row.dataset.of]) || 0);
 
 // Beside k3s: drawn by chart.js (the front page and the guide's numbers page share it), only when the runs are in the numbers.
 

@@ -256,6 +256,31 @@ EOF
             grep -q '/vault/key: File exists' "$work/sealed.err" || fail "what was written in the encrypted volume was not there after the restart: $(cat "$work/sealed.err")"
             read -r state_start state_sectors <"$work/state.at"
             ! dd if="$work/n2.raw" bs=512 skip="$state_start" count="$state_sectors" status=none | grep -aq kith-volume || fail "the encrypted volume's file system is in the clear on its node's disk"
+            # NOT RUN: written with the batch, to be run on the VM box, which must confirm it. A key
+            # that is not the state's does not read its file system back: a random 64-byte XTS key
+            # decrypts the state's superblock (sectors 2 and 3 of the state, as xts_check.py does),
+            # and the ext4 magic (0x53 0xef at byte 56 of the superblock) must not show. Weak where the
+            # state is not encrypted at all: the check then passes for any key. Read the state first.
+            wrong=$(head -c 64 /dev/urandom | od -An -tx1 | tr -d ' \n')
+            python3 -I - "$work/n2.raw" "$state_start" "$wrong" <<'PY' || fail "a wrong key reads the state's file system back"
+import ctypes, ctypes.util, struct, sys
+
+disk, start, key = sys.argv[1], int(sys.argv[2]), bytes.fromhex(sys.argv[3])
+lib = ctypes.CDLL(ctypes.util.find_library("crypto") or "libcrypto.so.3")
+lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+lib.EVP_aes_256_xts.restype = ctypes.c_void_p
+ctx = ctypes.c_void_p(lib.EVP_CIPHER_CTX_new())
+xts = ctypes.c_void_p(lib.EVP_aes_256_xts())
+with open(disk, "rb") as d:
+    d.seek((start + 2) * 512)
+    data = d.read(2 * 512)
+out, n = ctypes.create_string_buffer(len(data)), ctypes.c_int(0)
+iv = struct.pack("<Q", start + 2) + bytes(8)
+ok = lib.EVP_CipherInit_ex(ctx, xts, None, key, iv, 0) and lib.EVP_CipherUpdate(ctx, out, ctypes.byref(n), data, len(data))
+if not ok:
+    sys.exit("libcrypto refused the key")
+sys.exit(1 if out.raw[56:58] == b"\x53\xef" else 0)
+PY
 
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
             ! grep -al 'Address in use' "$work"/n?.log || fail "a node's console shows Address in use (a rebind of an NFS port failed)"

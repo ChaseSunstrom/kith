@@ -440,7 +440,10 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* The Terminal's line and the Files tab: a command to type, and a directory to walk. */
 .line { font-family: var(--mono); font-size: var(--small); width: 100%; }
 .files-box { display: flex; flex-direction: column; gap: calc(var(--unit) * 3); }
+.files { overflow-x: auto; }
 .files table { width: 100%; }
+/* (A narrow page wraps the Modified time, so the listing does not run off the screen.) */
+.files td { white-space: normal; }
 button.link { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
 
 /* The dialog: the diff, then the yes. A sheet of the same paper in an ink frame. */

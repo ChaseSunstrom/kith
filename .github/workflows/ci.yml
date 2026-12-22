@@ -11,6 +11,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   KITH_REQUIRE_KUBECTL: "1"
+  KITH_REQUIRE_WASM: "1"
 
 jobs:
   check:
@@ -19,6 +20,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rust-toolchain.toml pins the channel, components and the musl target.
       - run: rustup show
+      # The extension tests (e2e.rs wasm_*) build the SDK example for wasm32. The target is not in
+      # rust-toolchain.toml, so a developer is not made to download it; KITH_REQUIRE_WASM=1 fails them if it is lost.
+      - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # kithd's TLS (ring) has C in it; the static build needs a musl C compiler.
       # A software TPM: kithd's test of its TPM commands is not let to check nothing here.
@@ -30,6 +34,9 @@ jobs:
       # steps, so a failure of those does not skip it.
       - name: The guide's pages are what its markdown makes
         run: python3 ci/site_docs.py --self-test && python3 ci/site_docs.py --check
+      # Each ci/test_*.py runs its own cases offline (the numbers' checks, the stress adapter's exits and stall clock).
+      - name: The Python tests (ci/test_*.py)
+        run: for t in ci/test_*.py; do python3 "$t" || exit 1; done
       # ci/vm.sh's own selftests: sh, mktemp and python3 only, no KVM (the VM tests themselves run elsewhere).
       - name: ci/vm.sh selftests
         run: |

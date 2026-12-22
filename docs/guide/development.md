@@ -25,7 +25,7 @@
 | `examples/` | Resources to apply as they are; `examples/session/` is a set of files (a Containerfile, a script, a manifest), and `-f examples/` does not read it |
 | `ci/` | The budgets, the benchmark, the VM tests (`vm.sh`), and what measures and photographs the website (`site_numbers.py`, `site_shots.py`) |
 | `dist/` | A systemd user unit for agent mode |
-| `docs/` | The website (GitHub Pages serves this folder), the pictures the README shows, and `adr-workers.md`, the design for worker nodes that is not built yet |
+| `docs/` | The website (GitHub Pages serves this folder), the pictures the README shows, and `adr-workers.md`, the design for worker nodes (built) |
 
 ## Development
 
@@ -36,6 +36,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 rustup target add wasm32-unknown-unknown   # once: without it the WASM end-to-end tests skip themselves
 python3 ci/budgets.py            # binary-size and memory budgets, enforced in CI
 python3 ci/bench.py              # the plan's numbers for one node: cached start < 150 ms, 20+ containers under 30 MB of kithd
+python3 ci/bench.py --compare    # kith beside Docker: a cached start, a service name's lookup, one request; a runtime that cannot run here says why
 ```
 
 The workspace's tests can run on a kith cluster instead, spread over all its nodes, from a commit
@@ -206,7 +207,7 @@ MB with it (`python3 ci/budgets.py`; budget 9.00 MB).
 | | |
 |---|---|
 | **Measured** | Of the binary read from disk, as a node has it: `ci/budgets.py` drops the file's cache and reads it back before starting kithd, so the number is the same right after a build and an hour later. Right after a build, with the file in the page cache as the linker wrote it, the kernel maps fewer pages around each one touched: 8.75 MB without the order, 3.75 with it. On tmpfs the cache cannot be dropped, so the number is that of the file as it is there. The binary is 11.35 MB, as without the order. |
-| **Writing it** | `python3 ci/order.py` (x86_64 Linux) traces two starts of the kithd it builds. Each function has a breakpoint that comes off on its first hit. The file follows the first run’s order, then adds functions seen only on the second run. The freshness check prints both missing counts and judges the names missing from the file that ran in both traces. Each name is a pattern without what an ordinary change alters: the letters Rust writes before each crate's name (`cargo update` or a new compiler changes them), an `impl`'s number in its module, and the number a copy of a function ends with. So the file outlives most changes, but code written since is not in it, and each start-up function left where the compiler put it keeps up to 64 kB around it in memory. `python3 ci/order.py --check`, which CI runs, fails once under 95 in 100 of its names are still in kithd, or under four fifths of those are together where its code starts. |
+| **Writing it** | `python3 ci/order.py` (x86_64 Linux) traces two starts of the kithd it builds. Each function has a breakpoint that comes off on its first hit. The file follows the first run’s order, then adds functions seen only on the second run. The freshness check prints both missing counts and judges the names missing from the file that ran in both traces. Each name is a pattern without what an ordinary change alters: the letters Rust writes before each crate's name (`cargo update` or a new compiler changes them), an `impl`'s number in its module, and the number a copy of a function ends with. So the file outlives most changes, but code written since is not in it, and each start-up function left where the compiler put it keeps up to 64 kB around it in memory. `python3 ci/order.py --check`, which CI runs, fails once under 95 in 100 of its names are still in kithd, or under four fifths of those are together where its code starts. Regenerate the file in a commit of its own, not in a feature's: `.gitattributes` marks it generated, so reviews collapse it. |
 | **Toolchain** | The order is of the one compiler `rust-toolchain.toml` names (rustup installs it): Rust 1.100.0 gave a tenth of these functions other names, and kithd built with it held 5.96 MB, measured right after the build. After naming another, run `python3 ci/order.py` again. With no lld, kithd is linked in the compiler's order with a warning and holds 10.50 MB again (the check then fails, saying there is no lld). |
 | **As init** | As the first process of kith OS, kithd does more before it serves (mounts, the state partition, DHCP), none of it in the order file, which is traced from a kithd that is not first and needs no root. What a node does in its first minute is traced: `ci/order.py` asks the traced kithd, on 127.0.0.1, for a TLS request on the node listener, a join token, an apply of a small Workload, a DNS answer and a write through Raft. It says on its console what it holds when told to stop (`kithd: init: told to stop: 10248 kB resident, 8996 kB of it files`), and the VM tests print it: `sh ci/vm.sh --test image`, from the image's own root after one TLS request, 9.3 MB, 8.0 of them files (three runs: 9564, 8924 and 9432 kB; 10.2 to 10.7 MB before the first minute was traced); `sh ci/vm.sh --test init`, from a memory disk and told to stop as soon as it serves, 6.4 MB, 5.4 of them files. No budget holds the VM's number (no VM runs in CI); the 9.00 MB budget is of the build machine's. |
 | **Tried, not kept** | Telling the kernel the code is read at random (`MADV_RANDOM`) changed nothing (10.3 to 10.6 MB): the pages it maps around a fault are not read-ahead. Mapping one page a fault where it maps 64 kB (a setting of the whole node, which kith OS leaves) gave 7.7 MB, 5.4 of them code, so most of what kithd holds is code it ran, a page here and there, not the pages around it. Not tried: dropping the pages once it serves, which lowers the number until each is used again. These pages are the kernel's copy of a file, taken back when memory is short; what would lower them is that code linked together too, which the order file does not do yet. |
@@ -243,8 +244,15 @@ render refuses it: quote it for YAML, `--set 'node="2"'`. `scratch` is not `moun
 it (the render refuses it): it is the part kept off the Volume.
 
 To take it away, delete the Workload **and** the Volume (`kith delete workload/dev-kith-dev` and
-`kith delete volume/dev-kith-dev-work`, in its namespace): the Workload alone leaves the Volume, and with `replicas` 2 or more its copies keep syncing to other
-nodes every `sync`, with the home's files, any login token among them.
+`kith delete volume/dev-kith-dev-work`, in its namespace): the Workload alone leaves the Volume,
+and with `replicas` 2 or more its copies keep syncing to other nodes every `sync`, with the
+home's files, any login token among them.
+
+Deleting the Volume does not delete its data. kithd removes a Volume's data only when a claim
+made it, and this one was applied by hand, so its directory `<state>/volumes/<namespace>/dev-kith-dev-work`
+stays on its node and on each copy's node until you remove it there, login token and all. An
+encrypted Volume is the exception: its node unlinks the file a day after the Volume is gone, so
+reapply it within that day to keep it ([storage](storage.md#encrypted-volumes)).
 
 - **/dev/kvm.** Unset, the claim is `ci-kvm-NODE` for the node you name (as above). Apply the
   Device and the DeviceClaim `ci-kvm-NODE` yourself, in the pod's namespace, as

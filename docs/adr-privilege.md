@@ -63,7 +63,9 @@ the node today:
   with its image or a volume on a file system that takes no id-mapped mount. A pod's
   container otherwise has a range of ids of its own on kith OS (T-0242), and its root
   is not the node's;
-- a container with `seccomp: { unconfined: true }` or calls allowed back by name;
+- a container with `seccomp: { unconfined: true }` or calls allowed back by name, or with
+  `cgroupDelegation` (a read-write cgroup mount, and its own cgroup handed to its user: it
+  makes cgroups on the node, up to 64 below its own and 8 deep);
 - a container that is no pod: it shares the node's network;
 - a device given to a container by a DeviceClaim: `/dev/input/event*` reads what is
   typed at the console (a passphrase among it), `/dev/bus/usb` is a plugged-in disk;
@@ -306,8 +308,10 @@ the same process: it would confine both. The serving part has to be a process of
 part the one that keeps the runtime, the `Book` and the units' handles (the controller's `Handle`s
 and `Direct::units` are in process today). Until then the tied lives are the thread model's: the
 root part's thread ends, kithd ends. The families that still need what the filter and the dropped
-capabilities take away (the BPF service table, OS update, encrypted state, share and loop mounts,
-people peers) are not moved.
+capabilities take away (OS update, encrypted state, share and loop mounts, people peers) are not
+moved. The BPF service table and the loopback's Service addresses are (`ServiceTable`,
+`ServiceAddresses`: the root part makes each program from the entries, and holds the loopback's
+addresses, when the mesh does not carry them).
 
 ## The requests
 
@@ -333,7 +337,7 @@ what it is, never for who asked.
 | People: rules | rules 9010, 9011, 9012 `iif kwg0` and a conntrack delete by mark `0x6b79xxxx` | only the priorities and the mark kith-mesh names; 9011 is each peer's /32 of a level with the internet, and the rules are taken away with the device |
 | People: remove | `PeopleGone` → the device and the table removed | only the names kithd makes (`kwg0`, `kith-people`); what an earlier start left is taken away the same way when `--people` is not given |
 | Pods | `PodNode` (once), `Pod(number)`, `PodGone(number)`, `PodSockets(number, count)` → up to 16 sockets made inside the pod's namespace | the number in range and made by this root part; count at most 16; at most 32 unused sockets a pod and a time after which unused ones are closed |
-| Services | `ServiceTable(entries)` | the root part builds the BPF program itself; every entry inside the cluster's Service range, sent to this node only |
+| Services | `ServiceTable(IPv4 or IPv6, entries)` → the program on the containers' cgroup; `ServiceAddresses(IPv6 set, IPv4 set)` → the loopback's Service addresses (mesh down) | the root part builds the BPF program itself from the entries, and reads the node's network namespace: each Service is inside the cluster's range (IPv6) or this node's (IPv4), each port and backend is sane and of its family, and at most 1024 entries of 256 backends (`ServiceTable`); the loopback's addresses are inside the same ranges, at most 4096, and an unchanged set asks nothing (`ServiceAddresses`) |
 | Images | `Unpack(image digest, manifest text, layers as file handles)`, `Drop(image digest, before)`, `Packages(reference)` → the package list of an unpacked image | the root part checks the manifest is the image digest (sha256 of its bytes), that the files are exactly the manifest's layers in order, that no file is larger than the size the manifest gives it, and hashes each layer itself as it reads it (under the decompression, and the rest of the file after the tar's end), refusing one that is not the digest the manifest names and publishing nothing (done in process: `root_part::Request::Unpack`, the pulling code still fetching and choosing the digest); the same containment as `unpack_layer` today (nothing outside the image's root, what it refuses today refused). The store is the node's own, `<state>/runtime` from the Book and canonical, never a path the asker names; the image's path is derived from its digest. A Drop refuses an image a container's bundle names whatever `before` says, and a `before` that is no time. This is integrity, not authority: the asker picks the image; a manifest over the request's 256 KiB cannot be unpacked this way. `Packages` (`kith image scan`) is read-only: the root part resolves the reference to an image it already has unpacked (the same store, never pulling), opens only `etc/os-release` (or `usr/lib/os-release`), `var/lib/dpkg/status` and `lib/apk/db/installed` beneath that image's root, follows a link in it as the image would (its root is `/`, `..` stops there, at most 40 links), opens only a regular file, without waiting on a pipe and without following a link at the last step, reads at most 16 MiB of a list, and answers with names and versions that pass a strict character check, at most about 200 KB of them (the reply's own cap). What the image's own files say is data to it, never a path; the request to OSV is made by the serving part, which holds no more than it did |
 | Units | `Create(unit)`, `Start(id)`, `Kill(id)`, `Delete(id)`, `Tune(id, limits)`, `Plug`/`Unplug(id, device)`, `Exec(id, argv, tty)` → handles, `Usage` → sizes of all units | the image by digest (one it unpacked), mounts by Volume name and sub-path or as file contents, devices by inventory name, the pod by number, the cgroup and log files derived from the id. A VM's disks, kernel, initrd and firmware by Volume name and a path beneath it, or a name in a fixed list in the signed root; its program from that list; its arguments built here from typed fields. Each thing of the list in "What the split does not change" only where the node's own policy allows it, a path on the node for a VM among them |
 | Volumes | `Volume(name, size, key?)`, `VolumeGone(name)`, `Open(volume, path, how, owner)` → a file, `Restore(volume, archive)`, `Share`, `Unshare`, `Remote(volume, node)` | the name's form; every path beneath the volume's root; an owner that is not 0 unless policy allows. Built in process (`root_part::Request`): `Volume(volume)` (what mounts, backs up, replicates from or downloads a Volume: the directory, made if it is not there), `Open(volume)` (what writes into one: an upload, a replica's copy), `Restore(volume)` (a backup restored into one) and `VolumeGone(namespace, name)`; each answers with the directory, derived by `volumes::host_dir_under` from the state directory the Book has and the Volume's `spec.path`, never a path the asker gives. The namespace and the name are in the store's own form (lowercase letters, digits, `-` and `.`, at most 63, a letter or digit at both ends) before any path is made from them; the path has no empty part, `.`, `..` or NUL (for a directory of the node's own too, which is an absolute path and only where policy has `hostPaths`), and a link met on the way is refused. Which of these are opened beneath, and which still name a path, is the paragraph below the table. The files an `Open` or a `Restore` makes take the owner the Volume's directory has (the request has no owner of its own: a caller's owner stays in the serving part, as an unpack's does). `VolumeGone` removes `<state>/volumes/<namespace>/<name>` and nothing else, and never a directory of the node's own. **Not built yet**: `Volume(name, size, key?)` (the encrypted file's make, `encrypted.rs`), `Share`, `Unshare` and `Remote`, which stay as they are |
@@ -479,7 +483,8 @@ and sysfs, as one process cannot:**
 - *`check_create` and the fields it once ignored* (T-0915). `host_users` is held to the
   `hostUsers` key (a serving part could send it with `no_node_root`, skip `rootContainers`, and
   have the node's users with no range of its own; not `rootContainers`, since every NodeWorkload
-  has it). `nested` is held to `unconfined` (it lets the refused calls back). `drop` needs no
+  has it). `nested` and `cgroupDelegation` are held to `unconfined` (the first lets the refused
+  calls back, the second makes cgroups on the node). `drop` needs no
   check: it only narrows. `project` and `dmem` are left to the Devices item above: the root
   part holds no project id or device share to bound them against.
 
@@ -506,7 +511,7 @@ as a Node's status says them, each on where nothing is said:
 policy:
   execUnits: true        # a process of the node's root, with all of /dev
   rootContainers: true   # a container that is the node's root (root, and no range of ids of its own)
-  unconfined: true       # seccomp unconfined, or refused calls allowed back by name, or a nested unit
+  unconfined: true       # seccomp unconfined, or refused calls allowed back by name, or a nested unit, or a writable cgroup subtree
   hostUsers: true        # a container with host_users (a NodeWorkload's): the node's own users; hardened stops NodeWorkloads
   nodeNetwork: true      # containers that are no pod: the node's own network
   devices: [all]         # which classes a DeviceClaim may hand a container: gpu, input, usb, …

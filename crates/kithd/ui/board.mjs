@@ -54,20 +54,30 @@ class Element {
   querySelector() { return null; }
 }
 
-async function board(count) {
+// The scroll handlers app.js registers on the window, in order.
+const scrolls = [];
+
+async function board(count, hash = '#/') {
   const html = readFileSync(new URL('index.html', import.meta.url), 'utf8');
   const page = Object.fromEntries(Array.from(html.matchAll(/<(\w+)[^>]*\sid="([^"]+)"/g),
     ([, tag, id]) => [id, new Element(tag)]));
   page.pulse.clientWidth = 390;
   const panel = new Element('div');
+  scrolls.length = 0;
   globalThis.document = {
     createElement: (tag) => new Element(tag),
     createElementNS: (_, tag) => new Element(tag),
     getElementById: (id) => page[id],
     querySelector: (selector) => selector === '.board' ? panel : null,
+    documentElement: { scrollHeight: 800 },
   };
-  globalThis.window = { addEventListener() {}, clearTimeout };
-  globalThis.location = { hash: '#/' };
+  globalThis.scrollY = 0;
+  globalThis.innerHeight = 800;
+  globalThis.window = {
+    addEventListener(type, handler) { if (type === 'scroll') scrolls.push(handler); },
+    clearTimeout,
+  };
+  globalThis.location = { hash };
   globalThis.matchMedia = () => ({ matches: true });
   globalThis.ResizeObserver = class {
     constructor(draw) { this.draw = draw; }
@@ -114,4 +124,24 @@ for (const count of [0, 3, 9]) {
     pulse_viewbox_matches_width(page.pulse, width, width >= 760 ? 150 : count ? 206 : 178);
     pulse_draws_a_circle_per_node(page.pulse, count, capacity);
   }
+}
+
+// A long list is drawn 200 rows at a time: the next 200 when its box is scrolled near its end,
+// and never more rows than there are (260 nodes: 200, then all 260).
+{
+  // (The Node list is the table's kind: the page at #/Node.)
+  const page = await board(260, '#/Node');
+  const box = new Element('div');
+  page.table.parentElement = box;
+  const rows = () => page.table.children.find((child) => child.tag === 'tbody').children.length;
+  assert.equal(rows(), 200);
+  Object.assign(box, { scrollHeight: 1000, clientHeight: 500, scrollTop: 100 });
+  scrolls[0]();
+  assert.equal(rows(), 200, 'not near the end: no more rows');
+  box.scrollTop = 490;
+  scrolls[0]();
+  assert.equal(rows(), 260, 'near the end: the rest of the nodes');
+  assert.equal(page.table.children.some((child) => child.tag === 'caption'), false, 'all shown: no step to say');
+  scrolls[0]();
+  assert.equal(rows(), 260);
 }

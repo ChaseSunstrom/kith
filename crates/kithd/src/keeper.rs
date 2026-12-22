@@ -310,24 +310,17 @@ mod container {
 
         #[test]
         fn a_unit_started_before_a_handover_is_adopted_with_the_same_pid_and_start_time() {
-            let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
-            let own = own
-                .lines()
-                .find_map(|l| l.strip_prefix("0::"))
-                .unwrap_or("/")
-                .to_string();
-            let Some(parent) = std::path::Path::new(&own)
-                .parent()
-                .filter(|p| *p != std::path::Path::new("/"))
-            else {
+            let id = format!("handover-{}", std::process::id());
+            let root = std::env::temp_dir().join(format!("kith-adopt-handover-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            // The units of the runtime at `runtime`, where it puts them: its own cgroup below the user's.
+            std::fs::create_dir_all(root.join("runtime")).unwrap();
+            let Some(units) = kith_runtime::units_cgroup_dir(&root.join("runtime")) else {
                 eprintln!("no delegated cgroup here: not run");
                 return;
             };
-            let id = format!("handover-{}", std::process::id());
-            let group = std::path::Path::new("/sys/fs/cgroup")
-                .join(parent.strip_prefix("/").unwrap())
-                .join(format!("kith-{id}"));
-            if std::fs::create_dir(&group).is_err() {
+            let group = units.join(format!("kith-{id}"));
+            if std::fs::create_dir_all(&group).is_err() {
                 eprintln!("cannot make a cgroup in {}: not run", group.display());
                 return;
             }
@@ -335,8 +328,6 @@ mod container {
             let mut unit = std::process::Command::new("sleep").arg("60").spawn().unwrap();
             let pid = Pid::from_raw(unit.id() as i32);
             let moved = std::fs::write(group.join("cgroup.procs"), unit.id().to_string());
-            let root = std::env::temp_dir().join(format!("kith-adopt-handover-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
             let records = root.join("units");
             std::fs::create_dir_all(&records).unwrap();
             let start = started(pid).expect("its start time");
@@ -355,6 +346,7 @@ mod container {
             let _ = unit.kill();
             let _ = unit.wait();
             let _ = std::fs::remove_dir(&group);
+            let _ = std::fs::remove_dir(&units);
             let _ = std::fs::remove_dir_all(&root);
             moved.expect("moving the unit into its cgroup");
             let (still, taken_pid, mark, others) = ran.expect("a runtime").expect("the unit is taken back");

@@ -442,7 +442,13 @@ impl Package {
                 add(path, resource, placed(&document))?;
             }
         }
-        let notes = self.notes.as_ref().map(|_| text(NOTES)).transpose()?;
+        // The notes go to a terminal, and `tojson` leaves a value's DEL and C1 controls as they are.
+        let notes = self
+            .notes
+            .as_ref()
+            .map(|_| text(NOTES))
+            .transpose()?
+            .map(|notes| kith_yaml::escape_controls(&notes));
         let looked = std::mem::take(&mut *looked.lock().map_err(|e| e.to_string())?);
         Ok(Rendered {
             resources,

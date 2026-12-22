@@ -289,6 +289,29 @@ impl Ca {
         Ok((cert, key.serialize_pem(), key.public_key_pem()))
     }
 
+    /// The certificate of user `name` for `public` (PEM, a P-256 public key the person made): the
+    /// CA signs the key and never has the private half.
+    /// Is `public` (PEM) a P-256 public key a person may certify (the same check `issue_user_key`
+    /// makes): refused before anything else is done with a request that sends it.
+    pub fn check_user_key(public: &str) -> Fallible<()> {
+        use rustls::pki_types::pem::PemObject;
+        let spki = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes());
+        let spki = spki.map_err(|e| format!("the publicKey is not a public key in PEM: {e}"))?;
+        p256_point(spki.as_ref()).map(drop)
+    }
+
+    pub fn issue_user_key(&self, name: &str, public: &str) -> Fallible<String> {
+        use rustls::pki_types::pem::PemObject;
+        valid_name(name)?;
+        let spki = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes());
+        let spki = spki.map_err(|e| format!("the publicKey is not a public key in PEM: {e}"))?;
+        let point = p256_point(spki.as_ref())?;
+        let names = vec![format!("{name}{USER_SUFFIX}")];
+        let params = self.params(name, names, vec![ExtendedKeyUsagePurpose::ClientAuth])?;
+        let issuer = Issuer::new(ca_params(), &self.key);
+        Ok(tls("signing the certificate", params.signed_by(&NodeKey(point), &issuer))?.pem())
+    }
+
     /// The certificate of the Workload `namespace/name` on the node `node`, running as the
     /// Identity `identity`, for the P-256 key `public` (SubjectPublicKeyInfo, DER) the node
     /// made: good for calling the API for [`WORKLOAD_LIFE`] from `now` (seconds since 1970).
@@ -1209,6 +1232,25 @@ mod tests {
         assert!(name == "alice" && same_key(&public, &shown));
         let other = ca.issue_user("alice").unwrap().2;
         assert!(!same_key(&other, &shown) && !same_key("not a key", &shown));
+
+        // (T-1407) A certificate for a key the person made: it names the Identity and that key, and
+        // a key that is no P-256 public key is refused.
+        let theirs = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let theirs = theirs.public_key_pem();
+        let made = certs(&ca.issue_user_key("bob", &theirs).unwrap()).unwrap().remove(0);
+        let Some(Subject::User(name, shown)) = subject_of(&made) else {
+            panic!("not a user's certificate")
+        };
+        assert!(name == "bob" && same_key(&theirs, &shown));
+        assert!(ca.issue_user_key("bob", "not a key").is_err());
+        // (Checked before a claim spends its token, so the same check is made on its own.)
+        assert!(Ca::check_user_key(&theirs).is_ok());
+        assert!(Ca::check_user_key("not a key").is_err());
+        let p384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        assert!(
+            Ca::check_user_key(&p384.public_key_pem()).is_err(),
+            "a P-384 key is not a P-256 one"
+        );
 
         let me = Identity {
             name: "alpha".into(),

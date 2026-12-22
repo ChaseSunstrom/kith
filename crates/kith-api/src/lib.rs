@@ -15,6 +15,30 @@ use std::collections::BTreeMap;
 
 pub const API_VERSION: &str = "kith.dev/v1";
 pub const DEFAULT_NAMESPACE: &str = "default";
+/// How many levels a submitted resource may nest, counted from the resource itself. The Raft log
+/// wraps a resource in about seven more levels and reads an entry back with serde_json, which
+/// reads at most 127: a deeper resource is written but could not be read back.
+pub const MAX_DEPTH: usize = 64;
+
+/// How many levels `value` nests below itself, walked without recursion and no further than
+/// `cap`, so that the walk of a value is bounded as the value is.
+pub fn nesting(value: &Value, cap: usize) -> usize {
+    let (mut deepest, mut stack) = (0, vec![(value, 0)]);
+    while let Some((value, level)) = stack.pop() {
+        if level > deepest {
+            deepest = level;
+            if deepest > cap {
+                break;
+            }
+        }
+        match value {
+            Value::Object(map) => stack.extend(map.values().map(|child| (child, level + 1))),
+            Value::Array(items) => stack.extend(items.iter().map(|child| (child, level + 1))),
+            _ => {}
+        }
+    }
+    deepest
+}
 
 /// Allow two keys to be plugged in, then four touches. Each outer request gets
 /// another 30 seconds so the inner request can report its own timeout first.
@@ -454,6 +478,22 @@ impl Resource {
     /// and custom controllers. Keep replay compatible with older logs containing dotted
     /// names by leaving this check outside `validated`.
     pub fn submitted(&self) -> Result<(), String> {
+        // (Every route that submits a resource comes here: the API, the Kubernetes API, Releases.)
+        if nesting(
+            &serde_json::to_value(self).expect("resources serialize to JSON"),
+            MAX_DEPTH,
+        ) > MAX_DEPTH
+        {
+            return Err(format!(
+                "{}/{}: nests past {MAX_DEPTH} levels",
+                self.kind, self.metadata.name
+            ));
+        }
+        if self.kind == "DNSZone"
+            && let Ok(zone) = serde_json::from_value::<kinds::DnsZoneSpec>(self.spec.clone())
+        {
+            zone.submitted()?;
+        }
         let one_label = |what: &str, name: &str| match name.contains('.') {
             true => Err(format!("{what} names are one DNS label: no `.` in `{name}`")),
             false => Ok(()),
@@ -471,6 +511,26 @@ impl Resource {
                     self.metadata.name
                 ));
             }
+        }
+        // The refusals a new resource alone meets, kept out of `check`, which replay runs again:
+        // a stored one an older binary logged is applied as it was, and the readers are safe for it.
+        match self.kind.as_str() {
+            "Device" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::DeviceSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            "Cluster" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::ClusterSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            "KindDefinition" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::KindDefinitionSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            _ => {}
         }
         self.metadata
             .namespace
@@ -511,13 +571,14 @@ impl Resource {
 
     /// The fields of its spec that are set and that nothing acts on: kept, and no rule in
     /// force for them. Whoever reads a file says them, so that nobody takes one for a rule.
-    /// (Today a Cluster's, of which kithd reads `images`, `home` and `ntp`.)
+    /// (Today a Cluster's, of which kithd reads `images`, `home`, `ntp`, `mesh.enabled` and
+    /// `mesh.port`; `mesh.cidr` and `mesh.ipv4` are kept and nothing reads them.)
     pub fn not_acted_on(&self) -> Vec<&'static str> {
-        let cluster = ["domain", "voters", "updatePolicy", "mesh", "values"];
+        let cluster = ["domain", "voters", "updatePolicy", "mesh.cidr", "mesh.ipv4", "values"];
         match self.kind.as_str() {
             "Cluster" => cluster
                 .into_iter()
-                .filter(|field| self.spec.get(field).is_some())
+                .filter(|field| self.spec.pointer(&format!("/{}", field.replace('.', "/"))).is_some())
                 .collect(),
             _ => Vec::new(),
         }

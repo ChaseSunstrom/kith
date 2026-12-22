@@ -858,6 +858,15 @@ async fn replica(
     });
     // (Raft's links look a voter's Node up in the store; the state holds Raft, so by a weak hold.)
     let _ = reach.set(Arc::downgrade(&shared));
+    // An older version logged a KindDefinition named as a pseudo-right, and replay keeps it: say so,
+    // since it grants nothing by its name now and a role on that name is no longer the right.
+    for key in api::reserved_definitions(&shared.store.lock().expect("nothing panics holding the store").store) {
+        eprintln!(
+            "kithd: {key}: a KindDefinition named as a pseudo-right is stored (an older version logged it): \
+             a role's grant on that name no longer gives the right, and the containers that asked for it are \
+             refused. Rename it (delete it, then apply it again under another kind) to use the kind again"
+        );
+    }
     // ponytail: an empty Raft is opened and ended again, so that what reads `shared.raft`
     // (who leads, who votes) needs no second path on a worker: it leads nothing and has no members.
     if let Some((mut store, at, _)) = view {
@@ -1105,6 +1114,17 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     use std::os::unix::fs::FileTypeExt;
     if std::fs::symlink_metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()) {
         let _ = std::fs::remove_file(&socket);
+    }
+    // Nested in a container with `cgroupDelegation`, it leaves the namespace's root cgroup first, so
+    // the controllers can be enabled below it (T-1352). Nothing else is done where it is not that root.
+    match std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| e.to_string())
+        .and_then(|own| {
+            kith_runtime::leave_delegated_root(std::path::Path::new("/sys/fs/cgroup"), &own).map_err(|e| e.to_string())
+        }) {
+        Ok(true) => eprintln!("kithd: moved into a child of its delegated cgroup, and enabled its controllers"),
+        Ok(false) => {}
+        Err(e) => eprintln!("kithd: leaving the delegated cgroup root: {e}"),
     }
     let mut runtime = kith_runtime::Runtime::new(state.join("runtime"));
     let dmem = runtime.as_ref().is_ok_and(|runtime| runtime.gives_dmem());

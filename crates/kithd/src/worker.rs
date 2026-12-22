@@ -797,7 +797,12 @@ pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource) -> Res
             {
                 return Err(refused(&key, "it is not one this node's hardware made"));
             }
-            if !crate::devices::admin_labels(resource).eq(live.into_iter().flat_map(crate::devices::admin_labels)) {
+            // The one exception: discovery's relabel of a labelled Device whose identity changed to
+            // kith-system (`devices::relabelled_to_system`), which a worker may make of its own.
+            let relabel = live.is_some_and(|live| crate::devices::relabelled_to_system(live, resource));
+            if !relabel
+                && !crate::devices::admin_labels(resource).eq(live.into_iter().flat_map(crate::devices::admin_labels))
+            {
                 return Err(refused(
                     &key,
                     "only an admin can set labels outside discovery, including kith.dev/namespaces",

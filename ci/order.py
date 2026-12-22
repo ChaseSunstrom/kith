@@ -110,12 +110,26 @@ def functions(map_file):
     return found
 
 
+# LLVM's machine outliner gives the shared instruction sequences numbers in
+# discovery order. A source edit can renumber even the unchanged ones.
+OUTLINE = re.compile(r"OUTLINED_FUNCTION_[0-9]+")
+OUTLINE_PATTERN = "OUTLINED_FUNCTION_*"
+
+
+def outline_placement(known, quarter):
+    """Count every outlined block in the first quarter, and every block in the link."""
+    addresses = [addr for addr, names in known.items() if any(OUTLINE.fullmatch(n) for n in names)]
+    return sum(addr < quarter for addr in addresses), len(addresses)
+
+
 def loose(name):
     """A function's name as the pattern of its section (`*`: any letters), without what an
     ordinary change gives another value: what Rust writes before each crate's name (made
     from the crate's version, its dependencies' and the compiler's), the number of an impl
     in its module (one more for every impl written above it), and the number the compiler
     ends a copy of a function with. The file holds these patterns, and the build pastes them."""
+    if OUTLINE.fullmatch(name):
+        return OUTLINE_PATTERN
     if name.startswith("_R"):
         name = re.sub(r"Cs[0-9A-Za-z]+_", "Cs*_", name)
         name = re.sub(r"(?<=[MX])(s[0-9A-Za-z]*_)?(?=N[a-z]|Cs)", "*", name)
@@ -309,6 +323,15 @@ def self_test():
     assert loose(was) != loose(was.replace("alloc_impl_runtime", "alloc_impl_constant"))
     assert loose(was) != loose(was.replace("6Global", "6System"))
     assert loose("_RNvCsa_5kithd4main") != loose("_RNvCsa_4kith4main")
+    # Outlining numbers repeated instruction sequences anew at each link. The
+    # pattern covers every one of them, including blocks outside this trace.
+    assert loose("OUTLINED_FUNCTION_0") == loose("OUTLINED_FUNCTION_17430") == "OUTLINED_FUNCTION_*"
+    assert loose("OUTLINED_FUNCTION_init") == "OUTLINED_FUNCTION_init"
+    assert loose(OUTLINE_PATTERN) == OUTLINE_PATTERN and re.fullmatch(PATTERN, OUTLINE_PATTERN)
+    blocks = {12: ["OUTLINED_FUNCTION_0"], 24: ["alias", "OUTLINED_FUNCTION_1"], 40: ["main"]}
+    assert outline_placement(blocks, 24) == (1, 2)
+    assert outline_placement(blocks, 25) == (2, 2)
+    assert outline_placement({10: ["main"]}, 20) == (0, 0)
     # A pattern is its own pattern (the file holds patterns), and a C name is itself.
     assert loose(loose(was)) == loose(was) and loose("memcpy") == "memcpy"
     assert re.fullmatch(PATTERN, loose(was)), loose(was)
@@ -335,6 +358,12 @@ def main():
         found = [where[name] for name in names if name in where]
         # Together: in the first quarter of its code (in the compiler's order a quarter would be).
         quarter = min(known) + (max(known) - min(known)) // 4
+        # The lowest address suffices for an ordinary name. For the outliner
+        # pattern it could hide thousands of misplaced blocks, so check them all.
+        hot, blocks = outline_placement(known, quarter)
+        if OUTLINE_PATTERN not in names or not blocks or hot != blocks:
+            sys.exit(f"kithd.order: {hot} of {blocks} outlined blocks near the start; all must be there")
+        print(f"{hot} of {blocks} outlined blocks together where the code starts")
         together = sum(address < quarter for address in found)
         print(f"{len(found)} of {len(names)} names in kithd.order are in the built kithd, {together} of them together where its code starts")
         # (An empty file orders nothing; one with names that are gone, less; and a link that

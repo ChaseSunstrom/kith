@@ -1343,6 +1343,18 @@ mod tests {
             said(forwarded(&key)).await.contains("Ok"),
             "an admin's lock of it, passed on, is let through"
         );
+
+        // A node writes its own key once, with its id and its wrapped key and nothing else (worker.rs):
+        // that is the node's own write, and it is accepted (T-1339).
+        let mine = "apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: fwd-k}\nspec: {id: QUFB, wrapped: '00'}\n";
+        let mine = Command::Apply {
+            resources: vec![kith_api::Resource::from_source(mine).unwrap().remove(0).unwrap()],
+            at: kith_api::store::now(),
+        };
+        assert!(
+            said(own(&mine)).await.contains("Ok"),
+            "a node's own key, written once with its id and wrapped key, is accepted"
+        );
     }
 
     /// The holder of the house address is the leader, and its own writes never come through here
