@@ -309,6 +309,13 @@ says `this control node is older than workers: update it` and takes the whole st
 served ingress before views keeps getting the store, with a warning, until rejoined or given
 `ingress: true`.
 
+A Workload, Job or NodeWorkload that uses a field a node's kithd does not know (written for a newer
+one, or the node was taken back to its earlier version) goes on running there as it was started, and
+each of its units says which field it is. That node starts and changes nothing of it until it is
+updated: a replica that ends there after a kithd restart stays down. A node whose own policy
+refuses anything (`--node-policy`) does not take such units back after a kithd restart: it cannot
+tell what they ask for.
+
 ### Services across nodes
 
 A `Service` has one mesh address on every node (`kith get service/NAME -o yaml` shows it and its

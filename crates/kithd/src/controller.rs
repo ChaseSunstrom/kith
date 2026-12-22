@@ -1606,19 +1606,128 @@ fn bound(resource: &Resource) -> Vec<u32> {
 pub(crate) fn template_of(resource: &Resource) -> Result<(Template, u32), String> {
     let spec = resource.spec.clone();
     match resource.kind.as_str() {
-        // (A sleeping Workload, T-1210, keeps its `spec.replicas` and runs none.)
-        "Workload" => serde_json::from_value::<WorkloadSpec>(spec).map(|s| {
-            let asleep = resource.status.as_ref().is_some_and(|status| status["asleep"] == true);
-            (s.template, if asleep { 0 } else { s.replicas.unwrap_or(1) })
-        }),
-        "Job" => serde_json::from_value::<JobSpec>(spec).map(|s| (s.template, s.completions.unwrap_or(1))),
-        // One copy for each node the scheduler has given a number to.
-        "NodeWorkload" => {
-            serde_json::from_value::<NodeWorkloadSpec>(spec).map(|s| (s.template, bound(resource).len() as u32))
-        }
+        "Workload" => serde_json::from_value::<WorkloadSpec>(spec).map(|s| s.template),
+        "Job" => serde_json::from_value::<JobSpec>(spec).map(|s| s.template),
+        "NodeWorkload" => serde_json::from_value::<NodeWorkloadSpec>(spec).map(|s| s.template),
         kind => return Err(format!("a {kind} runs nothing")),
     }
+    .map(|template| (template, count_of(resource)))
     .map_err(|e| format!("cannot read this {}: {e}", resource.kind))
+}
+
+/// How many replicas (or runs) a Workload, NodeWorkload or Job has, whether or not its template can be read.
+pub(crate) fn count_of(resource: &Resource) -> u32 {
+    let said = |field: &str| resource.spec[field].as_u64().and_then(|n| u32::try_from(n).ok());
+    match resource.kind.as_str() {
+        // (A sleeping Workload, T-1210, keeps its `spec.replicas` and runs none.)
+        "Workload" if resource.status.as_ref().is_some_and(|status| status["asleep"] == true) => 0,
+        "Workload" => said("replicas").unwrap_or(1),
+        "Job" => said("completions").unwrap_or(1),
+        // One copy for each node the scheduler has given a number to.
+        _ => bound(resource).len() as u32,
+    }
+}
+
+/// What runs here of a Workload, NodeWorkload or Job whose template this kithd cannot read: one that
+/// uses a field of a newer kithd, on a node not updated yet or taken back to its earlier version. What
+/// runs goes on as it was started, for as long as the replica is this node's; nothing of it is started
+/// that did not run, for what the field asks (a limit, a rule) would be left out in silence.
+struct Unread {
+    /// Why, for the status.
+    why: String,
+    /// The replicas (a Job's runs) that are this node's to run.
+    here: Vec<u32>,
+    /// Its replicas are pods, with a network to take back.
+    pod: bool,
+    /// The first unit of its template, for a replica that does not run.
+    first: String,
+    /// Device nodes that are another's now and not its own: a unit that has one is stopped.
+    taken: BTreeSet<PathBuf>,
+}
+
+impl Unread {
+    fn of(
+        resource: &Resource,
+        me: Option<&str>,
+        why: &str,
+        granted: &BTreeMap<String, crate::claims::Granted>,
+    ) -> Unread {
+        let nodes = resource.status.as_ref().map(|status| &status["nodes"]);
+        let on = |number: u32| me.is_none_or(|me| nodes.is_some_and(|nodes| nodes[number.to_string()] == me));
+        let here = match (resource.kind.as_str(), me) {
+            ("NodeWorkload", None) => vec![0],
+            ("NodeWorkload", Some(_)) => bound(resource).into_iter().filter(|n| on(*n)).collect(),
+            // (A Job is run by one node, all of its runs.)
+            ("Job", _) => (0..count_of(resource)).filter(|_| on(0)).collect(),
+            _ => (0..count_of(resource)).filter(|n| on(*n)).collect(),
+        };
+        let template = &resource.spec["template"];
+        let mut units = ["containers", "exec", "vms"]
+            .into_iter()
+            .flat_map(|list| template[list].as_array().into_iter().flatten());
+        let key = resource.key();
+        let own = granted.get(&key).map(|own| &own.devices);
+        let others = granted.iter().filter(|(owner, _)| **owner != key);
+        Unread {
+            why: format!(
+                "{why}: written for a newer kithd than this node's? What runs of it here goes on as it was started, and nothing of it is started or changed until this node can read it"
+            ),
+            here,
+            pod: template["pod"] == true,
+            first: units.find_map(|unit| unit["name"].as_str()).unwrap_or("?").into(),
+            taken: others
+                .flat_map(|(_, theirs)| &theirs.devices)
+                .filter(|path| !own.is_some_and(|own| own.contains(path)))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Whether `slot`, of this resource, goes on running.
+    fn keeps(&self, slot: &Slot) -> bool {
+        self.here.contains(&slot.replica) && !slot.devices.iter().any(|path| self.taken.contains(path))
+    }
+}
+
+/// A unit an earlier kithd left running whose template this one cannot read (see [`Unread`]): it has no
+/// slot, for what it was started as is not known here.
+struct Kept {
+    id: String,
+    owner: String,
+    replica: u32,
+    second: bool,
+}
+
+/// Which of the adopted units `ids` are of `unread`.
+fn kept_of<'a>(ids: impl IntoIterator<Item = &'a String>, unread: &BTreeMap<String, Unread>) -> Vec<Kept> {
+    let find = |id: &String| {
+        unread.iter().find_map(|(owner, unread)| {
+            let of = |replica: &u32| Some((*replica, gen_of(owner, *replica, id)?));
+            let (replica, second) = unread.here.iter().find_map(of)?;
+            Some(Kept {
+                id: id.clone(),
+                owner: owner.clone(),
+                replica,
+                second,
+            })
+        })
+    };
+    ids.into_iter().filter_map(find).collect()
+}
+
+/// The generation that answers for each replica of `kept`, `(owner, replica)`: of two left running by an
+/// update cut short, the one that runs the longest (`started`: when, by unit id), which answered before.
+fn answers_of(kept: &[Kept], started: impl Fn(&str) -> Option<u64>) -> BTreeMap<(String, u32), bool> {
+    let mut oldest: BTreeMap<(String, u32), (u64, bool)> = BTreeMap::new();
+    for unit in kept {
+        let this = (started(&unit.id).unwrap_or(u64::MAX), unit.second);
+        let oldest = oldest.entry((unit.owner.clone(), unit.replica)).or_insert(this);
+        *oldest = this.min(*oldest);
+    }
+    oldest
+        .into_iter()
+        .map(|(replica, (_, second))| (replica, second))
+        .collect()
 }
 
 /// For the logs API: the id whose log files hold the output of one unit of
@@ -1748,6 +1857,8 @@ impl Controller {
         // Per key: how many replicas the spec asks for; and the keys this node has a say on.
         let mut counts: BTreeMap<String, u32> = BTreeMap::new();
         let mut ours: BTreeSet<String> = BTreeSet::new();
+        // Per key: those whose template this kithd cannot read.
+        let mut unread: BTreeMap<String, Unread> = BTreeMap::new();
         self.jobs.retain(|key, _| resources.iter().any(|r| r.key() == *key));
         let state = self.logs.parent().unwrap_or(&self.logs).to_path_buf();
         for resource in &resources {
@@ -1759,9 +1870,28 @@ impl Controller {
             let (template, replicas) = match template_of(resource) {
                 Ok(found) => found,
                 Err(e) => {
-                    // Every node says the same of it, so any may.
-                    note.push(e);
-                    ours.insert(key);
+                    let left = Unread::of(resource, me, &e, &granted);
+                    // (As the nodes that can read it say it: one status.)
+                    counts.insert(key.clone(), count_of(resource));
+                    let job = resource.kind == "Job";
+                    if left.here.is_empty() {
+                        self.jobs.remove(&key);
+                    } else if job {
+                        // (Its state is said as it was: one that is over is not run again for this.)
+                        let found = || Progress::found(resource);
+                        self.jobs.entry(key.clone()).or_insert_with(found);
+                    }
+                    // In a cluster each unit says why: a note of this node alone would be taken out by
+                    // the nodes that can read it, for ever. Of what no node has yet, any may speak.
+                    let nodes = resource.status.as_ref().and_then(|status| status["nodes"].as_object());
+                    let anyones = me.is_none() || nodes.is_none_or(|nodes| nodes.is_empty());
+                    if anyones || (job && !left.here.is_empty()) {
+                        note.push(left.why.clone());
+                    }
+                    if anyones || !left.here.is_empty() {
+                        ours.insert(key.clone());
+                    }
+                    unread.insert(key, left);
                     continue;
                 }
             };
@@ -2168,7 +2298,11 @@ impl Controller {
         }
         // A replica nothing wants any more is no longer being replaced; and a replica whose new
         // generation is ready since a while (and stays so) has its old one let go below.
-        let wants = |owner: &str, replica: u32| wanted.values().any(|new| new.owner == owner && new.replica == replica);
+        let wants = |owner: &str, replica: u32| {
+            let mut wanted = wanted.values();
+            wanted.any(|new| new.owner == owner && new.replica == replica)
+                || unread.get(owner).is_some_and(|unread| unread.here.contains(&replica))
+        };
         self.surging.retain(|(owner, replica), _| wants(owner, *replica));
         self.gens.retain(|(owner, replica), _| wants(owner, *replica));
         for ((owner, replica), (_, since)) in self.surging.iter_mut() {
@@ -2183,6 +2317,12 @@ impl Controller {
         // A held unit has no slot, so it has no restart, storage limit or probe, and no place in the
         // status: it only answers till its replacement does. Its pod is taken back here, as a slot's
         // is where it starts (no rule of its pod's link, no Service could reach it), and kept below.
+        // (What this node's policy refuses cannot be told of a template that is not read: where it
+        // refuses anything, no unit of one is taken back.)
+        let mut kept = match node_policy == crate::policy::Policy::default() {
+            true => kept_of(self.adopted.keys(), &unread),
+            false => Vec::new(),
+        };
         let mut unwanted: Vec<String> = Vec::new();
         for (id, (handle, was)) in self.adopted.iter_mut() {
             if !wanted.get(id).is_none_or(|new| &mark(new) != was) {
@@ -2196,8 +2336,10 @@ impl Controller {
                 pods.adopt(self.logs.parent().unwrap_or(&self.logs), pod, pid, owner, egress)
             };
             // (One whose pod cannot be taken back answers nobody: stopped, as if not held.)
-            let holder = held_by(&self.surging, &wanted, id);
-            let root = nix::unistd::getuid().is_root();
+            let unread_of = kept.iter().find(|unit| unit.id == *id).map(|unit| unit.owner.as_str());
+            let holder = unread_of.or_else(|| held_by(&self.surging, &wanted, id));
+            // (An unread one that is no pod has no network to take back.)
+            let root = nix::unistd::getuid().is_root() && unread_of.is_none_or(|owner| unread[owner].pod);
             let step = held_decision(
                 handle,
                 holder,
@@ -2226,7 +2368,12 @@ impl Controller {
                 }
             }
         }
-        let held_pods = held_pods(self.adopted.keys().map(String::as_str), &self.surging, &wanted);
+        kept.retain(|unit| self.adopted.contains_key(&unit.id));
+        let mut held_pods = held_pods(self.adopted.keys().map(String::as_str), &self.surging, &wanted);
+        // (Of an unread unit: its pod, and its replica, whose files it has.)
+        for unit in &kept {
+            held_pods.extend([pod_of_unit(&unit.id).to_string(), pod_of(&unit.owner, unit.replica)]);
+        }
         // Per owner, the replicas with something to replace.
         let mut changed: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
         let differs = |new: &Slot, slot: &Slot| {
@@ -2251,6 +2398,13 @@ impl Controller {
                 continue;
             }
             let Some(new) = wanted.get(id) else {
+                // One whose template cannot be read goes on (but not a generation an update replaced).
+                let current = self.gens.get(&(slot.owner.clone(), slot.replica)).copied();
+                if is_second(slot) == current.unwrap_or(false)
+                    && unread.get(&slot.owner).is_some_and(|unread| unread.keeps(slot))
+                {
+                    continue;
+                }
                 // What a replica's replacement began beside stays until that answers (and its
                 // drain is over): only then is it not wanted.
                 let held = self.surging.get(&(slot.owner.clone(), slot.replica));
@@ -2538,7 +2692,8 @@ impl Controller {
         // here mounts any more is let go.
         let mesh = shared.cluster.as_ref();
         let mesh = mesh.map(|cluster| (crate::mesh::prefix(&cluster.me.ca), cluster.me.name.as_str()));
-        if let Some((_, me)) = mesh {
+        // (What a unit with no slot mounts is not known: nothing is let go while there is one.)
+        if let Some((_, me)) = mesh.filter(|_| kept.is_empty()) {
             let mounts = self
                 .slots
                 .values()
@@ -2551,7 +2706,10 @@ impl Controller {
         // disk under its reserve, is killed here and noticed as an exit below.
         self.tend_storage(shared, &state);
         // Images no unit uses, once each unit there is has its slot and before any starts.
-        self.tend_images(shared, &state);
+        // (And none while a unit runs whose image is not known: an unread one an earlier kithd started.)
+        if kept.is_empty() {
+            self.tend_images(shared, &state);
+        }
         // The data of a Volume made for a claim that is gone, where no unit mounts it.
         self.tend_wipes(shared, &state, &mounted);
 
@@ -2567,11 +2725,20 @@ impl Controller {
                 .entry((slot.owner.clone(), slot.replica, is_second(slot)))
                 .or_default() += 1;
         }
+        let unread_answers = answers_of(&kept, |id| {
+            let (handle, _) = self.adopted.get(id)?;
+            starttime_of(&std::fs::read_to_string(format!("/proc/{}/stat", handle.pid())).ok()?)
+        });
+        let unread_second = unread_answers
+            .iter()
+            .filter(|(_, second)| **second)
+            .map(|(replica, _)| replica);
         // Where a Service looks for a replica: the generation that answers for it.
         let answering: BTreeMap<String, String> = crate::resource_index(
             self.gens
                 .keys()
                 .filter(|(owner, replica)| live_gen(&self.gens, &self.surging, &self.slots, owner, *replica))
+                .chain(unread_second)
                 .map(|(owner, replica)| (pod_of(owner, *replica), pod_id(owner, *replica, true))),
         );
         shared
@@ -2905,7 +3072,10 @@ impl Controller {
             .filter(|h| !h.is_reaped())
             .map(Handle::pid)
             .collect();
-        kith_runtime::reap_orphans(&mains);
+        // (Not in a unit test: there the children are other tests'.)
+        if !cfg!(test) {
+            kith_runtime::reap_orphans(&mains);
+        }
 
         // 4. Report.
         let mut statuses = Vec::new();
@@ -2930,7 +3100,11 @@ impl Controller {
                 .filter(|slot| slot.owner == key)
                 .filter(|slot| answers(&self.gens, &self.surging, &self.slots, slot))
                 .collect();
-            let units: Vec<Value> = mine
+            // (On each unit in a cluster; a Job, and a node alone, say it once, in `notes`.)
+            let unread_here = unread
+                .get(&key)
+                .filter(|_| me.is_some() && !self.jobs.contains_key(&key));
+            let mut units: Vec<Value> = mine
                 .iter()
                 .map(|slot| {
                     let mut c = unit_status(slot);
@@ -2951,6 +3125,7 @@ impl Controller {
                         .into_iter()
                         .chain(cannot.as_deref())
                         .chain(said)
+                        .chain(unread_here.map(|unread| unread.why.as_str()))
                         .collect();
                     if !message.is_empty() {
                         c["message"] = json!(message.join("; "));
@@ -2976,6 +3151,37 @@ impl Controller {
                     c
                 })
                 .collect();
+            let answers = |unit: &&Kept| {
+                unit.owner == key && unread_answers.get(&(key.clone(), unit.replica)) == Some(&unit.second)
+            };
+            for unit in kept.iter().filter(answers) {
+                // (No probe of it is known: it runs, so a Service reaches it.)
+                let name = unit.id.rsplit_once('_').map_or("?", |(_, name)| name);
+                let mut c =
+                    json!({ "name": name, "replica": unit.replica, "state": "running", "ready": true, "restarts": 0 });
+                let pods = shared.pods.lock().expect("nothing panics holding the pods");
+                if let Some(address) = pods.address(pod_of_unit(&unit.id)) {
+                    c["address"] = json!(address);
+                }
+                if unit.second {
+                    c["gen"] = json!(1);
+                }
+                if let Some(unread) = unread_here {
+                    c["message"] = json!(unread.why);
+                }
+                units.push(c);
+            }
+            // A replica of this node that does not run says why, too.
+            if let Some(unread) = unread_here {
+                for replica in &unread.here {
+                    if !units.iter().any(|unit| unit["replica"] == *replica) {
+                        units.push(json!({
+                            "name": unread.first, "replica": replica, "state": "waiting", "ready": false,
+                            "restarts": 0, "message": unread.why,
+                        }));
+                    }
+                }
+            }
             let mut status = match self.jobs.get(&key) {
                 Some(job) => {
                     let mut status = json!({
@@ -4347,6 +4553,230 @@ mod tests {
         assert_eq!(Progress::found(&job(Some("9-200"), ended(None))).outcome, None);
         let plain = Progress::found(&job(None, ended(None)));
         assert!(plain.outcome == Some("succeeded") && plain.is_of(&job(None, Value::Null)));
+    }
+
+    /// A controller with no unit, of `shared`, whose runtime is under `dir`.
+    fn controller_of(shared: &Shared, dir: &Path) -> Controller {
+        Controller {
+            adopted: BTreeMap::new(),
+            stuck: BTreeMap::new(),
+            left: BTreeMap::new(),
+            runtime: std::sync::Arc::new(Runtime::new(dir).unwrap()),
+            logs: shared.logs.clone(),
+            log_cap: 1 << 20,
+            slots: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            owners: None,
+            report: None,
+            wiping: None,
+            reserve: Some(0),
+            count: None,
+            counted: None,
+            leftovers: None,
+            gone: None,
+            gone_retry: None,
+            low: false,
+            replacing: BTreeMap::new(),
+            missed: BTreeSet::new(),
+            stop: std::sync::Arc::new(AtomicBool::new(false)),
+            image_grace: Duration::ZERO,
+            pruning: None,
+            pruned: None,
+            clocks: None,
+            floor: SystemTime::now(),
+            look_failed: None,
+            projects: None,
+            scanned: None,
+            alone: std::sync::Arc::new(AtomicBool::new(false)),
+            gens: BTreeMap::new(),
+            surging: BTreeMap::new(),
+            stopped_first: BTreeMap::new(),
+        }
+    }
+
+    /// Put `field` in the live template of `key`, as a node of a newer kithd wrote it: this one takes
+    /// the store whole (a snapshot, a worker's view) and cannot read that template.
+    fn newer_field(store: &mut kith_api::store::Store, key: &str, field: &str) {
+        let mut raw = serde_json::to_value(&*store).unwrap();
+        let live = raw["resources"][key].as_array_mut().unwrap().last_mut().unwrap();
+        live["resource"]["spec"]["template"][field] = json!({ "seconds": 5 });
+        *store = serde_json::from_value(raw).unwrap();
+        assert!(template_of(store.get(key).unwrap()).is_err());
+    }
+
+    /// A Workload (and a Job, a NodeWorkload) that gains a field this kithd does not know goes on running
+    /// here as it was started, its units say why nothing more is done with it, and a replica that is no
+    /// longer this node's is stopped as ever. Another node's word on it is left alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_template_that_cannot_be_read_stops_nothing_and_says_why() {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        use kith_store::openraft::BasicNode;
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("controller-unread", node(&ca, "a"), &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .initialize(BTreeMap::from([(id, BasicNode::new(""))]))
+            .await
+            .unwrap();
+        let leads = shared.raft.wait(Some(Duration::from_secs(20)));
+        leads.current_leader(id, "leads").await.unwrap();
+        let (web, job, each) = ("Workload/default/web", "Job/default/once", "NodeWorkload/default/each");
+        let nodes = |key: &str, nodes: Value| {
+            let mut state = shared.store.lock().unwrap();
+            let mut status = state.store.get(key).unwrap().status.clone().unwrap_or(json!({}));
+            status["nodes"] = nodes;
+            state.store.set_status(key, Some(status)).unwrap();
+        };
+        {
+            let mut state = shared.store.lock().unwrap();
+            for (kind, name, spec) in [
+                ("Workload", "web", "replicas: 3, "),
+                ("Job", "once", ""),
+                ("NodeWorkload", "each", ""),
+            ] {
+                let source = format!(
+                    "apiVersion: kith.dev/v1\nkind: {kind}\nmetadata: {{ name: {name} }}\n\
+                     spec: {{ {spec}template: {{ containers: [{{ name: app, image: example.org/app }}] }} }}"
+                );
+                let resource = Resource::from_source(&source).unwrap().remove(0).unwrap();
+                state.store.apply(resource).unwrap();
+            }
+            for key in [web, job, each] {
+                newer_field(&mut state.store, key, "graceful");
+            }
+        }
+        nodes(web, json!({ "0": "a", "1": "b", "2": "a" }));
+        nodes(job, json!({ "0": "a" }));
+        nodes(each, json!({ "4": "a" }));
+        let dir = crate::scratch::Scratch::new("kithd-controller-unread");
+        let mut controller = controller_of(&shared, &dir);
+        let run = |owner: &str, replica: u32| {
+            let mut slot = slot_of(owner, &[], "app");
+            (slot.replica, slot.state) = (replica, "running");
+            (format!("{}_app", pod_of(owner, replica)), slot)
+        };
+        // (Replica 1 is the other node's: it moved there.)
+        controller
+            .slots
+            .extend([run(web, 0), run(web, 1), run(job, 0), run(each, 4)]);
+        let (_stop, stopping) = watch::channel(false);
+        controller.reconcile(&shared, &stopping).await;
+        let left: Vec<(&str, u32)> = controller
+            .slots
+            .values()
+            .map(|s| (s.owner.as_str(), s.replica))
+            .collect();
+        assert_eq!(left, [(job, 0), (each, 4), (web, 0)], "what is this node's runs on");
+        controller.report.take().expect("a report").await.unwrap();
+        let status = |key: &str| {
+            shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get(key)
+                .unwrap()
+                .status
+                .clone()
+                .unwrap()
+        };
+        let said = status(web);
+        let units = said["containers"].as_array().unwrap();
+        let states: Vec<(&Value, &Value)> = units.iter().map(|u| (&u["replica"], &u["state"])).collect();
+        assert_eq!(states, [(&json!(0), &json!("running")), (&json!(2), &json!("waiting"))]);
+        for unit in units {
+            assert!(unit["message"].as_str().unwrap().contains("graceful"), "{unit}");
+        }
+        // (No note: the nodes that can read it would take it out again, and this one write it.)
+        assert_eq!((&said["notes"], &said["replicas"]), (&Value::Null, &json!(3)));
+        let said = status(job);
+        assert_eq!(said["state"], "running");
+        assert!(said["notes"][0].as_str().unwrap().contains("graceful"), "{said}");
+        assert_eq!(status(each)["containers"][0]["state"], "running");
+        // The next pass says nothing new: no status is written over and over.
+        controller.reconcile(&shared, &stopping).await;
+        assert!(controller.report.is_none());
+        // What leaves the node, or is scaled away, is stopped.
+        nodes(web, json!({ "0": "b", "1": "b", "2": "b" }));
+        nodes(each, json!({}));
+        controller.reconcile(&shared, &stopping).await;
+        let left: Vec<&str> = controller.slots.values().map(|s| s.owner.as_str()).collect();
+        assert_eq!(left, [job]);
+    }
+
+    /// A Job that is over is not started over by a kithd taken back to a version that cannot read it,
+    /// nor its word that it ended lost.
+    #[test]
+    fn a_job_that_cannot_be_read_keeps_what_it_came_to() {
+        let mut job: Resource = serde_json::from_value(json!({
+            "apiVersion": kith_api::API_VERSION, "kind": "Job", "metadata": { "name": "x", "namespace": "shop", "revision": 1 },
+            "spec": { "completions": 2, "template": { "graceful": 1, "exec": [{ "name": "a", "command": ["true"] }] } },
+            "status": { "state": "succeeded", "succeeded": 2, "failed": 0, "observedRevision": 1, "nodes": { "0": "a" } },
+        }))
+        .unwrap();
+        assert!(template_of(&job).is_err());
+        assert_eq!(Progress::found(&job).outcome, Some("succeeded"));
+        let unread = |job: &Resource, me| Unread::of(job, me, "why", &BTreeMap::new()).here;
+        assert_eq!(unread(&job, Some("a")), [0, 1], "all of its runs are one node's");
+        assert!(unread(&job, Some("b")).is_empty());
+        job.kind = "Workload".into();
+        job.status = Some(json!({ "asleep": true, "nodes": { "0": "a" } }));
+        assert!(unread(&job, Some("a")).is_empty(), "asleep, it runs none");
+    }
+
+    /// Units an earlier kithd left running, whose template this one cannot read: known by their ids, and
+    /// of two generations the one that ran first answers. One that holds a device that is another's now
+    /// is not kept.
+    #[test]
+    fn units_of_an_unread_template_are_known_by_their_ids() {
+        let web: Resource = serde_json::from_value(json!({
+            "apiVersion": kith_api::API_VERSION, "kind": "Workload", "metadata": { "name": "a", "namespace": "x" },
+            "spec": { "replicas": 12, "template": { "pod": true, "graceful": 1 } },
+            "status": { "nodes": { "1": "me", "11": "me", "2": "other" } },
+        }))
+        .unwrap();
+        let pad = PathBuf::from("/dev/input/event3");
+        let theirs = crate::claims::Granted {
+            devices: vec![pad.clone()],
+            ..Default::default()
+        };
+        let granted = BTreeMap::from([("Workload/x/b".to_string(), theirs)]);
+        let found = Unread::of(&web, Some("me"), "why", &granted);
+        assert_eq!((found.here.as_slice(), found.pod), (&[1, 11][..], true));
+        let mut slot = slot_of("Workload/x/a", &["/dev/dri/renderD128"], "app");
+        slot.replica = 11;
+        assert!(found.keeps(&slot));
+        slot.devices.push(pad);
+        assert!(!found.keeps(&slot), "the other workload has that device now");
+        let unread = BTreeMap::from([(web.key(), found)]);
+        let ids = [
+            "w_x_a_1_app",
+            "w_x_a_1b_app",
+            "w_x_a_11_app",
+            "w_x_a_2_app",
+            "w_x_ab_1_app",
+        ]
+        .map(String::from);
+        let kept = kept_of(&ids, &unread);
+        let found: Vec<_> = kept.iter().map(|k| (k.id.as_str(), k.replica, k.second)).collect();
+        assert_eq!(
+            found,
+            [
+                ("w_x_a_1_app", 1, false),
+                ("w_x_a_1b_app", 1, true),
+                ("w_x_a_11_app", 11, false)
+            ]
+        );
+        let answers = |old: &str| {
+            let answers = answers_of(&kept, |id| Some(if id == old { 10 } else { 20 }));
+            (
+                answers[&("Workload/x/a".to_string(), 1)],
+                answers[&("Workload/x/a".to_string(), 11)],
+            )
+        };
+        assert_eq!(answers("w_x_a_1_app"), (false, false));
+        assert_eq!(answers("w_x_a_1b_app"), (true, false));
     }
 
     #[tokio::test]
