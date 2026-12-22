@@ -35,6 +35,29 @@ use tokio::sync::watch;
 
 type Fallible<T> = Result<T, String>;
 
+/// Why a version could not be pulled: it does not check out (it is passed over for an older one),
+/// or the registry could not be asked (that stops the install: an outage must not install an older
+/// version without a word).
+#[derive(Debug)]
+pub enum Pull {
+    Unfit(String),
+    Failed(String),
+}
+
+impl From<String> for Pull {
+    fn from(why: String) -> Pull {
+        Pull::Failed(why)
+    }
+}
+
+impl From<Pull> for String {
+    fn from(pull: Pull) -> String {
+        match pull {
+            Pull::Unfit(why) | Pull::Failed(why) => why,
+        }
+    }
+}
+
 /// The most a package's blob is taken to be: its files' 4 MB, as JSON.
 const BLOB_LIMIT: i64 = 8 << 20;
 /// How long a registry gets for one thing asked of it.
@@ -447,7 +470,7 @@ pub async fn push(
 ///
 /// `outward`: see the module's note.
 pub async fn pull(url: &str, name: &str, version: &str, outward: bool) -> Fallible<(Vec<u8>, Option<String>)> {
-    pull_as(url, name, version, outward, None).await
+    pull_as(url, name, version, outward, None).await.map_err(String::from)
 }
 
 /// [`pull`], asking as `login` where the registry wants one (Anonymous when none).
@@ -457,19 +480,20 @@ pub async fn pull_as(
     version: &str,
     outward: bool,
     login: Option<&Login>,
-) -> Fallible<(Vec<u8>, Option<String>)> {
+) -> Result<(Vec<u8>, Option<String>), Pull> {
     let (client, reference, mut web) = place(url, name, version, outward)?;
     web.login = login.cloned();
     let tag = at(&web, &reference, &format!("manifests/{version}"));
     let (manifest, _) = capped(&client, &web, &reference, &tag, MANIFEST_TYPE, MANIFEST_LIMIT).await?;
-    let manifest: OciImageManifest = serde_json::from_slice(&manifest).map_err(|e| format!("{reference}: {e}"))?;
+    let manifest: OciImageManifest =
+        serde_json::from_slice(&manifest).map_err(|e| Pull::Unfit(format!("{reference}: {e}")))?;
     let [layer] = manifest.layers.as_slice() else {
-        return Err(format!("{reference}: not a kith package (not one layer)"));
+        return Err(Pull::Unfit(format!("{reference}: not a kith package (not one layer)")));
     };
     if layer.media_type != LAYER || !(0..=BLOB_LIMIT).contains(&layer.size) {
-        return Err(format!(
+        return Err(Pull::Unfit(format!(
             "{reference}: not a kith package, or one over {BLOB_LIMIT} bytes"
-        ));
+        )));
     }
     // (Room for what the manifest says and no more: a registry that sends more fails.)
     let size = usize::try_from(layer.size).unwrap_or_default();
@@ -497,7 +521,7 @@ pub async fn pull_as(
             .await
             .map_err(what)?;
         if !reply.status().is_success() {
-            return Err(what(reply.status().to_string()));
+            return Err(Pull::Failed(what(reply.status().to_string())));
         }
         blob = read(reply, size).await.map_err(what)?;
     } else {
@@ -507,7 +531,9 @@ pub async fn pull_as(
     let digest = ring::digest::digest(&ring::digest::SHA256, &blob);
     let digest: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
     if layer.digest != format!("sha256:{digest}") {
-        return Err(format!("{reference}: the blob is not the one its manifest names"));
+        return Err(Pull::Unfit(format!(
+            "{reference}: the blob is not the one its manifest names"
+        )));
     }
     let signature = manifest
         .annotations
@@ -713,7 +739,16 @@ async fn fetch(shared: &Shared, wanted: &Wanted) -> Fallible<(Option<Resource>, 
             Some(_) => return Err(format!("{key} is there already, and not from this repository")),
             None => {}
         }
-        let pulled = pull_as(&wanted.url, &wanted.name, version, false, login.as_ref()).await?;
+        // A version that does not check out is passed over for an older one; a registry that cannot
+        // be asked is not, so the install fails rather than taking an older version unseen.
+        let pulled = match pull_as(&wanted.url, &wanted.name, version, false, login.as_ref()).await {
+            Ok(pulled) => pulled,
+            Err(Pull::Unfit(why)) => {
+                wrong.push(why);
+                continue;
+            }
+            Err(Pull::Failed(why)) => return Err(why),
+        };
         let (blob, signature) = pulled;
         match checked(
             &blob,
@@ -985,6 +1020,30 @@ mod tests {
 
     fn url(port: u16) -> String {
         format!("oci://127.0.0.1:{port}/kith")
+    }
+
+    /// A version that is a plain image (two layers, not a package) is unfit, and is passed over; a
+    /// registry that cannot be reached is not, and stops the install.
+    #[tokio::test]
+    async fn registry_a_version_that_is_not_a_package_is_unfit_and_an_outage_is_not() {
+        let plain = json!({
+            "schemaVersion": 2,
+            "config": { "mediaType": CONFIG, "digest": digest(b"{}"), "size": 2 },
+            "layers": [
+                { "mediaType": LAYER, "digest": digest(BLOB), "size": BLOB.len() },
+                { "mediaType": LAYER, "digest": digest(BLOB), "size": BLOB.len() },
+            ],
+        })
+        .to_string()
+        .into_bytes();
+        let tags = br#"{"name":"kith/pkg","tags":["1.0.0","1.1.0"]}"#.to_vec();
+        let (port, _) = fake(registry(plain, tags)).await;
+        let unfit = pull_as(&url(port), "pkg", "1.1.0", false, None).await.unwrap_err();
+        assert!(matches!(unfit, Pull::Unfit(_)), "{unfit:?}");
+        let outage = pull_as("oci://127.0.0.1:1/kith", "pkg", "1.0.0", false, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(outage, Pull::Failed(_)), "{outage:?}");
     }
 
     #[tokio::test]
