@@ -2132,20 +2132,21 @@ fn walk(dir: &Path, part: &str, xdev: bool) -> Result<OwnedFd> {
     Ok(at)
 }
 
-/// Makes the step `name` under `at` as a directory of `parent`'s mode, which an open found missing a
-/// moment ago. A name that is there already (made in the gap, by a container writing the volume)
-/// is opened as it is, with the owner and mode its maker gave it.
+/// Makes the directory `name` under `at` for a step whose open found none, in the directory `parent` (its
+/// stat). A name made there meanwhile (a link say, or a directory a container made) is EEXIST: it is opened
+/// as it is, and its owner and mode are left alone, since this step did not make it. The open after refuses
+/// a link.
 fn make_step(at: &OwnedFd, name: &std::ffi::CStr, parent: &libc::stat, xdev: bool) -> Result<OwnedFd> {
-    // SAFETY: mkdirat reads `name`, which lives through the call. (A name made there meanwhile, a
-    // link say, is EEXIST, and the open after refuses a link.)
+    // SAFETY: mkdirat reads `name`, which lives through the call.
     let made = unsafe { libc::mkdirat(at.as_raw_fd(), name.as_ptr(), parent.st_mode & 0o7777) };
-    if made == 0 {
-        return adopt_made(at, name, parent, xdev);
+    if made < 0 {
+        let e = Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EEXIST) {
+            return Err(e);
+        }
+        return one_step(at, name, xdev, true);
     }
-    match Error::last_os_error().raw_os_error() {
-        Some(libc::EEXIST) => one_step(at, name, xdev, true),
-        _ => Err(Error::last_os_error()),
-    }
+    adopt_made(at, name, parent, xdev)
 }
 
 /// The step `name` under `at`, open as a path. Nothing is entered across a mount unless `xdev` is
@@ -3310,6 +3311,30 @@ mod tests {
         assert_eq!((mode("a"), mode("a/b")), (0o1777, 0o1777));
         drop(made);
         drop(_umask);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A step whose name is found made meanwhile (EEXIST: a directory a container made) opens it as it is.
+    /// The parent's mode is not put on it, as it is on a directory the step made (K-29 review).
+    #[test]
+    fn a_step_that_finds_its_name_made_keeps_that_directorys_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("kith-eexist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("made")).unwrap();
+        std::fs::set_permissions(dir.join("made"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let at: OwnedFd = std::fs::File::open(&dir).unwrap().into();
+        // SAFETY: fstat writes `parent`, which is its own; `at` is an open descriptor.
+        let mut parent: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(at.as_raw_fd(), &mut parent) }, 0);
+        let name = std::ffi::CString::new("made").unwrap();
+        let opened = make_step(&at, &name, &parent, false).unwrap();
+        let mode = std::fs::metadata(dir.join("made")).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "a step that found its name made changed its mode");
+        drop(opened);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }

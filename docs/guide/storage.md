@@ -205,6 +205,10 @@ spec:
   primary and workloads that mount the volume are placed there. A node that comes back is not
   given the volume back automatically. Its old directory is kept beside the replica under the
   hidden name `.PATH.was-TIME`. This may be the only copy of writes made after the last sync.
+- A replica that the cluster takes off `status.replicas` while its node is away loses its sync
+  record then, so when the node comes back and syncs again its copy is saved as `.PATH.was-TIME`
+  once more: each such outage leaves one more saved copy. Check them as above, or remove them with
+  `spec.keepPrevious`.
 - To move the volume back, check `status.replicas` with `kith get volume data -o json`.
   Stop writes first. As an administrator on a control node, run
   `kith volume move data --to alpha` if `alpha` holds a replica. The cluster checks that the

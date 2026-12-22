@@ -2732,11 +2732,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 &format!("/v1/identities/{name}/certificate"),
                 body.as_bytes(),
             )?;
-            let key = made["key"].as_str().filter(|key| !key.is_empty()).unwrap_or(&private);
+            let key = cert_key(node_key, &made, &private)?;
+            if !node_key && made["key"].as_str().is_some_and(|key| !key.is_empty()) {
+                eprintln!("kith: kithd made this key itself (an older kithd): its private half was on the node");
+            }
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
             let files = [
-                (format!("{name}.key"), key),
+                (format!("{name}.key"), key.as_str()),
                 (format!("{name}.crt"), made["cert"].as_str().unwrap_or_default()),
                 ("ca.crt".to_string(), made["ca"].as_str().unwrap_or_default()),
             ];
@@ -3566,6 +3569,48 @@ fn encrypt_text(name: &str, cancel: bool, said: &serde_json::Value) -> Result<St
     Ok(format!(
         "{name}'s recovery key, shown this once and kept nowhere: write it down. {name} restarts now and encrypts its state as it starts, which takes a while: it is down until that is done. Typed at {name}'s console when it starts and no node hands its key out, the key opens its state. `kith node encrypt {name} --cancel` takes the encryption away only until it starts. On flash, old plain blocks may survive: see the cluster guide.\n\n    {key}\n"
     ))
+}
+
+/// The private key `identity cert` writes, from kithd's reply to the request. With `--node-key` the node made
+/// the key, so its reply must carry it: without one, nothing is written (a reply without it would leave
+/// NAME.key empty and say success). Without the flag the key made here is written, unless the reply
+/// carries one (an older kithd makes its own; its reply's is then the one written, and said).
+fn cert_key(node_key: bool, made: &serde_json::Value, private: &str) -> Result<String, String> {
+    match made["key"].as_str().filter(|key| !key.is_empty()) {
+        Some(key) => Ok(key.to_string()),
+        None if node_key => Err(
+            "error: kithd's reply has no key, and --node-key asks for the node to make one: nothing was written".into(),
+        ),
+        None => Ok(private.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod cert_key_tests {
+    use super::cert_key;
+    use serde_json::json;
+
+    /// `--node-key` writes the node's key, and refuses a reply with none before any file is written.
+    #[test]
+    fn node_key_needs_a_key_in_the_reply() {
+        let made = json!({ "key": "NODE-KEY", "cert": "c" });
+        assert_eq!(cert_key(true, &made, "").unwrap(), "NODE-KEY");
+        let empty = json!({ "key": "", "cert": "c" });
+        let refused = cert_key(true, &empty, "").unwrap_err();
+        assert!(refused.contains("nothing was written"), "{refused}");
+        assert!(cert_key(true, &json!({ "cert": "c" }), "").is_err());
+    }
+
+    /// Without the flag the key made here is written, unless an older kithd's reply carries its own.
+    #[test]
+    fn the_key_made_here_is_written_unless_the_reply_has_one() {
+        assert_eq!(cert_key(false, &json!({ "cert": "c" }), "LOCAL").unwrap(), "LOCAL");
+        assert_eq!(
+            cert_key(false, &json!({ "key": "", "cert": "c" }), "LOCAL").unwrap(),
+            "LOCAL"
+        );
+        assert_eq!(cert_key(false, &json!({ "key": "OLD" }), "LOCAL").unwrap(), "OLD");
+    }
 }
 
 #[cfg(test)]

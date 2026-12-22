@@ -863,8 +863,15 @@ pub async fn write(shared: &Shared, command: &Command) -> Result<(Done, u64), Er
                     continue;
                 }
                 Ok(reply) => {
+                    let status = reply.status();
                     let refusal: serde_json::Value = reply.json().await.unwrap_or_default();
-                    return Err(unavailable(refusal["error"].as_str().unwrap_or("it refused")));
+                    let words = refusal["error"].as_str().unwrap_or("it refused");
+                    // A refusal of this change (as `answered` in raft.rs says it): the caller may say so
+                    // and go on with its other changes. Any other status is the control node's trouble.
+                    if matches!(status.as_u16(), 401 | 403) {
+                        return Err(Error::Invalid(format!("the control node refused ({status}): {words}")));
+                    }
+                    return Err(unavailable(words));
                 }
                 // Never reached it: nothing happened, and asking again is safe.
                 Err(e) if e.is_connect() => {}
@@ -1458,6 +1465,67 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
         // From here on a change is asked of the control node, and Raft's routes are not served.
         let write = shared.write(Command::Patch { statuses: Vec::new() }).await;
         assert!(write.unwrap_err().to_string().contains("this node is a worker"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A change the control node refuses (403) is a refusal, which the caller may go on from: the next change
+    /// is sent and taken. Only a status that says nothing of the change is the control node's trouble (Io).
+    /// (K-43 review: the devices loop stopped its pass on any error that was not a refusal.)
+    #[tokio::test]
+    async fn a_worker_change_refused_by_the_control_node_is_a_refusal_and_the_next_is_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("kith-refused-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ca = pki::Ca::create().unwrap();
+        let node = |name: &str| {
+            let (cert, key) = ca.issue(name).unwrap();
+            pki::Identity {
+                name: name.into(),
+                ca: ca.cert.clone(),
+                cert,
+                key,
+            }
+        };
+        let (a, w) = (node("a"), node("w"));
+        let cluster = crate::cluster::Cluster::new(w, None).unwrap();
+        let shared = crate::replica(Some(cluster), &dir, Duration::from_secs(300))
+            .await
+            .unwrap();
+        // This node's view has reached the index the control node answers with.
+        shared.view.send_replace(Some(7));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = axum::Router::new().route(
+            "/v1/raft/write",
+            axum::routing::post(move || {
+                let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        let refusal = serde_json::json!({ "error": "a worker may not write that" });
+                        return (StatusCode::FORBIDDEN, axum::Json(refusal)).into_response();
+                    }
+                    let taken: Option<(Reply, u64)> = Some((Ok(Done::Nothing), 1));
+                    axum::Json(taken).into_response()
+                }
+            }),
+        );
+        let port = serve_as(&a, app).await;
+        let upstream = Upstream {
+            name: "a".into(),
+            address: format!("127.0.0.1:{port}"),
+            certificate: Some(pki::print_of(&a.cert).unwrap()),
+        };
+        let client = shared.cluster.as_ref().unwrap().to(&upstream).unwrap();
+        *shared.upstream.lock().unwrap() = Some((upstream.address.clone(), client));
+        let command = Command::Patch { statuses: Vec::new() };
+        let refused = write(&shared, &command).await;
+        assert!(
+            matches!(refused, Err(Error::Invalid(_))),
+            "a 403 is a refusal of the change"
+        );
+        let sent = write(&shared, &command).await;
+        assert!(sent.is_ok(), "the next change is sent and taken");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

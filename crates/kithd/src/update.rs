@@ -1551,6 +1551,7 @@ fn stage(from: &Path, digest: &str, dir: &Path) -> Result<PathBuf, String> {
                 "the new kithd's sha256 is {got}, and the release's signed header names {digest}"
             ));
         }
+        // (The directory is synced too: the rename is on disk once it is, as the kithd it names is run.)
         out.sync_all()
             .and_then(|()| std::fs::rename(&new, &file))
             .and_then(|()| kith_api::sync_parent(&file))

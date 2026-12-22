@@ -121,6 +121,8 @@ impl Incoming {
             })
             .and_then(|()| kith_api::sync_parent(&to));
         kept.map_err(|e| format!("{}: {e}", to.display()))?;
+        // (The directory too: a kept blob that a power cut takes back is one its caller was told it had.)
+        kith_api::sync_parent(&to).map_err(|e| format!("{}: {e}", to.display()))?;
         Ok((name, self.size))
     }
 }

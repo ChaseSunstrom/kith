@@ -2611,17 +2611,30 @@ fn cgroup_skips_fail(require: Option<&OsStr>) -> bool {
 /// `/proc/self/cgroup`) is the namespace root (`0::/`), `root`'s `cgroup.subtree_control` is one it
 /// may write, and `root` holds processes. Returns whether it moved them.
 pub fn leave_delegated_root(root: &Path, own: &str) -> io::Result<bool> {
-    leave_with(root, own, |procs, pid| fs::write(procs, pid))
+    leave_with(
+        root,
+        own,
+        |procs, pid| fs::write(procs, pid),
+        |control, controller| fs::write(control, format!("+{controller}")),
+    )
 }
 
 /// The child of a namespace's root that a kithd leaves it for (`/kithd` from the root's point of view).
 const LEFT_ROOT: &str = "kithd";
 
 /// [`leave_delegated_root`] with the write that moves one pid as `move_pid` (the child's `cgroup.procs`
-/// and the pid), for the tests. The real root cgroup of a machine has no `cgroup.events` (a namespace's
-/// root does), and is never left: nothing is made or moved there. A pid that exits as it is moved
-/// (ESRCH) is passed over; a pid that shows up in the root again is moved too, up to 8 rounds.
-fn leave_with(root: &Path, own: &str, mut move_pid: impl FnMut(&Path, &str) -> io::Result<()>) -> io::Result<bool> {
+/// and the pid) and the write that enables one controller as `enable` (the root's `cgroup.subtree_control`
+/// and the controller), for the tests. The real root cgroup of a machine has no `cgroup.events` (a
+/// namespace's root does), and is never left: nothing is made or moved there. A pid that exits as it is
+/// moved (ESRCH) is passed over. Each round moves the pids the root holds, up to 8 rounds; a pid already
+/// tried is not tried again, so one that comes back to the root is an error, not a loop. Every controller
+/// is tried: one the kernel refuses does not keep the others off.
+fn leave_with(
+    root: &Path,
+    own: &str,
+    mut move_pid: impl FnMut(&Path, &str) -> io::Result<()>,
+    mut enable: impl FnMut(&Path, &str) -> io::Result<()>,
+) -> io::Result<bool> {
     if !own.lines().any(|line| line == "0::/") || !root.join("cgroup.events").exists() {
         return Ok(false);
     }
@@ -2647,10 +2660,19 @@ fn leave_with(root: &Path, own: &str, mut move_pid: impl FnMut(&Path, &str) -> i
             .collect();
         if fresh.is_empty() {
             let controllers = fs::read_to_string(root.join("cgroup.controllers"))?;
+            let mut refused = Vec::new();
             for controller in controllers.split_whitespace() {
-                fs::write(&control, format!("+{controller}"))?;
+                if let Err(e) = enable(&control, controller) {
+                    refused.push(format!("+{controller}: {e}"));
+                }
             }
-            return Ok(true);
+            if refused.is_empty() {
+                return Ok(true);
+            }
+            return Err(io::Error::other(format!(
+                "the root refused to enable {}",
+                refused.join(", ")
+            )));
         }
         for pid in fresh {
             match move_pid(&child.join("cgroup.procs"), &pid) {
@@ -2698,7 +2720,8 @@ pub fn kill_cgroup(dir: &Path) -> io::Result<()> {
 }
 
 /// A child cgroup that an entry joins (see [`entry_cgroup`]). Removed when the entry that holds it
-/// ends; while a process is still in it the removal is refused, and the container's delete prunes it.
+/// ends; while a process is still in it the removal is refused, and the next entry in that cgroup
+/// removes it then (or the container's delete prunes it).
 struct EntryCgroup(PathBuf);
 
 impl EntryCgroup {
@@ -2707,8 +2730,14 @@ impl EntryCgroup {
     }
 }
 
+/// The entry cgroups that are held now, by path: [`entry_cgroup`] never removes one of them.
+static HELD_ENTRIES: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 impl Drop for EntryCgroup {
     fn drop(&mut self) {
+        let mut held = HELD_ENTRIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.remove(&self.0);
         let _ = fs::remove_dir(&self.0);
     }
 }
@@ -2716,6 +2745,9 @@ impl Drop for EntryCgroup {
 /// Every entry on cgroup v2 gets a child. With controllers enabled it is
 /// required even to start the tenant. Without a delegated cgroup the process
 /// group is the only available boundary.
+/// Sweep abandoned entry groups before hitting the descendant cap. The
+/// kernel refuses to remove populated groups. Hold the lock through creation
+/// so another entry cannot remove an empty group before the caller joins it.
 fn entry_cgroup(dir: &Path) -> io::Result<Option<EntryCgroup>> {
     let control = match fs::read_to_string(dir.join("cgroup.subtree_control")) {
         Ok(control) => control,
@@ -2725,8 +2757,22 @@ fn entry_cgroup(dir: &Path) -> io::Result<Option<EntryCgroup>> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("entry-{}-{n}", std::process::id()));
+    let mut held = HELD_ENTRIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for old in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = old.path();
+        if old
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("entry-"))
+            && !held.contains(&old)
+        {
+            let _ = fs::remove_dir(&old);
+        }
+    }
     match fs::create_dir(&path) {
-        Ok(()) => Ok(Some(EntryCgroup(path))),
+        Ok(()) => {
+            held.insert(path.clone());
+            Ok(Some(EntryCgroup(path)))
+        }
         Err(e)
             if control.trim().is_empty()
                 && !nix::unistd::geteuid().is_root()
@@ -4514,13 +4560,18 @@ mod tests {
         fs::write(root.join("cgroup.controllers"), "cpu memory").unwrap();
         fs::write(root.join("cgroup.subtree_control"), "").unwrap();
         let mut moved = Vec::new();
-        let done = leave_with(&root, "0::/\n", |child, pid| {
-            if pid == "100" {
-                return Err(io::Error::from_raw_os_error(nix::libc::ESRCH));
-            }
-            moved.push(pid.to_string());
-            fs::write(child, pid)
-        })
+        let done = leave_with(
+            &root,
+            "0::/\n",
+            |child, pid| {
+                if pid == "100" {
+                    return Err(io::Error::from_raw_os_error(nix::libc::ESRCH));
+                }
+                moved.push(pid.to_string());
+                fs::write(child, pid)
+            },
+            |control, controller| fs::write(control, format!("+{controller}")),
+        )
         .unwrap();
         assert!(done);
         assert_eq!(moved, ["200"]);
@@ -4528,6 +4579,40 @@ mod tests {
             fs::read_to_string(root.join("cgroup.subtree_control")).unwrap(),
             "+memory"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A controller the root refuses to enable does not keep the ones after it off: each is tried, and
+    /// the refusal is what is returned (K-23 review, the `?` on the first write stopped the rest).
+    #[test]
+    fn leave_tries_every_controller_when_the_root_refuses_one() {
+        let root = std::env::temp_dir().join(format!("kith-ctl-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("cgroup.procs"), "100\n").unwrap();
+        fs::write(root.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(root.join("cgroup.controllers"), "cpu memory pids").unwrap();
+        fs::write(root.join("cgroup.subtree_control"), "").unwrap();
+        let procs = root.join("cgroup.procs");
+        let mut tried = Vec::new();
+        let result = leave_with(
+            &root,
+            "0::/\n",
+            |_, _| {
+                fs::write(&procs, "").unwrap(); // (the kernel takes a moved pid out of the root)
+                Ok(())
+            },
+            |_, controller| {
+                tried.push(controller.to_string());
+                if controller == "cpu" {
+                    return Err(io::Error::from_raw_os_error(nix::libc::EBUSY));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(tried, ["cpu", "memory", "pids"]);
+        let text = result.unwrap_err().to_string();
+        assert!(text.contains("+cpu"), "{text}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4545,7 +4630,15 @@ mod tests {
         let child = entry_cgroup(&dir)
             .unwrap()
             .expect("an exec session needs its own cgroup even with no controllers");
-        assert!(child.path().is_dir());
+        let stale = dir.join("entry-0-0");
+        fs::create_dir(&stale).unwrap();
+        let next = entry_cgroup(&dir).unwrap().unwrap();
+        assert!(child.path().is_dir(), "an active entry must survive a sweep");
+        assert!(
+            !stale.exists(),
+            "empty leftovers count against the cap even without controllers"
+        );
+        drop(next);
         drop(child);
         fs::write(dir.join("cgroup.subtree_control"), "+memory\n").unwrap();
         let entry = entry_cgroup(&dir).unwrap().expect("a child is made");
@@ -4553,6 +4646,41 @@ mod tests {
         assert!(child.is_dir() && child.starts_with(&dir));
         drop(entry);
         assert!(!child.exists(), "the child goes when the entry ends");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An entry that ended while a process was still in its child left that child behind. The next entry
+    /// removes such a leftover once it is empty; one the kernel refuses (a file stands in for a populated
+    /// cgroup's refused rmdir) stays until it is. A held entry is never removed by another entry's sweep.
+    /// Left alone, leftovers count against the container's 64-descendant cap for good (K-23 review).
+    #[test]
+    fn entry_sweeps_the_leftovers_of_ended_entries_it_can() {
+        let dir = std::env::temp_dir().join(format!("kith-entry-left-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cgroup.subtree_control"), "+memory\n").unwrap();
+        fs::create_dir(dir.join("entry-1-0")).unwrap();
+        fs::create_dir(dir.join("entry-1-1")).unwrap();
+        fs::write(dir.join("entry-1-1").join("cgroup.procs"), "").unwrap();
+        fs::create_dir(dir.join("other")).unwrap();
+        let first = entry_cgroup(&dir).unwrap().expect("a child is made");
+        assert!(!dir.join("entry-1-0").exists(), "an empty leftover is removed");
+        assert!(
+            dir.join("entry-1-1").exists(),
+            "a leftover that is still populated stays"
+        );
+        assert!(dir.join("other").exists(), "only entry-* children are swept");
+        let second = entry_cgroup(&dir).unwrap().expect("a child is made");
+        assert!(first.path().exists(), "a held entry is not swept by another entry");
+        fs::remove_file(dir.join("entry-1-1").join("cgroup.procs")).unwrap();
+        let third = entry_cgroup(&dir).unwrap().expect("a child is made");
+        assert!(
+            !dir.join("entry-1-1").exists(),
+            "a leftover that is empty now goes at the next entry"
+        );
+        let (held, gone) = (second.path().to_path_buf(), third.path().to_path_buf());
+        drop((first, second, third));
+        assert!(!held.exists() && !gone.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

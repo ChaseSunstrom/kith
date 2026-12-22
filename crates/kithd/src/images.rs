@@ -110,7 +110,7 @@ fn failure(job: &Job, why: &str, now: u64) -> Value {
     failed_fields(why, job.failures.saturating_add(1), now)
 }
 
-/// The status fields of an Image whose make failed `failures` times in a row (red stub: as before).
+/// The status fields of an Image whose make failed `failures` times in a row.
 pub(crate) fn failed_fields(why: &str, failures: u32, now: u64) -> Value {
     let wait = crate::replicas::retry_after(failures).as_secs();
     json!({"message": format!("{why} (retry in {wait} seconds)"), "tried": now, "failures": failures})

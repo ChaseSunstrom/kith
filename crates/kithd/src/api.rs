@@ -419,23 +419,31 @@ fn allowed(shared: &Shared, caller: &Caller, rights: impl FnOnce(&Store) -> Vec<
         });
         (refused, stored)
     };
-    let Some((verb, kind, namespace, name)) = refused else {
+    let Some(right) = refused else {
         return Ok(());
     };
+    // (The reason is the one held back: a right a stored `Unconfined` holds is not one no Role gives.)
+    let held = held_by_stored(&right, stored);
+    let (verb, kind, namespace, name) = right;
     let verb = word(&verb);
     let place = namespace.map_or(String::new(), |namespace| format!(" in namespace {namespace}"));
     let called = name.map_or(String::new(), |name| format!(" {name}"));
-    let why = match stored && kind == kith_api::kinds::UNCONFINED {
-        true => format!(
-            "{caller} may not {verb} a container without its seccomp filter: a KindDefinition named `Unconfined` \
-             is stored, and no role grants that right until it is renamed or deleted"
-        ),
+    let why = match held {
+        true => unconfined_refusal(caller, &verb),
         false => format!("{caller} may not {verb} {kind}{called}{place}: no Role bound to it allows that"),
     };
     shared
         .audit
         .record(caller, &verb, vec![format!("{kind}{called}{place}")], Err(why.clone()));
     Err(ApiError::Refused(why))
+}
+
+/// The refusal of a right a stored `Unconfined` definition holds back ([`held_by_stored`]), for `verb`.
+fn unconfined_refusal(caller: &Caller, verb: &str) -> String {
+    format!(
+        "{caller} may not {verb} a container without its seccomp filter: a KindDefinition named `Unconfined` \
+         is stored, and no role grants that right until it is renamed or deleted"
+    )
 }
 
 /// For `list` and `watch`: a refusal if `caller` may see nothing of the kind anywhere.
@@ -526,6 +534,8 @@ fn back_takes(store: &Store, key: &str, to: u64) -> Vec<Right> {
 /// and the duress routes (`crypt.rs`), blobs, volume files, restores and the node routes of
 /// `cluster.rs` ask [`permit`] as the request arrives and then `submit` or `write` with no
 /// caller: they are decided once, and a Role taken away meanwhile does not stop them (T-0555).
+/// Every member runs this at apply too (`access_sign::admit`), so it decides from the entry and the
+/// store alone: a rule for a request goes in [`allowed`], before the request is logged.
 /// Before a caller is passed with them, this must learn their commands: seat activity writes a
 /// Status, which it would refuse, and `unlock` of a forgotten NodeKey sends a Delete after
 /// `permit` asked for Apply, which it would ask as Delete.
@@ -3746,6 +3756,63 @@ mod stored_pseudo_right_tests {
             );
         }
         assert!(!held_by_stored(&right("Workload"), true));
+    }
+
+    /// The request's edge holds back the pseudo-right while a KindDefinition named `Unconfined` is stored, and
+    /// the same entry is admitted at apply: `refused` is what every member runs at apply, so it stays as main has
+    /// it, and only the request's own decision (`allowed`, through `unheld`) holds the right back (K-43 review).
+    #[tokio::test]
+    async fn at_apply_an_entry_the_request_edge_holds_back_is_admitted() {
+        let dir = std::env::temp_dir().join(format!("kithd-unconfined-apply-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let setup = "
+apiVersion: kith.dev/v1
+kind: KindDefinition
+metadata: { name: unconfined }
+spec: { group: games.example.com, version: v1, kind: Unconfined, schema: { type: object } }
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: {name: unconfined}
+spec: {rules: [{kinds: [Workload, Unconfined], verbs: [apply]}]}
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: {name: carol-unconfined}
+spec: {role: unconfined, subjects: [carol]}
+---
+apiVersion: kith.dev/v1
+kind: Identity
+metadata: {name: carol}
+spec: {}
+";
+        let loose = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {name: w}\nspec: {template: {containers: [{name: a, image: x, seccomp: {unconfined: true}}]}}\n";
+        let resources: Vec<Resource> = Resource::from_source(loose)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let command = kith_store::Command::Apply {
+            resources: resources.clone(),
+            at: kith_api::store::now(),
+        };
+        let carol = Caller::Identity("carol".into());
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in Resource::from_source(setup).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            // The request's edge: the pseudo-right is held back while the definition is stored.
+            let asks = takes(&state.store, &resources);
+            let grants = Grants::of(&carol, &state.store);
+            let held = unheld(asks, &state.store, |(verb, kind, namespace, name)| {
+                grants.may(verb, kind, namespace.as_deref(), name.as_deref())
+            });
+            assert!(held.is_some(), "the request edge holds the entry back");
+            // At apply, every member decides it so: admitted, as main admits it.
+            assert_eq!(refused(&state.store, &carol, &command), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The first of `rights` not held: a grant `may` does not give, or the pseudo-right while one is

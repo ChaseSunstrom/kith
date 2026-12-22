@@ -52,12 +52,20 @@ const BODY_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
 const ROOM_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
 
 /// The rate, in bytes a second, a signed body must at least keep up to be read whole: its whole
-/// deadline is [`BODY_PATIENCE`] plus its declared size at this rate.
-const MIN_RATE: usize = if cfg!(test) { 16 << 10 } else { 1 << 20 };
+/// deadline is [`BODY_PATIENCE`] plus its declared size at this rate. A slow honest upload over a
+/// WAN link still passes (a 64 MiB body at 256 KiB/s takes 256 s, its deadline 271 s); at 1 MiB/s it
+/// was cut off (K-11 review).
+const MIN_RATE: usize = if cfg!(test) { 16 << 10 } else { 256 << 10 };
 
-/// The deadline a signed body of `most` bytes has for all of it (see [`read`]).
-fn body_deadline(most: usize) -> std::time::Duration {
-    BODY_PATIENCE + std::time::Duration::from_secs((most / MIN_RATE) as u64)
+/// The rate a signed body that does not declare its length is held to: main's, which is also what a
+/// body of an unknown size was given before the floor (K-43 review: it is not given the floor's time).
+const UNDECLARED_RATE: usize = 1 << 20;
+
+/// The deadline a signed body of `most` bytes has for all of it (see [`read`]): a body that declares its
+/// length is held to [`MIN_RATE`], and one that does not to [`UNDECLARED_RATE`].
+fn body_deadline(most: usize, declared: bool) -> std::time::Duration {
+    let rate = if declared { MIN_RATE } else { UNDECLARED_RATE };
+    BODY_PATIENCE + std::time::Duration::from_secs((most / rate) as u64)
 }
 
 /// The rooms a signed body is read into: the room of the kind of request (the admin's socket's,
@@ -868,6 +876,10 @@ async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::B
     use hyper::body::Body as _;
     let (parts, body) = request.into_parts();
     let length = parts.headers.get(axum::http::header::CONTENT_LENGTH);
+    let declared = length
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<usize>().ok())
+        .is_some();
     let (pages, most) = match body.is_end_stream() {
         true => (1, 0),
         false => held(length.and_then(|length| length.to_str().ok())),
@@ -878,7 +890,7 @@ async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::B
     // The whole body has a deadline too, scaled to what it declares by the rate it must at least
     // keep: a peer that trickles holds its room no longer than that, though no gap is long enough
     // to be let go by [`BODY_PATIENCE`].
-    let deadline = tokio::time::Instant::now() + body_deadline(most);
+    let deadline = tokio::time::Instant::now() + body_deadline(most, declared);
     loop {
         let next = tokio::time::timeout(BODY_PATIENCE, tokio::time::timeout_at(deadline, chunks.next())).await;
         let chunk = match next {
@@ -888,7 +900,7 @@ async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::B
                 let why = format!(
                     "a signed request's body was not sent in time (its gaps {} s, its whole {} s), and is let go",
                     BODY_PATIENCE.as_secs(),
-                    body_deadline(most).as_secs()
+                    body_deadline(most, declared).as_secs()
                 );
                 return Err((StatusCode::REQUEST_TIMEOUT, why));
             }
@@ -1299,6 +1311,22 @@ mod tests {
         assert!(local.expect("the admin's socket is not held by node a").is_ok());
         filler.abort();
         second.abort();
+    }
+
+    /// A body that does not declare its length is held to main's rate, not the declared floor's: its whole
+    /// deadline is the one main gave it (K-43 review: the floor's time was longer for it).
+    #[test]
+    fn a_body_without_a_declared_length_has_the_deadline_main_gave_it() {
+        let most = LIMIT;
+        let undeclared = body_deadline(most, false);
+        assert_eq!(
+            undeclared,
+            BODY_PATIENCE + std::time::Duration::from_secs((most / UNDECLARED_RATE) as u64)
+        );
+        assert!(
+            body_deadline(most, true) > undeclared,
+            "a declared body has the floor's time"
+        );
     }
 
     /// The whole body has a deadline scaled to its declared size: one that trickles a byte at a time
