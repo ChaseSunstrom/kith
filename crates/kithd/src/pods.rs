@@ -775,8 +775,8 @@ fn inside<T: Send>(shared: &Shared, id: &str, make: impl FnOnce() -> std::io::Re
 pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut stopping: watch::Receiver<bool>) {
     let mut generation = shared.generation.subscribe();
     let mut mesh_port = shared.mesh_port.subscribe();
-    // (Each port's pod, and its relay.)
-    type Relay = (Asker, tokio::task::JoinHandle<()>);
+    // (Each port's pod, with the live id it is relayed to, and its relay.)
+    type Relay = ((Asker, String), tokio::task::JoinHandle<()>);
     let mut open: BTreeMap<(bool, u16), Relay> = BTreeMap::new();
     let mut said = BTreeSet::new();
     let record = shared.logs.with_file_name("published.json");
@@ -787,22 +787,23 @@ pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut sto
     loop {
         // (Asked before the store is read: it only gets newer.)
         let current = current(&shared);
-        let (asking, mut asked) = published(&shared);
+        let (asking, mut asked, lives) = published(&shared);
         // (The mesh's port may come with the Cluster's switch, after the flags were read.)
         let mesh = (*shared.mesh_port.borrow()).map(|port| (port, "mesh"));
         let own: Vec<_> = own.iter().copied().chain(mesh).collect();
         let mut refused = refuse_own(&mut asked, &own, policy.low_ports());
         refused.extend(keep_for(&mut kept, current.then_some(&asking), &mut asked));
-        let held = open.iter().map(|(port, (pod, _))| (*port, pod.clone())).collect();
+        let held = crate::resource_index(open.iter().map(|(port, ((pod, _), _))| (*port, pod.clone())));
         let wanted = chosen(asked, &held, &mut refused);
         for refused in refused {
             if said.insert(refused.clone()) {
                 eprintln!("{refused}");
             }
         }
-        // (A pod made again with another number is another address: its relay is made again.)
-        open.retain(|port, (pod, task)| {
-            let kept = wanted.get(port) == Some(pod);
+        // (A pod made again with another number is another address, and a second generation of
+        // a replica another pod: its relay is made again.)
+        open.retain(|port, ((pod, live), task)| {
+            let kept = wanted.get(port) == Some(pod) && lives.get(&pod.0) == Some(live);
             if !kept {
                 task.abort();
             }
@@ -811,8 +812,11 @@ pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut sto
         for (port, pod) in wanted {
             kept.insert(port, pod.2.clone());
             open.entry(port).or_insert_with(|| {
-                let (id, number, _, workload) = pod.clone();
-                (pod, tokio::spawn(relay(shared.clone(), (id, number, workload), port)))
+                let live = lives.get(&pod.0).cloned().unwrap_or_else(|| pod.0.clone());
+                let number = pod.1;
+                let workload = pod.3.clone();
+                let task = tokio::spawn(relay(shared.clone(), (live.clone(), number, workload), port));
+                ((pod, live), task)
             });
         }
         if kept != written {
@@ -843,11 +847,7 @@ pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut sto
 /// kithd serves on itself here (`own`: either protocol), each with why, for the log. (The apply
 /// does not refuse the ports below 1024: a node's policy is its own to say, and a Workload
 /// stored by an older kithd was not asked.)
-fn refuse_own(
-    wanted: &mut BTreeMap<(bool, u16), Vec<Asker>>,
-    own: &[(u16, &str)],
-    low: &BTreeSet<u16>,
-) -> Vec<String> {
+fn refuse_own(wanted: &mut PortAskers, own: &[(u16, &str)], low: &BTreeSet<u16>) -> Vec<String> {
     let mut refused = Vec::new();
     wanted.retain(|&(_, port), pods| {
         let why = match own.iter().find(|(served, _)| *served == port) {
@@ -872,7 +872,7 @@ fn kept_in(record: &Path) -> BTreeMap<(bool, u16), String> {
     let kept: Option<Vec<((bool, u16), String)>> = std::fs::read(record)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    kept.unwrap_or_default().into_iter().collect()
+    crate::resource_index(kept.unwrap_or_default().into_iter())
 }
 
 /// Write that record, whole or not at all.
@@ -903,11 +903,7 @@ fn current(shared: &Shared) -> bool {
 /// neither takes the port nor stops it. A port is kept until no Workload or Job of the
 /// namespace asks for it in the store (`asking`; `None` while the store is not yet as new
 /// as it was, see [`as_new`]: nothing is let go then).
-fn keep_for(
-    kept: &mut BTreeMap<(bool, u16), String>,
-    asking: Option<&Asking>,
-    asked: &mut BTreeMap<(bool, u16), Vec<Asker>>,
-) -> Vec<String> {
+fn keep_for(kept: &mut BTreeMap<(bool, u16), String>, asking: Option<&Asking>, asked: &mut PortAskers) -> Vec<String> {
     if let Some(asking) = asking {
         kept.retain(|port, namespace| asking.contains(&(*port, namespace.clone())));
     }
@@ -933,6 +929,12 @@ const PORTS: usize = 64;
 /// the Workload or Job it is of (the policies its connections are let in by: `services::admits`).
 type Asker = (String, u16, String, String);
 
+/// A replica's canonical id, namespace and published ports (UDP flag and port number).
+type PortRequest = (String, String, String, Vec<(bool, u16)>);
+type PortAskers = BTreeMap<(bool, u16), Vec<Asker>>;
+/// The live pod id for each canonical replica id.
+type LivePods = BTreeMap<String, String>;
+
 /// The published ports (UDP, and the number) asked for in the store, each with the namespace asking.
 type Asking = BTreeSet<((bool, u16), String)>;
 
@@ -944,7 +946,7 @@ type Asking = BTreeSet<((bool, u16), String)>;
 /// namespaces ask for a port none had, none has it: the apply refuses that, but not a
 /// Release's or a Source's writing. After a restart [`keep_for`] has left one namespace's.)
 fn chosen(
-    asked: BTreeMap<(bool, u16), Vec<Asker>>,
+    asked: PortAskers,
     held: &BTreeMap<(bool, u16), Asker>,
     refused: &mut Vec<String>,
 ) -> BTreeMap<(bool, u16), Asker> {
@@ -1035,9 +1037,10 @@ pub fn unshared(store: &kith_api::store::Store, resources: &[kith_api::Resource]
 }
 
 /// Each published port (UDP, and the number) with the namespace of a Workload or Job of
-/// pods that asks for it in the store, on whichever node and however many of them; and the
-/// pods of this node that ask for each, in the store's order.
-fn published(shared: &Shared) -> (Asking, BTreeMap<(bool, u16), Vec<Asker>>) {
+/// pods that asks for it in the store, on whichever node and however many of them; the
+/// pods of this node that ask for each, in the store's order; and the live pod of each
+/// (see [`answering`]).
+fn published(shared: &Shared) -> (Asking, PortAskers, LivePods) {
     let mut asked = Vec::new();
     let mut asking = BTreeSet::new();
     {
@@ -1065,11 +1068,24 @@ fn published(shared: &Shared) -> (Asking, BTreeMap<(bool, u16), Vec<Asker>>) {
         }
     }
     let pods = shared.pods.lock().expect("nothing panics holding the pods");
+    let (wanted, lives) = answering(&pods, asked);
+    (asking, wanted, lives)
+}
+
+/// The pods of this node that answer for the replicas `asked` (each its canonical id, its
+/// namespace, its ports), as [`published`] gives them. A replica answers with its live pod (a
+/// second generation, while a rolling update has started one beside the old): that pod's number
+/// is the one its port is relayed to, so the live id is given with it, read under the same lock.
+/// The canonical id is what asks, and what keeps a port with its replica (`chosen`).
+fn answering(pods: &Pods, asked: Vec<PortRequest>) -> (PortAskers, LivePods) {
     let mut wanted: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut lives = BTreeMap::new();
     for (id, namespace, key, ports) in asked {
-        let Some(pod) = pods.made.get(pods.live_id(&id)) else {
+        let live = pods.live_id(&id);
+        let Some(pod) = pods.made.get(live) else {
             continue;
         };
+        lives.insert(id.clone(), live.to_string());
         for port in ports {
             wanted
                 .entry(port)
@@ -1077,7 +1093,7 @@ fn published(shared: &Shared) -> (Asking, BTreeMap<(bool, u16), Vec<Asker>>) {
                 .push((id.clone(), pod.number, namespace.clone(), key.clone()));
         }
     }
-    (asking, wanted)
+    (wanted, lives)
 }
 
 /// Pass what comes to `port` of this node on to the pod `id` (of `number`, of the Workload or Job
@@ -1642,6 +1658,31 @@ mod tests {
         let mut own_listed = BTreeMap::from([((false, 53), vec![pod("f", 7)])]);
         let refused = refuse_own(&mut own_listed, &[(53, "DNS")], &listed);
         assert!(own_listed.is_empty() && refused[0].contains("DNS"), "{refused:?}");
+    }
+
+    /// A replica rolled to a second generation answers through its live pod, `<id>b` here: the
+    /// port is relayed to that pod's id and number, never to the canonical id, which this node
+    /// has no pod for once the old one goes (a relay that enters it is refused, and drops all).
+    #[test]
+    fn a_rolled_replicas_port_is_relayed_to_its_live_pod() {
+        let mut pods = Pods::default();
+        pods.pretend("web-0b", Path::new("/nonexistent"));
+        pods.set_live(BTreeMap::from([("web-0".to_string(), "web-0b".to_string())]));
+        let asked = vec![(
+            "web-0".to_string(),
+            "default".to_string(),
+            "Workload/default/web".to_string(),
+            vec![(false, 8080)],
+        )];
+        let (wanted, lives) = answering(&pods, asked);
+        let live = &lives["web-0"];
+        assert!(pods.made.contains_key(live), "{live} is not a pod of this node");
+        let number = pods.made[live].number;
+        // (The canonical id still asks, so the port stays with its replica in `chosen`.)
+        assert_eq!(
+            wanted[&(false, 8080)],
+            vec![("web-0".to_string(), number, "default".to_string(), "Workload/default/web".to_string())]
+        );
     }
 
     /// A port a pod has stays its own while it asks, whichever pod comes to ask for it too

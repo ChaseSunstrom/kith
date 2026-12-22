@@ -371,6 +371,25 @@ pub async fn serve(State(shared): State<Arc<Shared>>, ConnectInfo(peer): Connect
     Body::from_stream(lines).into_response()
 }
 
+/// The leader keeps the old socket beside a node moved onto the mesh.
+/// A roaming node has no LAN contact. Never accept a second port or
+/// arbitrary URL components as a fallback address.
+pub(crate) fn lan_fallback(node: &Resource) -> Option<&str> {
+    use std::net::SocketAddr;
+    let status = node.status.as_ref()?;
+    let lan = status["lan"].as_str()?;
+    let first = status["address"].as_str()?.parse::<SocketAddr>().ok()?;
+    let other = lan.parse::<SocketAddr>().ok()?;
+    (node.spec["roaming"] != true
+        && first.is_ipv6()
+        && first.port() != 0
+        && first.port() == other.port()
+        && first.ip().to_canonical() != other.ip().to_canonical()
+        && !other.ip().is_unspecified()
+        && !other.ip().is_multicast())
+    .then_some(lan)
+}
+
 /// The control node a worker follows: its name, where it is called, and the print of its key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Upstream {

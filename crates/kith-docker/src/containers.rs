@@ -717,11 +717,16 @@ fn parked(job: &Value) -> Value {
 /// The Job a parked Workload becomes when it starts: its template under the policy its restart
 /// names, with the retries it was created with.
 fn job_from(parked: &Value) -> Value {
+    let restart = annotation(parked, ANN_RESTART);
     let mut template = parked["spec"]["template"].clone();
-    template["restartPolicy"] = json!(job_policy(annotation(parked, ANN_RESTART)));
+    template["restartPolicy"] = json!(job_policy(restart));
     let retries: u32 = annotation(parked, ANN_RETRIES).parse().unwrap_or(0);
     let mut spec = json!({"template": template});
-    if retries > 0 {
+    // A run with no restart policy is reported at its first failure: kithd's default would run it
+    // three more times, so it is written as 0 retries.
+    if restart == "no" {
+        spec["retries"] = json!(0);
+    } else if retries > 0 {
         spec["retries"] = json!(retries);
     }
     let mut doc = parked.clone();
@@ -746,6 +751,30 @@ struct State {
     exit: i64,
 }
 
+/// The code a failed Job ended with: a unit's `exitCode` when kithd reports units, else the one its
+/// message names. kithd clears a finished Job's `containers` and keeps the code in `message` as
+/// `run 0, main: exited with code 3` (crates/kithd/src/controller.rs). Mirrors `job_code` in
+/// crates/kith-cli/src/launch.rs, which kith-docker cannot share; 1 when neither names one.
+fn failed_code(status: &Value) -> i64 {
+    let from_units = status["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|u| u["exitCode"].as_i64());
+    from_units
+        .or_else(|| {
+            let (_, tail) = status["message"].as_str()?.split_once("exited with code ")?;
+            let digits: String = tail
+                .chars()
+                .enumerate()
+                .take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && *c == '-'))
+                .map(|(_, c)| c)
+                .collect();
+            digits.parse().ok()
+        })
+        .unwrap_or(1)
+}
+
 fn state(doc: &Value) -> State {
     let exited = |exit| State {
         status: "exited",
@@ -755,12 +784,7 @@ fn state(doc: &Value) -> State {
     if doc["kind"] == "Job" {
         return match doc["status"]["state"].as_str() {
             Some("succeeded") => exited(0),
-            Some("failed") => exited(
-                doc["status"]["containers"]
-                    .as_array()
-                    .and_then(|c| c.iter().find_map(|c| c["exitCode"].as_i64()))
-                    .unwrap_or(1),
-            ),
+            Some("failed") => exited(failed_code(&doc["status"])),
             _ => State {
                 status: "running",
                 running: true,
@@ -1408,6 +1432,10 @@ mod tests {
         let j = mem.get("Job/docker/once").unwrap().expect("a Job named once");
         assert_eq!(j["metadata"]["labels"][LABEL], "once");
         assert_eq!(j["spec"]["template"]["restartPolicy"], "never");
+        assert_eq!(
+            j["spec"]["retries"], 0,
+            "run once: kithd's default of 3 would run it again"
+        );
         assert!(
             mem.get("Workload/docker/once").unwrap().is_none(),
             "the parked Workload is gone"
@@ -1533,8 +1561,8 @@ mod tests {
         json!({"apiVersion": "kith.dev/v1", "kind": "Job",
             "metadata": {"name": name, "namespace": "docker", "labels": {LABEL: name}},
             "spec": {"template": {"containers": [{"name": name, "image": "alpine"}], "restartPolicy": "never"}},
-            "status": {"state": if exit == 0 { "succeeded" } else { "failed" },
-                "containers": [{"name": name, "exitCode": exit}]}})
+            "status": {"state": if exit == 0 { "succeeded" } else { "failed" }, "containers": [],
+                "message": format!("run 0, {name}: exited with code {exit}")}})
     }
 
     #[test]
@@ -1851,7 +1879,7 @@ mod tests {
         .unwrap();
         mem.apply(job(
             "bad",
-            json!({"state": "failed", "containers": [{"name": "bad", "exitCode": 3}]}),
+            json!({"state": "failed", "containers": [], "message": "run 0, bad: exited with code 3"}),
         ))
         .unwrap();
         mem.apply(job("busy", json!({"state": "running", "containers": []})))
@@ -1869,6 +1897,29 @@ mod tests {
         let (_, busy) = call(&c, "GET", "/containers/busy/json", "");
         assert_eq!(busy["State"]["Status"], "running");
         assert_eq!(busy["State"]["Running"], true);
+    }
+
+    #[test]
+    fn a_failed_job_reports_the_code_its_message_names() {
+        // kithd clears a finished Job's containers and keeps the code in its message.
+        let (mem, c) = fixture();
+        let job = |name: &str, status: Value| {
+            json!({"apiVersion": "kith.dev/v1", "kind": "Job",
+                "metadata": {"name": name, "namespace": "docker", "labels": {LABEL: name}},
+                "spec": {"template": {"containers": [{"name": name, "image": "alpine"}], "restartPolicy": "never"}},
+                "status": status})
+        };
+        let failed = |message: &str| json!({"state": "failed", "containers": [], "message": message});
+        mem.apply(job("bad", failed("run 0, bad: exited with code 3"))).unwrap();
+        mem.apply(job("late", failed("not finished after 5 s"))).unwrap();
+        let (_, bad) = call(&c, "GET", "/containers/bad/json", "");
+        assert_eq!(bad["State"]["ExitCode"].as_i64(), Some(3));
+        let (_, late) = call(&c, "GET", "/containers/late/json", "");
+        assert_eq!(
+            late["State"]["ExitCode"].as_i64(),
+            Some(1),
+            "no code named: 1, as before"
+        );
     }
 
     #[test]
@@ -2158,7 +2209,8 @@ mod tests {
                 assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
                 std::thread::sleep(Duration::from_millis(400));
                 let mut job = mem.get("Job/docker/once").unwrap().unwrap();
-                job["status"] = json!({"state": "failed", "containers": [{"exitCode": 7}]});
+                job["status"] =
+                    json!({"state": "failed", "containers": [], "message": "run 0, once: exited with code 7"});
                 mem.apply(job).unwrap();
             });
             let got = streamed(c, "POST", "/containers/once/wait?condition=next-exit", "", b"");

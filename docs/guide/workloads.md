@@ -81,6 +81,8 @@ no other image has.
 - **What stays.** An image a unit has a slot for or a container is made from, and every image
   while a pull is under way. Time between a Job's or CronJob's runs counts as unused.
 - **After removal** the image is pulled again when a unit needs it (`pullPolicy: never` fails).
+  If an older Kith unpacked only the first gzip member of a layer, remove that incomplete image
+  and pull it again. Upgrading Kith leaves the cached copy in place.
   A node off its network (a laptop) wants `--image-grace 0`, which keeps every image.
 
 #### Is an image known to be vulnerable

@@ -64,11 +64,24 @@ spec:
 <p><strong>Who may claim what.</strong> A <code>Device</code> or <code>Seat</code> is given to namespaces by its label <code>kith.dev/namespaces</code>, a comma-separated list (<code>default, desktop</code>). A claim in namespace N reaches it only if the label lists N, or N is <code>kith-system</code>, the cluster's own. With no label, a <code>gpu</code> is open to every namespace, and every other <code>Device</code> (<code>input</code>, <code>audio</code>, <code>camera</code>, <code>display</code>, <code>usb</code>, <code>other</code>) and every <code>Seat</code> is <code>kith-system</code>'s alone. A seat claim also needs each of the Seat's labelled Devices to be given to N. The label is an admin's (<code>metadata.labels</code>, <code>kith apply -f</code>): discovery keeps it, and a worker cannot add, change or drop it. Removing it refuses a claim at the next pass; its <code>status.message</code> says why. A labelled <code>Device</code> or <code>Seat</code> whose hardware is gone is kept, so the label is there when it comes back, and marked <code>kith.dev/absent: "true"</code> until then: a claim naming it is refused ("is absent") and a selector passes over it.</p>
 <p><strong>A share of a GPU's vram.</strong> A <code>shared</code> claim may say <code>share: { vram: 512Mi }</code>: what it asks of each Device it holds, counted against the Device's <code>vram</code> label. A workload's shares add up; one that does not fit waits, and its message gives the numbers (<code>status.share</code>). On a Device with a <code>dmem</code> label the share is also a ceiling: each of the workload's containers gets the sum of its shares there as <code>dmem.max</code> in its cgroup, and the kernel refuses it more of the GPU's memory (<code>status.share.DEVICE.enforced: true</code>). That is where the driver gives the region (amdgpu, xe, NVIDIA's) and kithd may hand the controller down to its containers (root, or a delegation with <code>dmem</code>; a kithd that cannot gives its Devices no <code>dmem</code> label). Elsewhere a share is cooperative. Read back on a PC with a Radeon iGPU and kithd as root, a <code>256Mi</code> share gave the container's cgroup <code>drm/0000:74:00.0/vram 268435456</code> in <code>dmem.max</code>, and the claim <code>enforced: true</code>. Untried: MPS, MIG partitions.</p>
 <h3 id="an-app-as-a-workload-of-its-own-in-a-sessions-window">An app as a workload of its own, in a session's window <a class="anchor" href="#an-app-as-a-workload-of-its-own-in-a-sessions-window" aria-label="Link to this section">#</a></h3>
-<p>A <code>DeviceClaim</code> on a seat with <code>access: client</code> takes none of the seat's devices, so any number of workloads hold it beside the session, each on the seat's node, in the session's namespace and only while a workload of that namespace holds the seat. Each gets the render nodes of the seat's GPUs (not the card) and the seat's directory <code>/run/seat</code>, to read. A session that puts its Wayland and PipeWire sockets there (the desktop packages set <code>XDG_RUNTIME_DIR=/run/seat</code>) is where the app opens its window:</p>
+<p>A <code>DeviceClaim</code> on a seat with <code>access: client</code> takes none of the seat's devices, so any number of workloads hold it beside the session, each on the seat's node, in the session's namespace and only while a workload of that namespace holds the seat. Each gets the render nodes of the seat's GPUs and read-only access to the seat's directory <code>/run/seat</code>. The session creates its Wayland and PipeWire sockets there. Set the optional <code>wayland</code> and <code>pipewire</code> fields on the Seat to the socket names the session uses. Keep the seat's existing devices and namespace grants.</p>
+<p>For example, on a workstation named <code>office-pc</code> the seat could look like this.</p>
+<pre><code class="language-yaml">apiVersion: kith.dev/v1
+kind: Seat
+metadata: { name: office-pc-seat0 }
+spec:
+  node: office-pc
+  devices: [office-pc-gpu-card0]
+  wayland: wayland-0
+  pipewire: pipewire-0
+</code></pre>
+<p>Each name is a single filename of at most 97 bytes. A client container then gets <code>WAYLAND_DISPLAY=/run/seat/wayland-0</code> and <code>PIPEWIRE_REMOTE=/run/seat/pipewire-0</code>. A value set by the workload or imported with <code>envFrom</code> wins. An omitted name adds no variable. The session itself chooses its own environment, including <code>XDG_RUNTIME_DIR</code>.</p>
 <pre><code class="language-yaml">apiVersion: kith.dev/v1
 kind: DeviceClaim
 metadata: { name: office-apps }
-spec: { seat: office-pc-seat0, access: client }
+spec:
+  seat: office-pc-seat0
+  access: client
 ---
 apiVersion: kith.dev/v1
 kind: Workload
@@ -78,10 +91,7 @@ spec:
     deviceClaims: [office-apps]
     containers:
       - name: editor
-        image: registry.example/me/editor:3
-        env:
-          - { name: WAYLAND_DISPLAY, value: /run/seat/wayland-0 }
-          - { name: PIPEWIRE_RUNTIME_DIR, value: /run/seat }
+        image: example.org/editor:3
 </code></pre>
 <ul><li>The app has its own image, limits, volumes and rollback, and shows as one of the claim's <code>status.holders</code>. It must run as the session's user: the directory is that user's alone.</li><li>At startup a container with input devices gets a read-only <code>/run/udev</code> listing just its input events and identifying keyboards and mice, unless it mounts its own database. Restart the container to refresh this list.</li><li><strong>Input hot-plug.</strong> An input device plugged in or pulled while a container holds its seat appears in or leaves its <code>/dev/input</code> at the next scan, with no restart (on kith OS, for a container that had an input device at start); elsewhere, or when a changed claim or seat takes one away, the unit restarts. Not yet: an app on another node shown in this session; a NodeWorkload claim. A client of a session is in it: see <a href="https://github.com/ChaseSunstrom/kith/blob/main/SECURITY.md">SECURITY.md</a>.</li></ul>
 <h3 id="running-a-flatpak-app-in-a-session">Running a Flatpak app in a session <a class="anchor" href="#running-a-flatpak-app-in-a-session" aria-label="Link to this section">#</a></h3>

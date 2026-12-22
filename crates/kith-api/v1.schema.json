@@ -3823,6 +3823,20 @@
           },
           "description": "Names of the `Device`s grouped into this seat."
         },
+        "wayland": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Name of the Wayland socket in /run/seat for client containers."
+        },
+        "pipewire": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Name of the PipeWire socket in /run/seat for client containers."
+        },
         "reserve": {
           "anyOf": [
             {
@@ -4728,6 +4742,13 @@
             "null"
           ],
           "description": "How often the other copies are brought up to date [default: 5m]."
+        },
+        "keepPrevious": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Remove previous primaries' saved directories after this age and a successful replica sync.\nLeave unset to keep them until removed by hand."
         },
         "encrypted": {
           "type": [

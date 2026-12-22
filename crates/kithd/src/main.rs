@@ -107,6 +107,15 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, watch};
 
+/// Build a small index directly from the store's entries. BTreeMap's
+/// collect buffers the entire input and links a stable sort for each value
+/// type. Inserting as we go avoids both costs for these snapshots.
+fn resource_index<K: Ord, V>(entries: impl Iterator<Item = (K, V)>) -> std::collections::BTreeMap<K, V> {
+    let mut index = std::collections::BTreeMap::new();
+    index.extend(entries);
+    index
+}
+
 /// A release key as an argument: an Ed25519 public key, 64 hex digits.
 fn release_key(key: &str) -> Result<String, String> {
     let hex = key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
@@ -1606,6 +1615,18 @@ async fn say_serves(shared: Arc<Shared>, mine: Vec<(&str, serde_json::Value)>, m
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resource_index_preserves_order_and_the_last_value() {
+        let entries = [("gamma", 1), ("alpha", 2), ("beta", 3), ("alpha", 4)];
+        let index = super::resource_index(entries.into_iter());
+        assert_eq!(index.get("absent"), None);
+        assert_eq!(
+            index.into_iter().collect::<Vec<_>>(),
+            [("alpha", 4), ("beta", 3), ("gamma", 1)]
+        );
+        assert!(super::resource_index(std::iter::empty::<(&str, usize)>()).is_empty());
+    }
+
     #[test]
     fn the_root_part_ending_ends_kithd_with_1_returning_or_panicking() {
         for panics in [false, true] {
