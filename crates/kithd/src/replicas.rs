@@ -37,13 +37,14 @@ use tokio::sync::watch;
 /// What a Volume's status says of its copies (kept when the rest of it is worked out again).
 /// (`handover*`: a drain's request that a copy take the Volume over, and its answer: see
 /// [`handover_writes`].)
-pub const FIELDS: [&str; 6] = [
+pub const FIELDS: [&str; 7] = [
     "primary",
     "replicas",
     "synced",
     "handover",
     "handover-done",
     "handover-error",
+    "move",
 ];
 /// How long the node asked to take a Volume over has to say its copy is current: one transfer
 /// (a sync's request is given 600 s, and says so when it fails), as it is asked for one Volume at
@@ -84,7 +85,7 @@ pub const SYNCED: &str = "synced-";
 /// Is `field` one of a Volume's status fields that say where its copies are (kept when the
 /// rest of the status is worked out again)?
 pub fn is_copy_field(field: &str) -> bool {
-    FIELDS.contains(&field) || field.starts_with(SYNCED)
+    FIELDS.contains(&field) || field.starts_with(SYNCED) || field == "move-error"
 }
 
 fn names(value: &Value) -> Vec<String> {
@@ -207,8 +208,10 @@ pub fn handover_target(
         .get(key)
         .and_then(|volume| volume.status.clone())
         .unwrap_or_default();
+    let requested = status["move"].as_str();
     let others: Vec<String> = names(&status["replicas"])
         .into_iter()
+        .filter(|r| requested.is_none_or(|to| r == to))
         .filter(|r| *r != dir.node)
         .collect();
     let (mut able, mut not) = (Vec::new(), Vec::new());
@@ -268,7 +271,7 @@ pub fn handover_writes(
             let there = fields.iter().filter(|field| !status[**field].is_null());
             there.map(|field| (field.to_string(), Value::Null)).collect()
         };
-        let fields = match (to, at) {
+        let mut fields = match (to, at) {
             (Some(to), Some(at)) => {
                 let replicas = names(&status["replicas"]);
                 // (An error of an older ask, arrived late, is not this ask's.)
@@ -310,6 +313,26 @@ pub fn handover_writes(
                 _ => Map::new(),
             },
         };
+        if let Some(requested) = status["move"].as_str() {
+            let failure = plan
+                .get(&key)
+                .and_then(|result| result.as_ref().err())
+                .map(String::as_str)
+                .or_else(|| fields.get("handover-error")?.get("why")?.as_str())
+                .or_else(|| {
+                    let error = &status["handover-error"];
+                    (at.is_some() && error["at"].as_u64() == at && error["to"] == requested)
+                        .then(|| error["why"].as_str())
+                        .flatten()
+                });
+            if let Some(why) = failure {
+                let error = handover_error(requested, now, why);
+                fields.insert("move-error".into(), error);
+                fields.insert("move".into(), Value::Null);
+            } else if fields.get("primary").is_some_and(|primary| primary == requested) || dir.node == requested {
+                fields.insert("move".into(), Value::Null);
+            }
+        }
         if !fields.is_empty() {
             writes.push((key, fields));
         }
@@ -601,6 +624,66 @@ fn clear_unfinished(state: &Path) {
     }
 }
 
+/// A previous primary can hold writes that never reached the new one.
+/// Keep it unless retention was explicitly set. Only visit the canonical
+/// names written by swap in the directory held for this volume.
+fn clean_previous(into: &Destination, now: u64, age: Option<u64>) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(threshold) = age.filter(|age| *age > 0).and_then(|age| now.checked_sub(age)) else {
+        return Ok(());
+    };
+    let Some(base) = into.path.file_name() else {
+        return Ok(());
+    };
+    let mut prefix = vec![b'.'];
+    prefix.extend_from_slice(base.as_bytes());
+    prefix.extend_from_slice(b".was-");
+    for entry in std::fs::read_dir(into.path.parent().expect("held volume parent"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.as_bytes().strip_prefix(prefix.as_slice()) else {
+            continue;
+        };
+        let Some(stamp) = std::str::from_utf8(suffix).ok().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if stamp < threshold && stamp.to_string().as_bytes() == suffix && entry.file_type()?.is_dir() {
+            crate::backups::remove_unpacked(&entry.path());
+            if entry.path().try_exists()? {
+                return Err(std::io::Error::other("a previous copy could not be removed"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn expire_previous(shared: &Shared, state: &Path, dir: &Dir, key: &str, now: u64) {
+    let age = {
+        let held = shared.store.lock().expect("a handler panicked holding the store");
+        let Some(volume) = held.store.get(key) else { return };
+        let Some(age) = volume.spec["keepPrevious"].as_str().and_then(kith_api::kinds::every) else {
+            return;
+        };
+        if !replica(&held.store, dir, shared.members.me())
+            || crate::volumes::dir(&held.store, &dir.namespace, &dir.name).as_ref() != Some(dir)
+        {
+            return;
+        }
+        age
+    };
+    let state = state.to_owned();
+    let dir = dir.clone();
+    let cleaned = tokio::task::spawn_blocking(move || {
+        let held = crate::root_part::open(&state, &dir)?;
+        let target = Destination::for_volume(&held)?;
+        clean_previous(&target, now, Some(age)).map_err(|e| e.to_string())
+    })
+    .await;
+    if let Err(why) = cleaned.unwrap_or_else(|e| Err(e.to_string())) {
+        eprintln!("kithd: volume {key}: keeping a previous copy: {why}");
+    }
+}
+
 /// Keeps this node's copies of other nodes' volumes up to date.
 pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Receiver<bool>) {
     let me = shared.members.me().to_string();
@@ -669,6 +752,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 Err(why) => Err(why),
             };
             let mut fields = Map::new();
+            let good = synced.is_ok();
             match synced {
                 Ok(_) => {
                     said.remove(&key);
@@ -696,6 +780,8 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 let statuses = vec![(key.clone(), fields)];
                 if let Err(e) = shared.submit(Command::Patch { statuses }).await {
                     eprintln!("kithd: volume {key}: that its copy is up to date was not said: {e}");
+                } else if good {
+                    expire_previous(&shared, &state, &dir, &key, now).await;
                 }
             }
             // An ask made while this round ran goes now, not after the rest of it (each may take
@@ -1166,6 +1252,89 @@ mod tests {
 
     fn patch(store: &mut Store, fields: Vec<(String, Map<String, Value>)>) {
         kith_store::run(store, Command::Patch { statuses: fields }).unwrap();
+    }
+
+    #[test]
+    fn was_cleanup_expires_only_old_directories_for_this_volume() {
+        let root = std::env::temp_dir().join(format!("kith-was-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in [
+            "data",
+            ".data.was-9",
+            ".data.was-10",
+            ".data.was-23",
+            ".other.was-8",
+            ".data.was-1.tmp",
+            ".data.was-+2",
+            "data.was-3",
+        ] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("file"), b"kept").unwrap();
+        }
+        std::os::unix::fs::symlink("data", root.join(".data.was-1")).unwrap();
+        let into = Destination::open(&root.join("data")).unwrap();
+        clean_previous(&into, 20, None).unwrap();
+        assert!(root.join(".data.was-9/file").is_file());
+        clean_previous(&into, 20, Some(10)).unwrap();
+        assert!(!root.join(".data.was-9").exists());
+        assert!(root.join(".data.was-1").is_symlink());
+        for name in [
+            "data",
+            ".data.was-10",
+            ".data.was-23",
+            ".other.was-8",
+            ".data.was-1.tmp",
+            ".data.was-+2",
+            "data.was-3",
+        ] {
+            assert!(root.join(name).join("file").is_file(), "{name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replicas_move_hands_a_volume_to_the_requested_copy_only_after_its_ack() {
+        let mut s = store(json!({"primary":"a","replicas":["b","c"],"synced-c":800,"move":"b"}));
+        let seen = |_: &str| (Some((4.0, 8e9)), None);
+        let plan = crate::sched::handovers(&s, &seen, Duration::from_secs(300), None, false);
+        assert_eq!(plan.get(KEY), Some(&Ok("b".into())));
+        let asks = handover_writes(&s, &plan, 1000, &|_| false);
+        patch(&mut s, asks);
+        let state = |s: &Store| s.get(KEY).unwrap().status.clone().unwrap();
+        assert_eq!(state(&s)["primary"], "a");
+        assert_eq!(state(&s)["handover"]["to"], "b");
+        assert!(handover_writes(&s, &plan, 1001, &|_| false).is_empty());
+        let fields = serde_json::Map::from_iter([("handover-done".into(), state(&s)["handover"].clone())]);
+        patch(&mut s, vec![(KEY.into(), fields)]);
+        let switched = handover_writes(&s, &plan, 1002, &|_| false);
+        patch(&mut s, switched);
+        assert_eq!(state(&s)["primary"], "b");
+        assert!(state(&s)["move"].is_null());
+        assert!(state(&s)["move-error"].is_null());
+    }
+
+    #[test]
+    fn replicas_move_a_failed_sync_leaves_the_old_primary_in_place() {
+        let s = store(json!({
+            "primary":"a","replicas":["b"],"move":"b",
+            "handover":{"to":"b","at":100},
+            "handover-error":{"to":"b","at":100,"why":"archive unavailable"}
+        }));
+        let fields = &handover_writes(&s, &to_b(), 101, &|_| false)[0].1;
+        assert!(!fields.contains_key("primary") && fields["move"].is_null());
+        assert_eq!(fields["move-error"]["why"], "archive unavailable");
+        assert!(fields["handover"].is_null());
+    }
+
+    #[test]
+    fn replicas_move_a_lost_destination_cannot_select_another_copy() {
+        let s = store(json!({"primary":"a","replicas":["b","c"],"move":"b"}));
+        let seen = |n: &str| (Some((4.0, 8e9)), (n == "b").then_some(Duration::from_secs(300)));
+        let plan = crate::sched::handovers(&s, &seen, Duration::from_secs(300), None, false);
+        assert!(plan[KEY].is_err());
+        let fields = &handover_writes(&s, &plan, 1000, &|_| false)[0].1;
+        assert!(!fields.contains_key("primary") && fields["move"].is_null());
+        assert_eq!(fields["move-error"]["to"], "b");
     }
 
     /// What the plan says of a drained `a`: the Volume goes to `b`.

@@ -743,7 +743,8 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
     // (`hostUsers`: whether a container keeps the node's users, which the node says of its own unit.)
     // (`gen`: which generation of a replica it is, the second where a rolling update started it beside the old.)
     // (`pull`: how far the pull of its image is, which the node says while it goes on.)
-    const UNIT: [&str; 12] = [
+    // (`restarted`: when a `kubectl delete` restarted the replica, in seconds: the controller's.)
+    const UNIT: [&str; 13] = [
         "pull",
         "gen",
         "name",
@@ -756,11 +757,15 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
         "message",
         "address",
         "hostUsers",
+        "restarted",
     ];
     for unit in &units {
         match unit.as_object() {
             Some(unit) => {
                 only(key, unit, &UNIT)?;
+                if unit.get("restarted").is_some_and(|at| at.as_u64().is_none()) {
+                    return Err(refused(key, "`restarted` is a time in seconds"));
+                }
                 if let Some(pull) = unit.get("pull") {
                     // Four counts, each a small number: it is shown as it is.
                     let counts = pull.as_object().filter(|p| p.len() == 4);
@@ -840,6 +845,13 @@ pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource) -> Res
                     &key,
                     "only an admin can set labels outside discovery, including kith.dev/namespaces",
                 ));
+            }
+            if resource.kind == "Seat"
+                && crate::devices::SEAT_SOCKETS
+                    .iter()
+                    .any(|field| resource.spec.get(*field) != live.and_then(|seat| seat.spec.get(*field)))
+            {
+                return Err(refused(&key, "only an admin can set the seat's socket names"));
             }
             // A Device's class is what its hardware was found to be: a live one keeps the class it has.
             if live.is_some_and(|live| live.spec["class"] != resource.spec["class"]) {
@@ -1675,6 +1687,31 @@ spec: { volume: there, every: 1d }
         }
     }
 
+    /// A unit carries every optional field the controller writes of a replica (`restarted` of a
+    /// hand restart among them): the node's report is not refused for any of them, but for a
+    /// `restarted` that is not a time.
+    #[test]
+    fn a_report_may_carry_every_field_the_controller_writes_of_a_unit() {
+        let store = store();
+        let said = |restarted: Value| {
+            let unit = unit(
+                0,
+                json!({
+                    "exitCode": 1,
+                    "restarted": restarted,
+                    "message": "m",
+                    "gen": 1,
+                    "hostUsers": true,
+                    "pull": { "layers": 1, "layersTotal": 2, "bytes": 5, "bytesTotal": 10 },
+                }),
+            );
+            report_of("w", "Workload/default/web", json!({ "containers": [unit] }))
+        };
+        let taken = reported(try_as(&store, "w", said(json!(1_700_000_000))).unwrap()).unwrap();
+        assert_eq!(taken["containers"][0]["restarted"], json!(1_700_000_000));
+        assert!(try_as(&store, "w", said(json!("yesterday"))).is_err());
+    }
+
     #[test]
     fn a_report_is_taken_for_the_replicas_the_node_was_given() {
         let store = store();
@@ -1991,6 +2028,39 @@ spec: { volume: there, every: 1d }
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn seat_sockets_of_a_discovered_seat_are_the_admins_to_choose() {
+        let mut store = store();
+        let seat = |socket: Option<&str>| {
+            let mut resource: Resource = serde_json::from_value(json!({
+                "apiVersion":"kith.dev/v1","kind":"Seat",
+                "metadata":{"name":"w-seat0","labels":{DISCOVERED:"true"}},
+                "spec":{"node":"w","devices":[]}
+            }))
+            .unwrap();
+            if let Some(name) = socket {
+                resource.spec["wayland"] = json!(name);
+            }
+            resource
+        };
+        let change = |store: &Store, socket| {
+            try_as(
+                store,
+                "w",
+                Command::Apply {
+                    resources: vec![seat(socket)],
+                    at: 0,
+                },
+            )
+        };
+        assert!(change(&store, None).is_ok());
+        assert!(change(&store, Some("app")).is_err());
+        store.apply(seat(Some("desk"))).unwrap();
+        assert!(change(&store, Some("desk")).is_ok());
+        assert!(change(&store, Some("app")).is_err());
+        assert!(change(&store, None).is_err());
     }
 
     /// A discovered name is the node's with the longest name that starts it: `w` cannot make

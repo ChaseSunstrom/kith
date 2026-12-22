@@ -188,11 +188,23 @@ pub fn explains(events: &[Event], read: &[(u32, Hash)]) -> Result<(), String> {
 /// The command line a boot file (a unified kernel image) carries: its `.cmdline` section,
 /// as text, without the zeros that pad it. A line with a zero inside it is refused.
 fn cmdline(pe: &[u8]) -> Result<&str, String> {
+    section(pe, b".cmdline")
+}
+
+/// The release declaration of a Kith boot slot, separate from its command line.
+pub(crate) fn os_release(pe: &[u8]) -> Result<&str, String> {
+    if take(pe, 0, 2)? != b"MZ" || take(pe, le32(pe, 0x3c)?, 4)? != b"PE\0\0" {
+        return Err("not a boot image".into());
+    }
+    section(pe, b".osrel\0\0")
+}
+
+fn section<'a>(pe: &'a [u8], name: &[u8; 8]) -> Result<&'a str, String> {
     let nt = le32(pe, 0x3c)?;
     let table = nt + 24 + le16(pe, nt + 20)?;
     for i in 0..le16(pe, nt + 6)? {
         let at = table + 40 * i;
-        if take(pe, at, 8)? != b".cmdline" {
+        if take(pe, at, 8)? != name {
             continue;
         }
         let (virtual_size, raw_size, start) = (le32(pe, at + 8)?, le32(pe, at + 16)?, le32(pe, at + 20)?);
@@ -205,11 +217,11 @@ fn cmdline(pe: &[u8]) -> Result<&str, String> {
         let padded = take(pe, start, size)?;
         let line = &padded[..padded.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1)];
         if line.contains(&0) {
-            return Err("a command line with a zero in it".into());
+            return Err("a boot image text section with a zero in it".into());
         }
-        return std::str::from_utf8(line).map_err(|_| "a command line that is not UTF-8".to_string());
+        return std::str::from_utf8(line).map_err(|_| "a boot image text section that is not UTF-8".to_string());
     }
-    Err("the boot file has no .cmdline section".into())
+    Err("the boot file lacks the requested text section".into())
 }
 
 /// What the firmware or the stub may have extended for `text`: the SHA-256 of it as UTF-16
@@ -268,7 +280,7 @@ pub fn predict_pcrs(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const HEADERS: usize = 0x200;
@@ -448,6 +460,12 @@ mod tests {
         file[0x400..0x500].fill(0);
         put(&mut file, 0x400, line.as_bytes());
         file[0x210] ^= flip;
+        file
+    }
+
+    pub(crate) fn with_osrel(text: &str) -> Vec<u8> {
+        let mut file = uki(text, 0);
+        put(&mut file, 0x148, b".osrel\0\0");
         file
     }
 
