@@ -127,7 +127,10 @@ spec:
 - A Share's `status` says why it is given to nobody, or where it is (`node`, `path`) and, for
   one that names `nfs.clients`, `served`: whether that node says it serves it (the node lists
   the Shares it serves in its own Node's `status.shares`; `served` is false until it has, and
-  while it is down it is what it last said). Applying one takes leave to apply its Volume.
+  while it is down it is what it last said). A Share can have both: one that names `nfs.clients`
+  and a `users` entry that is not an Identity gets its place and `served` beside the message
+  `there is no Identity X`, since its NFS clients are let in whatever its users say. Applying one
+  takes leave to apply its Volume.
 - Not yet: NFS trusts an address (no Kerberos), so name single addresses or a network you trust
   (wider than a /8 is refused); IPv6 clients are not served; SMB users all write as one user, on
   port 445 of every address (one `nas` release a node); a `kith-system` Volume cannot be given;

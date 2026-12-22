@@ -578,6 +578,8 @@ fn lans(store: &Store, me: &str) -> Vec<(String, Dir, Lan)> {
 
 /// The leader's part: what each Share's status should say, where it says otherwise. Where
 /// its volume is (`node`, and `path` as an NFS client names it), or why it is given to nobody.
+/// A Share can have both at once: an NFS Share with an unknown user has its place and `served`
+/// beside the message about the user (docs/guide/storage.md).
 pub fn writes(store: &Store) -> Vec<(String, Option<Value>)> {
     let mut writes = Vec::new();
     // Which Share gives each volume over NFS: the first by name.
