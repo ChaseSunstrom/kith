@@ -672,19 +672,11 @@ async fn applied_as(
     // Each resource of the body is asked about: one that is not allowed refuses them all.
     allowed(shared, caller, |store| takes(store, &resources))?;
     // (After the right is asked: what a refusal says of the store is for whoever may write to it.)
-    {
-        let state = shared.store.lock().expect("a handler panicked holding the store");
-        crate::kube::hijacks(&state.store, &resources).map_err(|why| ApiError::Store(Error::Invalid(why)))?;
-    }
+    // The questions a dry run asks too (`api_asks`), then the claims. Refused, all of them are audited.
+    // (An Exit's rule and a published port's are asked where it is written: `submit_as`.)
     let claimed = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        let nodes = resources.iter().filter(|resource| resource.kind == "Node");
-        let nodes: Vec<_> = nodes
-            .map(|node| (node.metadata.name.as_str(), Some(&node.spec)))
-            .collect();
-        // (An Exit's rule and a published port's are asked where it is written: `submit_as`.)
-        let stays = access::control_stays(&state.store, &nodes);
-        stays.and_then(|()| crate::releases::claims(&state.store, &resources))
+        api_asks(&state.store, &resources).and_then(|()| crate::releases::claims(&state.store, &resources))
     };
     if let Err(why) = claimed {
         shared.audit.record(caller, verb, what.clone(), Err(why.clone()));
@@ -1131,7 +1123,7 @@ pub(crate) async fn output(
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await;
-        let answer = asked.and_then(reqwest::Response::error_for_status).map_err(failed)?;
+        let answer = passed_on_answer(asked, &format!("{key} replica {}", options.replica), &node)?;
         return answer.json().await.map(Json).map_err(failed);
     }
     // `more` is read before the file: when it says the unit is done, the file is complete.
@@ -1194,22 +1186,29 @@ pub(crate) async fn restart_replica(
             .store
             .get(key)
             .ok_or_else(|| ApiError::Store(Error::NotFound(key.to_string())))?;
+        let named = resource
+            .status
+            .as_ref()
+            .and_then(|status| status["nodes"][replica.to_string()].as_str());
         // (Only a replica with a unit can be restarted: with none, the restart would be queued and
-        // answered as done while nothing stops. `status.nodes` may be absent on a daemon with no
-        // cluster, where "" is both its name and a replica's missing node, so it cannot say this.)
+        // answered as done while nothing stops. The unit is the one on the node that runs the replica,
+        // where `status.nodes` names it; a unit that names no node (an older kithd's) is taken as it is.
+        // `status.nodes` may be absent on a daemon with no cluster, where "" is both its name and a
+        // replica's missing node, so it cannot say this.)
         let runs = resource
             .status
             .as_ref()
             .and_then(|status| status["containers"].as_array())
-            .is_some_and(|units| units.iter().any(|unit| unit["replica"] == replica));
+            .is_some_and(|units| {
+                units.iter().any(|unit| {
+                    unit["replica"] == replica
+                        && named.is_none_or(|node| unit["node"].as_str().is_none_or(|on| on == node))
+                })
+            });
         if !runs {
             return Err(ApiError::Store(Error::NotFound(format!("{key} replica {replica}"))));
         }
-        let node = resource
-            .status
-            .as_ref()
-            .and_then(|status| status["nodes"][replica.to_string()].as_str());
-        let node = node.unwrap_or_default().to_string();
+        let node = named.unwrap_or_default().to_string();
         let there = state
             .store
             .get(&format!("Node/{node}"))
@@ -1253,8 +1252,27 @@ pub(crate) async fn restart_replica(
         let e = crate::cluster::why(&e);
         ApiError::Store(Error::Io(format!("asking node {node} to restart the replica: {e}")))
     };
-    let answer = asked.and_then(reqwest::Response::error_for_status).map_err(failed)?;
+    let answer = passed_on_answer(asked, &format!("{key} replica {replica}"), &node)?;
     answer.json().await.map(Json).map_err(failed)
+}
+
+/// What a node says to a request passed on to it: its answer, or its refusal. A 404 is the
+/// other node's word that the thing is not there (`what`), and stays a not found here; any other
+/// refusal, or no answer, is an I/O error that names the node.
+fn passed_on_answer(
+    asked: Result<reqwest::Response, reqwest::Error>,
+    what: &str,
+    node: &str,
+) -> Result<reqwest::Response, ApiError> {
+    match asked {
+        Ok(answer) if answer.status() == reqwest::StatusCode::NOT_FOUND => {
+            Err(ApiError::Store(Error::NotFound(what.to_string())))
+        }
+        asked => asked.and_then(reqwest::Response::error_for_status).map_err(|e| {
+            let e = crate::cluster::why(&e);
+            ApiError::Store(Error::Io(format!("asking node {node}: {e}")))
+        }),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1693,6 +1711,30 @@ spec: {size: 1Gi}
             head(&shared).metadata.revision,
             Some(5),
             "a signed rollback with a base changes nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bare Pod whose name is a replica of a Workload is refused by the dry run and by the apply,
+    /// and the apply's refusal is in the audit log as one (the hijack guard is asked on the apply path
+    /// as it is on the dry run's).
+    #[tokio::test]
+    async fn a_hijack_refused_by_the_apply_path_is_in_the_audit_log() {
+        let dir = std::env::temp_dir().join(format!("kithd-hijack-audit-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let web = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {name: web, namespace: default}\n\
+                   spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}\n";
+        let bare = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata:\n  name: web-0\n  namespace: default\n  \
+                    annotations:\n    kith.dev/pod: 'true'\nspec: {replicas: 1, template: {containers: [{name: c, image: i}]}}\n";
+        let one = |text: &str| kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        applied(&shared, &Caller::Admin, vec![one(web)]).await.ok().unwrap();
+        assert!(plan(&shared, &Caller::Admin, vec![one(bare)]).await.is_err());
+        assert!(applied(&shared, &Caller::Admin, vec![one(bare)]).await.is_err());
+        let newest = shared.audit.tail(1).unwrap().remove(0);
+        assert_eq!(
+            (newest["verb"].as_str(), newest["ok"].as_bool()),
+            (Some("apply"), Some(false)),
+            "{newest}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2644,6 +2686,72 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
         assert!(restart_replica(&shared, &Caller::Admin, key, 0, false).await.is_ok());
         assert!(shared.restarts.lock().unwrap().contains(&(key.to_string(), 0)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A replica's unit counts for it only on the node `status.nodes` names for the replica (the
+    /// replica is moving, and the unit on the old node is not one that runs). A unit that names no
+    /// node, from an older kithd, is taken as it is.
+    #[tokio::test]
+    async fn restarting_a_replica_counts_the_unit_on_the_node_that_runs_it() {
+        let dir = std::env::temp_dir().join(format!("kithd-restart-node-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let source = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: {name: web, namespace: default}
+spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
+";
+        let key = "Workload/default/web";
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(source).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            let moving = serde_json::json!({
+                "containers": [{ "name": "c", "replica": 0, "node": "b", "state": "running" }],
+                "nodes": { "0": "a" },
+            });
+            state.store.set_status(key, Some(moving)).unwrap();
+        }
+        // The unit is on b, and the replica is a's: nothing runs here for it.
+        let moving = restart_replica(&shared, &Caller::Admin, key, 0, false).await;
+        assert!(
+            matches!(moving, Err(ApiError::Store(Error::NotFound(_)))),
+            "b's unit is not a's replica"
+        );
+        {
+            let mut state = shared.store.lock().unwrap();
+            let older = serde_json::json!({
+                "containers": [{ "name": "c", "replica": 0, "state": "running" }],
+                "nodes": { "0": "a" },
+            });
+            state.store.set_status(key, Some(older)).unwrap();
+        }
+        // A unit with no node is as it was: it is found (here it is a's, on another node, so it is passed on).
+        let older = restart_replica(&shared, &Caller::Admin, key, 0, false).await;
+        assert!(
+            !matches!(older, Err(ApiError::Store(Error::NotFound(_)))),
+            "{}",
+            older.is_ok()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a node's answer to a passed-on request is here: a 404 is the other node's word that the
+    /// thing is not there, so not found; another refusal, or none, is an I/O error; an answer is kept.
+    #[test]
+    fn a_passed_on_404_is_not_found_and_other_refusals_are_io_errors() {
+        let answer = |status: u16| {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(String::new())
+                .unwrap();
+            Ok::<_, reqwest::Error>(reqwest::Response::from(response))
+        };
+        let asked = |status: u16| passed_on_answer(answer(status), "Workload/default/web replica 0", "b");
+        assert!(matches!(asked(404), Err(ApiError::Store(Error::NotFound(_)))));
+        assert!(matches!(asked(500), Err(ApiError::Store(Error::Io(_)))));
+        assert!(asked(200).is_ok());
     }
 
     #[test]
