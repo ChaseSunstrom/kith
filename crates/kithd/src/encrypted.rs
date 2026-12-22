@@ -1246,15 +1246,11 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             }
             false => Vec::new(),
         };
-        let (mine, peers, forgot) = {
+        let (mine, peers, forgot, worker_keys) = {
             let held = shared.store.lock().expect("a handler panicked holding the store");
-            // A worker that was a control node before deletes what it kept then.
-            if crate::access::is_worker(&held.store, &me) {
-                let kept = state.join("volume-keys");
-                if kept.exists() && std::fs::remove_dir_all(&kept).is_ok() {
-                    eprintln!("kithd: this node is a worker: the volume keys it kept are deleted");
-                }
-            }
+            // A worker that was a control node before deletes what it kept then, once its store has
+            // caught up (below): a store that is behind may not yet know what it is a worker of.
+            let worker_keys = crate::access::is_worker(&held.store, &me) && state.join("volume-keys").exists();
             let now = std::time::Instant::now();
             let leader = led && shared.raft.metrics().borrow().current_leader.is_some();
             let forgot = match clock.seconds(now, crate::clock::now_us()) {
@@ -1267,6 +1263,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 crate::volumes::encrypted(&held.store, &me),
                 keepers(&held.store, &me),
                 forgot,
+                worker_keys,
             )
         };
         if timers.dirty {
@@ -1289,7 +1286,28 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 eprintln!("kithd: could not persist volume deletion times, retrying");
             }
         }
-        if !forgot.is_empty() && !timers.dirty {
+        // Erasing (and a worker's keys) waits until this store holds what the leader committed: a store
+        // that is behind may not have a Volume that was deleted and created again while this node was
+        // away, so erasing on "a leader is known" can destroy its data. A round that cannot say so erases
+        // nothing and keeps its timers: `due` finds the same copies again next round.
+        let erasing = !forgot.is_empty() && !timers.dirty;
+        let caught_up = match erasing || worker_keys {
+            false => true,
+            true => match crate::cluster::committed_here(&shared).await {
+                Ok(()) => true,
+                Err(why) => {
+                    eprintln!("kithd: not erasing volume data this round, the store is not known to be current: {why}");
+                    false
+                }
+            },
+        };
+        if worker_keys && caught_up {
+            let kept = state.join("volume-keys");
+            if std::fs::remove_dir_all(&kept).is_ok() {
+                eprintln!("kithd: this node is a worker: the volume keys it kept are deleted");
+            }
+        }
+        if erasing && caught_up {
             let at = state.clone();
             let current = shared.clone();
             let erased = tokio::task::spawn_blocking(move || {
