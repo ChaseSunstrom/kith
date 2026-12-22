@@ -69,6 +69,14 @@ fn durable(step: &str) {
     DURABLE.with(|log| log.borrow_mut().push(step.to_string()));
 }
 
+/// Runs the sync that makes one step of an unpack durable, and notes the step once it has run:
+/// the note is not made without the sync.
+fn synced(step: &str, sync: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    sync()?;
+    durable(step);
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct ImageStore {
     root: PathBuf,
@@ -1174,20 +1182,19 @@ fn unpack_with(
             share(&staging.join("rootfs"), index, |from, to| fs::hard_link(from, to));
         }
         // Durable before the marker says the image is whole: after a power cut the marker must
-        // not sit over a tree the disk never got. (One call for the filesystem, not one per file.)
-        let tree = std::fs::File::open(staging.join("rootfs")).ctx("unpacking")?;
-        rustix::fs::syncfs(&tree).ctx("unpacking")?;
-        durable("tree");
+        // not sit over a tree the disk never got. The tree is one syncfs, which writes the whole
+        // filesystem holding the store (whatever else is dirty on it waits too: the cost of it is
+        // not measured on a busy disk).
+        let tree = File::open(staging.join("rootfs")).ctx("unpacking")?;
+        synced("tree", || Ok(rustix::fs::syncfs(&tree)?)).ctx("unpacking")?;
         // The marker that the image is complete, so it is written last. It says the layers
         // it was made of, and the unpack that made it: a removal takes the ones no other image
         // was, and a later unpack can tell the trees an earlier one left.
         let marker = staging.join("config.json");
         let text = serde_json::json!({ "layers": names, "unpack": UNPACK_VERSION });
         fs::write(&marker, text.to_string()).ctx("unpacking")?;
-        File::open(&marker).and_then(|file| file.sync_all()).ctx("unpacking")?;
-        durable("config");
-        File::open(staging).and_then(|dir| dir.sync_all()).ctx("unpacking")?;
-        durable("dir");
+        synced("config", || File::open(&marker).and_then(|file| file.sync_all())).ctx("unpacking")?;
+        synced("dir", || File::open(staging).and_then(|dir| dir.sync_all())).ctx("unpacking")?;
         match fs::rename(staging, target) {
             // Another pull of the same image finished first; theirs is as good as ours.
             Err(_) if target.join("config.json").exists() => return Ok(()),
@@ -1196,9 +1203,8 @@ fn unpack_with(
         durable("renamed");
         // The rename is on disk too, or a reboot can undo it while the marker stays.
         if let Some(parent) = target.parent() {
-            File::open(parent).and_then(|dir| dir.sync_all()).ctx("unpacking")?;
+            synced("images", || File::open(parent).and_then(|dir| dir.sync_all())).ctx("unpacking")?;
         }
-        durable("images");
         Ok(())
     })();
     let _ = fs::remove_dir_all(staging); // already renamed away when all went well
