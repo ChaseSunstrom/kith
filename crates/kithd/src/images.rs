@@ -221,22 +221,11 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
     let pieces = packed.map_err(|e| e.to_string())??;
     let mut resources = Vec::new();
     for (_, blob, size) in &pieces {
-        let key = format!("Blob/{}/{blob}", job.namespace);
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        // (The same bytes as a Blob that is there: it is that Blob, whoever made it.)
-        if state.store.get(&key).is_some() {
-            continue;
-        }
-        let mut spec = json!({ "size": size });
-        if let Some(copies) = job.spec.copies {
-            spec["copies"] = copies.into();
-        }
-        let wanted = json!({
-            "apiVersion": "kith.dev/v1", "kind": "Blob",
-            "metadata": { "name": blob, "namespace": job.namespace, "annotations": { crate::blobs::MADE_BY: crate::blobs::IMAGE } },
-            "spec": spec,
-        });
-        resources.push(serde_json::from_value(wanted).map_err(|e| e.to_string())?);
+        // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
+        // raised to what this Image asks.)
+        let wanted = crate::blobs::wanted(&state.store, &job.namespace, blob, *size, crate::blobs::IMAGE, job.spec.copies)?;
+        resources.extend(wanted);
     }
     if !resources.is_empty() {
         let at = kith_api::store::now();

@@ -878,28 +878,15 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     let archived = tokio::task::spawn_blocking(move || archive(from.held(), &into)).await;
     let (blob, size) = archived.map_err(|e| e.to_string())??;
     let Some(bucket) = bucket else {
-        let key = format!("Blob/{}/{blob}", job.namespace);
-        let there = shared
-            .store
-            .lock()
-            .expect("a handler panicked holding the store")
-            .store
-            .get(&key)
-            .is_some();
-        // (The same bytes as a Blob that is there: it is that Blob, whoever made it.)
-        if !there {
-            let mut spec = json!({ "size": size });
-            if let Some(copies) = job.spec.copies {
-                spec["copies"] = copies.into();
-            }
-            let wanted = json!({
-                "apiVersion": "kith.dev/v1", "kind": "Blob",
-                "metadata": { "name": blob, "namespace": job.namespace, "annotations": { crate::blobs::MADE_BY: crate::blobs::BACKUP } },
-                "spec": spec,
-            });
-            let resources = vec![serde_json::from_value(wanted).map_err(|e| e.to_string())?];
+        // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
+        // raised to what this Backup asks.)
+        let wanted = {
+            let state = shared.store.lock().expect("a handler panicked holding the store");
+            crate::blobs::wanted(&state.store, &job.namespace, &blob, size, crate::blobs::BACKUP, job.spec.copies)?
+        };
+        if let Some(resource) = wanted {
             let applied = crate::raft::as_node(shared.write(Command::Apply {
-                resources,
+                resources: vec![resource],
                 at: kith_api::store::now(),
             }))
             .await;

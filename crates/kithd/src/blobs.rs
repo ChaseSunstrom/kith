@@ -181,6 +181,41 @@ fn wants(store: &kith_api::store::Store) -> BTreeMap<String, Want> {
     wants
 }
 
+/// What a make of an Image or a Backup applies for its Blob `name` of `size` in `namespace`,
+/// made by `who`, asking for `copies`: the Blob when there is none yet, and the Blob that is
+/// there with its copies raised when this asks for more than it holds. Copies only go up (the
+/// Blob keeps what a user or another maker set), and its mark and status stay as they are.
+pub(crate) fn wanted(
+    store: &kith_api::store::Store,
+    namespace: &str,
+    name: &str,
+    size: u64,
+    who: &str,
+    copies: Option<u32>,
+) -> Result<Option<kith_api::Resource>, String> {
+    if let Some(there) = store.get(&format!("Blob/{namespace}/{name}")) {
+        let holds = there.spec["copies"].as_u64().unwrap_or(COPIES as u64);
+        return Ok(match copies {
+            Some(copies) if u64::from(copies) > holds => {
+                let mut raised = there.clone();
+                raised.spec["copies"] = copies.into();
+                Some(raised)
+            }
+            _ => None,
+        });
+    }
+    let mut spec = json!({ "size": size });
+    if let Some(copies) = copies {
+        spec["copies"] = copies.into();
+    }
+    let wanted = json!({
+        "apiVersion": "kith.dev/v1", "kind": "Blob",
+        "metadata": { "name": name, "namespace": namespace, "annotations": { MADE_BY: who } },
+        "spec": spec,
+    });
+    serde_json::from_value(wanted).map(Some).map_err(|e| e.to_string())
+}
+
 /// What `me`, holding `have`, does this round: (fetch NAME from one of NODES, remove NAME).
 fn plan(
     wants: &BTreeMap<String, Want>,
@@ -1124,6 +1159,33 @@ mod tests {
         let want = &wants[&name];
         assert_eq!((want.copies, want.keys.len()), (3, 2));
         assert_eq!(want.keys[1].1, BTreeSet::from(["a".to_string()]));
+    }
+
+    /// A make of an Image or a Backup raises the Blob it names to the copies it asks, and lowers
+    /// none: what the replication plan reads is the Blob's own copies, whoever made it.
+    #[test]
+    fn a_make_raises_a_blob_to_the_copies_it_asks_and_never_lowers_one() {
+        let name = "ef".repeat(31);
+        let mut store = kith_api::store::Store::default();
+        let apply = |store: &mut kith_api::store::Store, made: Option<kith_api::Resource>| {
+            if let Some(resource) = made {
+                kith_store::run(store, Command::Apply { resources: vec![resource], at: 0 }).unwrap();
+            }
+        };
+        // An Image asking for one copy makes its Blob with one.
+        let made = wanted(&store, "default", &name, 2, IMAGE, Some(1)).unwrap();
+        apply(&mut store, made);
+        assert_eq!(wants(&store)[&name].copies, 1);
+        // A Backup of the same bytes asking for three raises it, and keeps the mark of who made it.
+        let raised = wanted(&store, "default", &name, 2, BACKUP, Some(3)).unwrap();
+        assert!(raised.is_some(), "a Blob of one copy is not raised to the three asked");
+        apply(&mut store, raised);
+        assert!(made_by(store.get(&format!("Blob/default/{name}")).unwrap(), IMAGE), "the mark changed");
+        assert_eq!(wants(&store)[&name].copies, 3, "the replication plan still reads one copy");
+        // Asking for fewer, or none, lowers nothing.
+        assert!(wanted(&store, "default", &name, 2, IMAGE, Some(2)).unwrap().is_none());
+        assert!(wanted(&store, "default", &name, 2, IMAGE, None).unwrap().is_none());
+        assert_eq!(wants(&store)[&name].copies, 3);
     }
 
     const BYTES: &[u8] = b"the first half of a blob, and then the rest of it";
