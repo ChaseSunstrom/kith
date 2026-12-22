@@ -92,6 +92,7 @@
 {"u":"guide/api.html#controllers-and-admission-in-webassembly","t":"Resources and the language","h":"Controllers and admission, in WebAssembly"},
 {"u":"guide/kubernetes.html","t":"Coming from Kubernetes, Helm, Proxmox or compose","h":""},
 {"u":"guide/kubernetes.html#kubectl-and-helm-as-they-are","t":"Coming from Kubernetes, Helm, Proxmox or compose","h":"kubectl and Helm, as they are"},
+{"u":"guide/kubernetes.html#when-an-exec-client-leaves","t":"Coming from Kubernetes, Helm, Proxmox or compose","h":"When an exec client leaves"},
 {"u":"guide/kubernetes.html#importing-from-kubernetes-and-helm","t":"Coming from Kubernetes, Helm, Proxmox or compose","h":"Importing from Kubernetes and Helm"},
 {"u":"guide/kubernetes.html#from-a-docker-compose-file","t":"Coming from Kubernetes, Helm, Proxmox or compose","h":"From a docker-compose file"},
 {"u":"guide/kubernetes.html#from-docker-containers","t":"Coming from Kubernetes, Helm, Proxmox or compose","h":"From Docker containers"},

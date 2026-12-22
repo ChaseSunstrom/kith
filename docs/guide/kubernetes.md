@@ -90,6 +90,18 @@ would be, for the kith kind it means, by the Roles bound to the certificate's Id
 PersistentVolumeClaim on Volume). Kubernetes's Roles and ServiceAccounts give nothing. What
 kith's own files made is not shown as a Kubernetes object, nor written over through this API.
 
+### When an exec client leaves
+
+Closing `kubectl exec` ends the command. On a node with a private cgroup for the
+session, kithd also stops its children, even those that started a new session.
+If a rootless node cannot create that cgroup, it can stop only the command
+and its process group. A child that started another session may keep running.
+
+If a command stops reading stdin, kithd reads ahead up to 2 MiB so it can
+still notice a disconnect. At that limit, 30 seconds without progress ends
+the session, even if the client is still connected. Each successful write
+to the command starts a new wait.
+
 ## Importing from Kubernetes and Helm
 
 `kith import k8s -f manifests.yaml` (`-f -` reads stdin; `-f` may repeat; a `List` is unwrapped)

@@ -444,29 +444,9 @@ impl Leaf {
     }
 }
 
-/// Kills everything in the cgroup `path`: `cgroup.kill` (Linux 5.14), and where that cannot be
-/// written, a SIGKILL to each pid in `cgroup.procs` (not atomic against a fork: a program that
-/// forks as fast as it is killed can leave a child, which the process group still catches).
-/// A cgroup that is gone is nothing to kill.
 fn kill_cgroup(path: &Path) {
-    // (No `create`: on a cgroup the file is there, and where it is not, there is no cgroup.)
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path.join("cgroup.kill"))
-        .and_then(|mut file| std::io::Write::write_all(&mut file, b"1"));
-    let Err(e) = written else { return };
-    if e.kind() == std::io::ErrorKind::NotFound {
-        return;
-    }
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if first(&SAID) {
-        eprintln!(
-            "kithd: run: cannot write cgroup.kill ({e}): killing each process of a run's cgroup instead (said once)"
-        );
-    }
-    let procs = std::fs::read_to_string(path.join("cgroup.procs")).unwrap_or_default();
-    for pid in procs.lines().filter_map(|pid| pid.trim().parse::<i32>().ok()) {
-        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
+    if let Err(e) = kith_runtime::kill_cgroup(path) {
+        eprintln!("kithd: run: cannot end the run's cgroup: {e}");
     }
 }
 
@@ -760,6 +740,10 @@ spec: {role: other-jobber, subjects: [carol]}
         }
 
         pub(crate) async fn new(tag: &str) -> World {
+            Self::with_router(tag, cluster::node_router).await
+        }
+
+        pub(crate) async fn with_router(tag: &str, router: fn(Arc<Shared>) -> axum::Router) -> World {
             // Leave room for migration sockets under each node's replica directory.
             let dir = crate::scratch::Scratch::short(&format!("run-{tag}"));
             let ca = Ca::create().unwrap();
@@ -782,7 +766,7 @@ spec: {role: other-jobber, subjects: [carol]}
                 let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = tcp.local_addr().unwrap().port();
                 let listener = cluster::listen(tcp, pki::server_config(&me).unwrap()).unwrap();
-                let app = cluster::node_router(shared.clone()).into_make_service_with_connect_info::<Peer>();
+                let app = router(shared.clone()).into_make_service_with_connect_info::<Peer>();
                 tokio::spawn(async move { drop(axum::serve(listener, app).await) });
                 nodes.push((shared, port));
             }

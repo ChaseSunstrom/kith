@@ -389,6 +389,14 @@ Only the newest version is fixed. There are no security releases of older ones.
   the host's own ports. The `exec` right on a NodeWorkload opens nothing:
   a NodeWorkload's pod runs on the host, not in a container, so `exec`, `cp` and `port-forward`
   into it are refused (501), and `kith run` is the way onto its node.
+- **Exec session cleanup.** The process joins a child cgroup under the container's limits
+  before it can fork. On disconnect, kithd ends that cgroup with `cgroup.kill`. A terminal
+  gets a hangup first. When the kernel cannot perform that operation, kithd signals the
+  listed processes individually. A child forked during that fallback may survive. Without
+  a writable cgroup on a rootless node, a child that leaves the process group can also
+  survive. A command that finishes normally can leave background work in the container.
+  The node reads ahead up to 2 MiB when a command blocks stdin. At the limit, 30 seconds
+  without write progress ends the session.
 - **A VM's live migration is taken only from the node the store places the replica on.** The
   migration stream arrives over `/v1/pod-hop` from a node (a person is refused); the target
   reads its own store's placement of that replica and refuses (403, audited) any other sending

@@ -23,9 +23,8 @@
 //! Not carried, said in that Status: attach to the main process, and a NodeWorkload's exec unit
 //! (it runs on the host, not in a container; its containers are entered as any other).
 //!
-//! A process whose client has gone is killed (`pump` ends it, and `hop` ends one whose upgrade
-//! fails), but not while kithd is blocked writing its stdin: that one ends when it does.
-//! ponytail: its kill is the process's own, not what it started in turn.
+//! When the client leaves, the session ends with its processes. A blocked stdin
+//! still reads ahead for the client's close within the bound in [`HELD`].
 
 use crate::Shared;
 use crate::access::Caller;
@@ -273,14 +272,16 @@ fn place(shared: &Shared, namespace: &str, pod: &str, container: Option<&str>) -
     })
 }
 
+type Enter = fn(&str, &[String], kith_runtime::Options) -> Result<Entered, String>;
+
 /// Enters the container `id`, off the runtime's threads: it forks and waits for a helper.
-async fn enter(id: String, ask: &Ask) -> Result<Entered, Failed> {
+async fn enter(id: String, ask: &Ask, start: Enter) -> Result<Entered, Failed> {
     let options = kith_runtime::Options {
         tty: ask.tty.then_some(WINDOW),
         root: ask.root,
     };
     let command = ask.command.clone();
-    let entered = tokio::task::spawn_blocking(move || crate::root_part::enter(&id, &command, options)).await;
+    let entered = tokio::task::spawn_blocking(move || start(&id, &command, options)).await;
     match entered {
         Ok(Ok(entered)) => Ok(entered),
         Ok(Err(why)) => Err(Failed::new(422, "Invalid", why)),
@@ -362,7 +363,10 @@ async fn prepare(
     let ask = Ask::parse(query)?;
     let placed = place(shared, namespace, pod, ask.container.as_deref())?;
     let Some(there) = &placed.there else {
-        return Ok(Run::Here(enter(placed.id, &ask).await?, ask.stdin));
+        return Ok(Run::Here(
+            enter(placed.id, &ask, crate::root_part::enter).await?,
+            ask.stdin,
+        ));
     };
     // The replica is on another node: its session is that node's, and this one passes the bytes.
     send(shared, who, namespace, pod, Spec::Exec(ask), &placed.node, there)
@@ -445,8 +449,12 @@ pub(crate) enum Spec {
 pub async fn hop(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
-    mut request: Request,
+    request: Request,
 ) -> Response {
+    answer_hop(shared, peer, request, crate::root_part::enter).await
+}
+
+async fn answer_hop(shared: Arc<Shared>, peer: Peer, mut request: Request, start: Enter) -> Response {
     let say = |status, why: String| refuse(status, why).into_response();
     let Some(Subject::Node(from, ..)) = peer.subject else {
         return say(StatusCode::FORBIDDEN, "this is for the cluster's nodes".into());
@@ -524,7 +532,7 @@ pub async fn hop(
     }
     // (Past the gate: what is asked is done here, or refused with a status that says why.)
     let done = match hop.spec {
-        Spec::Exec(ask) => exec_here(&shared, &hop.namespace, &hop.pod, &hop.caller, ask, upgrade).await,
+        Spec::Exec(ask) => exec_here(&shared, &hop.namespace, &hop.pod, &hop.caller, ask, start, upgrade).await,
         // (A NodeWorkload's unit runs on the host: there is no pod to connect to.)
         Spec::Connect { .. } if holder == "NodeWorkload" => {
             let why = "port-forward does not reach a NodeWorkload's unit, which runs on the host";
@@ -564,6 +572,7 @@ async fn exec_here(
     pod: &str,
     caller: &str,
     ask: Ask,
+    start: Enter,
     upgrade: hyper::upgrade::OnUpgrade,
 ) -> Result<(), (StatusCode, String)> {
     let no = |failed: Failed, code| (code, failed.message);
@@ -580,7 +589,7 @@ async fn exec_here(
         .sessions
         .take(caller)
         .map_err(|failed| no(failed, StatusCode::TOO_MANY_REQUESTS))?;
-    let run = enter(placed.id, &ask)
+    let run = enter(placed.id, &ask, start)
         .await
         .map_err(|failed| no(failed, StatusCode::UNPROCESSABLE_ENTITY))?;
     let (stop, stdin) = (shared.stop.subscribe(), ask.stdin);
@@ -592,7 +601,7 @@ async fn exec_here(
                 pump(from, to, run, stdin, stop).await;
             }
             // The client never took the connection: nobody is left to end the process.
-            Err(_) => run.kill(),
+            Err(_) => run.disconnect(),
         }
     });
     Ok(())
@@ -714,6 +723,79 @@ type Stdin = Box<dyn AsyncWrite + Unpin + Send>;
 /// Where its output comes from.
 type Output = Box<dyn AsyncRead + Unpin + Send>;
 
+/// While the program's stdin is blocked, read up to two more frames' worth of
+/// bytes to notice a disconnect. At that limit allow a slow reader to keep
+/// making progress, but bound the time a stalled session holds a slot.
+const HELD: usize = 2 * FRAME_MAX;
+const INPUT_STALL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Input {
+    buf: Vec<u8>,
+    at: usize,
+    // End of the frames already checked for Close while waiting on stdin.
+    checked: usize,
+}
+
+enum Fed {
+    Sent,
+    PipeClosed,
+    Gone,
+}
+
+impl Input {
+    async fn read(&mut self, from: &mut (impl AsyncRead + Unpin)) -> bool {
+        // Compact only on a read, never shift the whole queue for every small frame.
+        if self.at >= self.buf.len() / 2 {
+            self.buf.drain(..self.at);
+            self.checked = self.checked.saturating_sub(self.at);
+            self.at = 0;
+        }
+        let mut chunk = [0u8; 16 << 10];
+        let room = chunk.len().min(HELD - (self.buf.len() - self.at));
+        match from.read(&mut chunk[..room]).await {
+            Ok(0) | Err(_) => false,
+            Ok(n) => {
+                self.buf.extend_from_slice(&chunk[..n]);
+                true
+            }
+        }
+    }
+
+    // Polled only when stdin is blocked. Look for a close without taking the
+    // frames away from listen. At the limit, each successful write cancels the timer.
+    async fn ahead(&mut self, from: &mut (impl AsyncRead + Unpin)) -> bool {
+        self.checked = self.checked.max(self.at);
+        loop {
+            match websocket::decode(&self.buf[self.checked..], true, FRAME_MAX) {
+                Ok(Some((frame, used))) if frame.op != Op::Close => self.checked += used,
+                Ok(None) => break,
+                _ => return false,
+            }
+        }
+        if self.buf.len() - self.at == HELD {
+            tokio::time::sleep(INPUT_STALL).await;
+            return false;
+        }
+        self.read(from).await
+    }
+
+    async fn feed(&mut self, from: &mut (impl AsyncRead + Unpin), pipe: &mut Stdin, mut data: &[u8]) -> Fed {
+        while !data.is_empty() {
+            let written = tokio::select! {
+                biased;
+                n = pipe.write(data) => n,
+                more = self.ahead(from) => if more { continue } else { return Fed::Gone },
+            };
+            match written {
+                Ok(0) | Err(_) => return Fed::PipeClosed,
+                Ok(n) => data = &data[n..],
+            }
+        }
+        Fed::Sent
+    }
+}
+
 /// Reads the client's frames until it closes or ends. What is on channel 0 goes to `stdin`,
 /// `[255, 0]` ends it, and what is on channel 4 sizes `pty`; a ping is answered with its pong. (A
 /// message in parts keeps the channel its first part named.)
@@ -724,11 +806,11 @@ async fn listen<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     pty: Option<Pty>,
     mut exited: watch::Receiver<bool>,
 ) {
-    let (mut buf, mut channel) = (Vec::new(), None);
+    let (mut input, mut channel) = (Input::default(), None);
     loop {
-        match websocket::decode(&buf, true, FRAME_MAX) {
+        match websocket::decode(&input.buf[input.at..], true, FRAME_MAX) {
             Ok(Some((frame, used))) => {
-                buf.drain(..used);
+                input.at += used;
                 let data = match frame.op {
                     Op::Close => return,
                     Op::Ping => {
@@ -746,33 +828,33 @@ async fn listen<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                             if *first == 255 && rest.first() == Some(&0) {
                                 stdin = None;
                             }
-                            rest.to_vec()
+                            rest
                         }
                         None => continue,
                     },
-                    Op::Continue => frame.payload,
+                    Op::Continue => &frame.payload[..],
                 };
                 match channel {
                     Some(0) => {
-                        if let Some(pipe) = stdin.as_mut()
-                            && pipe.write_all(&data).await.is_err()
-                        {
-                            stdin = None;
+                        if let Some(pipe) = stdin.as_mut() {
+                            match input.feed(&mut from, pipe, data).await {
+                                Fed::Sent => {}
+                                Fed::PipeClosed => stdin = None,
+                                Fed::Gone => return,
+                            }
                         }
                     }
                     Some(4) => {
                         if let Some(pty) = &pty {
-                            pty.resize(&data);
+                            pty.resize(data);
                         }
                     }
                     _ => {}
                 }
             }
             Ok(None) => {
-                let mut chunk = [0u8; 16 << 10];
-                match from.read(&mut chunk).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                if !input.read(&mut from).await {
+                    return;
                 }
             }
             Err(_) => return,
@@ -906,7 +988,7 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         run.hangup();
                         let _ = tokio::time::timeout(HANGUP, &mut wait).await;
                     }
-                    run.kill();
+                    run.disconnect();
                     return None;
                 }
                 (&mut wait).await
@@ -931,12 +1013,12 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 run.hangup();
                 let _ = tokio::time::timeout(HANGUP, &mut wait).await;
             }
-            run.kill();
+            run.disconnect();
             return;
         }
         // (Its guard is not `Send`, and the arm above awaits.)
         _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => {
-            run.kill();
+            run.disconnect();
             return;
         }
     };
@@ -956,7 +1038,7 @@ mod tests {
     use tokio::io::{DuplexStream, ReadBuf};
 
     /// The next frame the server sends, read from `client` with what `buf` already holds.
-    async fn frame(client: &mut DuplexStream, buf: &mut Vec<u8>) -> websocket::Frame {
+    async fn frame(client: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> websocket::Frame {
         loop {
             match websocket::decode(buf, false, FRAME_MAX) {
                 Ok(Some((frame, used))) => {
@@ -1199,6 +1281,21 @@ spec: {adminKey: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         pod: &str,
         spec: &Value,
     ) -> (u16, String) {
+        let reply = signed_response(client, port, cluster, key, caller, pod, spec).await;
+        let status = reply.status().as_u16();
+        let said: Value = reply.json().await.unwrap_or_default();
+        (status, said["error"].as_str().unwrap_or_default().to_string())
+    }
+
+    async fn signed_response(
+        client: &reqwest::Client,
+        port: u16,
+        cluster: &str,
+        key: &str,
+        caller: &str,
+        pod: &str,
+        spec: &Value,
+    ) -> reqwest::Response {
         use base64::Engine;
         use rustls::pki_types::pem::PemObject;
         let body =
@@ -1222,7 +1319,7 @@ spec: {adminKey: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         .unwrap();
         let sig = base64::engine::general_purpose::STANDARD.encode(pair.sign(&rng, message.as_bytes()).unwrap());
         let signed = format!("v1; who={caller}; target=b; expires={expires}; nonce={nonce}; sig={sig}");
-        let reply = client
+        client
             .post(format!("https://127.0.0.1:{port}{POD_HOP}"))
             .header(header::CONNECTION, "upgrade")
             .header(header::UPGRADE, PROTOCOL)
@@ -1231,10 +1328,7 @@ spec: {adminKey: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
             .body(body)
             .send()
             .await
-            .unwrap();
-        let status = reply.status().as_u16();
-        let said: Value = reply.json().await.unwrap_or_default();
-        (status, said["error"].as_str().unwrap_or_default().to_string())
+            .unwrap()
     }
 
     /// What the node the hop is sent to answers when it is asked as node a: the status and what it says.
@@ -1522,6 +1616,224 @@ spec: {role: rooter, subjects: [dana]}
 
         let (status, why) = signed().await;
         assert_eq!(status, 422, "given back: the hop goes on again ({why})");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pod_exec_stdin_blocked_past_the_read_ahead_is_bounded() {
+        let frame = websocket::encode(Op::Binary, &vec![0; 64 << 10], Some([1, 2, 3, 4]));
+        let queued = frame.repeat(40);
+        let mut from = queued.as_slice();
+        let (pipe, _reader) = tokio::io::duplex(1);
+        let mut pipe: Stdin = Box::new(pipe);
+        let mut input = Input::default();
+        let since = tokio::time::Instant::now();
+        assert!(matches!(input.feed(&mut from, &mut pipe, b"ab").await, Fed::Gone));
+        assert_eq!(queued.len() - from.len(), HELD);
+        assert_eq!(since.elapsed(), INPUT_STALL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pod_exec_stdin_blocked_at_limit_waits_only_while_progress_continues() {
+        let mask = Some([1, 2, 3, 4]);
+        // Each masked frame has 14 bytes of header.
+        let frame = websocket::encode(Op::Binary, &vec![0; FRAME_MAX - 14], mask);
+        let mut input = Input {
+            buf: frame.repeat(2),
+            ..Input::default()
+        };
+        assert_eq!(input.buf.len(), HELD);
+        let (mut from, _client) = tokio::io::duplex(1);
+        let (pipe, mut reader) = tokio::io::duplex(1);
+        let mut pipe: Stdin = Box::new(pipe);
+        let slow = tokio::spawn(async move {
+            for _ in 0..2 {
+                tokio::time::sleep(INPUT_STALL * 2 / 3).await;
+                reader.read_exact(&mut [0]).await.unwrap();
+            }
+            reader
+        });
+        assert!(matches!(input.feed(&mut from, &mut pipe, b"abc").await, Fed::Sent));
+        let _reader = slow.await.unwrap();
+        let since = tokio::time::Instant::now();
+        assert!(matches!(input.feed(&mut from, &mut pipe, b"d").await, Fed::Gone));
+        assert_eq!(since.elapsed(), INPUT_STALL);
+    }
+
+    /// The frames of a session until its Status: what the process wrote on channels 1 and 2, and the Status.
+    async fn until_status(client: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> (String, String, Value) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        loop {
+            let said = tokio::time::timeout(Duration::from_secs(10), frame(client, buf)).await;
+            let said = said.expect("the session says how it ended");
+            assert_eq!(said.op, Op::Binary, "{said:?}");
+            let (channel, data) = said.payload.split_first().unwrap();
+            match channel {
+                1 => out.extend_from_slice(data),
+                2 => err.extend_from_slice(data),
+                3 => {
+                    let status = serde_json::from_slice(data).unwrap();
+                    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+                    return (text(out), text(err), status);
+                }
+                other => panic!("channel {other}"),
+            }
+        }
+    }
+
+    /// The close that follows the Status, and the client's own back.
+    async fn close(client: &mut (impl AsyncRead + AsyncWrite + Unpin), buf: &mut Vec<u8>) {
+        assert_eq!(frame(client, buf).await.op, Op::Close);
+        let closing = websocket::encode(Op::Close, &websocket::close_body(1000, ""), Some([4, 3, 2, 1]));
+        client.write_all(&closing).await.unwrap();
+    }
+
+    // Substitute only the final container entry in this pair of test nodes.
+    // Run fixed commands regardless of the contents of the request.
+    fn local_entry(_: &str, argv: &[String], _: kith_runtime::Options) -> Result<Entered, String> {
+        let script = if argv == ["success"] {
+            "echo out"
+        } else if argv == ["failure"] {
+            "echo out; echo err >&2; exit 3"
+        } else {
+            return Err("unexpected test command".into());
+        };
+        Entered::on_host(&["sh", "-c", script], None).map_err(|e| e.to_string())
+    }
+
+    async fn far_world(tag: &str, signed: bool) -> crate::api::run::tests::World {
+        let world = crate::api::run::tests::World::with_router(tag, |shared| {
+            axum::Router::new()
+                .route(
+                    POD_HOP,
+                    axum::routing::post(|State(shared), ConnectInfo(peer), request: Request| {
+                        answer_hop(shared, peer, request, local_entry)
+                    }),
+                )
+                .with_state(shared)
+        })
+        .await;
+        world.user(if signed { "erin" } else { "alice" });
+        for shared in [&world.a, &world.b] {
+            let mut state = shared.store.lock().unwrap();
+            for source in [HOP_STORE, SIGNED_STORE].into_iter().take(if signed { 2 } else { 1 }) {
+                for resource in kith_api::Resource::from_source(source).unwrap() {
+                    state.store.apply(resource.unwrap()).unwrap();
+                }
+            }
+            let unit = json!({"replica": 0, "node": "b", "state": "running"});
+            state
+                .store
+                .set_status(
+                    "Workload/default/web",
+                    Some(json!({"nodes": {"0": "b"}, "containers": [unit]})),
+                )
+                .unwrap();
+        }
+        world
+    }
+
+    #[tokio::test]
+    async fn pod_exec_hop_far_node_carries_both_outputs_and_status() {
+        let world = far_world("exec-far", false).await;
+        for (command, success) in [("success", true), ("failure", false)] {
+            let (server, mut client) = tokio::io::duplex(1 << 16);
+            let serving = tokio::spawn(session(
+                world.a.clone(),
+                Caller::named("alice").unwrap(),
+                "exec".into(),
+                "default".into(),
+                "web-0".into(),
+                format!("command={command}&stdin=false"),
+                server,
+            ));
+            let mut buf = Vec::new();
+            let (out, err, status) = until_status(&mut client, &mut buf).await;
+            assert_eq!(out, "out\n", "{status}");
+            if success {
+                assert_eq!(status["status"], "Success", "{status}");
+                assert!(err.is_empty());
+            } else {
+                assert_eq!(err, "err\n");
+                assert_eq!(status["reason"], "NonZeroExitCode", "{status}");
+                assert_eq!(status["details"]["causes"][0]["message"], "3");
+            }
+            close(&mut client, &mut buf).await;
+            client.shutdown().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), serving)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pod_exec_hop_far_node_under_signing_required() {
+        let world = far_world("exec-signed", true).await;
+        let client = &world.a.cluster.as_ref().unwrap().client;
+        let cluster = crate::pki::fingerprint(&world.b.cluster.as_ref().unwrap().me.ca).unwrap();
+        let spec = json!({"exec": {"command": ["success"], "container": null, "stdin": false}});
+        let key = world.key_of("erin");
+        let reply = signed_response(client, world.b_port, &cluster, &key, "erin", "web-0", &spec).await;
+        assert_eq!(reply.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut io = reply.upgrade().await.unwrap();
+        let mut buf = Vec::new();
+        let (out, err, status) = until_status(&mut io, &mut buf).await;
+        assert_eq!(status["status"], "Success", "{status}");
+        assert_eq!(out, "out\n");
+        assert!(err.is_empty());
+        close(&mut io, &mut buf).await;
+    }
+
+    // Fill the caller's last slot with a command whose pipe cannot take the whole first
+    // frame. The next client must be able to take that slot when this one leaves.
+    async fn blocked_input(close: bool) {
+        let sessions = Arc::new(Sessions::default());
+        let _busy: Vec<_> = (1..PER_CALLER).map(|_| sessions.take("sam").unwrap()).collect();
+        let last = sessions.take("sam").unwrap();
+        assert!(sessions.take("sam").is_err());
+        let run = Entered::on_host(&["sleep", "30"], None).unwrap();
+        let pid = run.pid();
+        let (server, mut client) = tokio::io::duplex(16 << 10);
+        let (_stop, stopping) = watch::channel(false);
+        let serving = tokio::spawn(async move {
+            let _slot = last;
+            let (from, to) = tokio::io::split(server);
+            pump(from, to, run, true, stopping).await;
+        });
+        let mask = Some([1, 2, 3, 4]);
+        let frame = websocket::encode(Op::Binary, &vec![0; 256 << 10], mask);
+        client.write_all(&frame).await.unwrap();
+        if close {
+            client
+                .write_all(&websocket::encode(Op::Close, &[], mask))
+                .await
+                .unwrap();
+        } else {
+            client.shutdown().await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), serving)
+            .await
+            .expect("blocked stdin must not hold the slot after disconnect")
+            .unwrap();
+        let _next = sessions.take("sam").expect("the caller can start another session");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let path = std::path::PathBuf::from(format!("/proc/{pid}"));
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session process was reaped");
+    }
+
+    #[tokio::test]
+    async fn pod_exec_stdin_blocked_disconnect_returns_a_slot_on_eof() {
+        blocked_input(false).await;
+    }
+
+    #[tokio::test]
+    async fn pod_exec_stdin_blocked_disconnect_returns_a_slot_on_close() {
+        blocked_input(true).await;
     }
 
     /// The last frame of a command that has ended waits on a client that does not read; a ping arrives
