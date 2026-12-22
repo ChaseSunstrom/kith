@@ -19,6 +19,7 @@ pub const CGROUP: &str = "/sys/fs/cgroup/kith";
 /// address only IPv6 ones ([`program`], [`program4`]). The root part makes the programs of these
 /// (`Request::ServiceTable`), so they cross the socket as they are.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub service: (IpAddr, u16),
     pub here: Vec<SocketAddr>,
@@ -197,6 +198,19 @@ pub fn attach_with(entries: &[Entry], put: impl Fn(bool, &[Entry]) -> std::io::R
 mod tests {
     use super::*;
     use std::net::Ipv6Addr;
+
+    /// An entry that crosses the socket with a field it does not have (a misspelled one, say) is
+    /// refused, as every other request is, and not taken with the field dropped.
+    #[test]
+    fn an_entry_with_a_field_it_does_not_have_is_refused() {
+        let good = r#"{"service":["fd00::1",80],"here":[],"all":1,"elsewhere":null}"#;
+        assert!(serde_json::from_str::<Entry>(good).is_ok());
+        let extra = r#"{"service":["fd00::1",80],"here":[],"all":1,"elsewhere":null,"hostNet":true}"#;
+        assert!(
+            serde_json::from_str::<Entry>(extra).is_err(),
+            "an unknown field is taken"
+        );
+    }
 
     /// What a connect() to `to` over `protocol` from the namespace `netns` becomes, as
     /// the kernel would run `program` on it, with `random` what bpf_get_prandom_u32 says;
