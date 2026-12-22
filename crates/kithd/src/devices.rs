@@ -48,6 +48,25 @@ fn identity(device: &Path) -> String {
     hashed(&parts.join("\0"))
 }
 
+/// Who the device of a kernel class directory's `device` link is, for a label that tells it from
+/// another at the same kernel name (a `video0`, a card): its real place on the bus, its ids and its
+/// serial where it has them. A USB device's ids and serial are its parent's, its interface being
+/// the directory the link names.
+fn plugged(device: &Path) -> String {
+    let place = std::fs::canonicalize(device).map(|real| real.to_string_lossy().into_owned());
+    let parent = device.join("..");
+    let parts = [
+        place.unwrap_or_default(),
+        read(&device.join("vendor")).unwrap_or_default(),
+        read(&device.join("device")).unwrap_or_default(),
+        read(&device.join("serial")).unwrap_or_default(),
+        read(&parent.join("idVendor")).unwrap_or_default(),
+        read(&parent.join("idProduct")).unwrap_or_default(),
+        read(&parent.join("serial")).unwrap_or_default(),
+    ];
+    hashed(&parts.join("\0"))
+}
+
 /// 16 hex of `text`'s sha256: a label that tells two apart and says neither.
 fn hashed(text: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -209,7 +228,7 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
         let card = name.strip_prefix("card").unwrap_or("");
         if number(&name, "card").is_some() {
             let device = dir.join("device");
-            let mut labels = Vec::new();
+            let mut labels = vec![("identity", plugged(&device))];
             labels.extend(id(&device.join("vendor")).map(|vendor| ("vendor", vendor)));
             labels.extend(id(&device.join("device")).map(|model| ("model", model)));
             let driver = std::fs::read_link(device.join("driver")).ok();
@@ -248,7 +267,8 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
     for name in names(&sys.join("class/sound")) {
         if let Some(n) = number(&name, "card") {
             let model = read(&sys.join("class/sound").join(&name).join("id"));
-            let labels = model.map(|model| ("model", label(&model))).into_iter().collect();
+            let mut labels: Vec<(&str, String)> = model.map(|model| ("model", label(&model))).into_iter().collect();
+            labels.push(("identity", plugged(&sys.join("class/sound").join(&name).join("device"))));
             // Its playback PCM nodes come with it (the control node alone plays nothing): the
             // card's own, `pcmC{n}D{d}p`, not card 10's for card 1, and not a capture `…c`.
             let pcm = format!("pcmC{n}D");
@@ -266,7 +286,13 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
     }
     for name in names(&sys.join("class/video4linux")) {
         if number(&name, "video").is_some() {
-            found.push(("camera", name.clone(), Some(format!("/dev/{name}")), Vec::new()));
+            let identity = plugged(&sys.join("class/video4linux").join(&name).join("device"));
+            found.push((
+                "camera",
+                name.clone(),
+                Some(format!("/dev/{name}")),
+                vec![("identity", identity)],
+            ));
         }
     }
     let usb = sys.join("bus/usb/devices");
@@ -563,8 +589,9 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
     (apply, gone, held)
 }
 
-/// Whether `live` said who it is (an input's identity, a stick's serial) and `new` says another,
-/// or nothing: a stick that keeps its serial to itself is not the one that told it.
+/// Whether `live` said who it is (an input's or a camera's identity, a stick's serial) and `new` says
+/// another, or nothing: a stick that keeps its serial to itself is not the one that told it. A
+/// Device stored before it had the label says nothing, so it is not taken for a change.
 fn identity_changed(live: &Resource, new: &Resource) -> bool {
     ["identity", "serial"].iter().any(|label| {
         let was = live.metadata.labels.get(*label);
@@ -893,7 +920,9 @@ mod tests {
             gpu.spec,
             json!({ "node": "n1", "class": "gpu", "path": "/dev/dri/card0" })
         );
-        let labels = &gpu.metadata.labels;
+        // (Its identity is a hash of its place and ids: there, and not compared here.)
+        let mut labels = gpu.metadata.labels.clone();
+        assert!(labels.remove("identity").is_some_and(|id| id.len() == 16));
         let want = [
             ("vendor", "1002"),
             ("model", "73bf"),
@@ -904,7 +933,7 @@ mod tests {
             ("kith.dev/discovered", "true"),
         ];
         assert_eq!(
-            *labels,
+            labels,
             want.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
         );
         assert_eq!(
@@ -1526,6 +1555,48 @@ mod tests {
         assert_ne!(first, other);
         put(&root, "class/input/event3/device/uniq", "a4:5e:60:00:00:01\n");
         assert_ne!(other, identity(&root).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A camera, a sound card or a GPU is a Device of its kernel name too: another one at the same
+    /// name (`video0`) is told apart by its serial or its place, so it is deleted (grant and holder
+    /// with it) and listed again, not kept with the namespaces an admin gave the first. A Device
+    /// stored before it had the label is not deleted for that: nothing says it changed.
+    #[test]
+    fn a_camera_swapped_behind_its_name_is_another_device_and_an_old_one_is_kept() {
+        let root = tree("camera-swap");
+        laptop(&root);
+        put(&root, "class/video4linux/video0/device/serial", "CAM-A\n");
+        let found = scan(&root, "n1");
+        let mut store = Store::default();
+        store.apply(node("n1", "worker")).unwrap();
+        for resource in &found {
+            store.apply(resource.clone()).unwrap();
+        }
+        let camera = get(&found, "n1-camera-video0").clone();
+        let identity = camera.metadata.labels.get("identity").cloned();
+        assert!(identity.is_some(), "{:?}", camera.metadata.labels);
+        let mut granted = camera.clone();
+        granted
+            .metadata
+            .labels
+            .insert("kith.dev/namespaces".into(), "ops".into());
+        store.apply(granted.clone()).unwrap();
+        // The same camera: nothing to do, and its grant stays.
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty() && apply.is_empty(), "{gone:?} {apply:?}");
+        // Another camera at video0: deleted this pass, and not written back with the grant.
+        put(&root, "class/video4linux/video0/device/serial", "CAM-B\n");
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert_eq!(gone, [granted.key()]);
+        assert!(!apply.iter().any(|r| r.key() == granted.key()), "{apply:?}");
+        // The same name, and no identity label on what was stored (made before there was one): kept.
+        let mut old = camera.clone();
+        old.metadata.labels.remove("identity");
+        store.apply(old).unwrap();
+        put(&root, "class/video4linux/video0/device/serial", "CAM-C\n");
+        let (_, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty(), "{gone:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
