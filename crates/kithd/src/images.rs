@@ -347,6 +347,9 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
         };
         // ponytail: one at a time; a large volume holds up the next image.
         for job in jobs {
+            // (What it replaced is let go of once its status that names the new blobs is written: a
+            // refused or lost Patch leaves the old blobs listed and in place, as before.)
+            let mut replaced = None;
             let fields = match make(&shared, &state, &job).await {
                 Ok(made) => {
                     eprintln!(
@@ -354,7 +357,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                         job.key,
                         made["digest"].as_str().unwrap_or_default()
                     );
-                    forget(&shared, &job, &made).await;
+                    replaced = Some(made.clone());
                     made
                 }
                 Err(e) => {
@@ -370,6 +373,8 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 let failed = failure(&job, &e.to_string(), kith_api::store::now());
                 let statuses = vec![(job.key.clone(), failed.as_object().expect("an object").clone())];
                 drop(shared.submit(Command::Patch { statuses }).await);
+            } else if let Some(made) = replaced {
+                forget(&shared, &job, &made).await;
             }
         }
     }
