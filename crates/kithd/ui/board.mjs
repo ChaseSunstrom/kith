@@ -85,7 +85,8 @@ async function board(count) {
   globalThis.fetch = async (url) => {
     // Leave the independent history requests outstanding while testing the live board.
     if (url.startsWith('../v1/metrics?') || url.startsWith('../v1/audit?')) return new Promise(() => {});
-    if (url === '../v1/watch?after=1') {
+    // (Once drawn, the next question asks for what changed: this one is left outstanding.)
+    if (url === '../v1/watch?after=1&delta=1') {
       polling = true;
       return new Promise(() => {});
     }

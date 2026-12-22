@@ -573,13 +573,14 @@ fn settings() -> openraft::Config {
 
 /// Open (or create) the replica kept in `dir` and start Raft on it. A new directory
 /// becomes node `id`; an old one stays the node it was. `changed` is called with every
-/// change to the state, while the state is locked; `check` with each entry once the store
+/// change to the state, while the state is locked, with the keys it changed (`None`: not known);
+/// `check` with each entry once the store
 /// is in format 3 ([`Check`]).
 pub async fn open<N>(
     dir: &Path,
     id: NodeId,
     network: N,
-    changed: Arc<dyn Fn() + Send + Sync>,
+    changed: Arc<dyn Fn(Option<Vec<String>>) + Send + Sync>,
     check: Check,
 ) -> Result<Replica, String>
 where

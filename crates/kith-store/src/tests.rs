@@ -52,7 +52,7 @@ impl StoreBuilder<TypeConfig, Log, Machine, Scratch> for Builder {
     async fn build(&self) -> Result<(Scratch, Log, Machine), StorageError<u64>> {
         let scratch = Scratch::new();
         let log = Log::open(&scratch.0.join("log.redb")).unwrap();
-        let machine = Machine::open(&scratch.0, Arc::new(|| {}), any()).unwrap();
+        let machine = Machine::open(&scratch.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
         Ok((scratch, log, machine))
     }
 }
@@ -425,7 +425,7 @@ fn format_fixture_is_written() {
     std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
     std::fs::create_dir(dir).expect("this format's fixture is there already, and stays as it was written");
     let mut log = Log::open(&dir.join("log.redb")).unwrap();
-    let mut machine = Machine::open(dir, Arc::new(|| {}), any()).unwrap();
+    let mut machine = Machine::open(dir, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
     let entries = fixture_5_entries();
     log.put(entries.clone()).unwrap();
     block(async {
@@ -518,7 +518,7 @@ fn read_whole(fixture: &str, entries: Vec<openraft::Entry<TypeConfig>>, snapshot
         std::fs::copy(std::path::Path::new(fixture).join(file), scratch.0.join(file)).unwrap();
     }
     let mut log = Log::open(&scratch.0.join("log.redb")).unwrap();
-    let mut machine = Machine::open(&scratch.0, Arc::new(|| {}), any()).unwrap();
+    let mut machine = Machine::open(&scratch.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
     let index = |id: Option<openraft::LogId<u64>>| id.map(|id| id.index as usize);
     block(async {
         assert_eq!(log.read_vote().await.unwrap(), Some(fixture_vote()));
@@ -583,7 +583,7 @@ fn born_is_the_same_on_every_replica_and_kept_through_a_snapshot_and_a_restart()
     };
     let entries: Vec<Entry<TypeConfig>> = commands.into_iter().enumerate().map(entry).collect();
     let (one, two, behind) = (Scratch::new(), Scratch::new(), Scratch::new());
-    let open = |dir: &Scratch| Machine::open(&dir.0, Arc::new(|| {}), any()).unwrap();
+    let open = |dir: &Scratch| Machine::open(&dir.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
     let store = |machine: &Machine| machine.state.lock().unwrap().store.clone();
     let (mut a, mut b, mut c) = (open(&one), open(&two), open(&behind));
     block(async {
@@ -819,9 +819,14 @@ fn signed_entry_refused_is_nothing_on_both_stores() {
     };
     let (one, two, without) = (Scratch::new(), Scratch::new(), Scratch::new());
     let store = |machine: &Machine| machine.state.lock().unwrap().store.clone();
-    let mut a = Machine::open(&one.0, Arc::new(|| {}), refusing(asked.clone())).unwrap();
-    let mut b = Machine::open(&two.0, Arc::new(|| {}), refusing(Arc::new(AtomicUsize::new(0)))).unwrap();
-    let mut c = Machine::open(&without.0, Arc::new(|| {}), any()).unwrap();
+    let mut a = Machine::open(&one.0, Arc::new(|_: Option<Vec<String>>| {}), refusing(asked.clone())).unwrap();
+    let mut b = Machine::open(
+        &two.0,
+        Arc::new(|_: Option<Vec<String>>| {}),
+        refusing(Arc::new(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut c = Machine::open(&without.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
     let replies = block(async {
         // (One at a time on the second node: the same.)
         for entry in &entries {
@@ -897,7 +902,7 @@ fn signed_refused_changes_no_keys() {
     let entries: Vec<Entry<TypeConfig>> = commands.into_iter().enumerate().map(entry).collect();
     let both = ["ConfigMap/default/a", "ConfigMap/default/b"];
     let dir = Scratch::new();
-    let mut machine = Machine::open(&dir.0, Arc::new(|| {}), any()).unwrap();
+    let mut machine = Machine::open(&dir.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
     let replies = block(async { machine.apply(entries.clone()).await.unwrap() });
     let refused: Vec<_> = replies.iter().map(Result::is_err).collect();
     assert_eq!(refused, [false, true, false, false, true, true, true], "{replies:?}");
@@ -916,7 +921,7 @@ fn signed_refused_changes_no_keys() {
         _ => Ok(()),
     });
     let dir = Scratch::new();
-    let mut machine = Machine::open(&dir.0, Arc::new(|| {}), refusing).unwrap();
+    let mut machine = Machine::open(&dir.0, Arc::new(|_: Option<Vec<String>>| {}), refusing).unwrap();
     let entries = [&entries[..4], &[entry((4, signed("ann", 1000, 9, import())))]].concat();
     let replies = block(async { machine.apply(entries).await.unwrap() });
     assert!(replies[4].is_err());
@@ -1019,7 +1024,7 @@ fn format_newer_than_this_build_is_refused_and_no_number_is_the_first() {
             said.contains(&format!("format {newer}")) && said.contains(&format!("up to format {}", crate::FORMAT));
         assert!(both, "{said}");
     };
-    let open = || Machine::open(&scratch.0, Arc::new(|| {}), any());
+    let open = || Machine::open(&scratch.0, Arc::new(|_: Option<Vec<String>>| {}), any());
     let write = |snapshot: &serde_json::Value| {
         std::fs::write(scratch.0.join("snapshot.json"), snapshot.to_string()).unwrap();
     };
@@ -1083,7 +1088,7 @@ fn the_keys_commands_changed_are_kept_for_a_reader_that_is_behind() {
     use openraft::RaftSnapshotBuilder;
     use openraft::storage::RaftStateMachine;
     let scratch = Scratch::new();
-    let mut machine = Machine::open(&scratch.0, Arc::new(|| {}), any()).unwrap();
+    let mut machine = Machine::open(&scratch.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
     block(async { machine.apply(fixture_entries()).await.unwrap() });
     let (a, b) = ("ConfigMap/default/a", "ConfigMap/default/b");
     {
@@ -1112,7 +1117,7 @@ fn the_keys_commands_changed_are_kept_for_a_reader_that_is_behind() {
     }
     // A node that starts again knows nothing of what changed before it did.
     block(async { machine.build_snapshot().await.unwrap() });
-    let again = Machine::open(&scratch.0, Arc::new(|| {}), any()).unwrap();
+    let again = Machine::open(&scratch.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
     let state = again.state.lock().unwrap();
     assert_eq!((state.index(), state.touched(5990)), (5999, None));
     assert_eq!(state.touched(5999).map(|keys| keys.len()), Some(0));
@@ -1257,7 +1262,9 @@ fn forgotten_key_is_in_no_snapshot_or_log_entry() {
         let net = Net::default();
         let start = async |id: u64| {
             let dir = &dirs[id as usize - 1].0;
-            let replica = crate::open(dir, id, net.clone(), Arc::new(|| {}), any()).await.unwrap();
+            let replica = crate::open(dir, id, net.clone(), Arc::new(|_: Option<Vec<String>>| {}), any())
+                .await
+                .unwrap();
             net.0.lock().unwrap().insert(id, replica.raft.clone());
             replica
         };
@@ -1370,7 +1377,7 @@ fn purge_asked_at_any_index_leaves_raft_running() {
     runtime.block_on(async {
         let dir = Scratch::new();
         let net = Net::default();
-        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|| {}), any())
+        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|_: Option<Vec<String>>| {}), any())
             .await
             .unwrap();
         net.0.lock().unwrap().insert(1, replica.raft.clone());
@@ -1464,7 +1471,7 @@ fn stopped_before_the_log_was_dropped(dir: &std::path::Path, old_way: bool) {
     let entries: Vec<_> = payloads.into_iter().enumerate().map(entry).collect();
     block(async {
         let mut log = Log::open(&dir.join("log.redb")).unwrap();
-        let mut machine = Machine::open(dir, Arc::new(|| {}), any()).unwrap();
+        let mut machine = Machine::open(dir, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
         log.put(entries.clone()).unwrap();
         log.save_vote(&openraft::Vote::new_committed(1, 1)).await.unwrap();
         log.save_committed(Some(entries[3].log_id)).await.unwrap();
@@ -1496,7 +1503,7 @@ fn forgotten_key_left_in_the_log_is_dropped_at_open() {
             "the log holds the key, as a node that stopped there left it"
         );
         let net = Net::default();
-        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|| {}), any())
+        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|_: Option<Vec<String>>| {}), any())
             .await
             .unwrap();
         net.0.lock().unwrap().insert(1, replica.raft.clone());
@@ -1519,7 +1526,7 @@ fn forgotten_key_left_in_the_log_is_dropped_at_open() {
         drop(replica);
         assert!(!holds(&dir.0, WRAPPED).await);
 
-        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|| {}), any())
+        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|_: Option<Vec<String>>| {}), any())
             .await
             .unwrap();
         caught_up(&replica.raft, last, 3).await;
@@ -1544,7 +1551,7 @@ fn forgotten_key_kept_from_before_is_cut_at_open() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let replica = crate::open(&dir.0, 1, Net::default(), Arc::new(|| {}), any())
+        let replica = crate::open(&dir.0, 1, Net::default(), Arc::new(|_: Option<Vec<String>>| {}), any())
             .await
             .unwrap();
         caught_up(&replica.raft, 3, 3).await;
@@ -1602,7 +1609,7 @@ fn a_brought_in_store_moves_the_counts_of_the_kinds_it_changes() {
 
     let dir = Scratch::new();
     block(async {
-        let mut machine = Machine::open(&dir.0, Arc::new(|| {}), any()).unwrap();
+        let mut machine = Machine::open(&dir.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
         install(&mut machine, &node_at("10.1.2.3:7443"), 3).await;
         let before = machine.state.lock().unwrap().store.changes("Node");
         install(&mut machine, &node_at("10.9.9.9:7443"), 4).await;
@@ -1617,7 +1624,7 @@ fn forgotten_key_kept_from_before_is_cut_as_it_comes_in() {
     use openraft::storage::RaftStateMachine;
     let dir = Scratch::new();
     block(async {
-        let mut machine = Machine::open(&dir.0, Arc::new(|| {}), any()).unwrap();
+        let mut machine = Machine::open(&dir.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
         let mut state = serde_json::to_value(crate::State::default()).unwrap();
         state["store"] = serde_json::to_value(old_store()).unwrap();
         let meta = openraft::SnapshotMeta {
@@ -1641,7 +1648,7 @@ fn forgotten_key_kept_from_before_is_cut_as_it_comes_in() {
         .unwrap();
     runtime.block_on(async {
         let net = Net::default();
-        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|| {}), any())
+        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|_: Option<Vec<String>>| {}), any())
             .await
             .unwrap();
         net.0.lock().unwrap().insert(1, replica.raft.clone());
@@ -1674,7 +1681,7 @@ fn forgotten_key_refused_write_is_in_no_log_entry() {
     runtime.block_on(async {
         let dir = Scratch::new();
         let net = Net::default();
-        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|| {}), any())
+        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|_: Option<Vec<String>>| {}), any())
             .await
             .unwrap();
         net.0.lock().unwrap().insert(1, replica.raft.clone());
@@ -1800,7 +1807,7 @@ fn import_over_a_key_scrubs_the_log() {
     runtime.block_on(async {
         let dir = Scratch::new();
         let net = Net::default();
-        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|| {}), any())
+        let replica = crate::open(&dir.0, 1, net.clone(), Arc::new(|_: Option<Vec<String>>| {}), any())
             .await
             .unwrap();
         net.0.lock().unwrap().insert(1, replica.raft.clone());
@@ -1820,4 +1827,41 @@ fn import_over_a_key_scrubs_the_log() {
         drop(replica);
         assert!(!holds(&dir.0, WRAPPED).await);
     });
+}
+
+/// What `changed` is told of each batch: the keys it changed, and nothing (`None`) once one
+/// entry replaces the store, so a reader that follows the store reads everything again.
+#[test]
+fn a_batch_tells_what_it_changed() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recording = {
+        let told = told.clone();
+        Arc::new(move |moved: Option<Vec<String>>| told.lock().unwrap().push(moved))
+    };
+    let dir = Scratch::new();
+    let mut machine = Machine::open(&dir.0, recording, any()).unwrap();
+    let entry = |index: u64, command: Command| Entry::<TypeConfig> {
+        log_id: LogId::new(CommittedLeaderId::new(4, 9), index),
+        payload: EntryPayload::Normal(command),
+    };
+    let apply = Command::Apply {
+        resources: vec![config("a", "1"), config("b", "1")],
+        at: 1000,
+    };
+    let delete = Command::Delete {
+        key: "ConfigMap/default/a".into(),
+    };
+    block(async { machine.apply(vec![entry(1, apply), entry(2, delete)]).await.unwrap() });
+    block(async { machine.apply(vec![entry(3, Command::Mark)]).await.unwrap() });
+    let import = Command::Import {
+        store: Store::default(),
+    };
+    block(async { machine.apply(vec![entry(4, import)]).await.unwrap() });
+    let both = ["ConfigMap/default/a", "ConfigMap/default/b", "ConfigMap/default/a"];
+    assert_eq!(
+        *told.lock().unwrap(),
+        vec![Some(both.map(String::from).to_vec()), Some(Vec::new()), None]
+    );
 }

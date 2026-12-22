@@ -147,6 +147,15 @@ export function keyOf(resource) {
   return [resource.kind, namespace, name].filter((part) => part != null && part !== '').join('/');
 }
 
+/** The resources a watch's `delta` (`{resources, deleted}`) changes: each changed one replaces
+ *  its key's, or is added; each deleted key is taken out. Other resources stay as they were. */
+export function merged(resources, delta) {
+  const byKey = new Map(resources.map((resource) => [keyOf(resource), resource]));
+  for (const resource of delta.resources) byKey.set(keyOf(resource), resource);
+  for (const key of delta.deleted) byKey.delete(key);
+  return [...byKey.values()];
+}
+
 /** What is at a dotted `path` of `value` (`spec.map`), or undefined. */
 export function at(value, path) {
   return path.split('.').reduce((inner, key) => (inner == null ? undefined : inner[key]), value);

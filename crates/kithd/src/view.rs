@@ -510,8 +510,12 @@ impl Follower<'_> {
     async fn take(&mut self, sent: Sent) -> Result<(), String> {
         let shared = self.shared;
         // (The generation moves while the store is locked: who reads under the lock reads both.)
-        let poke = || {
-            shared.generation.send_modify(|generation| *generation += 1);
+        let poke = |keys: Option<Vec<String>>| {
+            shared
+                .moves
+                .lock()
+                .expect("a handler panicked holding the change log")
+                .bump(&shared.generation, keys);
             shared.changed.notify_one();
         };
         match sent {
@@ -532,7 +536,8 @@ impl Follower<'_> {
                     store.continue_changes(&state.store);
                     state.store = store;
                     shared.view.send_replace(Some(at));
-                    poke();
+                    // (A whole view says nothing of which keys changed: a delta is not given across it.)
+                    poke(None);
                 }
                 (self.stale, self.saved) = (false, Instant::now());
                 // And what it kept (the log, a snapshot: every Secret) is erased; one that
@@ -550,6 +555,7 @@ impl Follower<'_> {
             }
             Sent::Changed { at, put, gone } => {
                 let nothing = put.is_empty() && gone.is_empty();
+                let moved: Vec<String> = put.iter().map(Resource::key).chain(gone.iter().cloned()).collect();
                 let statuses = {
                     let mut state = shared.store.lock().expect("a handler panicked holding the store");
                     let same = |new: &Resource| {
@@ -563,7 +569,7 @@ impl Follower<'_> {
                     }
                     shared.view.send_replace(Some(at));
                     if !nothing {
-                        poke();
+                        poke(Some(moved));
                     }
                     statuses
                 };

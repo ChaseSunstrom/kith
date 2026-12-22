@@ -4,7 +4,7 @@
 //
 // What is shown is other people's text (names, messages, logs): it goes into the page as
 // text nodes only, and the page's policy allows no script or style but its own files.
-import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, resourceOf, scanPane, secretValue, shape, summary, written } from './forms.js';
+import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, resourceOf, scanPane, secretValue, shape, summary, written } from './forms.js';
 import { installPart } from './install.js';
 import { packagesView, versionsView, rolloutView } from './views.js';
 import { dashPart } from './dash.js';
@@ -848,10 +848,12 @@ async function watch() {
   let drawn = false;
   for (;;) {
     try {
-      const after = state.generation == null || poll || !drawn ? '' : `?after=${state.generation}`;
+      // (Once drawn, a change since the generation held comes as a delta: only what changed. The
+      // whole list is asked for at the start, and kithd answers whole where it cannot say.)
+      const after = state.generation == null || poll || !drawn ? '' : `?after=${state.generation}&delta=1`;
       const got = poll ? { generation: null, resources: await api('GET', 'resources') } : await api('GET', `watch${after}`);
       state.generation = got.generation;
-      state.resources = got.resources;
+      state.resources = got.delta ? merged(state.resources, got) : got.resources;
       await kinds();
       linked('ok', 'live');
       // (What kithd warns of: nodes' keys held, and no recovery key anybody was shown.)

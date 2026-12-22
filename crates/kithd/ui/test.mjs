@@ -5,7 +5,7 @@
 //    (the Rust test `ui_forms` writes that file from the real schemas and runs this).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, prune, resolve, resourceOf, scanPane, secretValue, shape, summary, written } from './forms.js';
+import { at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, prune, resolve, resourceOf, scanPane, secretValue, shape, summary, written } from './forms.js';
 import { installPart } from './install.js';
 import { MOST, draw as drawCode, qr } from './qr.js';
 import { PANELS, RANGES, busiest, dashPart, format, hues, line, rangeOf, scale, tiles, times } from './dash.js';
@@ -714,8 +714,20 @@ assert.equal(summary({ status: { ready: 0, replicas: 1, containers: [{ message: 
   assert.ok(shown.includes('openssl') && shown.includes('3.0.11-1') && shown.includes('DSA-5532-1 CVE-2023-5678'), shown);
 }
 
+// A watch's delta: a changed resource replaces its key's (or joins the list), a deleted key goes,
+// and the rest stay as they were, in their order.
+{
+  const node = (name, state) => ({ kind: 'Node', metadata: { name }, status: { state } });
+  const web = { kind: 'Workload', metadata: { name: 'web', namespace: 'shop' }, spec: {} };
+  const before = [node('a', 'ready'), node('b', 'ready'), web];
+  const changed = merged(before, { resources: [node('b', 'down'), node('c', 'ready')], deleted: ['Node/a', 'Workload/shop/gone'] });
+  assert.deepEqual(changed, [node('b', 'down'), web, node('c', 'ready')]);
+  assert.deepEqual(merged(before, { resources: [], deleted: [] }), before);
+  assert.deepEqual(before[1], node('b', 'ready'), 'the list it was given is not changed');
+}
+
 // A diff, line by line.
-const diff = '--- a (live)\n+++ a (desired)\n@@ -1,2 +1,2 @@\n spec:\n-  map: dust\n+  map: ice\n';
+const diff ='--- a (live)\n+++ a (desired)\n@@ -1,2 +1,2 @@\n spec:\n-  map: dust\n+  map: ice\n';
 assert.deepEqual(diffLines(diff).map((line) => line.what), ['head', 'head', 'hunk', 'same', 'del', 'add']);
 
 console.log('ok');

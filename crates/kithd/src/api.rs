@@ -11,7 +11,7 @@
 //!                                                -> {data, next, more}
 //! GET    /v1/scan/<node>?image=REF               -> {node, image, ecosystem, packages, vulnerable} (`scan.rs`)
 //! GET    /v1/metrics[?range=15m|1h|6h|24h]       -> {range, step, end, nodes, workloads} (`metrics.rs`)
-//! GET    /v1/watch[?after=G&kind=Kind&wait=S]    -> {generation, resources}
+//! GET    /v1/watch[?after=G&kind=Kind&wait=S&delta=1] -> {generation, resources}
 //! GET    /v1/audit[?tail=LINES]                  -> [{at, who, verb, what, ok, error}]
 //! POST   /v1/run {on, via?, argv}                -> 101, then a byte tunnel (see `run.rs`)
 //! ```
@@ -30,7 +30,9 @@
 //! replies at once if the generation is not G (newer, or a restarted kithd's),
 //! otherwise it waits up to `wait` seconds (default and cap 25) for a change
 //! and replies with the current resources either way: compare, then ask again
-//! with the new generation. Without `after` it replies at once.
+//! with the new generation. Without `after` it replies at once. With `delta=1` the
+//! reply is `{generation, delta: true, resources, deleted}`: what changed since `after`
+//! (see [`Moves`]), or the whole list when the change log cannot say.
 
 pub(crate) mod run;
 
@@ -794,6 +796,58 @@ struct WatchOptions {
     after: Option<u64>,
     kind: Option<String>,
     wait: Option<u64>,
+    /// `1`: with `after`, reply with what changed since it (see [`Moves`]), if that is known.
+    delta: Option<u8>,
+}
+
+/// How many changes `watch` can answer a delta for, how many keys one change may name, and how
+/// many keys all of them may hold: a reader further behind, or a change that names more, is
+/// answered in full. (Kept in memory: a kithd that restarts answers in full at first.)
+const MOVES: usize = 4096;
+const MOVES_KEYS: usize = 4096;
+const MOVES_TOTAL: usize = 65536;
+
+/// What changed, generation by generation, for `watch?delta=1`: the keys each change named,
+/// `None` where it named none (or replaced the store). Every change to the store goes through
+/// [`Moves::bump`], which keeps one entry per generation. A change that did not (a bump made
+/// some other way) leaves a hole in the generations, and a delta across a hole is not given.
+#[derive(Default)]
+pub struct Moves {
+    log: std::collections::VecDeque<(u64, Option<Vec<String>>)>,
+    /// The keys the log holds, all of its entries together.
+    held: usize,
+}
+
+impl Moves {
+    /// Bump the generation for a change that names `keys` (`None`: it named none, or the whole
+    /// store). Called while the store is locked, so a reader under the lock reads both.
+    pub(crate) fn bump(&mut self, generation: &tokio::sync::watch::Sender<u64>, keys: Option<Vec<String>>) {
+        let keys = keys.filter(|keys| keys.len() <= MOVES_KEYS);
+        generation.send_modify(|now| {
+            *now += 1;
+            self.held += keys.as_ref().map_or(0, Vec::len);
+            self.log.push_back((*now, keys));
+            while self.log.len() > MOVES || self.held > MOVES_TOTAL {
+                let Some((_, gone)) = self.log.pop_front() else { break };
+                self.held -= gone.map_or(0, |gone| gone.len());
+            }
+        });
+    }
+
+    /// The keys changed after the generation `after`, up to `now` (the current one), if the log
+    /// holds every change in between and each of them named its keys.
+    pub(crate) fn since(&self, after: u64, now: u64) -> Option<std::collections::BTreeSet<&str>> {
+        let mut next = after.checked_add(1)?;
+        let mut keys = std::collections::BTreeSet::new();
+        for (generation, moved) in self.log.iter().filter(|(generation, _)| *generation > after) {
+            if *generation != next {
+                return None;
+            }
+            keys.extend(moved.as_ref()?.iter().map(String::as_str));
+            next += 1;
+        }
+        (next - 1 == now).then_some(keys)
+    }
 }
 
 async fn watch(
@@ -832,12 +886,73 @@ async fn watch(
         return Err(ApiError::Unauthorized(why));
     }
     read(&shared, |store| {
+        // (Under the store's lock, so the generation and the log match what is read.)
+        let now = *shared.generation.borrow();
+        if let (Some(1), Some(after)) = (options.delta, options.after) {
+            let log = shared.moves.lock().expect("a handler panicked holding the change log");
+            if let Some(moved) = log.since(after, now)
+                && let Some((changed, deleted)) = delta_of(store, &caller, kind, &moved)
+            {
+                return Ok(serde_json::json!({
+                    "generation": now,
+                    "delta": true,
+                    "resources": changed,
+                    "deleted": deleted,
+                }));
+            }
+        }
         Ok(serde_json::json!({
-            "generation": *shared.generation.borrow(),
+            "generation": now,
             // (What it may see is asked again here: the wait may have been long.)
             "resources": seen(store, &caller, Verb::Watch, kind).collect::<Vec<_>>(),
         }))
     })
+}
+
+/// What a `watch` delta holds for `moved` (the keys changed since): the changed resources of
+/// `kind` that `caller` may watch, and the keys of those it may watch that are gone. `None` where
+/// what a caller may see may have changed (a Role, a RoleBinding or an Identity moved): then the
+/// whole list is the answer.
+fn delta_of<'a>(
+    store: &'a Store,
+    caller: &Caller,
+    kind: Option<&str>,
+    moved: &std::collections::BTreeSet<&str>,
+) -> Option<(Vec<&'a Resource>, Vec<String>)> {
+    if moved
+        .iter()
+        .any(|key| matches!(key.split('/').next(), Some("Role" | "RoleBinding" | "Identity")))
+    {
+        return None;
+    }
+    let grants = Grants::of(caller, store);
+    let (mut changed, mut deleted) = (Vec::new(), Vec::new());
+    for key in moved {
+        // (A key is `Kind/namespace/name`, or `Kind/name` where nothing is namespaced.)
+        let parts: Vec<&str> = key.split('/').collect();
+        let (of, namespace, name) = match parts[..] {
+            [of, namespace, name] => (of, Some(namespace), name),
+            [of, name] => (of, None, name),
+            _ => continue,
+        };
+        if kind.is_some_and(|wanted| wanted != of) {
+            continue;
+        }
+        match store.get(key) {
+            Some(resource) => {
+                let (namespace, name) = (resource.metadata.namespace.as_deref(), resource.metadata.name.as_str());
+                if grants.may(&Verb::Watch, &resource.kind, namespace, Some(name)) {
+                    changed.push(resource);
+                }
+            }
+            None => {
+                if grants.may(&Verb::Watch, of, namespace, Some(name)) {
+                    deleted.push(key.to_string());
+                }
+            }
+        }
+    }
+    Some((changed, deleted))
 }
 
 /// Asking for a backup exercises the same rights as applying it. The
@@ -2210,6 +2325,250 @@ spec: {}
         }
     }
 
+    /// A delta across changes is given only where the log holds each generation in between,
+    /// and each of them named its keys.
+    #[test]
+    fn delta_move_log_answers_only_for_a_span_it_holds_whole() {
+        let generation = tokio::sync::watch::channel(10u64).0;
+        let mut moves = Moves::default();
+        moves.bump(&generation, Some(vec!["ConfigMap/default/a".into()]));
+        moves.bump(&generation, None);
+        moves.bump(&generation, Some(vec!["ConfigMap/default/b".into()]));
+        let keys = |moves: &Moves, after: u64| {
+            let now = *generation.borrow();
+            moves
+                .since(after, now)
+                .map(|keys| keys.into_iter().map(String::from).collect::<Vec<_>>())
+        };
+        assert_eq!(keys(&moves, 13), Some(Vec::new()));
+        assert_eq!(keys(&moves, 12), Some(vec!["ConfigMap/default/b".to_string()]));
+        assert_eq!(keys(&moves, 11), None, "the change at 12 named no keys");
+        assert_eq!(keys(&moves, 9), None, "before the log");
+        assert_eq!(keys(&moves, u64::MAX), None);
+        // A bump the log did not see leaves a hole at 14.
+        generation.send_modify(|g| *g += 1);
+        assert_eq!(keys(&moves, 13), None, "14 was not logged");
+        assert_eq!(moves.since(15, 13), None, "after is past the generation");
+    }
+
+    /// The log holds a bounded number of keys: the oldest changes go once it holds too many.
+    #[test]
+    fn delta_move_log_keeps_a_bounded_number_of_keys() {
+        let generation = tokio::sync::watch::channel(0u64).0;
+        let mut moves = Moves::default();
+        let named = |n: usize| (0..n).map(|i| format!("ConfigMap/default/k{i}")).collect::<Vec<_>>();
+        for _ in 0..(MOVES_TOTAL / MOVES_KEYS) {
+            moves.bump(&generation, Some(named(MOVES_KEYS)));
+        }
+        assert_eq!(moves.held, MOVES_TOTAL);
+        assert!(moves.since(0, *generation.borrow()).is_some());
+        moves.bump(&generation, Some(named(1)));
+        assert_eq!(moves.held, MOVES_TOTAL - MOVES_KEYS + 1);
+        assert!(
+            moves.since(0, *generation.borrow()).is_none(),
+            "the first change is gone"
+        );
+        assert!(moves.since(1, *generation.borrow()).is_some());
+    }
+
+    /// Apply `source` through Raft, as the local socket does: each change is logged.
+    async fn put(shared: &Arc<Shared>, source: &str) {
+        let resources: Vec<Resource> = Resource::from_source(source)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        shared
+            .submit(Command::Apply {
+                resources,
+                at: kith_api::store::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn remove(shared: &Arc<Shared>, key: &str) {
+        shared.submit(Command::Delete { key: key.into() }).await.unwrap();
+    }
+
+    /// The keys of the resources a watch replied with, sorted.
+    fn keys_of(reply: &serde_json::Value) -> Vec<String> {
+        let mut keys: Vec<String> = reply["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|resource| serde_json::from_value::<Resource>(resource.clone()).unwrap().key())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// A watch that does not wait, from `after`, with `delta=1` when `delta` is set.
+    async fn watched(
+        shared: &Arc<Shared>,
+        caller: Caller,
+        certificate: Option<Extension<Certificate>>,
+        after: u64,
+        kind: Option<&str>,
+        delta: bool,
+    ) -> serde_json::Value {
+        let options = WatchOptions {
+            after: Some(after),
+            kind: kind.map(String::from),
+            wait: Some(0),
+            delta: delta.then_some(1),
+        };
+        match watch(State(shared.clone()), Extension(caller), certificate, Query(options)).await {
+            Ok(Json(reply)) => reply,
+            Err(_) => panic!("the watch was refused"),
+        }
+    }
+
+    /// A delta says what changed since `after`: the changed resources the caller may watch, and
+    /// the keys of those it may watch that are gone. Asked without delta, it is the whole list.
+    #[tokio::test]
+    async fn a_delta_watch_holds_what_changed_and_nothing_else() {
+        let dir = crate::scratch::Scratch::new("kithd-watch-delta");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        let config = |name: &str, value: &str| {
+            format!(
+                "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: {name}}}\nspec: {{data: {{value: '{value}'}}}}\n"
+            )
+        };
+        let service = |port: u16| {
+            format!(
+                "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: web, namespace: shop }}\n\
+                 spec: {{ selector: {{ app: web }}, ports: [{{ port: {port} }}], lan: {{}} }}\n"
+            )
+        };
+        put(&shared, &config("a", "1")).await;
+        put(&shared, &config("b", "1")).await;
+        put(&shared, &service(80)).await;
+        let after = *shared.generation.borrow();
+
+        put(&shared, &config("b", "2")).await;
+        put(&shared, &config("c", "1")).await;
+        put(&shared, &service(8080)).await;
+        remove(&shared, "ConfigMap/default/a").await;
+
+        let delta = watched(&shared, Caller::Admin, None, after, None, true).await;
+        assert_eq!(delta["delta"], true, "{delta}");
+        assert_eq!(delta["generation"], *shared.generation.borrow());
+        assert_eq!(
+            keys_of(&delta),
+            ["ConfigMap/default/b", "ConfigMap/default/c", "Service/shop/web"]
+        );
+        assert_eq!(delta["deleted"], serde_json::json!(["ConfigMap/default/a"]), "{delta}");
+
+        // Of one kind: the other kind's changes are not in it.
+        let of_kind = watched(&shared, Caller::Admin, None, after, Some("ConfigMap"), true).await;
+        assert_eq!(keys_of(&of_kind), ["ConfigMap/default/b", "ConfigMap/default/c"]);
+        assert_eq!(of_kind["deleted"], serde_json::json!(["ConfigMap/default/a"]));
+
+        // Asked without delta=1, the same watch is the whole list, as it was.
+        let whole = watched(&shared, Caller::Admin, None, after, None, false).await;
+        assert!(whole.get("delta").is_none(), "{whole}");
+        assert_eq!(
+            keys_of(&whole),
+            ["ConfigMap/default/b", "ConfigMap/default/c", "Service/shop/web"]
+        );
+    }
+
+    /// A delta is not given where it cannot be shown: a Role, a RoleBinding or an Identity
+    /// changed (what a caller may see has changed), or a change that did not log its keys.
+    #[tokio::test]
+    async fn a_delta_watch_is_whole_after_an_access_change_or_an_unlogged_change() {
+        let dir = crate::scratch::Scratch::new("kithd-watch-delta-whole");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        put(
+            &shared,
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {name: a}\nspec: {data: {value: '1'}}\n",
+        )
+        .await;
+        let before_role = *shared.generation.borrow();
+        put(
+            &shared,
+            "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: reader}\nspec: {rules: [{kinds: ['*'], verbs: [get, list, watch]}]}\n",
+        )
+        .await;
+        let reply = watched(&shared, Caller::Admin, None, before_role, None, true).await;
+        assert!(reply.get("delta").is_none(), "{reply}");
+        assert_eq!(keys_of(&reply), ["ConfigMap/default/a", "Role/reader"]);
+
+        // A bump that logged no keys leaves a hole: a delta across it is whole too.
+        let before_hole = *shared.generation.borrow();
+        shared.generation.send_modify(|g| *g += 1);
+        put(
+            &shared,
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {name: b}\nspec: {data: {value: '1'}}\n",
+        )
+        .await;
+        let reply = watched(&shared, Caller::Admin, None, before_hole, None, true).await;
+        assert!(reply.get("delta").is_none(), "{reply}");
+        assert_eq!(keys_of(&reply).len(), 3);
+    }
+
+    /// A delta holds only what the caller may watch: a namespace it has no rule for is not
+    /// in it, and not a deleted key of it either.
+    #[tokio::test]
+    async fn a_delta_watch_holds_only_what_the_caller_may_watch() {
+        let dir = crate::scratch::Scratch::new("kithd-watch-delta-visible");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        let ca = crate::pki::Ca::create().unwrap();
+        let (_, _, public) = ca.issue_user("alice").unwrap();
+        let spki = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes()).unwrap();
+        let der = spki.as_ref().to_vec();
+        let identity = format!(
+            "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {{name: alice}}\nspec: {{publicKey: {}}}\n",
+            serde_json::json!(public)
+        );
+        put(&shared, &identity).await;
+        put(
+            &shared,
+            "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: shop-reader}\n\
+             spec: {rules: [{kinds: [ConfigMap], verbs: [get, list, watch], namespaces: [shop]}]}\n",
+        )
+        .await;
+        put(
+            &shared,
+            "apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-shop}\nspec: {role: shop-reader, subjects: [alice]}\n",
+        )
+        .await;
+        let config = |namespace: &str, name: &str| {
+            format!(
+                "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: {name}, namespace: {namespace}}}\nspec: {{data: {{value: '1'}}}}\n"
+            )
+        };
+        put(&shared, &config("shop", "gone")).await;
+        put(&shared, &config("default", "gone")).await;
+        let after = *shared.generation.borrow();
+
+        put(&shared, &config("shop", "seen")).await;
+        put(&shared, &config("default", "unseen")).await;
+        remove(&shared, "ConfigMap/shop/gone").await;
+        remove(&shared, "ConfigMap/default/gone").await;
+
+        let certificate = Some(Extension(Certificate(Subject::User("alice".into(), der))));
+        let reply = watched(
+            &shared,
+            Caller::Identity("alice".into()),
+            certificate,
+            after,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(reply["delta"], true, "{reply}");
+        assert_eq!(keys_of(&reply), ["ConfigMap/shop/seen"]);
+        assert_eq!(reply["deleted"], serde_json::json!(["ConfigMap/shop/gone"]), "{reply}");
+    }
+
     /// A watch ends (401) once its Identity is deleted or given another key while it waits,
     /// and what it ended for is written down.
     #[tokio::test]
@@ -2264,6 +2623,7 @@ spec: {role: reader, subjects: [alice]}
                 after: Some(after),
                 kind: None,
                 wait: Some(0),
+                delta: None,
             };
             watch(
                 State(shared.clone()),
@@ -2287,6 +2647,7 @@ spec: {role: reader, subjects: [alice]}
             after: Some(after),
             kind: None,
             wait: Some(30),
+            delta: None,
         };
         let watching = watch(
             State(shared.clone()),
@@ -2370,6 +2731,7 @@ spec: {role: reader, subjects: [gateway]}
                 after: Some(after),
                 kind: None,
                 wait: Some(0),
+                delta: None,
             };
             watch(
                 State(shared.clone()),
