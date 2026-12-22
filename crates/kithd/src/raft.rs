@@ -1196,6 +1196,9 @@ impl Shared {
         {
             let state = self.store.lock().expect("a handler panicked holding the store");
             access_sign::verifiable(&state.store, header, path, body, command)?;
+            if let Some(cluster) = &self.cluster {
+                crate::own_writes::check_issuance(&state.store, path, command, &cluster.me.ca)?;
+            }
             *proposed_at = proposal_time(&state.store);
         }
         Ok(command)

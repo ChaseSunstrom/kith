@@ -473,6 +473,18 @@ a minute of their being free, with no restart; certificates are made and renewed
   for ingress workers; under `spec.signing: required` a control node that does not lead orders only once the admin has set `spec.ingress: true` on its Node). `kith get service/NAME -o yaml` shows `tls`; a failure is retried an
   hour later, for either issuer, and the same failure is not written to the status twice. Keys, and the ACME account's (`Secret/kith-system/acme-account`), are Secrets in
   the store.
+- **Who renews a certificate.** If you or a Workload supply the Secret, renew it
+  yourself. ACME leaves it in place even when its certificate expires. To let ACME
+  take over, first check the exposed host and its DNS, then remove the old Secret
+  when you can tolerate a gap in service. The next order can create it again.
+  Kith records the revision it issued in `kith.dev/tls-issued-revision`. An edit
+  gives the Secret a new revision, so an order already in progress cannot replace
+  your edit. Older certificates use the issuer and time recorded on the Service.
+  On an older Secret without a revision marker, a second or later revision
+  written in the same second as the recorded issue is ambiguous. Kith leaves
+  it alone. Check who owns the certificate before it expires. If you want Kith
+  to take over, back up the Secret and remove it when ready for a fresh order.
+  The host may be without its certificate until the order completes.
 - **A name only the LAN knows:** `expose.issuer: cluster` (the default is `acme`) has a CA of
   the cluster's own sign the host's certificate, with no authority asked: the node that holds
   the CA key makes it for 30 days, keeps it in `tls-<host>`, says `tls.source: cluster` in the

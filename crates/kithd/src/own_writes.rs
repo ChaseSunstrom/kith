@@ -368,6 +368,20 @@ fn rules(
 // print of, so no other node's key makes it.
 const OWN: &str = "/v1/own";
 
+/// Before proposal only. Never change how a signed entry already in the log is replayed.
+pub(crate) fn check_issuance(store: &Store, path: &str, command: &Command, ca: &str) -> Result<(), String> {
+    if path == OWN
+        && let Command::Apply { resources, .. } = command
+    {
+        for resource in resources {
+            if resource.kind == "Secret" && crate::releases::owner(resource).is_none() {
+                crate::ingress::check_certificate_write(store, crate::mesh::prefix(ca), resource)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `command` as the control node `me` signs it for the cluster `cluster`: valid 300 s, with a
 /// nonce of its own, and its key's point in the header for [`admit`] to find the Node's by.
 pub fn sign(me: &crate::pki::Identity, cluster: &str, command: &Command) -> Option<Command> {
@@ -1772,7 +1786,7 @@ mod tests {
     #[test]
     fn the_made_annotation_key_is_the_kube_const() {
         let mut store = Store::default();
-        let cron = named(
+        let mut cron = named(
             "CronJob",
             "tick",
             serde_json::json!({
@@ -1780,13 +1794,30 @@ mod tests {
             }),
         );
         store.apply(cron.clone()).unwrap();
+        let direct = crate::cron::job_for(&cron, "tick-1".into());
+        made(&store, Ipv6Addr::LOCALHOST, ("a", true), &direct).unwrap();
+        cron.metadata.annotations.insert(
+            crate::kube::SENT.into(),
+            serde_json::json!({
+                "kind": "CronJob", "apiVersion": "batch/v1",
+                "metadata": {"name": "tick", "namespace": "default"},
+                "spec": {"jobTemplate": {"spec": {"template": {"spec": {"restartPolicy": "Never"}}}}}
+            })
+            .to_string(),
+        );
+        store.apply(cron.clone()).unwrap();
         let mut job = crate::cron::job_for(&cron, "tick-1".into());
-        let allowed = |job: &Resource| made(&store, Ipv6Addr::LOCALHOST, ("a", true), job).is_ok();
-        assert!(allowed(&job));
+        let allowed = |job: &Resource| made(&store, Ipv6Addr::LOCALHOST, ("a", true), job);
+        assert!(job.metadata.annotations.contains_key(crate::kube::SENT));
+        assert!(job.metadata.annotations.contains_key(crate::kube::MADE));
+        allowed(&job).unwrap();
         job.metadata.annotations.insert(crate::kube::MADE.into(), "123".into());
-        assert!(allowed(&job));
+        allowed(&job).unwrap();
         job.metadata.annotations.insert("other".into(), "123".into());
-        assert!(!allowed(&job));
+        assert_eq!(
+            allowed(&job),
+            Err(refused(job.key(), "no claim, CronJob or exposed host asks for it"))
+        );
     }
 
     /// A node's Volume, Job and Secret writes, signed by its key, are applied where a claim, a
