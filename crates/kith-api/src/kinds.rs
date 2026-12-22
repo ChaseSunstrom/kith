@@ -595,6 +595,10 @@ spec! {
         pub firmware: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub disks: Vec<VmDisk>,
+        /// The guest's ports that are reached from outside it: by a Service, and with `publish` at
+        /// the node's own addresses. QEMU only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub ports: Vec<VmPort>,
         /// [default: 1]
         #[serde(skip_serializing_if = "Option::is_none")]
         pub cpus: Option<u32>,
@@ -606,6 +610,24 @@ spec! {
     }
 
     pub enum Hypervisor { Qemu, CloudHypervisor }
+
+    pub struct VmPort {
+        /// What a Service's `targetPort` calls it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        /// The port on the node: one machine of the node has it.
+        pub port: u16,
+        /// The guest's own port [default: `port`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub guest: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub protocol: Option<Protocol>,
+        /// Reached at every address of the node, by whoever reaches the node: no
+        /// NetworkPolicy is asked. Without it, on the node itself and through a Service. A port
+        /// below 1024 is published only on a node whose policy lists it (`low-ports=`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub publish: Option<bool>,
+    }
 
     /// Exactly one of `path` or `volume`.
     pub struct VmDisk {
@@ -2356,6 +2378,19 @@ impl VmUnit {
             .is_some_and(|line| line.chars().any(char::is_control))
         {
             return Err("cmdline: one line".into());
+        }
+        if !self.ports.is_empty() && matches!(self.hypervisor, Some(Hypervisor::CloudHypervisor)) {
+            return Err("ports: a machine has a network under QEMU only".into());
+        }
+        let mut taken = std::collections::BTreeSet::new();
+        for port in &self.ports {
+            if port.port == 0 || port.guest == Some(0) {
+                return Err("ports: a port is 1 to 65535".into());
+            }
+            let udp = port.protocol == Some(Protocol::Udp);
+            if !taken.insert((udp, port.port)) {
+                return Err(format!("ports: {} is there twice", port.port));
+            }
         }
         if !(1..=512).contains(&self.cpus.unwrap_or(1)) {
             return Err("cpus: 1 to 512".into());

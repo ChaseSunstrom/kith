@@ -361,7 +361,9 @@ pub fn needs(template: &Template, pci: bool, node_workload: bool) -> Vec<&'stati
         ("hostUsers", node_workload && template.containers().next().is_some()),
         (
             "nodeNetwork",
-            template.containers().next().is_some() && template.pod != Some(true),
+            // (A machine's ports are ports of the node.)
+            (template.containers().next().is_some() && template.pod != Some(true))
+                || template.vms.iter().any(|vm| !vm.ports.is_empty()),
         ),
         ("vms", vms),
         ("vmPaths", vms && template.vms.iter().any(paths)),

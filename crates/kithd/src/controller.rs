@@ -37,6 +37,8 @@ use tokio::sync::{Notify, watch};
 
 /// How long a unit must have run for its next restart to be immediate again.
 const SETTLED: Duration = Duration::from_secs(60);
+/// How long what a machine said as it ended is waited for once it has: it was said before.
+const TOLD: Duration = Duration::from_secs(1);
 /// With nothing else to wake it, the controller still looks around this often. A store change
 /// or a child exit wakes it sooner (`until_woken`). What this covers is a Job's next run and a
 /// failed status report, retried on the next pass. Neither is on the measured paths (T-0185).
@@ -139,6 +141,8 @@ struct Slot {
     /// What its cgroup was last told for its node's seats (memory guaranteed, CPU limit), if
     /// anything; none again each time it starts.
     tuned: Option<(Option<u64>, Option<u64>)>,
+    /// Why a machine ends, once its QEMU says so ([`crate::vm::told`]).
+    ending: Option<tokio::sync::oneshot::Receiver<String>>,
     /// Its template says `priority: idle` (T-1118): its cgroup is told so once it runs.
     idle: bool,
     /// A VM replica that a migration to this node is streaming into (T-1270): started paused with its
@@ -960,11 +964,12 @@ fn in_place(was: &BTreeSet<&PathBuf>, now: &BTreeSet<&PathBuf>, gone: &[&PathBuf
 }
 
 /// Is a unit that ended with `code` started again? One that runs first (`init`) is run
-/// until it ends well, and then no more.
-fn again(policy: &RestartPolicy, init: bool, code: i32) -> bool {
+/// until it ends well, and then no more. A machine whose guest asked for a restart (`reset`) did not
+/// end for good, though its hypervisor ended well.
+fn again(policy: &RestartPolicy, init: bool, code: i32, reset: bool) -> bool {
     match (policy, init) {
         (RestartPolicy::Never, _) => false,
-        (RestartPolicy::OnFailure, _) | (_, true) => code != 0,
+        (RestartPolicy::OnFailure, _) | (_, true) => code != 0 || reset,
         (RestartPolicy::Always, false) => true,
     }
 }
@@ -1940,7 +1945,8 @@ impl Controller {
             }
             let allowed = allowed && refused.is_empty();
             let nodes = resource.status.as_ref().and_then(|status| status["nodes"].as_object());
-            if me.is_none_or(|me| nodes.is_some_and(|nodes| nodes.values().any(|node| node == me))) {
+            let placed = me.is_none_or(|me| nodes.is_some_and(|nodes| nodes.values().any(|node| node == me)));
+            if placed {
                 note.extend(refused);
                 if let Some(why) = crate::vm::no_pci_note(template.vms.len(), claimed, &pci) {
                     note.push(why.into());
@@ -1969,7 +1975,9 @@ impl Controller {
             let (mut vms, mut images, mut resolved) = (Vec::new(), BTreeMap::new(), true);
             for vm in template.vms.iter().filter(|_| may) {
                 match crate::vm::resolve(vm, &state, me.unwrap_or_default(), &volumes) {
-                    Ok((vm, made)) => {
+                    Ok((mut vm, made)) => {
+                        let closed = crate::vm::keep_low(&mut vm, node_policy.low_ports());
+                        note.extend(closed.into_iter().filter(|_| placed));
                         images.insert(vm.name.clone(), made);
                         vms.push(vm);
                     }
@@ -2241,6 +2249,7 @@ impl Controller {
                             tried: None,
                             accounted: false,
                             tuned: None,
+                            ending: None,
                             idle: template.priority == Some(kith_api::kinds::Priority::Idle),
                             incoming: incoming(replica),
                             handle: None,
@@ -2836,13 +2845,25 @@ impl Controller {
                 };
                 stop(id, slot).await;
                 slot.probes = None;
+                // (QEMU ends well for a guest that switched itself off and for one that asked for a
+                // restart: what it said as it went tells them apart. Said before it ended.)
+                let told = match slot.ending.take() {
+                    Some(told) => tokio::time::timeout(TOLD, told).await.ok().and_then(Result::ok),
+                    None => None,
+                };
+                let reset = told.as_deref() == Some("guest-reset");
+                match told.as_deref() {
+                    Some("guest-reset") => slot.message = Some("the guest asked for a restart".into()),
+                    Some("guest-shutdown") => slot.message = Some("the guest switched itself off".into()),
+                    _ => {}
+                }
                 slot.exit_code = Some(code);
                 slot.failures = if slot.started.elapsed() >= SETTLED {
                     0
                 } else {
                     slot.failures + 1
                 };
-                let again = again(&slot.policy, slot.init, code);
+                let again = again(&slot.policy, slot.init, code, reset);
                 slot.state = if again { "waiting" } else { "exited" };
                 slot.start_at = again.then(|| Instant::now() + restart_wait(slot.failures));
                 if again {
@@ -3047,6 +3068,15 @@ impl Controller {
                         let note = handle.note;
                         slot.handle = Some(handle);
                         slot.tuned = None;
+                        // (One taken back from a kithd before this one as well: its socket is still there.)
+                        slot.ending = match &slot.run {
+                            Run::Exec(e) if crate::vm::is_qemu(&e.command) => {
+                                crate::vm_migrate::incoming_dir(&state, &slot.owner, slot.replica)
+                                    .ok()
+                                    .and_then(|dir| crate::vm::told(&dir, &e.name))
+                            }
+                            _ => None,
+                        };
                         // (T-1270: a target's incoming replica is running, so it says `listening`; the source's
                         // driver starts on that. Said by this node, which the record names as its target.)
                         if slot.incoming {
@@ -4496,6 +4526,22 @@ async fn prepare(
         }
         Run::Exec(e) => {
             unit.command = e.command.clone();
+            // (T-1270: a VM that a migration streams in starts paused, and is told where from by its control
+            // socket. The flags are added here, not in the command the mark is made of. A QEMU that is not
+            // streamed into has the socket as well, for a migration out of it; where the socket cannot be made
+            // it runs without, and is not migrated.)
+            if slot.incoming || crate::vm::is_qemu(&unit.command) {
+                match crate::vm_migrate::incoming_dir(state, &slot.owner, slot.replica) {
+                    Ok(dir) => {
+                        crate::vm::tells(&mut unit.command, &dir, &e.name)?;
+                        crate::vm::control(&mut unit.command, &dir.join(crate::vm::CONTROL), slot.incoming)?;
+                        // (Waiting to be started once it is the replica's own: a start that is not incoming ends that.)
+                        crate::vm_migrate::wait_for_cutover(&dir, slot.incoming)?;
+                    }
+                    Err(e) if slot.incoming => return Err(e),
+                    Err(e) => eprintln!("kithd: {id}: no control socket: {e}"),
+                }
+            }
             let (out, err) = (log("out")?, log("err")?);
             let (shared, runtime, name) = (shared.clone(), runtime.clone(), id.to_owned());
             let undo = name.clone();
@@ -5869,6 +5915,7 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
             tried: None,
             accounted: false,
             tuned: None,
+            ending: None,
             idle: false,
             incoming: false,
             handle: None,
@@ -6452,11 +6499,14 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         // What runs first is run until it ends well, whatever the others are; a Job's never again.
         use RestartPolicy::{Always, Never, OnFailure};
         let started_again = [(Always, false), (Always, true), (OnFailure, true), (Never, true)]
-            .map(|(policy, init)| (again(&policy, init, 0), again(&policy, init, 1)));
+            .map(|(policy, init)| (again(&policy, init, 0, false), again(&policy, init, 1, false)));
         assert_eq!(
             started_again,
             [(true, true), (false, true), (false, true), (false, false)]
         );
+        // A machine whose guest asked for a restart, though its QEMU ended well.
+        let reset = [Always, OnFailure, Never].map(|policy| again(&policy, false, 0, true));
+        assert_eq!(reset, [true, true, false]);
         assert!(unit_id("w_a_b_", 0, false, "..").is_err() && unit_id("w_a_b_", 0, false, "a.b").is_ok());
         assert_eq!(backoff(0), Duration::from_secs(1));
         assert_eq!(backoff(3), Duration::from_secs(8));

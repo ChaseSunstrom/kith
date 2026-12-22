@@ -156,6 +156,7 @@ pub(crate) fn wait_for_cutover(dir: &Path, on: bool) -> Result<(), String> {
 }
 
 /// Whether the machine of the replica `replica` of `owner` was started paused and not started since.
+#[cfg(test)]
 pub(crate) fn awaits_cutover(state: &Path, owner: &str, replica: u32) -> bool {
     waiting_dir(state, owner, replica).is_some()
 }
@@ -931,6 +932,10 @@ fn placement(
     if template.vms.is_empty() {
         return refuse("it is not a VM".into());
     }
+    // (One stream, one control socket: what else the replica runs would be stopped and started again.)
+    if template.vms.len() > 1 || template.containers().next().is_some() || !template.exec.is_empty() {
+        return refuse("it has other units beside its machine".into());
+    }
     if template
         .vms
         .iter()
@@ -941,11 +946,32 @@ fn placement(
     if !template.device_claims.is_empty() {
         return refuse("it holds a passed-through device".into());
     }
-    // (Until slice C3, a disk that is not a read-only image is not moved: a Volume's copies and a writable one.)
+    if template.confidential == Some(true) {
+        return refuse("it is confidential: its memory cannot be read to be sent".into());
+    }
+    // A guest goes on with the processor and the machine it was started on: not another's.
+    let has = |node: &str| {
+        let node = store.get(&format!("Node/{node}"));
+        node.and_then(|node| node.status.as_ref())
+            .map_or(Value::Null, |status| status["vms"].clone())
+    };
+    let (here, there) = (has(from), has(to));
+    for (what, field) in [("processor", "cpu"), ("QEMU", "qemu")] {
+        match (here[field].as_str(), there[field].as_str()) {
+            (Some(here), Some(there)) if here == there => {}
+            (Some(_), Some(_)) => return refuse(format!("node {to} has not the {what} of node {from}")),
+            (here, _) => {
+                let node = if here.is_none() { from } else { to };
+                return refuse(format!("node {node} does not say what {what} it has"));
+            }
+        }
+    }
+    // ponytail: a disk that is written is not mirrored to the other node yet (QEMU can, over NBD): only a
+    // machine whose disks are read-only images there too is moved as it runs.
     for disk in template.vms.iter().flat_map(|vm| &vm.disks) {
         if let Some(volume) = &disk.volume {
             return refuse(format!(
-                "its disk on the Volume {volume} is replicated: not moved until slice C3"
+                "its disk is on the Volume {volume}, which is replicated by copies and not as it is written"
             ));
         }
         if disk.read_only != Some(true) {
@@ -1051,7 +1077,14 @@ pub(crate) fn drained(
         if is_open(record) || lately || !draining(from) || !ready(from) {
             continue;
         }
-        if placement(store, &key, number, &to, Some(ready), fit).is_ok() {
+        // (Another node will do where that one cannot take it as it runs: one with this one's processor.)
+        let others = fit
+            .nodes
+            .iter()
+            .map(|node| node.name.clone())
+            .filter(|other| *other != to);
+        let takes = |to: &String| placement(store, &key, number, to, Some(ready), fit).is_ok();
+        if let Some(to) = std::iter::once(to.clone()).chain(others).find(takes) {
             records[replica] = asked(&to, &resource.spec, now);
             bound[replica] = from.into();
         }
@@ -2120,10 +2153,41 @@ spec:
         for resource in Resource::from_source(&format!("{nodes}{vm}")).unwrap() {
             store.apply(resource.unwrap()).unwrap();
         }
+        for node in ["Node/a", "Node/b"] {
+            says(&mut store, node, json!({ "cpu": "1f", "qemu": "9.1.0" }));
+        }
         store
             .set_status("Workload/default/vm", Some(json!({ "nodes": { "0": "a" } })))
             .unwrap();
         store
+    }
+
+    /// `node` says `vms` of the machines it runs.
+    fn says(store: &mut Store, node: &str, vms: Value) {
+        store.set_status(node, Some(json!({ "vms": vms }))).unwrap();
+    }
+
+    /// A guest goes on with the processor and the QEMU it was started on: a node with others, or one that
+    /// does not say, is refused. So is a machine whose memory nobody can read, and any before format 11.
+    #[test]
+    fn migrate_refused_says_why_another_processor_or_qemu_is_refused() {
+        let mut there = store(NODES, VM);
+        says(&mut there, "Node/b", json!({ "cpu": "2e", "qemu": "9.1.0" }));
+        assert!(refused(&there, "b").contains("node b has not the processor of node a"));
+        says(&mut there, "Node/b", json!({ "cpu": "1f", "qemu": "10.0.2" }));
+        assert!(refused(&there, "b").contains("node b has not the QEMU of node a"));
+        says(&mut there, "Node/b", json!({ "cpu": "1f" }));
+        assert!(refused(&there, "b").contains("node b does not say what QEMU it has"));
+        says(&mut there, "Node/a", json!({}));
+        assert!(refused(&there, "b").contains("node a does not say what processor it has"));
+        let sealed = "\n    confidential: true\n    vms: [{ name: machine, firmware: /fw, memory: 1Gi }]\n";
+        let sealed = VM.split("\n    vms:").next().unwrap().to_string() + sealed;
+        assert!(refused(&store(NODES, &sealed), "b").contains("confidential"));
+        let mut before = Store::default();
+        for resource in Resource::from_source(&format!("{NODES}{VM}")).unwrap() {
+            before.apply(resource.unwrap()).unwrap();
+        }
+        assert!(refused(&before, "b").contains("format 11"));
     }
 
     /// The room of every node: `a` and `b` as `ROOMY`, unless one is given another below.

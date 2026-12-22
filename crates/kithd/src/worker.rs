@@ -457,26 +457,43 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
     };
     match live.kind.as_str() {
         "Node" if live.metadata.name == node => {
-            only(
-                key,
-                fields,
-                &[
-                    "os",
-                    "mesh",
-                    "serves",
-                    "clock",
-                    "modules",
-                    "policy",
-                    "thumbprint",
-                    "people",
-                    "peopleNotes",
-                    "alone",
-                    "shares",
-                    "encrypted",
-                    "seen",
-                    "wake",
-                ],
-            )?;
+            let allowed = [
+                "os",
+                "mesh",
+                "serves",
+                "clock",
+                "modules",
+                "policy",
+                "thumbprint",
+                "people",
+                "peopleNotes",
+                "alone",
+                "shares",
+                "encrypted",
+                "seen",
+                "wake",
+                "vms",
+            ];
+            // (`vms` came with format 11: a build from before refuses it at apply.)
+            let told = crate::own_writes::decided_at(store, kith_store::MOVES);
+            only(key, fields, if told { &allowed } else { &allowed[..14] })?;
+            // (What machines it can run, in a few short words: [`crate::vm::says`].)
+            let words = |said: &Value| {
+                let short = |word: &Value| {
+                    word.as_str()
+                        .is_some_and(|word| word.len() <= 256 && !word.chars().any(char::is_control))
+                };
+                let word = |(name, word): (&String, &Value)| {
+                    ["cpu", "model", "qemu", "confidential"].contains(&name.as_str()) && short(word)
+                };
+                said.as_object().is_some_and(|said| said.iter().all(word))
+            };
+            if !fields.get("vms").is_none_or(words) {
+                return Err(refused(
+                    key,
+                    "`vms` is this node's cpu, model, qemu and confidential, in words",
+                ));
+            }
             // (The volume files it holds, by `NAMESPACE/NAME` (a name is at most 63 characters): its keepers
             // keep their copies of the key while it holds one.)
             if let Some(files) = fields.get("encrypted") {
@@ -1516,6 +1533,31 @@ spec: { volume: there, every: 1d }
         assert!(try_as(&store, "w-b", report(2.into())).is_err());
         assert!(try_as(&store, "w", report((-1).into())).is_err());
         assert!(try_as(&store, "w", patch_of("Backup/default/nightly", json!({"failures": 2}))).is_err());
+    }
+
+    /// What machines a node runs is its own word from format 11 on, in a few short words and no other.
+    #[test]
+    fn worker_says_what_machines_it_runs_once_every_member_takes_it() {
+        let mut store = store();
+        let says = |store: &Store, node: &str, vms: Value| try_as(store, "w", patch_of(node, json!({ "vms": vms })));
+        let said = json!({ "cpu": "1f", "model": "AMD EPYC 7313", "qemu": "9.1.0", "confidential": "sev-snp" });
+        assert!(
+            says(&store, "Node/w", said.clone()).is_err(),
+            "a build of before refuses it at apply"
+        );
+        store.mark_moves();
+        assert!(says(&store, "Node/w", said.clone()).is_ok());
+        assert!(says(&store, "Node/w", json!({})).is_ok());
+        assert!(says(&store, "Node/a", said).is_err(), "another node's");
+        for bad in [
+            Value::Null,
+            json!({ "more": "x" }),
+            json!({ "cpu": 1 }),
+            json!({ "cpu": "a\nb" }),
+            json!({ "cpu": "x".repeat(257) }),
+        ] {
+            assert!(says(&store, "Node/w", bad.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]

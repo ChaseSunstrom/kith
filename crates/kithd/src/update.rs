@@ -293,7 +293,7 @@ fn still_its_turn(shared: &Shared, name: &str) -> bool {
     let store = &state.store;
     let labels = store
         .get(&format!("Node/{name}"))
-        .map(|node| node.metadata.labels.clone())
+        .map(|node| crate::sched::labels_of(store, node))
         .unwrap_or_default();
     store.list(Some("UpdatePlan")).any(|plan| {
         let updating = plan
@@ -984,7 +984,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                     } else {
                         Vec::new()
                     },
-                    labels: node.metadata.labels.clone(),
+                    labels: crate::sched::labels_of(store, node),
                     version: text(os.map(|os| &os["version"])),
                     failed: text(os.map(|os| &os["failed"]))
                         .map(|version| (version, text(os.map(|os| &os["why"])).unwrap_or_default())),

@@ -270,8 +270,8 @@ of paths there (`amdgpu/*`) is those files, and in both cases the files each mod
 
 A cluster runs plain and GPU nodes side by side: sign each image's update as its own
 `OSRelease` and roll each with its own `UpdatePlan`, the GPU one with a `selector` on a label
-those nodes carry (`gpu: amd`, put on the Node as [any label is](cluster.md#where-work-runs): kithd does not
-set it from the GPU it finds yet; see [Rolling a release through the
+those nodes carry (`kith.dev/gpu: amd`, which kith knows from the [card the node
+found](cluster.md#where-work-runs); see [Rolling a release through the
 cluster](#rolling-a-release-through-the-cluster)). A plain release given to a GPU node takes its
 driver away until the next GPU one.
 
@@ -459,6 +459,12 @@ then checks the operation, Node name, spec revision and creation entry.
 With required signing,
 a dry run can still show the plan before the upgrade. After the mark, use
 a build that reads format 10 or restore the backup from before the upgrade.
+
+**Format 11** starts at `MarkMoves`. From then on a node says which virtual
+machines it can run (`status.vms` of its Node) and how far a machine's move is
+(`status.migrations` of a Workload). Until every member reads it, a drain stops
+and starts VMs as before. After the mark, use a build that reads format 11 or
+restore the backup from before the upgrade.
 
 **Restoring a whole cluster** discards changes made since the backup. Never start
 one old copy beside a live majority. To repair a single member of a healthy

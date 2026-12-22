@@ -33,6 +33,33 @@ pub const TRUST: &str = "kith.dev/trust";
 /// key it allows (`kith.dev/policy-allows-execUnits`), whatever its own labels say.
 const ALLOWS: &str = "kith.dev/policy-allows-";
 
+/// The label of a node that keeps a guest's memory encrypted, or that does not say (one of before it
+/// was asked: it refuses such a template itself): where a confidential template goes.
+const CONFIDENTIAL: &str = "kith.dev/confidential";
+
+/// The label with the maker of a node's GPU (`amd`, `intel`, `nvidia`).
+const GPU: &str = "kith.dev/gpu";
+
+/// The labels of `node`, with what its Devices say of its GPUs: `kith.dev/gpu`, and one for each maker
+/// (`kith.dev/gpu-amd: "true"`) for a node with cards of several, where `kith.dev/gpu` is the first of
+/// nvidia, amd and intel (a processor's own graphics come last). A label its owner gave it stays.
+pub(crate) fn labels_of(store: &Store, node: &Resource) -> BTreeMap<String, String> {
+    let mut labels = node.metadata.labels.clone();
+    let of_node = |device: &&Resource| device.spec["node"] == *node.metadata.name && device.spec["class"] == "gpu";
+    let cards: BTreeSet<&str> = store
+        .list(Some("Device"))
+        .filter(of_node)
+        .filter_map(|device| device.metadata.labels.get("vendor").map(String::as_str))
+        .collect();
+    for (id, maker) in [("10de", "nvidia"), ("1002", "amd"), ("8086", "intel")] {
+        if cards.contains(id) {
+            labels.entry(GPU.into()).or_insert_with(|| maker.into());
+            labels.entry(format!("{GPU}-{maker}")).or_insert_with(|| "true".into());
+        }
+    }
+    labels
+}
+
 /// Whether `resource`'s template names one of `guarded`, the keys of the Secrets that are
 /// for control nodes only: it is then placed on those.
 fn control_only(guarded: &BTreeSet<String>, resource: &Resource) -> bool {
@@ -249,7 +276,12 @@ pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&
                 lost
             }
         });
-        let mut labels = node.metadata.labels.clone();
+        let mut labels = labels_of(store, node);
+        let vms = node.status.as_ref().map_or(&Value::Null, |status| &status["vms"]);
+        match vms.is_null() || vms["confidential"].is_string() {
+            true => labels.insert(CONFIDENTIAL.into(), "true".into()),
+            false => labels.remove(CONFIDENTIAL),
+        };
         let trust = match spec.trust {
             Some(kith_api::kinds::Trust::Worker) => "worker",
             _ => "control",
@@ -295,6 +327,7 @@ pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&
     let guarded = guarded(store);
     let (mut replicas, mut waiting) = (Vec::new(), BTreeMap::new());
     let mut refused: BTreeMap<String, String> = BTreeMap::new();
+    let mut sealed: BTreeSet<String> = BTreeSet::new();
     for resource in owners(store) {
         let Some((count, requests, mut placement)) = wants(resource) else {
             continue;
@@ -307,6 +340,18 @@ pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&
         // What of it a node's policy may refuse: it goes where all of that is allowed. (Not
         // its claimed Devices or its Volumes: those are on one node, which says so itself.)
         let template = crate::controller::template_of(resource).ok();
+        // A confidential one goes where the processor can: a node that cannot would run none of it.
+        if template
+            .as_ref()
+            .is_some_and(|(template, _)| template.confidential == Some(true))
+        {
+            let (require, prefer) = Default::default();
+            let placement = placement.get_or_insert(kith_api::kinds::Placement { require, prefer });
+            placement.require.insert(CONFIDENTIAL.into(), "true".into());
+            if nodes.iter().any(|node| !node.labels.contains_key(CONFIDENTIAL)) {
+                sealed.insert(resource.key());
+            }
+        }
         let needs = template.map(|(template, _)| crate::policy::needs(&template, false, false));
         let needs = needs.unwrap_or_default();
         if !needs.is_empty() {
@@ -394,6 +439,11 @@ pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&
     // "missing required labels" is not all there is to go on.)
     for (id, why) in &mut made.unschedulable {
         let workload = id.rsplit_once('#').map_or(id.as_str(), |(workload, _)| workload);
+        if sealed.contains(workload) {
+            why.push_str(
+                "; it is confidential, and goes only where the processor keeps a guest's memory encrypted (`status.vms.confidential` of a Node)",
+            );
+        }
         if let Some(needs) = refused.get(workload) {
             why.push_str(&format!(
                 "; it asks for what a node's own policy may refuse ({needs}), and goes only where the Node's status.policy allows it"
@@ -1888,6 +1938,94 @@ spec: { template: { exec: [{ name: run, command: [sleep, inf] }] } }
         assert_eq!(updated["unschedulable"], true, "{updated}");
     }
 
+    /// A confidential template goes only to a node that can keep its memory encrypted, and says so where
+    /// there is none; one on a node that has not said yet (of an older kithd) stays where it is.
+    #[test]
+    fn a_confidential_vm_goes_where_the_processor_can_and_stays_where_none_has_said() {
+        let source = "
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: a, labels: { kith.dev/confidential: 'true' } }
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: b }
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: sealed }
+spec: { template: { confidential: true, vms: [{ name: vm, firmware: /fw, memory: 1Gi }] } }
+";
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        let grace = Duration::from_secs(300);
+        let has = |guard: Value| json!({ "vms": { "cpu": "1", "confidential": guard } });
+        let plain = json!({ "vms": { "cpu": "1" } });
+        let made = |nodes: &[(&str, Value)]| decide(&drained_store(source, nodes), &there, grace, None).made;
+        let id = "Workload/default/sealed#0";
+        let only_b = made(&[("Node/a", plain.clone()), ("Node/b", has(json!("sev-snp")))]);
+        assert_eq!(only_b.bind[id], "b");
+        let none = made(&[("Node/a", plain.clone()), ("Node/b", plain.clone())]);
+        let why = &none.unschedulable[id];
+        assert!(why.contains("confidential") && why.contains("status.vms"), "{why}");
+        // Neither has said: it runs on, where a node of before let it.
+        let on_a = ("Workload/default/sealed", json!({ "nodes": { "0": "a" } }));
+        assert_eq!(made(std::slice::from_ref(&on_a)).bind[id], "a");
+        // Another template goes anywhere.
+        let web = source.replace("confidential: true, ", "");
+        let made = decide(
+            &drained_store(&web, &[("Node/a", plain.clone()), ("Node/b", plain)]),
+            &there,
+            grace,
+            None,
+        );
+        assert!(made.made.bind.contains_key(id));
+    }
+
+    /// `kith.dev/gpu` is what the node found, for a placement, a selector and an UpdatePlan, with no label
+    /// put on the Node by hand; one that was put there stays.
+    #[test]
+    fn a_node_has_the_label_of_the_gpus_it_found() {
+        let device = |node: &str, name: &str, vendor: &str, class: &str| {
+            format!(
+                "---\napiVersion: kith.dev/v1\nkind: Device\nmetadata: {{ name: {node}-{name}, labels: {{ vendor: '{vendor}' }} }}\n\
+                 spec: {{ node: {node}, class: {class}, path: /dev/dri/{name} }}\n"
+            )
+        };
+        let source = [
+            "apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: a }\nspec: {}\n",
+            "---\napiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: b, labels: { kith.dev/gpu: mine } }\nspec: {}\n",
+            "---\napiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: c }\nspec: {}\n",
+            &device("a", "card0", "8086", "gpu"),
+            &device("a", "card1", "10de", "gpu"),
+            &device("b", "card0", "1002", "gpu"),
+            &device("c", "card0", "1002", "audio"),
+            "---\napiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: tv }\n\
+             spec: { placement: { require: { kith.dev/gpu: nvidia } }, template: { exec: [{ name: run, command: [sleep, inf] }] } }\n",
+        ]
+        .concat();
+        let store = drained_store(&source, &[]);
+        let labels = |name: &str| {
+            let labels = labels_of(&store, store.get(&format!("Node/{name}")).unwrap());
+            let gpu = labels.into_iter().filter(|(label, _)| label.starts_with(GPU));
+            gpu.map(|(label, value)| format!("{label}={value}")).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels("a"),
+            [
+                "kith.dev/gpu=nvidia",
+                "kith.dev/gpu-intel=true",
+                "kith.dev/gpu-nvidia=true"
+            ]
+        );
+        assert_eq!(labels("b"), ["kith.dev/gpu=mine", "kith.dev/gpu-amd=true"]);
+        assert!(labels("c").is_empty(), "a card's sound is no GPU");
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        let made = decide(&store, &there, Duration::from_secs(300), None).made;
+        assert_eq!(made.bind["Workload/default/tv#0"], "a");
+    }
+
     /// What a node says its own policy refuses is not placed on it, whatever label of the
     /// scheduler's someone gave it; with no node left that allows it, the reason says so.
     #[test]
@@ -2131,6 +2269,14 @@ spec: { template: { containers: [{ name: run, image: img, volumeMounts: [{ volum
     }
 
     /// A Workload (`web`, two replicas of one CPU each) whose status says `status`.
+    /// Nodes a and b say the same processor and QEMU: a VM moves between them.
+    fn alike(store: &mut Store) {
+        for node in ["Node/a", "Node/b"] {
+            let vms = json!({ "vms": { "cpu": "1f", "qemu": "9.1.0" } });
+            store.set_status(node, Some(vms)).unwrap();
+        }
+    }
+
     fn web_with(status: Value) -> Store {
         let mut store = Store::default();
         for resource in Resource::from_source(CLUSTER).unwrap() {
@@ -2157,6 +2303,7 @@ spec:
         for resource in Resource::from_source(&format!("{CLUSTER}---{vm}")).unwrap() {
             store.apply(resource.unwrap()).unwrap();
         }
+        alike(&mut store);
         // (A record as the API writes it: the Workload's spec and the time of the ask.)
         let spec = store.get("Workload/default/web").unwrap().spec.clone();
         let record = json!({ "to": "b", "phase": "streaming", "at": crate::vm_migrate::now_secs(), "spec": spec });
@@ -2211,6 +2358,7 @@ spec:
         for resource in Resource::from_source(&format!("{cluster}---{vm}")).unwrap() {
             store.apply(resource.unwrap()).unwrap();
         }
+        alike(&mut store);
         store
     }
 

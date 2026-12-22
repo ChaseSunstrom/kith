@@ -293,11 +293,12 @@ fn target_of(port: &kith_api::kinds::ServicePort, workload: &Resource) -> Option
     }
 }
 
-/// The port of `workload`'s containers called `name`. (Read as it is stored: a field of a newer
-/// kithd elsewhere in its template takes no port from what runs.)
+/// The port of `workload`'s containers, or machines, called `name`. (Read as it is stored: a field of a
+/// newer kithd elsewhere in its template takes no port from what runs.)
 pub(crate) fn port_named(workload: &Resource, name: &str) -> Option<u16> {
-    let containers = workload.spec["template"]["containers"].as_array().into_iter().flatten();
-    let mut ports = containers.flat_map(|container| container["ports"].as_array().into_iter().flatten());
+    let units = ["containers", "vms"].map(|list| workload.spec["template"][list].as_array());
+    let units = units.into_iter().flatten().flatten();
+    let mut ports = units.flat_map(|unit| unit["ports"].as_array().into_iter().flatten());
     u16::try_from(ports.find(|port| port["name"] == name)?["port"].as_u64()?).ok()
 }
 

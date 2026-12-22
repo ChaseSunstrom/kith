@@ -74,6 +74,96 @@ pub fn guard(sys: &Path) -> Option<Guard> {
     }
 }
 
+/// What a node says in its Node's status (`vms`) of the machines it can run: its processor (`cpu`, a
+/// print of what a guest sees of it with `-cpu host`, and `model`, its name), its `qemu`'s version, and
+/// what keeps a guest's memory encrypted there (`confidential`), each where it has one. The scheduler
+/// places a confidential template by it, and a running machine moves only between two that say the same
+/// processor and QEMU: a guest that is moved goes on with the instructions it found at its start.
+pub fn says(sys: &Path, cpuinfo: &str, qemu: Option<String>) -> serde_json::Value {
+    let of = |field: &str| {
+        let line = |line: &str| {
+            let (name, value) = line.split_once(':')?;
+            (name.trim() == field).then(|| value.trim().to_string())
+        };
+        cpuinfo.lines().find_map(line)
+    };
+    // (x86's words, then arm64's. The first processor's: a machine whose cores differ says one of them.)
+    let seen = [
+        "vendor_id",
+        "cpu family",
+        "model",
+        "stepping",
+        "flags",
+        "CPU implementer",
+        "CPU part",
+        "CPU variant",
+        "CPU revision",
+        "Features",
+    ];
+    let seen: Vec<String> = seen.iter().filter_map(|field| of(field)).collect();
+    let mut said = serde_json::Map::new();
+    if !seen.is_empty() {
+        said.insert("cpu".into(), crate::devices::hashed(&seen.join("\n")).into());
+    }
+    if let Some(model) = of("model name") {
+        let model: String = model.chars().filter(|c| !c.is_control()).take(64).collect();
+        said.insert("model".into(), model.into());
+    }
+    if let Some(qemu) = qemu {
+        said.insert("qemu".into(), qemu.into());
+    }
+    if let Some(guard) = guard(sys) {
+        let guard = match guard {
+            Guard::SevSnp => "sev-snp",
+            Guard::Tdx => "tdx",
+        };
+        said.insert("confidential".into(), guard.into());
+    }
+    said.into()
+}
+
+/// The version this node's QEMU says it is (`QEMU emulator version 9.1.0 (…)`), if it has one.
+pub fn qemu_version() -> Option<String> {
+    let binary = format!("qemu-system-{}", std::env::consts::ARCH);
+    let mut command = std::process::Command::new(binary);
+    command.arg("--version").stdin(std::process::Stdio::null());
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    // (Its end is this thread's to collect, not the reaper's of what units leave behind.)
+    let (child, _awaited) = kith_runtime::spawn_awaited(|| command.spawn(), |child| Some(child.id())).ok()?;
+    version_of(&String::from_utf8_lossy(&child.wait_with_output().ok()?.stdout))
+}
+
+fn version_of(said: &str) -> Option<String> {
+    let version = said.lines().next()?.split_once(" version ")?.1;
+    let version = version.split_whitespace().next()?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_' | '~');
+    (version.len() <= 64 && version.chars().all(plain)).then(|| version.to_string())
+}
+
+/// Which bit of a page's address says it is encrypted, from what CPUID leaf 0x8000001f gives in EBX.
+fn encryption_bit(ebx: u32) -> u32 {
+    ebx & 0x3f
+}
+
+/// [`encryption_bit`] of this processor (QEMU starts no guest that is told another): 51, as the EPYCs
+/// with SEV-SNP have it, where it does not say.
+fn encryption_bit_here() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::__cpuid;
+        // (The leaf is asked for only where the processor says it has it.)
+        if __cpuid(0x8000_0000).eax >= 0x8000_001f {
+            let bit = encryption_bit(__cpuid(0x8000_001f).ebx);
+            if bit != 0 {
+                return bit;
+            }
+        }
+    }
+    51
+}
+
 /// What a template's machines run under on a machine that has `guard`: nothing more unless
 /// the template is `confidential`, which a machine that has no guard refuses.
 pub fn confidential(asked: Option<bool>, guard: Option<Guard>) -> Result<Option<Guard>, String> {
@@ -249,7 +339,8 @@ pub fn command(vm: &VmUnit, pci: &[String], guard: Option<Guard>) -> Vec<String>
                 if arm { "virt" } else { "q35" },
             ]);
             say(&["-smp", &cpus.to_string(), "-m", &format!("{}M", bytes >> 20)]);
-            say(&["-serial", "stdio", "-nic", "user,model=virtio-net-pci"]);
+            let nic = format!("user,model=virtio-net-pci{}", forwards(&vm.ports));
+            say(&["-serial", "stdio", "-nic", &nic]);
             if let Some(firmware) = &vm.firmware {
                 say(&["-bios", firmware]);
             }
@@ -285,7 +376,8 @@ pub fn command(vm: &VmUnit, pci: &[String], guard: Option<Guard>) -> Vec<String>
                         "-object",
                         &ram,
                     ]);
-                    let guest = format!("sev-snp-guest,id=guard0,cbitpos=51,reduced-phys-bits=1{hashes}");
+                    let bit = encryption_bit_here();
+                    let guest = format!("sev-snp-guest,id=guard0,cbitpos={bit},reduced-phys-bits=1{hashes}");
                     say(&["-object", &guest]);
                 }
                 Some(Guard::Tdx) => {
@@ -326,6 +418,97 @@ pub fn command(vm: &VmUnit, pci: &[String], guard: Option<Guard>) -> Vec<String>
     line
 }
 
+/// What QEMU's network option says of `ports`: each of the node's ports goes to the guest's, at the
+/// node's loopback address (where a Service of this node or, over the mesh, another reaches it), and
+/// at every IPv4 address of the node for one that is published.
+fn forwards(ports: &[kith_api::kinds::VmPort]) -> String {
+    let forward = |port: &kith_api::kinds::VmPort| {
+        let protocol = match port.protocol {
+            Some(kith_api::kinds::Protocol::Udp) => "udp",
+            _ => "tcp",
+        };
+        let at = if port.publish == Some(true) {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        let guest = port.guest.unwrap_or(port.port);
+        format!(",hostfwd={protocol}:{at}:{}-:{guest}", port.port)
+    };
+    ports.iter().map(forward).collect()
+}
+
+/// Takes from `vm` what of its published ports the node's policy lists not: a port below 1024 is the
+/// node's own but for those (`low`), as a pod's is ([`crate::pods`]). It is there on the node itself
+/// all the same; why it is no more than that.
+pub fn keep_low(vm: &mut VmUnit, low: &std::collections::BTreeSet<u16>) -> Vec<String> {
+    let ports = vm.ports.iter_mut();
+    let refused = ports.filter(|port| port.publish == Some(true) && port.port < 1024 && !low.contains(&port.port));
+    let why = refused.map(|port| {
+        port.publish = None;
+        format!(
+            "vm {}: port {} is not published: this node's policy lists no such port (`--node-policy low-ports={}` where its kithd is started does)",
+            vm.name, port.port, port.port
+        )
+    });
+    why.collect()
+}
+
+/// Is `line` a machine's under QEMU?
+pub fn is_qemu(line: &[String]) -> bool {
+    line.first().is_some_and(|binary| binary.starts_with("qemu-system-"))
+}
+
+/// QEMU's options for a control socket at `socket`.
+fn qmp_at(socket: &Path) -> Result<Vec<String>, String> {
+    let at = match socket.to_str() {
+        Some(at) if !at.contains('=') => at,
+        _ => return Err(format!("control socket {}: not UTF-8, or has an `=`", socket.display())),
+    };
+    // (A comma in an option's value is doubled.)
+    let at = at.replace(',', ",,");
+    Ok(vec!["-qmp".to_string(), format!("unix:{at},server=on,wait=off")])
+}
+
+/// The socket in `dir` (its replica's private directory) where the machine `unit` says why it ends: one
+/// of its own, for QEMU serves one client at a time at each and this one stays till the end. None where
+/// the path is too long for a socket: how the guest ended is not known then.
+fn telling(dir: &Path, unit: &str) -> Option<std::path::PathBuf> {
+    Some(dir.join(format!("{unit}.end"))).filter(|at| at.as_os_str().len() <= 100)
+}
+
+/// Gives QEMU's command `line` the socket [`told`] listens at.
+pub fn tells(line: &mut Vec<String>, dir: &Path, unit: &str) -> Result<(), String> {
+    if let Some(socket) = telling(dir, unit).filter(|_| is_qemu(line)) {
+        // (One of a machine that ran before is not taken for this one's.)
+        let _ = std::fs::remove_file(&socket);
+        line.splice(1..1, qmp_at(&socket)?);
+    }
+    Ok(())
+}
+
+/// Why the machine `unit` ends, once its QEMU says so: `guest-shutdown` for a guest that switched itself
+/// off, `guest-reset` for one that asked for a restart, or another of QMP's reasons. It is waited for on a
+/// thread of its own, which goes with the machine; one that ends without a word closes the channel.
+pub fn told(dir: &Path, unit: &str) -> Option<tokio::sync::oneshot::Receiver<String>> {
+    let socket = telling(dir, unit)?;
+    let (say, told) = tokio::sync::oneshot::channel();
+    let wait = move || {
+        // (A machine runs for as long as it runs: what bounds this is its end.)
+        const ALWAYS: std::time::Duration = std::time::Duration::from_secs(100 * 365 * 24 * 3600);
+        match crate::qmp::Qmp::connect(&socket, std::time::Duration::from_secs(20), ALWAYS) {
+            Ok(mut qmp) => qmp
+                .shutdown_reason()
+                .map(|why| say.send(why))
+                .map(drop)
+                .unwrap_or_default(),
+            Err(e) => eprintln!("kithd: {}: how its guest ends will not be known: {e}", socket.display()),
+        }
+    };
+    let thread = std::thread::Builder::new().name("vm-end".into()).stack_size(128 << 10);
+    thread.spawn(wait).ok().map(|_| told)
+}
+
 /// The name of a machine's control socket in its replica's private runtime directory.
 pub const CONTROL: &str = "qmp.sock";
 
@@ -334,16 +517,10 @@ pub const CONTROL: &str = "qmp.sock";
 /// `incoming`, an incoming mode that waits to be told where from. Another hypervisor's is left as
 /// it is. A `socket` that is not UTF-8, or has an `=` in it, is refused: it goes into an option.
 pub fn control(line: &mut Vec<String>, socket: &Path, incoming: bool) -> Result<(), String> {
-    if !line.first().is_some_and(|binary| binary.starts_with("qemu-system-")) {
+    if !is_qemu(line) {
         return Ok(());
     }
-    let at = match socket.to_str() {
-        Some(at) if !at.contains('=') => at,
-        _ => return Err(format!("control socket {}: not UTF-8, or has an `=`", socket.display())),
-    };
-    // (A comma in an option's value is doubled.)
-    let at = at.replace(',', ",,");
-    let mut flags = vec!["-qmp".to_string(), format!("unix:{at},server=on,wait=off")];
+    let mut flags = qmp_at(socket)?;
     if incoming {
         // (-S: paused when the stream is in, until the cutover starts it.)
         flags.extend(["-S".to_string(), "-incoming".to_string(), "defer".to_string()]);
@@ -656,6 +833,73 @@ mod tests {
         assert!(said.contains("encrypted") && said.contains("home"), "{said}");
     }
 
+    /// A guest's ports are the node's: at its loopback address for its Services, at every address for one
+    /// that is published, and one below 1024 only where the node's policy lists it.
+    #[test]
+    fn a_vms_ports_are_forwarded_from_the_node() {
+        let mut unit = vm(json!({ "name": "vm", "kernel": "/k", "memory": "1Gi", "ports": [
+            { "port": 8022, "guest": 22 }, { "port": 53, "protocol": "udp", "publish": true }, { "port": 443, "publish": true },
+            { "port": 3389, "publish": true },
+        ] }));
+        let low = std::collections::BTreeSet::from([53]);
+        let why = keep_low(&mut unit, &low);
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].contains("port 443 is not published") && why[0].contains("low-ports=443"));
+        let line = command(&unit, &[], None);
+        let nic = line
+            .iter()
+            .position(|word| word == "-nic")
+            .map(|at| line[at + 1].as_str());
+        assert_eq!(
+            nic,
+            Some(
+                "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:8022-:22,hostfwd=udp:0.0.0.0:53-:53\
+                 ,hostfwd=tcp:127.0.0.1:443-:443,hostfwd=tcp:0.0.0.0:3389-:3389"
+            )
+        );
+    }
+
+    /// What a node says of the machines it runs: a print of its processor that another model, or the
+    /// same with another flag, does not share, its QEMU's version, and what encrypts a guest's memory.
+    #[test]
+    fn a_node_says_its_processor_its_qemu_and_what_encrypts_a_guest() {
+        let info = |model: &str, flags: &str, mhz: &str| {
+            format!(
+                "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: {model}\n\
+                 model name\t: AMD EPYC 7313\nstepping\t: 1\ncpu MHz\t\t: {mhz}\nflags\t\t: {flags}\n\n\
+                 processor\t: 1\nvendor_id\t: AuthenticAMD\nmodel\t\t: {model}\nflags\t\t: {flags}\n"
+            )
+        };
+        let nothing = Path::new("/nowhere/at/all");
+        let said = says(nothing, &info("1", "fpu sse", "3000"), Some("9.1.0".into()));
+        assert_eq!(
+            (&said["model"], &said["qemu"]),
+            (&json!("AMD EPYC 7313"), &json!("9.1.0"))
+        );
+        assert!(said["cpu"].as_str().is_some_and(|cpu| cpu.len() == 16) && said["confidential"].is_null());
+        // (How fast it goes at the moment is not what it is.)
+        assert_eq!(said["cpu"], says(nothing, &info("1", "fpu sse", "1500"), None)["cpu"]);
+        assert_ne!(said["cpu"], says(nothing, &info("2", "fpu sse", "3000"), None)["cpu"]);
+        assert_ne!(
+            said["cpu"],
+            says(nothing, &info("1", "fpu sse avx512f", "3000"), None)["cpu"]
+        );
+        let sys = crate::scratch::Scratch::new("kith-vm-says");
+        let at = sys.join("module/kvm_amd/parameters");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("sev_snp"), "Y\n").unwrap();
+        assert_eq!(says(&sys, "", None), json!({ "confidential": "sev-snp" }));
+        let version = |said: &str| version_of(said);
+        assert_eq!(
+            version("QEMU emulator version 9.1.0 (Debian 1:9.1.0+ds-3)\nCopyright (c)\n").as_deref(),
+            Some("9.1.0")
+        );
+        assert_eq!(version(""), None);
+        // An EPYC of family 19h, and one of 17h: what else the word says is not the bit.
+        assert_eq!(encryption_bit(0x0000_0173), 51);
+        assert_eq!(encryption_bit(0x0000_016f), 47);
+    }
+
     /// A confidential template's machine is started with its memory encrypted by what the
     /// node has, and not at all on a node that has neither SEV-SNP nor TDX.
     #[test]
@@ -695,6 +939,7 @@ mod tests {
         );
         let has = |line: &[String], words: &[&str]| line.windows(words.len()).any(|at| at == words);
         let snp = command(&unit, &[], Some(Guard::SevSnp));
+        let bit = encryption_bit_here();
         assert!(
             has(
                 &snp,
@@ -714,7 +959,7 @@ mod tests {
             &snp,
             &[
                 "-object",
-                "sev-snp-guest,id=guard0,cbitpos=51,reduced-phys-bits=1,kernel-hashes=on"
+                &format!("sev-snp-guest,id=guard0,cbitpos={bit},reduced-phys-bits=1,kernel-hashes=on")
             ]
         ));
         assert!(has(&snp, &["-m", "2048M"]) && has(&snp, &["-bios", "/fw/OVMF.fd"]));

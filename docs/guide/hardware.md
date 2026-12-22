@@ -422,9 +422,35 @@ spec:
 - On kith OS, build the [`vms` spec](os.md#a-node-that-needs-more-a-spec) for QEMU on
   x86-64. The plain image omits the hypervisor. In `sh ci/vm.sh --test vms`, a Job boots a
   guest kernel under nested KVM and its serial output reaches the unit log.
-- QEMU uses NAT for outbound connections. Inbound connections, Firecracker, live migration
-  with a Volume disk and automatic driver binding are unavailable. The test covers neither
-  cloud-hypervisor nor a physical GPU.
+- **Reaching the guest.** QEMU uses NAT for outbound connections. `ports: [{ name: ssh, port:
+  8022, guest: 22 }]` brings the node's port 8022 to the guest's 22 (`guest` is `port` unless
+  said; `protocol: udp` for UDP). A Service with `targetPort: ssh` reaches it from the whole
+  cluster. `publish: true` opens the port at every IPv4 address of the node, for whoever reaches
+  the node: a NetworkPolicy is not asked, and a port below 1024 needs the node's policy to list it
+  (`--node-policy low-ports=443`). These are ports of the node, so two machines of one node cannot
+  have the same, and a node whose policy refuses `nodeNetwork` runs none that names any.
+- **Restarts.** A guest that switches itself off and one that restarts both end QEMU. kithd asks
+  which it was: with `restartPolicy: onFailure` a guest that restarted is started again and one
+  that switched itself off stays off. With `always`, the default, both are started again.
+- **Bringing in a disk** (a Proxmox VM's, for one). Make it raw where it is, put it in a Volume
+  under the name the machine gives it, and start the machine with `size` at least the disk's:
+
+  ```sh
+  mkdir import && qemu-img convert -O raw vm-100-disk-0.qcow2 import/disk.img
+  kith volume put home import
+  ```
+
+- **Moving as it runs.** When its node is [drained](cluster.md#restarting-a-node-on-purpose), or
+  emptied for an OS update, a machine moves to another node without a restart if it is the only
+  unit of its Workload's template, its disks are read-only images that are on both nodes, it holds
+  no device and is not confidential, and both nodes have the same processor and QEMU (`status.vms`
+  of a Node says which). `status.migrations` of the Workload says how far it is, or why it failed;
+  a move has 30 minutes. Any other machine, and one whose move failed, is stopped and started on
+  the other node. A machine that writes to its disk is not moved as it runs yet. Every control
+  node must run a kithd that knows this ([store format 11](os.md#what-an-update-keeps-the-format-of-the-store)).
+- Firecracker and automatic driver binding are unavailable. The test covers neither
+  cloud-hypervisor nor a physical GPU, and **moving a machine between two real nodes is tested
+  only against a stand-in for QEMU**.
 
 ### Switching one GPU
 
@@ -472,8 +498,10 @@ spec:
   `kvm_intel/parameters/tdx` in `/sys/module` reads `Y`). **A node with neither runs none of
   it** and says why in the status' `notes`; nothing falls back to memory in the clear. Only
   `vms` units with a `firmware`, under QEMU: any other unit here is refused at apply.
-- Not yet: the scheduler knows nothing of which nodes have such a processor (use `placement`);
-  no attestation; containers inside such a machine; cloud-hypervisor. **Not tested: a guest on
+- The scheduler places it only on a node that says it has one (`status.vms.confidential` of the
+  Node: `sev-snp` or `tdx`), and says so where there is none. A node of an older kithd does not
+  say, and refuses it itself.
+- Not yet: no attestation; containers inside such a machine; cloud-hypervisor. **Not tested: a guest on
   SEV-SNP or TDX hardware**, only QEMU's options and the refusal elsewhere.
 
 ### Tried on a real PC
