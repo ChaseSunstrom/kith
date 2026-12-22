@@ -152,9 +152,10 @@ know:
 
 - One node rotates at a time in a cluster, and only with a peer reached; a node with none is
   refused (it would have nothing to prove the new key with). A node waits while another's rotation
-  is under way (it says a `next`), two minutes at most. Name the rotation on one Node at a time:
-  two that start in the same moment can each switch with no key to call the other by, and both
-  revert after two minutes and say `failed` (no node is left without a key).
+  is under way (it says a `next`), two minutes at most. Two rotations named in the same apply do not
+  both switch: the one named first goes on, and the other takes its new key away and waits for it,
+  then starts again under its own name. On the first passes after a kithd start, a rotation waits
+  for its peers' handshakes for two minutes before it is given up.
 - Every peer that is reached has to take the new key. One on an older kithd, which does not, makes
   the rotation revert after two minutes: update the cluster's kithd first. A peer that says a
   `next` and never finishes holds the others back for two minutes, no longer.
@@ -165,8 +166,9 @@ know:
 - A peer's standby for the new key lives 120 seconds from when the node first says it. A slow
   first phase (a peer that takes long to answer) can pass that and make the rotation revert; it
   fails safe, on the old key, and you rotate again under a new name.
-- `failed` and `rotated` live in memory: a kithd that restarts forgets that a rotation was given up
-  (a known limit).
+- A rotation given up after a peer was reached (a wait passed, or the interface would not take the
+  key) is kept beside the key file (`mesh.rotated`), so a restart does not try that name again. One
+  given up because no peer was reached is kept in memory only: a restart tries it again.
 - Traffic between the node and its peers pauses from the switch until their next handshake, up to
   half a minute. Rotate a node when that is fine; the others are not touched.
 - A node that stops half way starts on the old key (the file is it), and rotates again at once if

@@ -364,7 +364,8 @@ spec! {
         /// characters), made once for each new one. The node makes a new key, the nodes it is
         /// connected to take it, and the old key stays in force until they have shaken hands on
         /// the new one; none that do, and it stays. The node's status says the last one made
-        /// (`status.mesh.rotated`).
+        /// (`status.mesh.rotated`). Two nodes named in one apply do not both switch: the one
+        /// named first goes on, the other waits and then goes on under its own name.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub rotate: Option<String>,
     }
