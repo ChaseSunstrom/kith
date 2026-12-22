@@ -2664,6 +2664,59 @@ async fn the_log_reads_back_what_it_puts_and_writes_nothing_it_cannot_read() {
     }
 }
 
+/// An object stored before the bound (65 levels: the log still reads it, at 128) stays readable, can be
+/// deleted, and can be replaced by a shallower one: the bound is for what is proposed, not for what is kept.
+#[tokio::test]
+async fn an_object_stored_deeper_than_the_bound_reads_deletes_and_is_replaced() {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftLogReader};
+    let scratch = Scratch::new();
+    let mut log = Log::open(&scratch.0.join("log.redb")).unwrap();
+    let key = "KubeObject/default/deep".to_string();
+    let commands = [
+        Command::Apply {
+            resources: vec![deep(65)],
+            at: 1,
+        },
+        Command::Delete { key: key.clone() },
+        Command::Apply {
+            resources: vec![deep(10)],
+            at: 3,
+        },
+    ];
+    let entries: Vec<Entry<TypeConfig>> = commands
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(at, command)| Entry {
+            log_id: LogId::new(CommittedLeaderId::new(3, 7), at as u64 + 1),
+            payload: EntryPayload::Normal(command),
+        })
+        .collect();
+    log.put(entries).unwrap();
+    let read = log.try_get_log_entries(1..=3).await.unwrap();
+    assert_eq!(read.len(), 3, "all three read back");
+    let mut store = Store::default();
+    for (step, entry) in read.into_iter().enumerate() {
+        let EntryPayload::Normal(command) = entry.payload else {
+            panic!("step {step}: not a command")
+        };
+        run(&mut store, command).unwrap();
+        match step {
+            0 => assert_eq!(
+                crate::depth(&serde_json::to_value(store.get(&key).unwrap()).unwrap()),
+                65,
+                "stored deeper: read back as it was"
+            ),
+            1 => assert!(store.get(&key).is_none(), "deleted"),
+            _ => assert_eq!(
+                crate::depth(&serde_json::to_value(store.get(&key).unwrap()).unwrap()),
+                10,
+                "replaced by a shallower one"
+            ),
+        }
+    }
+}
+
 /// What `changed` is told of each batch: the keys it changed, and nothing (`None`) once one
 /// entry replaces the store, so a reader that follows the store reads everything again.
 #[test]

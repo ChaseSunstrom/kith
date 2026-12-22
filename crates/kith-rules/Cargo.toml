@@ -1,0 +1,10 @@
+[package]
+name = "kith-rules"
+description = "Seeded rules for kith's tests: generated inputs with simple shrinking, and a breadth-first search of a small state model. A dev-dependency only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

@@ -1375,7 +1375,12 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
                             let more = serde_json::json!({ "ca": true });
                             let registered =
                                 cluster::register_first(&shared, &cluster.me.name, &reachable, id, &print, more);
-                            registered.await.map(drop).map_err(|e| e.to_string())
+                            // (It waits for a leader, for longer than a shutdown may take.)
+                            let mut stopping = stopping.clone();
+                            tokio::select! {
+                                registered = registered => registered.map(drop).map_err(|e| e.to_string()),
+                                _ = stopping.wait_for(|stop| *stop) => return,
+                            }
                         }
                         Err(e) => Err(e),
                     };

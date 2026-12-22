@@ -2941,7 +2941,12 @@ pub async fn keep(
             }
             (None, _) => {
                 let key = to_hold(&cluster.me.name, &id, &record.secret, &opened);
-                if let Err(e) = register_key(&shared, key).await {
+                // (It waits for a leader, for longer than a shutdown may take: the next start gives it.)
+                let given = tokio::select! {
+                    given = register_key(&shared, key) => given,
+                    _ = stopping.wait_for(|stop| *stop) => return,
+                };
+                if let Err(e) = given {
                     eprintln!("kithd: giving the cluster this node's key to hold: {e}");
                 }
             }

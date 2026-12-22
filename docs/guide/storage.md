@@ -283,9 +283,10 @@ spec:
   They erase their copies after the owner reports the file gone for a day. A full day
   without contact with the owner can also expire a copy while the Volume is absent.
   This includes a node that is powered off or isolated from the cluster.
-- The timer survives restarts. A node without a known leader defers deletion. Keep the
-  system clock accurate across restarts because elapsed downtime counts toward the day.
-  Reapplying a Volume cancels deletion once the node sees it.
+- The timer survives restarts. A node without a known leader defers deletion, and so does one
+  whose cluster does not confirm within 5 seconds that the node is up to date (its log says so
+  once). Keep the system clock accurate across restarts because elapsed downtime counts toward
+  the day. Reapplying a Volume cancels deletion once the node sees it.
 - A Backup or an Image of the volume is unencrypted. An encrypted volume has a fixed size.
   It cannot be `shared`, have `replicas`, or be in `kith-system`.
 - kith OS provides a seed file system. Without the seed, kithd looks for `mkfs.ext4` in
