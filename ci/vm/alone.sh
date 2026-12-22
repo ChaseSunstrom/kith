@@ -165,7 +165,7 @@ echo "vm.sh: alone, the replica starts on the worker and the Job is held" >&2
 start 1 n1b
 hears n1b 'kithd: node n1 serving other nodes'
 waited=0
-until grep -aqF 'a leader answers: this node ran alone since' "$work/n2b.log"; do
+until machine_said "$work/n2b.log" 'a leader answers: this node ran alone since'; do
     waited=$((waited + 1))
     [ "$waited" -lt 300 ] || { keep; fail "waited $waited s for: the worker's alone status is written by a leader"; }
     sleep 1

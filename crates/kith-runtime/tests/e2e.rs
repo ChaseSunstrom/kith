@@ -41,8 +41,7 @@ async fn rig(name: &str) -> Option<(Runtime, kith_runtime::Image, std::path::Pat
         eprintln!("skipped: set KITH_E2E=1 to run");
         return None;
     }
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return None;
     }
     let image_ref = std::env::var("KITH_E2E_IMAGE").unwrap_or(IMAGE.into());
@@ -298,8 +297,7 @@ async fn pull_and_run() {
         eprintln!("skipped: set KITH_E2E=1 to run");
         return;
     }
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return;
     }
     let image_ref = std::env::var("KITH_E2E_IMAGE").unwrap_or(IMAGE.into());

@@ -289,7 +289,9 @@ answers it as an A record beside the AAAA. kithd holds it on the loopback as a /
 connection to it as it does one to the mesh address. On a node with `--ingress`, ports 80 and 443
 of that address are the ingress's (as those of the mesh address are): a connection to them is
 relayed to the Service from a mesh peer, a pod, or a client on the node's own loopback or a Service
-address; a connection from any other address is closed. The range is
+address, and from a person of the people's ranges where the node serves people (as on the other
+ports); a connection from any other address is closed. A pod reaches those addresses on both
+families, as it reaches the others. The range is
 refused if it overlaps the pod range, the people ranges or a network a link of the node holds (a
 default that overlaps is dropped with a warning: that node serves no IPv4 for Services and answers
 no A record, the others do). The default `100.87.0.0/16` is inside `100.64.0.0/10`, the shared
@@ -331,10 +333,13 @@ Existing resources remain readable after an upgrade.
   once and relays everything.
 
 A `NetworkPolicy` decides who may connect to the Workloads it selects through a Service: the
-first ingress rule that fits wins, none means refused. A connection to a node's own address
-bypasses the ingress rules. A `cidr` must be an address and a length within its family
-(`10.0.0.0/8`, `fd00::/8`; not IPv4 written as IPv6, and IPv6 only on ingress, where a caller
-comes from a mesh address), or the policy is refused when it is submitted. One already stored
+first ingress rule that fits wins, none means refused. A published port (`publish`) is held to
+them too, for its LAN clients, whose addresses are IPv4. A LAN client names no node, so a deny
+by `node` keeps every such client out (the status says `partial` for it). A `cidr` must be an address and a length
+within its family (`10.0.0.0/8`, `fd00::/8`; not IPv4 written as IPv6), or the policy is refused
+when it is submitted. On ingress a Service's caller comes from a mesh (IPv6) address, which no
+IPv4 `cidr` matches: a deny of one keeps those callers out, and the status says `partial` for it.
+One already stored
 (a log replays what an older version took) whose `cidr` cannot be read fails closed: in a deny
 it keeps everything out, in an allow it lets nothing in, and the status says `partial`. A deny
 of a `node` on a node with no cluster has no node address to keep out and is left out. Its
@@ -349,7 +354,8 @@ egress rules, which decide where a pod may connect, are below.
   address on its link is dropped. Exec and VM Workloads are not held, and nothing is written
   when kithd is not root. Peers are a `node` or a `cidr`; peers by `namespace` or `selector`
   cannot be told apart yet (an allow rule fits nobody, a deny rule everybody), and the status
-  says `partial` and why until every rule is written on the node, then `enforced`. Not tested:
+  says `partial` and why until every rule is written on the node, then `enforced`. Where kithd is not
+root, or the policy selects an exec or VM Workload or Job (not held), it stays `partial`. Not tested:
   a policy changing under a running pod; access returning after the policy is deleted.
 
 ### Scale to zero: a Service that lets its Workload sleep
@@ -934,7 +940,9 @@ spec:
   under it; `answer: unspecified` gives `0.0.0.0`/`::` instead of NXDOMAIN. The cluster's own
   names are answered first.
 - `kith get dnsblocklist` says `loaded` or why not; `-o yaml` gives names, skipped lines and
-  last read. A failed fetch or a `sha256` mismatch keeps the last good list.
+  last read. A failed fetch or a `sha256` mismatch keeps the last good list. A list that holds names
+  but does not fit the node's bound, as the lists before it in order fill it, says `error` and is not
+  served; it is served again when room frees. A ConfigMap list is read again when its ConfigMap changes.
 - Fetches are https only, never to the node's own networks, no redirects, 32 MiB at most; the
   list's host sees each node ask. At most 1,000,000 names per node (8 bytes each), memory only.
   A CNAME alias of a listed name is not blocked unless listed too.

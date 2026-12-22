@@ -107,7 +107,11 @@ fn waiting(store: &Store) -> Vec<(String, serde_json::Map<String, Value>)> {
 }
 
 fn failure(job: &Job, why: &str, now: u64) -> Value {
-    let failures = job.failures.saturating_add(1);
+    failed_fields(why, job.failures.saturating_add(1), now)
+}
+
+/// The status fields of an Image whose make failed `failures` times in a row (red stub: as before).
+pub(crate) fn failed_fields(why: &str, failures: u32, now: u64) -> Value {
     let wait = crate::replicas::retry_after(failures).as_secs();
     json!({"message": format!("{why} (retry in {wait} seconds)"), "tried": now, "failures": failures})
 }
@@ -219,30 +223,24 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
     let (blobs, spec) = (crate::blobs::dir(shared), job.spec.clone());
     let packed = tokio::task::spawn_blocking(move || pack(from.held(), &blobs, &spec)).await;
     let pieces = packed.map_err(|e| e.to_string())??;
-    let mut resources = Vec::new();
-    for (_, blob, size) in &pieces {
-        let key = format!("Blob/{}/{blob}", job.namespace);
-        let state = shared.store.lock().expect("a handler panicked holding the store");
-        // (The same bytes as a Blob that is there: it is that Blob, whoever made it.)
-        if state.store.get(&key).is_some() {
-            continue;
+    // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
+    // raised to what this Image asks where this node may raise it.)
+    let refused = crate::blobs::write_wanted(shared, |store| {
+        let mut wanted = Vec::new();
+        for (_, blob, size) in &pieces {
+            wanted.push(crate::blobs::wanted(
+                store,
+                job.dir.node.as_str(),
+                &job.namespace,
+                blob,
+                *size,
+                crate::blobs::IMAGE,
+                job.spec.copies,
+            )?);
         }
-        let mut spec = json!({ "size": size });
-        if let Some(copies) = job.spec.copies {
-            spec["copies"] = copies.into();
-        }
-        let wanted = json!({
-            "apiVersion": "kith.dev/v1", "kind": "Blob",
-            "metadata": { "name": blob, "namespace": job.namespace, "annotations": { crate::blobs::MADE_BY: crate::blobs::IMAGE } },
-            "spec": spec,
-        });
-        resources.push(serde_json::from_value(wanted).map_err(|e| e.to_string())?);
-    }
-    if !resources.is_empty() {
-        let at = kith_api::store::now();
-        let applied = crate::raft::as_node(shared.write(Command::Apply { resources, at })).await;
-        applied.map_err(|e| e.to_string())?;
-    }
+        Ok(wanted)
+    })
+    .await?;
     let [layer, config, manifest] = &pieces;
     let named: serde_json::Map<String, Value> = pieces
         .iter()
@@ -250,7 +248,7 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
         .collect();
     Ok(json!({
         "digest": format!("sha256:{}", manifest.0), "size": layer.2 + config.2 + manifest.2,
-        "blobs": named, "of": job.of, "message": null, "tried": null, "failures": null,
+        "blobs": named, "of": job.of, "message": crate::blobs::copies_message(&refused),"tried": null, "failures": null,
     }))
 }
 
@@ -351,6 +349,9 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
         };
         // ponytail: one at a time; a large volume holds up the next image.
         for job in jobs {
+            // (What it replaced is let go of once its status that names the new blobs is written: a
+            // refused or lost Patch leaves the old blobs listed and in place, as before.)
+            let mut replaced = None;
             let fields = match make(&shared, &state, &job).await {
                 Ok(made) => {
                     eprintln!(
@@ -358,7 +359,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                         job.key,
                         made["digest"].as_str().unwrap_or_default()
                     );
-                    forget(&shared, &job, &made).await;
+                    replaced = Some(made.clone());
                     made
                 }
                 Err(e) => {
@@ -367,7 +368,13 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 }
             };
             let statuses = vec![(job.key.clone(), fields.as_object().expect("an object").clone())];
-            if let Err(e) = shared.submit(Command::Patch { statuses }).await {
+            let patch = shared.submit(Command::Patch { statuses });
+            let let_go = async {
+                if let Some(made) = &replaced {
+                    forget(&shared, &job, made).await;
+                }
+            };
+            if let Err(e) = after_patch(patch, let_go).await {
                 eprintln!("kithd: image {}: its status was not written: {e}", job.key);
                 // (Refused whole, as a worker's that names a blob another node made is: said
                 // on it and tried again later, not made anew each round.)
@@ -793,10 +800,36 @@ pub async fn serve(
     behind(tcp, door, app, stopping, CONNECTIONS, IDLE, HEAD).await;
 }
 
+/// Runs `after` once `patch` is written, and not when it is refused: what `after` lets go of is
+/// what the status `patch` writes no longer names.
+async fn after_patch<T, E>(
+    patch: impl std::future::Future<Output = Result<T, E>>,
+    after: impl std::future::Future<Output = ()>,
+) -> Result<T, E> {
+    let done = patch.await?;
+    after.await;
+    Ok(done)
+}
+
 #[cfg(test)]
 mod tests {
+    // (These pull into this process, as a test of the images must.)
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use kith_api::Resource;
+
+    #[tokio::test]
+    async fn a_refused_image_patch_lets_go_of_nothing_it_replaced() {
+        let let_go = std::cell::Cell::new(false);
+        let refused: Result<(), &str> = after_patch(async { Err("refused") }, async { let_go.set(true) }).await;
+        assert!(refused.is_err());
+        assert!(
+            !let_go.get(),
+            "the blobs it replaced were let go of though its status was refused"
+        );
+        let accepted: Result<(), &str> = after_patch(async { Ok(()) }, async { let_go.set(true) }).await;
+        assert!(accepted.is_ok() && let_go.get());
+    }
 
     fn store(resources: Value) -> Store {
         let mut store = Store::default();

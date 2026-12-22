@@ -266,6 +266,9 @@ struct Args {
 /// The ports kithd serves on at this node, and what for: none of them is published for a pod.
 fn own_ports(args: &Args) -> Vec<(u16, &'static str)> {
     let mut own = vec![(args.listen.map_or(7443, |at| at.port()), "API")];
+    // (The pods' resolver is bound on the gateway's port 53 by `pods::names` whenever pods run: a
+    // pod's published 53 on 0.0.0.0 would collide with it, so it is refused here, always.)
+    own.push((53, "the pods' DNS"));
     own.extend(args.dns.map(|at| (at.port(), "DNS")));
     own.extend((args.registry_port != 0).then_some((args.registry_port, "registry")));
     own.extend(args.mesh.map(|port| (port, "mesh")));
@@ -354,6 +357,8 @@ pub struct Shared {
     pub restarts: Mutex<std::collections::BTreeSet<(String, u32)>>,
     /// The tunnels of the Exits this node holds.
     pub exits: Mutex<exits::Exits>,
+    /// The exec sessions open on this node, by caller: the caps are this node's.
+    pub sessions: Arc<pod_exec::Sessions>,
     /// The Releases' and Sources' steps the store refused, by owner (`releases::carry_out`).
     pub refused: Mutex<std::collections::BTreeMap<String, releases::Refusal>>,
     /// Dry runs (`/v1/diff`, `apply?dryRun`) at once, from asking admission to the answer:
@@ -367,6 +372,9 @@ pub struct Shared {
     /// On a worker that runs from a view (`view`): the index of the store its view is at.
     /// `None` on every other node, which keeps the store.
     pub view: watch::Sender<Option<u64>>,
+    /// Whether a control node has sent this worker a line of its view since this start. A worker that
+    /// runs from a view has no Raft to hold a barrier, so this is what confirms its trust (`encrypted`).
+    pub view_confirmed: std::sync::atomic::AtomicBool,
     /// On such a worker: where the control node it follows is, and the client that calls it
     /// and no other.
     pub upstream: Mutex<Option<(String, reqwest::Client)>>,
@@ -846,11 +854,13 @@ async fn replica(
         pods: Mutex::default(),
         restarts: Mutex::default(),
         exits: Mutex::default(),
+        sessions: Arc::default(),
         refused: Mutex::default(),
         dry_runs: tokio::sync::Semaphore::new(DRY_RUNS),
         order: tokio::sync::RwLock::default(),
         nonces: access_sign::Nonces::default(),
         view: watch::channel(None).0,
+        view_confirmed: false.into(),
         upstream: Mutex::default(),
         lost_after,
         #[cfg(test)]
@@ -1792,7 +1802,8 @@ mod tests {
             let args = ["kithd"].iter().chain(extra).copied();
             super::own_ports(&super::Args::try_parse_from(args).unwrap())
         };
-        assert_eq!(own(&[]), [(7443, "API"), (5000, "registry")]);
+        // (The pods' resolver is on the gateway's port 53 whenever pods run: a published 53 collides.)
+        assert_eq!(own(&[]), [(7443, "API"), (53, "the pods' DNS"), (5000, "registry")]);
         let said = own(&[
             "--listen=0.0.0.0:8443",
             "--dns=0.0.0.0:5353",
@@ -1802,7 +1813,7 @@ mod tests {
             "--ingress",
         ]);
         let ports: Vec<u16> = said.iter().map(|(port, _)| *port).collect();
-        assert_eq!(ports, [8443, 5353, 51999, 51998, 80, 443]);
+        assert_eq!(ports, [8443, 53, 5353, 51999, 51998, 80, 443]);
     }
 
     /// mDNS for LAN names is off unless `--mdns` is given, and it needs `--ingress`.

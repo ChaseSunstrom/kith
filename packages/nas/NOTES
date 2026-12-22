@@ -1,6 +1,6 @@
 {{ name }} gives the volume {{ values.volume }} to machines that are not nodes.
 {%- if values.users %}
-SMB: \\NODE\{{ name }} on the node the volume is on, port 445, for {{ values.users | join(", ") }} (passwords: the Secret {{ values.passwords }}).
+SMB: \\NODE\{{ name }} on the node the volume is on, port {{ values.podPort if values.podPort is defined else 445 }}, for {{ values.users | join(", ") }} (passwords: the Secret {{ values.passwords }}).
 {%- endif %}
 {%- if values.nfs.clients %}
 NFS 4.2: `kith get share {{ name }} -o yaml` says the node and the path; mount NODE:PATH from {{ values.nfs.clients | join(", ") }}.

@@ -486,6 +486,9 @@ impl Package {
         }
         if let Some(schema) = &self.schema {
             unknown_keywords(schema, "values.schema.json", &mut wrong);
+            // (The shapes a KindDefinition is refused for, at the same point: a values schema that kith
+            // cannot check is not one a package may carry.)
+            kith_api::schema::malformed(schema, "values.schema.json", &mut wrong);
         }
         let release = Release {
             name: "lint",

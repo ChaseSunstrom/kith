@@ -419,6 +419,9 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
   in each `refs/` note) and the lock record (its first line, `kith-lock v1`). A file with no number
   is format 1. The volume key files are format 1: the bare key, with no stamp, so that going back
   to an older kithd still finds the key; a later format begins `kith-volume-key format N`.
+  An unpacked image tree (`images/<hex>/`) still uses file format 1. Its `config.json` marker
+  records the layers and `"unpack": 2`. This number identifies the unpacker that made the tree.
+  Older markers omit it. An update keeps existing trees, including those in use by containers.
   Going back is sure only while every file is in a format that release reads: a kithd that
   refuses a file says which, and the one that wrote it, or a newer, reads it.
 - The leader checks the receiving node's advertised store format before sending a marked
@@ -773,6 +776,7 @@ installs kith OS on its disk and joins the node's cluster. The network's DHCP ne
 ```sh
 sh os/build.sh                         # also writes kith-netboot.efi
 kith node netboot --image target/os/kith-netboot.efi --mac 52:54:00:12:34:56 --mac 52:54:00:12:34:57
+kith node netboot --image target/os/kith-netboot.efi --card enp3s0 --mac 52:54:00:12:34:56   # only on that card
 kith node netboot                      # is it on, and which machines have the installer
 kith node netboot --off
 sh ci/vm.sh --test netboot             # the same, in QEMU, on a disk that is a file
@@ -784,8 +788,12 @@ that disk is lost**, and nobody is asked at the machine: name only cards of mach
 erase. `--disk only` (the default) installs on a machine's one disk and refuses a machine with
 several. Use `--disk nvme0n1` to name the disk.
 
-Netboot turns itself off after `--minutes` (30 by default, at most 60), when the node restarts,
-or with `--off`. The timer checks both elapsed time and the wall clock. Setting the clock back
+Netboot turns itself off after `--minutes` (30 by default, at most 30: a join token lasts an
+hour, and a machine served in the last minute of the window still needs the rest of that hour
+to install and join), when the node restarts, or with `--off`. `--card NAME` (the card's name, as
+`ip link` shows it) answers on that one card only: TFTP, the HTTP file and the proxy DHCP answer
+are bound to that card, so they hear on each of its addresses and on no other card. Without it, every card with an IPv4 address answers. A card the
+node does not have is refused, and a netboot that is on stays on. The timer checks both elapsed time and the wall clock. Setting the clock back
 cannot extend the elapsed time limit. The wall clock counts time spent suspended, and setting
 it forward can end netboot early.
 

@@ -6,7 +6,6 @@
 
 use super::{Backend, DEFAULT_NAMESPACE, Resource, escape, fail, print_table, stream_logs};
 use clap::Args;
-use kith_api::store::Action;
 use serde_json::{Value, json};
 use std::process::ExitCode;
 
@@ -126,25 +125,30 @@ fn free_name(backend: &Backend, kind: &str, l: &Launch, lost: &[String]) -> Resu
     Ok(format!("{base}-{}", number.expect("an endless range")))
 }
 
-/// Apply a new resource under a free name. An apply is an upsert, so when it did not create (a
-/// concurrent launch took the name between the listing and the apply) the next free name is tried;
-/// a `--name` that lost the race is refused.
-/// ponytail: the loser's apply has already written its own spec over the winner's; a create-only
-/// apply would close that, and kithd has none.
+/// Creates `resource` unless its name is taken, which is `None`. An apply is an upsert, so the
+/// create asks for revision 0: a revision the store does not have yet, which an object that is
+/// there refuses.
+fn create(backend: &Backend, mut resource: Resource) -> Result<Option<kith_api::store::Change>, String> {
+    resource.metadata.revision = Some(0);
+    backend.create(resource)
+}
+
+/// Apply a new resource under a free name. When the name was taken between the listing and the
+/// create (a concurrent launch), the next free name is tried; a `--name` that lost the race is
+/// refused. The loser's spec is never written over the winner's.
 fn apply_new(backend: &Backend, kind: &str, l: &Launch) -> Result<Resource, String> {
     let mut lost = Vec::new();
     loop {
         let name = free_name(backend, kind, l, &lost)?;
-        let changes = backend.apply(vec![resource(l, kind, &name)?], false)?;
-        match changes.into_iter().next() {
-            Some(c) if c.action == Action::Created => return Ok(c.after),
-            _ if l.name.is_some() || lost.len() >= 20 => {
+        match create(backend, resource(l, kind, &name)?)? {
+            Some(c) => return Ok(c.after),
+            None if l.name.is_some() || lost.len() >= 20 => {
                 return fail(format!(
                     "{kind}/{}/{name} was taken meanwhile: pick another --name",
                     l.namespace
                 ));
             }
-            _ => lost.push(name),
+            None => lost.push(name),
         }
     }
 }
@@ -337,6 +341,30 @@ fn age(since: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two launches that both found the name free: the one that lost must not write over the other.
+    #[test]
+    fn a_launch_that_lost_the_name_race_leaves_the_winners_spec() {
+        let path = std::env::temp_dir().join(format!("kith-launch-race-{}.store", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let backend = Backend::Local(path.clone());
+        let workload = |image: &str| -> Resource {
+            serde_json::from_value(json!({
+                "apiVersion": "kith.dev/v1",
+                "kind": "Workload",
+                "metadata": {"name": "web", "namespace": "default"},
+                "spec": {"replicas": 1, "template": {"containers": [{"name": "main", "image": image}]}},
+            }))
+            .unwrap()
+        };
+        backend.apply(vec![workload("alpine")], false).unwrap();
+        let lost = create(&backend, workload("busybox"));
+        let kept = backend.list(Some("Workload")).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(lost, Ok(None)), "{lost:?}");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].spec["template"]["containers"][0]["image"], "alpine");
+    }
 
     #[test]
     fn names_come_from_images() {
