@@ -753,7 +753,8 @@ async fn write(
         let shared = shared.clone();
         let done = tokio::spawn(access_sign::within(signed, async move {
             let turn = shared.turn(&command, who.as_ref()).await?;
-            let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(shared.proposal(command))).await;
+            let proposed = shared.proposal(command).map_err(Error::Invalid)?;
+            let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(proposed)).await;
             drop(turn);
             Ok(match written {
                 Ok(Ok(written)) => Some((written.data, written.log_id.index)),
@@ -914,7 +915,10 @@ impl Shared {
 
     /// Stamp only the copy going to local Raft, after waiting our turn. A forwarded
     /// node write never gets to choose this time, even if the sender supplied one.
-    fn proposal(&self, mut command: Command) -> Command {
+    /// What a command is proposed as: refused if it would store an object deeper than the log reads back
+    /// ([`Command::check_depth`]), which is asked of every proposal, whichever way it came in.
+    fn proposal(&self, mut command: Command) -> Result<Command, String> {
+        command.check_depth()?;
         if let Command::Signed { proposed_at, .. } = &mut command {
             let timed = self
                 .store
@@ -925,7 +929,7 @@ impl Shared {
                 .is_some();
             *proposed_at = timed.then(kith_api::store::now);
         }
-        command
+        Ok(command)
     }
 
     /// Put `command` in the log here and nowhere else: whether it was (`false`: this node leads no
@@ -933,7 +937,8 @@ impl Shared {
     /// its own view as the leader (the Services' IPv4 addresses): sent on to a new leader it would
     /// overwrite what that one, with a view of its own, gave.
     pub async fn write_here(&self, command: Command) -> Result<bool, String> {
-        match tokio::time::timeout(PATIENCE, self.raft.client_write(self.proposal(command))).await {
+        let command = self.proposal(command)?;
+        match tokio::time::timeout(PATIENCE, self.raft.client_write(command)).await {
             Ok(Ok(written)) => written.data.map(|_| true).map_err(|e| e.to_string()),
             Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => Ok(false),
             Ok(Err(e)) => Err(e.to_string()),
@@ -1077,7 +1082,8 @@ impl Shared {
                 None => plain.clone(),
             };
             let turn = self.turn(&command, who).await?;
-            let written = tokio::time::timeout(PATIENCE, self.raft.client_write(self.proposal(entry.clone()))).await;
+            let proposed = self.proposal(entry.clone()).map_err(Error::Invalid)?;
+            let written = tokio::time::timeout(PATIENCE, self.raft.client_write(proposed)).await;
             // (Let go before the leader is asked: it holds its own.)
             drop(turn);
             let leader = match written {
@@ -1748,7 +1754,9 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
         // Put here, never forwarded: a forward that finds a new leader reaches it as this node's own
         // write, which it refuses for another node's Node (own_writes.rs). Not if leadership has
         // moved: the next tick says it, as the leader then.
-        let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(Command::Patch { statuses })).await;
+        let patch = Command::Patch { statuses };
+        patch.check_depth().map_err(|why| format!("writing down which nodes are there: {why}"))?;
+        let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(patch)).await;
         match written {
             Ok(Ok(written)) => written
                 .data
@@ -3244,7 +3252,7 @@ mod tests {
                 *proposed_at = Some(u64::MAX);
             }
             let before = kith_api::store::now();
-            let Command::Signed { proposed_at, .. } = shared.proposal(incoming) else {
+            let Command::Signed { proposed_at, .. } = shared.proposal(incoming).unwrap() else {
                 unreachable!()
             };
             if now < 5 {

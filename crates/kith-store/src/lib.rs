@@ -207,6 +207,61 @@ pub enum Command {
     MarkTimed,
 }
 
+/// The deepest an object a command stores may nest, in levels of its JSON (a resource's own JSON, its
+/// fields counted in). The log wraps a command around each resource (seven levels in an entry, nine
+/// when signed) and the snapshot wraps more, and all of them are read back at serde_json's 128: a
+/// deeper object would be an entry no replica can read, a storage error of the whole log. So a
+/// command that would store one is refused where it is proposed ([`Command::check_depth`]), and the
+/// levels left over cover every wrapping. Objects stored before this bound that still read are read as before.
+pub const MAX_OBJECT_DEPTH: usize = 64;
+
+/// The levels of nesting in `value`: 0 for a scalar, one more for each container around it.
+pub fn depth(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        serde_json::Value::Object(fields) => map_depth(fields),
+        _ => 0,
+    }
+}
+
+fn map_depth(fields: &serde_json::Map<String, serde_json::Value>) -> usize {
+    1 + fields.values().map(depth).max().unwrap_or(0)
+}
+
+impl Command {
+    /// Refused, with what it is and how deep, if what this command would store nests deeper than
+    /// [`MAX_OBJECT_DEPTH`]. Asked of every command a node proposes, whichever way it came in (an
+    /// apply, a kube request, a patch, a status, a rollback, an import, a signed write, which is asked
+    /// as the command it carries). A delete or a rollback stores no object, so it is never refused here.
+    pub fn check_depth(&self) -> Result<(), String> {
+        let over = |what: String, levels: usize| match levels > MAX_OBJECT_DEPTH {
+            true => Err(format!(
+                "{what} nests {levels} levels deep, and at most {MAX_OBJECT_DEPTH} are stored: make it shallower"
+            )),
+            false => Ok(()),
+        };
+        let resource = |resource: &Resource| -> Result<(), String> {
+            let value = serde_json::to_value(resource).map_err(|e| e.to_string())?;
+            over(resource.key(), depth(&value))
+        };
+        match self {
+            Command::Apply { resources, .. } => resources.iter().try_for_each(resource),
+            Command::Import { store } => store.list(None).try_for_each(resource),
+            Command::Status { statuses } | Command::Report { statuses, .. } => {
+                statuses.iter().try_for_each(|(name, value)| match value {
+                    Some(value) => over(format!("the status of {name}"), depth(value)),
+                    None => Ok(()),
+                })
+            }
+            Command::Patch { statuses } => statuses
+                .iter()
+                .try_for_each(|(name, fields)| over(format!("the status of {name}"), map_depth(fields))),
+            Command::Signed { command, .. } => command.check_depth(),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The format a node must read to read `command`: the one that brought its variant. A kithd
 /// that does not know a variant reads its entry as a reading error (serde_json), so the leader
 /// sends one only once every member reads that format (kithd's `mark`, which reads this). No

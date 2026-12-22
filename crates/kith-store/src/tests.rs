@@ -30,7 +30,7 @@ impl Drop for Scratch {
 }
 
 /// A check at apply that takes every entry.
-fn any() -> crate::Check {
+pub(crate) fn any() -> crate::Check {
     Arc::new(|_, _, _| Ok(()))
 }
 
@@ -1820,4 +1820,87 @@ fn import_over_a_key_scrubs_the_log() {
         drop(replica);
         assert!(!holds(&dir.0, WRAPPED).await);
     });
+}
+
+/// A resource of the kind a kube object is kept as (`KubeObject`, the object under `spec.object`), whose
+/// own JSON nests exactly `depth` levels: the resource, its spec, the object, and its fields around a leaf.
+pub(crate) fn deep(depth: usize) -> kith_api::Resource {
+    let mut inner = serde_json::json!("leaf");
+    for _ in 0..depth - 3 {
+        inner = serde_json::json!({ "f": inner });
+    }
+    let object = serde_json::json!({ "apiVersion": "v1", "kind": "ConfigMap", "f": inner });
+    kith_api::Resource {
+        api_version: kith_api::API_VERSION.into(),
+        kind: "KubeObject".into(),
+        metadata: kith_api::Metadata {
+            name: "deep".into(),
+            namespace: Some("default".into()),
+            labels: Default::default(),
+            annotations: Default::default(),
+            revision: None,
+        },
+        spec: serde_json::json!({ "object": object }),
+        status: None,
+    }
+}
+
+#[test]
+fn a_command_storing_an_object_past_the_bound_is_refused_where_it_is_proposed() {
+    for levels in [64, 65] {
+        let resource = deep(levels);
+        assert_eq!(crate::depth(&serde_json::to_value(&resource).unwrap()), levels);
+        let command = Command::Apply {
+            resources: vec![resource],
+            at: 1,
+        };
+        match (command.check_depth(), levels <= crate::MAX_OBJECT_DEPTH) {
+            (Ok(()), true) => {}
+            (Err(why), false) => assert!(
+                why.contains("65 levels deep") && why.contains("at most 64"),
+                "{levels} levels: {why}"
+            ),
+            (got, _) => panic!("{levels} levels: {got:?}"),
+        }
+    }
+    let delete = Command::Delete {
+        key: "KubeObject/default/deep".into(),
+    };
+    assert!(delete.check_depth().is_ok(), "a delete stores no object");
+}
+
+#[tokio::test]
+async fn the_log_reads_back_what_it_puts_and_writes_nothing_it_cannot_read() {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftLogReader};
+    let scratch = Scratch::new();
+    let mut log = Log::open(&scratch.0.join("log.redb")).unwrap();
+    // (Each entry is the command at its depth, wrapped in the log's own levels: read back at 128.)
+    for (index, levels, stored) in [(1u64, 64usize, true), (2, 65, true), (3, 115, true), (4, 127, false)] {
+        let entry = Entry {
+            log_id: LogId::new(CommittedLeaderId::new(3, 7), index),
+            payload: EntryPayload::Normal(Command::Apply {
+                resources: vec![deep(levels)],
+                at: 1,
+            }),
+        };
+        let put = log.put(vec![entry]);
+        assert_eq!(put.is_ok(), stored, "{levels} levels: put");
+        let read = log.try_get_log_entries(index..=index).await;
+        match stored {
+            true => {
+                let read = read.unwrap_or_else(|_| panic!("{levels} levels: a stored entry must read back"));
+                let [entry] = read.as_slice() else {
+                    panic!("{levels} levels: {} entries", read.len())
+                };
+                let EntryPayload::Normal(Command::Apply { resources, .. }) = &entry.payload else {
+                    panic!("{levels} levels: not the command put")
+                };
+                assert_eq!(resources[0].key(), deep(levels).key(), "{levels} levels");
+            }
+            false => assert!(
+                read.is_ok_and(|read| read.is_empty()),
+                "{levels} levels: nothing refused at put may be in the log"
+            ),
+        }
+    }
 }
