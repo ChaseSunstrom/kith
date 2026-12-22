@@ -419,8 +419,9 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
   in each `refs/` note) and the lock record (its first line, `kith-lock v1`). A file with no number
   is format 1. The volume key files are format 1: the bare key, with no stamp, so that going back
   to an older kithd still finds the key; a later format begins `kith-volume-key format N`.
-  The unpacked image tree (`images/<hex>/`) is format 1 too: its `config.json` marker, written last,
-  is `{"layers": [...]}` with no `"format"`, so an older kithd reads it as it always did.
+  An unpacked image tree (`images/<hex>/`) still uses file format 1. Its `config.json` marker
+  records the layers and `"unpack": 2`. This number identifies the unpacker that made the tree.
+  Older markers omit it. An update keeps existing trees, including those in use by containers.
   Going back is sure only while every file is in a format that release reads: a kithd that
   refuses a file says which, and the one that wrote it, or a newer, reads it.
 - The leader checks the receiving node's advertised store format before sending a marked
