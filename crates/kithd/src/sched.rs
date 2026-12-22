@@ -467,10 +467,11 @@ pub(crate) fn handovers(
     let mut plan = BTreeMap::new();
     let lost = |node: &str| seen(node).1;
     for (key, dir, _) in crate::volumes::replicated(store) {
-        if !away.contains(&dir.node) {
+        let status = store.get(&key).and_then(|volume| volume.status.as_ref());
+        let requested = status.and_then(|s| s["move"].as_str());
+        if !away.contains(&dir.node) && requested.is_none() {
             continue;
         }
-        let status = store.get(&key).and_then(|volume| volume.status.as_ref());
         let error = status.and_then(|status| status["handover-error"]["why"].as_str());
         let idle = status.is_none_or(|status| status["handover"].is_null());
         let target = crate::replicas::handover_target(store, &key, &dir, &|node| away.contains(node), &lost);

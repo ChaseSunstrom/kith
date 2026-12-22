@@ -125,15 +125,35 @@ true`. Untried: MPS, MIG partitions.
 A `DeviceClaim` on a seat with `access: client` takes none of the seat's devices, so any number
 of workloads hold it beside the session, each on the seat's node, in the session's namespace and
 only while a workload of that namespace holds the seat. Each gets the render nodes of the seat's
-GPUs (not the card) and the seat's directory `/run/seat`, to read. A session that puts its
-Wayland and PipeWire sockets there (the desktop packages set `XDG_RUNTIME_DIR=/run/seat`) is
-where the app opens its window:
+GPUs and read-only access to the seat's directory `/run/seat`. The session creates its Wayland
+and PipeWire sockets there. Set the optional `wayland` and `pipewire` fields on the Seat to the
+socket names the session uses. Keep the seat's existing devices and namespace grants.
+
+For example, on a workstation named `office-pc` the seat could look like this.
+
+```yaml
+apiVersion: kith.dev/v1
+kind: Seat
+metadata: { name: office-pc-seat0 }
+spec:
+  node: office-pc
+  devices: [office-pc-gpu-card0]
+  wayland: wayland-0
+  pipewire: pipewire-0
+```
+
+Each name is a single filename of at most 97 bytes. A client container then gets
+`WAYLAND_DISPLAY=/run/seat/wayland-0` and `PIPEWIRE_REMOTE=/run/seat/pipewire-0`.
+A value set by the workload or imported with `envFrom` wins. An omitted name adds no variable.
+The session itself chooses its own environment, including `XDG_RUNTIME_DIR`.
 
 ```yaml
 apiVersion: kith.dev/v1
 kind: DeviceClaim
 metadata: { name: office-apps }
-spec: { seat: office-pc-seat0, access: client }
+spec:
+  seat: office-pc-seat0
+  access: client
 ---
 apiVersion: kith.dev/v1
 kind: Workload
@@ -143,10 +163,7 @@ spec:
     deviceClaims: [office-apps]
     containers:
       - name: editor
-        image: registry.example/me/editor:3
-        env:
-          - { name: WAYLAND_DISPLAY, value: /run/seat/wayland-0 }
-          - { name: PIPEWIRE_RUNTIME_DIR, value: /run/seat }
+        image: example.org/editor:3
 ```
 
 - The app has its own image, limits, volumes and rollback, and shows as one of the claim's

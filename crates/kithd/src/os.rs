@@ -143,6 +143,42 @@ fn entries(esp: &Path) -> Vec<(String, u64, char, Option<u32>)> {
         .collect()
 }
 
+/// A pre-journal release would open the mapping as soon as it saw the lock
+/// record, even if only the first part of the state had been converted.
+pub(crate) fn in_place_slots() -> Result<(), String> {
+    esp(in_place_slots_at)?
+}
+
+pub(crate) fn in_place_slots_at(esp: &Path) -> Result<(), String> {
+    // The OS builder puts this declaration in the boot image, ahead of the
+    // kernel. Read only that prefix, and require the actual .osrel section.
+    const SUPPORT: &str = "KITH_IN_PLACE=1";
+    let mut seen = false;
+    let mut prefix = Vec::new();
+    let read = |e: std::io::Error| format!("checking the boot images before encrypting: {e}");
+    for item in std::fs::read_dir(esp).map_err(read)? {
+        let file = item.map_err(read)?;
+        let name = file.file_name();
+        let name = name.to_str().ok_or("cannot read a boot image name")?;
+        if entry(name).is_none() {
+            continue;
+        }
+        prefix.clear();
+        std::fs::File::open(file.path())
+            .and_then(|file| file.take(1 << 20).read_to_end(&mut prefix))
+            .map_err(read)?;
+        let info = crate::predict::os_release(&prefix).map_err(|e| format!("checking {name}: {e}"))?;
+        if !info.lines().any(|line| line == SUPPORT) {
+            return Err(format!(
+                "{name} does not declare {SUPPORT}: update both kith OS slots before encrypting in place"
+            ));
+        }
+        seen = true;
+    }
+    seen.then_some(())
+        .ok_or_else(|| "no kith OS boot images found before encrypting in place".into())
+}
+
 /// A piece, from the update into `to`: all of it, and the bytes its header promised.
 fn piece(from: &mut impl Read, to: &mut impl Write, piece: &Piece) -> Result<(), String> {
     let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
@@ -789,6 +825,32 @@ mod tests {
     /// The header kept for a slot is read back as it was written, and it vouches for the
     /// image that runs only as the piece of its own slot: another image, or a slot with no
     /// header kept, is no.
+    #[test]
+    fn in_place_slots_checks_all_images_including_trials() {
+        let dir = crate::scratch::Scratch::new("kith-pass-slots");
+        let image = crate::predict::tests::with_osrel;
+        let ready = image("ID=kith\nKITH_IN_PLACE=1\n");
+        assert!(in_place_slots_at(&dir).is_err());
+        assert!(in_place_slots_at(&dir.join("missing")).is_err());
+        std::fs::write(dir.join("kith-1-a.efi"), &ready).unwrap();
+        in_place_slots_at(&dir).unwrap();
+        let fallback = dir.join("KITH-2-B+2-1.EFI");
+        for text in ["ID=kith\n", "KITH_IN_PLACE=10\n", "OLD_KITH_IN_PLACE=1\n"] {
+            std::fs::write(&fallback, image(text)).unwrap();
+            assert!(in_place_slots_at(&dir).is_err());
+        }
+        std::fs::write(&fallback, b"KITH_IN_PLACE=1\n").unwrap();
+        assert!(in_place_slots_at(&dir).is_err());
+        let mut outside = image("ID=kith\n");
+        outside.extend_from_slice(b"KITH_IN_PLACE=1\n");
+        std::fs::write(&fallback, outside).unwrap();
+        assert!(in_place_slots_at(&dir).is_err());
+        std::fs::write(&fallback, ready).unwrap();
+        in_place_slots_at(&dir).unwrap();
+        std::fs::create_dir(dir.join("kith-3-b.efi")).unwrap();
+        assert!(in_place_slots_at(&dir).is_err());
+    }
+
     #[test]
     fn seals_again_the_signed_header_is_kept_per_slot_and_bound_to_its_image() {
         let dir = crate::scratch::Scratch::new("kithd-os-signed");

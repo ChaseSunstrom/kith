@@ -726,6 +726,11 @@ assemble() { # DIR
     # slots by it, and a node told to go to an older release would never start it. The
     # order is the N in the file's name, which the node gives it: crates/kithd/src/os.rs.)
     printf 'NAME="kith OS"\nID=kith\nPRETTY_NAME="kith OS"\n' >"$w/osrel"
+    # KITH_OS_BIN may supply an older daemon. Only advertise the capability
+    # when the installed daemon carries the declaration its slot check uses.
+    if LC_ALL=C grep -aFq 'KITH_IN_PLACE=1' "$r/sbin/init"; then
+        printf 'KITH_IN_PLACE=1\n' >>"$w/osrel"
+    fi
     # With --secure-boot: the owner's db key signs the file and the owner's certificate must
     # verify it, so a file the firmware would refuse is never put in an ESP or an update.
     # (The signature is added after the sections are, so the hashes above do not change.)

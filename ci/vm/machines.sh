@@ -78,7 +78,8 @@
         # A screendump of machine NAME's framebuffer (its monitor socket is $work/NAME.mon), asked
         # for until it is WHAT, and held to be the install as drawn (T-1083): "mid", the disk
         # written part of the way (the bar has some of its length filled and some not), or "end",
-        # the install done (nothing in the accent: no stop or bar under way). Whichever, every
+        # the install done (no accent). "ask" and "key" show a highlighted stop without
+        # a progress bar. Whichever, every
         # pixel is a colour of docs/site.css's tokens: no kernel text (white or grey on black)
         # is on the picture. It stops asking when the machine's log says GIVE-UP.
         shot() { # NAME WHAT GIVE-UP
@@ -97,25 +98,30 @@ def said():
         return giveup.encode() in open(log, "rb").read()
     except OSError:
         return False
+def prompt():
+    seen = b""
+    while b"(qemu)" not in seen:
+        part = conn.recv(4096)
+        if not part:
+            raise OSError("monitor closed")
+        seen += part
 def ask():
     global conn
     if conn is None:
         conn = socket.socket(socket.AF_UNIX)
         conn.settimeout(5)
         conn.connect(mon)
-        seen = b""
-        while seen.count(b"(qemu)") < 1:
-            seen += conn.recv(4096)
+        prompt()
     conn.sendall(("screendump " + ppm + "\n").encode())
-    seen = b""
-    while seen.count(b"(qemu)") < 1:
-        seen += conn.recv(4096)
+    prompt()
 def shape():
     head = open(ppm, "rb").read().split(b"\n", 3)
     if head[0] != b"P6":
         return None
     width, height = map(int, head[1].split())
     pixels = head[3]
+    if len(pixels) != width * height * 3 or not pixels:
+        return None
     colours = collections.Counter(zip(pixels[0::3], pixels[1::3], pixels[2::3]))
     rows = [pixels[y * width * 3 : (y + 1) * width * 3] for y in range(height)]
     return colours, rows
@@ -130,6 +136,9 @@ while time.time() < end:
         colours, rows = got
         if what == "mid":
             now = any(r.count(accent) >= 64 and r.count(hair) >= 64 for r in rows)
+        elif what in ("ask", "key"):
+            now = colours.most_common(1)[0][0] == tuple(paper) and colours[tuple(accent)] >= 100
+            now = now and not any(row.count(accent) >= 64 for row in rows)
         else:
             now = colours[tuple(accent)] == 0 and colours[tuple(text)] >= 200 and colours.most_common(1)[0][0] == tuple(paper)
         if now:
@@ -145,6 +154,7 @@ while time.time() < end:
 print("never saw the", what, "picture")
 sys.exit(1)
 ' "$work/$1.mon" "$work/$1-$2.ppm" "$root/docs/site.css" "$2" "$work/$1.log" "$3" "$time" || fail "$1's screen is not the install as drawn ($2)"
+            case $1 in private/*) return 0 ;; esac
             [ -z "${KITH_VM_LOGS:-}" ] || cp "$work/$1-$2.ppm" "$KITH_VM_LOGS/" 2>/dev/null || true
         }
 
@@ -298,32 +308,13 @@ sys.exit(1)
         # shellcheck disable=SC2046
         vm install-gamma $(drive gamma.stick) $(drive gamma.disk)
         monitor=
-        typed() { # WAIT-FOR LINE
-            hears install-gamma "$1"
-            printf '%s\n' "$2" | socat - "unix-connect:$work/install-gamma.tty" >/dev/null
+        typed() { # WAIT-FOR LINE on the current installer
+            hears "$console" "$1"
+            printf '%s\n' "$2" | socat - "unix-connect:$work/$console.tty" >/dev/null
         }
-        # The picture while the disk question is asked: the console's framebuffer (kithd draws
-        # the question on it) is mostly paper, with the accent on the current stop. Retried, as
-        # the picture is drawn just after the question's text is on the serial console.
-        hears install-gamma 'Install kith OS on which'
-        tries=0
-        until printf 'screendump %s\n' "$work/install-gamma.ppm" | socat -t 2 - "unix-connect:$work/install-gamma.mon" >/dev/null 2>&1 \
-            && python3 -c '
-import collections, sys
-data = open(sys.argv[1], "rb").read()
-header = data.split(b"\n", 3)
-if header[0] != b"P6":
-    sys.exit(1)
-pixels = header[3]
-colours = collections.Counter(pixels[i:i + 3] for i in range(0, len(pixels), 3))
-paper, accent = bytes((246, 245, 241)), bytes((47, 95, 224))
-if colours.most_common(1)[0][0] != paper or colours[accent] < 100:
-    sys.exit(1)
-' "$work/install-gamma.ppm" 2>/dev/null; do
-            tries=$((tries + 1))
-            [ "$tries" -lt 50 ] || fail "the install's question is not on the screen as drawn"
-            sleep 0.2
-        done
+        console=install-gamma
+        hears "$console" 'Install kith OS on which'
+        shot "$console" ask "The node's name"
         typed 'Install kith OS on which' vdb
         typed "The node's name" gamma
         typed 'Its address, as' ''
@@ -347,5 +338,32 @@ if colours.most_common(1)[0][0] != paper or colours[accent] < 100:
             [ "$tries" -lt 150 ] || fail "the node installed with a join token is not in alpha's cluster"
             sleep 0.2
         done
+        # Keep this guest out of both the failure tails and the saved *.log and
+        # screenshot artifacts. Its serial output and framebuffer show a recovery key.
+        mkdir -m 700 "$work/private"
+        console=private/delta
+        stick delta
+        blank delta
+        monitor=unix:$work/$console.mon,server=on,wait=off
+        # shellcheck disable=SC2046
+        vm "$console" $(drive delta.stick) $(drive delta.disk)
+        monitor=
+        typed 'Install kith OS on which' vdb
+        typed "The node's name" delta
+        typed 'Its address, as' ''
+        typed 'Join a cluster?' ''
+        typed 'Keep its state encrypted' yes
+        typed 'will be erased. Type its name again' vdb
+        hears "$console" "kithd: install: the node's state is encrypted"
+        shot "$console" key 'kithd: install: kith OS is on'
+        mv "$work/$console-key.ppm" "$work/$console-first.ppm"
+        sleep 3
+        shot "$console" key 'kithd: install: kith OS is on'
+        cmp -s "$work/$console-first.ppm" "$work/$console-key.ppm" || fail "the recovery screen changed before acknowledgement"
+        ! grep -aqF 'kithd: install: kith OS is on' "$work/$console.log" || fail "the install continued before acknowledgement"
+        printf '\n' | socat - "unix-connect:$work/$console.tty" >/dev/null
+        shot "$console" end 'kithd: init: powering off'
+        installed "$console" vdb
+        echo "vm.sh: ok: recovery screen persisted until Enter and cleared afterwards"
         echo "vm.sh: ok: no disk, nothing installed; from the CD image, the question with the disk but not the CD listed; from answers on the stick, a node (alpha) that starts a cluster at its fixed address; from a URL, onto the one of two disks its serial names, a node (beta, $first) that asks its network and keeps its state; from the console, after a slip that wrote nothing, a node (gamma) that joined alpha's cluster by token"
         exit 0
