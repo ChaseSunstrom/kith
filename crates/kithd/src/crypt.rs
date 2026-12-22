@@ -502,19 +502,20 @@ impl Record {
     fn parse_said(bytes: &[u8], said: &mut dyn FnMut(&str)) -> Option<Record> {
         let text = std::str::from_utf8(bytes.split(|byte| *byte == 0).next()?).ok()?;
         // (One an older kithd wrote has no sum, and is taken as it is.)
+        let mut verified = false;
         if let Some(summed) = text.strip_prefix(FIRST).and_then(|text| text.strip_prefix("\nsum: ")) {
             let (sum, rest) = summed.split_once('\n')?;
             (unhex(sum)?[..] == *digest::digest(&digest::SHA256, rest.as_bytes()).as_ref()).then_some(())?;
+            verified = true;
         }
         // (The sum's line, checked above, is the second one when there is a sum: it is no line of the record.)
-        let summed = text.lines().nth(1).is_some_and(|line| line.starts_with("sum: "));
-        let mut lines = text.lines().skip(if summed { 2 } else { 1 });
+        let lines = text.lines().skip(if verified { 2 } else { 1 });
         (text.lines().next()? == FIRST).then_some(())?;
         let mut record = Record::default();
         for line in lines {
             // (A seal line cut to its bare name is an unreadable one, not a damaged record.)
             let bare = |name: &'static str| line.strip_suffix(':').filter(|n| *n == name).map(|n| (n, ""));
-            let (name, value) = line.split_once(": ").or_else(|| {
+            let Some((name, value)) = line.split_once(": ").or_else(|| {
                 [
                     "tpm-parent",
                     "tpm-pin",
@@ -525,7 +526,15 @@ impl Record {
                 ]
                 .into_iter()
                 .find_map(bare)
-            })?;
+            }) else {
+                // (A line of no form this kithd knows, in a record whose sum verified: a later kithd's,
+                // kept as it is. Under no sum it is damage, as before.)
+                if !verified {
+                    return None;
+                }
+                record.unknown.push(line.to_string());
+                continue;
+            };
             match name {
                 "secret" => record.secret = unhex(value)?,
                 "recovery" => record.recovery = unhex(value)?,
@@ -7247,5 +7256,24 @@ mod unknown_lines {
         let written = record.text();
         assert!(written.contains("\nfuture-seal: 0a1b2c\n"), "{written}");
         assert!(Record::parse(written.as_bytes()).is_some(), "the sum does not verify");
+    }
+
+    /// A line of no form this kithd knows (a bare word, a name with no value) is kept under a sum that
+    /// verified, and written back as it was; under no sum the same line is damage, as it was.
+    #[test]
+    fn a_line_of_no_known_form_is_kept_under_a_verified_sum() {
+        let rest = format!(
+            "secret: {}\nrecovery: {}\nflag-word\nlater-name:\n",
+            hex(&[7; 32]),
+            hex(&[1; 16])
+        );
+        let sum = digest::digest(&digest::SHA256, rest.as_bytes());
+        let later = format!("{FIRST}\nsum: {}\n{rest}", hex(sum.as_ref()));
+        let record = Record::parse(later.as_bytes()).expect("a later record is read");
+        let written = record.text();
+        assert!(written.contains("\nflag-word\n") && written.contains("\nlater-name:\n"), "{written}");
+        assert!(Record::parse(written.as_bytes()).is_some(), "the sum does not verify");
+        let unsummed = format!("{FIRST}\n{rest}");
+        assert!(Record::parse(unsummed.as_bytes()).is_none(), "damage without a sum");
     }
 }
