@@ -749,7 +749,7 @@ spec: {role: other-jobber, subjects: [carol]}
 
         pub(crate) async fn new(tag: &str) -> World {
             // Leave room for migration sockets under each node's replica directory.
-            let dir = crate::scratch::Scratch::new(&format!("run-{tag}"));
+            let dir = crate::scratch::Scratch::short(&format!("run-{tag}"));
             let ca = Ca::create().unwrap();
             let mut nodes = Vec::new();
             for name in ["a", "b"] {
