@@ -59,13 +59,28 @@ kith exec sampo-worker-n1 -- sh -c 'cd /work && python3 -m pytest -q tests/a'
   each copy has its own:
 
   ```yaml
-  env:
-    - { name: HOME, value: /home/worker }
-  volumeMounts:
-    - { scratch: home, path: /home/worker, private: true }    # memory: true keeps it off the disk
+  apiVersion: kith.dev/v1
+  kind: NodeWorkload
+  metadata:
+    name: worker
+  spec:
+    template:
+      containers:
+      - name: worker
+        image: busybox:1.37
+        command: [sleep, "86400"]
+        env:
+        - name: HOME
+          value: /home/worker
+        volumeMounts:
+        - scratch: home
+          path: /home/worker
+          private: true
   ```
 
-  It outlives a restarted container and goes with the copy. A kithd from before `private` cannot read
+  The scratch survives container restarts and goes away with the copy.
+  Add `memory: true` to the mount to keep it off disk.
+  A kithd from before `private` cannot read
   the template and stops the copies it runs, so bring every node up to date before you apply it, and
   take the field out again before a node goes back.
 - **Out of the way.** `priority: idle` gives each copy `cpu.idle`, the lowest `io.weight` and a
