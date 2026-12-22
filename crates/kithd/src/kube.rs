@@ -2380,6 +2380,73 @@ fn scale_of(object: &Value) -> Value {
     })
 }
 
+/// The Services of `place` whose `expose` differs from what the Ingresses there say, but the one held at `but`
+/// (`""` for none), each as the live Service with only its `expose` changed: its labels, annotations and the note
+/// of its owner stay, as an Ingress says nothing of them.
+fn expose_changes(store: &Store, place: &str, but: &str) -> Vec<Resource> {
+    translated(store, exposed(store, place, but, true), None)
+        .resources
+        .into_iter()
+        .filter_map(|wanted| {
+            let mut live = store.get(&wanted.key())?.clone();
+            let (want, is) = (&wanted.spec["expose"], &live.spec["expose"]);
+            if want == is {
+                return None;
+            }
+            let spec = live.spec.as_object_mut()?;
+            if want.is_null() {
+                spec.remove("expose");
+            } else {
+                spec.insert("expose".into(), want.clone());
+            }
+            Some(live)
+        })
+        .collect()
+}
+
+/// How many times the Services of `place` are written again after an Ingress is deleted, before what still differs
+/// is refused.
+const SETTLE_WRITES: usize = 4;
+
+/// Writes the Services of `place` whose `expose` differs from what the Ingresses there say, but the one at `but`,
+/// until none does. Two Ingresses deleted at once can each write, from the other still there, a host the other's
+/// delete removes, and the last delete to land writes what is left. A write refused as stale (the Service changed
+/// since it was read: a Conflict) is read again. A refusal of the right to write is returned as it is. Bounded by
+/// [`SETTLE_WRITES`]: a Service that still differs then is refused by name.
+async fn write_exposes(call: &Call, place: &str, but: &str) -> Result<(), No> {
+    let differing = |call: &Call| -> Vec<Resource> {
+        let state = call.shared.store.lock().expect("a handler panicked holding the store");
+        expose_changes(&state.store, place, but)
+    };
+    for _ in 0..SETTLE_WRITES {
+        let changes = differing(call);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        match api::applied(&call.shared, &call.caller, changes).await {
+            Ok(_) => {}
+            Err(refused) => {
+                let no = refusal(refused);
+                if no.code != StatusCode::CONFLICT {
+                    return Err(no);
+                }
+            }
+        }
+    }
+    let left: Vec<String> = differing(call)
+        .into_iter()
+        .map(|resource| resource.metadata.name)
+        .collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    let why = format!(
+        "Service {}: still exposes a host of an Ingress that is deleted, after {SETTLE_WRITES} writes: apply it again to clear it",
+        left.join(", ")
+    );
+    Err(status(StatusCode::CONFLICT, "Conflict", why))
+}
+
 /// The Ingresses of a namespace as they were sent, and with `services` its Services, but
 /// for the one held at `but`: an Ingress is its hosts on the Services behind it, so a
 /// Service is read with the Ingresses, and an Ingress with them all.
@@ -2966,46 +3033,41 @@ async fn delete(
             (_, true) => (vec![primary.clone()], said, 0),
         }
     };
-    if !dry {
-        // (All of a namespace or none of it: who may not delete one kind in it deletes nothing.)
-        let places = |_: &Store| {
-            let place = |key: &String| {
-                let parts: Vec<&str> = key.split('/').collect();
-                let namespace = (parts.len() == 3).then(|| parts[1].to_string());
-                (parts[0].to_string(), namespace)
-            };
-            keys.iter().map(place).collect()
+    // (All of a namespace or none of it: who may not delete one kind in it deletes nothing. A dry run asks the same.)
+    let places = |_: &Store| {
+        let place = |key: &String| {
+            let parts: Vec<&str> = key.split('/').collect();
+            let namespace = (parts.len() == 3).then(|| parts[1].to_string());
+            (parts[0].to_string(), namespace)
         };
-        api::permit(&call.shared, &call.caller, Verb::Delete, places).map_err(refusal)?;
-        // An Ingress's Services are written without it before it is deleted, and only those that change:
-        // who may not apply a Service is refused with nothing deleted, and a failure after is repeated as a no-op.
-        if kind.kind == "Ingress" {
-            let place = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
-            let changed = {
+        keys.iter().map(place).collect()
+    };
+    api::permit(&call.shared, &call.caller, Verb::Delete, places).map_err(refusal)?;
+    // An Ingress's Services are those whose `expose` its delete changes. They are written before it is deleted,
+    // so who may not apply one is refused with nothing deleted; then it is deleted, then they are written again.
+    let ingress = kind.kind == "Ingress";
+    let place = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
+    if dry {
+        // (A dry run asks the same rights for the Services, and writes nothing.)
+        let changes = match ingress {
+            true => {
                 let state = call.shared.store.lock().expect("a handler panicked holding the store");
-                let store = &state.store;
-                let left = translated(store, exposed(store, place, &primary, true), None).resources;
-                left.into_iter()
-                    .filter(|resource| {
-                        store.get(&resource.key()).is_none_or(|live| {
-                            (&live.spec, &live.metadata.labels, &live.metadata.annotations)
-                                != (
-                                    &resource.spec,
-                                    &resource.metadata.labels,
-                                    &resource.metadata.annotations,
-                                )
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            };
-            if !changed.is_empty() {
-                api::applied(&call.shared, &call.caller, changed)
-                    .await
-                    .map_err(refusal)?;
+                expose_changes(&state.store, place, &primary)
             }
+            false => Vec::new(),
+        };
+        if !changes.is_empty() {
+            api::may_apply(&call.shared, &call.caller, &changes).map_err(refusal)?;
+        }
+    } else {
+        if ingress {
+            write_exposes(call, place, &primary).await?;
         }
         for key in keys {
             api::deleted(&call.shared, &call.caller, key).await.map_err(refusal)?;
+        }
+        if ingress {
+            write_exposes(call, place, "").await?;
         }
     }
     let done = json!({
@@ -4954,6 +5016,289 @@ spec: {role: writer, subjects: [carol]}
             "the Ingress was deleted although its Services were not written"
         );
         assert!(exposed(&shared), "a Service lost its expose in a refused delete");
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Service `name` made through the Kubernetes API, and an Ingress `name` on it at `host`.
+    async fn service_behind_ingress(shared: &Arc<crate::Shared>, name: &str, host: &str) {
+        let service = json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": { "name": name },
+            "spec": { "selector": { "app": name }, "ports": [{ "port": 80 }] },
+        });
+        let (code, said) = sent_as(
+            shared,
+            "POST",
+            "application/json",
+            "namespaces/default/services",
+            &[],
+            service,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        ingress_on(shared, name, name, host).await;
+    }
+
+    /// Stores the Ingress `name` at `host` on the Service `service` as the KubeObject kith keeps it, without the API.
+    fn stored_ingress(shared: &Arc<crate::Shared>, name: &str, service: &str, host: &str) {
+        let ingress = json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": { "name": name },
+            "spec": { "rules": [{ "host": host, "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": service, "port": { "number": 80 } } },
+            }] } }] },
+        });
+        let kept = json!({
+            "apiVersion": "kith.dev/v1", "kind": "KubeObject",
+            "metadata": { "name": format!("ingresses.{name}"), "namespace": "default" },
+            "spec": { "object": ingress },
+        });
+        shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .apply(serde_json::from_value(kept).unwrap())
+            .unwrap();
+    }
+
+    /// An Ingress `ingress` at `host` whose backend is the Service `service`, made through the Kubernetes API.
+    async fn ingress_on(shared: &Arc<crate::Shared>, ingress: &str, service: &str, host: &str) {
+        let body = json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": { "name": ingress },
+            "spec": { "rules": [{ "host": host, "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": service, "port": { "number": 80 } } },
+            }] } }] },
+        });
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "POST",
+            "networking.k8s.io",
+            "namespaces/default/ingresses",
+            body,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+    }
+
+    /// The `expose` of the Service `name` of the default namespace (null when it has none).
+    fn expose_of(shared: &Arc<crate::Shared>, name: &str) -> Value {
+        let state = shared.store.lock().unwrap();
+        let found = state
+            .store
+            .get(&format!("Service/default/{name}"))
+            .map(|svc| svc.spec["expose"].clone());
+        found.unwrap_or(Value::Null)
+    }
+
+    /// The Service `name` of the default namespace as the store has it.
+    fn service_of(shared: &Arc<crate::Shared>, name: &str) -> Option<Resource> {
+        let state = shared.store.lock().unwrap();
+        let found = state.store.get(&format!("Service/default/{name}")).cloned();
+        found
+    }
+
+    /// Whether the Ingress `name` is kept in the store (as the KubeObject that holds it).
+    fn ingress_kept(shared: &Arc<crate::Shared>, name: &str) -> bool {
+        let state = shared.store.lock().unwrap();
+        let found = state
+            .store
+            .list(Some("KubeObject"))
+            .any(|held| held.spec["object"]["kind"] == "Ingress" && held.spec["object"]["metadata"]["name"] == name);
+        found
+    }
+
+    /// Deletes the Ingress `name` as Admin, through the Kubernetes API; `dry` asks for a server-side dry run.
+    async fn delete_ingress_as_admin(shared: &Arc<crate::Shared>, name: &str, dry: bool) -> (StatusCode, String) {
+        let body = if dry { json!({ "dryRun": ["All"] }) } else { Value::Null };
+        let rest = format!("namespaces/default/ingresses/{name}");
+        answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "networking.k8s.io",
+            &rest,
+            body,
+        )
+        .await
+    }
+
+    /// A DELETE of `rest` with `body` as the Identity `alice`, whose certificate is `der`: the status it is answered.
+    async fn alice_delete(shared: &Arc<crate::Shared>, der: &[u8], rest: &str, body: &[u8]) -> StatusCode {
+        let mut request = axum::http::Request::builder().method("DELETE").body(()).unwrap();
+        request.extensions_mut().insert(Caller::Identity("alice".into()));
+        request
+            .extensions_mut()
+            .insert(Certificate(crate::pki::Subject::User("alice".into(), der.to_vec())));
+        let (parts, ()) = request.into_parts();
+        match serve(shared.clone(), parts, "networking.k8s.io", rest, Asked::new(), body).await {
+            Ok(answer) => answer.status(),
+            Err(no) => no.code,
+        }
+    }
+
+    /// The permitted Ingress delete (T-1543's sibling, audit finding 2): deleting an Ingress as a caller who may write
+    /// its Services clears the expose of its Service and removes the Ingress.
+    #[tokio::test]
+    async fn an_ingress_delete_clears_the_expose_of_its_service() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-clears-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        assert!(
+            !expose_of(&shared, "web").is_null(),
+            "the Ingress exposes nothing: this would prove nothing"
+        );
+        let (code, said) = delete_ingress_as_admin(&shared, "web", false).await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        assert!(!ingress_kept(&shared, "web"), "the Ingress is still there");
+        assert!(expose_of(&shared, "web").is_null(), "{}", expose_of(&shared, "web"));
+        assert!(service_of(&shared, "web").is_some(), "the Service is gone");
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An Ingress delete writes only the Services whose expose it changes: another Service, with its own Ingress,
+    /// keeps its expose and its revision.
+    #[tokio::test]
+    async fn an_ingress_delete_leaves_an_untouched_service_unwritten() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-untouched-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        service_behind_ingress(&shared, "api", "api.example.org").await;
+        let before = service_of(&shared, "api").unwrap();
+        assert!(
+            before.metadata.revision.is_some(),
+            "no revision to compare: this would prove nothing"
+        );
+        let (code, said) = delete_ingress_as_admin(&shared, "web", false).await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        let after = service_of(&shared, "api").unwrap();
+        assert_eq!(
+            after.spec["expose"], before.spec["expose"],
+            "the other Service's expose changed"
+        );
+        assert!(!after.spec["expose"].is_null(), "the other Service lost its expose");
+        assert_eq!(
+            after.metadata.revision, before.metadata.revision,
+            "the other Service was written"
+        );
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Service a Source made (its SENT note, no MADE note, an owner's annotation and a label) keeps all of them when
+    /// an Ingress delete clears its expose: only the expose is written.
+    #[tokio::test]
+    async fn an_ingress_delete_writes_only_the_expose_of_a_service_a_source_made() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-source-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        {
+            // (The owner a Service names must be there: a Release of the namespace shop, stored as it is.)
+            let release = json!({
+                "apiVersion": "kith.dev/v1", "kind": "Release",
+                "metadata": { "name": "rel", "namespace": "shop" }, "spec": { "package": { "name": "shop" } },
+            });
+            let mut state = shared.store.lock().unwrap();
+            state.store.apply(serde_json::from_value(release).unwrap()).unwrap();
+            let mut svc = state.store.get("Service/default/web").unwrap().clone();
+            svc.metadata.labels.insert("team".into(), "shop".into());
+            svc.metadata
+                .annotations
+                .insert("kith.dev/owned-by".into(), "Release/shop/rel".into());
+            svc.metadata.annotations.remove(MADE);
+            state.store.apply(svc).unwrap();
+        }
+        let (code, said) = delete_ingress_as_admin(&shared, "web", false).await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        let svc = service_of(&shared, "web").unwrap();
+        assert!(svc.spec["expose"].is_null(), "{}", svc.spec["expose"]);
+        assert_eq!(svc.metadata.labels.get("team").map(String::as_str), Some("shop"));
+        assert_eq!(
+            svc.metadata.annotations.get("kith.dev/owned-by").map(String::as_str),
+            Some("Release/shop/rel")
+        );
+        assert!(
+            svc.metadata.annotations.contains_key(SENT),
+            "the Service's sent note was dropped"
+        );
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two Ingresses on one Service, deleted at the same time, leave its expose null: whichever delete lands last
+    /// settles the Service from the Ingresses that are left (none).
+    #[tokio::test]
+    async fn two_ingresses_on_one_service_deleted_together_leave_no_expose() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-together-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        // (kith refuses a second host on a Service through the API, so the second Ingress is stored as kith keeps one.)
+        stored_ingress(&shared, "web-b", "web", "b.example.org");
+        assert!(
+            !expose_of(&shared, "web").is_null(),
+            "the Ingresses expose nothing: this would prove nothing"
+        );
+        let ingress = KINDS.iter().find(|kind| kind.kind == "Ingress").unwrap();
+        let call = Call {
+            shared: shared.clone(),
+            caller: Caller::Admin,
+            certificate: None,
+            asked: Asked::new(),
+            table: false,
+        };
+        let (first, second) = tokio::join!(
+            delete(&call, ingress, Some("default"), "web", &Value::Null),
+            delete(&call, ingress, Some("default"), "web-b", &Value::Null),
+        );
+        let said = |result: Result<Response, No>| result.err().map(|no| no.why);
+        assert!(
+            first.is_ok() && second.is_ok(),
+            "refused: {:?} and {:?}",
+            said(first),
+            said(second)
+        );
+        assert!(
+            !ingress_kept(&shared, "web") && !ingress_kept(&shared, "web-b"),
+            "an Ingress is still there"
+        );
+        assert!(expose_of(&shared, "web").is_null(), "{}", expose_of(&shared, "web"));
+        drop(call);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dry run of an Ingress delete asks the rights the delete asks: a caller who may not write the Services it
+    /// changes gets the same refusal from both, and the Ingress and its expose stay.
+    #[tokio::test]
+    async fn a_dry_run_of_an_ingress_delete_is_refused_as_the_delete_is() {
+        use rustls::pki_types::pem::PemObject;
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-dry-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
+        let deleter = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: deleter}\nspec:\n  rules:\n    - {kinds: [KubeObject], verbs: [get, list, delete]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-deleter}\nspec: {role: deleter, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
+        let deleter = deleter.replace("PUBLIC", &serde_json::to_string(&public).unwrap());
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(&deleter).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        let der = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes()).unwrap();
+        let rest = "namespaces/default/ingresses/web";
+        let dry = alice_delete(&shared, der.as_ref(), rest, b"{\"dryRun\":[\"All\"]}").await;
+        let real = alice_delete(&shared, der.as_ref(), rest, b"{}").await;
+        assert_ne!(
+            dry,
+            StatusCode::OK,
+            "a dry run answered 200 where the delete is refused"
+        );
+        assert_eq!(dry, real, "the dry run and the delete are refused differently");
+        assert!(ingress_kept(&shared, "web"), "the Ingress was deleted");
+        assert!(!expose_of(&shared, "web").is_null(), "the Service lost its expose");
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
     }

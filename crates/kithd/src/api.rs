@@ -252,6 +252,12 @@ pub(crate) fn takes(store: &Store, resources: &[Resource]) -> Vec<Right> {
     applied.chain(beyond(store, resources)).collect()
 }
 
+/// Whether `caller` may apply `resources` as [`applied`] would: the rights `takes` asks, with nothing written.
+/// (A dry run asks these too.)
+pub(crate) fn may_apply(shared: &Shared, caller: &Caller, resources: &[Resource]) -> Result<(), ApiError> {
+    allowed(shared, caller, |store| takes(store, resources))
+}
+
 /// What `resources` reach into besides themselves.
 fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
     // A claim that says `provision` has a Volume made for it on a node: whoever writes
