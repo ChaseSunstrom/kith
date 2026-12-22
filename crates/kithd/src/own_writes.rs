@@ -1118,6 +1118,66 @@ mod tests {
         assert!(checked(&shared, "join-f", apply("join-m", serde_json::json!({}))).is_err());
     }
 
+    /// A join cut off after its Node was written leaves a Node with no status. Its CA node finishes it
+    /// with `register` alone: the Apply that would write the Node again stays refused (admits a new
+    /// name only), and the register is the CA node's to write.
+    #[tokio::test]
+    async fn own_writes_let_the_ca_node_finish_a_cut_off_join_without_writing_its_node_again() {
+        let ca = pki::Ca::create().unwrap();
+        let shared: Arc<Shared> = shared_with("own-cut-off", node(&ca, "cut-c"), &[]).await;
+        let resource = |name: &str| {
+            let node = serde_json::json!({
+                "apiVersion": kith_api::API_VERSION, "kind": "Node", "metadata": { "name": name }, "spec": {},
+            });
+            serde_json::from_value::<kith_api::Resource>(node).unwrap()
+        };
+        {
+            let store = &mut shared.store.lock().unwrap().store;
+            store.apply(resource("cut-c")).unwrap();
+            store
+                .set_status("Node/cut-c", Some(serde_json::json!({ "ca": true })))
+                .unwrap();
+            store.apply(resource("cut-j")).unwrap();
+        }
+        let apply = Command::Apply {
+            resources: vec![resource("cut-j")],
+            at: kith_api::store::now(),
+        };
+        assert!(checked(&shared, "cut-c", apply).is_err(), "a Node there is not made again");
+        let joined = serde_json::json!({
+            "address": "10.0.0.8:7", "raftId": kith_store::node_id("cut-j").to_string(), "certificate": "PRINT",
+        });
+        let register = Command::Patch {
+            statuses: vec![("Node/cut-j".into(), joined.as_object().unwrap().clone())],
+        };
+        assert!(checked(&shared, "cut-c", register).is_ok(), "the register is the CA node's to write");
+    }
+
+    /// Under `spec.signing: required` a cut-off join's register is the CA node's signed write, and
+    /// is admitted from a node that does not lead (the leader is `b`, and `a` holds the CA). The
+    /// Apply that would write the Node again is refused the same way.
+    #[test]
+    fn own_writes_signed_register_finishes_a_cut_off_join_from_a_follower() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b"]);
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        store.apply(named("Node", "j", serde_json::json!({}))).unwrap();
+        let joined = serde_json::json!({
+            "address": "[::1]:1", "raftId": kith_store::node_id("j").to_string(), "certificate": "00",
+        });
+        let register = Command::Patch {
+            statuses: vec![("Node/j".into(), joined.as_object().unwrap().clone())],
+        };
+        let again = apply(vec![named("Node", "j", serde_json::json!({}))]);
+        let leader = kith_store::node_id("b");
+        let admitted = |command: &Command| {
+            let entry = sign(&nodes[0], &id, command).unwrap();
+            crate::access_sign::admit(&store, &id, &entry, leader)
+        };
+        assert_eq!(admitted(&register), Ok(()), "the CA node's register, from a follower");
+        assert!(admitted(&again).is_err(), "a Node there is not made again");
+    }
+
     /// Through the write route: a write a node passes on for an admin (`x-kith-for: local
     /// socket`, the local socket's) is checked as the admin's and not as the node's own, so an
     /// Identity, or another node's NodeKey, that a control node could not write as itself goes

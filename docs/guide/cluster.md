@@ -638,7 +638,9 @@ under `NS/NAME` for the first node by name and `NS/NAME@NODE` for each other.
   and a new token. A join that failed before it finished (no leader, a refusal, kithd stopped)
   has not spent its token: the same name and token join again while the token lasts (an hour).
   A join that finished but whose reply was lost has spent it, and its node needs
-  `kith delete node/NAME` and a new token. Only the first node admits, and its tokens do
+  `kith delete node/NAME` and a new token. An empty Node made by hand (an empty spec, no labels,
+  no annotations, no status) does not reserve its name: a join under that name finishes it. Only
+  the first node admits, and its tokens do
   not survive its restart (use `KITH_TOKEN`: `--token` shows in `ps`).
 - Certificates last ten years and are not renewed (a node's is dropped with its Node, an
   Identity's with the Identity). `kith` talks only to the kithd on its own machine.

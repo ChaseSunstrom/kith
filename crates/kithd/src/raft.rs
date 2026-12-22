@@ -840,7 +840,7 @@ async fn passed(shared: &Shared, name: &str, command: Command) -> Option<(Reply,
 }
 
 /// How long a change waits for a leader and a majority.
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
 tokio::task_local! {
     /// Set while a node's own write is made (`Shared::submit_node`).

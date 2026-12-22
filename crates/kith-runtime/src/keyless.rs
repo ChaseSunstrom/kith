@@ -6,7 +6,7 @@ use crate::{Result, err};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
-use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
 use serde_json::Value;
 
 /// What a bundle kept among an image's referrers is (cosign 3's default).
@@ -439,7 +439,7 @@ pub fn check(signed: &Signed, digest: &str, who: &Identity) -> std::result::Resu
         .filter_map(|der| webpki::anchor_from_trusted_cert(der).ok())
         .collect();
     let intermediates: Vec<CertificateDer> = intermediates.into_iter().cloned().collect();
-    let algorithms = [webpki::ring::ECDSA_P256_SHA256, webpki::ring::ECDSA_P384_SHA384];
+    let algorithms = fulcio_chain();
     let at = u64::try_from(time).map_err(|_| "its signing time is before 1970")?;
     let when = UnixTime::since_unix_epoch(std::time::Duration::from_secs(at));
     let usage = webpki::KeyUsage::required(CODE_SIGNING);
@@ -613,12 +613,28 @@ fn unix(text: &[u8]) -> Option<i64> {
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
+/// The signatures a Fulcio chain may use: ECDSA only, as `check` takes them.
+fn fulcio_chain() -> [&'static dyn SignatureVerificationAlgorithm; 2] {
+    [webpki::ring::ECDSA_P256_SHA256, webpki::ring::ECDSA_P384_SHA384]
+}
+
+/// The signatures a timestamp authority's chain may use: ECDSA, and RSA PKCS#1 v1.5 with SHA-256
+/// or SHA-384 (2048 to 8192 bits), as a TSA's chain is often signed.
+fn tsa_chain() -> [&'static dyn SignatureVerificationAlgorithm; 4] {
+    [
+        webpki::ring::ECDSA_P256_SHA256,
+        webpki::ring::ECDSA_P384_SHA384,
+        webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+        webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+    ]
+}
+
 /// Whether a timestamp (DER) is within the limits: at most STAMP bytes, constructed elements
 /// nested at most STAMP_DEPTH deep (the response is depth 0), at most STAMP_CERTS certificates,
 /// and no BER. Else why not, to follow "its timestamp".
 fn limits(der: &[u8]) -> std::result::Result<(), String> {
     if der.len() > STAMP {
-        return Err("is over 16 KiB".into());
+        return Err(format!("is over {} KiB", STAMP / 1024));
     }
     nest(der, 0)
 }
@@ -641,7 +657,7 @@ fn nest(input: &[u8], depth: usize) -> std::result::Result<(), String> {
         };
         if tag == 0xa0 && depth == 4 {
             if elements(contents).count() > STAMP_CERTS {
-                return Err("holds more than 4 certificates".into());
+                return Err(format!("holds more than {STAMP_CERTS} certificates"));
             }
         } else if tag & 0x20 != 0 && !(tag == 0x31 && last == 0x06) {
             if depth > STAMP_DEPTH {
@@ -814,12 +830,7 @@ fn stamped(der: &[u8], signed: &Signed, tsa: &[CertificateDer]) -> std::result::
     let usage = webpki::KeyUsage::required(TIME_STAMPING);
     // (The chain's signatures: ECDSA, and RSA, as a TSA's chain is often signed. The Fulcio chain
     // in `check` takes ECDSA only, and is not widened.)
-    let chain = [
-        webpki::ring::ECDSA_P256_SHA256,
-        webpki::ring::ECDSA_P384_SHA384,
-        webpki::ring::RSA_PKCS1_2048_8192_SHA256,
-        webpki::ring::RSA_PKCS1_2048_8192_SHA384,
-    ];
+    let chain = tsa_chain();
     let mut refused: Vec<String> = Vec::new();
     for root in tsa {
         let Ok(anchor) = webpki::anchor_from_trusted_cert(root) else {
@@ -1831,6 +1842,54 @@ pub(crate) mod tests {
         assert_eq!(taken(&root), Ok((START + 300) as i64));
         let said = taken(&other).unwrap_err();
         assert!(said.contains("not from the authority named"), "{said}");
+    }
+
+    /// A timestamp whose TSA's chain is signed with RSA SHA-384 is taken under that chain's root.
+    #[test]
+    fn a_timestamp_from_an_rsa_sha384_tsa_chain_is_taken() {
+        let (authority, log) = (Authority::new(), Log::new());
+        let who = named(WHO, ISSUED, &authority, &log);
+        let root = CertificateDer::from(include_bytes!("testdata/rsa-tsa-sha384-root.der").to_vec());
+        let signer = include_bytes!("testdata/rsa-tsa-sha384-signer.der").to_vec();
+        let key = include_bytes!("testdata/rsa-tsa-sha384-signer.pk8").to_vec();
+        let made = Making {
+            at: START + 120,
+            ..Making::new(&authority, &log, DIGEST)
+        };
+        let bundle = v2_by(&made, &signer, TsaKey::Rsa(&key), None, 300, "");
+        let rule = identity(&with_tsa(&who, &[&root])).unwrap();
+        let mut signed = super::bundle(bundle.to_string().as_bytes()).unwrap();
+        verify(&mut signed, DIGEST, &rule).unwrap();
+        assert_eq!(signed.stamped, Some((START + 300) as i64));
+    }
+
+    /// The Fulcio chain takes ECDSA only: a leaf signed by an RSA root is refused by it, with the
+    /// reason that the signature is not a supported algorithm. The same leaf is sound under the
+    /// TSA chain's list, which has RSA in it (a positive control: the refusal is the list's).
+    #[test]
+    fn fulcio_chain_refuses_an_rsa_signed_leaf() {
+        let root = CertificateDer::from(include_bytes!("testdata/rsa-tsa-root.der").to_vec());
+        let leaf = CertificateDer::from(include_bytes!("testdata/ecdsa-leaf-under-rsa-root.der").to_vec());
+        let cert = webpki::EndEntityCert::try_from(&leaf).unwrap();
+        let anchor = webpki::anchor_from_trusted_cert(&root).unwrap();
+        let when = UnixTime::since_unix_epoch(std::time::Duration::from_secs(START + 300));
+        let verify = |algorithms: &[&dyn SignatureVerificationAlgorithm]| {
+            cert.verify_for_usage(
+                algorithms,
+                std::slice::from_ref(&anchor),
+                &[],
+                when,
+                webpki::KeyUsage::required(CODE_SIGNING),
+                None,
+                None,
+            )
+        };
+        assert!(verify(&tsa_chain()).is_ok(), "the control: the leaf is sound under its RSA root");
+        let refused = verify(&fulcio_chain()).err().expect("the Fulcio chain takes an RSA leaf");
+        assert!(
+            matches!(refused, webpki::Error::UnsupportedSignatureAlgorithmContext(_)),
+            "{refused:?}"
+        );
     }
 
     /// An identity's text with the `tsa` field: the roots' certificates (PEM).
