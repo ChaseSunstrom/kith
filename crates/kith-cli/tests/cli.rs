@@ -145,6 +145,47 @@ fn renew_tls_binds_the_warning_to_one_secret_and_never_prints_its_data() {
 }
 
 #[test]
+fn get_after_leaving_the_mesh() {
+    use kith_api::store::FileStore;
+    use serde_json::json;
+    let sb = Sandbox::new("left-mesh");
+    sb.write(
+        "nodes.yaml",
+        "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: a}\nspec: {}\n---\n\
+        apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: b}\nspec: {}\n---\n\
+        apiVersion: kith.dev/v1\nkind: Namespace\nmetadata: {name: shop}\nspec: {}\n",
+    );
+    let (code, _, error) = sb.kith(&["apply", "-f", "nodes.yaml"]);
+    assert_eq!(code, 0, "{error}");
+    let path = sb.path().join("store/store.json");
+    let mut file = FileStore::open(&path).unwrap();
+    let left = json!({"mesh":null,"other":null,"state":"ready"});
+    file.store.set_status("Node/a", Some(left.clone())).unwrap();
+    file.store
+        .set_status("Node/b", Some(json!({"mesh":{"port":4000}})))
+        .unwrap();
+    file.store.set_status("Namespace/shop", Some(left)).unwrap();
+    file.save().unwrap();
+    let mut a = file.store.get("Node/a").unwrap().clone();
+    let b = file.store.get("Node/b").unwrap().clone();
+    let shop = file.store.get("Namespace/shop").unwrap().clone();
+    drop(file);
+    let before = std::fs::read(&path).unwrap();
+    a.status = Some(json!({"other":null,"state":"ready"}));
+    let get = |name, output| {
+        let (code, text, error) = sb.kith(&["get", name, "-o", output]);
+        assert_eq!(code, 0, "{error}");
+        text
+    };
+    let pretty = |v: &serde_json::Value| format!("{}\n", serde_json::to_string_pretty(v).unwrap());
+    assert_eq!(get("node/a", "json"), pretty(&json!(a)));
+    assert_eq!(get("node", "json"), pretty(&json!([a, b])));
+    assert_eq!(get("node/a", "yaml"), format!("{}\n", a.to_yaml().trim_end()));
+    assert_eq!(get("namespace/shop", "json"), pretty(&json!(shop)));
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
 fn controller_set_refuses_a_concurrent_edit() {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;

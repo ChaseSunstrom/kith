@@ -1950,7 +1950,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 };
                 return watch_get(&kithd, info.as_ref().map(|i| i.kind.as_str()), keep);
             }
-            let found: Vec<Resource> = match (&info, name) {
+            let mut found: Vec<Resource> = match (&info, name) {
                 (Some(info), Some(name)) => vec![backend()?.get(&info.key(&name, namespace.as_deref()))?],
                 (info, _) => {
                     let mut all = backend()?.list(info.as_ref().map(|i| i.kind.as_str()))?;
@@ -1958,6 +1958,18 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     all
                 }
             };
+            // Older stores record a departed mesh as null. Only the display
+            // copy loses that field, leaving unrelated nulls and live meshes alone.
+            if matches!(output, Output::Json | Output::Yaml) {
+                for node in &mut found {
+                    if node.kind == "Node"
+                        && let Some(serde_json::Value::Object(status)) = &mut node.status
+                        && status.get("mesh").is_some_and(serde_json::Value::is_null)
+                    {
+                        status.retain(|name, _| name != "mesh");
+                    }
+                }
+            }
             match output {
                 Output::Yaml => {
                     let docs: Vec<String> = found.iter().map(|r| r.to_yaml()).collect();
