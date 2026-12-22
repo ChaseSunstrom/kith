@@ -5398,6 +5398,14 @@ mod tests {
             made => made.unwrap(),
         };
         handle.start().unwrap();
+        // (Until the init has exec'd its program, its namespaces are not open to `enter`: "Permission
+        // denied", a run in three under load. The init's exe is the event that says it has.)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_link(format!("/proc/{}/exe", handle.pid())).is_ok_and(|exe| exe.ends_with("sleep"))
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         // A tenant that ended, with no one to take its status: a zombie of the init's pid namespace.
         let tenant = enter(&root.join("runtime"), "enterdel1", &["/bin/true".into()]).unwrap();
         let pid = tenant.pid();
