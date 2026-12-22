@@ -1189,10 +1189,9 @@ async fn issue(
             Some(&admin),
         )
         .await;
-    let said = done.as_ref().map(drop).map_err(ToString::to_string);
-    shared.audit.record(&caller, what, vec![key_of], said);
     // A nonce used already is a retry whose first try may have been logged: settled by the key the
-    // Identity holds, else said as it may be.
+    // Identity holds, else said as it may be. The audit records what the caller is told, so it is
+    // recorded after this, not as the first try's refusal.
     let settled = match &done {
         Ok(_) => Ok(()),
         Err(e) => {
@@ -1200,6 +1199,7 @@ async fn issue(
             settled_after_retry(&state.store, name, &public, &e.to_string())
         }
     };
+    shared.audit.record(&caller, what, vec![key_of], settled.clone());
     settled.map_err(|why| refuse(StatusCode::INTERNAL_SERVER_ERROR, why))?;
     let ca = cluster.me.ca.clone();
     Ok(Json(Joined {
