@@ -4101,7 +4101,7 @@ mod tests {
     /// The kernel's Service program is made here from the entries, which are checked first: a Service
     /// outside its range, a port of 0, more backends than there are, a backend of another family or
     /// one that is no address, and too many entries or backends are refused, and the table there
-    /// stays. An empty table takes the program away (T-1089).
+    /// stays. An empty table puts a program that passes nothing (T-1089).
     #[test]
     fn a_service_table_outside_the_range_or_too_big_is_refused_and_the_table_kept() {
         let book = Book::new();
