@@ -1886,6 +1886,30 @@ fn item_key(by: &str, item: &Value) -> String {
     Value::Object(key).to_string()
 }
 
+/// Whether two item keys name one item: equal, or one holds the other's fields. A port's key from
+/// before ports had protocols (`{"port":53}`) names the port that now says TCP, as it did.
+fn same_item_key(a: &str, b: &str) -> bool {
+    let (Ok(Value::Object(a)), Ok(Value::Object(b))) = (serde_json::from_str(a), serde_json::from_str(b)) else {
+        return a == b;
+    };
+    let within = |x: &serde_json::Map<String, Value>, y: &serde_json::Map<String, Value>| {
+        x.iter().all(|(field, value)| y.get(field) == Some(value))
+    };
+    within(&a, &b) || within(&b, &a)
+}
+
+/// Whether two field paths name one field: each step the same, an item's key by [`same_item_key`].
+fn same_path(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x == y
+                || match (x.strip_prefix("k:"), y.strip_prefix("k:")) {
+                    (Some(x), Some(y)) => same_item_key(x, y),
+                    _ => false,
+                }
+        })
+}
+
 /// The fields `value` sets, each by its path: a field with a value of its own (a scalar, an
 /// empty mapping, a list no key names) is one, and a mapping or a keyed list is its parts.
 fn leaves(at: &mut Path, list: &str, value: &Value, out: &mut BTreeMap<Path, Value>) {
@@ -2108,7 +2132,7 @@ fn whole_items(mine: &BTreeSet<Path>, gone: &[&Path], sets: &BTreeMap<Path, Valu
             let mut own = mine.iter().filter(here).peekable();
             let alone = own.peek().is_some()
                 && own.all(|path| gone.contains(&path))
-                && !sets.keys().any(|path| path.starts_with(item))
+                && !sets.keys().any(|path| path.len() >= item.len() && same_path(&path[..item.len()], item))
                 && !others.iter().any(|other| other.fields.iter().any(|path| path.starts_with(item)));
             if alone {
                 whole.push(item.to_vec());
@@ -2150,7 +2174,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     let others: Vec<&Manager> = all.iter().filter(|other| other.name != who).collect();
     let mut gone: Vec<&Path> = mine
         .iter()
-        .filter(|at| !sets.contains_key(*at) && !others.iter().any(|other| other.fields.contains(*at)))
+        .filter(|at| !sets.keys().any(|set| same_path(set, at)) && !others.iter().any(|other| other.fields.contains(*at)))
         .filter(|at| !shielded(at, &others))
         .collect();
     gone.sort_by_key(|at| std::cmp::Reverse(at.len()));
@@ -5965,6 +5989,20 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(again["spec"]["ports"], both, "{again}");
         let tcp = apply(Some(first), dns(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])), "m", "v1", false).unwrap();
         assert_eq!(tcp["spec"]["ports"], json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]), "{tcp}");
+    }
+
+    /// Managed fields stored before ports had protocols in their keys (`k:{"port":80}`) still
+    /// name their ports: an apply of the same Service keeps them, and takes nothing out.
+    #[test]
+    fn an_apply_from_before_ports_had_protocols_keeps_its_ports() {
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "s" }, "spec": { "ports": ports } });
+        let config = svc(json!([{ "name": "http", "port": 80, "targetPort": 8080 }, { "name": "metrics", "port": 9100, "targetPort": 9100 }]));
+        let made = apply(None, config.clone(), "m", "v1", false).unwrap();
+        let text = made.to_string().replace(r#",\"protocol\":\"TCP\""#, "");
+        assert!(text.contains(r#"k:{\"port\":80}"#), "{text}");
+        let old: Value = serde_json::from_str(&text).unwrap();
+        let again = apply(Some(old), config.clone(), "m", "v1", false).unwrap();
+        assert_eq!(again["spec"]["ports"], config["spec"]["ports"], "{again}");
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
