@@ -69,20 +69,43 @@ fn shared(of: &Resource, name: &str, host: &str, key: &str, until: u64) -> Resul
         .or_else(fail)
 }
 
+/// Is `service` one a link opened, whose time is over?
+fn ended(service: &Resource, now: u64) -> bool {
+    let until = service.spec["expose"]["link"]["until"].as_u64();
+    until.is_some_and(|until| until <= now)
+}
+
+/// The Service that has `host`: a share that has ended gives its up.
+fn holder(services: &[Resource], host: &str, now: u64) -> Option<String> {
+    let has = |service: &&Resource| {
+        let its = service.spec["expose"]["host"].as_str();
+        its.is_some_and(|its| its.eq_ignore_ascii_case(host)) && !ended(service, now)
+    };
+    services.iter().find(has).map(Resource::key)
+}
+
 pub fn share(s: &Share, backend: &Backend) -> Result<ExitCode, String> {
     let time = kith_api::kinds::every(&s.time).filter(|time| (60..=LONGEST).contains(time));
     let Some(time) = time else {
         return fail(format!("--for {}: from 1m to 30d, as `90m`, `4h` or `2d`", s.time));
     };
     let of = backend.get(&format!("Service/{}/{}", s.namespace, s.service))?;
+    let now = kith_api::store::now();
+    // (Who may not list them all is told nothing of the others.)
+    let others = backend.list(Some("Service")).unwrap_or_default();
     let part = random::<5>()?;
     let host = match s.host.strip_prefix("*.") {
         Some(domain) => format!("{part}.{domain}"),
         None => s.host.clone(),
     };
+    if let Some(other) = holder(&others, &host, now) {
+        return fail(format!(
+            "{other} has the host {host}: nothing is shared. Take another, or `kith delete` that Service first"
+        ));
+    }
     let name: String = s.service.chars().take(44).collect();
     let name = format!("{}-share-{part}", name.trim_end_matches('-'));
-    let (key, now) = (random::<16>()?, kith_api::store::now());
+    let key = random::<16>()?;
     let until = now + time;
     let made = shared(&of, &name, &host, &key, until)?;
     let key_of = made.key();
@@ -97,16 +120,9 @@ pub fn share(s: &Share, backend: &Backend) -> Result<ExitCode, String> {
         kith_api::store::rfc3339(until),
         s.namespace
     );
-    let ended = |r: &Resource| {
-        let until = r.spec["expose"]["link"]["until"].as_u64();
-        r.metadata.labels.contains_key(SHARES) && until.is_some_and(|until| until <= now)
-    };
-    // (The link is made and shown: who may not list the others is told nothing of them.)
-    let ended: Vec<String> = backend
-        .list(Some("Service"))
-        .unwrap_or_default()
+    let ended: Vec<String> = others
         .iter()
-        .filter(|r| ended(r))
+        .filter(|r| r.metadata.labels.contains_key(SHARES) && ended(r, now))
         .map(Resource::key)
         .collect();
     if !ended.is_empty() {
@@ -121,6 +137,24 @@ pub fn share(s: &Share, backend: &Backend) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One fixed name is shared again and again: while its last link is good that is said, not a
+    /// second link printed that opens nothing; once it has ended the name is free.
+    #[test]
+    fn a_host_is_shared_again_once_its_last_link_has_ended() {
+        let host = json!({ "expose": { "host": "Demo.example.org", "link": { "key": "x", "until": 100 } } });
+        let there = [
+            service(host),
+            service(json!({ "expose": { "host": "web.example.org" } })),
+        ];
+        assert_eq!(
+            holder(&there, "demo.example.org", 99).as_deref(),
+            Some("Service/team/web")
+        );
+        assert_eq!(holder(&there, "demo.example.org", 100), None);
+        assert!(holder(&there, "web.example.org", 100).is_some());
+        assert_eq!(holder(&there, "new.example.org", 1), None);
+    }
 
     fn service(spec: serde_json::Value) -> Resource {
         let resource = json!({ "apiVersion": "kith.dev/v1", "kind": "Service",

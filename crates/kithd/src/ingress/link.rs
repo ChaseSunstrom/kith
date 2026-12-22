@@ -2,7 +2,7 @@
 //!
 //! The link carries a key, `https://HOST/PATH?kith-share=KEY`, and the store its SHA-256 only. Who
 //! follows it is shown whose page comes next, and says yes; the key is then a cookie of that host
-//! and out of the address. Without either, no request reaches the Service. The host itself is no
+//! and out of the address, also for who follows the link again. Without either, no request reaches the Service. The host itself is no
 //! secret: its certificate is in public logs within minutes.
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
@@ -46,14 +46,43 @@ impl Link {
 
     /// What a request is answered here, or none if it goes on to the Service, its `headers` then
     /// without the key. `host` is the one TLS was asked for.
-    pub fn asks(&self, method: &Method, uri: &Uri, headers: &mut HeaderMap, host: &str, now: u64) -> Option<Response> {
+    pub fn asks(
+        &self,
+        method: &Method,
+        uri: &mut Uri,
+        headers: &mut HeaderMap,
+        host: &str,
+        now: u64,
+    ) -> Option<Response> {
         if self.ended(now) {
             return Some(page(StatusCode::GONE, "This link has ended.", ""));
         }
-        if self.shown(headers) {
-            return None;
-        }
+        let reads = *method == Method::GET || *method == Method::HEAD;
         let said = uri.query().unwrap_or_default();
+        let (path, rest) = (uri.path(), without_key(said));
+        let mark = if rest.is_empty() { "" } else { "?" };
+        // (To this host by name: a path that starts with `//` would name another.)
+        let clean = format!("https://{host}{path}{mark}{rest}");
+        if self.shown(headers) {
+            if rest == said {
+                return None;
+            }
+            // (Who follows the link again has the cookie already: the page's own scripts and the
+            // Service's log would have the key. What cannot be sent on has it taken out here.)
+            if reads && !headers.contains_key(header::UPGRADE) {
+                let mut answer = page(StatusCode::SEE_OTHER, "Opening.", "");
+                let to = HeaderValue::try_from(clean).ok()?;
+                answer.headers_mut().insert(header::LOCATION, to);
+                return Some(answer);
+            }
+            return match format!("{path}{mark}{rest}").parse() {
+                Ok(without) => {
+                    *uri = without;
+                    None
+                }
+                Err(_) => Some(page(StatusCode::BAD_REQUEST, "This address cannot be read.", "")),
+            };
+        }
         let key = said
             .split('&')
             .find_map(|part| part.strip_prefix(KEY)?.strip_prefix('='));
@@ -61,10 +90,9 @@ impl Link {
             let why = "This page is shared by a link, and this is not the whole of it. Ask who sent it to you.";
             return Some(page(StatusCode::FORBIDDEN, why, ""));
         };
-        if *method != Method::GET && *method != Method::HEAD {
+        if !reads {
             return Some(page(StatusCode::FORBIDDEN, "Open the link in a browser first.", ""));
         }
-        let path = uri.path();
         if !said.split('&').any(|part| part == YES) {
             let more = format!(
                 "<p>Somebody shares it from their own machines, until {}. Kith carries it and knows nothing of what is on \
@@ -74,17 +102,12 @@ impl Link {
             );
             return Some(page(StatusCode::OK, &format!("{host} is not a public website"), &more));
         }
-        // (To this host by name: a path that starts with `//` would name another.)
-        let ours = |part: &&str| *part != YES && !part.starts_with(&format!("{KEY}="));
-        let rest: Vec<&str> = said.split('&').filter(ours).collect();
-        let mark = if rest.is_empty() { "" } else { "?" };
-        let to = format!("https://{host}{path}{mark}{}", rest.join("&"));
         let cookie = format!(
             "{COOKIE}={key}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",
             self.until - now
         );
         let mut answer = page(StatusCode::SEE_OTHER, "Opening.", "");
-        for (name, value) in [(header::LOCATION, to), (header::SET_COOKIE, cookie)] {
+        for (name, value) in [(header::LOCATION, clean), (header::SET_COOKIE, cookie)] {
             answer.headers_mut().insert(name, HeaderValue::try_from(value).ok()?);
         }
         Some(answer)
@@ -114,6 +137,12 @@ impl Link {
         }
         shown
     }
+}
+
+/// The query `said` with neither the key nor the yes in it.
+fn without_key(said: &str) -> String {
+    let theirs = |part: &&str| *part != YES && !part.strip_prefix(KEY).is_some_and(|rest| rest.starts_with('='));
+    said.split('&').filter(theirs).collect::<Vec<_>>().join("&")
 }
 
 /// `Tue, 22 Dec 2026 18:04:00 GMT`
@@ -182,8 +211,8 @@ mod tests {
         for cookie in cookies {
             headers.append(header::COOKIE, HeaderValue::try_from(*cookie).unwrap());
         }
-        let uri: Uri = uri.parse().unwrap();
-        let answer = link().asks(&Method::GET, &uri, &mut headers, "demo.example.org", now);
+        let mut uri: Uri = uri.parse().unwrap();
+        let answer = link().asks(&Method::GET, &mut uri, &mut headers, "demo.example.org", now);
         (answer, headers)
     }
 
@@ -226,6 +255,41 @@ mod tests {
         assert!(answer.is_none() && !headers.contains_key(header::COOKIE));
         let refused = asked("/a", &["__Host-kith-share=wrong"], 5).0.unwrap();
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Who follows the link again, with the cookie it gave: the Service is not sent the key, in no way.
+    #[test]
+    fn a_shared_hosts_key_reaches_no_service_from_who_is_in_already() {
+        let cookie = format!("__Host-kith-share={SECRET}");
+        let again = asked(&format!("/a?x=1&kith-share={SECRET}&y=2"), &[&cookie], 5)
+            .0
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::SEE_OTHER);
+        assert_eq!(again.headers()[header::LOCATION], "https://demo.example.org/a?x=1&y=2");
+        assert!(!again.headers().contains_key(header::SET_COOKIE));
+        // What a redirect would lose goes on, without it.
+        for (method, upgrade) in [(Method::POST, false), (Method::GET, true)] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, HeaderValue::try_from(&cookie).unwrap());
+            if upgrade {
+                headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            }
+            let mut uri: Uri = format!("/a?kith-share={SECRET}&x=1&kith-open").parse().unwrap();
+            assert!(
+                link()
+                    .asks(&method, &mut uri, &mut headers, "demo.example.org", 5)
+                    .is_none()
+            );
+            assert_eq!(uri, "/a?x=1");
+        }
+        let mut uri: Uri = "/a?x=kith-share&kith-shares=1".parse().unwrap();
+        let mut headers = HeaderMap::from_iter([(header::COOKIE, HeaderValue::try_from(&cookie).unwrap())]);
+        assert!(
+            link()
+                .asks(&Method::GET, &mut uri, &mut headers, "demo.example.org", 5)
+                .is_none()
+        );
+        assert_eq!(uri, "/a?x=kith-share&kith-shares=1", "what is not the key stays");
     }
 
     /// The end holds for a visitor who is in already, and the host says so for a day.
