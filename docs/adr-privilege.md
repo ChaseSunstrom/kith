@@ -1,31 +1,6 @@
 # kithd in two parts: what reads the network holds no root
 
-Status: design, partly built (T-0334). Built: Step A, the node's own policy
-(`crates/kithd/src/policy.rs`, read and applied in `main.rs:729-734`), and the seam of the
-split in `crates/kithd/src/root_part.rs`, with listeners as its first family. Not built:
-the socket, the second process, every other family, the serving part's confinement. A
-security review read this record before the split was written; what it found is decided
-at the end ("Review"). Step A ships by itself and is worth having even if the rest is
-never built.
-
-What is built, where the code is the word where this record differs:
-
-- **Step A** (`policy.rs`): `read` takes `KITH_NODE_POLICY` or the flag, `cut` applies it,
-  `set`/`get` hold it for the process; its status is in the node's status (`main.rs:1121`).
-- **`root_part.rs`**: the `Request` enum (only `Bind` so far, `deny_unknown_fields`), its
-  wire (`decode`: JSON, at most `MAX_REQUEST` = 256 KiB, unknown fields and variants
-  refused; nothing reads a wire yet, the tests do), `check` (a request is refused for what
-  it is, never for who asks; `Bind` refuses kithd's own ports 7443, 5000, 51820 and
-  multicast addresses), and the `Root` trait with its in-process `Direct`.
-- **`Bind`** is used by `share.rs`'s NFS listener (`share.rs:397`).
-- There is a socket since T-0810 (`root_part/socket.rs`, `--split`, off by default) and still no
-  second process: the root part is a thread of kithd that answers on it.
-
-The carve of the rest, one task each: T-0808 pods and Services behind `Root`, with a
-counter of crossings; T-0809 mesh (done: `MeshUp`, `Mesh`, `MeshSeen` and `MeshDown`, in process, each checked and counted), then images, units, volumes and node; T-0810 the socket
-pair transport (done: see "The transport"), `--split` off by default; T-0811 confinement of the serving part, tied
-lifetimes of the two parts, and the VM test of privilege; T-0812 the before and after
-runs, the budgets, and `--split` on by default.
+Status: design (T-0334), partly built, off by default: see [What is built](#what-is-built).
 
 ## The problem
 
@@ -198,19 +173,12 @@ run as root on another OS takes the split by the same flag.
 
 ## The transport
 
-Built by T-0810, behind `--split` (or `KITH_SPLIT`), which is off by default; T-0812 flips it.
-With it on, kithd makes a `SOCK_SEQPACKET` socket pair (`root_part::split`) and a thread, "root-part",
-serves one end with the node's `Direct` (`root_part::serve_split`); `Direct::new` and `today` ask
-the other end (a `Socket`, which is a `Root`), so a request that needs no handle crosses it, and
-every check and every count is the root part's, once (a `Book` is shared, so there is no second
-count). The controller's own `Create`, `Start`, `Kill` and the rest of a unit's verbs stay local until
-T-0811 moves the unit's handle to the other process. Confinement is built (see "Built so far
-(confined)") but is not applied to the serving part yet, which is still a thread of the root part's process.
+Between the two parts are `SOCK_SEQPACKET` socket pairs: see [What is built](#what-is-built).
 
 - **Wrappers.** `kith-dm-sys` is the one crate with the unsafe code: `socketpair`, `send_fds`
   and `recv_fds` (`SCM_RIGHTS`; `MSG_NOSIGNAL`; descriptors arrive close-on-exec; a message or a
   control part cut short, or more than `MOST_FDS` = 253 descriptors, is an error and never a
-  partial answer), and, for T-0811, `no_new_privs`, `setresuid`, `capget` and `capset`. kithd
+  partial answer), and `no_new_privs`, `setresuid`, `capget` and `capset`. kithd
   has no libc and no unsafe code.
 - **Wire.** One message is one JSON text of at most `MAX_REQUEST`, `{seq, call}` one way and
   `{seq, kept, said}` back, with the descriptors beside it: a `Create` and an `Exec` bring the
@@ -235,83 +203,116 @@ T-0811 moves the unit's handle to the other process. Confinement is built (see "
   `MAX_REQUEST` is refused before it is sent. A `Delete` that is not answered keeps the handle,
   since it may not have been done.
 
-**Not done, said here**: a single worker serializes the requests, and a long one (an unpack) holds the
-rest behind it, up to their deadline (T-0812 measures it before it is changed); a caller waiting for the
-lock waits as long as its call may (T-0811: it gives up at its own deadline, and the call is made on the
-calling thread, so an async caller is held for that long at most; `spawn_blocking` at each caller is not
-done); `send_fds` and `recv_fds` take up a call a signal cut short (`EINTR`) until the end of the
-socket's own timeout, counted from the start of the call (the kernel restarts that timeout at each
-signal, so it alone does not bound it); a socket with no timeout is retried as long as the signals
-come, and the caller's own timeouts (`ask`: one deadline for the lock and the wait) are what bound it (T-0811); more than 253 layers cannot be sent in one `Unpack` though the
-limit on layers is 256; a caller that gives up after a `Create` leaves the unit held by the root
-part, to be taken by `Adopt` or deleted; a layer that is a FIFO is refused; the root part's thread is
-not started again if it ends: kithd ends with it (T-0811), for the keeper to start both again.
+## What is built
 
-## Built so far (confined)
+This is the one place that says so; every other section says what is to be, and why. Where a line
+here and the design differ, the code is as this section has it.
 
-**What is enforced today: nothing on a live node.** The confinement below is built and held to what
-it says by a probe (`kithd confine-probe`, in a test build, in no release, run by `sh ci/vm.sh --test
-privilege`) and by unit tests; no serving part calls it, because there is no serving process yet (see
-"Not done"). The module is compiled in unit tests and the `confine-probe` build alone. **What stays
-open even when it is applied**: the serving part keeps the node's network namespace, so it reaches the
-host's loopback and every abstract `AF_UNIX` socket of the node (the filter allows `AF_UNIX`, `AF_INET`
-and `AF_INET6` and no other family, but a name in the abstract space is no file of a mount); a
-`CLONE_NEWNET` after the listeners are open closes both, if the part makes no outbound connection,
-and is not done. Nothing beyond what this section lists is claimed closed.
+**A node is one process with root unless it is started with `--split` (or `KITH_SPLIT`), which is off
+by default.** Nothing of a node without the flag is confined.
 
-T-0811, `crates/kithd/src/confine.rs` and the wrappers in `kith-dm-sys`. `confine::serving` takes
-the steps in this order, after the listeners and the store are open (a failed step ends it, and the
-part serves nothing): its own mount namespace holding only its state directory (mounted `nosuid`,
-`nodev`, `noexec`: the filter has no `execve` for the part either; the new root is read only) and a
-fresh `/proc` mounted `hidepid=invisible,subset=pid` (the part sees its own process and no other, and
-none of `/proc/sys`, `kcore` and the like; not a bind of the node's `/proc`). A process that holds a
-directory open or an `O_PATH` descriptor is refused before the first step, since after `pivot_root` such a
-descriptor (`fchdir`, then `..` or a relative open) still reaches the node's tree: the part that
-confines holds none, and the check lists them (not closed from here: they are not this code's to close).
-The state directory is a plain absolute path (no `..`, not `/`). Then a user and group that are not 0 and no other group (`setgroups`, `setresgid`,
-`setresuid`, with `PR_SET_KEEPCAPS` so what the next step drops is still held), no capability in
-any set (effective raised from permitted, the bounding set dropped one by one, ambient cleared,
-`capset` to nothing, then read back and refused if anything is left), `no_new_privs`, and last a
-seccomp filter: an allow-list by call number, `EPERM` for the rest, and the process killed on a
-foreign architecture (the x32 ABI, the same architecture with bit 30 of the number set, answers `EPERM`
-like any call not listed; the architecture is a named constant for x86-64 and aarch64 and a compile
-error elsewhere; a thread that cannot take the filter is reported by thread, not as a stale errno).
-Five calls are allowed in part (the arguments decide): `socket` and `socketpair` make `AF_UNIX`,
-`AF_INET` and `AF_INET6` only (no netlink, packet or vsock socket; `socketpair` `AF_UNIX`
-alone), `clone` is refused
-when its flags hold any `CLONE_NEW*` bit (so no namespace is made, though `unshare` and `setns`
-are left out), `clone3` answers `ENOSYS` (its flags are behind a pointer a filter cannot read, and
-the C libraries fall back to `clone`), and `ioctl` and `prctl` pass only the requests and options
-the serving part makes (non-blocking, close-on-exec, bytes waiting, `TCGETS` and `TIOCGWINSZ`; a thread's name,
-`no_new_privs` and dumpable as read or set): not `TIOCSTI`, `TIOCLINUX`, a terminal's settings,
-`PR_SET_MM` or `PR_CAP_AMBIENT`. A request the part meets that is not in the list is refused with
-`EPERM`: the list is read off the code and the VM run, and widened by a line when a run shows one
-(`msync`, `fadvise64`, `signalfd4`, `rt_sigtimedwait`, `epoll_pwait2` and `getcpu` are in it because a
-real serving part, a tokio server over a store file, makes them; `execve` is not, and `fork` and
-`vfork` are on x86_64 (aarch64 has neither syscall), as the allow-list this one is made from has them: a child keeps the filter, the
-empty capability sets and the mount namespace, and it can run no program, so it is no more than a
-thread that is a process).
-`Plan::filter` off leaves the filter out and nothing else (the filter is the
-step most likely to meet a call the list lacks); it is `--no-filter` on the probe, and no kithd
-flag until the serving part is a process. `kithd confine-probe DIR` does the same steps on
-itself and reports its own `/proc` status and mountinfo and what it tried and was refused (setuid,
-a capability, the node's disk, a mount, a process of another user in `/proc`, a call outside the
-filter, a namespace made by `clone` of each kind (each with `CLONE_NEWUSER`, which an unprivileged
-process may make: the `--no-filter` run shows they are made without the filter), `clone3`, `TIOCSTI`,
-a netlink socket, a directory held open when it confines), and `sh ci/vm.sh --test
-privilege` holds the node to it, then kills kithd under a pod.
+| Part of the design | As it is | Where |
+|---|---|---|
+| The node's own policy (Step A) | built: the keys and their refusals, the Node's status, the scheduler's reading of it (a label of its own for each key a node allows), the bounding set. The installer does not ask | `policy.rs` |
+| The requests | built, and checked for what is asked and never for who asks: `Request`, whose code runs in one process too (`Root` and its `Direct`), and `More`, what is asked only where the root part is another process | `root_part.rs`, `root_part/more.rs` |
+| The transport | built (T-0810): three request sockets, and one for events | `root_part/socket.rs` |
+| The serving part as a process, the two lives tied | built (T-1109) | `split.rs` |
+| Its confinement | built (T-0811) and applied to it before it reads an argument (T-1109) | `confine.rs` |
+| `Lock` | built (T-0609): the state's key and the record's secret are in the root part alone | `crypt/lock.rs` |
+| The release keys and the floor on the root part's side | built: files of root's, whose names the serving part cannot take | `split.rs` (`SAY_NOTHING`) |
+| `Update`, `Reboot`, `Share`, `Unshare`, `Remote`, an encrypted Volume's key, the requests of people | not built: a node with `--split` does not do these | `split::NOT_YET` |
+| The measurements, and the flag on by default | not done (T-0812) | |
 
-**Not done, said here** (the first is the reason `--split` stays off): confinement is per thread
-(capabilities, the bounding set, the mount namespace, `no_new_privs`) or per process (ids, the
-filter with `TSYNC`), so it cannot be applied to the serving part while the root part is a thread of
-the same process: it would confine both. The serving part has to be a process of its own, the root
-part the one that keeps the runtime, the `Book` and the units' handles (the controller's `Handle`s
-and `Direct::units` are in process today). Until then the tied lives are the thread model's: the
-root part's thread ends, kithd ends. The families that still need what the filter and the dropped
-capabilities take away (OS update, encrypted state, share and loop mounts, people peers) are not
-moved. The BPF service table and the loopback's Service addresses are (`ServiceTable`,
-`ServiceAddresses`: the root part makes each program from the entries, and holds the loopback's
-addresses, when the mesh does not carry them).
+What a node with `--split` does not do is in `split::NOT_YET`, is said at its start and where one is
+asked for, and is in the access guide. A node that is started with what needs it, or whose state
+directory holds some of it, is not split (`split::unsplittable`).
+
+**The two processes (T-1109).** The process that is started is the root part, on every OS: its pid, its
+exit codes and what starts it are as before. It boots, opens the state, takes the state directory's
+lock and binds the admin socket. Then:
+
+1. It gives the serving part its files where they are (`split::settle`): the store, Raft, `pki`, the
+   logs, what the audit log is. The state directory and `pki` are `root:4100`, mode 1770 with the sticky
+   bit, so that the serving part makes files there and takes none of root's away. Root's are the
+   Volumes, the containers, the images, the mesh's and people's private keys, the release keys. A name of
+   root's that a serving part planted is moved aside, a link it made is removed, and a file with a
+   second name is not given.
+2. It starts `/proc/self/exe serving-part`, with one end of a socket pair as its input and nothing else
+   of its own, and sends by it what the node is (`Told`: its arguments, no key), with the three request
+   sockets and the admin socket.
+3. The serving part closes everything else, confines itself, asks that the kernel kill it when its
+   parent ends, and only then answers that it is confined. It opens no listener and reads no argument
+   before that. Where a step fails, or no answer comes in 60 s, nothing was served: kithd ends and says
+   which it was. As a machine's first process it goes on as one process, with a warning.
+
+The root part then does requests on three threads, one a socket (what is done at once; what waits for
+a process; what takes as long as it is big), and tells of each unit's end by the first. When the serving
+part ends, the root part does; when the root part ends, the serving part does (`PR_SET_PDEATHSIG`, and the
+end of its input). A stop is told to the root part, which passes it on and kills a serving part that has
+not stopped in 120 s. What started kithd starts both again, and containers go on, taken back as after
+any end of kithd. A serving part that keeps failing makes its root part wait, up to 10 minutes, before
+it ends (its own count, in `/run/kith/serving-ends`; none on a system that is on trial, which would be
+found good for the wait).
+
+Started without the flag, kithd takes the files back for root and is one process again.
+
+**How it differs from the design above.** The serving part confines itself, after `exec`, rather than
+being started confined; it has no PID namespace of its own, and a `/proc` that shows it no other process.
+Its view has the whole state directory, held back by whose the files are, and read only `/etc`, `/usr`,
+`/nix`, `/dev`, `/sys` and seven files of the node's `/proc` (`split::SHOWN`). `/dev` is the node's, by its
+own modes. A serving part's end ends kithd and does not restart the machine. The root part has a small
+async runtime, which waits for signals. No line is written for each request. No descriptor of a
+directory crosses to the serving part, which it would lead out of its mount namespace by: the root part
+opens a Volume itself where a unit mounts it, by the parts of its name, and derives an image's root from
+its digest. No unit may run as user 4100, by its own word or its image's number. The files a unit's output
+goes to come from the serving part, and are given to the unit's user by root: so only files the serving
+part may write are taken, and each stays writable for its group, for the next run and for the size cap.
+
+**The lock (T-0609).** The keep loop is in two. The `Keeper`, in the root part, has the record, the key and
+the config partition: it follows the NodeKey as the store has it, writes the record, and seals to the
+TPM. The serving part tells it that NodeKey, asks the other nodes over the network when the keeper says
+to, and writes what the keeper answers to the store: how the lock stands, or the key wrapped under the
+record's secret, which is what the store holds of it. Neither the key nor the secret is in an answer (a
+test sends every request and reads every reply's bytes). A new recovery key is, since it is made to be
+shown; without the disk it opens nothing. A wipe, and new duress keys, are taken only where the node's own
+policy has `wipe`. With the wipe on, a hole in the serving part can wipe the node, as whoever writes the
+store can. Whether another node hands the key out is the serving part's word where it matters: the root
+part opens each answer with the record's secret, and cannot tell an old one from a new one.
+
+**The confinement (T-0811).** `confine::serving` takes the steps in this order, and a failed step ends it:
+
+- Its own mount namespace: the state directory (`nosuid`, `nodev`, `noexec`; it must be a plain absolute
+  path), what is shown read only beside it, and a fresh `/proc` mounted `hidepid=invisible,subset=pid` (not a
+  bind of the node's). The new root is read only. A process that holds a directory open is refused before
+  the first step: after `pivot_root` such a descriptor still reaches the node's tree.
+- User and group 4100 and no other group; no capability in any set, read back and refused if one is left;
+  `no_new_privs`.
+- Last a seccomp allow-list by call number, `EPERM` for the rest, and the process killed on a foreign
+  architecture. No `execve`. Five calls pass in part: `socket` and `socketpair` make `AF_UNIX`, `AF_INET` and
+  `AF_INET6` only; `clone` is refused with a `CLONE_NEW*` flag; `clone3` answers `ENOSYS`, for its flags are behind a
+  pointer a filter cannot read; `ioctl` and `prctl` pass only the requests kithd makes (not `TIOCSTI`,
+  `TIOCLINUX`, `PR_SET_MM` or `PR_CAP_AMBIENT`). A call the serving part turns out to need is a line added to
+  the list.
+
+`kithd confine-probe DIR` (a test build, in no release) takes the same steps and says what it then is and
+what it tried and was refused; `--no-filter` leaves the filter out, on the probe alone. `sh ci/vm.sh
+--test privilege` holds the probe and the live serving part to it, then kills each part under a pod.
+
+**Not done, said here:**
+
+- The serving part is on the node's network: it reaches the host's loopback and every abstract `AF_UNIX`
+  socket. It makes connections of its own, so a `CLONE_NEWNET` is not simply added.
+- A socket's requests are done one at a time: a long unpack holds back the images behind it, up to their
+  deadline, and not a kill or a start, which have sockets of their own. A caller waits at most its call's
+  deadline, on the thread that called.
+- At most 253 layers can be sent in one `Unpack`, though an image may have 256. A layer that is a FIFO
+  is refused.
+- A caller that gave up on a `Create` leaves the unit with the root part, for the next `Adopt` or `Delete`.
+- kithd has no flag that leaves the filter out, for a kernel or a library it breaks on: the way back is to
+  start without `--split`.
+- An image that names user 4100 by a name of its own `/etc/passwd` is not found out.
+- The containers' own network, exit and device claims are held to what the root part knows of the node,
+  and which workload a device was granted to is still the serving part's word.
 
 ## The requests
 
@@ -330,7 +331,7 @@ what it is, never for who asked.
 | Family | Requests | Checked again by the root part |
 |---|---|---|
 | Listeners | `Bind(address, port, tcp or udp)` → a socket | not a port the root part uses itself; counted |
-| Mesh | `MeshUp(interface, address)` → the public key; `Mesh(interface, peers, addresses)`; `MeshSeen(interface)` → when each peer shook hands (a read, counted as `Seen` and not `Mesh`: the loop asks it every 10 s, for the peers' paths); `MeshDown(interface)`; `MeshResolver(interface, on)` (`--resolver`, T-1260: runs `resolvectl` to send `~kith`, never another domain, to 127.0.0.87 on that link with no default route, or `revert`; the interface must be a label and, to turn it on, the one kith made and up; with no `/run/systemd/resolve` it runs nothing). In process today (T-0809), with the interface, port, key file, this node's name and the cluster's range told the root part once by the serving part (a second telling that differs is refused; the root part is to have them from its own arguments and the CA: T-0810) | the interface is the one kith made; the node's address is the first of the /80 its name gives in the cluster's /48 (`node_address`), and no other, whatever an earlier up or down said; every allowed address is another node's whole /80 in it (not a service's, not this node's own, no IPv4 or IPv4-mapped address and no other length), every address added is a service's; a peer's key is not zero and is no other peer's; an endpoint is not loopback, unspecified, inside the mesh's /48 or at port 0. One bad peer refuses the whole `Mesh` request (fail-closed: nothing of it is set). Requests of the family are one at a time, from the check to the act, and a node is up from before its up is made until a failed up (when it was not up before) or a down that worked says it is not; the private key never leaves the root part. **Not checked**: a peer's keepalive, and an endpoint that is any other address (the serving part's to say: a peer at a wrong public address is a peer that does not answer); that two peers are not allowed the same /80. **Not checked, and it cannot be**: that a peer's key is the node whose address it is given. A node's mesh address comes from its name (`kith-mesh`, `node_address`) and who has which key is the store's word, so a hole in the store can stand at another node's mesh address (and be that node to an NFS share, which knows clients by address). Said in SECURITY.md |
+| Mesh | `MeshUp(interface, address)` → the public key; `Mesh(interface, peers, addresses)`; `MeshSeen(interface)` → when each peer shook hands (a read, counted as `Seen` and not `Mesh`: the loop asks it every 10 s, for the peers' paths); `MeshDown(interface)`; `MeshResolver(interface, on)` (`--resolver`, T-1260: runs `resolvectl` to send `~kith`, never another domain, to 127.0.0.87 on that link with no default route, or `revert`; the interface must be a label and, to turn it on, the one kith made and up; with no `/run/systemd/resolve` it runs nothing). The port, this node's name and the cluster's range are told the root part once by the serving part (a second telling that differs is refused); the interface and the key's file are the root part's own | the interface is the one kith made; the node's address is the first of the /80 its name gives in the cluster's /48 (`node_address`), and no other, whatever an earlier up or down said; every allowed address is another node's whole /80 in it (not a service's, not this node's own, no IPv4 or IPv4-mapped address and no other length), every address added is a service's; a peer's key is not zero and is no other peer's; an endpoint is not loopback, unspecified, inside the mesh's /48 or at port 0. One bad peer refuses the whole `Mesh` request (fail-closed: nothing of it is set). Requests of the family are one at a time, from the check to the act, and a node is up from before its up is made until a failed up (when it was not up before) or a down that worked says it is not; the private key never leaves the root part. **Not checked**: a peer's keepalive, and an endpoint that is any other address (the serving part's to say: a peer at a wrong public address is a peer that does not answer); that two peers are not allowed the same /80. **Not checked, and it cannot be**: that a peer's key is the node whose address it is given. A node's mesh address comes from its name (`kith-mesh`, `node_address`) and who has which key is the store's word, so a hole in the store can stand at another node's mesh address (and be that node to an NFS share, which knows clients by address). Said in SECURITY.md |
 | People: device | `PeopleUp` → the device `kwg0` up with the people key, its port, `100.89.0.1/16` and the people /64's `::1`, and no peers | nothing from the asker: the port and the addresses come from the node's own `--people` and configuration, the key is made here once in `pki/people.key` (mode 0600) and kept, and the reply carries only the public key |
 | People: table | `PeopleTable` → the `inet kith-people` table, written before the device | nothing from the asker: the rules are kith-mesh's `people::build` from the node's own settings, with default drop and the masquerade rules required, so a kernel without them refuses and `--people` does not start |
 | People: peers | `set_peers` on `kwg0` → the device's peers made equal to the list, after the table and rules | nothing from the asker: kithd's `levels.rs` lists them from the store (each one's own /32 and /128 only), and empties the device when a table or rule step fails |
@@ -338,10 +339,10 @@ what it is, never for who asked.
 | People: remove | `PeopleGone` → the device and the table removed | only the names kithd makes (`kwg0`, `kith-people`); what an earlier start left is taken away the same way when `--people` is not given |
 | Pods | `PodNode` (once), `Pod(number)`, `PodGone(number)`, `PodSockets(number, count)` → up to 16 sockets made inside the pod's namespace | the number in range and made by this root part; count at most 16; at most 32 unused sockets a pod and a time after which unused ones are closed |
 | Services | `ServiceTable(IPv4 or IPv6, entries)` → the program on the containers' cgroup; `ServiceAddresses(IPv6 set, IPv4 set)` → the loopback's Service addresses (mesh down) | the root part builds the BPF program itself from the entries, and reads the node's network namespace: each Service is inside the cluster's range (IPv6) or this node's (IPv4), each port is sane, and each backend is a unicast address of its family, and not an IPv4 address written in IPv6 (a replica without `pod: true` answers on this node's loopback, which is a backend too: the root part does not tell it from another address here; the range and prefix it is checked against are the ones the serving part told it: `set_services`); the root part refuses a whole table for a bad entry, so kithd leaves an entry it would refuse, and one past 1024 entries or the request's size, to its own proxy, and at most 256 backends an entry (`ServiceTable`); a put of no entries that fails says whether the kernel has such a program there at all; the loopback's addresses are inside the same ranges, at most 4096, and an unchanged set asks nothing (`ServiceAddresses`) |
-| Images | `Unpack(image digest, manifest text, layers as file handles)`, `Drop(image digest, before)`, `Packages(reference)` → the package list of an unpacked image | the root part checks the manifest is the image digest (sha256 of its bytes), that the files are exactly the manifest's layers in order, that no file is larger than the size the manifest gives it, and hashes each layer itself as it reads it (under the decompression, and the rest of the file after the tar's end), refusing one that is not the digest the manifest names and publishing nothing (done in process: `root_part::Request::Unpack`, the pulling code still fetching and choosing the digest); the same containment as `unpack_layer` today (nothing outside the image's root, what it refuses today refused). The store is the node's own, `<state>/runtime` from the Book and canonical, never a path the asker names; the image's path is derived from its digest. A Drop refuses an image a container's bundle names whatever `before` says, and a `before` that is no time. This is integrity, not authority: the asker picks the image; a manifest over the request's 256 KiB cannot be unpacked this way. `Packages` (`kith image scan`) is read-only: the root part resolves the reference to an image it already has unpacked (the same store, never pulling), opens only `etc/os-release` (or `usr/lib/os-release`), `var/lib/dpkg/status` and `lib/apk/db/installed` beneath that image's root, follows a link in it as the image would (its root is `/`, `..` stops there, at most 40 links), opens only a regular file, without waiting on a pipe and without following a link at the last step, reads at most 16 MiB of a list, and answers with names and versions that pass a strict character check, at most about 200 KB of them (the reply's own cap). What the image's own files say is data to it, never a path; the request to OSV is made by the serving part, which holds no more than it did |
+| Images | `Unpack(image digest, manifest text, layers as file handles)`, `Drop(image digest, before)`, `Packages(reference)` → the package list of an unpacked image | the root part checks the manifest is the image digest (sha256 of its bytes), that the files are exactly the manifest's layers in order, that no file is larger than the size the manifest gives it, and hashes each layer itself as it reads it (under the decompression, and the rest of the file after the tar's end), refusing one that is not the digest the manifest names and publishing nothing; the same containment as `unpack_layer` today (nothing outside the image's root, what it refuses today refused). The store is the node's own, `<state>/runtime` from the Book and canonical, never a path the asker names; the image's path is derived from its digest. A Drop refuses an image a container's bundle names whatever `before` says, and a `before` that is no time. This is integrity, not authority: the asker picks the image; a manifest over the request's 256 KiB cannot be unpacked this way. `Packages` (`kith image scan`) is read-only: the root part resolves the reference to an image it already has unpacked (the same store, never pulling), opens only `etc/os-release` (or `usr/lib/os-release`), `var/lib/dpkg/status` and `lib/apk/db/installed` beneath that image's root, follows a link in it as the image would (its root is `/`, `..` stops there, at most 40 links), opens only a regular file, without waiting on a pipe and without following a link at the last step, reads at most 16 MiB of a list, and answers with names and versions that pass a strict character check, at most about 200 KB of them (the reply's own cap). What the image's own files say is data to it, never a path; the request to OSV is made by the serving part, which holds no more than it did |
 | Units | `Create(unit)`, `Start(id)`, `Kill(id)`, `Delete(id)`, `Tune(id, limits)`, `Plug`/`Unplug(id, device)`, `Exec(id, argv, tty)` → handles, `Usage` → sizes of all units | the image by digest (one it unpacked), mounts by Volume name and sub-path or as file contents, devices by inventory name, the pod by number, the cgroup and log files derived from the id. A VM's disks, kernel, initrd and firmware by Volume name and a path beneath it, or a name in a fixed list in the signed root; its program from that list; its arguments built here from typed fields. Each thing of the list in "What the split does not change" only where the node's own policy allows it, a path on the node for a VM among them |
-| Volumes | `Volume(name, size, key?)`, `VolumeGone(name)`, `Open(volume, path, how, owner)` → a file, `Restore(volume, archive)`, `Share`, `Unshare`, `Remote(volume, node)` | the name's form; every path beneath the volume's root; an owner that is not 0 unless policy allows. Built in process (`root_part::Request`): `Volume(volume)` (what mounts, backs up, replicates from or downloads a Volume: the directory, made if it is not there), `Open(volume)` (what writes into one: an upload, a replica's copy), `Restore(volume)` (a backup restored into one) and `VolumeGone(namespace, name)`; each answers with the directory, derived by `volumes::host_dir_under` from the state directory the Book has and the Volume's `spec.path`, never a path the asker gives. The namespace and the name are in the store's own form (lowercase letters, digits, `-` and `.`, at most 63, a letter or digit at both ends) before any path is made from them; the path has no empty part, `.`, `..` or NUL (for a directory of the node's own too, which is an absolute path and only where policy has `hostPaths`), and a link met on the way is refused. Which of these are opened beneath, and which still name a path, is the paragraph below the table. The files an `Open` or a `Restore` makes take the owner the Volume's directory has (the request has no owner of its own: a caller's owner stays in the serving part, as an unpack's does). `VolumeGone` removes `<state>/volumes/<namespace>/<name>` and nothing else, and never a directory of the node's own. **Not built yet**: `Volume(name, size, key?)` (the encrypted file's make, `encrypted.rs`), `Share`, `Unshare` and `Remote`, which stay as they are |
-| Node | `Update(artifact)`, `Reboot(how)`, `Lock(what the NodeKey says)` → what to write in its status, `Run(via, argv)` | `Update`: the keys kept after a handover (`os-release-keys`) and the floor no release goes below (`os-release-floor`) are files of the state directory today, read before the signed root's own keys (`update.rs`); both move to the root part's side, where the serving part cannot write them, and a handover is taken only signed by a key already held. `Lock`: the whole loop that keeps the lock record (`crypt.rs`, `keep`) runs in the root part, so the state's key and the record's secret never cross; what it is sent is the NodeKey's fields, and a wipe or a new duress key from them is taken only where policy allows (`wipe`). `Run` only where policy allows: built in process (`root_part::Request::Run`, asked by `POST /v1/run` before it starts the program): refused where `run` is off, with no program, no argument list, an argument with a NUL, more than 1024 arguments or more than 64 KiB of them; the serving part still starts the program, as it holds the connection it is joined to. **Not built yet**: `Update`, `Reboot` and `Lock`, which wait on the key and floor files moving (T-0811), pid 1's keeper and the keep loop of `crypt.rs` |
+| Volumes | `Volume(name, size, key?)`, `VolumeGone(name)`, `Open(volume, path, how, owner)` → a file, `Restore(volume, archive)`, `Share`, `Unshare`, `Remote(volume, node)` | the name's form; every path beneath the volume's root; an owner that is not 0 unless policy allows. `Volume(volume)` (what mounts, backs up, replicates from or downloads a Volume: the directory, made if it is not there), `Open(volume)` (what writes into one: an upload, a replica's copy), `Restore(volume)` (a backup restored into one) and `VolumeGone(namespace, name)`; each answers with the directory, derived by `volumes::host_dir_under` from the state directory the Book has and the Volume's `spec.path`, never a path the asker gives. The namespace and the name are in the store's own form (lowercase letters, digits, `-` and `.`, at most 63, a letter or digit at both ends) before any path is made from them; the path has no empty part, `.`, `..` or NUL (for a directory of the node's own too, which is an absolute path and only where policy has `hostPaths`), and a link met on the way is refused. Which of these are opened beneath, and which still name a path, is the paragraph below the table. The files an `Open` or a `Restore` makes take the owner the Volume's directory has (the request has no owner of its own: a caller's owner stays in the serving part, as an unpack's does). `VolumeGone` removes `<state>/volumes/<namespace>/<name>` and nothing else, and never a directory of the node's own. |
+| Node | `Update(artifact)`, `Reboot(how)`, `Lock(what the NodeKey says)` → what to write in its status, `Run(via, argv)` | `Update`: the keys kept after a handover (`os-release-keys`) and the floor no release goes below (`os-release-floor`) are files of the state directory, read before the signed root's own keys (`update.rs`): both are on the root part's side, where the serving part cannot write them, and a handover is taken only signed by a key already held. `Lock`: the whole loop that keeps the lock record (`crypt.rs`, `keep`) runs in the root part, so the state's key and the record's secret never cross; what it is sent is the NodeKey's fields, and a wipe or a new duress key from them is taken only where policy allows (`wipe`). `Run` (asked by `POST /v1/run` before the program is started) only where policy allows: refused where `run` is off, with no program, no argument list, an argument with a NUL, more than 1024 arguments or more than 64 KiB of them; the serving part still starts the program, as it holds the connection it is joined to. |
 
 **Volumes: what is opened beneath, and what still names a path (T-0986).** A Volume's
 directory is opened by `volumes::host_dir_under` through `kith_dm_sys::beneath_across` (the
@@ -423,24 +424,14 @@ process is not in this task (said as open below).
 | A container started | in process | at most 3 requests: `Pod` (the first container of a pod only), `Create`, `Start`; `Unpack` once per image; and one `Volume` for each Volume it mounts (the controller asks the directory before it makes the unit, so the three are the unit's own and the Volumes are counted apart: `crossings` tests) |
 | A change of the Service table | BPF attach in process | one `ServiceTable`; one `Bind` per new port under 1024 |
 | The mesh every 10 s | netlink when something changed | compared in the serving part; one `Mesh` only when something changed |
-| Storage accounting | reads in process | one `Usage` per pod per period (built: T-0844) |
+| Storage accounting | reads in process | one `Usage` per pod per period |
 
 Sockets made ahead cost kernel memory while idle: 16 unconnected TCP sockets a pod.
 Measured in step 4; if it shows in the idle budget the count becomes 4 until a pod has
 taken its first connection.
 
-As built in one process (T-0808, `kithd/src/root_part.rs`): `Direct` does `Pod`, `Sockets`
-(16 a request, asked for when 8 are left, and only for a pod's address family that
-connections use), and `Create` and `Start`, each after `check` or `check_create` has
-looked at what is asked and never at who asks: a mount from anywhere but the places a unit's
-mounts are made from, a device no claim granted, a network namespace that is no pod's of this
-node, and what the node's policy has none of are refused. A `Book` counts what crosses, and the
-`crossings` tests assert this table against it. `Create` and `Start` take an image and a handle
-that have no wire form yet, so they are methods of `Root` and not variants of `Request` until the
-root part is a process (T-0810). The bound of 32 unused sockets a pod and their time is kept by
-the serving part, since a root part in this process cannot tell which are unused. A pod let go
-and made again under its id while sockets are being made for it gets none of them: the serving
-part notes which making of the pod it asked about, and closes the batch if it is another.
+A `Book` counts what crosses, and the `crossings` tests hold this table to it. What of it is code
+is in [What is built](#what-is-built).
 
 **Mounts: an allow-list of places, not Volume names, and why.** A `Create` here carries host
 paths, because the controller already resolved a Volume to its directory and a wire form of
@@ -456,30 +447,31 @@ is refused for anything a unit does not own: only volumes, remote shares, seats 
 files (a rolling update's second generation, pod `<pod>b`, mounts its replica's). A user past
 the 65536 ids a container's range has is refused where anything is given and the runtime
 shifts ids (a unit of its own network, not the host's users, with no device).
-T-0810 replaces the path forms with names (`Volume(name, sub-path)`), which makes this list
-the root part's own derivation.
+Names in place of the path forms (`Volume(name, sub-path)`) would make this list the root part's
+own derivation; a Volume's path is taken apart into them again there (`volumes::held_under`).
 
-**For T-0810, what the two-process step must check against the root part's own configuration
-and sysfs, as one process cannot:**
+**What the root part checks against its own configuration and sysfs, once it is a process of its own,
+as one process cannot:**
 
 - *A path swapped after the check.* `check_mount` resolves a path and the container is made
   later: a symlink put in its place between the two is followed. In one process, with the serving
   part trusted, that is the same hands; across the socket it is a hole. The root part must open
   each mount source itself with `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`) beneath the
-  directory it derived, and pass the descriptor on (`SCM_RIGHTS`, mounted through `/proc/self/fd`
-  or `open_tree`), never the path again. Done for a Volume's directory (T-0986, T-1113: the Volumes
-  paragraph below the table). Still by path: a Volume's subPath, a restore's or a replica's new copy,
+  directory it derived, and mount from the descriptor (`open_tree`), never the path again. A Volume's
+  directory is (T-0986, T-1113: the Volumes paragraph below the table). Still by path: a Volume's
+  subPath, a restore's or a replica's new copy,
   an NFS export, a container's scratch directory, map files, identity, seat and pod files, and a
   Volume's bind where kithd is not root (checked against the held descriptor just before, not
-  bound from it).
-- *The pod's network.* The pod's address in the mesh /80, its exit tunnel and its DNS are what
-  the asker says and are not verified; the root part must derive them from its own `--pod-range`,
-  tunnels and gateway.
+  bound from it). The directories of all but the Volumes are root's, so the serving part swaps none.
+- *The pod's network.* The pod's address in the mesh /80 is this node's own, by the cluster's range and
+  the node's name, told once (`Rest::own_pod`); an exit is refused, for no node with a root part of its own
+  holds one.
 - *Devices.* They are checked against the asker's own claim set, which is a union across every
-  workload, not the claims of the workload this unit is of; the root part must hold each claim
-  against the device's name in its own sysfs inventory and the unit it was granted to.
-- *Exec units and VMs skip `Create`'s check* today (they have their own start path): each needs
-  a check of its own at the same boundary, not none.
+  workload, not the claims of the workload this unit is of. The root part looks at each device claimed
+  in its own sysfs, and holds it to the classes the node's policy names; which unit it was granted to
+  is not checked.
+- *Exec units and VMs skip `Create`'s check* (they have their own start path): the root part asks the
+  node's policy of an exec unit itself, and runs no VM.
 - *`check_create` and the fields it once ignored* (T-0915). `host_users` is held to the
   `hostUsers` key (a serving part could send it with `no_node_root`, skip `rootContainers`, and
   have the node's users with no range of its own; not `rootContainers`, since every NodeWorkload
@@ -634,9 +626,7 @@ before any of the split:
   does not start;
 - no system call filter on the single process. The filter is the serving part's.
 
-Built so far: the keys and their refusals, the Node's status, the scheduler reading
-it (a label of its own making for each key a node allows, required of what asks for it)
-and the bounding set. Not yet: the installer's question.
+What of Step A is code is in [What is built](#what-is-built).
 
 An update is taken by a node that has cut: `KITH_NODE_POLICY=no-exec-units,no-vm-paths,no-run
 sh ci/vm.sh --test rollout` runs the release test with the nodes so started, which is
@@ -657,11 +647,6 @@ socket. Families move one commit each, in this order: listeners; mesh; pods and 
 sockets made ahead (which also ends the thread per connection for the single process);
 Services; images; units; volumes; node. Then the serving part's confinement, the VM
 test of criterion 2, and the measurements.
-
-Built so far (`root_part.rs`): the `Request` enum and its wire (`decode`: at most 256 KiB,
-unknown fields and variants refused), `check` (each request's refusal), the `Root` trait
-with its in-process implementation `Direct`, and the first family, listeners (`Bind`,
-used by `share.rs`'s NFS listener). No socket and no second process yet.
 
 ## Measurements
 
