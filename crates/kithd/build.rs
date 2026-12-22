@@ -167,20 +167,27 @@ fn features_table() {
         let text = std::fs::read_to_string(&file).unwrap();
         let name = file.file_stem().unwrap().to_str().unwrap();
         // A feature's `# conflicts:` names the features it does not go with: each must be a feature.
-        let others: Vec<String> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("# conflicts:"))
-            .flat_map(str::split_whitespace)
-            .map(|other| {
+        // A line that reads as one loosely (`#conflicts:`, `# CONFLICTS :`) but is not written
+        // `# conflicts:` stops the build, as a misspelt `# pci:` does, rather than being ignored.
+        let mut others: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let loose: String = line.split_whitespace().collect();
+            if !loose.to_ascii_lowercase().starts_with("#conflicts:") {
+                continue;
+            }
+            let rest = line
+                .strip_prefix("# conflicts:")
+                .unwrap_or_else(|| panic!("{}: '{line}' is not written `# conflicts: feature …`", file.display()));
+            for other in rest.split_whitespace() {
                 if !known.iter().any(|feature| feature == other) {
                     panic!(
                         "{}: `# conflicts:` names '{other}', which is no feature",
                         file.display()
                     );
                 }
-                format!("{other:?}")
-            })
-            .collect();
+                others.push(format!("{other:?}"));
+            }
+        }
         if !others.is_empty() {
             conflicts.push_str(&format!("    ({name:?}, &[{}]),\n", others.join(", ")));
         }

@@ -663,8 +663,8 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   defended: the proxy-DHCP answer that carries the secret is broadcast, so
   any host on the segment that hears the machine's question reads it and can fetch the file and
   its join token; a host that opens pre-auth places from sixteen addresses can still push a
-  machine's pre-auth place out; and the HTTP and TFTP ports are on every card's address, not only
-  the PXE network's. Open: ANDON.md.
+  machine's pre-auth place out; and without `--card` the HTTP and TFTP ports are on every card's
+  address, not only the PXE network's (with `--card`, they are that card's alone). Open: ANDON.md.
 
 - **Whoever may apply a Workload, a NodeWorkload or a Job runs code on the cluster's
   nodes.** A container is kept small by default (see "A container" above), and its

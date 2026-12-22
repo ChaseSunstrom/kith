@@ -251,6 +251,11 @@ $(sed -n 's/^# firmware:[ \t]*//p' "$root/os/features/$f.config")"
     # file: all.config has modules, and gpu-amd-phoenix builds the same driver in, so merged the
     # one would be =y and =m by the order of the lines. A spec naming both is refused.)
     for f in $(spec_list features); do
+        # (build.rs reads a line that loosely says `# conflicts:` only when it is written so, and stops
+        # on any other: the same here, so a misspelt line is not a pair left out in silence.)
+        loose=$(tr -d '[:space:]' <"$root/os/features/$f.config" | grep -ci '^#conflicts:') || true
+        exact=$(grep -c '^# conflicts:' "$root/os/features/$f.config") || true
+        [ "$loose" = "$exact" ] || die "--spec: os/features/$f.config has a '# conflicts:' line written otherwise"
         for other in $(sed -n 's/^# conflicts:[[:space:]]*//p' "$root/os/features/$f.config"); do
             spec_list features | grep -qx "$other" || continue
             die "--spec: '$f' and '$other' do not go together (os/features/$f.config says why)"

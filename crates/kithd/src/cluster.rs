@@ -1297,8 +1297,9 @@ pub async fn netboot(
             let encrypt = asked.get("encrypt").is_some_and(|encrypt| encrypt == "true");
             // (Only a node started with `--mesh`: a machine given the flag could not follow the Cluster's switch.)
             let mesh = shared.mesh_flag.load(std::sync::atomic::Ordering::Relaxed);
-            // (`card=` names the one card netboot answers on; without it, every card with an address does.)
-            let card = asked.get("card").map(String::as_str).filter(|card| !card.is_empty());
+            // (`card=` names the one card netboot answers on; without it, every card with an address does.
+            // An empty name is no card: netboot refuses it, rather than answering on all of them.)
+            let card = asked.get("card").map(String::as_str);
             netboot::on(image.to_vec(), machines, minutes, disk, encrypt, mesh, card, || {
                 cluster.tokens.mint(&ca.cert, Some(&cluster.me), pki::Lets::Control)
             })

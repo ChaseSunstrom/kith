@@ -31,5 +31,15 @@ touch -d '40 days ago' "$cache/kernel-old"
 KITH_OS_KERNEL_DAYS=60 sh "$root/os/prune.sh" "$cache" current
 kept kernel-old
 
+# 0 would remove every kernel but the current one at once, and a leading zero is read as octal
+# (010 is 8 days): both are refused, and refusing removes nothing.
+for days in 0 00 010 abc -1; do
+    if KITH_OS_KERNEL_DAYS=$days sh "$root/os/prune.sh" "$cache" current 2>/dev/null; then
+        echo "os-prune-test: KITH_OS_KERNEL_DAYS=$days was accepted" >&2
+        failed=1
+    fi
+    kept kernel-old
+done
+
 [ "$failed" = 0 ] && echo "os-prune-test: ok"
 exit "$failed"

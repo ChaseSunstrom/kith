@@ -766,8 +766,8 @@ several. Use `--disk nvme0n1` to name the disk.
 Netboot turns itself off after `--minutes` (30 by default, at most 30: a join token lasts an
 hour, and a machine served in the last minute of the window still needs the rest of that hour
 to install and join), when the node restarts, or with `--off`. `--card NAME` (the card's name, as
-`ip link` shows it) answers on that one card only: TFTP and the HTTP file on its address, and the
-proxy DHCP answer on it alone. Without it, every card with an IPv4 address answers. A card the
+`ip link` shows it) answers on that one card only: TFTP, the HTTP file and the proxy DHCP answer
+are bound to that card, so they hear on each of its addresses and on no other card. Without it, every card with an IPv4 address answers. A card the
 node does not have is refused, and a netboot that is on stays on. The timer checks both elapsed time and the wall clock. Setting the clock back
 cannot extend the elapsed time limit. The wall clock counts time spent suspended, and setting
 it forward can end netboot early.

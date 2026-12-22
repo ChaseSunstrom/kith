@@ -86,6 +86,8 @@ struct Active {
     /// The serving node was started with `--mesh` when netboot was turned on: the machines start
     /// with it too. (Not for a node on the Cluster's switch: the machines follow the Cluster.)
     mesh: bool,
+    /// The one network card netboot answers on (`--card`), or none: all of the node's.
+    card: Option<String>,
     machines: BTreeMap<Mac, Machine>,
     until: Deadline,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -761,7 +763,7 @@ async fn http(listener: tokio::net::TcpListener, open: Slots) {
 
 /// Each piece of a download (HTTP) must be taken within this long of the one before, or it ends.
 const HTTP_STALL: Duration = Duration::from_secs(10);
-/// No download outlives the netboot it is part of (an hour at most).
+/// No download outlives the netboot it is part of (half an hour at most: `MINUTES`).
 const HTTP_CAP: Duration = Duration::from_secs(MINUTES * 60);
 
 /// `read(from, len)` of a file of `len` bytes to `out`, in pieces. Each piece must be taken within
@@ -799,7 +801,11 @@ async fn within<T>(secs: u64, what: impl std::future::Future<Output = std::io::R
 /// /proc/net/tcp, which is what SIOCOUTQ reports (the kernel's written sequence less the one
 /// acknowledged; a FIN sent by `shutdown` is one of them). Read by the socket's inode, so no ioctl
 /// is needed: the crate forbids `unsafe`.
-fn unacked(stream: &tokio::net::TcpStream) -> std::io::Result<u64> {
+///
+/// None when the connection has no row any more: Linux takes a connection out of the table when it
+/// is closed (a close is after every byte is acknowledged, and a reset is also one, which
+/// `acknowledged_left` tells apart).
+fn unacked(stream: &tokio::net::TcpStream) -> std::io::Result<Option<u64>> {
     use std::os::fd::AsRawFd;
     let missing = |what: &str| std::io::Error::new(std::io::ErrorKind::NotFound, format!("no {what} for the stream"));
     let link = std::fs::read_link(format!("/proc/self/fd/{}", stream.as_raw_fd()))?;
@@ -819,9 +825,23 @@ fn unacked(stream: &tokio::net::TcpStream) -> std::io::Result<u64> {
             .get(4)
             .and_then(|queue| queue.split(':').next())
             .ok_or_else(|| missing("tx queue"))?;
-        return u64::from_str_radix(queue, 16).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        return u64::from_str_radix(queue, 16)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
     }
-    Err(missing("row in /proc/net/tcp"))
+    Ok(None)
+}
+
+/// The bytes `stream`'s peer has not acknowledged: `unacked`, and 0 for a connection that is closed
+/// with no error (all of it went). A connection that failed (a reset, a timeout) is an error.
+fn acknowledged_left(stream: &tokio::net::TcpStream) -> std::io::Result<u64> {
+    match unacked(stream)? {
+        Some(left) => Ok(left),
+        None => match stream.take_error()? {
+            Some(error) => Err(error),
+            None => Ok(0),
+        },
+    }
 }
 
 async fn http_connection(mut stream: tokio::net::TcpStream, mut slot: Slot) -> std::io::Result<()> {
@@ -874,26 +894,61 @@ async fn http_connection(mut stream: tokio::net::TcpStream, mut slot: Slot) -> s
         // (The machine closes when it has it all; a reset says it did not. One that closes late
         // has the file all the same, and so has one that holds the connection open once every byte
         // is acknowledged: a stall with bytes still unacknowledged has not, and is not served.)
-        match tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::io::copy(&mut stream, &mut tokio::io::sink()),
-        )
-        .await
-        {
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(_)) => {}
-            Err(_) => {
-                if unacked(&stream)? > 1 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "the machine stopped short of its file",
-                    ));
-                }
+        // (Whichever way the wait ends, the bytes it sent must all be acknowledged: after `shutdown`
+        // the FIN is the one left. While that count keeps falling a slow link is still taking the
+        // file, and it is waited for; it has not fallen for HTTP_STALL, or the transfer has run past
+        // HTTP_CAP, and the machine is not served.)
+        let started = tokio::time::Instant::now();
+        let mut left = acknowledged_left(&stream)?;
+        let mut since = started;
+        loop {
+            let closed =
+                match tokio::time::timeout(HTTP_STALL, tokio::io::copy(&mut stream, &mut tokio::io::sink())).await {
+                    Ok(Err(e)) => return Err(e),
+                    Ok(Ok(_)) => true,
+                    Err(_) => false,
+                };
+            let now = acknowledged_left(&stream)?;
+            if now <= 1 {
+                break;
+            }
+            if now < left {
+                left = now;
+                since = tokio::time::Instant::now();
+            }
+            if since.elapsed() >= HTTP_STALL || started.elapsed() >= HTTP_CAP {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the machine stopped short of its file",
+                ));
+            }
+            if closed {
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
         served(&wanted.mac);
     }
     Ok(())
+}
+
+/// A TCP listener on `port` of the card named `card` alone, on every address the card has: bound to
+/// the device as `dhcp::socket` binds the proxy DHCP's, so another card's address does not answer.
+fn card_listener(card: &str, port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    use nix::sys::socket::{
+        AddressFamily, Backlog, SockFlag, SockType, SockaddrIn, bind, listen, setsockopt, socket, sockopt,
+    };
+    use std::os::fd::AsRawFd;
+    let fd = socket(
+        AddressFamily::Inet,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )?;
+    setsockopt(&fd, sockopt::BindToDevice, &std::ffi::OsString::from(card))?;
+    setsockopt(&fd, sockopt::ReuseAddr, &true)?;
+    bind(fd.as_raw_fd(), &SockaddrIn::new(0, 0, 0, 0, port))?;
+    listen(&fd, Backlog::MAXCONN)?;
+    tokio::net::TcpListener::from_std(std::net::TcpListener::from(fd))
 }
 
 /// This machine's cards that have an IPv4 address, and it.
@@ -997,10 +1052,11 @@ pub async fn on(
     // (Past off() above: a socket that fails from here on leaves netboot off, the ports being the
     // one that was on; what is refused before off() leaves it on.)
     let (files, asked) = match card {
-        // One card named: TFTP on its address, and proxy DHCP on that card alone. A socket bound
-        // to the card hears the broadcasts the firmware sends; one bound to an address does not.
+        // One card named: TFTP and proxy DHCP on that card alone, bound to the device as the PXE
+        // sockets are. A socket bound to the device hears the broadcasts the firmware sends, and
+        // hears on every address the card has; one bound to an address does neither.
         Some(name) => (
-            bound(cards[0].1, 69).map_err(failed("port 69 (TFTP)"))?,
+            crate::dhcp::socket(name, 69).map_err(failed("port 69 (TFTP)"))?,
             crate::dhcp::socket(name, 4011).map_err(failed("port 4011"))?,
         ),
         None => (
@@ -1008,18 +1064,24 @@ pub async fn on(
             bound(Ipv4Addr::UNSPECIFIED, 4011).map_err(failed("port 4011"))?,
         ),
     };
-    // HTTP is on each of the cards' own addresses: the URL the answers give names the address the
-    // machine reaches this node by, which is one of them.
-    let mut webs = Vec::new();
-    for (_, address) in &cards {
-        let web = std::net::TcpListener::bind((*address, HTTP_PORT))
-            .and_then(|listener| {
-                listener.set_nonblocking(true)?;
-                tokio::net::TcpListener::from_std(listener)
-            })
-            .map_err(failed("port 8069 (HTTP)"))?;
-        webs.push(web);
-    }
+    // HTTP: one listener on the named card, or on each card's own address. The URL the answers give
+    // names the address the machine reaches this node by, which is one of them.
+    let webs = match card {
+        Some(name) => vec![card_listener(name, HTTP_PORT).map_err(failed("port 8069 (HTTP)"))?],
+        None => {
+            let mut webs = Vec::new();
+            for (_, address) in &cards {
+                let web = std::net::TcpListener::bind((*address, HTTP_PORT))
+                    .and_then(|listener| {
+                        listener.set_nonblocking(true)?;
+                        tokio::net::TcpListener::from_std(listener)
+                    })
+                    .map_err(failed("port 8069 (HTTP)"))?;
+                webs.push(web);
+            }
+            webs
+        }
+    };
     // (The PXE sockets are opened before anything is spawned: one that fails refuses netboot, rather
     // than leaving it on for the cards that did answer. One card named has one socket: its first
     // address is the one the answers name.)
@@ -1059,6 +1121,7 @@ pub async fn on(
         encrypt,
         releases,
         mesh,
+        card: card.map(str::to_string),
         machines: held,
         until,
         tasks,
@@ -1128,6 +1191,8 @@ pub fn status() -> serde_json::Value {
             "secondsLeft": active.until.left().unwrap_or_default().as_secs(),
             "disk": active.disk,
             "encrypt": active.encrypt,
+            // (The one card it answers on, by its name; null when it answers on every card.)
+            "card": active.card,
             "machines": active.machines.iter().map(|(mac, machine)| serde_json::json!({
                 "mac": written(mac),
                 "served": machine.served,
@@ -1143,6 +1208,8 @@ mod tests {
     const CARD: Mac = [0x52, 0x54, 0, 0xaa, 0xbb, 0xcc];
     /// A machine asked for in small blocks.
     const SMALL: Mac = [0x52, 0x54, 0, 0xaa, 0xbb, 0xcd];
+    /// A machine that closes its side of the connection after asking, and reads nothing.
+    const HALF: Mac = [0x52, 0x54, 0, 0xaa, 0xbb, 0xce];
     /// CARD's secret, and one that is not it (made up).
     const SECRET: &str = "0123456789abcdef0123456789abcdef"; // (made up) pragma: allowlist secret
     const GUESS: &str = "fedcba9876543210fedcba9876543210"; // (made up) pragma: allowlist secret
@@ -1428,6 +1495,7 @@ mod tests {
             encrypt: false,
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
+            card: None,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![],
@@ -1530,6 +1598,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(true))]),
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![serving],
@@ -1659,6 +1728,7 @@ mod tests {
             encrypt: false,
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
+            card: None,
             machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
@@ -1770,6 +1840,7 @@ mod tests {
             encrypt: false,
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
+            card: None,
             machines: machines.into_iter().collect(),
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
@@ -1962,6 +2033,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::from([(CARD, machine(false))]),
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
@@ -2004,6 +2076,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::new(),
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![holder],
@@ -2041,6 +2114,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::new(),
             until: Deadline::after(Duration::from_secs(MINUTES * 60)),
             tasks: vec![],
@@ -2072,6 +2146,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::from([(CARD, machine(false))]),
             until: Deadline::after(Duration::from_secs(MINUTES * 30)),
             tasks: vec![],
@@ -2118,6 +2193,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::from([(CARD, machine(false))]),
             until: Deadline::after(Duration::from_secs(MINUTES * 30)),
             tasks: vec![],
@@ -2166,14 +2242,14 @@ mod tests {
             }
         }
         assert!(
-            unacked(&server).unwrap() > 1,
+            acknowledged_left(&server).unwrap() > 1,
             "a peer that reads nothing has acknowledged {total} bytes"
         );
         client.read_exact(&mut vec![0; total]).await.unwrap();
         server.shutdown().await.unwrap();
         let mut left = u64::MAX;
         for _ in 0..100 {
-            left = unacked(&server).unwrap();
+            left = acknowledged_left(&server).unwrap();
             if left <= 1 {
                 break;
             }
@@ -2196,6 +2272,8 @@ mod tests {
             vec![("eth1".to_string(), Ipv4Addr::new(10, 1, 0, 2))]
         );
         assert!(pick(cards.clone(), Some("eth9")).unwrap_err().contains("eth9"));
+        // An empty name is no card: it is refused, not read as every card.
+        assert!(pick(cards.clone(), Some("")).is_err());
     }
 
     /// A machine that stops reading with the end of its file still unacknowledged is not served
@@ -2219,7 +2297,8 @@ mod tests {
             encrypt: false,
             releases: (vec!["c".repeat(64)], true),
             mesh: false,
-            machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
+            card: None,
+            machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false)), (HALF, machine(false))]),
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
@@ -2244,6 +2323,10 @@ mod tests {
         stalled.write_all(ask(file(&CARD, SECRET)).as_bytes()).await.unwrap();
         let mut whole = connect(server).await;
         whole.write_all(ask(file(&SMALL, SECRET)).as_bytes()).await.unwrap();
+        // One that closes its side after asking, and reads none of it, has not got the file either.
+        let mut half = connect(server).await;
+        half.write_all(ask(file(&HALF, SECRET)).as_bytes()).await.unwrap();
+        half.shutdown().await.unwrap();
         // (The one that reads reads all of it: the head, then the file's bytes.)
         let mut heard: Vec<u8> = Vec::new();
         while heard
@@ -2269,10 +2352,84 @@ mod tests {
             true,
             "a machine that has all of its file"
         );
-        drop((stalled, whole));
+        assert_eq!(
+            status()["machines"][2]["served"],
+            false,
+            "a machine that closed its side and read none of its file"
+        );
+        drop((stalled, whole, half));
         for task in off() {
             assert!(task.await.unwrap_err().is_cancelled());
         }
+    }
+
+    /// A machine that reads all of its file and then closes is served as soon as the server reads the
+    /// close: its connection's row in /proc/net/tcp is still there to be read, with the FIN as the one
+    /// unacknowledged byte.
+    #[tokio::test]
+    async fn netboot_http_a_machine_that_reads_all_and_closes_is_served() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _serial = SERIAL.lock().await;
+        let _ = PORT.set(7443);
+        let mut image = vec![7; 1000];
+        image.extend(MARKER);
+        image.extend(vec![0; ROOM]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        *active() = Some(Active {
+            image: Arc::new(image),
+            at: 1000,
+            disk: "only".into(),
+            encrypt: false,
+            releases: (vec!["c".repeat(64)], true),
+            mesh: false,
+            card: None,
+            machines: BTreeMap::from([(SMALL, machine(false))]),
+            until: Deadline::after(Duration::from_secs(60)),
+            tasks: vec![tokio::spawn(http(listener, Default::default()))],
+        });
+        let mut stream = tokio::net::TcpStream::connect(server).await.unwrap();
+        let ask = format!(
+            "GET /{} HTTP/1.1\r\nHost: {server}\r\nUser-Agent: UefiHttpBoot\r\n\r\n",
+            file(&SMALL, SECRET)
+        );
+        stream.write_all(ask.as_bytes()).await.unwrap();
+        let mut heard = Vec::new();
+        // (The server's FIN ends this read; then the machine closes, which the server reads.)
+        stream.read_to_end(&mut heard).await.unwrap();
+        drop(stream);
+        for _ in 0..100 {
+            if status()["machines"][0]["served"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(status()["machines"][0]["served"], true);
+        for task in off() {
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+    }
+
+    /// Netboot's status says which card answers: the one `--card` named, or none (every card does).
+    #[tokio::test]
+    async fn netboot_status_says_which_card_answers() {
+        let _serial = SERIAL.lock().await;
+        *active() = Some(Active {
+            image: Arc::new(vec![]),
+            at: 0,
+            disk: "only".into(),
+            encrypt: false,
+            releases: Default::default(),
+            mesh: false,
+            card: Some("eth1".into()),
+            machines: BTreeMap::new(),
+            until: Deadline::after(Duration::from_secs(60)),
+            tasks: vec![],
+        });
+        assert_eq!(status()["card"], "eth1");
+        active().as_mut().unwrap().card = None;
+        assert!(status()["card"].is_null());
+        *active() = None;
     }
 
     /// A read request for `name` with no options, as firmware sends it.
@@ -2293,6 +2450,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::from([(CARD, machine(false))]),
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![],
@@ -2342,6 +2500,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::from([(CARD, machine(false))]),
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![],
@@ -2406,6 +2565,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::new(),
             until,
             tasks: vec![],
@@ -2435,6 +2595,7 @@ mod tests {
             encrypt: false,
             releases: Default::default(),
             mesh: false,
+            card: None,
             machines: BTreeMap::new(),
             until,
             tasks: vec![],
