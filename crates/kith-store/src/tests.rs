@@ -2302,7 +2302,9 @@ fn every_command_keeps_its_meaning_in_each_format() {
     // row is refused below 3 and at 5, where its proposal time is missing).
     let a = config("a", "1").key();
     let b = config("b", "2").key();
-    let rows: Vec<(&str, Command, fn(u32) -> Value)> = vec![
+    // (What a row is: a name, the command, and what it leaves for each format.)
+    type Row = (&'static str, Command, fn(u32) -> Value);
+    let rows: Vec<Row> = vec![
         (
             "patch: a null over a field",
             Command::Patch {

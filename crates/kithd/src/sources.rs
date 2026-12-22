@@ -455,6 +455,8 @@ fn disk_used(dir: &Path) -> u64 {
 
 /// [`fetch_git`] with a bound on the disk: git writes no file past `limit`, and a
 /// repository that holds more than that after the fetch is dropped.
+// (`held`, what was fetched under the same spec, is the eighth: the fetch that reads nothing again needs it.)
+#[allow(clippy::too_many_arguments)]
 async fn fetch_within(
     limit: u64,
     dir: &Path,
