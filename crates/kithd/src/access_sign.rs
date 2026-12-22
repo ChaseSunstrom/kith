@@ -260,6 +260,9 @@ fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]
     let route = uri.path();
     let applied = |resources: Vec<Resource>| -> Result<Command, String> {
         resources.iter().try_for_each(Resource::submitted_by_node)?;
+        if let Some(why) = crate::api::node_key_refused(signer, &resources) {
+            return Err(why);
+        }
         let resources = crate::api::stamped(store, signer, resources);
         Ok(Command::Apply { resources, at: 0 })
     };
@@ -2057,6 +2060,17 @@ mod tests {
         let secret = resource("apiVersion: kith.dev/v1\nkind: Secret\nmetadata: { name: s }\nspec: { data: {} }\n");
         let said = admit(&store, CLUSTER, &by_alice(2, vec![secret]), leader).unwrap_err();
         assert!(said.contains("may not"), "{said}");
+    }
+
+    /// A signed apply of a NodeKey is refused where the entry is admitted, as `/v1/apply` refuses
+    /// it: each node checks a signed entry on its own, so a control node that passes one on is not
+    /// the only check on a node's key (T-1339).
+    #[test]
+    fn signed_apply_of_a_node_key_is_refused() {
+        let key = resource("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: { name: n9 }\nspec: { id: QUFB }\n");
+        let body = serde_json::to_vec(&vec![key]).unwrap();
+        let why = derived(&signing_store(), &crate::access::Caller::Admin, "POST", "/v1/apply", &body).unwrap_err();
+        assert!(why.contains("kith node lock"), "{why}");
     }
 
     /// A signed rollback of a Repository goes back as an apply of its earlier revision, as a

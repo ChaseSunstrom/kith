@@ -506,11 +506,6 @@ fn writer(caller: &Caller) -> &Caller {
     }
 }
 
-/// `resources` with each Release, Source, KindDefinition (its controller acts as the writer) and
-/// Package (a Release renders it with no more than its pusher's rights) and Repository (its
-/// credentials Secret is read with no more than its writer's rights) written down as
-/// `caller`'s, and, for an Identity, the print of the key it has in `store`: what the client
-/// said of either is not taken. (None, as the local socket's: it acts for no key.)
 /// The kinds acted on for their writer: `stamped` writes who applied one, and a rollback of
 /// one is an apply as whoever goes back (`rolled_back`, `access_sign.rs`).
 pub(crate) const WRITER_KINDS: [&str; 5] = ["Release", "Source", "KindDefinition", "Package", "Repository"];
@@ -522,6 +517,11 @@ pub(crate) fn writer_key(key: &str) -> bool {
         .any(|kind| key.strip_prefix(kind).is_some_and(|rest| rest.starts_with('/')))
 }
 
+/// `resources` with each Release, Source, KindDefinition (its controller acts as the writer) and
+/// Package (a Release renders it with no more than its pusher's rights) and Repository (its
+/// credentials Secret is read with no more than its writer's rights) written down as
+/// `caller`'s, and, for an Identity, the print of the key it has in `store`: what the client
+/// said of either is not taken. (None, as the local socket's: it acts for no key.)
 pub(crate) fn stamped(store: &Store, caller: &Caller, mut resources: Vec<Resource>) -> Vec<Resource> {
     let who = writer(caller);
     let print = match who {
@@ -608,7 +608,7 @@ fn submitted(resources: &[Resource]) -> Result<(), ApiError> {
 /// writes its own key through its worker (`worker.rs`), not here, and the `kith node` verbs
 /// (`crypt.rs`) decide their writes with their own asking. A person's apply, the local
 /// socket's or another node's would change the key around them (T-1339).
-fn node_key_refused(caller: &Caller, resources: &[Resource]) -> Option<String> {
+pub(crate) fn node_key_refused(caller: &Caller, resources: &[Resource]) -> Option<String> {
     resources
         .iter()
         .filter(|resource| resource.kind == "NodeKey")
@@ -1997,6 +1997,24 @@ spec: {}
             }
         }
         // (A node's own key is written by its worker, which is not this API: a node has no grants here.)
+    }
+
+    /// The admin's DELETE of a NodeKey still passes: it is how a key is forgotten by hand (the VM
+    /// tests) and what `kith node unlock` of a forgotten key sends. Only an apply is refused (T-1339).
+    #[tokio::test]
+    async fn the_admins_delete_of_a_node_key_still_passes() {
+        let dir = crate::scratch::Scratch::new("kithd-node-key-delete");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let key = Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n1}\nspec: {id: QUFB}\n")
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        shared.store.lock().unwrap().store.apply(key).unwrap();
+        deleted(&shared, &Caller::Admin, "NodeKey/n1".into())
+            .await
+            .ok()
+            .expect("the admin's delete of a NodeKey");
+        assert!(shared.store.lock().unwrap().store.get("NodeKey/n1").is_none());
     }
 
     /// The print of the writer Identity's key is written beside its name, whatever the
