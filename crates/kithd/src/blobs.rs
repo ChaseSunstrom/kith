@@ -181,6 +181,13 @@ fn wants(store: &kith_api::store::Store) -> BTreeMap<String, Want> {
     wants
 }
 
+/// What a make of an Image or a Backup applies for one of its Blobs: the Blob to write, if any,
+/// and why a raise of a Blob that is there was not made (the Blob is then used as it is).
+pub(crate) struct Wanted {
+    pub(crate) resource: Option<kith_api::Resource>,
+    pub(crate) refused: Option<String>,
+}
+
 /// What a make of an Image or a Backup applies for its Blob `name` of `size` in `namespace`,
 /// made by `who`, asking for `copies`: the Blob when there is none yet, and the Blob that is
 /// there with its copies raised when this asks for more than it holds. Copies only go up (the
@@ -193,22 +200,24 @@ pub(crate) fn wanted(
     size: u64,
     who: &str,
     copies: Option<u32>,
-) -> Result<Option<kith_api::Resource>, String> {
+) -> Result<Wanted, String> {
     if let Some(there) = store.get(&format!("Blob/{namespace}/{name}")) {
         // (An absent count asks for the default, as a Blob without one holds it.)
         let holds = there.spec["copies"].as_u64().unwrap_or(COPIES as u64);
         let asked = u64::from(copies.unwrap_or(COPIES as u32));
         if asked <= holds {
-            return Ok(None);
+            return Ok(Wanted { resource: None, refused: None });
         }
-        // A Blob this node may not raise (not one with its maker's mark, not one it made or lists,
-        // or nothing here asks for that many) is used as it is: the make does not fail for it.
-        if crate::worker::raise_refused(store, node, there, asked).is_some() {
-            return Ok(None);
+        // A Blob this node may not raise is used as it is, and the make says why.
+        if let Some(why) = crate::worker::raise_refused(store, node, there, asked) {
+            return Ok(Wanted {
+                resource: None,
+                refused: Some(format!("{name}: {why}")),
+            });
         }
         let mut raised = there.clone();
         raised.spec["copies"] = asked.into();
-        return Ok(Some(raised));
+        return Ok(Wanted { resource: Some(raised), refused: None });
     }
     let mut spec = json!({ "size": size });
     if let Some(copies) = copies {
@@ -219,29 +228,43 @@ pub(crate) fn wanted(
         "metadata": { "name": name, "namespace": namespace, "annotations": { MADE_BY: who } },
         "spec": spec,
     });
-    serde_json::from_value(wanted).map(Some).map_err(|e| e.to_string())
+    let resource = serde_json::from_value(wanted).map_err(|e| e.to_string())?;
+    Ok(Wanted { resource: Some(resource), refused: None })
+}
+
+/// The status message of a make whose Blobs keep fewer copies than it asked, for the reasons its
+/// refused raises gave (`refused`); none where every raise was made or nothing was asked.
+pub(crate) fn copies_message(refused: &[String]) -> Value {
+    match refused.is_empty() {
+        true => Value::Null,
+        false => json!(format!("some Blobs keep fewer copies than asked: {}", refused.join("; "))),
+    }
 }
 
 /// Writes the Blobs that `wanted` gives for a make, read from the store as it is now. A raise
 /// carries the revision it was read at, so a change to the Blob since then is a conflict: then
-/// it is read again, once, and written again (a second conflict is the answer).
+/// it is read again, once, and written again (a second conflict is the answer). Returns why each
+/// raise was not made, for the make to say.
 pub(crate) async fn write_wanted(
     shared: &Shared,
-    wanted: impl Fn(&kith_api::store::Store) -> Result<Vec<kith_api::Resource>, String>,
-) -> Result<(), String> {
+    wanted: impl Fn(&kith_api::store::Store) -> Result<Vec<Wanted>, String>,
+) -> Result<Vec<String>, String> {
     let mut read_again = false;
     loop {
-        let resources = {
+        let (resources, refused) = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
-            wanted(&state.store)?
+            let wanted = wanted(&state.store)?;
+            let refused: Vec<String> = wanted.iter().filter_map(|w| w.refused.clone()).collect();
+            let resources: Vec<kith_api::Resource> = wanted.into_iter().filter_map(|w| w.resource).collect();
+            (resources, refused)
         };
         if resources.is_empty() {
-            return Ok(());
+            return Ok(refused);
         }
         let at = kith_api::store::now();
         let applied = crate::raft::as_node(shared.write(Command::Apply { resources, at })).await;
         match applied {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(refused),
             Err(Error::Conflict(_)) if !read_again => read_again = true,
             Err(e) => return Err(e.to_string()),
         }
@@ -1242,7 +1265,7 @@ mod tests {
             }
         };
         // A Backup asks for three of this Image's Blob too: it is raised, and keeps its mark.
-        let raised = wanted(&store, "w", "default", &name, 2, BACKUP, Some(3)).unwrap();
+        let raised = wanted(&store, "w", "default", &name, 2, BACKUP, Some(3)).unwrap().resource;
         assert!(raised.is_some(), "a Blob of one copy is not raised to the three asked");
         apply(&mut store, raised);
         assert!(
@@ -1258,9 +1281,10 @@ mod tests {
         assert!(
             wanted(&store, "w", "default", &name, 2, IMAGE, Some(2))
                 .unwrap()
+                .resource
                 .is_none()
         );
-        assert!(wanted(&store, "w", "default", &name, 2, IMAGE, None).unwrap().is_none());
+        assert!(wanted(&store, "w", "default", &name, 2, IMAGE, None).unwrap().resource.is_none());
         assert_eq!(wants(&store)[&name].copies, 3);
     }
 
@@ -1270,7 +1294,7 @@ mod tests {
         let name = "ef".repeat(31);
         let mut store = node_w();
         made_on_w(&mut store, &name, IMAGE, Some(1));
-        let raised = wanted(&store, "w", "default", &name, 2, IMAGE, None).unwrap();
+        let raised = wanted(&store, "w", "default", &name, 2, IMAGE, None).unwrap().resource;
         assert_eq!(
             raised.map(|blob| blob.spec["copies"].clone()),
             Some(json!(COPIES as u64))
@@ -1289,11 +1313,12 @@ mod tests {
             "spec": { "size": 2, "copies": 1 },
         });
         store.apply(serde_json::from_value(by_hand).unwrap()).unwrap();
+        let raised = wanted(&store, "w", "default", &name, 2, IMAGE, Some(3)).unwrap();
+        assert!(raised.resource.is_none(), "an unmarked Blob was raised");
         assert!(
-            wanted(&store, "w", "default", &name, 2, IMAGE, Some(3))
-                .unwrap()
-                .is_none(),
-            "an unmarked Blob was raised"
+            raised.refused.as_deref().is_some_and(|why| why.contains("not made by")),
+            "{:?}",
+            raised.refused
         );
         let other = "dc".repeat(31);
         let mut store = node_w();
@@ -1307,9 +1332,25 @@ mod tests {
         assert!(
             wanted(&store, "w", "default", &other, 2, BACKUP, Some(3))
                 .unwrap()
+                .resource
                 .is_none(),
             "another node's Blob was raised"
         );
+    }
+
+    /// A raise that is refused is said to the make: the Blob is used as it is, and the reason is what
+    /// `write_wanted` reports back for the make's status.
+    #[tokio::test]
+    async fn a_refused_raise_is_reported_to_the_make() {
+        let name = "ef".repeat(31);
+        let (shared, _dir) = shared_with_blobs("refused-note", &[(&name, IMAGE)]).await;
+        let notes = write_wanted(&shared, |store| Ok(vec![wanted(store, "w", "default", &name, 2, BACKUP, Some(3))?]))
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("only the node that made it"), "{notes:?}");
+        let copies = shared.store.lock().unwrap().store.get(&format!("Blob/default/{name}")).unwrap().spec["copies"].clone();
+        assert!(copies.is_null(), "the Blob was raised anyway: {copies}");
     }
 
     /// A raise that conflicts with a change made since it was read is read again, once, and
@@ -1341,7 +1382,10 @@ mod tests {
             };
             let mut raised = based_on;
             raised.spec["copies"] = 3.into();
-            Ok(vec![raised])
+            Ok(vec![Wanted {
+                resource: Some(raised),
+                refused: None,
+            }])
         })
         .await;
         assert!(result.is_ok(), "{result:?}");

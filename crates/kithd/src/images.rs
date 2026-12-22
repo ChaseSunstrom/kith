@@ -221,10 +221,10 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
     let pieces = packed.map_err(|e| e.to_string())??;
     // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
     // raised to what this Image asks where this node may raise it.)
-    crate::blobs::write_wanted(shared, |store| {
-        let mut resources = Vec::new();
+    let refused = crate::blobs::write_wanted(shared, |store| {
+        let mut wanted = Vec::new();
         for (_, blob, size) in &pieces {
-            resources.extend(crate::blobs::wanted(
+            wanted.push(crate::blobs::wanted(
                 store,
                 job.dir.node.as_str(),
                 &job.namespace,
@@ -234,7 +234,7 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
                 job.spec.copies,
             )?);
         }
-        Ok(resources)
+        Ok(wanted)
     })
     .await?;
     let [layer, config, manifest] = &pieces;
@@ -244,7 +244,7 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
         .collect();
     Ok(json!({
         "digest": format!("sha256:{}", manifest.0), "size": layer.2 + config.2 + manifest.2,
-        "blobs": named, "of": job.of, "message": null, "tried": null, "failures": null,
+        "blobs": named, "of": job.of, "message": crate::blobs::copies_message(&refused),"tried": null, "failures": null,
     }))
 }
 

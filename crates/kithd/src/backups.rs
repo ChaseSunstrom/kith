@@ -881,7 +881,7 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
         // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
         // raised to what this Backup asks where this node may raise it.)
         let node = job.dir.node.as_str();
-        crate::blobs::write_wanted(shared, |store| {
+        let refused = crate::blobs::write_wanted(shared, |store| {
             let wanted = crate::blobs::wanted(
                 store,
                 node,
@@ -891,10 +891,14 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
                 crate::blobs::BACKUP,
                 job.spec.copies,
             )?;
-            Ok(wanted.into_iter().collect())
+            Ok(vec![wanted])
         })
         .await?;
-        return Ok(json!({ "at": at, "size": size, "blob": blob }));
+        let mut entry = json!({ "at": at, "size": size, "blob": blob });
+        if !refused.is_empty() {
+            entry["message"] = crate::blobs::copies_message(&refused);
+        }
+        return Ok(entry);
     };
     // (The file is no Blob's: the blob store removes it in ten minutes.)
     let object = format!("{}{}/{}-{}.tar", bucket.prefix, job.namespace, job.name, stamp(at));
