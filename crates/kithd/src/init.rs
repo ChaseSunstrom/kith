@@ -1287,6 +1287,13 @@ fn fixed_gave(gateway: Option<Ipv4Addr>, dns: bool) -> Has {
     }
 }
 
+/// The fixed card `index` (the command line's address, with `gateway` and `dns`) plugged in again:
+/// what it gives the node is recorded, and the name servers to write are returned, the node's.
+fn fixed_back(held: &mut Held, index: u32, gateway: Option<Ipv4Addr>, dns: Option<IpAddr>) -> Vec<IpAddr> {
+    held.add(index, fixed_gave(gateway, dns.is_some()), dns.into_iter().collect());
+    held.servers()
+}
+
 /// May a lease of the card `index`, which came after the boot, set the default route? Only what
 /// the other cards hold counts: its own earlier route is not what keeps it from another.
 fn way_for_late(index: u32) -> bool {
@@ -1459,13 +1466,8 @@ async fn rescan(
                 match kith_mesh::address4(card.index, address, bits, gateway) {
                     Ok(()) => {
                         // (What it supplies is the node's again: held() was cleared when it went.)
-                        held().add(
-                            card.index,
-                            fixed_gave(gateway, dns.is_some()),
-                            dns.into_iter().collect(),
-                        );
-                        // (Written back: the unplug wrote the servers of the cards left, and these are the node's again.)
-                        resolvers(&held().servers());
+                        let servers = fixed_back(&mut held(), card.index, gateway, dns);
+                        resolvers(&servers);
                         eprintln!(
                             "kithd: init: {} came after boot: it has {address}/{bits} from the command line",
                             card.name
@@ -2381,10 +2383,6 @@ mod tests {
     #[test]
     fn init_the_servers_written_follow_an_unplug_and_a_replug_of_a_fixed_card() {
         let a = IpAddr::from([10, 0, 0, 1]);
-        let dns = Has {
-            dns: true,
-            ..Has::default()
-        };
         let mut written = None;
         let mut held = Held::default();
         held.add(5, fixed_gave(None, true), vec![a]);
@@ -2393,12 +2391,10 @@ mod tests {
         held.forget(5);
         assert!(differs(&written, &held.servers()), "unplugged: the servers are cleared");
         written = Some(held.servers());
-        held.add(5, dns, vec![a]);
-        assert!(
-            differs(&written, &held.servers()),
-            "replugged: the servers are written back"
-        );
-        written = Some(held.servers());
+        // (The replug of rescan: what it writes is what fixed_back returns.)
+        let replugged = fixed_back(&mut held, 5, None, Some(a));
+        assert!(differs(&written, &replugged), "replugged: the servers are written back");
+        written = Some(replugged);
         assert!(
             !differs(&written, &held.servers()),
             "the same servers are not written again"

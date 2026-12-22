@@ -3169,6 +3169,23 @@ pub struct Given {
 
 /// Have NAME, another node, change its own lock record (`what`: its passphrase, its
 /// recovery key) for whoever asked this node, and what it answered.
+/// Sends a request to `first`, and when that did not connect, once to `lan`. A request that was
+/// received may have done what it asked, so it is never sent twice: only a connection that was not made
+/// is tried again.
+async fn send_once_or_lan<F, Fut>(first: &str, lan: Option<&str>, send: F) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn(&str) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+    match send(first).await {
+        Err(e) if e.is_connect() => match lan {
+            Some(lan) => send(lan).await,
+            None => Err(e),
+        },
+        answered => answered,
+    }
+}
+
 async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body: Value) -> Result<Value, String> {
     let cluster = shared.cluster.as_ref().ok_or("this node is in no cluster")?;
     // (Asked by a node, this is the node it meant, or nobody is.)
@@ -3201,16 +3218,9 @@ async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body:
         let e = crate::cluster::why(&e);
         format!("{name} cannot be reached, and its lock record is its own to write ({e})")
     };
-    let answer = match post(&there.address).send().await {
-        Ok(answer) => answer,
-        // (Only a connection that was not made is tried again, on the LAN address: a request that
-        // was received may have done what it asked, and is never sent twice.)
-        Err(e) if e.is_connect() => match &lan {
-            Some(lan) => post(lan).send().await.map_err(unreached)?,
-            None => return Err(unreached(e)),
-        },
-        Err(e) => return Err(unreached(e)),
-    };
+    let answer = send_once_or_lan(&there.address, lan.as_deref(), |address| post(address).send())
+        .await
+        .map_err(unreached)?;
     let fine = answer.status().is_success();
     let said: Value = answer.json().await.map_err(unreached)?;
     match said["error"].as_str() {
@@ -3838,54 +3848,66 @@ mod tests {
         );
     }
 
-    /// A request the mesh address received, and could not answer in a form that is read, is not sent
-    /// again on the LAN: it may have done what it asked, and only a connection that was not made is
-    /// tried again.
+    /// A plain-HTTP server on IPv4 loopback answering `body`, and how many requests it received.
+    async fn plain_on(body: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let received = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = received.clone();
+        let app = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(body)
+        });
+        tokio::spawn(async move { drop(axum::serve(tcp, app.into_make_service()).await) });
+        (address, received)
+    }
+
+    /// The request as `at_node` sends it, over plain HTTP for the test's servers.
+    fn post_to(client: &reqwest::Client) -> impl Fn(&str) -> reqwest::RequestBuilder + '_ {
+        move |address| client.post(format!("http://{address}/v1/lock/b/passphrase"))
+    }
+
+    /// A request to a mesh address that does not connect is sent once to the LAN address, and answered there.
     #[tokio::test]
-    #[ignore = "binds the IPv6 loopback address [::1]; the build machine has no IPv6 loopback, so run with --ignored where it does"]
-    async fn at_node_does_not_send_a_request_again_once_the_mesh_address_received_it() {
-        use std::net::{Ipv4Addr, Ipv6Addr};
-        use std::sync::atomic::Ordering;
-        let ca = crate::pki::Ca::create().unwrap();
-        let b = node(&ca, "b");
-        let print = crate::pki::print_of(&b.cert).unwrap();
-        let mesh_tcp = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
-        let port = mesh_tcp.local_addr().unwrap().port();
-        let mesh_received = {
-            let listener = crate::cluster::listen(mesh_tcp, crate::pki::server_config(&b).unwrap()).unwrap();
-            let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let counted = received.clone();
-            let app = axum::Router::new().fallback(move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-                std::future::ready("received, and not JSON")
-            });
-            tokio::spawn(async move { drop(axum::serve(listener, app.into_make_service()).await) });
-            received
+    async fn a_request_whose_first_address_does_not_connect_is_sent_once_to_the_lan() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (lan, lan_received) = plain_on("{}").await;
+        // (A port that nothing listens on: bound, then released, so its connection is refused.)
+        let dead = {
+            let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            probe.local_addr().unwrap().to_string()
         };
-        let lan_sent = answering_on(&b, (Ipv4Addr::LOCALHOST, port).into(), "{}").await;
-        let mesh = format!("[::1]:{port}");
-        let shared = shared_with(
-            "at-node-received",
-            node(&ca, "a"),
-            &[at("b", &mesh, Some(print.clone()))],
-        )
-        .await;
-        {
-            let mut state = shared.store.lock().unwrap();
-            let status = json!({ "address": mesh, "lan": format!("127.0.0.1:{port}"), "certificate": print, "raftId": "1", "state": "ready" });
-            state.store.set_status("Node/b", Some(status)).unwrap();
-        }
-        let answer = at_node(&shared, &crate::access::Caller::Admin, "b", "passphrase", json!({})).await;
-        assert!(answer.unwrap_err().contains("cannot be reached"));
+        let client = reqwest::Client::new();
+        let post = post_to(&client);
+        let answer = send_once_or_lan(&dead, Some(&lan), |address| post(address).send()).await;
+        assert_eq!(answer.unwrap().text().await.unwrap(), "{}");
+        assert_eq!(lan_received.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A request the first address received, and answered in a form that is not read, is not sent again
+    /// on the LAN: it may have done what it asked. Only a connection that was not made is tried again.
+    #[tokio::test]
+    async fn a_request_the_first_address_received_is_not_sent_again_on_the_lan() {
+        use std::sync::atomic::Ordering;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (first, first_received) = plain_on("received, and not JSON").await;
+        let (lan, lan_received) = plain_on("{}").await;
+        let client = reqwest::Client::new();
+        let post = post_to(&client);
+        let answer = send_once_or_lan(&first, Some(&lan), |address| post(address).send()).await;
+        assert_eq!(answer.unwrap().text().await.unwrap(), "received, and not JSON");
         assert_eq!(
-            mesh_received.load(Ordering::SeqCst),
+            first_received.load(Ordering::SeqCst),
             1,
-            "the mesh address got the request once"
+            "the first address got the request once"
         );
         assert_eq!(
-            lan_sent.load(Ordering::SeqCst),
+            lan_received.load(Ordering::SeqCst),
             0,
-            "and the LAN address was not sent it again"
+            "and the LAN address was not sent it"
         );
     }
 
