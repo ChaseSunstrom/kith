@@ -278,16 +278,11 @@ loop='while :; do echo $(grep -E "^(MemTotal|MemAvailable):" /proc/meminfo) $(he
 middle() { sort -n >"$work/sorted" && sed -n "$((($(wc -l <"$work/sorted") + 1) / 2))p" "$work/sorted"; } # of the lines it is given
 mean() { echo $((($1 + $2) / 2)); }
 since() { echo "$(date +%s.%N) $1" | awk '{ printf "%.3f", $1 - $2 }'; } # seconds from then until now
-# The seconds since `begun` (its second argument) until node 1's serial log first holds the line
-# given, polled every 50 ms; "-" when it never does within 30 s, which the table says so of.
+# The seconds since `begun` (its second argument) when node 1's serial log holds the line given,
+# or "-" when it does not (yet): the claim poll asks at each try, so a stamp that never comes
+# costs no wait, and the table says so of it.
 seen() { # PATTERN BEGUN
-    tries=0
-    until grep -aqF "$1" "$work/n1.log" 2>/dev/null; do
-        tries=$((tries + 1))
-        [ "$tries" -lt 600 ] || { echo -; return 0; }
-        sleep 0.05
-    done
-    since "$2"
+    if grep -aqF "$1" "$work/n1.log" 2>/dev/null; then since "$2"; else echo -; fi
 }
 # The workloads both systems run, where a run is as each comes (a run told how long to wait
 # for a lost node measures that wait only).
@@ -323,13 +318,17 @@ kith() { # the wait for a lost node, or nothing
     node 1 --claim
     # (The boot in phases, from the machine's start: until the kernel's first line (the firmware
     # and the boot loader before it), then until the kernel starts kithd as init. kithd's own
-    # phase is the next wait, and `boot` less `init` is that phase; the table takes the differences.)
-    loader=$(seen 'Linux version' "$begun") init=$(seen 'as init process' "$begun")
+    # phase is the next wait, and `boot` less `init` is that phase; the table takes the differences.
+    # Both are looked for at each try of the claim poll below: "-" for one that did not show before
+    # the claim answered, or never.)
+    loader=- init=-
     tries=0
     until token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/n1.log" 2>/dev/null) && [ -n "$token" ] \
         && [ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 -H 'Content-Type: application/json' -d '{"token":"x","name":"root"}' "https://127.0.0.1:$((port + 1))/v1/claim")" = 403 ]; do
         tries=$((tries + 1))
         [ "$tries" -lt 2400 ] || fail "the first kith node offered no claim, or did not answer"
+        if [ "$loader" = - ]; then loader=$(seen 'Linux version' "$begun"); fi
+        if [ "$init" = - ]; then init=$(seen 'as init process' "$begun"); fi
         sleep 0.05
     done
     # (From the machine's start, firmware included, until kithd answers on its port.)

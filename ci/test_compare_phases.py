@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -89,23 +90,37 @@ def test_a_line_that_never_came_leaves_its_phase_and_the_one_before_unmeasured(t
     assert row(out, "Then kithd, until its API answers")[0] == "2.20 s", out
 
 
-def test_the_stamp_helper_says_when_the_line_came(tmp_path):
-    # The helper is taken out of compare.sh and run as it is: a line written 0.3 s later is stamped
-    # about 0.3 s after the start (polled every 50 ms), in the same clock as `since`.
+def test_compare_sh_parses_as_a_whole():
+    # --table exits before kith() is read, so the whole file is parsed here, without running it.
+    run = subprocess.run(["sh", "-n", os.path.join(HERE, "compare.sh")], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+
+
+def seen_helper():
+    """compare.sh's `since` and `seen`, taken out of it as they are."""
     text = open(os.path.join(HERE, "compare.sh")).read()
     since = re.search(r"^since\(\) \{.*\}.*$", text, re.M).group(0)
     seen = re.search(r"^seen\(\) \{.*?\n.*?^\}\n", text, re.M | re.S).group(0)
-    log = tmp_path / "n1.log"
-    log.write_text("")
+    return since + "\n" + seen
+
+
+def test_the_stamp_helper_does_not_wait_for_a_line_that_is_not_there(tmp_path):
+    # The claim poll asks for both stamps at each try: a line not yet there is "-" at once, so a
+    # missing stamp costs no wait; a line that is there is stamped in the same clock as `since`.
     script = f"""
 work={tmp_path}
-{since}
-{seen}
+{seen_helper()}
 begun=$(date +%s.%N)
-(sleep 0.3; echo 'Linux version 7.3.5 (builder)' >>"$work/n1.log") &
-seen 'Linux version' "$begun"
+absent=$(seen 'Linux version' "$begun")
+echo 'Linux version 7.3.5 (builder)' >>"$work/n1.log"
+present=$(seen 'Linux version' "$begun")
+echo "$absent $present"
 """
+    began = time.monotonic()
     run = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+    elapsed = time.monotonic() - began
     assert run.returncode == 0, run.stderr
-    stamp = float(run.stdout.strip())
-    assert 0.25 <= stamp <= 0.9, run.stdout
+    absent, present = run.stdout.split()
+    assert absent == "-", run.stdout
+    assert 0 <= float(present) < 2, run.stdout
+    assert elapsed < 2, elapsed
