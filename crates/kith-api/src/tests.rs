@@ -826,11 +826,11 @@ fn a_resource_nested_past_the_limit_is_not_submitted() {
         }))
         .unwrap()
     };
-    let deepest = (0usize..)
-        .find(|&levels| nesting(&serde_json::to_value(kept(levels)).unwrap(), MAX_DEPTH + 1) > MAX_DEPTH)
-        .unwrap();
-    kept(deepest - 1).submitted().unwrap();
-    let why = kept(deepest).submitted().unwrap_err();
+    // The resource, spec and object add three edges before the value at "deep".
+    // Compute the boundary independently of the nesting check under test.
+    let limit = MAX_DEPTH - 3;
+    kept(limit).submitted().unwrap();
+    let why = kept(limit + 1).submitted().unwrap_err();
     assert!(why.contains("nests past"), "{why}");
 }
 
