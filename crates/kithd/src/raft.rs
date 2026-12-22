@@ -883,9 +883,8 @@ impl Shared {
         // both can pass, and then each node's own rule decides, `pods::chosen`.)
         if let Command::Apply { resources, .. } = &command {
             let state = self.store.lock().expect("a handler panicked holding the store");
-            let asked = crate::blobs::put_first(&state.store, resources).and_then(|()| {
-                crate::api::admissible(&state.store, resources, crate::api::cluster_prefix(self))
-            });
+            let asked = crate::blobs::put_first(&state.store, resources)
+                .and_then(|()| crate::api::admissible(&state.store, resources, crate::api::cluster_prefix(self)));
             asked.map_err(Error::Invalid)?;
         }
         self.write_as(command, who).await.map(|(done, _)| done)

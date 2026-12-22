@@ -852,8 +852,14 @@ fn disks_said(said: &serde_json::Value) -> String {
                 (Some(disk), _) => shown(disk),
                 (None, serial) => format!("serial {}", shown(serial.unwrap_or("?"))),
             };
-            let id = one["id"].as_str().map(|id| format!("  id {}", shown(id))).unwrap_or_default();
-            let why = one["why"].as_str().map(|why| format!(": {}", shown(why))).unwrap_or_default();
+            let id = one["id"]
+                .as_str()
+                .map(|id| format!("  id {}", shown(id)))
+                .unwrap_or_default();
+            let why = one["why"]
+                .as_str()
+                .map(|why| format!(": {}", shown(why)))
+                .unwrap_or_default();
             out.push_str(&format!("  {who}  {}{why}{id}\n", text(&one, "state")));
         }
     }
@@ -3245,7 +3251,10 @@ fn print_table<const N: usize>(header: [&str; N], rows: Vec<[String; N]>) {
 }
 
 fn print_rows(header: &[&str], rows: &[Vec<String>]) {
-    let rows: Vec<Vec<String>> = rows.iter().map(|row| row.iter().map(|cell| shown(cell)).collect()).collect();
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| shown(cell)).collect())
+        .collect();
     let rows = rows.as_slice();
     let mut widths: Vec<usize> = header.iter().map(|title| title.chars().count()).collect();
     for row in rows {

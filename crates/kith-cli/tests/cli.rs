@@ -782,7 +782,10 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     // named does not say so.
     let (code, _, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "--set", "image=x:1"]);
     assert_eq!(code, 0, "{notes}");
-    assert!(notes.contains("WARNING: node is still the placeholder your-node"), "{notes}");
+    assert!(
+        notes.contains("WARNING: node is still the placeholder your-node"),
+        "{notes}"
+    );
     let (code, _, notes) = render_dev(&sandbox, package, "dev", &[]);
     assert_eq!(code, 0, "{notes}");
     assert!(!notes.contains("your-node"), "{notes}");
@@ -1568,8 +1571,13 @@ fn admin_key_refuses_an_empty_passphrase_and_writes_nothing() {
         _ => "{}".into(),
     });
     for input in [None, Some("\n")] {
+        // Isolated as kith_command isolates it: no caller's KITH_CONTEXT or home config reaches it.
         let mut child = Command::new("setsid")
             .args(["-w", env!("CARGO_BIN_EXE_kith"), "admin", "key"])
+            .current_dir(sb.path())
+            .env("HOME", sb.path())
+            .env("XDG_CONFIG_HOME", sb.path().join("config"))
+            .env_remove("KITH_CONTEXT")
             .env("KITH_SOCKET", &*socket)
             .env_remove("KITH_STORE")
             .stdin(Stdio::piped())
@@ -1582,8 +1590,15 @@ fn admin_key_refuses_an_empty_passphrase_and_writes_nothing() {
         }
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{input:?}: an empty passphrase must be refused: {err}");
-        assert!(seen.lock().unwrap().is_empty(), "{input:?}: nothing is written: {:?}", seen.lock().unwrap());
+        assert!(
+            !out.status.success(),
+            "{input:?}: an empty passphrase must be refused: {err}"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{input:?}: nothing is written: {:?}",
+            seen.lock().unwrap()
+        );
     }
 }
 
@@ -1610,10 +1625,17 @@ fn rollback_base_sends_the_old_revision_as_an_apply_over_the_head_read() {
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("rolled back to revision 1"), "{out}");
     let requests = seen.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2, "a history read and one apply, no rollback: {requests:?}");
+    assert_eq!(
+        requests.len(),
+        2,
+        "a history read and one apply, no rollback: {requests:?}"
+    );
     assert!(requests[0].starts_with("GET /v1/history/"), "{requests:?}");
     assert!(requests[1].starts_with("POST /v1/apply "), "{requests:?}");
-    assert!(requests[1].contains(r#""revision":3"#) && requests[1].contains(r#""v":"1""#), "{requests:?}");
+    assert!(
+        requests[1].contains(r#""revision":3"#) && requests[1].contains(r#""v":"1""#),
+        "{requests:?}"
+    );
 }
 
 /// `kith audit` prints one row per entry, whatever a refused caller sent: a kind or name with a

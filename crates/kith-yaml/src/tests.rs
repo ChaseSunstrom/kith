@@ -148,7 +148,10 @@ fn del_and_c1_controls_are_escaped_and_read_back() {
     let text = "a\u{7f}b\u{85}c\u{9b}31m \\u009b \\\u{9b}";
     let yaml = to_string(&json!({ "v": text }));
     assert!(!yaml.chars().any(|c| ('\u{7f}'..='\u{9f}').contains(&c)), "{yaml:?}");
-    assert!(yaml.contains("\\u007f") && yaml.contains("\\u0085") && yaml.contains("\\u009b"), "{yaml}");
+    assert!(
+        yaml.contains("\\u007f") && yaml.contains("\\u0085") && yaml.contains("\\u009b"),
+        "{yaml}"
+    );
     let docs = parse(&yaml).unwrap();
     assert_eq!(from_node::<Json>(&docs[0]).unwrap(), json!({ "v": text }));
 }

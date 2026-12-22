@@ -589,7 +589,11 @@ fn api_asks(store: &Store, resources: &[Resource]) -> Result<(), String> {
 /// What every write of `resources` is asked, whichever way it comes in: a dry run (`plan`) and the
 /// write itself (`submit_as`) both ask it, so a dry run refuses what the apply refuses, in the same
 /// words (`prefix`: this cluster's, the one its Services' addresses are drawn from).
-pub(crate) fn admissible(store: &Store, resources: &[Resource], prefix: Option<std::net::Ipv6Addr>) -> Result<(), String> {
+pub(crate) fn admissible(
+    store: &Store,
+    resources: &[Resource],
+    prefix: Option<std::net::Ipv6Addr>,
+) -> Result<(), String> {
     crate::exits::admitted(store, resources)?;
     crate::ingress::lan_admitted(store, resources)?;
     crate::pods::unshared(store, resources)?;
@@ -602,7 +606,10 @@ pub(crate) fn admissible(store: &Store, resources: &[Resource], prefix: Option<s
 
 /// The prefix this cluster's Services take their addresses from, once it is a cluster.
 pub(crate) fn cluster_prefix(shared: &Shared) -> Option<std::net::Ipv6Addr> {
-    shared.cluster.as_ref().map(|cluster| crate::mesh::prefix(&cluster.me.ca))
+    shared
+        .cluster
+        .as_ref()
+        .map(|cluster| crate::mesh::prefix(&cluster.me.ca))
 }
 
 /// `changes` as `caller` may know them: what a resource was before is for those who may
@@ -931,7 +938,9 @@ async fn rollback(
         let why = "a signed rollback names no base: send the apply of that revision (kith rollback --base)";
         return Err(ApiError::Store(Error::Invalid(why.into())));
     }
-    rolled_back(&shared, &caller, key, options.to, options.base).await.map(Json)
+    rolled_back(&shared, &caller, key, options.to, options.base)
+        .await
+        .map(Json)
 }
 
 /// Going back to revision `to` of `key`, with every check the route makes: what applying that
@@ -1558,14 +1567,27 @@ spec: {size: 1Gi}
         let newest = |shared: &Arc<Shared>| shared.audit.tail(1).unwrap().remove(0);
         let to = format!("{key} to revision 1");
         // A base read at 3 with the head at 4: refused, and audited as the rollback refused.
-        assert!(rolled_back(&shared, &Caller::Admin, key.into(), 1, Some(3)).await.is_err());
+        assert!(
+            rolled_back(&shared, &Caller::Admin, key.into(), 1, Some(3))
+                .await
+                .is_err()
+        );
         let refused = newest(&shared);
-        assert_eq!((refused["verb"].as_str(), refused["ok"].as_bool()), (Some("rollback"), Some(false)));
+        assert_eq!(
+            (refused["verb"].as_str(), refused["ok"].as_bool()),
+            (Some("rollback"), Some(false))
+        );
         assert_eq!(refused["what"], serde_json::json!([to.clone()]));
         // A current base goes back, and is audited as a rollback too.
-        rolled_back(&shared, &Caller::Admin, key.into(), 1, Some(4)).await.ok().unwrap();
+        rolled_back(&shared, &Caller::Admin, key.into(), 1, Some(4))
+            .await
+            .ok()
+            .unwrap();
         let done = newest(&shared);
-        assert_eq!((done["verb"].as_str(), done["ok"].as_bool()), (Some("rollback"), Some(true)));
+        assert_eq!(
+            (done["verb"].as_str(), done["ok"].as_bool()),
+            (Some("rollback"), Some(true))
+        );
         assert_eq!(done["what"], serde_json::json!([to]));
         // A plain apply is still an apply.
         applied(&shared, &Caller::Admin, vec![put("6")]).await.ok().unwrap();
@@ -1598,7 +1620,10 @@ spec: {size: 1Gi}
                 State(shared.clone()),
                 Extension(Caller::Admin),
                 Path(key.to_string()),
-                Query(RollbackOptions { to: 1, base: Some(base) }),
+                Query(RollbackOptions {
+                    to: 1,
+                    base: Some(base),
+                }),
             )
         };
         assert!(matches!(via(3).await, Err(ApiError::Store(Error::Conflict(_)))));
@@ -1612,7 +1637,11 @@ spec: {size: 1Gi}
         };
         let refused = crate::access_sign::within(Some(signed), via(5)).await;
         assert!(matches!(refused, Err(ApiError::Store(Error::Invalid(_)))));
-        assert_eq!(head(&shared).metadata.revision, Some(5), "a signed rollback with a base changes nothing");
+        assert_eq!(
+            head(&shared).metadata.revision,
+            Some(5),
+            "a signed rollback with a base changes nothing"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
