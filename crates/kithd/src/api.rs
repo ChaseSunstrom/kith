@@ -3909,6 +3909,8 @@ async fn push(
     let invalid = |e| ApiError::Store(Error::Invalid(e));
     let (name, version, blob) = match asked.source {
         Some((name, tag)) => {
+    /// The user name and password the registry is to be asked with, where it wants one.
+    login: Option<crate::registry::Login>,
             kith_packages::artifact::plain(&asked.files).map_err(invalid)?;
             (name, tag, serde_json::to_vec(&asked.files).expect("text by text"))
         }
@@ -3921,7 +3923,8 @@ async fn push(
     let what = vec![format!("{name}:{version} to {}", asked.to)];
     // (As a pull: an Identity names only registries outside this node and its networks.)
     let outward = !matches!(caller, Caller::Admin);
-    let pushed = crate::registry::push(&asked.to, &name, &version, blob, asked.signature, outward).await;
+    let pushed = crate::registry::push(&asked.to, &name, &version, blob, asked.signature, outward, asked.login);
+    let pushed = pushed.await;
     shared
         .audit
         .record(&caller, "push", what, pushed.as_ref().map(drop).map_err(String::clone));
@@ -3947,10 +3950,13 @@ async fn pull(
     permit(&shared, &caller, Verb::Apply, |_| vec![("Package".into(), None)])?;
     // (An Identity names any registry it likes: only outside ones, as a namespace's Source.)
     let outward = !matches!(caller, Caller::Admin);
-    let fetched = crate::registry::pull(&asked.from, &asked.name, &asked.version, outward).await;
-    let (blob, signature) = fetched.map_err(|e| ApiError::Store(Error::Io(e)))?;
+    let login = asked.login.as_ref();
+    let fetched = crate::registry::pull_as(&asked.from, &asked.name, &asked.version, outward, login).await;
+    let (blob, signature) = fetched.map_err(|e| ApiError::Store(Error::Io(e.into())))?;
     let package = crate::registry::checked(
         &blob,
+    /// As a push's.
+    login: Option<crate::registry::Login>,
         signature.as_deref(),
         asked.public_key.as_deref(),
         &asked.name,

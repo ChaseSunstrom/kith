@@ -16,6 +16,7 @@ mod context;
 mod docker_store;
 mod import;
 mod launch;
+mod logins;
 mod machine;
 mod remote;
 mod signing;
@@ -1138,8 +1139,17 @@ impl Backend {
         }
     }
 
-    /// Have kithd do something with a registry: `kith` itself speaks to none.
-    fn registry<T: serde::de::DeserializeOwned>(&self, verb: &str, asked: &serde_json::Value) -> Result<T, String> {
+    /// Have kithd do something with the registry `url` is in: `kith` itself speaks to none. With the
+    /// login a container tool keeps for it here, if one does.
+    fn registry<T: serde::de::DeserializeOwned>(
+        &self,
+        verb: &str,
+        url: &str,
+        mut asked: serde_json::Value,
+    ) -> Result<T, String> {
+        if let (Backend::Daemon(_), Some(login)) = (self, logins::login(url)) {
+            asked["login"] = serde_json::json!(login);
+        }
         match self {
             Backend::Local(_) => fail("a registry is reached through kithd: not with --store"),
             Backend::Daemon(socket) => request(
@@ -3462,7 +3472,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     }
                 };
                 let asked = serde_json::json!({ "to": to, "files": package.files, "signature": signature });
-                let pushed: String = backend()?.registry("push", &asked)?;
+                let pushed: String = backend()?.registry("push", &to, asked)?;
                 let signed = if signature.is_some() { "signed" } else { "not signed" };
                 println!("{pushed} pushed ({signed})");
                 return Ok(ExitCode::SUCCESS);
@@ -3490,7 +3500,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 },
         } => {
             let asked = serde_json::json!({ "from": from, "name": name, "version": version, "publicKey": public_key });
-            let files: std::collections::BTreeMap<String, String> = backend()?.registry("pull", &asked)?;
+            let files: std::collections::BTreeMap<String, String> = backend()?.registry("pull", &from, asked)?;
             // (Checked here too: what is written is what this kith takes for a package.)
             let package = kith_packages::Package::from_files(files).or_else(fail)?;
             let dir = output.unwrap_or_else(|| PathBuf::from(format!("{name}-{version}")));
@@ -3582,7 +3592,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let (name, tag) = name.split_once(':').unwrap_or((name, "latest"));
             let count = files.len();
             let asked = serde_json::json!({ "to": url, "files": files, "source": [name, tag] });
-            let pushed: String = backend()?.registry("push", &asked)?;
+            let pushed: String = backend()?.registry("push", url, asked)?;
             println!("{pushed} pushed ({count} files)");
         }
         Command::Schema { kind: None } => {

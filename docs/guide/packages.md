@@ -126,10 +126,10 @@ spec:
 | Fetched | It has no pusher: the Repository's key is its trust, so whoever may apply a Repository gives the rights of every Release that names it. Only kithd's fetcher sets `kith.dev/repository`: an apply or a Source's file that carries it is refused. |
 | Reaching a registry | `kith` goes through kithd. Plain HTTP only to a registry on the same machine. |
 | Many versions | A package's tags are read page by page, as far as the registry's `Link: <…>; rel="next"` headers go (up to 50 pages and 50 000 tags; more is an error). A next page on another host or port than the registry's is refused. |
-| Credentials | `spec: { url: …, credentials: { namespace: ops, secret: registry } }` names a Secret whose `username` and `password` kithd sends as Basic auth to the registry, or to the token service it names. The Secret is read with the rights of whoever applied the Repository (it must be allowed to `get` it; a Repository applied before kithd wrote that down reads none until applied again). Fetching uses them; `kith package push` stays anonymous, and so do `oci://` Sources. |
+| Credentials | `spec: { url: …, credentials: { namespace: ops, secret: registry } }` names a Secret whose `username` and `password` kithd sends as Basic auth to the registry, or to the token service it names. The Secret is read with the rights of whoever applied the Repository (it must be allowed to `get` it; a Repository applied before kithd wrote that down reads none until applied again). Fetching uses them, and a Source has [its own](#sources-gitops). `kith package push --to`, `kith package pull` and `kith source push` use the login you have here: what `docker login` keeps in `~/.docker/config.json` (or `$DOCKER_CONFIG`) for that registry goes to kithd with the request, and from there to the registry or its token service alone. One a credential helper keeps is not asked for: `kith` says so and goes on without. |
 
 Not yet: `dependencies` are read and nothing more; no `lookup` outside the release's
-namespace or in `.kith` files, no registry credentials for pushing or for Sources.
+namespace or in `.kith` files.
 
 ### A desktop is a package
 
