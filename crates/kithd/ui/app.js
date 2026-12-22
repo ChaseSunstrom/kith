@@ -964,6 +964,8 @@ $('filter').addEventListener('input', (event) => {
 window.addEventListener('scroll', () => {
   if (rowsShown >= rowsTotal) return;
   const box = $('table').parentElement;
+  // (Not while the list is off screen, as on another view: it has no rows to add then.)
+  if (!box.clientHeight) return;
   const near = box.scrollHeight > box.clientHeight
     ? box.scrollTop + box.clientHeight >= box.scrollHeight - 240
     : document.documentElement.scrollHeight - scrollY - innerHeight < 240;
