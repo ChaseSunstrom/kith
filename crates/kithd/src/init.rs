@@ -1029,9 +1029,6 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
         let mut held = held();
         let has = held.all();
         let may = may(late, has);
-        if late {
-            held.note_late(index);
-        }
         // (A boot card's router is the node's way out only where no other card holds it, and a
         // late card's way out gives way to it: the one the kernel was given is the one kept, and
         // what this card did not set is not held.)
@@ -1187,6 +1184,9 @@ fn way_of(index: u32, late: bool) -> impl Fn() -> bool + Send + 'static {
 /// way out where the card may have it (see [`Held::way_for`]). A boot card's takes it from the late
 /// cards that held it.
 fn way_from_lease(held: &mut Held, index: u32, late: bool, router: bool) -> bool {
+    if late {
+        held.note_late(index);
+    }
     let way = router && held.way_for(index, late);
     if way && !late {
         held.take_from_late(index);
