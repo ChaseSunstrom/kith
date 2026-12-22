@@ -1503,6 +1503,10 @@ spec! {
         pub namespaced: Option<bool>,
         /// JSON Schema of the new kind's `spec`.
         pub schema: serde_json::Value,
+        /// JSON Schema of the `status` its controller answers: an answer that does not fit is not
+        /// carried out.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub status_schema: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub columns: Vec<Column>,
         /// Run by kithd for each resource of the kind: says what should exist because
@@ -2280,6 +2284,12 @@ impl Spec for KindDefinitionSpec {
             wrong.push("schema: must be a mapping".to_string());
         }
         crate::schema::unknown_keywords(&self.schema, "schema", &mut wrong);
+        if let Some(status) = &self.status_schema {
+            if !status.is_object() {
+                wrong.push("statusSchema: must be a mapping".to_string());
+            }
+            crate::schema::unknown_keywords(status, "statusSchema", &mut wrong);
+        }
         for column in &self.columns {
             let part = |part: &str| {
                 !part.is_empty()

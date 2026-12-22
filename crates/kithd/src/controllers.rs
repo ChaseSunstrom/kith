@@ -346,12 +346,22 @@ fn plan(store: &Store, key: &str, answered: Result<Value, String>) -> Option<(St
         status: None,
     };
     let done = answered.and_then(|answer| {
-        let resources = desired(store, owner, &answer)?;
-        let done = releases::reconcile(store, key, &releases::recorded(owner), &resources, true)?;
-        // The controller acts as whoever applied its KindDefinition, asked on every run.
         let definition = store
             .definition(&owner.kind)
             .ok_or_else(|| format!("no KindDefinition makes a {}", owner.kind))?;
+        // (Its status as its kind says it is, or none of the answer is taken: whoever reads the one
+        // reads it with the other.)
+        if let Some(schema) = definition.spec.get("statusSchema") {
+            let (none, mut wrong) = (json!({}), Vec::new());
+            let status = answer.get("status").filter(|status| !status.is_null());
+            kith_api::schema::check(schema, status.unwrap_or(&none), "status", &mut wrong);
+            if !wrong.is_empty() {
+                return Err(format!("what it answered: {}", wrong.join("; ")));
+            }
+        }
+        let resources = desired(store, owner, &answer)?;
+        let done = releases::reconcile(store, key, &releases::recorded(owner), &resources, true)?;
+        // The controller acts as whoever applied its KindDefinition, asked on every run.
         releases::writer_may(store, definition, &resources, &done.delete)?;
         Ok((answer, done))
     });
@@ -567,16 +577,6 @@ mod tests {
         store
     }
 
-    // (As the API writes it for the local socket.)
-    const KIND: &str = "apiVersion: kith.dev/v1\nkind: KindDefinition\n\
-        metadata: { name: gameserver, annotations: { 'kith.dev/written-by': 'local socket' } }\n\
-        spec: { group: games.example.com, version: v1, kind: GameServer, schema: { type: object } }\n---\n\
-        apiVersion: games.example.com/v1\nkind: GameServer\nmetadata: { name: one, namespace: play }\nspec: { map: dust }\n";
-
-    #[test]
-    fn a_controller_answer_with_a_dotted_service_name_is_refused() {
-        let store = store(KIND);
-        let mut answer = answers("ConfigMap", "permitted");
     /// A write is judged by its kind's admission module against what it goes over: where another came
     /// in between, it is not taken as judged, but judged again and written (T-0066).
     #[tokio::test]
@@ -634,6 +634,16 @@ mod tests {
         assert_eq!(revision(), Some(10));
     }
 
+    // (As the API writes it for the local socket.)
+    const KIND: &str = "apiVersion: kith.dev/v1\nkind: KindDefinition\n\
+        metadata: { name: gameserver, annotations: { 'kith.dev/written-by': 'local socket' } }\n\
+        spec: { group: games.example.com, version: v1, kind: GameServer, schema: { type: object } }\n---\n\
+        apiVersion: games.example.com/v1\nkind: GameServer\nmetadata: { name: one, namespace: play }\nspec: { map: dust }\n";
+
+    #[test]
+    fn a_controller_answer_with_a_dotted_service_name_is_refused() {
+        let store = store(KIND);
+        let mut answer = answers("ConfigMap", "permitted");
         answer["resources"].as_array_mut().unwrap().push(json!({
             "apiVersion":"kith.dev/v1","kind":"Service","metadata":{"name":"two.labels"},
             "spec":{"selector":{"app":"web"},"ports":[{"port":80}]}
@@ -696,6 +706,38 @@ mod tests {
         assert!(jobs.iter().all(|job| job.wasm.len() == size));
         let unique: std::collections::BTreeSet<_> = jobs.iter().map(|job| job.wasm.as_ptr()).collect();
         assert_eq!(unique.len() * size, size, "bytes in distinct module buffers");
+    }
+
+    /// A controller's status is held to its kind's `statusSchema`, and so is what it answers with it.
+    #[test]
+    fn a_controllers_status_fits_its_kinds_schema() {
+        let schema = "statusSchema: { type: object, required: [players], additionalProperties: false, \
+                      properties: { players: { type: integer, minimum: 0 } } }";
+        let source = KIND.replace(
+            "schema: { type: object }",
+            &format!("schema: {{ type: object }}, {schema}"),
+        );
+        let store = store(&source);
+        let key = "GameServer/play/one";
+        let answer = |status: Value| {
+            let mut answer = answers("ConfigMap", "made");
+            answer["status"] = status;
+            step(&store, key, Ok(answer)).unwrap()
+        };
+        let taken = answer(json!({ "players": 3 }));
+        assert_eq!((taken.apply.len(), &taken.status.unwrap()["players"]), (1, &json!(3)));
+        for (status, why) in [
+            (json!({ "players": -1 }), "status.players"),
+            (json!({ "players": 1, "map": "ice" }), "map"),
+            (Value::Null, "players"),
+        ] {
+            let refused = answer(status);
+            let said = refused.status.unwrap();
+            assert!(refused.apply.is_empty() && said.get("players").is_none(), "{said:?}");
+            assert_eq!(said["controller"]["state"], "error");
+            let message = said["controller"]["message"].as_str().unwrap();
+            assert!(message.contains(why), "{message}");
+        }
     }
 
     #[test]

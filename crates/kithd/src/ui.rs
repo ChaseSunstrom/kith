@@ -215,6 +215,9 @@ fn kinds(store: &Store, grants: &Grants) -> Vec<Value> {
             Value::Null => json!({ "type": "object" }),
             schema => schema.clone(),
         };
+        if let Some(status) = spec.get("statusSchema") {
+            schema["properties"]["status"] = status.clone();
+        }
         Some(json!({
             "kind": spec["kind"], "apiVersion": version, "namespaced": spec["namespaced"] != false,
             "about": version, "schema": schema, "columns": spec["columns"].as_array().cloned().unwrap_or_default(),

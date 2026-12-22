@@ -2471,7 +2471,18 @@
           "type": [
             "boolean",
             "null"
-          ]
+          ],
+          "description": "Apply only a commit that one of `signers` signed with an SSH key."
+        },
+        "signers": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "The keys that may sign, each as a line of its `.pub` file (`ssh-ed25519 AAAA… name`)."
         }
       },
       "required": [
@@ -2799,6 +2810,9 @@
         },
         "schema": {
           "description": "JSON Schema of the new kind's `spec`."
+        },
+        "statusSchema": {
+          "description": "JSON Schema of the `status` its controller answers: an answer that does not fit is not\ncarried out."
         },
         "columns": {
           "type": "array",
@@ -4157,6 +4171,17 @@
             "null"
           ],
           "description": "With `approval: manual`: the revision that may be applied (the one in\n`status.pending`, as `kith source approve` puts here)."
+        },
+        "credentials": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegistryCredentials"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Secret whose `username` and `password` the git server (over `https://`) or the\nregistry is asked with. Read as whoever applied the Source may read it."
         }
       },
       "description": "Exactly one of `git` or `oci`."

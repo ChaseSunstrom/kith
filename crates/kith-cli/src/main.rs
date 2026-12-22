@@ -1037,6 +1037,24 @@ fn load_package(dir: &Path) -> Result<kith_packages::Package, String> {
 enum Backend {
     Daemon(Kithd),
     Local(PathBuf),
+/// Say what a KindDefinition's controller may do where that is everything: it acts as whoever applied
+/// the definition, and that was the admin.
+fn warn_of_admin_controller(change: &Change) {
+    let (kind, written) = (&change.after, &change.after.metadata.annotations);
+    let runs = kind.kind == "KindDefinition" && !kind.spec["controller"].is_null();
+    if runs
+        && written
+            .get("kith.dev/written-by")
+            .is_some_and(|who| who == "local socket")
+    {
+        eprintln!(
+            "warning: {}: its controller acts as the admin, who applied it: it may make and delete anything that is in \
+             a namespace. An Identity with fewer rights can apply the definition instead",
+            shown(&kind.key())
+        );
+    }
+}
+
 }
 
 impl Backend {
@@ -2354,6 +2372,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
         Command::RenewTls {
             service,
+                warn_of_admin_controller(&change);
             namespace,
             revision,
             certificate,
@@ -3316,12 +3335,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 ));
             }
             definition.status = None;
-            backend.apply(vec![definition], false)?;
+            let changes = backend.apply(vec![definition], false)?;
             println!("{}", said.join("\n"));
         }
         Command::Ui { port } => {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("the web UI is kithd's: leave out --store");
+            changes.iter().for_each(warn_of_admin_controller);
             };
             ui::serve(&kithd.route, port)?;
         }
