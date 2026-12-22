@@ -25,7 +25,8 @@
 // Why a volume is not open is in the Volume's status (`reason`) and its node's log. A file system from the
 // seed keeps the seed's journal (4 MiB) and its one inode for 32 KiB however big it grows; one made by mkfs
 // has mkfs's journal and inode sizing for its size,
-// and a volume is as big as it was made: `size` is read once. A Volume that has been gone
+// and a volume whose `size` is raised is that big when it is next opened (`enlarge`: its node's next
+// start, as it stays open while the node runs); it is never cut to a smaller one. A Volume that has been gone
 // from the store for a day (`GONE`, tracked on each node across restarts and leader gaps)
 // has its key copies erased where they are held (zeros,
 // then unlinked) and its file unlinked (not shredded: the blocks are the disk's), closed first
@@ -818,6 +819,34 @@ fn made_and_unmapped(made: Result<(), String>, closed: Result<(), String>) -> Re
     }
 }
 
+/// Make the volume's file, which nothing has open, as long as `size` where it is shorter: all of the
+/// room taken now, as [`make`] takes it. Whether it was. One that cannot be made longer is as it was.
+/// (What is new in it is no part of the file system before [`mount`] grows that, so a stop between the
+/// two is made good at the next open. A smaller `size` changes nothing: a file system is not cut.)
+fn enlarge(path: &Path, size: u64) -> std::io::Result<bool> {
+    let file = File::options().write(true).open(path)?;
+    let (was, size) = (file.metadata()?.len(), size & !4095);
+    if size <= was {
+        return Ok(false);
+    }
+    let long = |size: u64| i64::try_from(size).map_err(|_| std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+    let more = nix::fcntl::fallocate(
+        file.as_raw_fd(),
+        nix::fcntl::FallocateFlags::empty(),
+        long(was)?,
+        long(size - was)?,
+    );
+    let more = more.map_err(std::io::Error::from).and_then(|()| file.sync_all());
+    match more {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            // (A disk that filled up on the way can have given part of it.)
+            file.set_len(was)?;
+            Err(e)
+        }
+    }
+}
+
 /// Open the volume's file under `key`, mount it, and grow its file system to the file.
 fn mount(state: &Path, dir: &Dir, key: &[u8]) -> Result<(), String> {
     use nix::mount::MsFlags;
@@ -942,6 +971,20 @@ async fn tend(
     if !exists {
         let (at, of, with) = (state.clone(), dir.clone(), keys[0].clone());
         blocking(Box::new(move || make(&at, &of, &with, size))).await?;
+    } else {
+        // (Its `size` was raised since it was made. Its data is worth more than the room: it is opened
+        // as it is when there is none.)
+        let path = backing(&state, &dir.namespace, &dir.name);
+        let of = format!("{}/{}", dir.namespace, dir.name);
+        let longer = move || {
+            match enlarge(&path, size) {
+                Ok(true) => eprintln!("kithd: encrypted volume {of}: its file is {size} bytes now"),
+                Ok(false) => {}
+                Err(e) => eprintln!("kithd: encrypted volume {of}: it stays as big as it was: {e}"),
+            }
+            Ok(())
+        };
+        blocking(Box::new(longer)).await?;
     }
     let mut failed = String::new();
     for tried in keys {
@@ -1806,6 +1849,33 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
         drop(next);
+    }
+
+    /// A volume whose `size` was raised is as big when it is next opened; what is in it stays, and
+    /// one with no room for that, or given a smaller size, opens as it was.
+    #[test]
+    fn encrypted_volume_file_grows_to_its_size_and_is_never_cut() {
+        let state = state("enlarge");
+        let path = state.join("vault");
+        std::fs::write(&path, vec![7u8; 8192]).unwrap();
+        let len = || std::fs::metadata(&path).unwrap().len();
+        assert!(enlarge(&path, 100_000).unwrap());
+        assert_eq!(len(), 98_304, "whole blocks, as it is made");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes[..8192].iter().all(|b| *b == 7) && bytes[8192..].iter().all(|b| *b == 0));
+        for size in [100_000, 98_304, 8192, 0] {
+            assert!(!enlarge(&path, size).unwrap(), "{size}");
+        }
+        for size in [1 << 60, u64::MAX] {
+            assert!(enlarge(&path, size).is_err(), "{size}");
+            assert_eq!(len(), 98_304);
+        }
+        // `tend` does it before the volume is opened, and only where there is a file already.
+        let source = include_str!("encrypted.rs");
+        let tend = &source[source.find("async fn tend(").unwrap()..];
+        let at = |what: &str| tend.find(what).unwrap();
+        assert!(at("make(&at, &of, &with, size)") < at("enlarge(&path, size)"));
+        assert!(at("enlarge(&path, size)") < at("mount(&at, &of, &with)"));
     }
 
     #[test]

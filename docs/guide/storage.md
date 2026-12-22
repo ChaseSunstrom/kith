@@ -293,8 +293,11 @@ spec:
   whose cluster does not confirm within 5 seconds that the node is up to date (its log says so
   once). Keep the system clock accurate across restarts because elapsed downtime counts toward
   the day. Reapplying a Volume cancels deletion once the node sees it.
-- A Backup or an Image of the volume is unencrypted. An encrypted volume has a fixed size.
-  It cannot be `shared`, have `replicas`, or be in `kith-system`.
+- An Image of the volume is unencrypted, and so is a Backup unless it says `encryptedWith`.
+- Raise `size` and the volume is that big once its node has restarted: it stays open while the node
+  runs, and grows when it is opened. Where the disk has no room for it, it opens as it was, and
+  the node's log says so. A smaller `size` changes nothing.
+- It cannot be `shared`, have `replicas`, or be in `kith-system`.
 - kith OS provides a seed file system. Without the seed, kithd looks for `mkfs.ext4` in
   absolute directories on its `PATH` and runs it with an empty environment. If `PATH` is
   unset, it searches `/usr/sbin:/sbin:/usr/bin:/bin`. An empty `PATH` disables the search.

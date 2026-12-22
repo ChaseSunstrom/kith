@@ -246,8 +246,13 @@ EOF
             hears 2 'kithd: made the encrypted volume default/vault'
             sealed seal
             until_job seal succeeded
+            # Its size is raised meanwhile: the file is made longer when the volume is next opened, and
+            # it is open only once its file system is that big too.
+            printf '[{"apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"vault"},"spec":{"node":"n2","path":"in","size":"24Mi","encrypted":true}}]' >"$work/apply.json"
+            any POST /v1/apply "$work/apply.json" >/dev/null || fail "the encrypted volume was not given another size"
             echo sendkey ctrl-alt-delete | socat - "unix-connect:$work/keys2" >/dev/null
             hears 2 'reboot: Restarting system'
+            hears 2 'kithd: encrypted volume default/vault: its file is 25165824 bytes now'
             hears 2 'kithd: opened the encrypted volume default/vault'
             said_in "$work/n1.log" 'kithd: handed n2 the key of its volume default/vault' || fail "the first node did not say it handed the volume's key over"
             sealed sealed-again
