@@ -66,6 +66,8 @@ struct Exec {
     size: Option<(u16, u16)>,
     /// The way to the running command, for the window.
     input: Option<mpsc::Sender<Input>>,
+    /// The order it was created in: the oldest that never started is the first to go.
+    made: u64,
 }
 
 /// The execs a front remembers at most (the ones that ended go first).
@@ -2136,6 +2138,63 @@ mod tests {
         let refused = refused.unwrap_err();
         assert_eq!(refused.status, 501);
         assert!(String::from_utf8_lossy(&refused.body).contains("docker exec -i"));
+    }
+
+    /// `docker start -a` on a stopped container attaches before it starts: the output of the run
+    /// that follows is what it shows, not the nothing an exited container has.
+    #[test]
+    fn attach_to_an_exited_container_sends_what_the_next_run_writes() {
+        let rig = live(None);
+        let create = r#"{"Image":"alpine","AttachStdout":true,"HostConfig":{"RestartPolicy":{"Name":"no"}}}"#;
+        assert_eq!(call(&rig.c, "POST", "/containers/create?name=once", create).0, 201);
+        assert_eq!(call(&rig.c, "POST", "/containers/once/start", "").0, 204);
+        rig.out.lock().unwrap()[0].extend(b"first\n");
+        let mut job = rig.mem.get("Job/docker/once").unwrap().unwrap();
+        job["status"] = json!({"state": "succeeded"});
+        rig.mem.apply(job).unwrap();
+        let (c, mem, out) = (&rig.c, rig.mem.clone(), rig.out.clone());
+        let (_, raw) = std::thread::scope(|scope| {
+            let starter = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
+                out.lock().unwrap()[0].extend(b"again\n");
+                std::thread::sleep(Duration::from_millis(400));
+                let mut job = mem.get("Job/docker/once").unwrap().unwrap();
+                job["status"] = json!({"state": "succeeded"});
+                mem.apply(job).unwrap();
+            });
+            let got = streamed(c, "POST", "/containers/once/attach?stream=1&stdout=1&stderr=1", "", b"");
+            starter.join().unwrap();
+            got
+        });
+        assert_eq!(unframe(after_head(&raw)), [(1, "again\n".to_string())]);
+    }
+
+    /// An exec that is created and never started does not refuse the next one for good: the
+    /// table makes room for it, as it does for one that ended.
+    #[test]
+    fn execs_that_never_started_do_not_refuse_the_next_exec_for_good() {
+        let rig = live(None);
+        running(&rig, "web", RUNNING);
+        for n in 0..1024 {
+            let (status, reply) = call(&rig.c, "POST", "/containers/web/exec", r#"{"Cmd":["ls"]}"#);
+            assert_eq!(status, 201, "exec {n}: {reply}");
+        }
+        let (status, reply) = call(&rig.c, "POST", "/containers/web/exec", r#"{"Cmd":["ls"]}"#);
+        assert_eq!(status, 201, "{reply}");
+        assert_eq!(rig.c.execs().len(), 1024);
+    }
+
+    /// A detached exec is refused at its start, and its entry is let go with the refusal.
+    #[test]
+    fn exec_detach_leaves_no_entry_behind() {
+        let rig = live(None);
+        running(&rig, "web", RUNNING);
+        let (_, reply) = call(&rig.c, "POST", "/containers/web/exec", r#"{"Cmd":["ls"]}"#);
+        let id = reply["Id"].as_str().unwrap().to_string();
+        let (result, _) = streamed(&rig.c, "POST", &format!("/exec/{id}/start"), r#"{"Detach":true}"#, b"");
+        assert_eq!(result.unwrap_err().status, 501);
+        assert!(!rig.c.execs().contains_key(&id));
     }
 
     #[test]

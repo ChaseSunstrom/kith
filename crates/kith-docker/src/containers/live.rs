@@ -191,7 +191,22 @@ impl Containers {
         let name = name_of(&doc).to_string();
         let st = state(&doc);
         let mut doc = doc;
-        let from = if st.status == "created" {
+        // Read from where the log stands now: an exited container's log holds the runs before this
+        // one, which are not sent again.
+        let logs = flag(query, "logs");
+        let created = st.status == "created";
+        // (An exited container's tap is made now, and read once before the start: Tail is worked out
+        // at the first read, which would come after the start. A created one's is made after it,
+        // as its key is the resource that runs then.)
+        let mut tap = (!created).then(|| {
+            let mut tap = self.tap(&doc, wants, if logs { LogFrom::Start } else { LogFrom::Tail(0) });
+            if !logs && !st.running {
+                let _ = tap.poll(&*self.store);
+            }
+            tap
+        });
+        if !st.running {
+            // `docker start -a` attaches before it starts, as a created container is attached to.
             let started = starts(&doc);
             // ponytail: a client that left while it waits shows only by this ceiling (nothing is
             // written to it); a probe frame would end it sooner.
@@ -213,20 +228,10 @@ impl Containers {
                     _ => std::thread::sleep(START_POLL),
                 }
             }
-            Some(LogFrom::Start)
-        } else if st.running {
-            Some(if flag(query, "logs") {
-                LogFrom::Start
-            } else {
-                LogFrom::Tail(0)
-            })
-        } else {
-            flag(query, "logs").then_some(LogFrom::Start)
-        };
-        if let Some(from) = from {
-            let mut tap = self.tap(&doc, wants, from);
-            self.follow(&name, &mut tap, true, &mut out, reader, true);
         }
+        // (A created container's log is new: all of it is this run's.)
+        let mut tap = tap.unwrap_or_else(|| self.tap(&doc, wants, LogFrom::Start));
+        self.follow(&name, &mut tap, true, &mut out, reader, true);
         let _ = stream.shutdown(Shutdown::Both);
         Ok(())
     }
@@ -286,10 +291,11 @@ impl Containers {
         } else {
             format!("{name}-0")
         };
+        let made = self.made.fetch_add(1, Ordering::SeqCst);
         let exec_id = sha256_hex(&[
             name.as_bytes(),
             b"\0exec\0",
-            &self.made.fetch_add(1, Ordering::SeqCst).to_be_bytes(),
+            &made.to_be_bytes(),
             &now_nanos().to_be_bytes(),
         ]);
         let exec = Exec {
@@ -302,14 +308,26 @@ impl Containers {
             exit: None,
             size: None,
             input: None,
+            made,
         };
         let mut execs = self.execs();
         if execs.len() >= MAX_EXECS {
-            // The ones that ended go first.
-            let done = execs.iter().find(|(_, e)| e.exit.is_some()).map(|(k, _)| k.clone());
-            match done {
-                Some(done) => {
-                    execs.remove(&done);
+            // The ones that ended go first, then the oldest that never started: a table full of
+            // those (a `docker exec -d` leaves one) must not refuse every exec after.
+            let victim = execs
+                .iter()
+                .find(|(_, e)| e.exit.is_some())
+                .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    execs
+                        .iter()
+                        .filter(|(_, e)| !e.started)
+                        .min_by_key(|(_, e)| e.made)
+                        .map(|(k, _)| k.clone())
+                });
+            match victim {
+                Some(victim) => {
+                    execs.remove(&victim);
                 }
                 None => return Err(message(503, "kith: too many execs are running")),
             }
@@ -379,6 +397,8 @@ impl Containers {
             serde_json::from_slice(body).map_err(|e| message(400, format!("kith: the exec body is not JSON: {e}")))?
         };
         if config["Detach"].as_bool() == Some(true) {
+            // (Refused, so the exec will never run: its entry goes with the refusal.)
+            self.execs().remove(id);
             return Err(message(
                 501,
                 "kith: docker exec -d is not supported: the command's output has nowhere to go",
