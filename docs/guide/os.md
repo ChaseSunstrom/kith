@@ -20,6 +20,12 @@ As process 1, kithd:
   default route, the name servers and the time servers it names are used only if no card that
   is there gave the node one (a card unplugged takes its part with it, so the same card
   plugged in again may give it anew), so a card put on another wire cannot take them over.
+  The default route has one owner: a gateway on `kith.ip` keeps it, else the first card of the
+  boot that leased a router does, and another card's lease sets its address but not that route
+  (its router is not used). The owner lets it go when it is unplugged, loses its cable for two
+  scans in a row, or its lease runs out unrenewed; then the others ask again at once. The card
+  that `kith.ip` gives its address keeps its gateway without a cable: it is not let go of it. A
+  card that came after the boot holds the way out only until a boot card leases a router.
   Its network must be one of a private block (10/8, 172.16/12, 192.168/16, 100.64/10,
   169.254/16) that overlaps no route the node has; a lease of another is refused and said so.
   The card that had `kith.ip`, plugged in again, gets that address, not a lease. A card that
@@ -651,11 +657,17 @@ The node's name (empty: one made from its network card's address)?
 Its address, as 10.0.0.5/24,10.0.0.1 (empty: ask the network)?
 Join a cluster? The address of one of its nodes, as 10.0.0.7:7443 (empty: start a new cluster)
 The join token (`kith node token` there)?
-Everything on nvme0n1 (256.1 GB, Samsung SSD 970, serial S4EWNX0R123456) will be erased. Type its name again to go on:
+Keep its state encrypted, the key held by its cluster (yes, or empty: no)?
+Everything on nvme0n1 (256.1 GB, Samsung SSD 970, serial S4EWNX0R123456) will be erased, its state NOT encrypted. Type its name again to go on:
 ```
 
+The encryption answer is `yes` or `y` (in any case) for yes, and empty, `no` or `n` for no; any
+other answer is asked again, never taken as no. The last question says whether the state is
+encrypted, so the answer is seen before the disk is written.
+
 The disk it was started from is never listed. A removable disk is installed on when named, but
-`only` never means one. The disk's size is read again just before it is written, and a disk of
+`only` never means one. A disk whose sectors are not 512 bytes (a 4Kn disk, say) is refused by
+name before anything on it is erased: kith OS does not start from one. The disk's size is read again just before it is written, and a disk of
 another size, or a disk named by serial that now gives another, writes nothing; nor does a
 name not typed twice the same. It then copies kith OS to
 the disk, reads it back to check, and powers off: take the stick out and start it.
@@ -664,14 +676,16 @@ On a screen with 32 bits a pixel (the console's framebuffer), the whole install 
 look of the [installer's page](../install.html), whatever the answers' source (typed, a file on the
 stick, a URL, or the network): each question, then the steps answered as stops on a rail, done one
 by one with what was answered at each (never the join token), the disk's write as a bar that moves
-with each percent (a sealed state's step after it), and an end screen that says the machine is
+with each percent (then, on a disk that held something past the image, "Clearing the disk past kith OS." as a bar of its own, to 100; a sealed state's step after that), and an end screen that says the machine is
 powering off (take the installer out, then start it from its disk), held a few seconds before it
 does. Paper, the site's colours and font, the stop being worked at in blue. The kernel's own
 messages are kept off the picture while it is drawn (the console's log level is turned down, and put
 back when the picture is handed back), and a failure is written as text where it can be read. With
 no such screen the install is text only, as before. The answers are still typed, one line each, as
 above, and the text stays on the serial line. An encrypted install's recovery key is shown on the screen too. When the
-answers were typed, that screen holds until a key is pressed, or for five minutes, then clears; an
+answers were typed, that screen holds until a key is pressed, or for five minutes, then clears; with no screen, the
+console says "Write this key down, then press Enter." and the install waits for that line the same
+way (five minutes at most) before it powers off; an
 install that was given its answers (from a file, a URL, or the network) does not stop for it. The
 picture is cleared from the text console when the installer hands the screen back. The key is
 written to the serial line as before, and to no log or kernel ring.
@@ -1010,8 +1024,10 @@ What is and is not protected:
   stolen machine that is not locked, started on the cluster's own network, is handed its key.
 - Until another node holds the key it stays on the node's disk: a cluster's first node is not
   protected until a second has joined.
-- Whoever may apply NodeKeys can lock and wipe, have a node make a new recovery key (and is
-  shown it), and make duress codes.
+- Whoever may apply NodeKeys (the Role that allows it) can lock and wipe, have a node make a new
+  recovery key (and is shown it), and make duress codes, through the `kith node` verbs. A NodeKey
+  applied by hand (`kith apply`) is refused for everyone, the admin included: the node writes its
+  own key, and only those verbs change the rest.
 - The config partition (name, address, the spent join token) and the system are not encrypted.
 
 Not yet: a passphrase and the TPM both asked for, the cluster's key and the TPM both asked for,

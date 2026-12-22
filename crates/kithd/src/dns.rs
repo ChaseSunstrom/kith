@@ -312,6 +312,15 @@ pub fn zones_of(store: &Store, mesh: Option<std::net::Ipv6Addr>) -> (Zones, BTre
     zones_serving(store, mesh, Some(crate::services::v4::default_range()))
 }
 
+/// The cluster's own zone that `name` is under, if it is one ([`kith_api::kinds::RESERVED_ZONES`]):
+/// no zone or record of anyone's may answer for a name in it (`cluster.local` among them).
+fn reserved_under(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    kith_api::kinds::RESERVED_ZONES
+        .into_iter()
+        .find(|zone| kith_api::kinds::under_zone(&name, zone))
+}
+
 /// [`zones_of`] for a node whose Services' IPv4 range is `v4` (none: it serves no Service IPv4
 /// address, so it answers no A for one: a client would be sent to an address this node does not hold).
 pub fn zones_serving(
@@ -428,16 +437,23 @@ pub fn zones_serving(
     let mut zones: BTreeMap<String, Zone> = BTreeMap::new();
     for resource in store.list(Some("DNSZone")) {
         let report = match spec::<DnsZoneSpec>(resource) {
-            Ok(zone) => {
-                let made = Zone {
-                    domain: zone.domain.to_ascii_lowercase(),
-                    clients: zone.clients,
-                    ttl: zone.ttl.unwrap_or(TTL),
-                    records: Vec::new(),
-                };
-                zones.insert(resource.metadata.name.clone(), made);
-                served()
-            }
+            // (A zone under the cluster's own, stored before `submitted` refused it, is not served.)
+            Ok(zone) => match reserved_under(&zone.domain.to_ascii_lowercase()) {
+                Some(own) => failed(format!(
+                    "`{}` is under `{own}`, a zone of the cluster's own: not served",
+                    zone.domain
+                )),
+                None => {
+                    let made = Zone {
+                        domain: zone.domain.to_ascii_lowercase(),
+                        clients: zone.clients,
+                        ttl: zone.ttl.unwrap_or(TTL),
+                        records: Vec::new(),
+                    };
+                    zones.insert(resource.metadata.name.clone(), made);
+                    served()
+                }
+            },
             Err(e) => failed(e),
         };
         status.insert(resource.key(), report);
@@ -451,6 +467,14 @@ pub fn zones_serving(
             let no_zone = || format!("there is no DNSZone named `{}`", record.zone);
             let zone = zones.get_mut(&record.zone).ok_or_else(no_zone)?;
             let records = records_of(&record, &zone.domain, zone.ttl)?;
+            // A record names a name the cluster's own zone answers for, in a zone of anyone's (say
+            // `cluster` in a zone of `local`): refused, whatever zone it is in.
+            if let Some((name, own)) = records
+                .iter()
+                .find_map(|r| reserved_under(&r.name).map(|own| (r.name.clone(), own)))
+            {
+                return Err(format!("`{name}` is under `{own}`, a zone of the cluster's own"));
+            }
             let (trial, aliases) = trial.entry((zone.domain.clone(), zone.clients.clone())).or_default();
             for record in &records {
                 let alias = matches!(record.data, Rdata::Cname(_));
@@ -2191,5 +2215,46 @@ spec: { selector: { app: other }, ports: [{ port: 80 }] }
             [ip("fd00:1::10")]
         );
         assert!(answers6(&zones, client, "db-0.db.prod.kith").is_empty());
+    }
+
+    /// A DNSZone for the cluster's own zone is not served, and a record whose name lands under one
+    /// is refused in its status, in whatever zone it is (`local` here, `cluster` in it): the
+    /// cluster's own names keep their answers (T-1050's audit).
+    #[test]
+    fn a_zone_or_record_under_the_clusters_own_zone_is_not_served() {
+        let store = store(
+            "apiVersion: kith.dev/v1
+kind: DNSZone
+metadata: { name: own }
+spec: { domain: cluster.local }
+---
+apiVersion: kith.dev/v1
+kind: DNSZone
+metadata: { name: lan }
+spec: { domain: local }
+---
+apiVersion: kith.dev/v1
+kind: DNSRecord
+metadata: { name: sneaky }
+spec: { zone: lan, name: cluster, type: A, values: [10.0.0.9] }
+",
+        );
+        let (zones, status) = zones_of(&store, None);
+        let state = |name: &str| {
+            status
+                .iter()
+                .find(|(key, _)| key.ends_with(name))
+                .map(|(_, s)| s.clone())
+        };
+        let own = state("/own").expect("the zone is reported");
+        assert_eq!(own["state"], "error", "{own}");
+        assert!(
+            own["message"].as_str().unwrap_or_default().contains("cluster.local"),
+            "{own}"
+        );
+        let sneaky = state("/sneaky").expect("the record is reported");
+        assert_eq!(sneaky["state"], "error", "{sneaky}");
+        assert_eq!(state("/lan").expect("the zone is reported")["state"], "served");
+        assert!(answers_of(&zones, "10.0.0.1", "cluster.local").is_empty());
     }
 }

@@ -398,6 +398,15 @@ fn desktop_packages_lint_and_render() {
         let template = &rendered.resources[1].spec["template"];
         assert_eq!(template["deviceClaims"][0], full.as_str());
         assert_eq!(template["containers"][0]["resources"]["memory"], "4Gi");
+        // The seat's reserve comes off its node already (the holder's guarantee). A container's
+        // cpu is a hard cpu.max, so the session is not given it: only its memory is rendered,
+        // with the default CPUs and with a values file that names some.
+        assert!(template["containers"][0]["resources"].get("cpu").is_none(), "{name}");
+        let named = package
+            .render(office, &[json!({ "seat": "s", "reserve": { "cpu": "4" } })])
+            .unwrap();
+        let resources = &named.resources[1].spec["template"]["containers"][0]["resources"];
+        assert_eq!(resources, &json!({ "memory": "4Gi" }), "{name}");
         // Its sockets go to the seat's directory, where the seat's apps find them.
         let env = template["containers"][0]["env"].as_array().unwrap();
         assert!(

@@ -20,7 +20,7 @@
 // other lost no byte, and was slower on small turns (kernel 6.18 passes each
 // redirected segment through a worker): 74k kept requests a second where this has 81k.
 
-mod connect;
+pub(crate) mod connect;
 // (A Service's IPv4 address: its allocation, its loopback address and what the DNS answers.)
 pub mod v4;
 // (One link to each node that takes them, opened by `Proxy::linked`; its receiving end is `receive`.)
@@ -49,7 +49,7 @@ use kith_api::store::Store;
 use kith_mesh::pod::{Egress, Range};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -241,6 +241,24 @@ fn open_keys(
     relay: Option<(IpAddr, u16)>,
 ) -> Vec<(IpAddr, u16)> {
     listening.keys().copied().filter(|key| Some(*key) != relay).collect()
+}
+
+/// The keys of `keys` on ports 80 and 443 that the ingress has while `elsewhere`: it binds them
+/// dual-stack, so a listener of kithd's on one of them, IPv4 included, would clash with it (T-1759).
+fn ingress_keys(keys: &BTreeSet<(IpAddr, u16)>, elsewhere: bool) -> BTreeSet<(IpAddr, u16)> {
+    keys.iter()
+        .copied()
+        .filter(|(_, port)| elsewhere && [443, 80].contains(port))
+        .collect()
+}
+
+/// The Service key a connection the ingress handed over is for: an IPv4 Service address arrives
+/// as an IPv4-mapped one, and is that key.
+fn stray_key(at: SocketAddrV6) -> (IpAddr, u16) {
+    match at.ip().to_ipv4_mapped() {
+        Some(v4) => (IpAddr::V4(v4), at.port()),
+        None => (IpAddr::V6(*at.ip()), at.port()),
+    }
 }
 
 /// The port of `workload` a connection to the Service port `port` goes to.
@@ -853,6 +871,23 @@ impl Proxy {
                 (IpAddr::V4(_), _) => None,
             },
             _ => self.serving.take(from),
+        }
+    }
+
+    /// Whether a connection the ingress handed over from `from` (an IPv4-mapped one, for a host's
+    /// or a pod's IPv4 client) is served: a source `is_ours` takes, as the listeners' own check does.
+    fn stray_source_ours(&self, from: Ipv6Addr) -> bool {
+        self.is_ours(IpAddr::V6(from).to_canonical())
+    }
+
+    /// A connection the ingress handed over for a Service address on this node: served for the
+    /// Service it is to, when its source is ours (`stray_source_ours`), and closed otherwise.
+    async fn stray(&self, stream: TcpStream) {
+        let (Ok(SocketAddr::V6(at)), Ok(SocketAddr::V6(from))) = (stream.local_addr(), stream.peer_addr()) else {
+            return;
+        };
+        if self.stray_source_ours(*from.ip()) {
+            self.serve(stray_key(at), stream).await;
         }
     }
 
@@ -1576,14 +1611,8 @@ pub async fn run(
         let (proxy, elsewhere) = (proxy.clone(), elsewhere.clone());
         tokio::spawn(async move {
             while let Some(stream) = strays.recv().await {
-                let (Ok(SocketAddr::V6(at)), Ok(SocketAddr::V6(from))) = (stream.local_addr(), stream.peer_addr())
-                else {
-                    continue;
-                };
-                if kith_mesh::in_mesh(prefix, *from.ip()) {
-                    let proxy = proxy.clone();
-                    tokio::spawn(async move { proxy.serve((IpAddr::V6(*at.ip()), at.port()), stream).await });
-                }
+                let proxy = proxy.clone();
+                tokio::spawn(async move { proxy.stray(stream).await });
             }
             elsewhere.store(false, Ordering::Relaxed);
         })
@@ -1594,12 +1623,15 @@ pub async fn run(
     let mut generation = shared.generation.subscribe();
     // (A cgroup that was not there has no program an earlier kithd left.)
     let left = std::path::Path::new(connect::CGROUP).exists();
-    let attached = kith_dm_sys::netns_cookie().map(|netns| {
-        let attached = connect::attach(&[], netns);
-        (netns, attached.v6.and(Ok(attached.v4)))
-    });
-    let mut kernel = match attached {
-        Ok((netns, Ok(four))) => {
+    // (The root part makes the programs, and holds the node's network namespace: what it is told of
+    // the Services is what it checks the table against, so it is told first, T-1089.)
+    let services = crate::pods::service_range();
+    if let Err(e) = crate::root_part::set_services(prefix, services) {
+        eprintln!("kithd: services: {e}");
+    }
+    let attached = connect::attach_with(&[], crate::root_part::service_table);
+    let mut kernel = match (attached.v6, attached.v4) {
+        (Ok(()), four) => {
             eprintln!("kithd: services: the kernel passes connections to a replica here");
             // (Its IPv4 hook refused: the IPv6 one works, and the Services' IPv4 addresses are kithd's.)
             // (With a program an earlier kithd left, if there is one, it may still pass: tried to empty each round.)
@@ -1613,16 +1645,16 @@ pub async fn run(
                     "kithd: services: the kernel's IPv4 program: {e}: kithd passes the connections to a Service's IPv4 address itself"
                 );
             }
-            Kernel::Has(netns, Vec::new(), no4)
+            Kernel::Has(Vec::new(), no4)
         }
-        Ok((netns, Err(e))) if left => {
+        (Err(e), _) if left => {
             eprintln!(
                 "kithd: services: kithd passes every connection itself: {e}; the kernel's program an earlier \
                  kithd left may still pass connections to a replica here, until it is emptied (tried again each round)"
             );
-            Kernel::Stuck(netns)
+            Kernel::Stuck
         }
-        Ok((_, Err(e))) | Err(e) => {
+        (Err(e), _) => {
             eprintln!("kithd: services: kithd passes every connection itself: {e}");
             Kernel::Off
         }
@@ -1637,10 +1669,8 @@ pub async fn run(
         .clone();
     let mut probed = BTreeMap::new();
     // (With no mesh: the Services' addresses on the loopback; and the listeners that could not bind, said once.)
-    let mut on_loopback = Loopback::new(prefix);
     // (The Services' IPv4 addresses are on the loopback with a mesh too: the mesh holds none.)
-    let services = crate::pods::service_range();
-    let mut on_loopback4 = services.map(v4::Loopback::new);
+    let mut on_loopback = Loopback::default();
     let mut unbound = BTreeSet::new();
     let mut mesh_port = shared.mesh_port.subscribe();
     let mut port = *mesh_port.borrow_and_update();
@@ -1654,7 +1684,7 @@ pub async fn run(
             listening.clear();
             unbound.clear();
             if port.is_some() {
-                on_loopback.hold(&BTreeSet::new());
+                on_loopback.hold(BTreeSet::new(), on_loopback.v4.clone());
             }
         }
         let relay = port.map(|port| (IpAddr::V6(me), port));
@@ -1716,7 +1746,7 @@ pub async fn run(
             proxy.naps.set(ports);
             let mut plans = match kernel {
                 Kernel::Has(..) => kernel_plan(&state.store, &table, proxy.me()),
-                Kernel::Off | Kernel::Stuck(_) => Vec::new(),
+                Kernel::Off | Kernel::Stuck => Vec::new(),
             };
             // (The kernel passes a connection past kithd, which would not meet it: a Service
             // that may sleep is kithd's.)
@@ -1729,7 +1759,7 @@ pub async fn run(
         // what is added waits for this round's table, with the ports to kithd in it.)
         let asked = where_asked(&shared, &plans);
         let mut kept = kernel_entries(&plans, &mut probed, &asked, &mut Table::new());
-        kept.retain(|entry| matches!(&kernel, Kernel::Has(_, last, _) if last.contains(entry)));
+        kept.retain(|entry| matches!(&kernel, Kernel::Has(last, _) if last.contains(entry)));
         install(&mut kernel, kept, &listening);
         let metrics = shared.raft.metrics().borrow().clone();
         if metrics.current_leader == Some(metrics.id) && !reports.is_empty() {
@@ -1758,8 +1788,9 @@ pub async fn run(
             })
             .collect();
         let elsewhere = elsewhere.load(Ordering::Relaxed);
-        // (The ingress has these ports of the IPv6 addresses only.)
-        keys.retain(|(at, port)| !(elsewhere && at.is_ipv6() && [443, 80].contains(port)));
+        // (The ingress has these ports, of the IPv4 and the IPv6 addresses alike: they are not listened on here.)
+        let held_by_ingress = ingress_keys(&keys, elsewhere);
+        keys.retain(|key| !held_by_ingress.contains(key));
         // (No thread, and no listener, before there is a Service: a node that has none
         // has nothing to pass on, and nothing on it waits.)
         if threads.is_empty() && !wanted.is_empty() {
@@ -1770,12 +1801,15 @@ pub async fn run(
         }
         // With no mesh to carry them, the Services' addresses are on the loopback: a pod's
         // connection to one arrives there, and kithd listens on it (T-0723).
-        if port.is_none() {
-            on_loopback.hold(&wanted_at);
-        }
-        if let Some(on_loopback4) = &mut on_loopback4 {
-            on_loopback4.hold(&v4::wanted(&wanted));
-        }
+        let six = match port {
+            None => wanted_at,
+            Some(_) => BTreeSet::new(),
+        };
+        let four = match services {
+            Some(_) => v4::wanted(&wanted),
+            None => BTreeSet::new(),
+        };
+        on_loopback.hold(six, four);
         proxy.turns.keep(&wanted);
         proxy.forget();
         *proxy.table.lock().expect("nothing panics holding the table") = wanted;
@@ -1829,7 +1863,10 @@ pub async fn run(
             listening.insert(key, tasks.collect());
         }
         // (Only what is listened on is open to the pods, the tables made again when that changes.)
-        crate::pods::open_to(&shared, open_keys(&listening, relay));
+        // (The ingress's IPv4 ones are open to the pods as well: it hands them on to the Services.)
+        let mut open = open_keys(&listening, relay);
+        open.extend(held_by_ingress.iter().filter(|(at, _)| at.is_ipv4()).copied());
+        crate::pods::open_to(&shared, open);
         install(&mut kernel, entries, &listening);
         let again = Duration::from_millis(if waiting { 500 } else { 5000 });
         tokio::select! {
@@ -1841,15 +1878,10 @@ pub async fn run(
         }
     }
     // (A kithd that is gone sends nothing the kernel's way: started again, it begins empty.)
-    if let Kernel::Has(netns, ..) | Kernel::Stuck(netns) = kernel {
-        let _ = connect::attach(&[], netns);
+    if let Kernel::Has(..) | Kernel::Stuck = kernel {
+        let _ = connect::attach_with(&[], crate::root_part::service_table);
     }
-    if port.is_none() {
-        on_loopback.hold(&BTreeSet::new());
-    }
-    if let Some(on_loopback4) = &mut on_loopback4 {
-        on_loopback4.hold(&BTreeSet::new());
-    }
+    on_loopback.hold(BTreeSet::new(), BTreeSet::new());
     listening
         .values()
         .flatten()
@@ -1857,49 +1889,31 @@ pub async fn run(
         .for_each(tokio::task::JoinHandle::abort);
 }
 
-/// With no mesh, the Services' addresses on the loopback (what the mesh's interface holds
-/// where there is one): the node's own, as a pod's connection to one is sent here, and kithd
-/// listens on it.
+/// The Services' addresses on this node's loopback, with no mesh to carry them (and the IPv4 ones
+/// always): the root part is asked to hold what is wanted, again only when what is wanted changes,
+/// and it is said once when that fails. The root part keeps what it holds, and takes off an earlier
+/// kithd's (T-1470).
+#[derive(Default)]
 struct Loopback {
-    prefix: Ipv6Addr,
-    /// The loopback's index, asked for once.
-    index: Option<u32>,
-    /// What this kithd put there.
-    held: BTreeSet<Ipv6Addr>,
-    /// Whether the Services' addresses an earlier kithd left (one killed) are taken off.
-    cleaned: bool,
+    /// What the root part was last asked to hold, and whether it held it.
+    v6: BTreeSet<Ipv6Addr>,
+    v4: BTreeSet<Ipv4Addr>,
+    held: bool,
     /// What was last said of a failure, said again only when it changes.
     told: Option<String>,
 }
 
-/// The Services' addresses of `prefix` among `present` that are not `wanted`: what a kithd
-/// that was killed left on the loopback.
-fn stale(prefix: Ipv6Addr, present: Vec<Ipv6Addr>, wanted: &BTreeSet<Ipv6Addr>) -> impl Iterator<Item = Ipv6Addr> {
-    let wanted = wanted.clone();
-    present
-        .into_iter()
-        .filter(move |at| kith_mesh::is_service_address(prefix, *at) && !wanted.contains(at))
-}
-
 impl Loopback {
-    fn new(prefix: Ipv6Addr) -> Self {
-        Loopback {
-            prefix,
-            index: None,
-            held: BTreeSet::new(),
-            cleaned: false,
-            told: None,
-        }
-    }
-
-    /// Make the Services' addresses on the loopback `wanted`, saying once what stops it.
-    /// With none wanted and none held (and the stale ones gone) it asks the kernel nothing.
-    fn hold(&mut self, wanted: &BTreeSet<Ipv6Addr>) {
-        if self.cleaned && self.held.is_empty() && wanted.is_empty() {
+    /// Make the Services' addresses `v6` and `v4` held on the loopback. The root part is not asked
+    /// when they are what it already holds.
+    fn hold(&mut self, v6: BTreeSet<Ipv6Addr>, v4: BTreeSet<Ipv4Addr>) {
+        if self.held && self.v6 == v6 && self.v4 == v4 {
             return;
         }
-        let held = self.try_hold(wanted).map_err(|e| e.to_string());
-        match held {
+        let asked = crate::root_part::service_addresses(&v6, &v4);
+        (self.v6, self.v4) = (v6, v4);
+        self.held = asked.is_ok();
+        match asked {
             Ok(()) => self.told = None,
             Err(e) if self.told.as_ref() != Some(&e) => {
                 eprintln!("kithd: services: their addresses on the loopback: {e}");
@@ -1908,25 +1922,19 @@ impl Loopback {
             Err(_) => {}
         }
     }
+}
 
-    fn try_hold(&mut self, wanted: &BTreeSet<Ipv6Addr>) -> std::io::Result<()> {
-        let index = match self.index {
-            Some(index) => index,
-            None => {
-                let index = kith_mesh::cards()?
-                    .1
-                    .ok_or_else(|| std::io::Error::other("no loopback"))?;
-                *self.index.insert(index)
-            }
-        };
-        if !self.cleaned {
-            // (Held, they are taken off below, with whatever else is not wanted.)
-            let present = kith_mesh::addresses6(index)?;
-            self.held.extend(stale(self.prefix, present, wanted));
-            self.cleaned = true;
-        }
-        kith_mesh::hold(index, &mut self.held, wanted)
-    }
+/// The Services' addresses of `prefix` among `present` that are not `wanted`: what a kithd
+/// that was killed left on the loopback.
+pub(crate) fn stale(
+    prefix: Ipv6Addr,
+    present: Vec<Ipv6Addr>,
+    wanted: &BTreeSet<Ipv6Addr>,
+) -> impl Iterator<Item = Ipv6Addr> {
+    let wanted = wanted.clone();
+    present
+        .into_iter()
+        .filter(move |at| kith_mesh::is_service_address(prefix, *at) && !wanted.contains(at))
 }
 
 /// The kernel's IPv4 program, apart from the IPv6 one.
@@ -1947,9 +1955,9 @@ enum Kernel {
     /// None: kithd passes every connection itself.
     Off,
     /// What it has, and what of its IPv4 program ([`V4`]).
-    Has(u64, Vec<connect::Entry>, V4),
+    Has(Vec<connect::Entry>, V4),
     /// One kithd could not empty: it may pass what kithd no longer knows of.
-    Stuck(u64),
+    Stuck,
 }
 
 /// The kernel's program, made again when what it passes changes: never sending a share to
@@ -1973,9 +1981,13 @@ fn install(
     entries: Vec<connect::Entry>,
     listening: &BTreeMap<(IpAddr, u16), Vec<tokio::task::JoinHandle<()>>>,
 ) {
-    install_with(kernel, entries, listening, &connect::put, &mut |text| {
-        eprintln!("{text}")
-    });
+    install_with(
+        kernel,
+        entries,
+        listening,
+        &crate::root_part::service_table,
+        &mut |text| eprintln!("{text}"),
+    );
 }
 
 /// [`install`] with `put` to put each program (`true` for the IPv4 one) and `say` to say what it
@@ -1984,13 +1996,13 @@ fn install_with(
     kernel: &mut Kernel,
     mut entries: Vec<connect::Entry>,
     listening: &BTreeMap<(IpAddr, u16), Vec<tokio::task::JoinHandle<()>>>,
-    put: &impl Fn(bool, &[u8]) -> std::io::Result<()>,
+    put: &impl Fn(bool, &[connect::Entry]) -> std::io::Result<()>,
     say: &mut impl FnMut(String),
 ) {
-    let (netns, last, v4) = match kernel {
+    let (last, v4) = match kernel {
         Kernel::Off => return,
-        Kernel::Stuck(netns) => {
-            if connect::attach_with(&[], *netns, put).all().is_ok() {
+        Kernel::Stuck => {
+            if connect::attach_with(&[], put).all().is_ok() {
                 say(
                     "kithd: services: the kernel's program is emptied at last: kithd passes every connection itself"
                         .into(),
@@ -1999,9 +2011,9 @@ fn install_with(
             }
             return;
         }
-        Kernel::Has(netns, last, v4) => (netns, last, v4),
+        Kernel::Has(last, v4) => (last, v4),
     };
-    if *v4 == V4::Stale && put(true, &connect::program4(&[], *netns)).is_ok() {
+    if *v4 == V4::Stale && put(true, &[]).is_ok() {
         say("kithd: services: the kernel's IPv4 program is emptied at last".into());
         *v4 = V4::Refused;
     }
@@ -2014,9 +2026,9 @@ fn install_with(
         return;
     }
     let said_v4 = *v4 != V4::Works;
-    let attached = connect::attach_with(&entries, *netns, put);
+    let attached = connect::attach_with(&entries, put);
     if let Err(e) = attached.v6 {
-        *kernel = match connect::attach_with(&[], *netns, put).all() {
+        *kernel = match connect::attach_with(&[], put).all() {
             Ok(()) => {
                 say(format!(
                     "kithd: services: kithd passes every connection itself: the kernel's program: {e}"
@@ -2028,7 +2040,7 @@ fn install_with(
                     "kithd: services: the kernel's program: {e}; nor could it be emptied ({left}): \
                      the one before may still pass connections to a replica here, until it is (tried again each round)"
                 ));
-                Kernel::Stuck(*netns)
+                Kernel::Stuck
             }
         };
         return;
@@ -2041,7 +2053,7 @@ fn install_with(
     if let Err(e) = attached.v4 {
         if !said_v4 {
             // (Emptied if it can be: the one before may still pass to a replica that is gone.)
-            let emptied = put(true, &connect::program4(&[], *netns));
+            let emptied = put(true, &[]);
             *v4 = if emptied.is_ok() { V4::Refused } else { V4::Stale };
             let then = match emptied {
                 Ok(()) => String::new(),
@@ -2278,6 +2290,120 @@ fn thread_by(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While the ingress has ports 80 and 443, kithd's listeners leave them to it on both families:
+    /// an IPv4 Service address's listener would clash with the ingress's dual-stack one (T-1759).
+    #[test]
+    fn a_service_address_on_80_or_443_is_the_ingress_s_while_it_is_elsewhere() {
+        let at = |text: &str| text.parse::<IpAddr>().unwrap();
+        let keys: BTreeSet<(IpAddr, u16)> = [
+            (at("100.87.0.5"), 443),
+            (at("100.87.0.5"), 80),
+            (at("100.87.0.5"), 8080),
+            (at("fd00::5"), 443),
+            (at("fd00::5"), 8080),
+        ]
+        .into_iter()
+        .collect();
+        let held = ingress_keys(&keys, true);
+        assert!(
+            held.contains(&(at("100.87.0.5"), 443)),
+            "the IPv4 443 is the ingress's: {held:?}"
+        );
+        assert!(
+            held.contains(&(at("100.87.0.5"), 80)),
+            "the IPv4 80 is the ingress's: {held:?}"
+        );
+        assert!(held.contains(&(at("fd00::5"), 443)));
+        assert_eq!(held.len(), 3, "only ports 80 and 443 are the ingress's: {held:?}");
+        assert!(
+            ingress_keys(&keys, false).is_empty(),
+            "nothing is the ingress's without it"
+        );
+    }
+
+    /// A connection the ingress hands over for an IPv4 Service address comes under its IPv4 key, and
+    /// is served from a source this node takes (`is_ours`): a mesh peer, a Service address held here,
+    /// the loopback. Never from an outside address (T-1759).
+    #[tokio::test]
+    async fn a_handed_over_connection_is_for_the_v4_key_and_served_from_our_sources_only() {
+        let proxy = proxy_of(
+            state_with_web("handed-over-v4").await,
+            8080,
+            "Workload/default/web",
+            None,
+        );
+        let mapped = |text: &str| SocketAddrV6::new(text.parse::<Ipv4Addr>().unwrap().to_ipv6_mapped(), 443, 0, 0);
+        assert_eq!(
+            stray_key(mapped("100.87.0.5")),
+            (IpAddr::V4("100.87.0.5".parse().unwrap()), 443)
+        );
+        let mesh = kith_mesh::node_address(proxy.prefix, "node-a");
+        assert_eq!(stray_key(SocketAddrV6::new(mesh, 443, 0, 0)), (IpAddr::V6(mesh), 443));
+
+        let held: Ipv4Addr = "100.87.0.5".parse().unwrap();
+        let backend = proxy.table.lock().unwrap().values().next().unwrap().clone();
+        proxy.table.lock().unwrap().insert((IpAddr::V4(held), 443), backend);
+        assert!(
+            proxy.stray_source_ours(held.to_ipv6_mapped()),
+            "a Service address held here is a source"
+        );
+        let peer = kith_mesh::node_address(proxy.prefix, "node-b");
+        assert!(proxy.stray_source_ours(peer), "a mesh peer is");
+        let loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        assert!(proxy.stray_source_ours(loopback), "this node's own IPv4 client is");
+        let outside = "203.0.113.7".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped();
+        assert!(!proxy.stray_source_ours(outside), "an outside IPv4 client is not");
+        assert!(
+            !proxy.stray_source_ours("2001:db8::7".parse().unwrap()),
+            "an outside IPv6 client is not"
+        );
+    }
+
+    /// A real IPv4 connection to a Service on port P, through the listener that takes both families
+    /// (the ingress's `[::]`), reaches its replica: what `stray` makes of the connection the ingress
+    /// hands over. Node b is an old one, which takes the line, says a byte and then answers (T-1759).
+    #[tokio::test]
+    async fn a_real_ipv4_connection_to_a_service_is_served_through_the_dual_stack_listener() {
+        let replica = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = replica.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut relay, _) = replica.accept().await.unwrap();
+            while relay.read_u8().await.unwrap() != b'\n' {}
+            relay.write_all(b"k").await.unwrap();
+            // (Answers once the client has said all, as a replica does.)
+            let mut said = Vec::new();
+            relay.read_to_end(&mut said).await.unwrap();
+            relay.write_all(b"answer").await.unwrap();
+            relay.shutdown().await.unwrap();
+        });
+        let proxy = proxy_to_b("dual-stack-v4", json!({ "port": 1 }), at).await;
+        let listener = TcpListener::bind("[::]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // (Node b's replica, the one the fake relay answers for: not this node's own 8080.)
+        proxy
+            .table
+            .lock()
+            .unwrap()
+            .insert((IpAddr::V4(Ipv4Addr::LOCALHOST), port), vec![on_b(AT_B)]);
+        let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let asking = async {
+            client.write_all(b"ping").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut heard = String::new();
+            client.read_to_string(&mut heard).await.unwrap();
+            heard
+        };
+        let (_, heard) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(proxy.stray(stream), asking)
+        })
+        .await
+        .expect("the connection ends");
+        assert_eq!(heard, "answer");
+    }
 
     /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
     /// runtime to drop there (tokio panics on that).
@@ -4805,7 +4931,7 @@ fn a_refused_ipv4_program_is_put_again_and_said_once() {
     let entries = vec![entry("100.87.0.1".parse().unwrap()), entry("fd00::1".parse().unwrap())];
     let no_listeners = BTreeMap::new();
     let refuse4 = AtomicBool::new(true);
-    let put = |v4: bool, _: &[u8]| -> std::io::Result<()> {
+    let put = |v4: bool, _: &[connect::Entry]| -> std::io::Result<()> {
         if v4 && refuse4.load(Relaxed) {
             Err(std::io::Error::other("no hook"))
         } else {
@@ -4813,11 +4939,11 @@ fn a_refused_ipv4_program_is_put_again_and_said_once() {
         }
     };
     let mut said = Vec::new();
-    let mut kernel = Kernel::Has(1, Vec::new(), V4::Works);
+    let mut kernel = Kernel::Has(Vec::new(), V4::Works);
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
     assert_eq!(said.len(), 1, "said once: {said:?}");
-    let Kernel::Has(_, last, no4) = &kernel else {
+    let Kernel::Has(last, no4) = &kernel else {
         panic!("kernel gone")
     };
     assert!(
@@ -4827,7 +4953,7 @@ fn a_refused_ipv4_program_is_put_again_and_said_once() {
     // The hook takes it at a later round: both are passed, and a refusal after is said again.
     refuse4.store(false, Relaxed);
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
-    let Kernel::Has(_, last, no4) = &kernel else {
+    let Kernel::Has(last, no4) = &kernel else {
         panic!("kernel gone")
     };
     assert!(*no4 == V4::Works && *last == entries, "IPv4 passed again");
@@ -4852,7 +4978,7 @@ fn an_ipv4_program_that_could_not_be_emptied_is_emptied_again() {
         elsewhere: None,
     }];
     let refuse4 = AtomicBool::new(true);
-    let put = |v4: bool, _: &[u8]| -> std::io::Result<()> {
+    let put = |v4: bool, _: &[connect::Entry]| -> std::io::Result<()> {
         if v4 && refuse4.load(Relaxed) {
             Err(std::io::Error::other("no hook"))
         } else {
@@ -4861,16 +4987,16 @@ fn an_ipv4_program_that_could_not_be_emptied_is_emptied_again() {
     };
     let no_listeners = BTreeMap::new();
     let mut said = Vec::new();
-    let mut kernel = Kernel::Has(1, Vec::new(), V4::Works);
+    let mut kernel = Kernel::Has(Vec::new(), V4::Works);
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
-    assert!(matches!(kernel, Kernel::Has(_, _, V4::Stale)), "not emptied: stale");
+    assert!(matches!(kernel, Kernel::Has(_, V4::Stale)), "not emptied: stale");
     // Nothing changed, and the put still fails: still stale, nothing said again.
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
-    assert!(matches!(kernel, Kernel::Has(_, _, V4::Stale)));
+    assert!(matches!(kernel, Kernel::Has(_, V4::Stale)));
     assert_eq!(said.len(), 1, "{said:?}");
     refuse4.store(false, Relaxed);
     install_with(&mut kernel, entries, &no_listeners, &put, &mut |t| said.push(t));
-    assert!(matches!(kernel, Kernel::Has(_, _, V4::Refused)), "emptied at last");
+    assert!(matches!(kernel, Kernel::Has(_, V4::Refused)), "emptied at last");
     assert_eq!(said.len(), 2, "said: {said:?}");
 }
 

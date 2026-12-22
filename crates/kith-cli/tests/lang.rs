@@ -2,9 +2,12 @@
 //! same resources, and `kith apply`, `lint`, `diff` and `eval` take a `.kith` file.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use kith_api::Resource;
+
+#[allow(dead_code)]
+mod common;
+use common::kith_command;
 
 fn sandbox(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -15,9 +18,8 @@ fn sandbox(name: &str) -> PathBuf {
 
 /// Run `kith` in `dir`; returns (exit code, stdout, stderr).
 fn kith(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+    let out = kith_command(dir)
         .args(args)
-        .current_dir(dir)
         .env("KITH_STORE", dir.join("store/store.json"))
         .env_remove("KITH_SOCKET")
         .output()

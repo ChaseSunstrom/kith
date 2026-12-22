@@ -152,10 +152,16 @@ pub fn socket(card: &str, port: u16) -> Result<UdpSocket> {
 /// How many DISCOVERs [`ask`] sends, a second apart, before it gives up on an OFFER.
 const DISCOVERS: u32 = 4;
 
-/// Whether `got` is told of a lease the card has: it is new, or its router became the node's
-/// way out (`now`) when it was not (`routed`) at the last one.
-fn tell(changed: bool, now: bool, routed: bool) -> bool {
-    changed || (now && !routed)
+/// Whether `got` is told of a lease the card has: it is new, or its router is the node's way out
+/// (`now`) and the card is not recorded as holding it (`holds`).
+fn tell(changed: bool, now: bool, holds: bool) -> bool {
+    changed || (now && !holds)
+}
+
+/// The decision for one answer of the server: `had` is the lease the card had last, `way` whether
+/// the card may set the way out now, and `holds` whether the held table records it as the holder.
+pub(crate) fn answer_tells(had: Option<&Lease>, lease: &Lease, way: bool, holds: bool) -> bool {
+    tell(had != Some(lease), lease.router.is_some() && way, holds)
 }
 
 /// Whether to send the DISCOVER again: nothing was heard (the wait ran out) and fewer than
@@ -255,15 +261,20 @@ fn frame(mac: [u8; 6], message: &[u8]) -> Vec<u8> {
 /// every few seconds, then every minute. (A task of kithd's one thread, not a thread of
 /// its own: kithd forks containers.) The lease's router becomes the default route only
 /// where `way` says so (a card that came after boot may not replace the node's: init.rs),
-/// and a lease `admit` refuses (its error says why) is not taken.
+/// and a lease `admit` refuses (its error says why) is not taken. When a lease runs out with no
+/// server to renew it, `lost` is told once (the card gives up the way out it held).
 pub async fn keep(
     card: Card,
     hostname: String,
     got: impl Fn(&Lease),
     way: impl Fn() -> bool,
+    holds: impl Fn() -> bool,
     admit: impl Fn(&Lease) -> Result<()>,
+    lost: impl Fn(),
 ) {
-    let (mut wait, mut had, mut routed) = (1, None, false);
+    let (mut wait, mut had) = (1, None);
+    // (When the last lease runs out, unless a server renews it: then `lost` is told once.)
+    let mut until: Option<std::time::Instant> = None;
     loop {
         let lease = ask(&card, &hostname).await.and_then(|lease| {
             admit(&lease)?;
@@ -279,19 +290,22 @@ pub async fn keep(
                         card.name, lease.address, lease.bits
                     );
                 }
-                // (The same lease is told again when its router is the node's way out now:
-                // the card that was is gone, and what this one gave was not taken.)
-                let now = lease.router.is_some() && way();
-                if tell(changed, now, routed) {
+                // (The same lease is told again when its router may be the node's way out and the
+                // held table does not record this card as holding it: the card that held it let go.)
+                if answer_tells(had.as_ref(), &lease, way(), holds()) {
                     got(&lease);
                 }
-                routed = now;
                 wait = 1;
                 let pause = (lease.secs / 2).clamp(30, 86_400);
+                until = Some(std::time::Instant::now() + Duration::from_secs(u64::from(lease.secs)));
                 had = Some(lease);
                 pause
             }
             Err(e) => {
+                if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                    until = None;
+                    lost();
+                }
                 // (Said once per silence: a card with no cable asks for ever.)
                 if wait == 1 && had.is_none() {
                     eprintln!("kithd: init: {}: no address by DHCP yet: {e}", card.name);
@@ -300,9 +314,17 @@ pub async fn keep(
                 wait
             }
         };
-        tokio::time::sleep(Duration::from_secs(u64::from(pause))).await;
+        // (Woken when the card that held the way out is gone: a card that was not let have it asks
+        // again then, not at its renewal.)
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(u64::from(pause))) => {}
+            () = WAY_FREED.notified() => {}
+        }
     }
 }
+
+/// Told when the card that held the node's way out is gone (init.rs): every [`keep`] asks again.
+pub static WAY_FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[cfg(test)]
 mod tests {
@@ -312,11 +334,33 @@ mod tests {
     fn init_dhcp_an_unchanged_lease_is_told_again_when_its_router_becomes_the_way_out() {
         assert!(tell(true, false, false));
         assert!(!tell(false, false, false));
-        // The card that was the way out went: this one's router may be it now.
+        // The card that was the way out went: this one's router may be it now, and it is not
+        // recorded as the holder (the table decides, whatever this card was told last time).
         assert!(tell(false, true, false));
+        // Recorded as the holder already: not told again.
         assert!(!tell(false, true, true));
-        // Not again when it was the way out and is no longer only because it took it itself.
         assert!(!tell(false, false, true));
+    }
+
+    #[test]
+    fn init_dhcp_the_answer_is_told_by_the_held_table_not_by_the_last_answer() {
+        let lease = |router: Option<Ipv4Addr>| Lease {
+            address: Ipv4Addr::new(10, 0, 0, 7),
+            bits: 24,
+            router,
+            dns: Vec::new(),
+            ntp: Vec::new(),
+            server: Ipv4Addr::new(10, 0, 0, 1),
+            secs: 3600,
+        };
+        let router = Some(Ipv4Addr::new(10, 0, 0, 1));
+        // A new lease is told; the same one is not, unless its router may be the way out and the
+        // card is not recorded as holding it, as after a release that left it unrecorded.
+        assert!(answer_tells(None, &lease(router), true, false));
+        assert!(!answer_tells(Some(&lease(router)), &lease(router), true, true));
+        assert!(answer_tells(Some(&lease(router)), &lease(router), true, false));
+        assert!(!answer_tells(Some(&lease(router)), &lease(router), false, false));
+        assert!(!answer_tells(Some(&lease(None)), &lease(None), true, false));
     }
 
     #[test]

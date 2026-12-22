@@ -7,14 +7,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::Sandbox;
+use common::{Sandbox, kith_command};
 
 impl Sandbox {
     /// `kith ARGS` with HOME as given [default: the sandbox, which the caller owns].
     fn kith_at(&self, home: &Path, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+        let out = kith_command(self.path())
             .args(args)
-            .current_dir(self.path())
             .env("KITH_STORE", self.path().join("store.json"))
             .env("HOME", home)
             .env("USER", "ada")
@@ -221,6 +220,94 @@ fn machine_lifecycle_lists_runs_and_removes() {
     assert_ne!(sb.kith(&["get", "volume/dev-home"]).0, 0);
     assert_eq!(sb.kith(&["machine", "rm", "dev"]).0, 2);
     assert_eq!(sb.kith(&["get", "workload/web"]).0, 0);
+}
+
+/// `machine create --sudo` gives the machine's container a user namespace of its own, and only then:
+/// a machine made without it has no `userNamespaces` in its spec (so one made before this flag still
+/// matches what `create` makes), and a `--sudo` machine that exists without it is not changed.
+#[test]
+fn machine_create_sudo_says_a_user_namespace_and_only_then() {
+    if caller() == 0 {
+        return;
+    }
+    let sb = Sandbox::new("machine_sudo");
+    let container = |name: &str| sb.json(&format!("workload/{name}"))["spec"]["template"]["containers"][0].clone();
+    let (code, _, err) = sb.kith(&["machine", "create", "plain", "--distro", "debian", "--node", "alpha"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        container("plain").get("userNamespaces").is_none(),
+        "{}",
+        container("plain")
+    );
+    let (code, _, err) = sb.kith(&[
+        "machine", "create", "root", "--distro", "debian", "--node", "alpha", "--sudo",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(container("root")["userNamespaces"], true);
+    // The same machine without the flag is another spec: it is not quietly changed.
+    let (code, _, err) = sb.kith(&["machine", "create", "root", "--distro", "debian", "--node", "alpha"]);
+    assert_ne!(code, 0, "{err}");
+    assert_eq!(container("root")["userNamespaces"], true);
+}
+
+/// `machine rm --purge` takes the home only when nothing in its namespace mounts it: a CronJob's Job,
+/// a NodeWorkload and an init container count as much as a Workload's container. A Volume of the
+/// same name in another namespace does not stop it (the guard reads namespaces).
+#[test]
+fn machine_purge_refuses_every_kind_that_mounts_the_home() {
+    if caller() == 0 {
+        return;
+    }
+    let sb = Sandbox::new("machine_purge_kinds");
+    let (code, _, err) = sb.kith(&["machine", "create", "dev", "--distro", "debian", "--node", "alpha"]);
+    assert_eq!(code, 0, "{err}");
+    let container = "containers:\n        - name: c\n          image: docker.io/library/alpine:3\n          volumeMounts:\n            - volume: dev-home\n              path: /data\n";
+    let users = [
+        (
+            "CronJob/backup",
+            format!(
+                "apiVersion: kith.dev/v1\nkind: CronJob\nmetadata:\n  name: backup\nspec:\n  schedule: '0 3 * * *'\n  job:\n    template:\n      {container}"
+            ),
+            "cronjob/backup",
+        ),
+        (
+            "NodeWorkload/agent",
+            format!(
+                "apiVersion: kith.dev/v1\nkind: NodeWorkload\nmetadata:\n  name: agent\nspec:\n  template:\n    {container}"
+            ),
+            "nodeworkload/agent",
+        ),
+        (
+            "an init container",
+            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata:\n  name: prep\nspec:\n  replicas: 1\n  template:\n    initContainers:\n      - name: prep\n        image: docker.io/library/alpine:3\n        volumeMounts:\n          - volume: dev-home\n            path: /data\n    containers:\n      - name: c\n        image: docker.io/library/alpine:3\n".to_owned(),
+            "workload/prep",
+        ),
+    ];
+    for (what, yaml, key) in users {
+        sb.apply(&yaml);
+        let (code, _, err) = sb.kith(&["machine", "rm", "dev", "--purge"]);
+        assert_eq!(code, 2, "{what}: {err}");
+        assert!(err.contains("mounts"), "{what}: {err}");
+        assert_eq!(sb.kith(&["get", "volume/dev-home"]).0, 0, "{what}: the home stays");
+        assert_eq!(sb.kith(&["delete", key]).0, 0, "{what}");
+    }
+    // A CronJob labelled with the machine's name is still a user of its home: the refusal names it.
+    sb.apply(&format!(
+        "apiVersion: kith.dev/v1\nkind: CronJob\nmetadata:\n  name: nightly\n  labels:\n    kith.dev/machine: dev\nspec:\n  schedule: '0 3 * * *'\n  job:\n    template:\n      {container}"
+    ));
+    let (code, _, err) = sb.kith(&["machine", "rm", "dev", "--purge"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("CronJob/default/nightly") && err.contains("dev-home"),
+        "{err}"
+    );
+    assert_eq!(sb.kith(&["get", "volume/dev-home"]).0, 0, "the home stays");
+    assert_eq!(sb.kith(&["delete", "cronjob/nightly"]).0, 0);
+    // A Volume of the same name in another namespace is not this one: its user does not stop the purge.
+    sb.apply("apiVersion: kith.dev/v1\nkind: Workload\nmetadata:\n  name: other\n  namespace: team\nspec:\n  replicas: 1\n  template:\n    containers:\n      - name: c\n        image: docker.io/library/alpine:3\n        volumeMounts:\n          - volume: dev-home\n            path: /data\n");
+    let (code, _, err) = sb.kith(&["machine", "rm", "dev", "--purge"]);
+    assert_eq!(code, 0, "{err}");
+    assert_ne!(sb.kith(&["get", "volume/dev-home"]).0, 0, "the home is purged");
 }
 
 #[test]

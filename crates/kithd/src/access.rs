@@ -505,9 +505,9 @@ pub async fn caller(
         request = passed;
         match checked {
             Ok(scope) => signed = scope,
-            Err(why) => {
+            Err((status, why)) => {
                 shared.audit.record(&caller, &method, vec![path], Err(why.clone()));
-                return refuse(StatusCode::FORBIDDEN, why).into_response();
+                return refuse(status, why).into_response();
             }
         }
     }

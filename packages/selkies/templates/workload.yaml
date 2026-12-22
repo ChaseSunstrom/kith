@@ -15,7 +15,9 @@ spec:
         image: {{ values.image | tojson }}
         ports: [{ name: https, port: 8080 }]
         readiness: { tcp: { port: 8080 } }
-        resources: {{ values.reserve | tojson }}
+        {%- if values.reserve.memory %}
+        resources: {{ {"memory": values.reserve.memory} | tojson }}
+        {%- endif %}
         env:
           - { name: SELKIES_BASIC_AUTH_USER, value: {{ values.user | tojson }} }
           - name: SELKIES_BASIC_AUTH_PASSWORD
