@@ -97,8 +97,21 @@ impl Incoming {
         &self.path
     }
 
-    fn name(&self) -> String {
+    /// The name of what is there so far.
+    pub(crate) fn name(&self) -> String {
         self.hasher.finalize().to_hex()[..62].to_string()
+    }
+
+    /// The bytes `fill` puts in the file, in whatever order it has them.
+    pub(crate) fn filled(
+        &mut self,
+        fill: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        fill(&self.file)?;
+        let mut file = std::fs::File::open(&self.path)?;
+        self.hasher.reset();
+        self.size = std::io::copy(&mut file, &mut self.hasher)?;
+        Ok(())
     }
 
     /// The file under its name, on disk. `expected`: the name the bytes must hash to.

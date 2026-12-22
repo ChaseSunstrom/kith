@@ -1,6 +1,7 @@
 //! Copies of a volume on other nodes, one of which takes over when its node is lost.
 //!
-//! GET /v1/volume-copy/NS/NAME[?have=HASH]   the volume as a tar, or 304      nodes only
+//! GET  /v1/volume-copy/NS/NAME[?have=HASH]  the volume as a tar, or 304      nodes only
+//! POST /v1/volume-copy/NS/NAME?have=HASH    what changed since HASH, or 304  nodes only
 //!
 //! A Volume with `replicas: N` is on N nodes: the one that has it now (`status.primary`,
 //! its `spec.node` to begin with) and N-1 the leader picks (`status.replicas`). Every
@@ -13,9 +14,9 @@
 //!
 //! What was written after the last sync is not on the replica: a failover loses it.
 //
-// ponytail: each sync reads the whole volume on the primary and sends all of it when
-// anything changed. For data of modest size; send what changed (rsync's way, or a
-// filesystem's snapshots) when volumes are large.
+// ponytail: each sync reads the whole volume on the primary, and when anything changed the
+// replica reads its whole copy too; only what changed is sent (see `delta.rs`). A
+// filesystem's snapshots would spare the reading, where there is one that has them.
 
 use crate::Shared;
 use crate::backups::Destination;
@@ -429,13 +430,19 @@ fn marker(state: &Path, dir: &Dir) -> PathBuf {
     state.join(COPIES).join(&dir.namespace).join(&dir.name)
 }
 
+/// Where this node keeps the pieces of the archive it last synced of `dir` ([`crate::delta`]):
+/// `.NAME.pieces` beside its marker (a Volume's name starts with no dot).
+fn pieces(state: &Path, dir: &Dir) -> PathBuf {
+    marker(state, dir).with_file_name(format!(".{}.pieces", dir.name))
+}
+
 /// Writes `text` to `path` as a whole: to a temp file beside it, synced, then renamed over `path`
 /// and the directory synced, so that a crash leaves the old text or the new, never a part of one.
-fn write_synced(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_synced(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let temp = path.with_file_name(format!(".{name}.new"));
     let mut file = std::fs::File::create(&temp)?;
-    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    std::io::Write::write_all(&mut file, text.as_ref())?;
     file.sync_all()?;
     drop(file);
     std::fs::rename(&temp, path)?;
@@ -458,7 +465,7 @@ pub fn settle(state: &Path, store: &Store, me: &str) {
     let kept: BTreeSet<PathBuf> = crate::volumes::replicated(store)
         .into_iter()
         .filter(|(_, dir, _)| replica(store, dir, me))
-        .map(|(_, dir, _)| marker(state, &dir))
+        .flat_map(|(_, dir, _)| [marker(state, &dir), pieces(state, &dir)])
         .collect();
     let Ok(namespaces) = std::fs::read_dir(state.join(COPIES)) else {
         return;
@@ -570,6 +577,57 @@ pub async fn copy(
     UrlPath((namespace, name)): UrlPath<(String, String)>,
     Query(have): Query<Have>,
 ) -> Response {
+    send(shared, peer, namespace, name, have, None).await
+}
+
+/// `POST /v1/volume-copy/NS/NAME?have=HASH` (members only): what changed in the volume since the
+/// archive HASH, whose pieces have the hashes the body lists. (An older kithd answers 405.)
+pub async fn changes(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    UrlPath((namespace, name)): UrlPath<(String, String)>,
+    Query(have): Query<Have>,
+    listed: axum::body::Bytes,
+) -> Response {
+    match crate::delta::hashes_in(&listed) {
+        Some(base) => send(shared, peer, namespace, name, have, Some(base)).await,
+        None => (StatusCode::BAD_REQUEST, "the body is no list of an archive's pieces").into_response(),
+    }
+}
+
+/// The directory `from` as an archive, made in `temp`: none if it is the archive `have`; the
+/// changes since the archive whose pieces are `base`, where it is said, or else the whole.
+/// Nothing is left in `temp`: what is sent is read through its open handle.
+fn packed(
+    from: &Path,
+    temp: &Path,
+    have: Option<&str>,
+    base: Option<&[crate::delta::Hash]>,
+) -> Result<Option<std::fs::File>, String> {
+    let take = |name: &str| {
+        let file = std::fs::File::open(temp.join(name)).map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(temp.join(name));
+        file
+    };
+    let (hash, _) = crate::backups::archive(from, temp)?;
+    let file = take(&hash)?;
+    if have == Some(&hash) {
+        return Ok(None);
+    }
+    let Some(base) = base else { return Ok(Some(file)) };
+    let changed = Incoming::new(temp).and_then(|out| crate::delta::write(base, &file, &hash, out));
+    let (changed, _) = changed.map_err(|e| format!("what changed: {e}"))?.keep(None)?;
+    take(&changed).map(Some)
+}
+
+async fn send(
+    shared: Arc<Shared>,
+    peer: Peer,
+    namespace: String,
+    name: String,
+    have: Have,
+    base: Option<Vec<crate::delta::Hash>>,
+) -> Response {
     let key = format!("Volume/{namespace}/{name}");
     let dir = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -583,7 +641,8 @@ pub async fn copy(
             let why = format!("node {asks} is no replica of {key}");
             let who = crate::access::Caller::Node(asks.to_string());
             let what = vec![format!("/v1/volume-copy/{namespace}/{name}")];
-            shared.audit.record(&who, "GET", what, Err(why.clone()));
+            let how = if base.is_some() { "POST" } else { "GET" };
+            shared.audit.record(&who, how, what, Err(why.clone()));
             return (StatusCode::FORBIDDEN, why).into_response();
         }
         let mine = |(_, dir, _): &(String, Dir, u32)| dir.node == shared.members.me();
@@ -602,16 +661,11 @@ pub async fn copy(
     let _one = SENDING.lock().await;
     let archived = tokio::task::spawn_blocking(move || {
         let from = crate::root_part::volume(&state, &dir)?;
-        let temp = sending(&state);
-        let (hash, _) = crate::backups::archive(from.held(), &temp)?;
-        // (Read through the open file, which has no name any more: nothing is left behind.)
-        let file = std::fs::File::open(temp.join(&hash)).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(temp.join(&hash));
-        Ok::<_, String>((hash, file))
+        packed(from.held(), &sending(&state), have.have.as_deref(), base.as_deref())
     });
     match archived.await.map_err(|e| e.to_string()).and_then(|archived| archived) {
-        Ok((hash, _)) if have.have.as_deref() == Some(&hash) => StatusCode::NOT_MODIFIED.into_response(),
-        Ok((_, file)) => {
+        Ok(None) => StatusCode::NOT_MODIFIED.into_response(),
+        Ok(Some(file)) => {
             let size = file.metadata().map_or(0, |file| file.len());
             let body = axum::body::Body::from_stream(crate::blobs::chunks(file));
             ([(axum::http::header::CONTENT_LENGTH, size)], body).into_response()
@@ -635,6 +689,28 @@ fn replica(store: &Store, dir: &Dir, me: &str) -> bool {
 fn cap_of(store: &Store, dir: &Dir) -> Result<u64, String> {
     let size = crate::volumes::size_of(store, &dir.namespace, &dir.name).map_err(|e| format!("{e}: not synced"))?;
     Ok(size.unwrap_or(u64::MAX))
+}
+
+/// The archive that the changes `delta` make of the copy in `from`, whose pieces are `base`.
+/// That archive or an error: a copy something wrote to is not the one the pieces are of.
+fn rebuilt(
+    delta: &Incoming,
+    base: &[crate::delta::Piece],
+    from: &Path,
+    temp: &Path,
+    most: u64,
+) -> Result<Incoming, String> {
+    let made = || {
+        let delta = std::fs::File::open(delta.path())?;
+        let plan = crate::delta::read(&delta, base, most)?;
+        let mut whole = Incoming::new(temp)?;
+        whole.filled(|into| plan.build(&delta, base, into, |out| crate::backups::stream(from, out).map(drop)))?;
+        match whole.name() == plan.name {
+            true => Ok(whole),
+            false => Err(std::io::Error::other("the copy here is not the one they were made for")),
+        }
+    };
+    made().map_err(|e| format!("the changes sent: {e}"))
 }
 
 /// What was taken in, unpacked beside `into` (to at most `cap` bytes) and then given to
@@ -704,6 +780,31 @@ fn put_in(
     Ok(())
 }
 
+/// What a primary answered.
+enum Taken {
+    /// Nothing changed since the copy here.
+    Same,
+    /// It is an older kithd, which does not know the question.
+    No,
+    Came(Incoming),
+}
+
+/// Asks a primary for a copy or for what changed, and takes in what it sends: no more than `most`.
+async fn taken(asked: reqwest::RequestBuilder, temp: &Path, most: u64) -> Result<Taken, String> {
+    let slow = |_| format!("nothing came for {} s", QUIET.as_secs());
+    let answer = tokio::time::timeout(QUIET * 20, asked.send()).await.map_err(slow)?;
+    let answer = answer.map_err(|e| crate::cluster::why(&e))?;
+    match answer.status() {
+        StatusCode::NOT_MODIFIED => return Ok(Taken::Same),
+        StatusCode::METHOD_NOT_ALLOWED => return Ok(Taken::No),
+        _ => {}
+    }
+    let mut answer = answer.error_for_status().map_err(|e| crate::cluster::why(&e))?;
+    let mut incoming = Incoming::new(temp).map_err(|e| e.to_string())?;
+    crate::backups::receive(&mut answer, &mut incoming, QUIET, most).await?;
+    Ok(Taken::Came(incoming))
+}
+
 /// Brings this node's copy of `dir` up to date from the node at `address`. The hash of what
 /// it has now.
 async fn sync(
@@ -737,30 +838,52 @@ async fn sync(
     let have = have.as_deref().map(str::trim).filter(|have| crate::blobs::named(have));
     let query = have.map_or(String::new(), |have| format!("?have={have}"));
     let url = format!("https://{address}/v1/volume-copy/{}/{}{query}", dir.namespace, dir.name);
-    let slow = |_| format!("nothing came for {} s", QUIET.as_secs());
-    let asked = tokio::time::timeout(QUIET * 20, client.get(url).send())
-        .await
-        .map_err(slow)?;
-    let mut answer = asked
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| crate::cluster::why(&e))?;
-    if let (StatusCode::NOT_MODIFIED, Some(have)) = (answer.status(), have) {
-        return Ok(have.to_string());
-    }
     let temp = receiving(state);
     // (No more than the Volume may hold, where it says: what is sent is another node's say.)
     let cap = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         cap_of(&state.store, dir)?
     };
-    let mut incoming = Incoming::new(&temp).map_err(|e| e.to_string())?;
-    crate::backups::receive(&mut answer, &mut incoming, QUIET, crate::backups::download_cap(cap)).await?;
+    let most = crate::backups::download_cap(cap);
+    // What changed since the copy here, where its pieces are known and the primary can say.
+    let listed = pieces(state, dir);
+    let mut whole = None;
+    if let Some(base) = have.and_then(|have| crate::delta::recall(&listed, have)) {
+        let asked = client.post(&url).body(crate::delta::hashes(&base));
+        match taken(asked, &temp, most).await? {
+            Taken::Same => return Ok(have.unwrap_or_default().to_string()),
+            Taken::No => {}
+            Taken::Came(delta) => {
+                let (state, volume, temp) = (state.to_path_buf(), dir.clone(), temp.clone());
+                let made = tokio::task::spawn_blocking(move || {
+                    let from = crate::root_part::open(&state, &volume)?;
+                    rebuilt(&delta, &base, from.held(), &temp, most)
+                });
+                match made.await.map_err(|e| e.to_string())? {
+                    Ok(made) => whole = Some(made),
+                    // (Something wrote to the copy here: sent whole, it is the primary's again.)
+                    Err(e) => eprintln!("kithd: volume {}/{} is sent whole: {e}", dir.namespace, dir.name),
+                }
+            }
+        }
+    }
+    let incoming = match whole {
+        Some(whole) => whole,
+        None => match taken(client.get(&url), &temp, most).await? {
+            Taken::Came(whole) => whole,
+            Taken::Same => return Ok(have.unwrap_or_default().to_string()),
+            Taken::No => return Err("the node that has it sends no copies".to_string()),
+        },
+    };
     let (state, dir, aside, epoch) = (state.to_path_buf(), dir.clone(), have.is_none().then_some(now), epoch);
     let shared = shared.clone();
     let placed = tokio::task::spawn_blocking(move || {
         let into = crate::root_part::open(&state, &dir)?;
         let marker = self::marker(&state, &dir);
         let into = Destination::for_volume(&into)?;
+        // (Listed while the archive is there. A list that cannot be made or kept costs the next
+        // sync the whole volume, not this one its copy.)
+        let cut = std::fs::File::open(incoming.path()).and_then(crate::delta::pieces);
         let hash = place(incoming, &temp, &into, cap, |new| {
             let me = shared.members.me();
             put_in(&shared.store, &dir, me, &new, &into, &marker, aside, &epoch, |new| {
@@ -777,6 +900,9 @@ async fn sync(
         let wrote = std::fs::create_dir_all(marker.parent().unwrap_or(&state))
             .and_then(|()| write_synced(&marker, &format!("{epoch}\n{hash}")));
         wrote.map_err(|e| format!("{}: {e}", marker.display()))?;
+        if let Err(e) = cut.and_then(|cut| crate::delta::remember(&listed, &hash, &cut)) {
+            eprintln!("kithd: {}: {e}", listed.display());
+        }
         Ok::<_, String>(hash)
     });
     placed.await.map_err(|e| e.to_string())?
@@ -1078,6 +1204,64 @@ mod tests {
         );
     }
 
+    /// A replica says the hashes of its copy's pieces and is sent what changed: the copy it makes
+    /// is the primary's to the byte, and what came is a small part of it. A copy that is not the
+    /// one the pieces are of makes an error (the sync asks for the whole then), never a mixture.
+    #[test]
+    fn a_sync_of_a_volume_that_changed_a_little_sends_a_little() {
+        let root = crate::scratch::Scratch::new("kith-replica-delta");
+        let (primary, copy, temp) = (root.join("p"), root.join("c"), root.join("temp"));
+        std::fs::create_dir_all(primary.join("sub")).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        let mut noise = vec![0; 12 << 20];
+        blake3::Hasher::new().finalize_xof().fill(&mut noise);
+        std::fs::write(primary.join("big"), &noise).unwrap();
+        std::fs::write(primary.join("sub/z"), "z").unwrap();
+        std::os::unix::fs::symlink("big", primary.join("link")).unwrap();
+        let taken = |file: std::fs::File| {
+            let mut incoming = Incoming::new(&temp).unwrap();
+            std::io::copy(&mut &file, &mut incoming).unwrap();
+            incoming
+        };
+        let install = |archive: Incoming| {
+            let target = Destination::open(&copy).unwrap();
+            place(archive, &temp, &target, u64::MAX, |new| {
+                let old = swap(&new, &target, None).map_err(|e| e.to_string())?;
+                std::fs::remove_dir_all(old.unwrap()).map_err(|e| e.to_string())
+            })
+            .unwrap()
+        };
+        let first = taken(packed(&primary, &temp, None, None).unwrap().unwrap());
+        let base = crate::delta::pieces(std::fs::File::open(first.path()).unwrap()).unwrap();
+        let hashes = crate::delta::hashes_in(&crate::delta::hashes(&base)).unwrap();
+        let have = install(first);
+        assert!(
+            packed(&primary, &temp, Some(&have), Some(&hashes))
+                .unwrap()
+                .is_none()
+        );
+        // A file more before the big one, one byte in the big one, and one file gone.
+        std::fs::write(primary.join("a-new"), "new").unwrap();
+        noise[6 << 20] ^= 1;
+        std::fs::write(primary.join("big"), &noise).unwrap();
+        std::fs::remove_file(primary.join("sub/z")).unwrap();
+        let delta = packed(&primary, &temp, Some(&have), Some(&hashes)).unwrap().unwrap();
+        let sent = delta.metadata().unwrap().len();
+        assert!(sent < 9 << 20, "{sent} of 12 MiB");
+        let delta = taken(delta);
+        assert!(rebuilt(&delta, &base, &copy, &temp, 1 << 20).is_err());
+        let now = install(rebuilt(&delta, &base, &copy, &temp, u64::MAX).unwrap());
+        assert!(packed(&primary, &temp, Some(&now), None).unwrap().is_none());
+        assert!(std::fs::read(copy.join("big")).unwrap() == noise);
+        assert_eq!(std::fs::read_to_string(copy.join("a-new")).unwrap(), "new");
+        assert!(copy.join("sub").is_dir() && !copy.join("sub/z").exists());
+        // The copy is another now than the one the pieces are of.
+        let said = rebuilt(&delta, &base, &copy, &temp, u64::MAX).err().unwrap();
+        assert!(said.contains("not the one they were made for"), "{said}");
+        drop(delta);
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+    }
+
     /// A marker is replaced as a whole: its text is the new one, and no temp file is left beside it.
     #[test]
     fn a_marker_is_replaced_whole_with_no_temp_file_left_beside_it() {
@@ -1128,18 +1312,19 @@ mod tests {
         let state = crate::scratch::Scratch::new("kith-replica-settle");
         let dir = volume_dir();
         write_marker(&state, &dir, "a-1", "hash");
+        std::fs::write(pieces(&state, &dir), "list").unwrap();
         settle(
             &state,
             &store(json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-1" })),
             "b",
         );
-        let kept = marker(&state, &dir).is_file();
+        let kept = marker(&state, &dir).is_file() && pieces(&state, &dir).is_file();
         settle(
             &state,
             &store(json!({ "primary": "b", "replicas": ["a"], "primary-epoch": "b-2" })),
             "b",
         );
-        let gone = !marker(&state, &dir).is_file();
+        let gone = !marker(&state, &dir).is_file() && !pieces(&state, &dir).is_file();
         assert_eq!((kept, gone), (true, true));
     }
 

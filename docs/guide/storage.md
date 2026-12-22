@@ -236,8 +236,13 @@ spec:
 - A restore, a replica's first copy and each sync unpack no more than the Volume's `size` and
   stop with an error when more arrives (no `size`, no cap: a Volume that outgrows it cannot be
   restored from its own Backup).
-- Not yet: each sync sends the whole volume, so this is for modest data; it cannot be `shared`
-  or in `kith-system`; moving a volume back is by hand.
+- After the first, a sync sends what changed: the replica names the pieces (about 1.3 MiB each) of
+  the copy it has, and the primary sends the bytes that are in none of them. What is built from
+  them must be the primary's archive to the byte, or the whole is fetched. It is sent whole, too,
+  while the primary runs an older kithd, and when it is smaller than two pieces. Both nodes still
+  read the whole volume when something changed, and the primary at every `sync`: choose a longer
+  one for a large volume.
+- Not yet: a replicated Volume cannot be `shared` or in `kith-system`.
 
 ### Encrypted volumes
 

@@ -968,7 +968,13 @@ pub fn node_router(shared: Arc<Shared>) -> Router {
         .route("/v1/view", get(crate::view::serve))
         .route("/v1/node-metrics", get(crate::metrics::node))
         .route("/v1/blob-copy/{name}", get(crate::blobs::copy))
-        .route("/v1/volume-copy/{namespace}/{name}", get(crate::replicas::copy))
+        // (A list of 32 bytes a piece: see `delta::PIECES`.)
+        .route(
+            "/v1/volume-copy/{namespace}/{name}",
+            get(crate::replicas::copy)
+                .post(crate::replicas::changes)
+                .layer(DefaultBodyLimit::max(crate::delta::PIECES * 32)),
+        )
         .route(
             "/v1/volume-key/{namespace}/{name}",
             get(crate::encrypted::get).put(crate::encrypted::put),
