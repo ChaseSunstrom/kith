@@ -356,6 +356,9 @@ pub struct Shared {
     /// On a worker that runs from a view (`view`): the index of the store its view is at.
     /// `None` on every other node, which keeps the store.
     pub view: watch::Sender<Option<u64>>,
+    /// Whether a control node has sent this worker a line of its view since this start. A worker that
+    /// runs from a view has no Raft to hold a barrier, so this is what confirms its trust (`encrypted`).
+    pub view_confirmed: std::sync::atomic::AtomicBool,
     /// On such a worker: where the control node it follows is, and the client that calls it
     /// and no other.
     pub upstream: Mutex<Option<(String, reqwest::Client)>>,
@@ -839,6 +842,7 @@ async fn replica(
         order: tokio::sync::RwLock::default(),
         nonces: access_sign::Nonces::default(),
         view: watch::channel(None).0,
+        view_confirmed: false.into(),
         upstream: Mutex::default(),
         lost_after,
         #[cfg(test)]

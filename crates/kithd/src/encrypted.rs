@@ -982,6 +982,33 @@ fn held_write(
 
 /// Whether `what` (what went wrong with `at`) is news: it is not what was said of `at` last.
 /// `None` (it went right) is not, and what goes wrong after it is.
+/// Whether this node's store holds what the leader committed (`committed_here`): a round that cannot
+/// say so deletes nothing, and a failure is said once (`news`), not every round.
+async fn barrier(shared: &Shared, said: &mut BTreeMap<String, String>, at: &str) -> bool {
+    match crate::cluster::committed_here(shared).await {
+        Ok(()) => {
+            news(said, at, None);
+            true
+        }
+        Err(why) => {
+            if news(said, at, Some(&why.to_string())) {
+                eprintln!("kithd: not deleting {at} this round, the store is not known to be current: {why}");
+            }
+            false
+        }
+    }
+}
+
+/// Deletes the volume keys this node kept as a control node, if `store` (read now, after any barrier)
+/// still says it is a worker. Says whether they were deleted.
+fn remove_worker_keys(state: &Path, store: &Store, me: &str) -> bool {
+    let kept = state.join("volume-keys");
+    if !kept.exists() || !crate::access::is_worker(store, me) {
+        return false;
+    }
+    std::fs::remove_dir_all(&kept).is_ok()
+}
+
 fn news(said: &mut BTreeMap<String, String>, at: &str, what: Option<&str>) -> bool {
     let Some(what) = what else {
         said.remove(at);
@@ -1286,27 +1313,32 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 eprintln!("kithd: could not persist volume deletion times, retrying");
             }
         }
-        // Erasing (and a worker's keys) waits until this store holds what the leader committed: a store
-        // that is behind may not have a Volume that was deleted and created again while this node was
-        // away, so erasing on "a leader is known" can destroy its data. A round that cannot say so erases
-        // nothing and keeps its timers: `due` finds the same copies again next round.
+        // A worker's keys go once its trust is known to be current, and an expired copy once this store
+        // holds what the leader committed: a store that is behind may not have a Volume that was deleted
+        // and created again while this node was away. A worker that runs from a view has no Raft to hold
+        // that barrier (it is shut down there), so a view line from its control node since this start
+        // stands for it. Either way the decision is read again under the store's lock before anything goes.
         let erasing = !forgot.is_empty() && !timers.dirty;
-        let caught_up = match erasing || worker_keys {
-            false => true,
-            true => match crate::cluster::committed_here(&shared).await {
-                Ok(()) => true,
-                Err(why) => {
-                    eprintln!("kithd: not erasing volume data this round, the store is not known to be current: {why}");
-                    false
+        if worker_keys {
+            let trusted = match shared.view.borrow().is_some() {
+                true => {
+                    let confirmed = shared.view_confirmed.load(std::sync::atomic::Ordering::Relaxed);
+                    if !confirmed && news(&mut unsaid, "volume-keys", Some("no view from a control node yet")) {
+                        eprintln!("kithd: the volume keys kept as a control node stay until a control node sends its view");
+                    }
+                    confirmed
                 }
-            },
-        };
-        if worker_keys && caught_up {
-            let kept = state.join("volume-keys");
-            if std::fs::remove_dir_all(&kept).is_ok() {
-                eprintln!("kithd: this node is a worker: the volume keys it kept are deleted");
+                false => barrier(&shared, &mut unsaid, "volume-keys").await,
+            };
+            if trusted {
+                let held = shared.store.lock().expect("a handler panicked holding the store");
+                if remove_worker_keys(&state, &held.store, &me) {
+                    eprintln!("kithd: this node is a worker: the volume keys it kept are deleted");
+                    news(&mut unsaid, "volume-keys", None);
+                }
             }
         }
+        let caught_up = !erasing || barrier(&shared, &mut unsaid, "volume data").await;
         if erasing && caught_up {
             let at = state.clone();
             let current = shared.clone();
@@ -1499,6 +1531,35 @@ mod tests {
             "the key is given to the peers before make runs"
         );
         let _ = (std::fs::remove_dir_all(&peer), std::fs::remove_dir_all(&own));
+    }
+
+    /// A node's store, as the Nodes of `text` make it (`trust` is what decides a worker).
+    fn store_of(text: &str) -> Store {
+        let mut store = Store::default();
+        for resource in kith_api::Resource::from_source(text).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        store
+    }
+
+    /// The keys a worker kept as a control node go once its store says worker, and stay while it says
+    /// control: the store read here is the one under the lock, after the barrier, so a store that was
+    /// behind cannot delete them (review of T-1545: a worker from a view, a store that is behind).
+    #[test]
+    fn a_worker_deletes_the_volume_keys_it_kept_only_while_its_store_says_so() {
+        let state = state("worker-keys");
+        let keys = state.join("volume-keys/default");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("vault"), b"key").unwrap();
+        let control = store_of("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: me}\nspec: {}\n");
+        assert!(!remove_worker_keys(&state, &control, "me"));
+        assert!(state.join("volume-keys").exists(), "a control node keeps its keys");
+        let worker = store_of("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: me}\nspec: {trust: worker}\n");
+        assert!(remove_worker_keys(&state, &worker, "me"));
+        assert!(!state.join("volume-keys").exists(), "a worker's keys go");
+        // Nothing kept: nothing to delete, and nothing reported.
+        assert!(!remove_worker_keys(&state, &worker, "me"));
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
