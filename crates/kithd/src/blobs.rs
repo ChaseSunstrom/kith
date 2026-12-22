@@ -206,7 +206,10 @@ pub(crate) fn wanted(
         let holds = there.spec["copies"].as_u64().unwrap_or(COPIES as u64);
         let asked = u64::from(copies.unwrap_or(COPIES as u32));
         if asked <= holds {
-            return Ok(Wanted { resource: None, refused: None });
+            return Ok(Wanted {
+                resource: None,
+                refused: None,
+            });
         }
         // A Blob this node may not raise is used as it is, and the make says why.
         if let Some(why) = crate::worker::raise_refused(store, node, there, asked) {
@@ -217,7 +220,10 @@ pub(crate) fn wanted(
         }
         let mut raised = there.clone();
         raised.spec["copies"] = asked.into();
-        return Ok(Wanted { resource: Some(raised), refused: None });
+        return Ok(Wanted {
+            resource: Some(raised),
+            refused: None,
+        });
     }
     let mut spec = json!({ "size": size });
     if let Some(copies) = copies {
@@ -229,7 +235,10 @@ pub(crate) fn wanted(
         "spec": spec,
     });
     let resource = serde_json::from_value(wanted).map_err(|e| e.to_string())?;
-    Ok(Wanted { resource: Some(resource), refused: None })
+    Ok(Wanted {
+        resource: Some(resource),
+        refused: None,
+    })
 }
 
 /// The status message of a make whose Blobs keep fewer copies than it asked, for the reasons its
@@ -237,7 +246,10 @@ pub(crate) fn wanted(
 pub(crate) fn copies_message(refused: &[String]) -> Value {
     match refused.is_empty() {
         true => Value::Null,
-        false => json!(format!("some Blobs keep fewer copies than asked: {}", refused.join("; "))),
+        false => json!(format!(
+            "some Blobs keep fewer copies than asked: {}",
+            refused.join("; ")
+        )),
     }
 }
 
@@ -1300,7 +1312,9 @@ mod tests {
             }
         };
         // A Backup asks for three of this Image's Blob too: it is raised, and keeps its mark.
-        let raised = wanted(&store, "w", "default", &name, 2, BACKUP, Some(3)).unwrap().resource;
+        let raised = wanted(&store, "w", "default", &name, 2, BACKUP, Some(3))
+            .unwrap()
+            .resource;
         assert!(raised.is_some(), "a Blob of one copy is not raised to the three asked");
         apply(&mut store, raised);
         assert!(
@@ -1319,7 +1333,12 @@ mod tests {
                 .resource
                 .is_none()
         );
-        assert!(wanted(&store, "w", "default", &name, 2, IMAGE, None).unwrap().resource.is_none());
+        assert!(
+            wanted(&store, "w", "default", &name, 2, IMAGE, None)
+                .unwrap()
+                .resource
+                .is_none()
+        );
         assert_eq!(wants(&store)[&name].copies, 3);
     }
 
@@ -1379,12 +1398,22 @@ mod tests {
     async fn a_refused_raise_is_reported_to_the_make() {
         let name = "ef".repeat(31);
         let (shared, _dir) = shared_with_blobs("refused-note", &[(&name, IMAGE)]).await;
-        let notes = write_wanted(&shared, |store| Ok(vec![wanted(store, "w", "default", &name, 2, BACKUP, Some(3))?]))
-            .await
-            .unwrap();
+        let notes = write_wanted(&shared, |store| {
+            Ok(vec![wanted(store, "w", "default", &name, 2, BACKUP, Some(3))?])
+        })
+        .await
+        .unwrap();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("only the node that made it"), "{notes:?}");
-        let copies = shared.store.lock().unwrap().store.get(&format!("Blob/default/{name}")).unwrap().spec["copies"].clone();
+        let copies = shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .get(&format!("Blob/default/{name}"))
+            .unwrap()
+            .spec["copies"]
+            .clone();
         assert!(copies.is_null(), "the Blob was raised anyway: {copies}");
     }
 
