@@ -276,6 +276,20 @@ struct Sender {
     generation: watch::Receiver<u64>,
     last: Option<Last>,
     wrote: Instant,
+    /// When this control node was first seen cut off from the store's majority, while it is.
+    cut_off: Option<Instant>,
+}
+
+/// Whether a control node has been cut off from the store's majority (`current` is false) for
+/// [`SILENT`]: then its view ends, and the worker calls another control node. `since` is kept
+/// from the first time it is seen so, and cleared once it is current again.
+fn cut_off_for(since: &mut Option<Instant>, current: bool, now: Instant) -> bool {
+    if current {
+        *since = None;
+        return false;
+    }
+    let started = *since.get_or_insert(now);
+    now.saturating_duration_since(started) >= SILENT
 }
 
 impl Sender {
@@ -289,6 +303,12 @@ impl Sender {
             let follows = crate::cluster::admitted(&self.shared, &self.node, &self.key)
                 && crate::access::worker(&self.shared, &self.node);
             if !follows || *stop.borrow() {
+                return None;
+            }
+            // (A control node with no majority has no store it can say is the store, and its
+            // writes are not taken: a worker that hears nothing else from it calls another.)
+            let current = crate::raft::current(&self.shared);
+            if cut_off_for(&mut self.cut_off, current, Instant::now()) {
                 return None;
             }
             let message = {
@@ -343,6 +363,11 @@ pub async fn serve(State(shared): State<Arc<Shared>>, ConnectInfo(peer): Connect
         let status = store.get(&format!("Node/{node}")).and_then(|node| node.status.as_ref());
         status.is_some_and(|status| status["view"] == true)
     };
+    // (A control node with no majority says so with 503, so that the worker calls another.)
+    if !crate::raft::current(&shared) {
+        let why = format!("node {me} is cut off from the store's majority: ask another control node for a view");
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, why);
+    }
     // (A worker hands its vote over first: one that votes is still sent the store.)
     if crate::cluster::votes(&shared, node) {
         let why = format!("node {node} still votes on the store: it is sent a view once it does not");
@@ -363,6 +388,7 @@ pub async fn serve(State(shared): State<Arc<Shared>>, ConnectInfo(peer): Connect
         key: key.clone(),
         last: None,
         wrote: Instant::now(),
+        cut_off: None,
     };
     let lines = futures_util::stream::unfold(sender, |mut sender| async move {
         let line = sender.next().await?;
@@ -644,7 +670,7 @@ async fn stream(
             .to_string());
     }
     *shared.upstream.lock().expect("nothing panics holding the upstream") = Some((upstream.address.clone(), client));
-    let (mut buffer, mut heard) = (Vec::new(), false);
+    let (mut buffer, mut scanned, mut heard) = (Vec::new(), 0, false);
     loop {
         let chunk = tokio::select! {
             chunk = tokio::time::timeout(SILENT, reply.chunk()) => chunk,
@@ -657,8 +683,7 @@ async fn stream(
             Ok(Err(e)) => return ended(e.to_string()),
             Err(_) => return ended("it went silent".into()),
         }
-        while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=end).collect();
+        for line in take_lines(&mut buffer, &mut scanned) {
             let sent = serde_json::from_slice(&line).map_err(|e| format!("a line of the view: {e}"))?;
             follower.take(sent).await?;
             if !heard {
@@ -670,6 +695,20 @@ async fn stream(
             heard = true;
         }
     }
+}
+
+/// The whole lines at the front of `buffer`, each with its newline, taken off it. `scanned` is how
+/// much of the buffer was searched already and held no newline: a line that comes in pieces is
+/// searched once, from where the last piece left off, not from its start after each piece.
+fn take_lines(buffer: &mut Vec<u8>, scanned: &mut usize) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    while let Some(at) = buffer[*scanned..].iter().position(|byte| *byte == b'\n') {
+        let end = *scanned + at;
+        lines.push(buffer.drain(..=end).collect());
+        *scanned = 0;
+    }
+    *scanned = buffer.len();
+    lines
 }
 
 /// On a node that is no control node: once its Node says worker, follow a control node's
@@ -1557,5 +1596,42 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
         );
         assert!(said.is_empty());
         assert!(back(&mut said, "n1", "10.9.0.1:7443").is_none());
+    }
+
+    /// A control node cut off from its majority ends its view once that has lasted SILENT, and not
+    /// before; a current one clears the wait, so a short election drops no worker.
+    #[test]
+    fn a_control_node_cut_off_from_its_majority_ends_its_view_after_silent() {
+        let began = Instant::now();
+        let mut since = None;
+        assert!(!cut_off_for(&mut since, true, began));
+        assert!(!cut_off_for(&mut since, false, began));
+        assert!(!cut_off_for(&mut since, false, began + SILENT - Duration::from_secs(1)));
+        assert!(cut_off_for(&mut since, false, began + SILENT));
+        assert!(!cut_off_for(&mut since, true, began + SILENT * 2));
+        assert!(since.is_none());
+        assert!(
+            !cut_off_for(&mut since, false, began + SILENT * 3),
+            "a new wait starts now"
+        );
+    }
+
+    /// A line that comes in pieces is searched once: each piece is searched from where the last
+    /// left off, and the whole line is taken when its newline arrives.
+    #[test]
+    fn a_line_in_pieces_is_searched_once_and_taken_whole() {
+        let mut bytes = vec![b'x'; 8 << 20];
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"{}\n");
+        let (mut buffer, mut scanned, mut lines) = (Vec::new(), 0, Vec::new());
+        for piece in bytes.chunks(16 << 10) {
+            buffer.extend_from_slice(piece);
+            lines.extend(take_lines(&mut buffer, &mut scanned));
+            assert_eq!(scanned, buffer.len(), "the next piece is searched from here");
+        }
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), (8 << 20) + 1);
+        assert_eq!(lines[1], b"{}\n");
+        assert!(buffer.is_empty() && scanned == 0);
     }
 }
