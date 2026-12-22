@@ -39,6 +39,19 @@ enum Does {
     )]
     AtSocket(&'static [&'static str], &'static str),
 }
+// SHA-256 of the fixture chain, the bytes the renewal is bound to.
+const CHAIN: &str = "the certificate";
+const CERTIFICATE: &str = "a5e2afc8822f65381e660136a178d8404c34785f20ccb0dc07a78ca3eda5aa21";
+const RENEW: &[&str] = &[
+    "site",
+    "--namespace",
+    "default",
+    "--revision",
+    "4",
+    "--certificate",
+    CERTIFICATE,
+];
+
 use Does::{Asks, AtSocket, Reads, Signs, SignsRead};
 
 /// Every verb of `kith`, by each way it writes. One that is missing here fails the test below: say what
@@ -51,6 +64,7 @@ const VERBS: &[(&str, Does)] = &[
     ("lint", Reads),
     ("eval", Reads),
     ("get", Reads),
+    ("renew-tls", SignsRead(RENEW)),
     ("delete", Signs(&["configmap/c"])),
     ("history", Reads),
     ("rollback", Signs(&["configmap/c", "--to", "1"])),
@@ -260,6 +274,17 @@ fn resources(lie: bool, note: &str) -> BTreeMap<String, Value> {
             "Secret",
             "keys",
             json!({ "trust": "control", "data": { "tls.key": KEY, "tls.crt": "the certificate" } }),
+            Value::Null,
+        ),
+        within(
+            "Service", "site",
+            json!({"selector":{"app":"site"}, "ports":[{"port":80}], "expose":{"host":"site.example.org","via":"edge"}}),
+            json!({"tls":{"state":"owner-unknown","secret":"Secret/default/tls-site.example.org",
+                "uncertainRevision":4,"certificate":CERTIFICATE}}),
+        ),
+        within(
+            "Secret","tls-site.example.org",
+            json!({"trust":"control", "data":{"tls.key":KEY,"tls.crt":CHAIN}}),
             Value::Null,
         ),
         within("Source", "s", git, json!({ "pending": { "revision": "abc" } })),
@@ -822,6 +847,28 @@ fn over_tls_a_secrets_values_are_said_to_be_the_nodes_and_shown_when_asked() {
     assert!(!text.contains(KEY) && !text.contains(PLANTED), "{text}");
 }
 
+/// Renewal writes back the node's Secret. Confirm that the initial prompt
+/// identifies both values without displaying them. The full read-back and
+/// signature are checked by the verb walk below.
+#[cfg(feature = "remote")]
+#[test]
+fn over_tls_renewal_shows_secret_values_only_on_request() {
+    let kithd = Kithd::over_tls("renew", false);
+    let args = [&["renew-tls"][..], RENEW].concat();
+    for show in [false, true] {
+        let response = if show { "show\nno\n" } else { "no\n" };
+        let (done, text, changes) = kithd.kith_at_a_terminal(&args, response);
+        assert!(!done && changes.is_empty());
+        assert!(text.contains("2 values of this Secret came from node"));
+        for (name, value) in [("tls.key", KEY), ("tls.crt", CHAIN)] {
+            let digest = hex(ring::digest::digest(&ring::digest::SHA256, value.as_bytes()).as_ref());
+            assert!(text.contains(name));
+            assert!(text.contains(&format!("{} bytes, SHA-256 {digest}, from the node", value.len())));
+            assert_eq!(text.contains(value), show);
+        }
+    }
+}
+
 /// With a yes and the passphrase it is signed, and each line of what is sent was shown.
 #[cfg(feature = "remote")]
 #[test]
@@ -831,6 +878,7 @@ fn over_tls_what_was_seen_and_agreed_to_is_what_is_signed() {
         let SignsRead(_) = does else { return None };
         let typed = match args[0] {
             "admin" => format!("{PASSPHRASE}\n{PASSPHRASE}\nyes\n"),
+            "renew-tls" => format!("show\nyes\n{PASSPHRASE}\n"),
             _ => format!("yes\n{PASSPHRASE}\n"),
         };
         let said = kithd.kith_at_a_terminal(args, &typed);
