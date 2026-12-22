@@ -1539,6 +1539,39 @@ fn table(kind: &Kind, objects: &[Value], at: u64) -> Value {
     })
 }
 
+/// Why an object is refused: an item of a merge-keyed list (`MERGED`) that carries none of the list's
+/// keys, wherever in the object the list is. Kubernetes answers 422 to it: such an item cannot be found
+/// again by the next apply, so it would be added again each time. A list-level `replace` names no item,
+/// and is not asked; a `delete` names one, and needs its key.
+fn keyless_item(object: &Value) -> Option<String> {
+    match object {
+        Value::Object(fields) => fields.iter().find_map(|(field, value)| {
+            let keys: Vec<&str> = MERGED
+                .iter()
+                .filter(|(of, _)| *of == field)
+                .map(|(_, by)| *by)
+                .collect();
+            if let (Value::Array(items), false) = (value, keys.is_empty()) {
+                let keyless = items
+                    .iter()
+                    .any(|item| match item.get("$patch").and_then(Value::as_str) {
+                        Some("replace") => false,
+                        _ => !keys.iter().any(|by| !item[*by].is_null()),
+                    });
+                if keyless {
+                    return Some(format!(
+                        "{field}: an item has none of its keys ({}): a merge-keyed list needs each item named",
+                        keys.join(", ")
+                    ));
+                }
+            }
+            keyless_item(value)
+        }),
+        Value::Array(items) => items.iter().find_map(keyless_item),
+        _ => None,
+    }
+}
+
 /// The field that names an item of the list `list`, where a strategic patch merges it.
 fn merge_key(list: &str, item: &Value) -> Option<&'static str> {
     // (Of a list that two keys name, the item's own; an item with neither is by the last.)
@@ -1575,9 +1608,21 @@ fn patched(live: &mut Value, patch: Value, strategic: bool) {
         }
         // (A list whose items do not all carry its key is not merged item by item: each item is
         // one the next apply could not find again, so the list is replaced, as with no key.)
+        // The key is the first item's that is not a directive (a directive names no item), and only a list whose
+        // items each carry it is merged: a list-level `replace` is no item, and a `delete` needs its key.
         let by = value.as_array().and_then(|items| {
-            let by = merge_key(&field, items.first()?)?;
-            items.iter().all(|item| !item[by].is_null()).then_some(by)
+            let first = items
+                .iter()
+                .find(|item| item.get("$patch").is_none())
+                .or(items.first())?;
+            let by = merge_key(&field, first)?;
+            items
+                .iter()
+                .all(|item| match item.get("$patch").and_then(Value::as_str) {
+                    Some("replace") => true,
+                    _ => !item[by].is_null(),
+                })
+                .then_some(by)
         });
         match (value, by.filter(|_| strategic)) {
             (Value::Null, _) => drop(into.remove(&field)),
@@ -2038,6 +2083,9 @@ fn shielded(at: &Path, others: &[&Manager]) -> bool {
 /// no other manager has them. Another manager's field `who` would change is a conflict, but
 /// with `force`, when it is `who`'s.
 fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bool) -> Result<Value, No> {
+    if let Some(why) = keyless_item(&config) {
+        return Err(invalid(why));
+    }
     let mut live = live.unwrap_or_else(|| json!({}));
     let mut all = managers(&live);
     if let Some(meta) = live.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -2769,6 +2817,12 @@ async fn write(
             return Err(status(StatusCode::CONFLICT, "AlreadyExists", why));
         }
         let revision = live.and_then(|live| live.metadata.revision);
+        // A strategic patch merges its items into the list it is laid over: an item it cannot name is refused, as an apply is.
+        if matches!(how, How::Patch { strategic: true })
+            && let Some(why) = keyless_item(&body)
+        {
+            return Err(invalid(why));
+        }
         let mut sent = match (how, before) {
             (How::Create, Some(_)) => return Err(exists()),
             (How::Create | How::Apply, _) | (How::Replace, Some(_)) => body,
@@ -6352,8 +6406,20 @@ mod rules {
     use kith_rules::{Rng, check};
 
     const KEYS: [&str; 14] = [
-        "name", "port", "protocol", "targetPort", "ports", "selector", "data", "labels", "rules", "host", "paths",
-        "value", "items", "x",
+        "name",
+        "port",
+        "protocol",
+        "targetPort",
+        "ports",
+        "selector",
+        "data",
+        "labels",
+        "rules",
+        "host",
+        "paths",
+        "value",
+        "items",
+        "x",
     ];
     const WORDS: [&str; 8] = ["", "a", "TCP", "80", "10.0.0.1", "None", "true", "djE="];
 
@@ -6361,18 +6427,34 @@ mod rules {
     fn base(kind: &str) -> Value {
         let pod = json!({ "restartPolicy": "Never", "containers": [{ "name": "j", "image": "busybox" }] });
         match kind {
-            "Service" => json!({ "spec": { "selector": { "app": "web" }, "ports": [{ "port": 80, "protocol": "TCP" }] } }),
+            "Service" => {
+                json!({ "spec": { "selector": { "app": "web" }, "ports": [{ "port": 80, "protocol": "TCP" }] } })
+            }
             "ConfigMap" => json!({ "data": { "k": "v" } }),
             "Secret" => json!({ "data": { "k": "djE=" } }),
-            "PersistentVolumeClaim" => json!({ "spec": { "accessModes": ["ReadWriteOnce"], "resources": { "requests": { "storage": "1Gi" } } } }),
-            "Deployment" | "StatefulSet" | "DaemonSet" => json!({ "spec": { "replicas": 1, "selector": { "matchLabels": { "app": "web" } }, "template": { "metadata": { "labels": { "app": "web" } }, "spec": { "containers": [{ "name": "web", "image": "nginx" }] } } } }),
+            "PersistentVolumeClaim" => {
+                json!({ "spec": { "accessModes": ["ReadWriteOnce"], "resources": { "requests": { "storage": "1Gi" } } } })
+            }
+            "Deployment" | "StatefulSet" | "DaemonSet" => {
+                json!({ "spec": { "replicas": 1, "selector": { "matchLabels": { "app": "web" } }, "template": { "metadata": { "labels": { "app": "web" } }, "spec": { "containers": [{ "name": "web", "image": "nginx" }] } } } })
+            }
             "Job" => json!({ "spec": { "template": { "spec": pod } } }),
-            "CronJob" => json!({ "spec": { "schedule": "* * * * *", "jobTemplate": { "spec": { "template": { "spec": pod } } } } }),
-            "Ingress" => json!({ "spec": { "rules": [{ "host": "a.example", "http": { "paths": [{ "path": "/", "pathType": "Prefix", "backend": { "service": { "name": "web", "port": { "number": 80 } } } }] } }] } }),
-            "Role" | "ClusterRole" => json!({ "rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["get"] }] }),
-            "RoleBinding" | "ClusterRoleBinding" => json!({ "roleRef": { "kind": "Role", "name": "r", "apiGroup": "rbac.authorization.k8s.io" }, "subjects": [{ "kind": "ServiceAccount", "name": "s", "namespace": "default" }] }),
+            "CronJob" => {
+                json!({ "spec": { "schedule": "* * * * *", "jobTemplate": { "spec": { "template": { "spec": pod } } } } })
+            }
+            "Ingress" => {
+                json!({ "spec": { "rules": [{ "host": "a.example", "http": { "paths": [{ "path": "/", "pathType": "Prefix", "backend": { "service": { "name": "web", "port": { "number": 80 } } } }] } }] } })
+            }
+            "Role" | "ClusterRole" => {
+                json!({ "rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["get"] }] })
+            }
+            "RoleBinding" | "ClusterRoleBinding" => {
+                json!({ "roleRef": { "kind": "Role", "name": "r", "apiGroup": "rbac.authorization.k8s.io" }, "subjects": [{ "kind": "ServiceAccount", "name": "s", "namespace": "default" }] })
+            }
             "IngressClass" => json!({ "spec": { "controller": "kith.dev/ingress" } }),
-            "PodDisruptionBudget" => json!({ "spec": { "minAvailable": 1, "selector": { "matchLabels": { "app": "web" } } } }),
+            "PodDisruptionBudget" => {
+                json!({ "spec": { "minAvailable": 1, "selector": { "matchLabels": { "app": "web" } } } })
+            }
             _ => json!({}),
         }
     }
@@ -6524,17 +6606,22 @@ mod rules {
     }
 
     /// `true` when the rule applies: the write path accepts the manifest.
-    fn rule(manifest: &Value) -> Result<bool, String> {
+    fn rule(pair: &(Value, Value)) -> Result<bool, String> {
+        let manifest = &pair.0;
         // The request is read first: a body that does not parse (serde_json reads 128 levels) is not accepted.
         if serde_json::from_str::<Value>(&manifest.to_string()).is_err() {
             return Ok(false);
         }
-        let Some(kind) = kind_of(manifest) else { return Ok(false) };
+        let Some(kind) = kind_of(manifest) else {
+            return Ok(false);
+        };
         let name = manifest["metadata"]["name"].as_str().unwrap_or_default().to_string();
         // A name the store refuses is refused before the write path (the request's checks), so it is not this rule's.
         let valid = !name.is_empty()
             && name.len() <= 63
-            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
             && name.starts_with(|c: char| c.is_ascii_alphanumeric())
             && name.ends_with(|c: char| c.is_ascii_alphanumeric());
         if !valid {
@@ -6552,12 +6639,16 @@ mod rules {
             .map_err(|why| format!("the same file, accepted once, is refused again: {why}"))?;
         let twice = read_back(&stored(again)?, &primary)?;
         if twice != once {
-            return Err(format!("the second apply changed the stored object:\n    before {once}\n    after  {twice}"));
+            return Err(format!(
+                "the second apply changed the stored object:\n    before {once}\n    after  {twice}"
+            ));
         }
         // An object an older version stored has no managedFields: the first apply over it may
         // change it, but a second apply of the same file must not.
         let mut older = once.clone();
-        older["metadata"].as_object_mut().map(|meta| meta.remove("managedFields"));
+        older["metadata"]
+            .as_object_mut()
+            .map(|meta| meta.remove("managedFields"));
         let Ok((from_old, _)) = write(&store, kind, &name, Some(older.clone()), manifest) else {
             return Err("an object stored by an older version is refused by the same file".into());
         };
@@ -6570,20 +6661,144 @@ mod rules {
                 "over an object an older version stored, the second apply changed it again:\n    after first  {then}\n    after second {last}"
             ));
         }
+        second_manager(&once, &pair.1)?;
         Ok(true)
+    }
+
+    /// Two managers of one object, the second applying a different manifest over the first's result. Refused,
+    /// nothing changes. Taken, every field the first manager owns that the second does not touch (neither it
+    /// nor one of its ancestors or descendants) keeps its value.
+    fn second_manager(once: &Value, second: &Value) -> Result<(), String> {
+        let Ok(taken) = apply(Some(once.clone()), second.clone(), "other", "v1", false) else {
+            return Ok(());
+        };
+        let owned: BTreeSet<Path> = managers(once)
+            .into_iter()
+            .filter(|manager| manager.name == "rule")
+            .flat_map(|manager| manager.fields)
+            .collect();
+        // (A null is a field the second manifest names, to remove it: `leaves` leaves it out of the fields, so it is
+        // counted here. What a null over another manager's field does is open, see the report, not decided by this rule.)
+        let mut touched: Vec<Path> = fields_of(second).into_keys().collect();
+        fn nulls(at: &mut Path, value: &Value, out: &mut Vec<Path>) {
+            match value {
+                Value::Null => out.push(at.clone()),
+                Value::Object(map) => {
+                    for (field, value) in map {
+                        at.push(format!("f:{field}"));
+                        nulls(at, value, out);
+                        at.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+        nulls(&mut Vec::new(), second, &mut touched);
+        let (before, after) = (fields_of(once), fields_of(&taken));
+        for at in owned {
+            let shared = touched.iter().any(|t| t.starts_with(&at) || at.starts_with(t));
+            if !shared && before.get(&at) != after.get(&at) {
+                return Err(format!(
+                    "the first manager's {} changed under a second manager that does not set it: {:?} became {:?}",
+                    shown(&at),
+                    before.get(&at),
+                    after.get(&at)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Two different manifests of one object (the same kind and name): the second is the first with more
+    /// fields grafted in.
+    fn gen_pair(rng: &mut Rng) -> (Value, Value) {
+        let first = gen_manifest(rng);
+        let mut second = first.clone();
+        for _ in 0..1 + rng.below(3) {
+            graft(rng, &mut second, 4);
+        }
+        (first, second)
+    }
+
+    fn shrink_pair(pair: &(Value, Value)) -> Vec<(Value, Value)> {
+        let first = shrink(&pair.0).into_iter().map(|smaller| (smaller, pair.1.clone()));
+        let second = shrink(&pair.1).into_iter().map(|smaller| (pair.0.clone(), smaller));
+        first.chain(second).collect()
     }
 
     #[test]
     fn apply_round_trip_leaves_the_stored_object_unchanged() {
         let ran = check(
-            "apply then read back then apply again",
+            "apply then read back then apply again, and a second manager",
             40,
             1500,
             150,
-            gen_manifest,
-            shrink,
+            gen_pair,
+            shrink_pair,
             rule,
         );
         eprintln!("apply rule: {ran:?}");
+    }
+}
+
+/// The list-level directives of a strategic patch (a `replace` item, a keyed `delete`) and the refusal of
+/// an item a merge-keyed list cannot find again (what Kubernetes answers 422 to).
+#[cfg(test)]
+mod directives {
+    use super::*;
+
+    fn live() -> Value {
+        json!({ "containers": [{ "name": "a", "image": "x" }, { "name": "b", "image": "y" }] })
+    }
+
+    #[test]
+    fn strategic_list_directives_replace_and_delete() {
+        // A list-level replace in front of the items: the list is the patch's items, whatever it held.
+        let mut object = live();
+        patched(
+            &mut object,
+            json!({ "containers": [{ "$patch": "replace" }, { "name": "web", "image": "nginx" }] }),
+            true,
+        );
+        assert_eq!(object, json!({ "containers": [{ "name": "web", "image": "nginx" }] }));
+
+        // A replace alone empties the list.
+        let mut object = live();
+        patched(&mut object, json!({ "containers": [{ "$patch": "replace" }] }), true);
+        assert_eq!(object, json!({ "containers": [] }));
+
+        // A delete with its key takes that one item out.
+        let mut object = live();
+        patched(
+            &mut object,
+            json!({ "containers": [{ "$patch": "delete", "name": "a" }] }),
+            true,
+        );
+        assert_eq!(object, json!({ "containers": [{ "name": "b", "image": "y" }] }));
+    }
+
+    #[test]
+    fn a_keyless_item_in_a_merge_keyed_list_is_refused() {
+        assert!(keyless_item(&json!({ "containers": [{ "name": "a" }] })).is_none());
+        assert!(
+            keyless_item(&json!({ "containers": [{ "image": "x" }] })).is_some(),
+            "no name"
+        );
+        assert!(keyless_item(&json!({ "containers": [{ "$patch": "replace" }, { "name": "a" }] })).is_none());
+        assert!(
+            keyless_item(&json!({ "containers": [{ "$patch": "delete" }] })).is_some(),
+            "a delete needs its key"
+        );
+        // Nested, as a pod template has it.
+        let nested = json!({ "spec": { "template": { "spec": { "containers": [{ "image": "x" }] } } } });
+        assert!(keyless_item(&nested).is_some());
+        // A list that is not merged by key has no key to need.
+        assert!(keyless_item(&json!({ "args": [{ "x": 1 }] })).is_none());
+    }
+
+    #[test]
+    fn apply_refuses_a_keyless_item_in_a_merge_keyed_list() {
+        let config = json!({ "containers": [{ "image": "x" }] });
+        assert!(apply(None, config, "a", "v1", false).is_err());
     }
 }
