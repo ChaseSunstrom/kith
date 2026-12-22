@@ -350,7 +350,7 @@ pub fn admits(store: &Store, workload: &str, node: Option<&str>, from: IpAddr, p
         for rule in &spec.ingress {
             let allow = rule.action == PolicyAction::Allow;
             let fits = |peer: &Peer| {
-                if !allow && unreadable(peer, true) {
+                if !allow && unreadable(peer, Some(from)) {
                     return true;
                 }
                 let here = peer.node.as_deref().is_none_or(|name| Some(name) == node);
@@ -403,11 +403,16 @@ const EVERYTHING: [(IpAddr, u8); 2] = [
     (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
 ];
 
-/// Does the peer name a `cidr` that cannot be read, or that nothing is matched by: IPv4 on
-/// `ingress` (a caller comes from an IPv6 mesh address)? The API refuses one; this is one stored
-/// before it did. In a deny it fits everything (it must never fail open), in an allow nothing.
-fn unreadable(peer: &Peer, ingress: bool) -> bool {
-    let unmatched = |cidr: &str| parse_cidr(cidr).is_none_or(|(address, _)| ingress && address.is_ipv4());
+/// Does the peer name a `cidr` that cannot be read, or that a caller of `from` is not matched by
+/// at all? (`from`: the ingress caller, `None` for an egress rule.) A mesh caller comes from an
+/// IPv6 address, which no IPv4 cidr matches: a deny of one keeps it out, as a stored one always
+/// did (it must never fail open). A LAN client of a published port is IPv4, and an IPv4 cidr
+/// matches it as any other. In a deny such a peer fits everything, in an allow nothing.
+fn unreadable(peer: &Peer, from: Option<IpAddr>) -> bool {
+    let unmatched = |cidr: &str| match parse_cidr(cidr) {
+        None => true,
+        Some((address, _)) => matches!(from, Some(IpAddr::V6(_))) && address.is_ipv4(),
+    };
     peer.cidr.as_deref().is_some_and(unmatched)
 }
 
@@ -418,7 +423,7 @@ fn egress_rule(rule: &PolicyRule, prefix: Option<Ipv6Addr>) -> Option<Egress> {
         if allow && !told_apart(peer) {
             continue;
         }
-        if !allow && unreadable(peer, false) {
+        if !allow && unreadable(peer, None) {
             to.extend(EVERYTHING);
             continue;
         }
@@ -451,9 +456,39 @@ fn policies<'a>(store: &'a Store, target: &'a Resource) -> impl Iterator<Item = 
     })
 }
 
+/// Whether a stray connection from `from` (the ingress passed on what is not a node's own
+/// address) is served by the Service listeners: the mesh's sources, and with `--people` a
+/// person's (`Proxy::takes`); then which Services it reaches is `Proxy::place`'s.
+fn stray_served(proxy: &Proxy, from: IpAddr) -> bool {
+    proxy.takes(from, true)
+}
+
+/// What this node holds of a policy's egress rules, beyond the policy: `root` (kithd is root, the
+/// only one that writes them), and `selects_unheld` (the policy selects a Workload or Job with an
+/// exec or VM template, whose pods are not held: [`selects_unheld`]).
+#[derive(Clone, Copy)]
+struct Held {
+    root: bool,
+    selects_unheld: bool,
+}
+
+/// Whether `policy` selects a Workload or Job of its namespace with an exec or VM template: the
+/// egress rules are not written for those pods, so the policy's egress is not enforced for them.
+fn selects_unheld(store: &Store, policy: &Resource) -> bool {
+    let Ok(spec) = serde_json::from_value::<NetworkPolicySpec>(policy.spec.clone()) else {
+        return false;
+    };
+    ["Workload", "Job"].into_iter().flat_map(|kind| store.list(Some(kind))).any(|target| {
+        let has = |(label, value): (&String, &String)| target.metadata.labels.get(label) == Some(value);
+        let unheld = crate::controller::template_of(target)
+            .is_ok_and(|(template, _)| !template.exec.is_empty() || !template.vms.is_empty());
+        namespace(policy) == namespace(target) && spec.selector.iter().all(has) && unheld
+    })
+}
+
 /// What a NetworkPolicy's status is to be told, if it is not already.
-fn policy_unsaid(policy: &Resource, unsent: bool) -> Option<serde_json::Map<String, Value>> {
-    let report = policy_report(policy, unsent);
+fn policy_unsaid(policy: &Resource, unsent: bool, held: Held) -> Option<serde_json::Map<String, Value>> {
+    let report = policy_report(policy, unsent, held);
     if policy.status.as_ref() == Some(&report) {
         return None;
     }
@@ -463,10 +498,16 @@ fn policy_unsaid(policy: &Resource, unsent: bool) -> Option<serde_json::Map<Stri
     Some(fields)
 }
 
+/// Every peer of the rules, in their order.
+fn peers_of(rules: &[PolicyRule]) -> Vec<&Peer> {
+    rules.iter().flat_map(|rule| &rule.peers).collect()
+}
+
 /// What a NetworkPolicy's status says: whether all of it is enforced. `unsent`: this node's
 /// pods' tables could not be made again for a change of rules (`Pods::unsent`): a policy with
-/// egress rules is then not enforced for them yet.
-fn policy_report(policy: &Resource, unsent: bool) -> Value {
+/// egress rules is then not enforced for them yet. `held`: what this node writes of the egress
+/// rules (see [`Held`]): a policy with egress rules is not enforced where they are not written.
+fn policy_report(policy: &Resource, unsent: bool, held: Held) -> Value {
     // (`policies` skips one that cannot be read: the pods it was meant for are not held by it.)
     let Ok(spec) = serde_json::from_value::<NetworkPolicySpec>(policy.spec.clone()) else {
         return json!({ "state": "error", "message": "cannot read this NetworkPolicy: it holds no pod" });
@@ -474,6 +515,12 @@ fn policy_report(policy: &Resource, unsent: bool) -> Value {
     let mut gaps = Vec::new();
     if unsent && !spec.egress.is_empty() {
         gaps.push("egress not enforced yet: this node could not write its pods' rules (tried again)");
+    }
+    if !spec.egress.is_empty() && !held.root {
+        gaps.push("egress not enforced: nothing is written when kithd is not root");
+    }
+    if !spec.egress.is_empty() && held.selects_unheld {
+        gaps.push("egress not enforced for an exec or VM Workload or Job: its pods are not held");
     }
     // (Egress is enforced for a Workload's pods, by `egress_of`'s rules: a pod it holds
     // reaches only what they allow, its DNS included.)
@@ -489,14 +536,16 @@ fn policy_report(policy: &Resource, unsent: bool) -> Value {
              an allow rule lets none of them in, a deny rule keeps everybody out",
         );
     }
-    let cannot = |rules: &[PolicyRule], ingress| {
-        rules
-            .iter()
-            .flat_map(|rule| &rule.peers)
-            .any(|p| unreadable(p, ingress))
-    };
-    if cannot(&spec.ingress, true) || cannot(&spec.egress, false) {
+    let (ingress, egress) = (peers_of(&spec.ingress), peers_of(&spec.egress));
+    let unread = |p: &&Peer| p.cidr.as_deref().is_some_and(|cidr| parse_cidr(cidr).is_none());
+    if ingress.iter().any(unread) || egress.iter().any(unread) {
         gaps.push("a cidr cannot be read: a deny rule keeps everybody out, an allow rule lets nobody in");
+    }
+    // (A mesh caller comes from IPv6: an IPv4 cidr on ingress matches none of them, and is not
+    // unreadable for the published ports' LAN clients.)
+    let mesh_unmatched = |p: &&Peer| unreadable(p, Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+    if ingress.iter().any(|p| mesh_unmatched(p) && !unread(p)) {
+        gaps.push("an IPv4 cidr on ingress matches no mesh caller (IPv6): a deny keeps those out, an allow lets none in");
     }
     match gaps.is_empty() {
         // (A message from before has to go: fields that are not written stay.)
@@ -730,6 +779,7 @@ impl Proxy {
             if link.streams() >= receive::STREAMS {
                 return Ok(None);
             }
+            let heard = link.heard();
             let Ok(mut stream) = link.open() else { continue };
             if stream.tx.write(&asking).await.is_err() {
                 continue;
@@ -744,6 +794,11 @@ impl Proxy {
                 return Err(e);
             }
             if e.kind() == std::io::ErrorKind::TimedOut {
+                // (A link that heard from its node since the asking is moving: its other streams'
+                // bytes are not held up by this one's late answer, so only this stream fails.)
+                if link.heard() != heard && !link.is_down() {
+                    return Err(e);
+                }
                 link.close();
             }
             match unanswered(e, link.is_down() && attempt == 0, !early.is_empty()) {
@@ -1580,7 +1635,7 @@ pub async fn run(
                 else {
                     continue;
                 };
-                if kith_mesh::in_mesh(prefix, *from.ip()) {
+                if stray_served(&proxy, IpAddr::V6(*from.ip())) {
                     let proxy = proxy.clone();
                     tokio::spawn(async move { proxy.serve((IpAddr::V6(*at.ip()), at.port()), stream).await });
                 }
@@ -1704,8 +1759,13 @@ pub async fn run(
                     None => reports.push((key, fields)),
                 }
             }
+            let root = nix::unistd::getuid().is_root();
             for policy in state.store.list(Some("NetworkPolicy")) {
-                reports.extend(policy_unsaid(policy, unsent).map(|fields| (policy.key(), fields)));
+                let held = Held {
+                    root,
+                    selects_unheld: selects_unheld(&state.store, policy),
+                };
+                reports.extend(policy_unsaid(policy, unsent, held).map(|fields| (policy.key(), fields)));
             }
             // (Without a cluster nothing tells the Workload to sleep or wake: none is held.)
             let ports = if shared.cluster.is_some() {
@@ -2279,6 +2339,12 @@ fn thread_by(
 mod tests {
     use super::*;
 
+    /// A node whose kithd is root and whose policies select no exec or VM Workload.
+    const ROOT_HELD: Held = Held {
+        root: true,
+        selects_unheld: false,
+    };
+
     /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
     /// runtime to drop there (tokio panics on that).
     #[tokio::test]
@@ -2653,7 +2719,8 @@ spec:
         let key = "NetworkPolicy/default/p";
         // What the leader does: write what is not said yet, merged into the status as a Patch does.
         let settle = |store: &mut Store| -> Option<Value> {
-            let fields = policy_unsaid(store.get(key).unwrap(), false)?;
+            let held = ROOT_HELD;
+            let fields = policy_unsaid(store.get(key).unwrap(), false, held)?;
             let mut status = match store.get(key).unwrap().status.clone() {
                 Some(Value::Object(status)) => status,
                 _ => serde_json::Map::new(),
@@ -2680,6 +2747,77 @@ spec:
         let settled = settle(&mut store).unwrap();
         assert_eq!(settled, json!({ "state": "enforced", "message": null }));
         assert!(settle(&mut store).is_none());
+    }
+
+    /// A policy with egress rules is enforced only where they are written: a non-root kithd writes
+    /// none, and an exec or VM Workload is not held; a policy that selects only pods is enforced
+    /// as root, and an ingress-only one is enforced either way.
+    #[test]
+    fn an_egress_policy_is_partial_where_its_pods_are_not_held() {
+        let stored = |workload: &str, policy: &str| {
+            let mut store = Store::default();
+            for source in [workload, policy] {
+                for resource in Resource::from_source(source).unwrap() {
+                    store.put(resource.unwrap());
+                }
+            }
+            store
+        };
+        let pod = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    pod: true\n    containers: [{ name: main, image: example.org/web }]\n";
+        let exec = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    exec: [{ name: run, command: [sleep, inf] }]\n";
+        let vm = "apiVersion: kith.dev/v1\nkind: Job\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    confidential: true\n    vms: [{ name: vm, firmware: /usr/share/ovmf/OVMF.fd, disks: [{ path: /var/d.raw }], memory: 1Gi }]\n";
+        let egress = "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: p }\nspec:\n  selector: { app: web }\n  egress: [{ action: allow, peers: [{ cidr: '10.0.0.0/8' }] }]\n";
+        let ingress = "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: p }\nspec:\n  selector: { app: web }\n  ingress: [{ action: allow, peers: [{ cidr: 'fd00::/8' }] }]\n";
+        let state = |store: &Store, root: bool| {
+            let policy = store.get("NetworkPolicy/default/p").unwrap();
+            let held = Held { root, selects_unheld: selects_unheld(store, policy) };
+            policy_report(policy, false, held)["state"].clone()
+        };
+        let on_pods = stored(pod, egress);
+        assert_eq!(state(&on_pods, true), "enforced");
+        assert_eq!(state(&on_pods, false), "partial", "a non-root kithd writes no egress rules");
+        assert_eq!(state(&stored(exec, egress), true), "partial", "an exec Workload is not held");
+        assert_eq!(state(&stored(vm, egress), true), "partial", "a VM Job is not held");
+        let unselected = stored(exec, &egress.replace("app: web", "app: other"));
+        assert_eq!(state(&unselected, true), "enforced", "a policy that selects no exec or VM is not partial");
+        assert_eq!(state(&stored(exec, ingress), false), "enforced", "ingress is written by every kithd");
+    }
+
+    /// An IPv4 cidr on ingress matches a LAN client of a published port, which is IPv4, and no mesh
+    /// caller, which is IPv6: a deny of it keeps the mesh caller out, as a stored one always did.
+    #[test]
+    fn an_ipv4_cidr_on_ingress_matches_a_lan_client_and_keeps_a_mesh_caller_out() {
+        let mut store = Store::default();
+        for source in [
+            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    pod: true\n    containers: [{ name: main, image: example.org/web, ports: [{ port: 8080, publish: true }] }]\n",
+            "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: p }\nspec:\n  selector: { app: web }\n  ingress: [{ action: deny, peers: [{ cidr: '203.0.113.0/24' }] }, { action: allow }]\n",
+        ] {
+            for resource in Resource::from_source(source).unwrap() {
+                store.put(resource.unwrap());
+            }
+        }
+        let web = "Workload/default/web";
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        assert!(!admits(&store, web, None, ip("203.0.113.9"), 8080), "the LAN client it denies");
+        assert!(admits(&store, web, None, ip("192.0.2.7"), 8080), "a LAN client it does not");
+        assert!(!admits(&store, web, None, ip("fd12:3456:789a:1::5"), 8080), "a mesh caller stays denied");
+    }
+
+    /// A stray (the ingress passed on what is not a node's own address) is served for a mesh
+    /// source, and for a person only where `--people` lists the person, to the places it lists.
+    #[tokio::test]
+    async fn a_stray_is_served_for_the_mesh_and_for_a_person_only_with_people() {
+        let mut proxy = proxy_of(state_with_web("stray-served").await, 8080, "Workload/default/web", None);
+        let mesh = IpAddr::V6(kith_mesh::node_address(proxy.prefix, "b"));
+        let person: IpAddr = "100.89.0.5".parse().unwrap();
+        assert!(stray_served(&proxy, mesh));
+        assert!(!stray_served(&proxy, person), "without --people a person's stray is not served");
+        let web = kith_mesh::service_address(proxy.prefix, "default", "web");
+        let (people, _) = people_of(&[("100.89.0.5", &[(web, 443)])]);
+        proxy.people = Some(people);
+        assert!(stray_served(&proxy, person), "with --people the person's stray is served");
+        assert!(proxy.place(person, (web.into(), 443)).is_some(), "its listed port");
+        assert!(proxy.place(person, (web.into(), 80)).is_none(), "not one it does not list");
     }
 
     /// A policy whose peer cidr cannot be read: the API refuses one now, so it is written into
@@ -2725,7 +2863,7 @@ spec:
             "[{ action: deny, peers: [{ cidr: 'nonsense' }] }, { action: allow }]",
             none,
         );
-        let report = policy_report(store.get("NetworkPolicy/default/p").unwrap(), false);
+        let report = policy_report(store.get("NetworkPolicy/default/p").unwrap(), false, ROOT_HELD);
         assert_eq!(report["state"], "partial");
         assert!(
             report["message"].as_str().unwrap().contains("cannot be read"),
@@ -2842,7 +2980,7 @@ spec:
         assert!(!admits(&store, web, Some("b"), "fd01::1".parse().unwrap(), 9000));
         // Not for other workloads.
         assert!(asks(&store, other, "c", 1));
-        let report = policy_report(store.get("NetworkPolicy/default/web").unwrap(), false);
+        let report = policy_report(store.get("NetworkPolicy/default/web").unwrap(), false, ROOT_HELD);
         assert_eq!(report, json!({ "state": "enforced", "message": null }));
 
         // Peers by label cannot be told apart yet: allowing them lets nobody in, denying
@@ -2854,7 +2992,7 @@ spec:
             &policy("web", "[{ action: allow, peers: [{ selector: { app: other } }] }]"),
         );
         assert!(!asks(&labels, web, "a", 8080));
-        let report = policy_report(labels.get("NetworkPolicy/default/web").unwrap(), false);
+        let report = policy_report(labels.get("NetworkPolicy/default/web").unwrap(), false, ROOT_HELD);
         assert_eq!(report["state"], "partial");
         let rules = "[{ action: deny, peers: [{ namespace: other }] }, { action: allow }]";
         let mut denied = Store::default();
@@ -2955,7 +3093,7 @@ spec:
         let all = egress_of(&denied, web, Some(prefix)).unwrap();
         assert_eq!(all[0].to, vec![net("0.0.0.0/0"), net("::/0")]);
         // The status says egress is enforced.
-        let report = policy_report(store.get("NetworkPolicy/default/p").unwrap(), false);
+        let report = policy_report(store.get("NetworkPolicy/default/p").unwrap(), false, ROOT_HELD);
         assert_eq!(report["state"], "partial", "(the selector peer)");
         assert!(
             !report["message"]
@@ -2963,7 +3101,7 @@ spec:
                 .unwrap()
                 .contains("egress rules are not enforced")
         );
-        let report = policy_report(denied.get("NetworkPolicy/default/d").unwrap(), false);
+        let report = policy_report(denied.get("NetworkPolicy/default/d").unwrap(), false, ROOT_HELD);
         assert!(report["message"].as_str().unwrap().contains("cannot be told apart"));
         let mut plain = Store::default();
         apply(&mut plain, HOME);
@@ -2975,14 +3113,14 @@ spec:
                 "[{ action: allow, peers: [{ cidr: '10.0.0.0/8' }] }]",
             ),
         );
-        let report = policy_report(plain.get("NetworkPolicy/default/e").unwrap(), false);
+        let report = policy_report(plain.get("NetworkPolicy/default/e").unwrap(), false, ROOT_HELD);
         assert_eq!(report, json!({ "state": "enforced", "message": null }));
         // While this node's pods' tables could not be made again for it, egress is not enforced:
         // the status says so (a policy with no egress rule is not held back by it).
-        let report = policy_report(plain.get("NetworkPolicy/default/e").unwrap(), true);
+        let report = policy_report(plain.get("NetworkPolicy/default/e").unwrap(), true, ROOT_HELD);
         assert_eq!(report["state"], "partial");
         assert!(report["message"].as_str().unwrap().contains("egress not enforced yet"));
-        let report = policy_report(ingress.get("NetworkPolicy/default/i").unwrap(), true);
+        let report = policy_report(ingress.get("NetworkPolicy/default/i").unwrap(), true, ROOT_HELD);
         assert_eq!(report, json!({ "state": "enforced", "message": null }));
         // A policy that cannot be read holds no pod (`policies` skips it): the status is not enforced.
         // (The store refuses one, so this is one it holds from another version of the spec.)
@@ -2990,7 +3128,7 @@ spec:
         let written = json!({
             "apiVersion": "kith.dev/v1", "kind": "NetworkPolicy", "metadata": { "name": "x" }, "spec": spec,
         });
-        let report = policy_report(&serde_json::from_value(written).unwrap(), false);
+        let report = policy_report(&serde_json::from_value(written).unwrap(), false, ROOT_HELD);
         assert_eq!(report["state"], "error");
         assert!(report["message"].as_str().unwrap().contains("holds no pod"));
     }
