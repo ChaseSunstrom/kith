@@ -102,6 +102,9 @@ struct Slot {
     devices: Vec<PathBuf>,
     /// The read-only input database mounted for this generation, if any.
     input_db: Option<Box<Path>>,
+    /// Whether the input database is not written for the devices the slot has now (a write failed):
+    /// tried again at the next pass.
+    input_stale: bool,
     /// The dmem regions its GPU shares are a ceiling on, and the bytes of each (`claims::Granted`).
     dmem: Vec<(String, u64)>,
     /// The seat whose directory it has at `/run/seat`, and whether to read only.
@@ -1939,6 +1942,7 @@ impl Controller {
                             notes: template.annotations.clone(),
                             devices: devices.clone(),
                             input_db: None,
+                            input_stale: false,
                             dmem: dmem.clone(),
                             seat: seat.clone(),
                             volumes: mounts_of(unit, &volumes, replica),
@@ -2338,7 +2342,16 @@ impl Controller {
                     if !added.is_empty() || changed.contains(id) {
                         eprintln!("kithd: {id}: its input devices changed, and it has them as it runs");
                     }
-                    slot.devices = new.devices.clone();
+                    let before = std::mem::replace(&mut slot.devices, new.devices.clone());
+                    if before != slot.devices || slot.input_stale {
+                        match refresh_input(Path::new("/sys"), slot) {
+                            Ok(()) => slot.input_stale = false,
+                            Err(e) => {
+                                eprintln!("kithd: {id}: {e}: tried again at the next pass");
+                                slot.input_stale = true;
+                            }
+                        }
+                    }
                     slot.message = None;
                 }
                 // Still running: the comparison above does not replace it for this, so the plug
@@ -3755,6 +3768,17 @@ fn mount_input(state: &Path, sys: &Path, id: &str, slot: &mut Slot, unit: &mut U
     Ok(())
 }
 
+/// Writes again the input database `mount_input` made for a unit, for the input devices it has now:
+/// a plug or an unplug changes what a container sees of `/dev/input` at once, and so its database.
+/// A unit with none of its own (it mounts its own `/run/udev`, or has no input devices) is left alone.
+fn refresh_input(sys: &Path, slot: &Slot) -> Result<(), String> {
+    let Some(host) = slot.input_db.as_deref() else {
+        return Ok(());
+    };
+    let files = crate::udev::files(sys, &slot.devices).map_err(|e| format!("input capabilities: {e}"))?;
+    crate::files::write(host, &files, 0o444).map_err(|e| format!("input database: {e}"))
+}
+
 /// `mesh`: the cluster's mesh and this node's name, for a volume another node serves.
 async fn prepare(
     shared: &std::sync::Arc<Shared>,
@@ -4885,6 +4909,54 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         assert!(slot.input_db.is_none());
     }
 
+    /// The database follows the input devices a unit has as they are plugged and taken: a device
+    /// plugged in is listed at once and one taken out goes; a unit with no database of its own
+    /// (`input_db` None) is written nothing.
+    #[test]
+    fn refresh_input_follows_the_devices_plugged_and_taken() {
+        let root = crate::scratch::Scratch::new("udev-refresh");
+        let sys = root.join("sys");
+        for (event, minor, key) in [("event3", "67", "fffffffe"), ("event4", "68", "10000 0 0 0 0")] {
+            let node = sys.join("class/input").join(event);
+            let caps = node.join("device/capabilities");
+            std::fs::create_dir_all(&caps).unwrap();
+            std::fs::write(node.join("dev"), format!("13:{minor}\n")).unwrap();
+            std::fs::write(caps.join("key"), key).unwrap();
+            std::fs::write(caps.join("ev"), "7\n").unwrap();
+            std::fs::write(caps.join("rel"), "3\n").unwrap();
+        }
+        let id = "kith-w_default_desk_0_gui";
+        let mut slot = slot_of("Workload/default/desk", &["/dev/input/event3"], "gui");
+        let mut unit = Unit::default();
+        mount_input(&root, &sys, id, &mut slot, &mut unit).unwrap();
+        let data = unit.mounts[0].host.join("data");
+        let listed = || {
+            let mut names: Vec<String> = std::fs::read_dir(&data)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(listed(), ["c13:67"]);
+        slot.devices.push("/dev/input/event4".into());
+        refresh_input(&sys, &slot).unwrap();
+        assert_eq!(listed(), ["c13:67", "c13:68"]);
+        assert!(
+            std::fs::read_to_string(data.join("c13:68"))
+                .unwrap()
+                .contains("ID_INPUT_MOUSE=1")
+        );
+        slot.devices
+            .retain(|device| device.as_path() != Path::new("/dev/input/event3"));
+        refresh_input(&sys, &slot).unwrap();
+        assert_eq!(listed(), ["c13:68"]);
+        // (A unit with no database of its own is not written.)
+        let bare = slot_of("Workload/default/desk", &["/dev/input/event4"], "gui");
+        refresh_input(&sys, &bare).unwrap();
+        assert_eq!(listed(), ["c13:68"]);
+    }
+
     #[tokio::test]
     async fn delete_pod_stops_the_replica_and_starts_it_again_ignoring_policy() {
         let mut slots = BTreeMap::new();
@@ -4916,6 +4988,7 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
             notes: BTreeMap::new(),
             devices: devices.iter().map(PathBuf::from).collect(),
             input_db: None,
+            input_stale: false,
             dmem: Vec::new(),
             seat: None,
             volumes: Vec::new(),
