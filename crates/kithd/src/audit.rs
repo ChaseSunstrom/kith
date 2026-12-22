@@ -112,25 +112,35 @@ impl Audit {
     /// The last `lines` entries (at most [`MOST`]), oldest first: from the file moved
     /// aside too, when the one being written is short of them.
     pub fn tail(&self, lines: u64) -> std::io::Result<Vec<serde_json::Value>> {
-        let log = self.0.lock().expect("nothing panics holding the audit log");
+        // (Only the path is kept under the lock: reading and parsing the files is not `record`'s to wait for.)
+        let log = self
+            .0
+            .lock()
+            .expect("nothing panics holding the audit log")
+            .path
+            .clone();
         let lines = lines.min(MOST);
         let read = |path: &std::path::Path, lines: u64| -> std::io::Result<Vec<serde_json::Value>> {
-            // The last lines of the whole file: an entry can be longer than any window of it.
+            // The whole file is read: an entry can be longer than any window of it. Lines back from the
+            // end are taken until `lines` entries are read, so a torn line is passed over, not counted.
             let text = match std::fs::read(path) {
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
                 Err(e) => return Err(e),
             };
-            let all: Vec<&str> = text.lines().collect();
             let mut entries: Vec<serde_json::Value> = Vec::new();
             let mut unread = 0;
-            for line in &all[all.len().saturating_sub(lines as usize)..] {
+            for line in text.lines().rev() {
+                if entries.len() as u64 >= lines {
+                    break;
+                }
                 match serde_json::from_str(line) {
                     Ok(entry) => entries.push(entry),
                     // (A torn line, cut short by a failed write, is said of and not read.)
                     Err(_) => unread += 1,
                 }
             }
+            entries.reverse();
             if unread > 0 {
                 eprintln!(
                     "kithd: the audit log {}: {unread} line(s) could not be read",
@@ -143,13 +153,13 @@ impl Audit {
             }
             Ok(entries)
         };
-        let mut entries = read(&log.path, lines)?;
+        let mut entries = read(&log, lines)?;
         for n in 1..=KEPT {
             let missing = lines.saturating_sub(entries.len() as u64);
             if missing == 0 {
                 break;
             }
-            let mut older = read(&numbered(&log.path, n), missing)?;
+            let mut older = read(&numbered(&log, n), missing)?;
             older.append(&mut entries);
             entries = older;
         }
@@ -279,6 +289,39 @@ mod tests {
         );
         std::fs::remove_file(path.with_extension("log.1")).unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A torn line in the last lines is passed over, and the entries before it are still read: the
+    /// window is entries, not raw lines.
+    #[test]
+    fn audit_tail_passes_over_a_torn_line_in_its_window() {
+        let path = std::env::temp_dir().join(format!("kith-audit-window-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let audit = Audit::new(path.clone());
+        let entry = |verb: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"at": 1, "who": "x", "verb": verb, "what": [], "ok": true})
+            )
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{}{}{{\"at\":1,\"verb\":\"torn\"\n{}",
+                entry("a"),
+                entry("b"),
+                entry("c")
+            ),
+        )
+        .unwrap();
+        let verbs: Vec<String> = audit
+            .tail(3)
+            .unwrap()
+            .iter()
+            .map(|e| e["verb"].as_str().unwrap().to_string())
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(verbs, ["a", "b", "c"]);
     }
 
     /// An entry an older kithd wrote with thousands of names is longer than the reader's window
