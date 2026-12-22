@@ -453,14 +453,29 @@ pub(crate) fn tls_secret(host: &str, exposed: &Exposed) -> String {
 /// different revision. A missing Secret may be created with revision zero.
 const ISSUED: &str = "kith.dev/tls-issued-revision";
 
+#[derive(Clone, Copy)]
+enum Renewal {
+    Allowed(u64),
+    Uncertain(u64),
+}
+
 fn acme_revision(store: &Store, of: &Exposed, key: &str) -> Option<u64> {
-    let Some(held) = store.get(key) else { return Some(0) };
+    match renewal(store, of, key)? {
+        Renewal::Allowed(rev) => Some(rev),
+        Renewal::Uncertain(_) => None,
+    }
+}
+
+fn renewal(store: &Store, of: &Exposed, key: &str) -> Option<Renewal> {
+    let Some(held) = store.get(key) else {
+        return Some(Renewal::Allowed(0));
+    };
     let revision = held.metadata.revision?;
     if crate::releases::owner(held).is_some() || held.metadata.annotations.contains_key(crate::kube::SENT) {
         return None;
     }
     if let Some(issued) = held.metadata.annotations.get(ISSUED) {
-        return (issued.parse::<u64>().ok()? == revision).then_some(revision);
+        return (issued.parse::<u64>().ok()? == revision).then_some(Renewal::Allowed(revision));
     }
     // Before the annotation the issuing controller recorded the source and the
     // exact Secret on the Service. A newer edit, or a different owner, takes it back.
@@ -475,7 +490,50 @@ fn acme_revision(store: &Store, of: &Exposed, key: &str) -> Option<u64> {
     let changed = store.history(key).ok()?.last()?.at;
     // A later revision in the same second could have come from an
     // operator. Without a revision marker, leave that decision to them.
-    (changed < at || (changed == at && revision == 1)).then_some(revision)
+    if changed == at && revision > 1 {
+        Some(Renewal::Uncertain(revision))
+    } else {
+        // A recreated revision one cannot be the earlier, ambiguous
+        // renewal, even when both changes have the same timestamp.
+        (changed <= at && tls["state"] != "owner-unknown").then_some(Renewal::Allowed(revision))
+    }
+}
+
+/// The legacy ambiguity cannot be settled by another look at the same
+/// second. Keep the original issuance time, including across restarts.
+/// The two events live with this revision and never grow into a history.
+fn ownership_warning(service: &Resource, revision: u64, chain: &str, until: u64, at: u64) -> Option<Value> {
+    let previous = service.status.as_ref()?.get("tls")?;
+    let expiring = until.saturating_sub(at) < 30 * 86_400;
+    let certificate = crate::os::sha256(chain.as_bytes());
+    let same = previous["state"] == "owner-unknown"
+        && previous["uncertainRevision"] == revision
+        && previous["certificate"] == certificate;
+    if same && (!expiring || previous["events"][1]["reason"] == "Expiring") {
+        return None;
+    }
+    let first = if same {
+        previous["events"][0]["at"].as_u64().unwrap_or(at)
+    } else {
+        at
+    };
+    let mut events = vec![json!({"reason":"UnknownOwner", "at":first})];
+    if expiring {
+        events.push(json!({"reason":"Expiring", "at":at}));
+    }
+    let name = &service.metadata.name;
+    let namespace = service.metadata.namespace.as_deref()?;
+    let renew =
+        format!("kith renew-tls {name} --namespace {namespace} --revision {revision} --certificate {certificate}");
+    let mut tls = json!({
+        "state":"owner-unknown", "source":previous["source"], "secret":previous["secret"],
+        "at":previous["at"], "uncertainRevision":revision, "expires":kith_api::store::rfc3339(until),
+        "events":events, "renew":renew, "certificate":certificate
+    });
+    if let Some(issued) = previous.get("issuedAt") {
+        tls["issuedAt"] = issued.clone();
+    }
+    Some(tls)
 }
 
 /// The leader checks a node's direct TLS proposal against its own copy before
@@ -1232,15 +1290,43 @@ fn look_at(store: &Store, prefix: Ipv6Addr, web: &Web, view: bool, at: u64) -> L
             .as_ref()
             .and_then(|read| read.cert.first())
             .is_some_and(|leaf| kept_leaf(leaf, host, exposed.cluster, at));
-        if !kept {
-            // (A LAN name is no authority's to certify: the node that holds the LAN CA makes it.)
-            if !host.ends_with(LAN_SUFFIX) && (exposed.cluster || acme_revision(store, exposed, &key).is_some()) {
-                wanting.push((host.clone(), exposed.clone()));
-            }
+        let public = !host.ends_with(LAN_SUFFIX);
+        let decision = if public && !exposed.cluster {
+            renewal(store, exposed, &key)
         } else {
+            None
+        };
+        let service = store.get(&exposed.service);
+        if let Some(Renewal::Uncertain(revision)) = decision {
+            if let Some(service) = service
+                && let Some(chain) = held.get("tls.crt")
+                && let Some((_, end)) = read.as_ref().and_then(|r| validity(r.cert.first()?)).or_else(|| {
+                    // We can still read the expiry if the paired key is missing.
+                    use rustls::pki_types::{CertificateDer, pem::PemObject};
+                    validity(&CertificateDer::from_pem_slice(chain.as_bytes()).ok()?)
+                })
+                && let Some(tls) = ownership_warning(service, revision, chain, end, at)
+            {
+                naming.push((exposed.service.clone(), tls));
+            }
+        } else if public
+            && service
+                .and_then(|s| s.status.as_ref())
+                .is_some_and(|s| s["tls"]["state"] == "owner-unknown")
+        {
+            // Retire a warning even if there is no issuer running yet.
+            let tls = match decision {
+                Some(Renewal::Allowed(rev)) if rev != 0 => {
+                    json!({"state":"ready", "secret":key, "source":"acme", "revision":rev})
+                }
+                _ if read.is_some() => json!({"state":"ready", "secret":key, "source":"applied"}),
+                _ => json!({"state":"pending", "secret":key}),
+            };
+            naming.push((exposed.service.clone(), tls));
+        } else if kept {
             // One that is good was applied by hand or ordered earlier: either way the
             // status says which Secret it is, once.
-            let status = store.get(&exposed.service).and_then(|service| service.status.as_ref());
+            let status = service.and_then(|service| service.status.as_ref());
             // (Not while a node's order is under way: that node says so itself, as `acme`,
             // and two answers would race.)
             let ordering = status.is_some_and(|status| {
@@ -1258,6 +1344,9 @@ fn look_at(store: &Store, prefix: Ipv6Addr, web: &Web, view: bool, at: u64) -> L
                 let said = json!({ "state": "ready", "secret": key, "source": "applied" });
                 naming.push((exposed.service.clone(), said));
             }
+        }
+        if !kept && public && (exposed.cluster || matches!(decision, Some(Renewal::Allowed(_)))) {
+            wanting.push((host.clone(), exposed.clone()));
         }
         // (One that has run out is still shown: the client then says what is wrong.)
         if let Some(read) = read {
@@ -1480,7 +1569,7 @@ pub(crate) fn starting_order(command: &kith_store::Command) -> Option<&str> {
 /// The local issuer and the leader use the same last order. A cluster certificate
 /// cost no external order. An issuer that left cannot finish its outstanding order.
 fn last_order(store: &Store, tls: &Value, leader: Option<kith_store::NodeId>) -> Option<u64> {
-    if tls["source"] == "cluster" && tls["state"] == "ready" {
+    if tls["state"] == "owner-unknown" || (tls["source"] == "cluster" && tls["state"] == "ready") {
         return None;
     }
     if tls["state"] == "ordering" {
@@ -2053,8 +2142,20 @@ pub async fn run(
         }
         // Who orders: a control node that serves ingress, and the leader for the workers that do.
         let orders = !worker && (served.is_some() || (leads && wanted));
-        if orders {
-            for (service, tls) in naming {
+        for (service, tls) in naming {
+            // A single observer records both thresholds, even when the
+            // cluster has no control node configured to place orders.
+            let warning = tls["state"] == "owner-unknown"
+                || shared
+                    .store
+                    .lock()
+                    .expect("nothing panics holding the store")
+                    .store
+                    .get(&service)
+                    .and_then(|s| s.status.as_ref())
+                    .is_some_and(|s| s["tls"]["state"] == "owner-unknown");
+            let report = if warning { leads } else { orders };
+            if report {
                 say(&shared, &service, tls).await;
             }
         }
@@ -5185,6 +5286,186 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
                 lan
             );
         }
+    }
+
+    #[test]
+    fn recreating_the_same_revision_refreshes_the_certificate_in_the_warning() {
+        let host = "nas.example.org";
+        let mut store = Store::default();
+        store.at(Some(10));
+        let service = Resource::from_source(&exposed_service("nas", host))
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let name = service.key();
+        store.apply(service).unwrap();
+        let key = "Secret/shop/tls-nas.example.org";
+        store
+            .set_status(
+                &name,
+                Some(json!({"tls":{"source":"acme","secret":key,"state":"ready","at":10}})),
+            )
+            .unwrap();
+        let mut first = None;
+        for _ in 0..2 {
+            store
+                .apply(tls_resource(key, json!({"tls.crt":"retired"})).unwrap())
+                .unwrap();
+            if first.is_some() {
+                let of = exposed(&store, kith_mesh::prefix(b"ca")).0.remove(host).unwrap();
+                assert_eq!(
+                    acme_revision(&store, &of, key),
+                    None,
+                    "a recreation is not the original issuance"
+                );
+            }
+            let (chain, private) = other_issuers_certificate(host);
+            store
+                .apply(tls_resource(key, json!({"tls.crt":chain, "tls.key":private})).unwrap())
+                .unwrap();
+            let (wanted, _, changes) = look_at(&store, kith_mesh::prefix(b"ca"), &Web::default(), false, now());
+            assert!(wanted.is_empty());
+            assert_eq!(changes.len(), 1);
+            let tls = &changes[0].1;
+            assert_eq!(tls["uncertainRevision"], 2);
+            assert_eq!(tls["certificate"], crate::os::sha256(chain.as_bytes()));
+            assert_ne!(first.as_ref(), Some(&tls["renew"]));
+            first = Some(tls["renew"].clone());
+            store.set_status(&name, Some(json!({"tls":tls}))).unwrap();
+            store.delete(key).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_renewal_warns_twice_and_keeps_serving_until_opt_in() {
+        const DAY: u64 = 86_400;
+        let host = "legacy.example.org";
+        let shared = leader_with_services("legacy-expiry", &exposed_service("nas", host)).await;
+        let prefix = crate::mesh::prefix(&shared.cluster.as_ref().unwrap().me.ca);
+        let of = exposed_of(&shared, host);
+        let key = tls_secret(host, &of);
+        let pair = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![host.into()]).unwrap();
+        let clock = std::time::SystemTime::now();
+        params.not_before = (clock - Duration::from_secs(61 * DAY)).into();
+        params.not_after = (clock + Duration::from_secs(29 * DAY)).into();
+        let cert = params.self_signed(&pair).unwrap();
+        let (start, end) = validity(cert.der()).unwrap();
+        let secrets = [
+            json!({"tls.crt": "retired"}),
+            json!({"tls.crt": cert.pem(), "tls.key": pair.serialize_pem()}),
+        ];
+        for data in secrets {
+            let resource = tls_resource(&key, data).unwrap();
+            shared
+                .submit(kith_store::Command::Apply {
+                    resources: vec![resource],
+                    at: start,
+                })
+                .await
+                .unwrap();
+        }
+        let held = || shared.store.lock().unwrap().store.get(&key).unwrap().clone();
+        let changed = shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .history(&key)
+            .unwrap()
+            .last()
+            .unwrap()
+            .at;
+        assert_eq!(held().metadata.revision, Some(2));
+        assert!(
+            say(
+                &shared,
+                &of.service,
+                json!({"source":"acme", "at":changed, "secret":key, "state":"ready"})
+            )
+            .await
+        );
+        let inspect = |at| {
+            let state = shared.store.lock().unwrap();
+            let web = Web::default();
+            let (wanting, _, changes) = look_at(&state.store, prefix, &web, false, at);
+            assert!(web.certificates.0.lock().unwrap().contains_key(host));
+            (wanting, changes)
+        };
+        for (days, count) in [(30, 1), (29, 2)] {
+            let at = end - days * DAY;
+            let (wanting, changes) = inspect(at);
+            assert!(wanting.is_empty());
+            assert_eq!(
+                changes.len(),
+                1,
+                "the operator needs an ownership warning at {days} days"
+            );
+            let (name, tls) = &changes[0];
+            assert_eq!(name, &of.service);
+            assert_eq!(tls["state"], "owner-unknown");
+            assert_eq!(tls["expires"], kith_api::store::rfc3339(end));
+            assert_eq!(tls["uncertainRevision"], 2);
+            assert!(
+                tls["renew"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("kith renew-tls nas --namespace shop --revision 2 --certificate ")
+            );
+            assert_eq!(tls["events"].as_array().unwrap().len(), count);
+            assert_eq!(tls["events"][0]["reason"], "UnknownOwner");
+            assert_eq!(tls["events"][0]["at"], end - 30 * DAY);
+            if count == 2 {
+                assert_eq!(tls["events"][1]["reason"], "Expiring");
+                assert_eq!(tls["events"][1]["at"], at);
+            }
+            assert!(say(&shared, name, tls.clone()).await);
+            assert!(inspect(at).1.is_empty(), "a fresh observer must not repeat an event");
+        }
+        for at in [start, end, end + DAY] {
+            let (wanting, changes) = inspect(at);
+            assert!(wanting.is_empty() && changes.is_empty());
+        }
+        let (base, asked) = crate::acme::tests::authority(host, |_, answer| answer.clone()).await;
+        let batch = || {
+            order_batch(
+                shared.clone(),
+                prefix,
+                Arc::new(AtomicBool::new(false)),
+                format!("{base}/directory"),
+                Some(acme::Account::from_pkcs8(&acme::Account::generate().unwrap()).unwrap()),
+                vec![(host.into(), of.clone())],
+                false,
+                0,
+                Batch::default(),
+            )
+        };
+        batch().await;
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "even a queued order must recheck ownership"
+        );
+        let mut adopted = held();
+        assert_eq!(adopted.metadata.revision, Some(2));
+        adopted.metadata.annotations.insert(ISSUED.into(), "3".into());
+        shared
+            .submit(kith_store::Command::Apply {
+                resources: vec![adopted],
+                at: now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(inspect(end - 29 * DAY).0.len(), 1);
+        batch().await;
+        assert!(!asked.lock().unwrap().is_empty());
+        let renewed = held();
+        assert_eq!(renewed.metadata.revision, Some(4));
+        assert_eq!(renewed.metadata.annotations[ISSUED], "4");
+        assert!(renewed.spec["data"]["tls.crt"] != cert.pem());
+        let state = shared.store.lock().unwrap();
+        let tls = &state.store.get(&of.service).unwrap().status.as_ref().unwrap()["tls"];
+        assert_eq!(tls["state"], "ready");
+        assert!(tls.get("renew").is_none());
     }
 
     /// A batch asked to halt orders no host, and gives its state back whole: `tried` is kept for when this node

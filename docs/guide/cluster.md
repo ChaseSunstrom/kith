@@ -481,10 +481,17 @@ a minute of their being free, with no restart; certificates are made and renewed
   gives the Secret a new revision, so an order already in progress cannot replace
   your edit. Older certificates use the issuer and time recorded on the Service.
   On an older Secret without a revision marker, a second or later revision
-  written in the same second as the recorded issue is ambiguous. Kith leaves
-  it alone. Check who owns the certificate before it expires. If you want Kith
-  to take over, back up the Secret and remove it when ready for a fresh order.
-  The host may be without its certificate until the order completes.
+  written in the same second as the recorded issue could be a renewal or
+  your own edit. Kith keeps serving it and waits for your decision.
+  `kith get service` shows “TLS owner unknown”, the expiry date and the
+  complete `kith renew-tls` command for that certificate. The Service records
+  one event when it finds the uncertainty and a second when fewer than 30 days
+  remain. Read both in `status.tls.events` with `kith get service/NAME -o yaml`.
+  Check who owns the certificate. To keep managing it yourself, replace it
+  before it expires. To let ACME renew it, run the displayed command once.
+  It checks the namespace, Service, Secret revision and certificate, and
+  changes only the renewal annotation. You need permission to read and apply
+  the Secret. The current certificate stays in place until renewal succeeds.
 - **A name only the LAN knows:** `expose.issuer: cluster` (the default is `acme`) has a CA of
   the cluster's own sign the host's certificate, with no authority asked: the node that holds
   the CA key makes it for 30 days, keeps it in `tls-<host>`, says `tls.source: cluster` in the

@@ -98,6 +98,19 @@ enum Command {
         #[arg(short, long)]
         watch: bool,
     },
+    /// Hand the exact legacy certificate named by kith get to ACME for renewal
+    RenewTls {
+        /// The Service whose TLS owner is unknown
+        service: String,
+        #[arg(short, long)]
+        namespace: String,
+        /// The current Secret revision
+        #[arg(long)]
+        revision: u64,
+        /// SHA-256 of the certificate chain shown by the warning
+        #[arg(long)]
+        certificate: String,
+    },
     /// Delete a resource and its history
     Delete {
         #[command(flatten)]
@@ -1896,6 +1909,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 println!("{} {what} (revision {revision}){dry}", change.after.key());
             }
         }
+        Command::RenewTls {
+            service,
+            namespace,
+            revision,
+            certificate,
+        } => {
+            renew_tls(&backend()?, &service, &namespace, revision, &certificate)?;
+        }
         Command::Get {
             target,
             name,
@@ -3245,6 +3266,66 @@ fn pull_text(pull: &serde_json::Value) -> Option<String> {
     ))
 }
 
+/// Derive the command from typed fields. Never suggest running text supplied
+/// by a status writer.
+fn renewal_command(service: &Resource) -> Option<String> {
+    let tls = service.status.as_ref()?.get("tls")?;
+    if service.kind != "Service" || tls["state"] != "owner-unknown" {
+        return None;
+    }
+    let name = &service.metadata.name;
+    let namespace = service.metadata.namespace.as_deref()?;
+    kith_api::check_name(name).ok()?;
+    kith_api::check_name(namespace).ok()?;
+    let revision = tls["uncertainRevision"].as_u64()?;
+    let certificate = tls["certificate"].as_str()?;
+    if revision < 2 || certificate.len() != 64 || !certificate.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!(
+        "kith renew-tls {name} --namespace {namespace} --revision {revision} --certificate {certificate}"
+    ))
+}
+
+/// An ordinary conditional Secret apply. Preserve the contents and the
+/// operator's other metadata. The next edit invalidates this consent.
+fn renew_tls(backend: &Backend, name: &str, namespace: &str, revision: u64, certificate: &str) -> Result<(), String> {
+    const ISSUED: &str = "kith.dev/tls-issued-revision";
+    kith_api::check_name(name).or_else(fail)?;
+    kith_api::check_name(namespace).or_else(fail)?;
+    let service = backend.get(&format!("Service/{namespace}/{name}"))?;
+    let stale = "error: the certificate or its owner changed. Check the Service again with kith get";
+    let tls = service.status.as_ref().and_then(|s| s.get("tls")).ok_or(stale)?;
+    let expose = &service.spec["expose"];
+    let host = expose["host"].as_str().ok_or(stale)?.to_ascii_lowercase();
+    let key = format!("Secret/{namespace}/tls-{host}");
+    if renewal_command(&service).is_none()
+        || expose["issuer"] == "cluster"
+        || tls["secret"] != key
+        || tls["uncertainRevision"] != revision
+        || tls["certificate"] != certificate
+    {
+        return Err(stale.into());
+    }
+    let mut secret = backend.get(&key)?;
+    let chain = secret.spec["data"]["tls.crt"].as_str().ok_or(stale)?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, chain.as_bytes());
+    let actual: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    if actual != certificate
+        || secret.metadata.revision != Some(revision)
+        || [ISSUED, "kith.dev/owned-by", "kube.kith.dev/sent"]
+            .iter()
+            .any(|k| secret.metadata.annotations.contains_key(*k))
+    {
+        return Err(stale.into());
+    }
+    let next = revision.checked_add(1).ok_or(stale)?;
+    secret.metadata.annotations.insert(ISSUED.into(), next.to_string());
+    backend.apply(vec![secret], false)?;
+    println!("{key} enabled for ACME renewal at revision {next}");
+    Ok(())
+}
+
 /// The STATUS column: what a controller reported, in a few words.
 fn status_summary(resource: &Resource) -> String {
     // First line only, and nothing that could drive the terminal: messages quote image names and output.
@@ -3263,6 +3344,13 @@ fn status_summary(resource: &Resource) -> String {
     let Some(status) = &resource.status else {
         return String::new();
     };
+    if let Some(command) = renewal_command(resource) {
+        let expiry = status["tls"]["expires"]
+            .as_str()
+            .map(clean)
+            .unwrap_or_else(|| "unknown".into());
+        return format!("TLS owner unknown, expiry {expiry}. To allow renewal, run {command}");
+    }
     match (status["ready"].as_u64(), status["replicas"].as_u64()) {
         (Some(ready), Some(replicas)) => {
             // Why it is not ready, if a container said so.

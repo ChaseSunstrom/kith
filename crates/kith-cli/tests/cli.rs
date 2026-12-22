@@ -42,6 +42,109 @@ impl Sandbox {
 }
 
 #[test]
+fn renew_tls_binds_the_warning_to_one_secret_and_never_prints_its_data() {
+    use kith_api::store::FileStore;
+    use serde_json::json;
+    let sb = Sandbox::new("renew-tls");
+    let path = sb.path().join("store/store.json");
+    let mut file = FileStore::open(&path).unwrap();
+    let service = "Service/shop/nas";
+    let key = "Secret/shop/tls-nas.example.org";
+    let apply = |store: &mut FileStore, value| {
+        store.store.apply(serde_json::from_value(value).unwrap()).unwrap();
+    };
+    apply(
+        &mut file,
+        json!({
+            "apiVersion":"kith.dev/v1","kind":"Service","metadata":{"name":"nas","namespace":"shop"},
+            "spec":{"selector":{"app":"nas"},"ports":[{"port":80}],"expose":{"host":"nas.example.org","via":"edge"}}
+        }),
+    );
+    for cert in ["first", "replacement"] {
+        apply(
+            &mut file,
+            json!({
+                "apiVersion":"kith.dev/v1","kind":"Secret",
+                "metadata":{"name":"tls-nas.example.org","namespace":"shop","labels":{"keep":"me"},"annotations":{"keep":"me"}},
+                "spec":{"data":{"tls.crt":cert,"tls.key":"fixture-private-value","another":"keep"}}
+            }),
+        );
+    }
+    let certificate: String = ring::digest::digest(&ring::digest::SHA256, b"replacement")
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let command = format!("kith renew-tls nas --namespace shop --revision 2 --certificate {certificate}");
+    file.store
+        .set_status(
+            service,
+            Some(json!({"tls":{
+                "state":"owner-unknown", "source":"acme", "at":123, "expires":"2027-01-03T00:00:00Z",
+                "secret":key, "uncertainRevision":2, "renew":command, "certificate":certificate
+            }})),
+        )
+        .unwrap();
+    file.save().unwrap();
+    let original = file.store.get(key).unwrap().clone();
+    drop(file);
+    let run = |args: &[&str]| {
+        let (code, out, err) = sb.kith(args);
+        for text in [&out, &err] {
+            assert!(!text.contains("fixture-private-value") && !text.contains("replacement"));
+        }
+        (code, out, err)
+    };
+    let (code, out, err) = run(&["get", "service", "--namespace", "shop"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("TLS owner unknown") && out.contains("2027-01-03T00:00:00Z") && out.contains(&command),
+        "{out}"
+    );
+    let args: Vec<_> = command.split_whitespace().skip(1).collect();
+    let before = std::fs::read(&path).unwrap();
+    for (index, value) in [(5, "1"), (7, "old"), (3, "unrelated")] {
+        let mut stale = args.clone();
+        stale[index] = value;
+        assert_ne!(run(&stale).0, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let (code, _, err) = run(&args);
+    assert_eq!(code, 0, "{err}");
+    let file = FileStore::open(&path).unwrap();
+    let mut expected = original;
+    expected.metadata.revision = Some(3);
+    expected
+        .metadata
+        .annotations
+        .insert("kith.dev/tls-issued-revision".into(), "3".into());
+    assert!(
+        file.store.get(key) == Some(&expected),
+        "only the marker and revision change"
+    );
+    drop(file);
+    let after = std::fs::read(&path).unwrap();
+    assert_ne!(run(&args).0, 0);
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+    // The old command and the Service warning still match. The Secret
+    // has since been recreated, including the original revision number.
+    let mut file = FileStore::open(&path).unwrap();
+    file.store.delete(key).unwrap();
+    for cert in ["first", "different"] {
+        let mut next = expected.clone();
+        next.metadata.revision = None;
+        next.metadata.annotations.remove("kith.dev/tls-issued-revision");
+        next.spec["data"]["tls.crt"] = json!(cert);
+        file.store.apply(next).unwrap();
+    }
+    file.save().unwrap();
+    drop(file);
+    let after = std::fs::read(&path).unwrap();
+    assert_ne!(run(&args).0, 0);
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+}
+
+#[test]
 fn controller_set_refuses_a_concurrent_edit() {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
