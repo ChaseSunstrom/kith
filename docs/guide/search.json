@@ -87,6 +87,7 @@
 {"u":"guide/api.html#kiths-own-language","t":"Resources and the language","h":"kith's own language"},
 {"u":"guide/api.html#syntax","t":"Resources and the language","h":"Syntax"},
 {"u":"guide/api.html#watching-for-changes","t":"Resources and the language","h":"Watching for changes"},
+{"u":"guide/api.html#going-back-to-a-revision","t":"Resources and the language","h":"Going back to a revision"},
 {"u":"guide/api.html#kinds-of-your-own","t":"Resources and the language","h":"Kinds of your own"},
 {"u":"guide/api.html#controllers-and-admission-in-webassembly","t":"Resources and the language","h":"Controllers and admission, in WebAssembly"},
 {"u":"guide/kubernetes.html","t":"Coming from Kubernetes, Helm, Proxmox or compose","h":""},
