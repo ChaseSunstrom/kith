@@ -40,6 +40,8 @@ use tokio::sync::watch;
 
 /// On how many nodes, when the Blob does not say.
 const COPIES: usize = 2;
+/// How many blob copies a node runs at once.
+const FETCHES: usize = 3;
 /// How often a node looks at what it should hold.
 const ROUND: Duration = Duration::from_secs(3);
 /// A node not heard from for this long is not given blobs to hold.
@@ -414,36 +416,59 @@ async fn fetch(client: &reqwest::Client, address: &str, name: &str, dir: &Path) 
     incoming.keep(Some(name)).map(drop)
 }
 
-/// Fetch at most three blobs at once. Each still shares its in-flight copy
-/// with other readers. A bad source does not stop the rest of the round.
+/// Starts the copy of blob `name` as a task of `copies`, from the nodes of `from` that have an
+/// address. Each still shares its in-flight copy with other readers; a bad source ends only its
+/// own task, and the rounds go on.
+fn start_copy(
+    copies: &mut tokio::task::JoinSet<Result<(), String>>,
+    client: &reqwest::Client,
+    dir: &Path,
+    addresses: &BTreeMap<String, String>,
+    name: String,
+    from: Vec<String>,
+) -> tokio::task::Id {
+    let from: Vec<(String, String)> = from
+        .into_iter()
+        .filter_map(|node| {
+            let address = addresses.get(&node)?;
+            Some((node, address.clone()))
+        })
+        .collect();
+    let (client, dir) = (client.clone(), dir.to_path_buf());
+    copies
+        .spawn(async move {
+            if from.is_empty() {
+                return Ok(());
+            }
+            copied(&client, &dir, &name, from).await
+        })
+        .id()
+}
+
+/// Runs one round's copies to their end, `FETCHES` at once, and says the last error: the rounds run
+/// them across rounds (`run`); the tests read a round's copies whole, through the same `start_copy`.
+#[cfg(test)]
 async fn fetch_many(
     client: &reqwest::Client,
     dir: &Path,
     addresses: &BTreeMap<String, String>,
     fetches: Vec<(String, Vec<String>)>,
 ) -> String {
-    let mut copies = futures_util::stream::iter(fetches)
-        .map(|(name, from)| async move {
-            let from: Vec<_> = from
-                .into_iter()
-                .filter_map(|node| {
-                    let address = addresses.get(&node)?;
-                    Some((node, address.clone()))
-                })
-                .collect();
-            if from.is_empty() {
-                return Ok(());
-            }
-            copied(client, dir, &name, from).await
-        })
-        .buffer_unordered(3);
+    let mut copies: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let mut waiting = fetches.into_iter();
     let mut saying = String::new();
-    while let Some(result) = copies.next().await {
-        if let Err(e) = result {
-            saying = e;
+    loop {
+        while copies.len() < FETCHES {
+            let Some((name, from)) = waiting.next() else { break };
+            start_copy(&mut copies, client, dir, addresses, name, from);
+        }
+        match copies.join_next().await {
+            Some(Ok(Err(e))) => saying = e,
+            Some(Err(e)) => saying = e.to_string(),
+            Some(Ok(Ok(()))) => {}
+            None => return saying,
         }
     }
-    saying
 }
 
 /// Keeps what this node should hold, lets go of what it need not, and says which it has.
@@ -453,18 +478,14 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let mut scrub = Scrub::default();
     // The blobs a Blob has named since this kithd started.
     let mut named_once: BTreeSet<String> = BTreeSet::new();
-    // The copies a round started, which run beside the rounds: one at a time, and ended when this
-    // node stops.
-    let mut fetching: Option<tokio::task::JoinHandle<String>> = None;
+    // The copies in flight, kept across rounds: at most `FETCHES` at once, each named once. They are
+    // ended with this loop (a JoinSet aborts what it holds when it is dropped).
+    let mut copies: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let mut flying: BTreeMap<tokio::task::Id, String> = BTreeMap::new();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(ROUND) => {}
-            _ = stopping.changed() => {
-                if let Some(task) = fetching.take() {
-                    task.abort();
-                }
-                return;
-            }
+            _ = stopping.changed() => return,
         }
         let (wants, addresses, workers) = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -504,23 +525,34 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         for name in removes {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        // (A copy that is still going says nothing new: what it says comes when it ends. Its
-        // round does not wait for it, so what this node holds is said at each round meanwhile.)
-        let mut saying = match fetching.take() {
-            Some(task) if task.is_finished() => task.await.unwrap_or_else(|e| e.to_string()),
-            Some(task) => {
-                fetching = Some(task);
-                said.clone()
+        // (What the copies that ended since the last round said. A copy still going says nothing yet,
+        // and does not hold the round: what this node holds is said at each round meanwhile.)
+        let mut saying = String::new();
+        while let Some(ended) = copies.try_join_next_with_id() {
+            match ended {
+                Ok((id, answer)) => {
+                    flying.remove(&id);
+                    if let Err(e) = answer {
+                        saying = e;
+                    }
+                }
+                Err(e) => {
+                    flying.remove(&e.id());
+                    saying = e.to_string();
+                }
             }
-            None => String::new(),
-        };
-        if fetching.is_none()
-            && let Some(cluster) = &shared.cluster
-        {
-            let (client, copies_dir, addresses) = (cluster.client.clone(), dir.clone(), addresses.clone());
-            fetching = Some(tokio::spawn(async move {
-                fetch_many(&client, &copies_dir, &addresses, fetches).await
-            }));
+        }
+        if let Some(cluster) = &shared.cluster {
+            for (name, from) in fetches {
+                if flying.len() >= FETCHES {
+                    break;
+                }
+                if flying.values().any(|copying| *copying == name) {
+                    continue;
+                }
+                let id = start_copy(&mut copies, &cluster.client, &dir, &addresses, name.clone(), from);
+                flying.insert(id, name);
+            }
         }
         // Read again, and nothing awaited from here to the removals: a Blob put while this
         // node was fetching is seen, and so is what the others said meanwhile.
