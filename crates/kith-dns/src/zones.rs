@@ -2,7 +2,7 @@
 
 use crate::blocklist::Block;
 use crate::wire::{NXDOMAIN, SERVFAIL, valid_name};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
@@ -109,15 +109,41 @@ impl Records {
             return Err(format!("TXT record over {MAX_TXT} bytes"));
         }
         r.name = key(&r.name);
-        let set = self.by_name.entry(r.name.clone()).or_default();
-        if set.iter().filter(|x| x.data.rtype() == r.data.rtype()).count() >= MAX_RRSET {
+        let taken = self
+            .by_name
+            .get(&r.name)
+            .map_or(0, |set| set.iter().filter(|x| x.data.rtype() == r.data.rtype()).count());
+        if taken >= MAX_RRSET {
             return Err(format!(
                 "more than {MAX_RRSET} records for {} of type {}",
                 r.name,
                 r.data.rtype()
             ));
         }
-        set.push(r);
+        self.by_name.entry(r.name.clone()).or_default().push(r);
+        Ok(())
+    }
+
+    /// Adds all of `records`, or none: one refused (as [`Records::add`] refuses it) takes back those
+    /// added before it, so a refused record leaves no value of its own behind.
+    pub fn add_all(&mut self, records: Vec<Record>) -> Result<(), String> {
+        // The length of each name's records before this, to cut back to.
+        let mut before: BTreeMap<String, usize> = BTreeMap::new();
+        for r in &records {
+            let name = key(&r.name);
+            let len = self.by_name.get(&name).map_or(0, Vec::len);
+            before.entry(name).or_insert(len);
+        }
+        for r in records {
+            if let Err(e) = self.add(r) {
+                for (name, len) in before {
+                    if let Some(set) = self.by_name.get_mut(&name) {
+                        set.truncate(len);
+                    }
+                }
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -346,6 +372,9 @@ impl Zones {
     }
 
     pub fn lookup(&self, client: IpAddr, qname: &str, qtype: u16) -> Option<Found> {
+        // (A dual-stack socket shows an IPv4 client as its IPv4-mapped address: the same client, which
+        // the local names are kept for in the IPv4 form.)
+        let client = client.to_canonical();
         if let Some(local) = &self.local {
             let name = key(qname);
             let addresses = local.addresses(client, &name);
