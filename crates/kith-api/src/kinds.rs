@@ -1377,6 +1377,10 @@ spec! {
         /// `status.pending`, as `kith source approve` puts here).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub approve: Option<String>,
+        /// The Secret whose `username` and `password` the git server (over `https://`) or the
+        /// registry is asked with. Read as whoever applied the Source may read it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub credentials: Option<RegistryCredentials>,
     }
 
     pub struct GitSource {
@@ -1384,8 +1388,12 @@ spec! {
         /// Branch, tag or commit.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub rev: Option<String>,
+        /// Apply only a commit that one of `signers` signed with an SSH key.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub verify_signed_commits: Option<bool>,
+        /// The keys that may sign, each as a line of its `.pub` file (`ssh-ed25519 AAAA… name`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub signers: Option<Vec<String>>,
     }
 
     pub enum Approval { Auto, Manual }

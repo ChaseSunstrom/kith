@@ -279,13 +279,15 @@ fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
         .iter()
         .filter(|resource| unconfined(resource))
         .map(|_| (Verb::Apply, kith_api::kinds::UNCONFINED.to_string(), None, None));
-    // A Repository that names a Secret for a registry login has it read by kithd as its writer:
-    // whoever writes one must be allowed to get that Secret (credentials() asks again when it reads).
+    // A Repository or a Source that names a Secret for a login has it read by kithd as its writer:
+    // whoever writes one must be allowed to get that Secret (`registry::login` asks again when it reads).
     let logins = resources
         .iter()
-        .filter(|resource| resource.kind == "Repository")
-        .filter_map(|resource| serde_json::from_value::<kith_api::kinds::RepositorySpec>(resource.spec.clone()).ok())
-        .filter_map(|spec| spec.credentials)
+        .filter(|resource| ["Repository", "Source"].contains(&resource.kind.as_str()))
+        .filter_map(|resource| {
+            let named = resource.spec["credentials"].clone();
+            serde_json::from_value::<kith_api::kinds::RegistryCredentials>(named).ok()
+        })
         .map(|login| {
             (
                 Verb::Get,
@@ -1790,6 +1792,19 @@ spec: {}
         assert!(reach(&shared, &bob, &repo("")).is_ok());
         assert!(reach(&shared, &bob, &repo(login)).is_err(), "bob may not read Secrets");
         assert!(reach(&shared, &Caller::Admin, &repo(login)).is_ok());
+        // And a Source's, for a private repository or registry (T-0055).
+        let source = |more: &str| {
+            let head = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: {name: r}\n";
+            one(&format!(
+                "{head}spec: {{git: {{url: 'https://git.example/r'}}{more}}}\n"
+            ))
+        };
+        assert!(reach(&shared, &bob, &source("")).is_ok());
+        assert!(
+            reach(&shared, &bob, &source(login)).is_err(),
+            "bob may not read Secrets"
+        );
+        assert!(reach(&shared, &Caller::Admin, &source(login)).is_ok());
         assert!(reach(&shared, &Caller::Admin, &share).is_ok());
         assert!(reach(&shared, &Caller::Admin, &backup).is_ok());
         shared.store.lock().unwrap().store.apply(backup[0].clone()).unwrap();
@@ -3894,6 +3909,8 @@ struct Push {
     signature: Option<String>,
     /// Not a package but files for a Source to sync: the name and tag to push them as.
     source: Option<(String, String)>,
+    /// The user name and password the registry is to be asked with, where it wants one.
+    login: Option<crate::registry::Login>,
 }
 
 /// Put a package (or a Source's files) in a registry, from here: kithd has what it
@@ -3909,8 +3926,6 @@ async fn push(
     let invalid = |e| ApiError::Store(Error::Invalid(e));
     let (name, version, blob) = match asked.source {
         Some((name, tag)) => {
-    /// The user name and password the registry is to be asked with, where it wants one.
-    login: Option<crate::registry::Login>,
             kith_packages::artifact::plain(&asked.files).map_err(invalid)?;
             (name, tag, serde_json::to_vec(&asked.files).expect("text by text"))
         }
@@ -3939,6 +3954,8 @@ struct Pull {
     version: String,
     /// The key the package must be signed with; none: it is taken as it comes.
     public_key: Option<String>,
+    /// As a push's.
+    login: Option<crate::registry::Login>,
 }
 
 /// A package's files from a registry, its signature checked when a key is given.
@@ -3955,8 +3972,6 @@ async fn pull(
     let (blob, signature) = fetched.map_err(|e| ApiError::Store(Error::Io(e.into())))?;
     let package = crate::registry::checked(
         &blob,
-    /// As a push's.
-    login: Option<crate::registry::Login>,
         signature.as_deref(),
         asked.public_key.as_deref(),
         &asked.name,
