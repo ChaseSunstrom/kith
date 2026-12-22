@@ -494,9 +494,7 @@ mod tests {
     #[test]
     fn vm_disk_volume_is_the_volumes_file_made_sparse_once() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let state = std::env::temp_dir().join(format!("kith-vm-disk-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
-        std::fs::create_dir_all(&state).unwrap();
+        let state = crate::scratch::Scratch::new("kith-vm-disk");
         let state = state.canonicalize().unwrap();
         let dir = crate::volumes::Dir {
             namespace: "default".into(),
@@ -565,7 +563,6 @@ mod tests {
         assert!(lacking.contains("home") && lacking.contains("this node"), "{lacking}");
         let elsewhere = resolve(&unit, &state, "b", &volumes).unwrap_err();
         assert!(elsewhere.contains("on node a, not on this node"), "{elsewhere}");
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A container of the Volume swaps the image for a link to a node's file after kithd checked
@@ -573,9 +570,7 @@ mod tests {
     #[test]
     fn a_link_put_in_the_volume_after_the_check_never_reaches_the_hypervisor() {
         use std::os::unix::fs::MetadataExt;
-        let state = std::env::temp_dir().join(format!("kith-vm-swap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
-        std::fs::create_dir_all(&state).unwrap();
+        let state = crate::scratch::Scratch::new("kith-vm-swap");
         let state = state.canonicalize().unwrap();
         let dir = crate::volumes::Dir {
             namespace: "default".into(),
@@ -639,7 +634,6 @@ mod tests {
         assert_eq!(left, ["disk.img"], "{left:?}");
         crate::volumes::wipe(&state, &volumes["home"]).unwrap();
         assert!(!kept.exists() && !state.join("volumes/default/home").exists());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A VM disk cannot be in an encrypted Volume (its own file system: no link of kithd's to make),
@@ -669,9 +663,8 @@ mod tests {
     #[test]
     fn a_confidential_vm_runs_under_what_the_node_has_and_is_refused_where_it_has_nothing() {
         // What KVM says of itself, as files: a machine with none, an AMD one, an Intel one.
-        let sys = std::env::temp_dir().join(format!("kith-vm-sys-{}", std::process::id()));
         let says = |module: &str, parameter: &str, value: &str| {
-            let _ = std::fs::remove_dir_all(&sys);
+            let sys = crate::scratch::Scratch::new("kith-vm-sys");
             let at = sys.join("module").join(module).join("parameters");
             std::fs::create_dir_all(&at).unwrap();
             std::fs::write(at.join(parameter), value).unwrap();
@@ -686,7 +679,6 @@ mod tests {
         assert_eq!(says("kvm_amd", "sev_snp", "Y\n"), Some(Guard::SevSnp));
         assert_eq!(says("kvm_intel", "tdx", "N\n"), None);
         assert_eq!(says("kvm_intel", "tdx", "Y\n"), Some(Guard::Tdx));
-        let _ = std::fs::remove_dir_all(&sys);
         assert_eq!(guard(Path::new("/nowhere/at/all")), None);
 
         // Not asked for: as any machine, whatever the node has. Asked for: only with a guard.

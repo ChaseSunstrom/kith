@@ -630,13 +630,14 @@ mod verity_tests {
 /// `bpf(2)`: `command` with `request` as its `union bpf_attr`, as far as it is filled in
 /// (the kernel takes what is past the request's end as zeros). What the kernel answers.
 ///
-/// For the two commands of [`cgroup_program`] only: the kernel writes only to the log
-/// room a load may point at, and what the request points at is alive for the call.
-fn bpf(command: libc::c_int, request: &[u8]) -> Result<libc::c_long> {
-    // SAFETY: `request` is `request.len()` readable bytes, and the pointers in it (see
+/// For the two commands of [`cgroup_program`] and the one of [`connect_filters`] only: the kernel
+/// writes only to the request itself and to the log room a load may point at, and what the request
+/// points at is alive for the call.
+fn bpf(command: libc::c_int, request: &mut [u8]) -> Result<libc::c_long> {
+    // SAFETY: `request` is `request.len()` readable and writable bytes, and the pointers in it (see
     // `cgroup_program`) are to memory its caller holds until this returns, the log room
     // writable and as big as the request says.
-    let said = unsafe { libc::syscall(libc::SYS_bpf, command, request.as_ptr(), request.len()) };
+    let said = unsafe { libc::syscall(libc::SYS_bpf, command, request.as_mut_ptr(), request.len()) };
     if said < 0 {
         Err(Error::last_os_error())
     } else {
@@ -667,6 +668,23 @@ pub fn connect_filter4(cgroup: &File, program: &[u8]) -> Result<()> {
     cgroup_program(cgroup, program, 18, 10)
 }
 
+/// How many programs `cgroup` itself has for the connect() of an IPv4 socket (`v4`) or an IPv6 one:
+/// 0 or 1 of those [`connect_filter`] puts. 0 as well where the kernel has no such hook, or no bpf(2),
+/// for then nothing can be there.
+pub fn connect_filters(cgroup: &File, v4: bool) -> Result<u32> {
+    let attach: u32 = if v4 { 10 } else { 11 };
+    // BPF_PROG_QUERY: of which cgroup, attached as what; and with no room for their numbers (at 16),
+    // only how many there are is answered (at 24).
+    let mut request = [0u8; 32];
+    request[0..4].copy_from_slice(&cgroup.as_raw_fd().to_ne_bytes());
+    request[4..8].copy_from_slice(&attach.to_ne_bytes());
+    match bpf(16, &mut request) {
+        Ok(_) => Ok(u32::from_ne_bytes([request[24], request[25], request[26], request[27]])),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
 /// The last lines of what the verifier wrote in `log` (to its first NUL), to follow the
 /// error: none where it wrote nothing, and said to be cut short where it filled the room.
 fn verifier_said(log: &[u8], cut: bool) -> String {
@@ -693,7 +711,7 @@ fn cgroup_program(cgroup: &File, program: &[u8], kind: u32, attach: u32) -> Resu
     load[8..16].copy_from_slice(&(program.as_ptr() as u64).to_ne_bytes());
     load[16..24].copy_from_slice(&(license.as_ptr() as u64).to_ne_bytes());
     load[68..72].copy_from_slice(&attach.to_ne_bytes());
-    let loaded = match bpf(5, &load) {
+    let loaded = match bpf(5, &mut load) {
         Ok(loaded) => loaded,
         Err(refused) => {
             // Loaded once more with room for what the verifier says (at 24: how much, how
@@ -702,7 +720,7 @@ fn cgroup_program(cgroup: &File, program: &[u8], kind: u32, attach: u32) -> Resu
             load[24..28].copy_from_slice(&1u32.to_ne_bytes());
             load[28..32].copy_from_slice(&(log.len() as u32).to_ne_bytes());
             load[32..40].copy_from_slice(&(log.as_mut_ptr() as u64).to_ne_bytes());
-            match bpf(5, &load) {
+            match bpf(5, &mut load) {
                 Ok(loaded) => loaded,
                 // (ENOSPC: what it had to say did not fit.)
                 Err(again) => {
@@ -720,7 +738,7 @@ fn cgroup_program(cgroup: &File, program: &[u8], kind: u32, attach: u32) -> Resu
     request[0..4].copy_from_slice(&cgroup.as_raw_fd().to_ne_bytes());
     request[4..8].copy_from_slice(&loaded.as_raw_fd().to_ne_bytes());
     request[8..12].copy_from_slice(&attach.to_ne_bytes());
-    bpf(8, &request).map(drop)
+    bpf(8, &mut request).map(drop)
 }
 
 /// The cookie of the network namespace this process is in: what a program's
@@ -2146,20 +2164,21 @@ fn walk(dir: &Path, part: &str, xdev: bool) -> Result<OwnedFd> {
     Ok(at)
 }
 
-/// Makes the step `name` under `at` as a directory of `parent`'s mode, which an open found missing a
-/// moment ago. A name that is there already (made in the gap, by a container writing the volume)
-/// is opened as it is, with the owner and mode its maker gave it.
+/// Makes the directory `name` under `at` for a step whose open found none, in the directory `parent` (its
+/// stat). A name made there meanwhile (a link say, or a directory a container made) is EEXIST: it is opened
+/// as it is, and its owner and mode are left alone, since this step did not make it. The open after refuses
+/// a link.
 fn make_step(at: &OwnedFd, name: &std::ffi::CStr, parent: &libc::stat, xdev: bool) -> Result<OwnedFd> {
-    // SAFETY: mkdirat reads `name`, which lives through the call. (A name made there meanwhile, a
-    // link say, is EEXIST, and the open after refuses a link.)
+    // SAFETY: mkdirat reads `name`, which lives through the call.
     let made = unsafe { libc::mkdirat(at.as_raw_fd(), name.as_ptr(), parent.st_mode & 0o7777) };
-    if made == 0 {
-        return adopt_made(at, name, parent, xdev);
+    if made < 0 {
+        let e = Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EEXIST) {
+            return Err(e);
+        }
+        return one_step(at, name, xdev, true);
     }
-    match Error::last_os_error().raw_os_error() {
-        Some(libc::EEXIST) => one_step(at, name, xdev, true),
-        _ => Err(Error::last_os_error()),
-    }
+    adopt_made(at, name, parent, xdev)
 }
 
 /// The step `name` under `at`, open as a path. Nothing is entered across a mount unless `xdev` is
@@ -3145,6 +3164,17 @@ mod tests {
         assert!(device_filter(&here, &[0xb7, 0, 0, 0, 1, 0, 0, 0]).is_err());
     }
 
+    /// That there is no program is said only where the kernel says so: what may not ask, or is no
+    /// cgroup, is an error, for "none" would end the emptying of one that is there.
+    #[test]
+    fn connect_filters_of_what_cannot_be_asked_are_an_error_and_not_none() {
+        let not_one = File::open("/proc").unwrap();
+        for v4 in [true, false] {
+            let said = connect_filters(&not_one, v4);
+            assert!(said.is_err(), "{said:?}");
+        }
+    }
+
     /// Of what the verifier wrote: its last lines, said to be cut short where it filled
     /// the room, and nothing where it wrote nothing.
     #[test]
@@ -3324,6 +3354,30 @@ mod tests {
         assert_eq!((mode("a"), mode("a/b")), (0o1777, 0o1777));
         drop(made);
         drop(_umask);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A step whose name is found made meanwhile (EEXIST: a directory a container made) opens it as it is.
+    /// The parent's mode is not put on it, as it is on a directory the step made (K-29 review).
+    #[test]
+    fn a_step_that_finds_its_name_made_keeps_that_directorys_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("kith-eexist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("made")).unwrap();
+        std::fs::set_permissions(dir.join("made"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let at: OwnedFd = std::fs::File::open(&dir).unwrap().into();
+        // SAFETY: fstat writes `parent`, which is its own; `at` is an open descriptor.
+        let mut parent: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(at.as_raw_fd(), &mut parent) }, 0);
+        let name = std::ffi::CString::new("made").unwrap();
+        let opened = make_step(&at, &name, &parent, false).unwrap();
+        let mode = std::fs::metadata(dir.join("made")).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "a step that found its name made changed its mode");
+        drop(opened);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }

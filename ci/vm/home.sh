@@ -113,9 +113,9 @@ print(next((((r.get("status") or {}).get("home") or {}).get("holder", "") for r 
             says_holder "$had" "the first holder"
             # (The nodes have no ip to show the address's valid_lft with: kithd says the time it
             # gives it, and a node that stopped renewing is shown below to lose it.)
-            grep -aq "kithd: the house address $house is held on [a-z0-9]*, for up to 3 s at a time" "$work/n$had.log" || fail "n$had holds $house and did not say it holds it for up to 3 s at a time: $(grep -a 'house address' "$work/n$had.log" | tail -n 3)"
+            said_in "$work/n$had.log" "kithd: the house address $house is held on [a-z0-9]*, for up to 3 s at a time" || fail "n$had holds $house and did not say it holds it for up to 3 s at a time: $(grep -a 'house address' "$work/n$had.log" | tail -n 3)"
             for other in 1 2 3 4; do
-                [ "$other" = "$had" ] || ! grep -aq "house address $house is held" "$work/n$other.log" || fail "n$other says it holds $house beside n$had"
+                [ "$other" = "$had" ] || ! said_in "$work/n$other.log" "house address $house is held" || fail "n$other says it holds $house beside n$had"
             done
 
             # The holder answers TCP 443 at the house address, and answers a WireGuard handshake
@@ -128,7 +128,7 @@ print(next((((r.get("status") or {}).get("home") or {}).get("holder", "") for r 
             # never heard at once.
             # (Only once all three vote: two of three can elect a new leader.)
             waited=0
-            until grep -aq 'cluster members: ReplaceAllVoters({[0-9]*, [0-9]*, [0-9]*})' "$work"/n?.log; do
+            until [ "$(logs_said G 'cluster members: ReplaceAllVoters({[0-9]*, [0-9]*, [0-9]*})' "$work"/n?.log)" -gt 0 ]; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 120 ] || fail "the three nodes did not all become voters: $(grep -ah 'cluster members' "$work"/n?.log | tail -n 3)"
                 sleep 1

@@ -35,6 +35,17 @@ function pulse_draws_a_circle_per_node(pulse, count, capacity) {
     const label = extra[0].attrs;
     assert.ok(+label.x <= +hub.attrs.cx && +label.y > +hub.attrs.cy, 'keep the count under the hub, clear of node names');
     assert.equal(label['text-anchor'] ?? 'start', 'start');
+    // This DOM has no text metrics. Reserve one em per character of these
+    // ASCII labels at the Pulse font size and compare the actual baselines.
+    const em = 13;
+    const right = +label.x + extra[0].children[0].length * em;
+    for (const node of nodes) {
+      const name = node.children.find((child) => child.tag === 'text' && child.attrs.class === 'name');
+      assert.equal(name.attrs['text-anchor'], 'middle');
+      const left = +name.attrs.x - name.children[0].length * em / 2;
+      assert.ok(Math.abs(+name.attrs.y - +label.y) >= em || left > right,
+        `overflow count overlaps ${name.children[0]} at ${pulse.clientWidth}px`);
+    }
   }
   assert.deepEqual(extra.map((label) => label.children[0]), count > capacity ? ['+' + (count - capacity) + ' nodes'] : []);
 }
@@ -136,6 +147,9 @@ for (const count of [0, 3, 9]) {
   page.table.parentElement = box;
   const rows = () => page.table.children.find((child) => child.tag === 'tbody').children.length;
   assert.equal(rows(), 200);
+  Object.assign(box, { scrollHeight: 0, clientHeight: 0, scrollTop: 0 });
+  scrolls[0]();
+  assert.equal(rows(), 200, 'a hidden list must not add rows when another view scrolls');
   Object.assign(box, { scrollHeight: 1000, clientHeight: 500, scrollTop: 100 });
   scrolls[0]();
   assert.equal(rows(), 200, 'not near the end: no more rows');

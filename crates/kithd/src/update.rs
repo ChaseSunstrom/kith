@@ -49,6 +49,10 @@ pub struct Node {
     /// A seat of it that last said `active` or `fullscreen` (its name, and which); none for a node
     /// whose seats are idle, say nothing or are not there.
     pub seat: Option<(String, String)>,
+    /// The plan that stamped the drain record on it; `None` when it has none, or an operator put it on.
+    pub drain_by: Option<String>,
+    /// The plan that stamped the update's cordon on it; `None` when it has none, or an operator did.
+    pub cordon_by: Option<String>,
 }
 
 /// What [`step`] wants written.
@@ -59,6 +63,9 @@ pub struct Decided {
     pub cordon: Vec<(String, bool)>,
     /// Nodes to drain (true) or undrain (false): only those the plan drained itself.
     pub drain: Vec<(String, bool)>,
+    /// Nodes whose cordon carries this plan's record though the plan no longer holds them: their
+    /// cordon is lifted only while the Node still carries that record when the write lands.
+    pub lost: Vec<String>,
 }
 
 /// What the plan holds on nodes besides their cordon, and what it said of them.
@@ -71,6 +78,9 @@ struct Held {
     drain: Vec<(String, bool)>,
     /// Nodes whose drain was lifted, until a Node shows none: a lift that was lost is made up.
     lifting: Vec<String>,
+    /// Nodes whose update cordon was lifted, until a Node shows none of the plan's: a lift that was
+    /// lost (a conflict, a leader that changed) is asked again.
+    uncordoning: Vec<String>,
     /// Nodes held back for a seat that is not idle, and since when (`waitForIdleSeats`).
     idle: BTreeMap<String, u64>,
 }
@@ -95,6 +105,7 @@ fn let_go(name: &str, cordoned: &mut Vec<String>, held: &mut Held, cordon: &mut 
     if let Some(at) = cordoned.iter().position(|cordoned| cordoned == name) {
         cordoned.remove(at);
         cordon.push((name.to_string(), false));
+        held.uncordoning.push(name.to_string());
     }
     if let Some(at) = held.drained.iter().position(|drained| drained == name) {
         held.drained.remove(at);
@@ -162,7 +173,8 @@ fn settle_unselected(
 }
 
 /// Lets go of each node the plan is draining but `keep` does not name: it left the selector, the
-/// release is gone, or the plan stopped or no longer drains.
+/// release is gone, or the plan stopped or no longer drains. An updating node is not let go of here:
+/// it is settled by its outcome (`step_among`), as it may be restarting.
 fn let_go_draining(
     states: &mut BTreeMap<String, String>,
     since: &mut BTreeMap<String, u64>,
@@ -180,6 +192,33 @@ fn let_go_draining(
         states.remove(&name);
         since.remove(&name);
         let_go(&name, cordoned, held, cordon);
+    }
+}
+
+/// Puts on again the cordons the plan put on that the Node does not show (its write was lost, or the leader
+/// changed before it was made), for a node still draining or updating. Read after the settling and the
+/// lifts: a node let go of is not asked for.
+fn put_back_lost_cordons(
+    states: &BTreeMap<String, String>,
+    nodes: &[Node],
+    plan_name: &str,
+    cordoned: &[String],
+    cordon: &mut Vec<(String, bool)>,
+) {
+    let lost: Vec<String> = states
+        .iter()
+        .filter(|(name, state)| (*state == "draining" || *state == "updating") && cordoned.contains(*name))
+        .filter(|(name, _)| {
+            nodes
+                .iter()
+                .any(|node| node.name == ***name && node.cordon_by.as_deref() != Some(plan_name))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in lost {
+        if !cordon.iter().any(|(on, _)| *on == name) {
+            cordon.push((name, true));
+        }
     }
 }
 
@@ -290,6 +329,7 @@ pub fn step_among(
     going_voters: &mut BTreeSet<String>,
 ) -> Decided {
     let spec = &plan.spec;
+    let plan_name = plan.metadata.name.as_str();
     let old = plan.status.as_ref();
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
     let mut states: BTreeMap<String, String> = crate::resource_index(
@@ -339,13 +379,26 @@ pub fn step_among(
         gave,
         drain: Vec::new(),
         lifting: Vec::new(),
+        uncordoning: Vec::new(),
         idle: BTreeMap::new(),
     };
-    // A lift that was lost (the Node still shows the drain) is asked for again.
+    // A lift that was lost (the Node still shows this plan's drain) is asked for again. A drain that
+    // an operator or another plan put on is not this plan's to lift: the list ends for it.
     for name in names("undraining") {
-        if nodes.iter().any(|node| node.name == name && node.drained) {
+        if nodes
+            .iter()
+            .any(|node| node.name == name && node.drain_by.as_deref() == Some(plan_name))
+        {
             held.drain.push((name.clone(), false));
             held.lifting.push(name);
+        }
+    }
+    for name in names("uncordoning") {
+        if nodes
+            .iter()
+            .any(|node| node.name == name && node.cordon_by.as_deref() == Some(plan_name))
+        {
+            held.uncordoning.push(name);
         }
     }
     // A plan whose release is gone keeps the one it was about, so the nodes still updating under it are
@@ -356,22 +409,57 @@ pub fn step_among(
     let kept_of = release
         .map(|(_, of)| of.to_string())
         .or_else(|| text(old.map(|status| &status["of"])));
-    let done = |phase: &str, reason: String, states, since, cordoned: Vec<String>, cordon, held: Held| Decided {
-        status: Map::from_iter([
-            ("phase".to_string(), json!(phase)),
-            ("reason".to_string(), json!(reason)),
-            ("release".to_string(), json!(kept_release)),
-            ("of".to_string(), json!(kept_of)),
-            ("nodes".to_string(), json!(states)),
-            ("since".to_string(), json!(since)),
-            ("cordoned".to_string(), json!(cordoned)),
-            ("drained".to_string(), json!(held.drained)),
-            ("undraining".to_string(), json!(held.lifting)),
-            ("gaveUp".to_string(), json!(held.gave)),
-            ("idleSince".to_string(), json!(held.idle)),
-        ]),
-        cordon,
-        drain: held.drain,
+    let done = |phase: &str,
+                reason: String,
+                states,
+                since,
+                cordoned: Vec<String>,
+                mut cordon: Vec<(String, bool)>,
+                mut held: Held| {
+        // A cordon lift that the Node does not show yet is asked for again, each round, while the Node
+        // still has this plan's cordon, and not once the node is cordoned again.
+        held.uncordoning.retain(|name| {
+            !cordoned.contains(name)
+                && nodes
+                    .iter()
+                    .any(|node| node.name == *name && node.cordon_by.as_deref() == Some(plan_name))
+        });
+        for name in held.uncordoning.clone() {
+            if !cordon.iter().any(|(on, _)| *on == name) {
+                cordon.push((name, false));
+            }
+        }
+        // A cordon this plan put on a node that it no longer holds (not in `cordoned`) is lifted here,
+        // on every pass: the status that dropped the node is written before the write that lifts its
+        // cordon, which can be lost, and the Node says whose cordon it is.
+        let mut lost = Vec::new();
+        for node in nodes {
+            let held_no_more = node.cordon_by.as_deref() == Some(plan_name)
+                && !cordoned.contains(&node.name)
+                && !cordon.iter().any(|(name, _)| *name == node.name);
+            if held_no_more {
+                lost.push(node.name.clone());
+            }
+        }
+        Decided {
+            status: Map::from_iter([
+                ("phase".to_string(), json!(phase)),
+                ("reason".to_string(), json!(reason)),
+                ("release".to_string(), json!(kept_release)),
+                ("of".to_string(), json!(kept_of)),
+                ("nodes".to_string(), json!(states)),
+                ("since".to_string(), json!(since)),
+                ("cordoned".to_string(), json!(cordoned)),
+                ("drained".to_string(), json!(held.drained)),
+                ("undraining".to_string(), json!(held.lifting)),
+                ("uncordoning".to_string(), json!(held.uncordoning)),
+                ("gaveUp".to_string(), json!(held.gave)),
+                ("idleSince".to_string(), json!(held.idle)),
+            ]),
+            cordon,
+            drain: held.drain,
+            lost,
+        }
     };
     let Some((target, of)) = release else {
         let why = format!("there is no OSRelease {}", spec["release"].as_str().unwrap_or_default());
@@ -392,6 +480,7 @@ pub fn step_among(
         let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, |_| {
             false
         });
+        put_back_lost_cordons(&states, nodes, plan_name, &cordoned, &mut cordon);
         let why = match reason.is_empty() {
             true => why,
             false => format!("{why}; {reason}"),
@@ -468,6 +557,7 @@ pub fn step_among(
     let stops = paused || failed_here(&states) > 0 || spec["drain"].as_bool() != Some(true);
     let keep = |name: &str| !stops && targets.iter().any(|node| node.name == name);
     let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, keep);
+    put_back_lost_cordons(&states, nodes, plan_name, &cordoned, &mut cordon);
     if failed_here(&states) > 0 {
         return done("Paused", reason, states, since, cordoned, cordon, held);
     }
@@ -786,7 +876,9 @@ fn orphans<'a>(
 /// Set or lift the update's cordon (`what` is `cordoned_spec`) or drain (`drained_spec`) on
 /// `name`; `record` is its taint's key, and a record put on is stamped with `plan`. Each try
 /// re-reads the Node, so a try that lost a race to another write (a Conflict)
-/// is finished by the next one; a bounded number of tries.
+/// is finished by the next one; a bounded number of tries. `stamped` is a lift the Node's own
+/// record asked for: it is made only while the re-read Node still carries that record, so a
+/// cordon that was taken off, or put on by hand since, is not lifted.
 async fn write_cordon(
     shared: &Shared,
     name: &str,
@@ -794,6 +886,7 @@ async fn write_cordon(
     what: fn(&Value, bool) -> Option<Value>,
     record: &str,
     plan: &str,
+    stamped: bool,
 ) {
     const TRIES: usize = 3;
     let key = format!("Node/{name}");
@@ -809,13 +902,17 @@ async fn write_cordon(
             (found, gone.unwrap_or(false))
         };
         let Some(mut node) = found else { return };
+        if stamped && !on && !crate::sched::has_record(&node.spec, record) {
+            return;
+        }
         let Some(spec) = written(&node.spec, on, what, record, plan, &|_| !gone) else {
             return;
         };
         node.spec = spec;
         let at = kith_api::store::now();
+        // (Decided from the leader's view: not written, nor sent on, once this node leads no more.)
         let sent = shared
-            .submit_node(Command::Apply {
+            .submit_node_here(Command::Apply {
                 resources: vec![node],
                 at,
             })
@@ -850,6 +947,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         let mut commands = Vec::new();
         let mut cordons = Vec::new();
         let mut drains = Vec::new();
+        let mut lost_lifts: Vec<(String, String)> = Vec::new();
         {
             let state = shared.store.lock().expect("nothing panics holding the store");
             let store = &state.store;
@@ -891,6 +989,8 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                     failed: text(os.map(|os| &os["failed"]))
                         .map(|version| (version, text(os.map(|os| &os["why"])).unwrap_or_default())),
                     voter: id.is_some_and(|id| voters.contains(&id)),
+                    drain_by: stamped_by(&node.spec, kith_sched::DRAIN).map(str::to_string),
+                    cordon_by: stamped_by(&node.spec, crate::sched::UPDATE_CORDON).map(str::to_string),
                     leader: id == Some(metrics.id),
                     up: !unreachable && lost.is_none_or(|lost| lost < crate::members::GRACE),
                     name,
@@ -918,6 +1018,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 }
                 let by = |(name, on)| (name, on, plan.metadata.name.clone());
                 cordons.extend(decided.cordon.into_iter().map(by));
+                lost_lifts.extend(decided.lost.into_iter().map(|name| (name, plan.metadata.name.clone())));
                 drains.extend(decided.drain.into_iter().map(by));
             }
             // What a plan that is gone put on is lifted (written again each round until it is),
@@ -948,9 +1049,12 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 }
             }
         }
+        // (Decided from this node's view as the leader: put here, or left to the leader that is.)
         for command in commands {
-            if let Err(e) = shared.submit(command).await {
-                eprintln!("kithd: writing down an update plan's step: {e}");
+            match shared.write_here(command).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => eprintln!("kithd: writing down an update plan's step: {e}"),
             }
         }
         for (name, cordoned, plan) in cordons {
@@ -961,11 +1065,24 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 cordoned_spec,
                 crate::sched::UPDATE_CORDON,
                 &plan,
+                false,
+            )
+            .await;
+        }
+        for (name, plan) in lost_lifts {
+            write_cordon(
+                &shared,
+                &name,
+                false,
+                cordoned_spec,
+                crate::sched::UPDATE_CORDON,
+                &plan,
+                true,
             )
             .await;
         }
         for (name, drained, plan) in drains {
-            write_cordon(&shared, &name, drained, drained_spec, kith_sched::DRAIN, &plan).await;
+            write_cordon(&shared, &name, drained, drained_spec, kith_sched::DRAIN, &plan, false).await;
         }
     }
 }
@@ -1507,6 +1624,7 @@ fn stage(from: &Path, digest: &str, dir: &Path) -> Result<PathBuf, String> {
                 "the new kithd's sha256 is {got}, and the release's signed header names {digest}"
             ));
         }
+        // (The directory is synced too: the rename is on disk once it is, as the kithd it names is run.)
         out.sync_all()
             .and_then(|()| std::fs::rename(&new, &file))
             .and_then(|()| kith_api::sync_parent(&file))
@@ -3249,6 +3367,98 @@ mod tests {
         assert_eq!(states(&decided), [("a".to_string(), "done".to_string())]);
     }
 
+    /// A cordon a live plan put on a node it no longer updates is lifted at the next pass, though the
+    /// status that named the node was written and the write that lifted it was lost: the Node says
+    /// whose cordon it is, and a node the plan still holds keeps its own.
+    #[test]
+    fn a_live_plans_cordon_is_lifted_from_a_node_it_no_longer_holds() {
+        let mut left = node("left", "1", false);
+        left.cordon_by = Some("p".into());
+        let mut a = node("a", "1", false);
+        a.labels.insert("ring".into(), "a".into());
+        let nodes = vec![left, a];
+        let decided = step(
+            &plan(json!({ "selector": { "ring": "a" } }), None),
+            Some(("2", "next@1")),
+            &nodes,
+            0,
+        );
+        assert!(decided.lost.contains(&"left".to_string()), "{:?}", decided.lost);
+        assert!(!decided.lost.contains(&"a".to_string()), "{:?}", decided.lost);
+    }
+
+    /// A node the plan still holds, while it updates, keeps its cordon though its Node carries this
+    /// plan's record: the guard that a held node is not lifted is what this proves (a node in `cordoned`).
+    #[test]
+    fn a_held_node_with_the_plans_cordon_is_not_lifted_while_it_updates() {
+        let mut a = node("a", "1", false);
+        a.labels.insert("ring".into(), "a".into());
+        a.cordon_by = Some("p".into());
+        let nodes = vec![a];
+        let before = Decided {
+            status: json!({
+                "phase": "Progressing",
+                "nodes": { "a": "updating" },
+                "cordoned": ["a"],
+                "since": { "a": 0 },
+                "release": "2",
+                "of": "next@1",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            cordon: vec![],
+            drain: vec![],
+            lost: vec![],
+        };
+        let decided = step(
+            &plan(json!({ "selector": { "ring": "a" } }), Some(&before)),
+            Some(("2", "next@1")),
+            &nodes,
+            10,
+        );
+        assert!(
+            !decided.cordon.contains(&("a".to_string(), false)),
+            "{:?}",
+            decided.cordon
+        );
+        assert!(!decided.lost.contains(&"a".to_string()), "{:?}", decided.lost);
+    }
+
+    /// A lift the Node's record asks for is made only while the record is there: a Node whose record
+    /// is gone when the write lands (its cordon taken off, or cordoned by hand since) is left as it is.
+    #[tokio::test]
+    async fn a_lift_the_nodes_record_asks_for_is_not_made_once_the_record_is_gone() {
+        let dir = crate::scratch::Scratch::new("kithd-update-lift");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let by_hand = json!({
+            "apiVersion": "kith.dev/v1",
+            "kind": "Node",
+            "metadata": { "name": "n" },
+            "spec": { "unschedulable": true },
+        });
+        let resource: Resource = serde_json::from_value(by_hand).unwrap();
+        shared.store.lock().unwrap().store.apply(resource).unwrap();
+        write_cordon(
+            &shared,
+            "n",
+            false,
+            cordoned_spec,
+            crate::sched::UPDATE_CORDON,
+            "p",
+            true,
+        )
+        .await;
+        let state = shared.store.lock().unwrap();
+        let node = state.store.get("Node/n").unwrap();
+        assert_eq!(
+            node.spec["unschedulable"], true,
+            "the owner's cordon was lifted: {:?}",
+            node.spec
+        );
+        drop(state);
+    }
+
     #[test]
     fn two_plans_in_one_pass_never_restart_two_voters() {
         let mut nodes = vec![node("v1", "1", true), node("v2", "1", true), node("v3", "1", true)];
@@ -3458,6 +3668,8 @@ mod tests {
         // It runs elsewhere (or a replica that stays does not count: `waits` has only movers):
         // the node is told to restart, still drained.
         nodes[0].waits.clear();
+        // (The cordon the first step asked for is on the Node by now.)
+        nodes[0].cordon_by = Some("p".into());
         let told_now = step(&plan(spec.clone(), Some(&waiting)), Some(("2", "next@1")), &nodes, 90);
         assert_eq!(told(&told_now), ["a"]);
         assert_eq!(
@@ -3706,6 +3918,8 @@ mod tests {
             // The plan sees a drain that is a gone plan's, and holds it as its own.
             let mut nodes = vec![node("a", "1", false)];
             nodes[0].drained = true;
+            nodes[0].drain_by = Some("q".into());
+            nodes[0].cordon_by = Some("p".into());
             nodes[0].stale = true;
             let picked = step(&plan(json!({ "drain": true }), None), Some(("2", "next@1")), &nodes, 0);
             assert_eq!(picked.drain, [("a".to_string(), true)]);
@@ -3798,9 +4012,11 @@ mod tests {
     fn update_drain_leaves_the_operators() {
         let spec = json!({ "drain": true });
         let mut nodes = vec![node("a", "1", false)];
-        // The operator drained `a` first: the update waits for what moves, but never puts the
-        // drain on nor takes it off.
+        // The operator drained `a` first (no plan stamps its drain): the update waits for what moves, but
+        // never puts the drain on nor takes it off.
         nodes[0].drained = true;
+        nodes[0].drain_by = None;
+        nodes[0].cordon_by = Some("p".into());
         let first = step(&plan(spec.clone(), None), Some(("2", "next@1")), &nodes, 0);
         assert_eq!(states(&first), [("a".to_string(), "draining".to_string())]);
         assert!(first.drain.is_empty(), "{:?}", first.drain);
@@ -3866,6 +4082,8 @@ mod tests {
         assert_eq!(first.status["drained"], json!(["a"]));
         // (The drain is on the Node now, as the first step asked.)
         nodes[0].drained = true;
+        nodes[0].drain_by = Some("p".into());
+        nodes[0].cordon_by = Some("p".into());
         nodes[0].waits = vec![WEB.into()];
         let off = vec![("a".to_string(), false)];
         let none = |decided: &Decided| {
@@ -3906,9 +4124,203 @@ mod tests {
         assert_eq!(again.drain, off);
         assert_eq!(again.status["undraining"], json!(["a"]));
         moved[0].drained = false;
+        moved[0].drain_by = None;
+        moved[0].cordon_by = None;
         let after = go(&spec, Some(&again), None, &moved, 70);
         assert!(after.drain.is_empty(), "{:?}", after.drain);
         assert_eq!(after.status["undraining"], json!([]));
+    }
+
+    fn with_status(spec: Value, status: Value) -> Resource {
+        let mut plan = plan(spec, None);
+        plan.status = Some(status);
+        plan
+    }
+
+    #[test]
+    fn update_undraining_ends_for_a_drain_an_operator_put_on() {
+        let spec = json!({ "drain": true, "selector": { "pool": "web" } });
+        let status = json!({
+            "phase": "Done", "nodes": {}, "since": {}, "cordoned": [], "drained": [],
+            "undraining": ["a"], "of": "next@1", "release": "2",
+        });
+        let rel = Some(("2", "next@1"));
+        // An operator's drain (no plan stamp) is what the Node shows now: nothing of the plan's to lift.
+        let mut a = node("a", "2", false);
+        a.drained = true;
+        let out = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&a),
+            100,
+        );
+        assert_eq!(out.status["undraining"], json!([]));
+        assert!(out.drain.is_empty(), "{:?}", out.drain);
+        // The plan's own drain whose lift was lost is asked again, while the Node shows it.
+        a.drain_by = Some("p".into());
+        let again = step(&with_status(spec, status), rel, std::slice::from_ref(&a), 100);
+        assert_eq!(again.drain, [("a".to_string(), false)]);
+        assert_eq!(again.status["undraining"], json!(["a"]));
+    }
+
+    #[test]
+    fn update_a_lost_cordon_lift_is_asked_again_until_the_node_shows_none_of_the_plans() {
+        let spec = json!({ "drain": true, "selector": { "pool": "web" } });
+        let status = json!({
+            "phase": "Done", "nodes": {}, "since": {}, "cordoned": [], "drained": [],
+            "undraining": [], "uncordoning": ["a"], "of": "next@1", "release": "2",
+        });
+        let rel = Some(("2", "next@1"));
+        let mut a = node("a", "2", false);
+        a.cordon_by = Some("p".into());
+        let again = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&a),
+            100,
+        );
+        assert_eq!(again.cordon, [("a".to_string(), false)]);
+        assert!(again.lost.is_empty(), "the recorded lift must not be scheduled twice");
+        assert_eq!(again.status["uncordoning"], json!(["a"]));
+        // Another plan's cordon is not this plan's to lift.
+        a.cordon_by = Some("q".into());
+        let theirs = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&a),
+            100,
+        );
+        assert!(theirs.cordon.is_empty(), "{:?}", theirs.cordon);
+        assert_eq!(theirs.status["uncordoning"], json!([]));
+        // Lifted: the Node shows none, so nothing is asked again.
+        a.cordon_by = None;
+        let done = step(&with_status(spec, status), rel, std::slice::from_ref(&a), 100);
+        assert!(done.cordon.is_empty(), "{:?}", done.cordon);
+        assert_eq!(done.status["uncordoning"], json!([]));
+    }
+
+    #[test]
+    fn update_a_cordon_lift_that_was_decided_is_recorded_and_asked_again() {
+        // A node that was updating and is on the release, and left the selector: settled, its cordon is lifted,
+        // and the lift is kept until the Node shows no cordon of this plan's (a write lost to a conflict or a
+        // leader change).
+        let spec = json!({ "drain": true, "selector": { "pool": "web" } });
+        let status = json!({
+            "phase": "Updating", "nodes": { "a": "updating" }, "since": { "a": 0 }, "cordoned": ["a"],
+            "drained": [], "undraining": [], "of": "next@1", "release": "2",
+        });
+        let rel = Some(("2", "next@1"));
+        let mut a = node("a", "2", false);
+        a.cordon_by = Some("p".into());
+        let first = step(&with_status(spec.clone(), status), rel, std::slice::from_ref(&a), 60);
+        assert_eq!(first.cordon, [("a".to_string(), false)]);
+        assert_eq!(first.status["uncordoning"], json!(["a"]));
+        let second = step(
+            &with_status(spec.clone(), first.status.clone().into()),
+            rel,
+            std::slice::from_ref(&a),
+            65,
+        );
+        assert_eq!(second.cordon, [("a".to_string(), false)]);
+        a.cordon_by = None;
+        let third = step(
+            &with_status(spec, second.status.into()),
+            rel,
+            std::slice::from_ref(&a),
+            70,
+        );
+        assert!(third.cordon.is_empty(), "{:?}", third.cordon);
+        assert_eq!(third.status["uncordoning"], json!([]));
+    }
+
+    /// An updating node the selector no longer names keeps its record, cordon and drain until it is settled:
+    /// done once it is on the release, failed once it failed it or is later than PATIENCE (K-16's rule).
+    #[test]
+    fn update_an_updating_node_the_selector_no_longer_names_keeps_its_record_until_settled() {
+        let spec = json!({ "drain": true, "selector": { "pool": "web" } });
+        let status = json!({
+            "phase": "Updating", "nodes": { "a": "updating" }, "since": { "a": 0 }, "cordoned": ["a"],
+            "drained": ["a"], "undraining": [], "of": "next@1", "release": "2",
+        });
+        let rel = Some(("2", "next@1"));
+        // The label that selected it is removed while it updates.
+        let mut a = node("a", "1", false);
+        a.drained = true;
+        a.drain_by = Some("p".into());
+        a.cordon_by = Some("p".into());
+        // Still on its way, and not late: kept, and nothing is let go of.
+        let kept = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&a),
+            60,
+        );
+        assert_eq!(kept.status["nodes"], json!({ "a": "updating" }), "{:?}", kept.status);
+        assert!(
+            kept.cordon.is_empty() && kept.drain.is_empty(),
+            "{:?} {:?}",
+            kept.cordon,
+            kept.drain
+        );
+        // Back on the release: done, and its cordon and drain are let go.
+        let mut arrived = a.clone();
+        arrived.version = Some("2".into());
+        let done = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&arrived),
+            60,
+        );
+        assert_eq!(done.status["nodes"], json!({ "a": "done" }), "{:?}", done.status);
+        assert_eq!(done.cordon, [("a".to_string(), false)]);
+        assert_eq!(done.drain, [("a".to_string(), false)]);
+        // Later than PATIENCE and not on the release: failed, and let go.
+        let late = step(&with_status(spec, status), rel, std::slice::from_ref(&a), 1000);
+        assert_eq!(late.status["nodes"], json!({ "a": "failed" }), "{:?}", late.status);
+        assert_eq!(late.cordon, [("a".to_string(), false)]);
+    }
+
+    /// A cordon the plan put on, that the Node does not show (its write was lost), is put on again while the
+    /// node is still draining.
+    #[test]
+    fn update_a_cordon_lost_before_the_node_showed_it_is_put_on_again() {
+        let spec = json!({ "drain": true, "selector": { "pool": "web" } });
+        let status = json!({
+            "phase": "Draining", "nodes": { "a": "draining" }, "since": { "a": 0 }, "cordoned": ["a"],
+            "drained": [], "undraining": [], "of": "next@1", "release": "2",
+        });
+        let mut a = node("a", "1", false);
+        a.labels.insert("pool".into(), "web".into());
+        let out = step(
+            &with_status(spec, status),
+            Some(("2", "next@1")),
+            std::slice::from_ref(&a),
+            60,
+        );
+        assert!(out.cordon.contains(&("a".to_string(), true)), "{:?}", out.cordon);
+    }
+
+    #[test]
+    fn update_a_release_that_goes_missing_and_returns_keeps_updating_nodes_and_their_since() {
+        let spec = json!({ "drain": true, "selector": { "pool": "web" } });
+        let status = json!({
+            "phase": "Updating", "nodes": { "a": "updating" }, "since": { "a": 100 }, "cordoned": ["a"],
+            "drained": ["a"], "undraining": [], "of": "next@1", "release": "2",
+        });
+        let mut a = node("a", "1", false);
+        a.labels.insert("pool".into(), "web".into());
+        let gone = step(&with_status(spec.clone(), status), None, std::slice::from_ref(&a), 200);
+        assert_eq!(gone.status["of"], json!("next@1"), "{:?}", gone.status);
+        // The release-missing branch puts back the cordon the plan put on and the Node does not show.
+        assert!(gone.cordon.contains(&("a".to_string(), true)), "{:?}", gone.cordon);
+        let back = step(
+            &with_status(spec, gone.status.clone().into()),
+            Some(("2", "next@1")),
+            std::slice::from_ref(&a),
+            260,
+        );
+        assert_eq!(back.status["nodes"], json!({ "a": "updating" }), "{:?}", back.status);
+        assert_eq!(back.status["since"], json!({ "a": 100 }), "{:?}", back.status);
     }
 
     #[test]

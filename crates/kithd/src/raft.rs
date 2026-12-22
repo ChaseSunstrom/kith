@@ -754,18 +754,30 @@ async fn write(
             return Json(None::<(Reply, u64)>).into_response();
         }
         // The store's format is the leader's own to change (`tend_format`, where it leads): a
-        // Mark, MarkSigned, MarkChecked or MarkTimed sent here is taken only as a no-op, the barrier an
-        // older follower's relayed write waits for (T-0779). A signed entry is the leader's own
+        // Mark, MarkSigned, MarkChecked, MarkTimed or MarkGuarded sent here is taken only as a no-op,
+        // the barrier an older follower's relayed write waits for (T-0779): one whose format is below
+        // the one its command came in at (`came_in`) is refused, whatever the mark. A signed entry is the leader's own
         // to write, from a signed request it checked (`Shared::write_as`): never taken from
         // another node, whoever the headers say it is for (T-0783).
         let why = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
             let format = kith_store::format_of(&state.store);
             match command {
-                Command::Mark if format < 2 => Some("the store's format: only the leader changes it"),
-                Command::MarkSigned if format < 3 => Some("the store's format: only the leader changes it"),
-                Command::MarkChecked if format < 4 => Some("the store's format: only the leader changes it"),
-                Command::MarkTimed if format < 5 => Some("the store's format: only the leader changes it"),
+                // (Each mark and each format 6 command is held to the number it came in at: `came_in`
+                // is the one place those numbers are, so a relayed mark cannot drift from them.)
+                Command::Mark
+                | Command::MarkSigned
+                | Command::MarkChecked
+                | Command::MarkTimed
+                | Command::MarkGuarded
+                    if format < kith_store::came_in(&command) =>
+                {
+                    Some("the store's format: only the leader changes it")
+                }
+                // (A volume delete is a format 6 entry: no member below 6 can read it.)
+                Command::DeleteVolume { .. } if format < kith_store::came_in(&command) => {
+                    Some("a volume delete needs every member on format 6")
+                }
                 // (A node's own write, signed by its key: every node checks it at apply.)
                 Command::Signed { ref header, .. }
                     if who.is_none()
@@ -930,6 +942,16 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 tokio::task_local! {
     /// Set while a node's own write is made (`Shared::submit_node`).
     static OWN: ();
+    /// Set while a write is for this node's log only (`Shared::submit_node_here`): not passed on.
+    static HERE: ();
+}
+
+/// What a write planned as the leader says when this node no longer leads (`submit_node_here`).
+pub(crate) const NO_LONGER_LEADS: &str = "this node no longer leads";
+
+/// Run `work` (a `submit_node_here`) as a write that is put in this node's log or not at all.
+async fn here<F: std::future::Future>(work: F) -> F::Output {
+    HERE.scope((), work).await
 }
 
 /// Run `work` (a `submit`, `write` or `write_at`) as this node's own write: signed by its key
@@ -938,8 +960,18 @@ pub async fn as_node<F: std::future::Future>(work: F) -> F::Output {
     OWN.scope((), work).await
 }
 
-fn unavailable(why: impl std::fmt::Display) -> Error {
-    Error::Io(format!("the store cannot take changes now: {why}"))
+/// What an unavailable store says first (see [`unavailable`]).
+const UNAVAILABLE: &str = "the store cannot take changes now";
+
+/// An answer that the store cannot take a change now (no majority, or no leader to ask): the change may be
+/// tried again.
+pub(crate) fn unavailable(why: impl std::fmt::Display) -> Error {
+    Error::Io(format!("{UNAVAILABLE}: {why}"))
+}
+
+/// Is `error` an [`unavailable`] answer.
+pub(crate) fn is_unavailable(error: &Error) -> bool {
+    matches!(error, Error::Io(why) if why.starts_with(UNAVAILABLE))
 }
 
 impl Shared {
@@ -976,16 +1008,50 @@ impl Shared {
         // What every writer is asked, a Release's, a Source's and a controller's too: these
         // are not rules of the API alone. (Asked of this node's store: of two writes at once
         // both can pass, and then each node's own rule decides, `pods::chosen`.)
-        if let Command::Apply { resources, .. } = &command {
-            let state = self.store.lock().expect("a handler panicked holding the store");
-            let asked = crate::blobs::put_first(&state.store, resources)
-                .and_then(|()| crate::api::admissible(&state.store, resources, crate::api::cluster_prefix(self)));
-            if let Err(why) = asked {
-                return (Err(Error::Invalid(why)), false);
+        // A Rollback is asked of the revision it goes back to: what applying that revision takes, as a
+        // plain rollback of a native kind did not ask before.
+        let asked = match &command {
+            Command::Apply { resources, .. } => {
+                let state = self.store.lock().expect("a handler panicked holding the store");
+                self.asked_of(&state.store, resources)
             }
+            Command::Rollback { key, to, .. } => {
+                let state = self.store.lock().expect("a handler panicked holding the store");
+                let was = state.store.history(key).ok().and_then(|history| {
+                    history
+                        .iter()
+                        .find(|was| was.resource.metadata.revision == Some(*to))
+                        .map(|was| was.resource.clone())
+                });
+                // (A rollback goes back to what applying that revision takes, which `api` asks of people:
+                // the claims and hijacks are asked here of the revision, as they are of an Apply by hand.)
+                was.map_or(Ok(()), |was| {
+                    let resources = std::slice::from_ref(&was);
+                    self.asked_of(&state.store, resources)
+                        .and_then(|()| crate::releases::claims(&state.store, resources))
+                        .and_then(|()| crate::kube::hijacks(&state.store, resources))
+                })
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = asked {
+            return (Err(Error::Invalid(why)), false);
         }
         let (done, logged) = self.write_as(command, who).await;
         (done.map(|(done, _)| done), logged)
+    }
+
+    /// What a write that puts `resources` in place is asked of the store, before it is put in the log
+    /// (`submit_as_logged`), for every Apply: kithd's own writes too, so nothing here may refuse what
+    /// the fetcher writes (`releases::claims` refuses a repository's Package by design: people's
+    /// applies are asked that in `api::applied`).
+    pub(crate) fn asked_of(
+        &self,
+        store: &kith_api::store::Store,
+        resources: &[kith_api::Resource],
+    ) -> Result<(), String> {
+        crate::blobs::put_first(store, resources)
+            .and_then(|()| crate::api::admissible(store, resources, crate::api::cluster_prefix(self)))
     }
 
     /// Stamp only the copy going to local Raft, after waiting our turn. A forwarded
@@ -1013,6 +1079,24 @@ impl Shared {
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("no majority in time".into()),
         }
+    }
+
+    /// [`Shared::submit_node`] for what this node planned as the leader: put in the log here and
+    /// nowhere else. `Ok(false)`: this node leads no more, and nothing was written (a new leader
+    /// must not take a plan made from this node's view of the store).
+    pub async fn submit_node_here(&self, command: Command) -> Result<bool, Error> {
+        self.submit_node_here_logged(command).await.0
+    }
+
+    /// [`Shared::submit_node_here`], and whether the change reached the log (`write_as`).
+    pub async fn submit_node_here_logged(&self, command: Command) -> (Result<bool, Error>, bool) {
+        let (done, logged) = as_node(here(self.submit_as_logged(command, None))).await;
+        let done = match done {
+            Ok(_) => Ok(true),
+            Err(Error::Io(why)) if why == NO_LONGER_LEADS => Ok(false),
+            Err(e) => Err(e),
+        };
+        (done, logged)
     }
 
     /// [`Shared::submit`] for the blob store's own Blobs: the bytes were just put.
@@ -1160,7 +1244,13 @@ impl Shared {
                     *logged = true;
                     return written.data.map(|done| (done, written.log_id.index));
                 }
-                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => to.leader_id.zip(to.leader_node),
+                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => {
+                    // (Planned from this node's view as the leader: not sent on, nor waited for.)
+                    if HERE.try_with(|_| ()).is_ok() {
+                        return Err(Error::Io(NO_LONGER_LEADS.into()));
+                    }
+                    to.leader_id.zip(to.leader_node)
+                }
                 Ok(Err(e)) => return Err(unavailable(e)),
                 Err(_) => return Err(no_majority(refused)),
             };
@@ -1225,7 +1315,7 @@ impl Shared {
         {
             let url = format!("https://{at}{}", relay.path);
             let call = match command {
-                Command::Delete { .. } => client.delete(url),
+                Command::Delete { .. } | Command::DeleteVolume { .. } => client.delete(url),
                 _ => client.post(url),
             }
             .header(access::FOR, relay.who.to_string())
@@ -1373,7 +1463,7 @@ pub(crate) fn changes_access(command: &Command) -> bool {
     let keyed = |key: &str| access(key.split('/').next().unwrap_or_default());
     match command {
         Command::Apply { resources, .. } => resources.iter().any(|resource| access(&resource.kind)),
-        Command::Delete { key } | Command::Rollback { key, .. } => keyed(key),
+        Command::Delete { key } | Command::DeleteVolume { key } | Command::Rollback { key, .. } => keyed(key),
         Command::Import { .. } => true,
         Command::Signed { command, .. } => changes_access(command),
         Command::Status { .. }
@@ -1382,7 +1472,8 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::Mark
         | Command::MarkSigned
         | Command::MarkChecked
-        | Command::MarkTimed => false,
+        | Command::MarkTimed
+        | Command::MarkGuarded => false,
     }
 }
 
@@ -1398,14 +1489,19 @@ enum Forward {
 
 /// What a leader's answer (not a 429) to a forwarded write is: its reply and index; a refusal
 /// of this node itself (401, 403: asking again gets the same, and the leader's words say why) at
-/// once; a `null` (not the leader any more) asked again; and any other status (a 5xx) asked
-/// again, with the leader, the status and its words as the reason, which the failure keeps.
+/// once, and so a 413 (too large) or a 422 (not a Command), which the leader refuses for good; a
+/// `null` (not the leader any more) asked again; and any other status (a 5xx) asked again, with the
+/// leader, the status and its words as the reason, which the failure keeps.
 fn answered(status: reqwest::StatusCode, said: &str, at: &str) -> Forward {
     if matches!(status.as_u16(), 401 | 403) {
         let words: String = words_of(said).chars().take(300).collect();
         return Forward::Failed(Error::Invalid(format!(
             "the leader at {at} refused ({status}): {words}"
         )));
+    }
+    // (Too large, or not a Command: the leader refuses these for good, so they are not asked again.)
+    if matches!(status.as_u16(), 413 | 422) {
+        return Forward::Failed(refusal_of(status, said));
     }
     if !status.is_success() {
         let words: String = words_of(said).chars().take(300).collect();
@@ -1432,18 +1528,23 @@ fn words_of(said: &str) -> String {
 /// of their own, so they are an Invalid with the words too.
 fn refusal_of(status: reqwest::StatusCode, said: &str) -> Error {
     let words = words_of(said);
+    // (A leader that says no words still says its status: an empty reason is no reason to a client.)
+    let named = || format!("the leader answered {status}");
     match status.as_u16() {
         // (NotFound displays as "{what} not found", so the leader's words lose that ending. A
         // 404 without it is a leader that does not know the route (an older kithd in an update,
-        // which answers with no words): not a missing resource, and not a final refusal.)
+        // which answers with no words): not a missing resource, and not a final refusal: an Io,
+        // which the client may ask again, and kithd does not.)
         404 => match words.strip_suffix(" not found") {
             Some(what) => Error::NotFound(what.to_owned()),
-            None if words.is_empty() => Error::Io(format!("the leader answered {status}")),
-            None => Error::Io(format!("the leader answered {status}: {words}")),
+            None if words.is_empty() => Error::Io(named()),
+            None => Error::Io(format!("{}: {words}", named())),
         },
-        409 => Error::Conflict(words),
+        409 => Error::Conflict(if words.is_empty() { named() } else { words }),
+        // (A 5xx may have made the change: the client looks before it tries again.)
+        500..=599 if words.is_empty() => Error::Io(format!("{}; look before trying again", named())),
         500..=599 => Error::Io(words),
-        _ => Error::Invalid(words),
+        _ => Error::Invalid(if words.is_empty() { named() } else { words }),
     }
 }
 
@@ -1586,6 +1687,7 @@ fn mark_for(wanted: u32) -> Option<Command> {
         Command::MarkSigned,
         Command::MarkChecked,
         Command::MarkTimed,
+        Command::MarkGuarded,
     ]
     .into_iter()
     .find(|mark| kith_store::came_in(mark) == wanted)
@@ -1657,7 +1759,8 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             2 => "when each resource was first made",
             3 => "the nonces of signed entries",
             4 => "signed requests as signed entries, every node checking them",
-            _ => "leader proposal times on signed entries",
+            5 => "leader proposal times on signed entries",
+            _ => "the rules that guard a store's volumes and a node's own signed writes",
         };
         let marked = shared.submit(command).await;
         marked.map_err(|e| format!("moving the store to format {wanted}: {e}"))?;
@@ -1950,8 +2053,24 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// A refusal that says no words still says its status, and a 5xx says to look before it is tried
+    /// again (the leader may have made the change).
+    #[test]
+    fn a_refusal_with_no_words_says_its_status() {
+        use reqwest::StatusCode as S;
+        match refusal_of(S::BAD_GATEWAY, "") {
+            Error::Io(why) => assert!(why.contains("502") && why.contains("look before"), "{why}"),
+            other => panic!("{other}"),
+        }
+        match refusal_of(S::CONFLICT, "") {
+            Error::Conflict(why) => assert!(why.contains("409"), "{why}"),
+            other => panic!("{other}"),
+        }
+    }
+
     /// A leader's refusal of this node (401, 403) ends a forwarded write at once with the leader's
-    /// words; a 5xx or a `null` is asked again; a reply and an index are the answer.
+    /// words; a 5xx or a `null` is asked again; a reply and an index are the answer. Too large (413)
+    /// and not a Command (422) are refused at once too.
     #[test]
     fn a_leaders_refusal_is_not_asked_again() {
         use reqwest::StatusCode as S;
@@ -1979,6 +2098,21 @@ mod tests {
                     assert!(failed.contains(status.as_str()), "{failed}");
                 }
                 _ => panic!("{status} {said} is not asked again with its reason"),
+            }
+        }
+        // Too large, or not a Command: the leader refuses these for good, so they are refused at once.
+        for (status, said) in [(S::PAYLOAD_TOO_LARGE, ""), (S::UNPROCESSABLE_ENTITY, "not a Command")] {
+            match answered(status, said, "10.0.0.3:1") {
+                Forward::Failed(Error::Invalid(why)) => {
+                    // (With no words, the reason is the status: that is what must be named.)
+                    let named = if said.is_empty() {
+                        status.as_u16().to_string()
+                    } else {
+                        said.to_string()
+                    };
+                    assert!(why.contains(&named), "{why}");
+                }
+                _ => panic!("{status} is asked again"),
             }
         }
         // A 200 with `null`: not the leader any more, asked again with no reason.
@@ -2765,7 +2899,7 @@ mod tests {
     /// a port another namespace publishes or an Exit that does not list its namespace.
     #[tokio::test]
     async fn every_writer_is_asked_what_an_apply_is() {
-        let dir = std::env::temp_dir().join(format!("kithd-every-writer-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-every-writer");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let workload = |namespace: &str, name: &str, template: serde_json::Value| -> kith_api::Resource {
             let mut template = template;
@@ -2790,7 +2924,6 @@ mod tests {
         let through = serde_json::json!({ "exit": "vpn", "containers": [{}] });
         let refused = write(vec![workload("other", "dl", through)]).await.unwrap_err();
         assert!(refused.ends_with("there is no Exit vpn"), "{refused}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The store is marked (format 2, which a kithd from before does not read) only once
@@ -2814,7 +2947,7 @@ mod tests {
     /// member to say it reads 3: one that reads 2 holds back 3, not 2.
     #[test]
     fn store_format_3_waits_for_every_member_to_say_it_reads_it() {
-        assert_eq!(kith_store::FORMAT, 5);
+        assert_eq!(kith_store::FORMAT, 6);
         let now = Instant::now() + Duration::from_secs(3600);
         let ago = |seconds: u64| now - Duration::from_secs(seconds);
         let set = |ids: &[u64]| ids.iter().copied().collect::<BTreeSet<_>>();
@@ -2835,6 +2968,8 @@ mod tests {
         kith_store::run(&mut store, Command::MarkChecked).unwrap();
         assert_eq!(kith_store::format_of(&store) + 1, 5);
         kith_store::run(&mut store, Command::MarkTimed).unwrap();
+        assert_eq!(kith_store::format_of(&store) + 1, 6);
+        kith_store::run(&mut store, Command::MarkGuarded).unwrap();
         assert_eq!(kith_store::format_of(&store), kith_store::FORMAT);
     }
 
@@ -2873,10 +3008,17 @@ mod tests {
         assert_eq!(format(&shared), 4);
         mark(&shared, &mut said, false).await.unwrap();
         assert_eq!(format(&shared), 5);
+        // Format 6, the newest, waits for the same member to say it reads 6.
+        HEARD.lock().unwrap().insert(id, (5, Instant::now()));
+        mark(&shared, &mut said, false).await.unwrap();
+        assert_eq!(format(&shared), 5);
+        HEARD.lock().unwrap().insert(id, (6, Instant::now()));
+        mark(&shared, &mut said, false).await.unwrap();
+        assert_eq!(format(&shared), 6);
         // A second look after the last mark must not wait for a nonexistent format.
         mark(&shared, &mut said, false).await.unwrap();
         assert!(said.is_empty(), "{said:?}");
-        assert_eq!(format(&shared), 5);
+        assert_eq!(format(&shared), 6);
     }
 
     /// A leader whose own slot is still on trial does not move the store's format: if the slot
@@ -3123,6 +3265,104 @@ mod tests {
         .await;
         assert_eq!(other.write_here(apply(map("not-kept"))).await, Ok(false));
         assert!(!holds(&other, "ConfigMap/default/not-kept"));
+    }
+
+    #[tokio::test]
+    async fn submit_node_here_is_put_by_the_leader_and_left_at_once_by_one_that_leads_no_more() {
+        let (leader, ca) = leading("node-here", &[]).await;
+        let apply = |resource| Command::Apply {
+            resources: vec![resource],
+            at: kith_api::store::now(),
+        };
+        assert_eq!(leader.submit_node_here(apply(map("kept-here"))).await.ok(), Some(true));
+        assert!(holds(&leader, "ConfigMap/default/kept-here"));
+        // A node whose raft was never started leads nothing: its planned write is left, not sent on
+        // (a new leader would overwrite what it planned from its own view), and not waited for.
+        let other = crate::cluster::pinned_peer::shared_with(
+            "node-here-other",
+            crate::cluster::pinned_peer::node(&ca, "node-here-other"),
+            &[],
+        )
+        .await;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            other.submit_node_here(apply(map("not-kept-here"))).await.ok(),
+            Some(false)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "left after {:?}",
+            started.elapsed()
+        );
+        assert!(!holds(&other, "ConfigMap/default/not-kept-here"));
+    }
+
+    /// What kithd's own fetcher writes is accepted: a Package of a Repository carries the annotation
+    /// that says so, and only people's applies are asked that it is not applied by hand.
+    #[tokio::test]
+    async fn a_package_kithd_fetched_from_a_repository_is_accepted_when_kithd_writes_it() {
+        let (leader, _ca) = leading("package-repo", &[]).await;
+        let text = "apiVersion: kith.dev/v1\nkind: Package\n\
+                    metadata: {name: maps-1.0.0, annotations: {'kith.dev/repository': 'https://registry.example.com'}}\n\
+                    spec: {version: 1.0.0, files: {}}\n";
+        let package = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        let key = package.key();
+        let written = leader
+            .submit_node(Command::Apply {
+                resources: vec![package],
+                at: kith_api::store::now(),
+            })
+            .await;
+        assert!(written.is_ok(), "the fetcher's own Package was refused");
+        assert!(holds(&leader, &key), "{key} is not stored");
+        // A resource kithd writes again, whose owner (a Release) is gone, is not refused either (what
+        // `claims` says of a people's apply: a Secret kithd keeps, a Node's cordon).
+        let owned = format!(
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: owned, annotations: {{'{}': 'Release/gone'}}}}\n\
+             spec: {{data: {{a: b}}}}\n",
+            crate::releases::OWNER
+        );
+        let owned = kith_api::Resource::from_source(&owned).unwrap().remove(0).unwrap();
+        let owned_key = owned.key();
+        let written = leader
+            .submit_node(Command::Apply {
+                resources: vec![owned],
+                at: kith_api::store::now(),
+            })
+            .await;
+        assert!(written.is_ok(), "a resource whose owner is gone was refused");
+        assert!(holds(&leader, &owned_key), "{owned_key} is not stored");
+    }
+
+    /// A rollback of a native kind is asked what applying the revision it goes back to is asked: a
+    /// Service that claimed a LAN name at revision 1 is not put back once another Service holds it.
+    #[tokio::test]
+    async fn a_rollback_is_refused_where_applying_its_revision_would_be() {
+        let (leader, _ca) = leading("rollback-lan", &[]).await;
+        let service = |namespace: &str, name: &str, lan: &str| {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{name: {name}, namespace: {namespace}}}\n\
+                 spec: {{selector: {{app: x}}, ports: [{{port: 80}}]{lan}}}\n"
+            );
+            kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap()
+        };
+        let apply = |resource| Command::Apply {
+            resources: vec![resource],
+            at: kith_api::store::now(),
+        };
+        let lan = ", lan: {name: shared}";
+        assert!(leader.submit(apply(service("a", "x", lan))).await.is_ok());
+        assert!(leader.submit(apply(service("a", "x", ""))).await.is_ok());
+        assert!(leader.submit(apply(service("b", "y", lan))).await.is_ok());
+        let key = service("a", "x", "").key();
+        let back = leader
+            .submit(Command::Rollback {
+                key,
+                to: 1,
+                at: kith_api::store::now(),
+            })
+            .await;
+        assert!(back.is_err(), "rolled back to a LAN name another Service holds");
     }
 
     /// The release controller treats a logged delete of a missing object as complete.
@@ -3467,6 +3707,7 @@ mod tests {
             (3, Some(Command::MarkSigned)),
             (4, Some(Command::MarkChecked)),
             (5, Some(Command::MarkTimed)),
+            (6, Some(Command::MarkGuarded)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
@@ -3492,6 +3733,7 @@ mod tests {
                     (3, Command::MarkSigned),
                     (4, Command::MarkChecked),
                     (5, Command::MarkTimed),
+                    (6, Command::MarkGuarded),
                 ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {
@@ -3609,7 +3851,7 @@ mod tests {
         };
         let from_admin = [(access::FOR, "local socket")];
         // Below KEY_SENT_FORMAT the leader refuses to propose a certificate with a key: nothing is
-        // logged, and the Identity is not written. (Taken at format 7 is tested on `certified_at`.)
+        // logged, and the Identity is not written. (Taken at KEY_SENT_FORMAT is tested on `certified_at`.)
         let before = last_log(&shared);
         let said = send(entry("00112233445566778899aabbccddee01", &body), &from_admin).await;
         assert!(

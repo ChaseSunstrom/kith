@@ -71,7 +71,7 @@
             start_alpha
             hears alpha 'kithd: node alpha serving other nodes on 0.0.0.0:7443'
             hears alpha 'sends this token to /v1/claim does: kith1.'
-            token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/alpha.log")
+            token=$(console_lines "$work/alpha.log" | grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*')
             tries=0
             until claimed=$(curl -sfk --max-time 10 -H 'Content-Type: application/json' -d "{\"token\":\"${token##* }\",\"name\":\"root\"}" "https://127.0.0.1:$((port + 1))/v1/claim"); do
                 tries=$((tries + 1))
@@ -114,7 +114,7 @@
                 shot install-beta end 'kithd: init: restarting'
             fi
             wait "$vm" || fail "the machine started from the network did not install and start again"
-            grep -aqF 'kithd: install: kith OS is on vda' "$work/install-beta.log" || fail "the machine started from the network did not install"
+            machine_said "$work/install-beta.log" 'kithd: install: kith OS is on vda' || fail "the machine started from the network did not install"
             hears alpha "kithd: netboot: $mac has the installer"
             api GET /v1/netboot | grep -q '"served": *true' || fail "the node does not say the machine was served"
             # Started again, still from the network first: it is not answered a second time,
@@ -127,7 +127,7 @@
                 [ "$tries" -lt 300 ] || fail "the machine installed from the network is not in the node's cluster"
                 sleep 0.2
             done
-            ! grep -aqF 'kithd: install:' "$work/beta.log" || fail "the machine was installed a second time"
+            ! machine_said "$work/beta.log" 'kithd: install:' || fail "the machine was installed a second time"
             [ "$(api DELETE /v1/netboot | field on)" = False ] || fail "netboot did not go off"
             hears alpha 'kithd: netboot: off'
             # Netboot on one card alone (card=, K-32): the node names the card it answers on. A kithd that does
@@ -189,7 +189,7 @@ sys.exit(1)' "$work/beta.disk" "$1"
                     [ "$2" = good ] && pattern="/kith-[0-9]*-$1\.efi$" || pattern="/kith-[0-9]*-$1\+$2(-[0-9]+)?\.efi$"
                     [ "$(printf '%s\n' "$names" | grep -cE "$pattern")" = 1 ] || fail "beta's ESP does not have slot $1 with $2 tries left: $names"
                 }
-                recovery=$(grep -ao 'shown this once: [0-9a-f-]*' "$work/install-beta.log") || fail "the installer showed no recovery key"
+                recovery=$(console_lines "$work/install-beta.log" | grep -ao 'shown this once: [0-9a-f-]*') || fail "the installer showed no recovery key"
                 [ "$(says "$out/kith-os.raw")" = 'plain none' ] || fail "the image's state is not a plain file system: $(says "$out/kith-os.raw")"
                 # First start: the key is beside the lock until the other node holds it.
                 hears beta 'still on its disk: no other node holds it yet'
@@ -275,7 +275,7 @@ EOF
                         own "$1" away -smbios 'type=11,value=io.systemd.stub.kernel-cmdline-extra=loglevel=6'
                         hears "$1" 'Or type the recovery key here'
                         hears "$1" 'still locked'
-                        ! grep -aqF 'state on' "$work/$1.log" || fail "a machine away from its cluster opened its state before the recovery key was typed"
+                        ! machine_said "$work/$1.log" 'state on' || fail "a machine away from its cluster opened its state before the recovery key was typed"
                         types "$1" "${recovery##* }"
                         hears "$1" 'kithd: init: opened with the recovery key'
                         hears "$1" 'kithd: init: state on /dev/dm-'
@@ -286,7 +286,7 @@ EOF
                         hears "$1" 'asking the cluster for its key'
                         hears "$1" 'still locked: 10.9.0.1:7443 cannot be reached'
                         sleep 15
-                        ! grep -aqF 'slot b is good' "$work/$1.log" || fail "the slot on trial was called good with its key not opened"
+                        ! machine_said "$work/$1.log" 'slot b is good' || fail "the slot on trial was called good with its key not opened"
                         ondisk b "$2"
                         off
                     }
@@ -323,7 +323,8 @@ EOF
                     release rx 9.5.0 key2 "$key2" r3
                     hears beta2 'the release is not signed by a key this node takes releases from'
                     hears beta2 'no update to kith OS 9.5.0'
-                    ! grep -aqF -e 'kith OS 9.5.0 is in the other slot' -e 'sealed ahead for 9.5.0' "$work/beta2.log" || fail "a release the cluster's key did not sign was taken"
+                    ! machine_said "$work/beta2.log" 'kith OS 9.5.0 is in the other slot' &&
+                        ! machine_said "$work/beta2.log" 'sealed ahead for 9.5.0' || fail "a release the cluster's key did not sign was taken"
                     good b
                     off
                     [ "$(says "$work/beta.disk")" = 'sealed held tpm tpm-parent' ] || fail "the sealed machine's disk, read from outside: $(says "$work/beta.disk")"
@@ -332,7 +333,7 @@ EOF
                     own beta3
                     hears beta3 'TPM gave the key of its state: no node was asked'
                     up beta3
-                    ! grep -aqF 'asking the cluster' "$work/beta3.log" || fail "a machine whose TPM holds its key asked the cluster for it"
+                    ! machine_said "$work/beta3.log" 'asking the cluster' || fail "a machine whose TPM holds its key asked the cluster for it"
                     off
                     # A word of its config partition changed (a space after the last): the TPM
                     # refuses, the node is asked, and the key is sealed to what runs now.
@@ -393,7 +394,7 @@ with open(sys.argv[1], "r+b") as disk:
                     own beta5b
                     hears beta5b 'TPM gave the key of its state: no node was asked'
                     up beta5b
-                    ! grep -aqF 'asking the cluster' "$work/beta5b.log" || fail "a machine whose TPM holds its key asked the cluster for it, once its boot file was put back"
+                    ! machine_said "$work/beta5b.log" 'asking the cluster' || fail "a machine whose TPM holds its key asked the cluster for it, once its boot file was put back"
                     off
                     # A command line beside the boot file's: the same for the TPM (it gives no key, the
                     # node is asked), but the key is not sealed again for it: PCR 9 holds a command
@@ -410,7 +411,7 @@ with open(sys.argv[1], "r+b") as disk:
                     own beta7
                     hears beta7 'TPM gave the key of its state: no node was asked'
                     up beta7
-                    ! grep -aqF 'asking the cluster' "$work/beta7.log" || fail "the machine, started as it was, asked the cluster for its key"
+                    ! machine_said "$work/beta7.log" 'asking the cluster' || fail "the machine, started as it was, asked the cluster for its key"
                     # Locked: it drops the seal, restarts and waits; unlocked, it seals again.
                     lock lock | grep -q '"locked": *true' || fail "the sealed machine could not be locked"
                     hears beta7 "this machine's TPM no longer holds the key of its state"
@@ -419,7 +420,7 @@ with open(sys.argv[1], "r+b") as disk:
                     [ "$(says "$work/beta.disk")" = 'sealed held' ] || fail "the locked machine's disk, read from outside: $(says "$work/beta.disk")"
                     own beta8
                     hears beta8 'still locked: 10.9.0.1:7443 does not hand this node'
-                    ! grep -aqF 'state on' "$work/beta8.log" || fail "a locked machine opened its state"
+                    ! machine_said "$work/beta8.log" 'state on' || fail "a locked machine opened its state"
                     lock unlock | grep -q '"locked": *false' || fail "the machine could not be unlocked"
                     up beta8
                     hears beta8 "this machine's TPM holds the key of its state"
@@ -450,7 +451,7 @@ with open(sys.argv[1], "r+b") as disk:
                     own up2 away
                     hears up2 'TPM gave the key of its state (the seal made ahead for this system, tpm-next:): no node was asked'
                     opens up2
-                    ! grep -aqF 'asking the cluster' "$work/up2.log" || fail "a machine whose TPM holds the key ahead asked the cluster for it"
+                    ! machine_said "$work/up2.log" 'asking the cluster' || fail "a machine whose TPM holds the key ahead asked the cluster for it"
                     # Once the slot is good the seal made ahead is the seal of this system.
                     hears up2 'the old seal is dropped'
                     good a
@@ -471,7 +472,7 @@ with open(sys.argv[1], "r+b") as disk:
                     own stick away -drive "file=$work/stick.update,format=raw,if=virtio,readonly=on" -smbios 'type=11,value=io.systemd.stub.kernel-cmdline-extra=kith.update=vdb'
                     hears stick 'an update from a stick is not taken until it is'
                     hears stick 'the TPM does not give the key: this is not the system it was sealed for'
-                    ! grep -aqF 'from vdb is in the other slot' "$work/stick.log" || fail "an unsigned stick was written to the other slot of a machine that holds release keys"
+                    ! machine_said "$work/stick.log" 'from vdb is in the other slot' || fail "an unsigned stick was written to the other slot of a machine that holds release keys"
                     off
                     # (From here the record says "seen": the recovery key was typed at the console.)
                     [ "$(says "$work/beta.disk")" = 'sealed held tpm tpm-parent seen' ] || fail "the disk of the machine that refused an update from a stick, read from outside: $(says "$work/beta.disk")"
@@ -526,7 +527,7 @@ with open(sys.argv[1], "r+b") as disk:
                     trial dmg1 2
                     trial dmg2 1
                     trial dmg3 0
-                    ! grep -aqF 'TPM gave the key' "$work/dmg1.log" "$work/dmg2.log" "$work/dmg3.log" || fail "the TPM gave the key from the seal that was damaged"
+                    [ "$(logs_said F 'TPM gave the key' "$work/dmg1.log" "$work/dmg2.log" "$work/dmg3.log")" -eq 0 ] || fail "the TPM gave the key from the seal that was damaged"
                     own dmg4 away
                     hears dmg4 'slot b did not come up in 3 tries: this is slot a'
                     hears dmg4 'TPM gave the key of its state: no node was asked'
@@ -567,12 +568,13 @@ with open(sys.argv[1], "r+b") as disk:
                     ! api GET /v1/resources | grep -qF "$pin" || fail "the PIN is in the store"
                     off
                     [ "$(says "$work/beta.disk")" = 'sealed held tpm-parent tpm-pin seen' ] || fail "the disk of the machine with a PIN, read from outside: $(says "$work/beta.disk")"
-                    ! grep -aqF "$pin" "$work/beta.disk" "$work/alpha.log" "$work/beta9.log" || fail "the PIN is on the machine's disk or was said by a node"
+                    ! grep -aqF -- "$pin" "$work/beta.disk" &&
+                        [ "$(logs_said F "$pin" "$work/alpha.log" "$work/beta9.log")" -eq 0 ] || fail "the PIN is on the machine's disk or was said by a node"
                     # Away from its cluster it asks at its console: its PIN opens it.
                     own pin1 away
                     hears pin1 'Or type its PIN, or the recovery key, here: neither is shown'
                     hears pin1 'still locked'
-                    ! grep -aqF 'state on' "$work/pin1.log" || fail "a machine away from its cluster opened its state before its PIN was typed"
+                    ! machine_said "$work/pin1.log" 'state on' || fail "a machine away from its cluster opened its state before its PIN was typed"
                     types pin1 "$pin"
                     hears pin1 'kithd: init: opened with its PIN'
                     hears pin1 'kithd: init: state on /dev/dm-'
@@ -604,12 +606,13 @@ with open(sys.argv[1], "r+b") as disk:
                     after pin2 "$wrong"
                     [ "$(said_count "$work/pin2.log" 'the TPM refuses every PIN for now')" -ge 2 ] || fail "the right PIN, typed while the TPM refused every PIN, was not refused"
                     machine_said "$work/pin2.log" 'the next is taken within 1000 seconds' || fail "the console did not say when the TPM takes a PIN again"
-                    ! grep -aqF 'state on' "$work/pin2.log" || fail "a PIN opened the state while the TPM refused every PIN"
+                    ! machine_said "$work/pin2.log" 'state on' || fail "a PIN opened the state while the TPM refused every PIN"
                     # The recovery key opens it all the same, and no console showed a PIN.
                     types pin2 "${recovery##* }"
                     hears pin2 'kithd: init: opened with the recovery key'
                     hears pin2 'kithd: init: state on /dev/dm-'
-                    ! grep -aqF -e "$pin" -e 40917250 "$work/pin1.log" "$work/pin2.log" || fail "the machine's console showed a PIN as it was typed"
+                    [ "$(logs_said F "$pin" "$work/pin1.log" "$work/pin2.log")" -eq 0 ] &&
+                        [ "$(logs_said F 40917250 "$work/pin1.log" "$work/pin2.log")" -eq 0 ] || fail "the machine's console showed a PIN as it was typed"
                     off
                     echo "vm.sh: ok: a machine with its state encrypted, told to seal its key, said why not without a TPM; with one (swtpm) it sealed the key, and started again with no node asked; started with a word of its config partition changed, then with its boot file changed, then with a command line beside the boot file's, the TPM refused the key each time, the node was asked and the key sealed anew; locked, it dropped the seal, restarted and waited until unlocked, then sealed again; the seal taken back, its disk holds none; a boot file that is not the piece the cluster's key signed was never sealed for, and a release another key signed was refused before its image was fetched; a second signed release sealed the key ahead (tpm-next:), and the machine, with no node in reach, opened by it in the new slot and made it its seal once the slot was good; an update from a stick sealed nothing ahead; a third release with its tpm-next: damaged by a byte failed three times, the old slot started and opened with nothing typed; each leg ended with the recovery key opening the disk; a PIN not passed on by the other node, given at its own address (once the owner said the TPM is untried), away from its cluster it opened with that PIN, then refused $wrong wrong ones until its TPM refused every PIN, the right one too, and the recovery key opened it all the same"
                     exit 0
@@ -645,7 +648,7 @@ with open(sys.argv[1], "r+b") as disk:
                     comes '"recoverySeen": *true' "the cluster does not say the machine's recovery key was shown"
                     [ "$(api GET /v1/lock | field warning)" = None ] || fail "the cluster still warns once a recovery key was shown: $(api GET /v1/lock)"
                     ! api GET /v1/resources | grep -qF "$new" || fail "the new recovery key is in the store"
-                    ! grep -aqF "$new" "$work/alpha.log" "$work/beta.log" || fail "a node said the new recovery key"
+                    [ "$(logs_said F "$new" "$work/alpha.log" "$work/beta.log")" -eq 0 ] || fail "a node said the new recovery key"
                     kill "$vm"
                     wait "$vm" 2>/dev/null || true
                     [ "$(says "$work/beta.disk")" = 'sealed held seen' ] || fail "the machine's disk, read from outside: $(says "$work/beta.disk")"
@@ -663,7 +666,7 @@ with open(sys.argv[1], "r+b") as disk:
                     [ "${#code}" = 39 ] || fail "what was made is no duress code: $code"
                     comes '"duress": *true' "the machine did not take its duress code to its record"
                     ! api GET /v1/resources | grep -qF "$code" || fail "the duress code is in the store"
-                    ! grep -aqF "$code" "$work/alpha.log" "$work/beta2.log" || fail "a node said the duress code"
+                    [ "$(logs_said F "$code" "$work/alpha.log" "$work/beta2.log")" -eq 0 ] || fail "a node said the duress code"
                     lock lock | grep -q '"locked": *true' || fail "the machine could not be locked"
                     hears beta2 'kithd: the cluster has locked this node'
                     wait "$vm" || true
@@ -686,7 +689,7 @@ with open(sys.argv[1], "r+b") as disk:
                     types beta3 "$new"
                     wrong beta3 4
                     sleep 3
-                    ! grep -aqF 'state on' "$work/beta3.log" || fail "the machine opened its state after its duress code was typed"
+                    ! machine_said "$work/beta3.log" 'state on' || fail "the machine opened its state after its duress code was typed"
                     [ "$(said_count "$work/beta3.log" "kithd: init: that does not open this node's state")" = 4 ] || fail "the console said something else of one of the four lines typed at it"
                     ! grep -aiE 'kithd: .*(duress|eras|forg)' "$work/beta3.log" || fail "the machine's console says a duress code was typed"
                     lock unlock | grep -qF 'was wiped' || fail "a machine whose duress code was typed could be unlocked"
@@ -713,7 +716,7 @@ with open(sys.argv[1], "r+b") as disk:
                 wait "$vm" || true
                 beta beta3 ''
                 hears beta3 'still locked: 10.9.0.1:7443 does not hand this node'
-                ! grep -aqF 'state on' "$work/beta3.log" || fail "a locked machine opened its state"
+                ! machine_said "$work/beta3.log" 'state on' || fail "a locked machine opened its state"
                 lock unlock | grep -q '"locked": *false' || fail "the machine could not be unlocked"
                 up beta3
                 # Its key deleted from the store: the running machine gives it again, and has not restarted.
@@ -725,7 +728,7 @@ with open(sys.argv[1], "r+b") as disk:
                     sleep 0.2
                 done
                 echo "vm.sh: the machine gave its key again after $tries tries of 0.2 s"
-                ! grep -aqF 'has locked this node' "$work/beta3.log" || fail "the unlocked machine restarted as if locked"
+                ! machine_said "$work/beta3.log" 'has locked this node' || fail "the unlocked machine restarted as if locked"
                 # A second boot need not repeat the lock message. Count
                 # starts of the installed kernel across unlock and key return.
                 [ "$(grep -ac 'Kernel command line:.*kith.slot=' "$work/beta3.log")" = 1 ] ||
@@ -762,7 +765,7 @@ with open(sys.argv[1], "r+b") as disk:
                     hears "$1" 'asking the cluster for its key'
                     hears "$1" 'still locked: 10.9.0.1:7443 cannot be reached'
                     sleep 15
-                    ! grep -aqF 'slot b is good' "$work/$1.log" || fail "slot b was marked good without its key ($1)"
+                    ! machine_said "$work/$1.log" 'slot b is good' || fail "slot b was marked good without its key ($1)"
                     ondisk b "$2"
                     kill "$vm"
                     wait "$vm" 2>/dev/null || true
@@ -798,7 +801,7 @@ with open(sys.argv[1], "r+b") as disk:
                 pass '{"passphrase":"correct horse battery"}' | grep -q '"passphrase": *true' || fail "the machine was given no passphrase a second time"
                 passes 1
                 ! api GET /v1/resources | grep -qF 'correct horse' || fail "the passphrase is in the store"
-                ! grep -aqF 'correct horse' "$work/alpha.log" "$work/beta3.log" "$work/slota.log" || fail "a node said the passphrase"
+                [ "$(logs_said F 'correct horse' "$work/alpha.log" "$work/beta3.log" "$work/slota.log")" -eq 0 ] || fail "a node said the passphrase"
                 kill "$vm"
                 wait "$vm" 2>/dev/null || true
                 [ "$(says "$work/beta.disk")" = 'sealed held passphrase' ] || fail "the disk of the machine with a passphrase, read from outside: $(says "$work/beta.disk")"
@@ -810,11 +813,11 @@ with open(sys.argv[1], "r+b") as disk:
                 hears away 'still locked'
                 printf 'correct horse batterz\n' | socat - "unix-connect:$work/away.tty" >/dev/null
                 hears away "kithd: init: that does not open this node's state"
-                ! grep -aqF 'state on' "$work/away.log" || fail "a machine away from its cluster opened its state without its passphrase"
+                ! machine_said "$work/away.log" 'state on' || fail "a machine away from its cluster opened its state without its passphrase"
                 printf 'correct horse battery\n' | socat - "unix-connect:$work/away.tty" >/dev/null
                 hears away 'kithd: init: opened with its passphrase'
                 hears away 'kithd: init: state on /dev/dm-'
-                ! grep -aqF 'correct horse' "$work/away.log" || fail "the machine's console showed the passphrase as it was typed"
+                ! machine_said "$work/away.log" 'correct horse' || fail "the machine's console showed the passphrase as it was typed"
                 kill "$vm"
                 wait "$vm" 2>/dev/null || true
                 beta home ''
@@ -830,7 +833,7 @@ with open(sys.argv[1], "r+b") as disk:
                 hears beta4 'still locked'
                 printf 'correct horse battery\n' | socat - "unix-connect:$work/beta4.tty" >/dev/null
                 hears beta4 "kithd: init: that does not open this node's state"
-                ! grep -aqF 'state on' "$work/beta4.log" || fail "a locked machine opened its state with the passphrase it had"
+                ! machine_said "$work/beta4.log" 'state on' || fail "a locked machine opened its state with the passphrase it had"
                 printf '%s\n' "${recovery##* }" | socat - "unix-connect:$work/beta4.tty" >/dev/null
                 hears beta4 'kithd: init: opened with the recovery key'
                 up beta4

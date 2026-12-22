@@ -1340,8 +1340,8 @@ pub struct Entered {
     /// Its status was taken by `wait`: its pid is free for another process, and is not signalled.
     reaped: AtomicBool,
     _awaited: Awaited,
-    /// The child of the container's cgroup it joined, where that cgroup had controllers enabled.
-    _entry: Option<EntryCgroup>,
+    /// The private child of the container's cgroup this process joined.
+    entry: Option<EntryCgroup>,
 }
 
 /// A process nobody holds any more is ended: one whose handler was cancelled before it took the
@@ -1376,7 +1376,7 @@ impl Entered {
             pid,
             reaped: AtomicBool::new(false),
             _awaited: awaited,
-            _entry: None,
+            entry: None,
         })
     }
 
@@ -1384,14 +1384,22 @@ impl Entered {
         self.pid.as_raw()
     }
 
-    /// Ends it, and what it started in its process group (libcontainer makes the tenant a session
-    /// leader, so `sh -c 'sleep 30; true'` loses its sleep too: a probe that times out must not leave
-    /// one running per attempt). Nothing is signalled once `wait` has taken its status: the pid may
-    /// be another process's by then.
-    // ponytail: a pid reused between the check and the signal is not guarded; the window is the
-    // two instructions, and the pid space has to wrap in it. What left the group (a job-control
-    // shell's `set -m`, a double fork with setsid) is not ended: the container's to end.
+    /// End a live session and its descendants, including children with their
+    /// own process group. Never signal a pid whose status was already taken.
     pub fn kill(&self) {
+        if !self.reaped.load(Ordering::SeqCst) {
+            self.disconnect();
+        }
+    }
+
+    /// A terminal hangup may have ended the shell before the session closes.
+    /// Its private cgroup still belongs to this entry until it is dropped.
+    pub fn disconnect(&self) {
+        if let Some(group) = &self.entry
+            && kill_cgroup(group.path()).is_ok()
+        {
+            return;
+        }
         if !self.reaped.load(Ordering::SeqCst) {
             let sigkill = nix::sys::signal::Signal::SIGKILL;
             let _ = nix::sys::signal::kill(Pid::from_raw(-self.pid.as_raw()), sigkill);
@@ -1811,8 +1819,8 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         &serde_json::to_vec(&process).ctx(&what)?,
     )
     .ctx(&what)?;
-    // Where the container's cgroup has controllers enabled for its children, the entry joins a child of
-    // it that is made here (T-1352); elsewhere it joins the container's cgroup, as before.
+    // The builder joins this child before the program can fork. It remains
+    // inside the container's limits even when the program starts a new session.
     let entry = match made.linux().as_ref().and_then(|linux| linux.cgroups_path().clone()) {
         Some(path) => {
             let dir = Path::new("/sys/fs/cgroup").join(path.strip_prefix("/").unwrap_or(&path));
@@ -1895,20 +1903,12 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         })
         .ctx(&what)?;
         drop(forking);
-        forked.collect(HELPER_DEADLINE).ctx(&what)?
+        forked.collect(HELPER_DEADLINE).ctx(&what)
     };
     // (The tenant has read the copy by now, or failed to: nothing of it is needed past this.)
     let scratch_dir = scratch.root().display().to_string();
     drop(scratch);
-    let pid = match said.split_first() {
-        Some((0, pid)) if pid.len() == 4 => Pid::from_raw(i32::from_le_bytes(pid.try_into().expect("four bytes"))),
-        Some((_, payload)) => {
-            let (whole, told) = refusal(payload, &scratch_dir);
-            eprintln!("kith: {what}: {whole}");
-            return err(format!("{what}: {told}"));
-        }
-        None => return err(format!("{what}: the process making it ended before it said how")),
-    };
+    let (pid, entry) = finish_entry(entry, said, &what, &scratch_dir)?;
     awaited.push(pid.as_raw());
     Ok(Entered {
         stdin: to_stdin,
@@ -1918,8 +1918,33 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         pid,
         reaped: AtomicBool::new(false),
         _awaited: Awaited(pid.as_raw()),
-        _entry: entry,
+        entry,
     })
+}
+
+/// A failed or timed out helper can leave a running process before it has told us
+/// the pid. Only hand off its cgroup once the reply names the process to wait for.
+fn finish_entry(
+    entry: Option<EntryCgroup>,
+    reply: Result<Vec<u8>>,
+    what: &str,
+    scratch: &str,
+) -> Result<(Pid, Option<EntryCgroup>)> {
+    let pid = reply.and_then(|said| match said.split_first() {
+        Some((0, pid)) if pid.len() == 4 => Ok(Pid::from_raw(i32::from_le_bytes(pid.try_into().expect("four bytes")))),
+        Some((_, payload)) => {
+            let (whole, told) = refusal(payload, scratch);
+            eprintln!("kith: {what}: {whole}");
+            err(format!("{what}: {told}"))
+        }
+        None => err(format!("{what}: the process making it ended before it said how")),
+    });
+    if pid.is_err()
+        && let Some(group) = &entry
+    {
+        let _ = kill_cgroup(group.path());
+    }
+    Ok((pid?, entry))
 }
 
 /// Held while libcontainer starts a container: it reaches the notify socket by changing the
@@ -2285,7 +2310,7 @@ impl Handle {
                 .kill(nix::sys::signal::Signal::SIGKILL, true)
                 .ctx("killing the container"),
             // Everything in the cgroup, whatever the command has forked.
-            None => fs::write(self.cgroup.join("cgroup.kill"), "1").ctx("killing the exec unit"),
+            None => kill_cgroup(&self.cgroup).ctx("killing the exec unit"),
         }
     }
 
@@ -2598,17 +2623,30 @@ fn cgroup_skips_fail(require: Option<&OsStr>) -> bool {
 /// `/proc/self/cgroup`) is the namespace root (`0::/`), `root`'s `cgroup.subtree_control` is one it
 /// may write, and `root` holds processes. Returns whether it moved them.
 pub fn leave_delegated_root(root: &Path, own: &str) -> io::Result<bool> {
-    leave_with(root, own, |procs, pid| fs::write(procs, pid))
+    leave_with(
+        root,
+        own,
+        |procs, pid| fs::write(procs, pid),
+        |control, controller| fs::write(control, format!("+{controller}")),
+    )
 }
 
 /// The child of a namespace's root that a kithd leaves it for (`/kithd` from the root's point of view).
 const LEFT_ROOT: &str = "kithd";
 
 /// [`leave_delegated_root`] with the write that moves one pid as `move_pid` (the child's `cgroup.procs`
-/// and the pid), for the tests. The real root cgroup of a machine has no `cgroup.events` (a namespace's
-/// root does), and is never left: nothing is made or moved there. A pid that exits as it is moved
-/// (ESRCH) is passed over; a pid that shows up in the root again is moved too, up to 8 rounds.
-fn leave_with(root: &Path, own: &str, mut move_pid: impl FnMut(&Path, &str) -> io::Result<()>) -> io::Result<bool> {
+/// and the pid) and the write that enables one controller as `enable` (the root's `cgroup.subtree_control`
+/// and the controller), for the tests. The real root cgroup of a machine has no `cgroup.events` (a
+/// namespace's root does), and is never left: nothing is made or moved there. A pid that exits as it is
+/// moved (ESRCH) is passed over. Each round moves the pids the root holds, up to 8 rounds; a pid already
+/// tried is not tried again, so one that comes back to the root is an error, not a loop. Every controller
+/// is tried: one the kernel refuses does not keep the others off.
+fn leave_with(
+    root: &Path,
+    own: &str,
+    mut move_pid: impl FnMut(&Path, &str) -> io::Result<()>,
+    mut enable: impl FnMut(&Path, &str) -> io::Result<()>,
+) -> io::Result<bool> {
     if !own.lines().any(|line| line == "0::/") || !root.join("cgroup.events").exists() {
         return Ok(false);
     }
@@ -2634,10 +2672,19 @@ fn leave_with(root: &Path, own: &str, mut move_pid: impl FnMut(&Path, &str) -> i
             .collect();
         if fresh.is_empty() {
             let controllers = fs::read_to_string(root.join("cgroup.controllers"))?;
+            let mut refused = Vec::new();
             for controller in controllers.split_whitespace() {
-                fs::write(&control, format!("+{controller}"))?;
+                if let Err(e) = enable(&control, controller) {
+                    refused.push(format!("+{controller}: {e}"));
+                }
             }
-            return Ok(true);
+            if refused.is_empty() {
+                return Ok(true);
+            }
+            return Err(io::Error::other(format!(
+                "the root refused to enable {}",
+                refused.join(", ")
+            )));
         }
         for pid in fresh {
             match move_pid(&child.join("cgroup.procs"), &pid) {
@@ -2653,8 +2700,40 @@ fn leave_with(root: &Path, own: &str, mut move_pid: impl FnMut(&Path, &str) -> i
     ))
 }
 
+/// End the processes of this cgroup. On kernels without cgroup.kill, signal the
+/// listed processes individually. That fallback cannot cover a concurrent fork.
+pub fn kill_cgroup(dir: &Path) -> io::Result<()> {
+    use std::io::Write;
+    if fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("cgroup.kill"))
+        .and_then(|mut file| file.write_all(b"1"))
+        .is_ok()
+    {
+        return Ok(());
+    }
+    let procs = match fs::read_to_string(dir.join("cgroup.procs")) {
+        Ok(procs) => procs,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !dir.try_exists()? => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut failed = None;
+    for pid in procs
+        .lines()
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .filter(|pid| *pid > 1)
+    {
+        match nix::sys::signal::kill(Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+            Err(e) => failed = Some(io::Error::from(e)),
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
 /// A child cgroup that an entry joins (see [`entry_cgroup`]). Removed when the entry that holds it
-/// ends; while a process is still in it the removal is refused, and the container's delete prunes it.
+/// ends; while a process is still in it the removal is refused, and the next entry in that cgroup
+/// removes it then (or the container's delete prunes it).
 struct EntryCgroup(PathBuf);
 
 impl EntryCgroup {
@@ -2663,26 +2742,61 @@ impl EntryCgroup {
     }
 }
 
+/// The entry cgroups that are held now, by path: [`entry_cgroup`] never removes one of them.
+static HELD_ENTRIES: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 impl Drop for EntryCgroup {
     fn drop(&mut self) {
+        let mut held = HELD_ENTRIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.remove(&self.0);
         let _ = fs::remove_dir(&self.0);
     }
 }
 
-/// The child of the container's cgroup `dir` that an entry joins, where that cgroup has controllers
-/// enabled for its children. A process cannot be in such a cgroup (EBUSY), and a nested kithd leaves its
-/// container's cgroup like that (T-1352); the entry joins a child of its own, counted in the cgroup's cap.
-/// `None` where nothing is enabled: the entry joins the container's cgroup, as it always did.
+/// Every entry on cgroup v2 gets a child. With controllers enabled it is
+/// required even to start the tenant. Without a delegated cgroup the process
+/// group is the only available boundary.
+/// Sweep abandoned entry groups before hitting the descendant cap. The
+/// kernel refuses to remove populated groups. Hold the lock through creation
+/// so another entry cannot remove an empty group before the caller joins it.
 fn entry_cgroup(dir: &Path) -> io::Result<Option<EntryCgroup>> {
-    let enabled = fs::read_to_string(dir.join("cgroup.subtree_control")).is_ok_and(|text| !text.trim().is_empty());
-    if !enabled {
-        return Ok(None);
-    }
+    let control = match fs::read_to_string(dir.join("cgroup.subtree_control")) {
+        Ok(control) => control,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("entry-{}-{n}", std::process::id()));
-    fs::create_dir(&path)?;
-    Ok(Some(EntryCgroup(path)))
+    let mut held = HELD_ENTRIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for old in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = old.path();
+        if old
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("entry-"))
+            && !held.contains(&old)
+        {
+            let _ = fs::remove_dir(&old);
+        }
+    }
+    match fs::create_dir(&path) {
+        Ok(()) => {
+            held.insert(path.clone());
+            Ok(Some(EntryCgroup(path)))
+        }
+        Err(e)
+            if control.trim().is_empty()
+                && !nix::unistd::geteuid().is_root()
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Ends the cgroup `dir` and every cgroup below it, then removes the ones below it that tenants made
@@ -4623,13 +4737,18 @@ mod tests {
         fs::write(root.join("cgroup.controllers"), "cpu memory").unwrap();
         fs::write(root.join("cgroup.subtree_control"), "").unwrap();
         let mut moved = Vec::new();
-        let done = leave_with(&root, "0::/\n", |child, pid| {
-            if pid == "100" {
-                return Err(io::Error::from_raw_os_error(nix::libc::ESRCH));
-            }
-            moved.push(pid.to_string());
-            fs::write(child, pid)
-        })
+        let done = leave_with(
+            &root,
+            "0::/\n",
+            |child, pid| {
+                if pid == "100" {
+                    return Err(io::Error::from_raw_os_error(nix::libc::ESRCH));
+                }
+                moved.push(pid.to_string());
+                fs::write(child, pid)
+            },
+            |control, controller| fs::write(control, format!("+{controller}")),
+        )
         .unwrap();
         assert!(done);
         assert_eq!(moved, ["200"]);
@@ -4640,11 +4759,43 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A tenant cannot join a cgroup that has controllers enabled for its children (EBUSY): it then
-    /// joins a child kithd makes, which goes when the entry ends. Without them it joins the container's
-    /// cgroup as before (T-1050 review).
+    /// A controller the root refuses to enable does not keep the ones after it off: each is tried, and
+    /// the refusal is what is returned (K-23 review, the `?` on the first write stopped the rest).
     #[test]
-    fn entry_joins_a_child_only_where_controllers_are_enabled() {
+    fn leave_tries_every_controller_when_the_root_refuses_one() {
+        let root = std::env::temp_dir().join(format!("kith-ctl-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("cgroup.procs"), "100\n").unwrap();
+        fs::write(root.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(root.join("cgroup.controllers"), "cpu memory pids").unwrap();
+        fs::write(root.join("cgroup.subtree_control"), "").unwrap();
+        let procs = root.join("cgroup.procs");
+        let mut tried = Vec::new();
+        let result = leave_with(
+            &root,
+            "0::/\n",
+            |_, _| {
+                fs::write(&procs, "").unwrap(); // (the kernel takes a moved pid out of the root)
+                Ok(())
+            },
+            |_, controller| {
+                tried.push(controller.to_string());
+                if controller == "cpu" {
+                    return Err(io::Error::from_raw_os_error(nix::libc::EBUSY));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(tried, ["cpu", "memory", "pids"]);
+        let text = result.unwrap_err().to_string();
+        assert!(text.contains("+cpu"), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A session owns its child both before and after delegation.
+    #[test]
+    fn entry_joins_a_child_with_or_without_enabled_controllers() {
         let dir = std::env::temp_dir().join(format!("kith-entry-cg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -4653,13 +4804,60 @@ mod tests {
             "no subtree_control: nothing to join below"
         );
         fs::write(dir.join("cgroup.subtree_control"), "").unwrap();
-        assert!(entry_cgroup(&dir).unwrap().is_none());
+        let child = entry_cgroup(&dir)
+            .unwrap()
+            .expect("an exec session needs its own cgroup even with no controllers");
+        let stale = dir.join("entry-0-0");
+        fs::create_dir(&stale).unwrap();
+        let next = entry_cgroup(&dir).unwrap().unwrap();
+        assert!(child.path().is_dir(), "an active entry must survive a sweep");
+        assert!(
+            !stale.exists(),
+            "empty leftovers count against the cap even without controllers"
+        );
+        drop(next);
+        drop(child);
         fs::write(dir.join("cgroup.subtree_control"), "+memory\n").unwrap();
         let entry = entry_cgroup(&dir).unwrap().expect("a child is made");
         let child = entry.path().to_path_buf();
         assert!(child.is_dir() && child.starts_with(&dir));
         drop(entry);
         assert!(!child.exists(), "the child goes when the entry ends");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An entry that ended while a process was still in its child left that child behind. The next entry
+    /// removes such a leftover once it is empty; one the kernel refuses (a file stands in for a populated
+    /// cgroup's refused rmdir) stays until it is. A held entry is never removed by another entry's sweep.
+    /// Left alone, leftovers count against the container's 64-descendant cap for good (K-23 review).
+    #[test]
+    fn entry_sweeps_the_leftovers_of_ended_entries_it_can() {
+        let dir = std::env::temp_dir().join(format!("kith-entry-left-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cgroup.subtree_control"), "+memory\n").unwrap();
+        fs::create_dir(dir.join("entry-1-0")).unwrap();
+        fs::create_dir(dir.join("entry-1-1")).unwrap();
+        fs::write(dir.join("entry-1-1").join("cgroup.procs"), "").unwrap();
+        fs::create_dir(dir.join("other")).unwrap();
+        let first = entry_cgroup(&dir).unwrap().expect("a child is made");
+        assert!(!dir.join("entry-1-0").exists(), "an empty leftover is removed");
+        assert!(
+            dir.join("entry-1-1").exists(),
+            "a leftover that is still populated stays"
+        );
+        assert!(dir.join("other").exists(), "only entry-* children are swept");
+        let second = entry_cgroup(&dir).unwrap().expect("a child is made");
+        assert!(first.path().exists(), "a held entry is not swept by another entry");
+        fs::remove_file(dir.join("entry-1-1").join("cgroup.procs")).unwrap();
+        let third = entry_cgroup(&dir).unwrap().expect("a child is made");
+        assert!(
+            !dir.join("entry-1-1").exists(),
+            "a leftover that is empty now goes at the next entry"
+        );
+        let (held, gone) = (second.path().to_path_buf(), third.path().to_path_buf());
+        drop((first, second, third));
+        assert!(!held.exists() && !gone.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7190,6 +7388,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn enter_failure_after_start_ends_only_the_entry_group() {
+        let dir = std::env::temp_dir().join(format!("kith-entry-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cgroup.subtree_control"), "").unwrap();
+        fs::write(dir.join("cgroup.kill"), "0").unwrap();
+        for reply in [err("helper timed out"), Ok(vec![]), Ok(vec![1, b'x'])] {
+            let group = entry_cgroup(&dir).unwrap().unwrap();
+            let marker = group.path().join("cgroup.kill");
+            fs::write(&marker, "0").unwrap();
+            assert!(finish_entry(Some(group), reply, "test", "").is_err());
+            assert_eq!(fs::read_to_string(marker).unwrap(), "1");
+            assert_eq!(fs::read_to_string(dir.join("cgroup.kill")).unwrap(), "0");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn kill_cgroup_uses_the_kernel_file_or_falls_back_to_listed_processes() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = std::env::temp_dir().join(format!("kith-entry-kill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kill = dir.join("cgroup.kill");
+        fs::write(&kill, "0").unwrap();
+        kill_cgroup(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&kill).unwrap(), "1");
+        fs::remove_file(&kill).unwrap();
+        assert!(kill_cgroup(&dir).is_err(), "the group's process list is missing");
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        fs::write(dir.join("cgroup.procs"), format!("{}\n", child.id())).unwrap();
+        kill_cgroup(&dir).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        assert!(!kill.exists());
+        fs::remove_dir_all(&dir).unwrap();
+        kill_cgroup(&dir).unwrap();
+    }
+
+    /// Use a real container and check only its entry cgroup. One child of the shell
+    /// starts a new session, so a signal to the shell's process group would miss it.
+    #[test]
+    fn enter_children_are_killed_on_disconnect() {
+        if !nix::unistd::geteuid().is_root() {
+            return report_skip("enter_children_are_killed needs a root host");
+        }
+        let root = std::env::temp_dir().join(format!("kith-enter-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let state = root.join("runtime");
+        let runtime = Runtime::new(state.clone()).unwrap();
+        host_rootfs(&root.join("rootfs"), &["sleep", "sh", "setsid"]);
+        let image = Image {
+            rootfs: root.join("rootfs"),
+            entrypoint: vec!["/bin/sleep".into(), "300".into()],
+            ..Image::default()
+        };
+        let out = File::create(root.join("out")).unwrap();
+        let err = File::create(root.join("err")).unwrap();
+        let mut handle = runtime
+            .create("enter-tree", &image, &Unit::default(), out, err)
+            .unwrap();
+        handle.start().unwrap();
+        let argv = ["/bin/sh", "-c", "/bin/setsid /bin/sleep 300 & /bin/sleep 300 & wait"].map(String::from);
+        let entry = enter(&state, "enter-tree", &argv).unwrap();
+        let waited = |ready: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !ready() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            ready()
+        };
+        let child = entry.entry.as_ref().map(|group| group.path().to_path_buf());
+        let started = child.as_ref().is_some_and(|group| {
+            waited(&|| {
+                let procs = fs::read_to_string(group.join("cgroup.procs")).unwrap_or_default();
+                procs.lines().count() >= 3
+                    && procs.lines().filter_map(|p| p.parse::<i32>().ok()).any(|pid| {
+                        let pid = Pid::from_raw(pid);
+                        pid != entry.pid && nix::unistd::getsid(Some(pid)) == Ok(pid)
+                    })
+            })
+        });
+        entry.kill();
+        entry.wait().unwrap();
+        let gone = child.as_ref().is_some_and(|group| waited(&|| !has_processes(group)));
+        drop(entry);
+        let init_alive = handle.try_wait().unwrap().is_none();
+        let _ = handle.kill();
+        let _ = handle.wait();
+        let _ = handle.delete();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            started,
+            "expected both children in a private entry cgroup, including a new session leader"
+        );
+        assert!(gone, "the disconnected session still has processes");
+        assert!(init_alive, "the container's init must stay up");
+    }
+
     /// A process entered into a running container runs in its pid and mount namespaces (it sees
     /// the container's own init as pid 1, and the image's files), takes input and gives output
     /// by the pipes it is handed, and its exit status is the one `wait` returns; a program the
@@ -8921,5 +9218,222 @@ mod tests {
         assert!(kept.handle.delete().is_ok(), "the marker is there to remove");
         assert!(!root.join("state/job").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// The rule of a kept cgroup's removal (kith-rules): over every order of processes forking, moving
+/// into a child cgroup, exiting, and of kithd's sweep and clear, the kept id's state and bundle are
+/// removed only when no process of its cgroup, child cgroups included, is left. The model is a tree
+/// on disk (what `has_processes` reads); the kernel's rule for a removal (refused while processes or
+/// child cgroups are there) is in the closures the product calls are given.
+#[cfg(test)]
+mod rules {
+    use super::*;
+    use kith_rules::explore;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum Place {
+        Root,
+        Child,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum Life {
+        Alive,
+        /// Sent SIGKILL, not yet exited: still in its cgroup.
+        Dying,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+    struct Tree {
+        /// The container's cgroup, and whether it has a child cgroup (made by a process in it).
+        cgroup: bool,
+        child: bool,
+        /// The live processes: pid, where it is, and whether it was killed. An exited one is gone.
+        procs: Vec<(u8, Place, Life)>,
+        /// The kept id's state and bundle directories.
+        state: bool,
+        bundle: bool,
+        /// Set when a step removed the state, the bundle or the cgroup while a process was left in it.
+        freed: bool,
+    }
+
+    /// Lays `t` out as the files `has_processes` and the removals look at.
+    fn materialize(t: &Tree, base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let _ = fs::remove_dir_all(base);
+        let (state, bundle, cgroup) = (base.join("state"), base.join("bundle"), base.join("cgroup"));
+        if t.state {
+            fs::create_dir_all(&state).unwrap();
+        }
+        if t.bundle {
+            fs::create_dir_all(&bundle).unwrap();
+        }
+        if t.cgroup {
+            fs::create_dir_all(&cgroup).unwrap();
+            let pids = |place: Place| -> String {
+                let mine: Vec<String> = t
+                    .procs
+                    .iter()
+                    .filter(|p| p.1 == place)
+                    .map(|p| p.0.to_string())
+                    .collect();
+                mine.iter().map(|pid| format!("{pid}\n")).collect()
+            };
+            fs::write(cgroup.join("cgroup.procs"), pids(Place::Root)).unwrap();
+            // (The kernel's `populated` counts the processes of the child cgroups too.)
+            let populated = u8::from(!t.procs.is_empty());
+            fs::write(cgroup.join("cgroup.events"), format!("populated {populated}\n")).unwrap();
+            if t.child {
+                let kid = cgroup.join("kid");
+                fs::create_dir_all(&kid).unwrap();
+                fs::write(kid.join("cgroup.procs"), pids(Place::Child)).unwrap();
+                fs::write(
+                    kid.join("cgroup.events"),
+                    format!("populated {}\n", u8::from(t.procs.iter().any(|p| p.1 == Place::Child))),
+                )
+                .unwrap();
+            }
+        }
+        (state, bundle, cgroup)
+    }
+
+    /// The tree after a product call that ran with `procs` (as its kill left them) and `cgroup_gone` (the
+    /// kernel's removal took the cgroup): the state and bundle are read from the disk, as the call left them.
+    fn after(
+        before: &Tree,
+        procs: Vec<(u8, Place, Life)>,
+        cgroup_gone: bool,
+        paths: &(PathBuf, PathBuf, PathBuf),
+    ) -> Tree {
+        let mut next = Tree {
+            cgroup: before.cgroup && !cgroup_gone,
+            child: before.child && !cgroup_gone,
+            procs,
+            state: paths.0.exists(),
+            bundle: paths.1.exists(),
+            freed: before.freed,
+        };
+        // Removing a state, a bundle or a cgroup while a process is in it is the violation.
+        let left = !next.procs.is_empty();
+        next.freed |=
+            left && (before.state && !next.state || before.bundle && !next.bundle || before.cgroup && !next.cgroup);
+        next
+    }
+
+    fn successors(t: &Tree, base: &Path) -> Vec<(&'static str, Tree)> {
+        let mut out = Vec::new();
+        let alive_in = |place: Place| t.procs.iter().any(|p| p.1 == place && p.2 == Life::Alive);
+        // A process forks into its own cgroup, a child cgroup is made by one in the root, and one moves into it.
+        if t.procs.len() < 3 && t.procs.iter().any(|p| p.2 == Life::Alive) {
+            let place = t.procs.iter().find(|p| p.2 == Life::Alive).map_or(Place::Root, |p| p.1);
+            let mut next = t.clone();
+            let pid = t.procs.iter().map(|p| p.0).max().unwrap_or(0) + 1;
+            next.procs.push((pid, place, Life::Alive));
+            out.push(("a process forks", next));
+        }
+        if t.cgroup && !t.child && alive_in(Place::Root) {
+            out.push((
+                "a process makes a child cgroup",
+                Tree {
+                    child: true,
+                    ..t.clone()
+                },
+            ));
+        }
+        if t.child && alive_in(Place::Root) {
+            let mut next = t.clone();
+            let at = next
+                .procs
+                .iter()
+                .position(|p| p.1 == Place::Root && p.2 == Life::Alive)
+                .unwrap();
+            next.procs[at].1 = Place::Child;
+            out.push(("a process moves into the child cgroup", next));
+        }
+        for at in 0..t.procs.len() {
+            let mut next = t.clone();
+            next.procs.remove(at);
+            out.push(("a process exits", next));
+        }
+        // kithd's sweep of this id, and its clear before a unit takes the id: each as the product calls it.
+        let paths = materialize(t, base);
+        let killed = RefCell::new(t.procs.clone());
+        let removed = Cell::new(false);
+        let swept = sweep(&paths.0, &paths.1, &paths.2, || {
+            // SIGKILL to what is in the cgroup, then the kernel's removal (refused while anything is left).
+            for p in killed.borrow_mut().iter_mut() {
+                p.2 = Life::Dying;
+            }
+            if killed.borrow().is_empty() && !t.child {
+                removed.set(true);
+                let _ = fs::remove_dir_all(&paths.2);
+            }
+        });
+        let procs = killed.borrow().clone();
+        let sweep_next = after(t, procs.clone(), removed.get(), &paths);
+        out.push((
+            if swept {
+                "sweep removes the id"
+            } else {
+                "sweep keeps the id"
+            },
+            sweep_next,
+        ));
+
+        let paths = materialize(t, base);
+        let removed = Cell::new(false);
+        let cleared = clear_kept(&paths.0, &paths.1, std::slice::from_ref(&paths.2), || {
+            // The kernel's removal of an empty cgroup: refused while a process or a child is there.
+            if t.procs.is_empty() && !t.child {
+                removed.set(true);
+                let _ = fs::remove_dir_all(&paths.2);
+            }
+        });
+        let clear_next = after(t, t.procs.clone(), removed.get(), &paths);
+        out.push((
+            if cleared.is_ok() {
+                "clear frees the id"
+            } else {
+                "clear refuses"
+            },
+            clear_next,
+        ));
+        out.into_iter().map(|(step, next)| (step, canonical(next))).collect()
+    }
+
+    /// The same tree whatever the order its processes were started in: sorted, and numbered from one.
+    fn canonical(mut t: Tree) -> Tree {
+        t.procs.sort_by_key(|p| (p.1 == Place::Child, p.2 == Life::Dying, p.0));
+        for (at, proc) in t.procs.iter_mut().enumerate() {
+            proc.0 = at as u8 + 1;
+        }
+        t
+    }
+
+    #[test]
+    fn a_kept_cgroup_is_removed_only_after_its_last_process_exits() {
+        let base = std::env::temp_dir().join(format!("kith-cgroup-rule-{}", std::process::id()));
+        let init = Tree {
+            cgroup: true,
+            child: false,
+            procs: vec![(1, Place::Root, Life::Alive)],
+            state: true,
+            bundle: true,
+            freed: false,
+        };
+        let states = explore(
+            "a kept cgroup is removed only after its last process exits",
+            init,
+            |t| successors(t, &base),
+            |t| match t.freed {
+                false => Ok(()),
+                true => Err("the id's state, bundle or cgroup was removed while a process was in it".into()),
+            },
+            50_000,
+        );
+        let _ = fs::remove_dir_all(&base);
+        eprintln!("cgroup rule: {states} states");
+        assert!(states > 20, "the model reached only {states} states");
     }
 }

@@ -543,9 +543,8 @@ fn running_log_entries(node: &Node) -> Option<String> {
     log_entries(&copy).ok()
 }
 
-/// Every member's kithd reads store format 5, and says so with each answer to Raft's calls:
-/// the leader marks the store (formats 2 through 5), every control node's log holds the four
-/// marks (and so says format 5), and a node started again on that state serves. (Not behind KITH_E2E: it pulls nothing.)
+/// All members advertise the format they can read. Both logs must contain a
+/// mark for every upgrade from format 1, and both nodes must serve after restart.
 #[test]
 fn the_store_is_marked_once_every_member_reads_its_format() {
     let test = "mark";
@@ -555,12 +554,21 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
     });
     let token = alpha.ok(&["node", "token"]);
     let mut beta = Node::start(test, "beta", &["--join", &alpha.address(), "--token", token.trim()]);
-    let mark = r#""payload":{"Normal":"Mark"}"#;
-    let signing = r#""payload":{"Normal":"MarkSigned"}"#;
-    let checked = r#""payload":{"Normal":"MarkChecked"}"#;
-    let timed = r#""payload":{"Normal":"MarkTimed"}"#;
-    let marks = [mark, signing, checked, timed];
-    let marked = |node: &Node| running_log_entries(node).is_some_and(|log| marks.iter().all(|m| log.contains(m)));
+    // Use the store's version mapping for every marker, with an independent
+    // check of the wire name introduced by format 6.
+    let complete = |log: &str| {
+        let entries: Vec<serde_json::Value> = serde_json::from_str(log).unwrap();
+        let mut marks = std::collections::BTreeMap::new();
+        for entry in &entries {
+            let command = &entry["payload"]["Normal"];
+            if let Some(name) = command.as_str().filter(|name| name.starts_with("Mark")) {
+                let mark = serde_json::from_value(command.clone()).unwrap();
+                marks.insert(kith_store::came_in(&mark), name);
+            }
+        }
+        marks.get(&6) == Some(&"MarkGuarded") && marks.keys().copied().eq(2..=kith_store::FORMAT)
+    };
+    let marked = |node: &Node| running_log_entries(node).is_some_and(|log| complete(&log));
     wait_for("both logs to hold the marks", || marked(&alpha) && marked(&beta));
     // Each answers Raft's calls with the format its kithd reads: what a leader waits to hear
     // from every member before it marks. (Asked as beta, of alpha, and the other way.)
@@ -575,7 +583,8 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
     };
     for (of, by) in [(&alpha, &beta), (&beta, &alpha)] {
         let said = says(of, by);
-        assert!(said.contains("x-kith-store: 5"), "{said}");
+        let header = format!("x-kith-store: {}", kith_store::FORMAT);
+        assert!(said.lines().any(|line| line == header), "{said}");
     }
     // What is made now is of its entry in the log: both nodes answer, and agree.
     let config = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: after }\nspec: { data: { a: '1' } }\n";
@@ -585,12 +594,19 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
     alpha.stop();
     beta.stop();
     for node in [&alpha, &beta] {
-        assert!(marks.iter().all(|m| store_holds(node, m)), "{}", node.dir.display());
-        let snapshot = std::fs::read_to_string(node.dir.join("state/raft/snapshot.json")).unwrap_or_default();
+        let raft = node.dir.join("state/raft");
         assert!(
-            snapshot.is_empty() || snapshot.starts_with(r#"{"format":5,"#),
-            "{snapshot:.80}"
+            complete(&log_entries(&raft.join("log.redb")).unwrap()),
+            "{}",
+            node.dir.display()
         );
+        match std::fs::read(raft.join("snapshot.json")) {
+            Ok(bytes) => {
+                let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(snapshot["format"], kith_store::FORMAT);
+            }
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        }
     }
     // Started again on the marked state, each serves what it had.
     alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
@@ -1045,13 +1061,10 @@ fn join_when_the_ca_node_does_not_lead() {
     assert_no_own_write_refused(&alpha, leader, &[&alpha, &beta, &gamma, &delta]);
 }
 
-/// A certificate the admin signs for a key the person made (a body with `publicKey`), asked of a CA
-/// node that does not lead, is refused at format 4 (the build before this one refuses every such
-/// entry, so the log could not carry it), and the same request with no body, the node's own key,
-/// still goes through the follower to the leader and is held by every member. (Format 7 is where the
-/// key is taken; no store is there yet.)
+/// At format 6 the CA can pass a signed request with a public key to the leader.
+/// Earlier formats are exercised on fixed stores in access_sign and raft.
 #[test]
-fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_is_refused_at_format_4() {
+fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_member() {
     use ring::signature::KeyPair;
     let (test, signed) = ("cert_follower", "x-kith-signed");
     let mut alpha = Node::start(test, "alpha", &[]);
@@ -1081,11 +1094,11 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_is_refused_at_form
         format!("apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: {key} }}\n");
     std::fs::write(alpha.dir.join("cluster.yaml"), cluster).unwrap();
     alpha.ok(&["apply", "-f", "cluster.yaml"]);
-    let checked = r#""payload":{"Normal":"MarkChecked"}"#;
-    wait_for("all three logs to hold the format 4 mark", || {
+    let guarded = r#""payload":{"Normal":"MarkGuarded"}"#;
+    wait_for("all three logs to hold the format 6 mark", || {
         [&alpha, &beta, &gamma]
             .iter()
-            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(checked)))
+            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(guarded)))
     });
     let at = |node: &Node, method: &str, path: &str, target: &str, nonce: u32, body: &str| {
         let header = signed_by_admin(&id, target, method, path, body.as_bytes(), nonce);
@@ -1113,36 +1126,47 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_is_refused_at_form
     };
     wait_for("alpha to follow", || follows(&alpha));
 
-    // The CA node, not leading, is asked for a certificate for a key the person made: refused where
-    // the format is 4, before anything is passed on, and nothing is written.
-    let path = "/v1/identities/dana/certificate";
-    let made = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let body = serde_json::json!({ "publicKey": made.public_key_pem() }).to_string();
-    let (code, said) = at(&alpha, "POST", path, "*", 2, &body);
-    assert!(
-        code == "409" && said.contains("store format") && said.contains("raised"),
-        "{code} {said}"
-    );
-    assert!(follows(&alpha), "alpha led during the refusal: {}", status(&alpha));
-    assert!(
-        beta.kith(&["get", "Identity/dana"]).0 != 0,
-        "a refused certificate writes nothing"
-    );
-
-    // The same request with no key of its own (the node makes it) goes through the follower to the
-    // leader, and every member holds the Identity with the key the node made.
-    let (code, said) = at(&alpha, "POST", path, "*", 3, "");
-    assert_eq!(code, "200", "{said}");
-    assert!(follows(&alpha), "alpha led during the certificate: {}", status(&alpha));
-    let public = |node: &Node| {
-        let said = node.kith(&["get", "identity/dana", "-o", "json"]).1;
-        let (begin, end) = ("-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----");
-        let from = said.find(begin)?;
-        said.find(end).map(|to| said[from..to].to_string())
+    let public = |node: &Node, name: &str| -> Option<String> {
+        let (code, out, _) = node.kith(&["get", &format!("identity/{name}"), "-o", "json"]);
+        if code != 0 {
+            return None;
+        }
+        let identity: serde_json::Value = serde_json::from_str(&out).unwrap();
+        identity["spec"]["publicKey"].as_str().map(String::from)
     };
-    wait_for("beta and gamma to hold dana's key", || {
-        let (one, two) = (public(&beta), public(&gamma));
-        one.is_some() && one == public(&alpha) && two == one
+    let issue = |name: &str, nonce: u32, body: &str| {
+        let path = format!("/v1/identities/{name}/certificate");
+        let (code, said) = at(&alpha, "POST", &path, "*", nonce, body);
+        assert_eq!(code, "200", "certificate request for {name} failed");
+        assert!(follows(&alpha), "alpha led during the certificate: {}", status(&alpha));
+        let reply: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert!(reply["cert"].as_str().is_some_and(|s| !s.is_empty()));
+        reply
+    };
+
+    // The CA signs the supplied public key and returns no private key.
+    let made = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let supplied = made.public_key_pem();
+    let body = serde_json::json!({ "publicKey": supplied }).to_string();
+    assert!(issue("dana", 2, &body).get("key").is_none());
+    wait_for("every member to hold dana's own key", || {
+        [&alpha, &beta, &gamma]
+            .iter()
+            .all(|node| public(node, "dana").as_deref() == Some(&supplied))
+    });
+
+    // With no supplied key the CA generates one. Use a second Identity so
+    // neither request can pass by observing the other one's committed state.
+    let reply = issue("erin", 3, "");
+    assert!(reply["key"].as_str().is_some_and(|s| !s.is_empty()));
+    wait_for("every member to hold erin's node-generated key", || {
+        let Some(key) = public(&alpha, "erin") else {
+            return false;
+        };
+        !key.is_empty()
+            && key != supplied
+            && public(&beta, "erin").as_ref() == Some(&key)
+            && public(&gamma, "erin").as_ref() == Some(&key)
     });
 }
 
@@ -3490,6 +3514,9 @@ fn session_survives_its_node() {
     const LOST_AFTER: u64 = 10;
     const RECONCILE: u64 = 5;
     let test = "session";
+    // (Its unit runs on this host: a name of its own, so two runs of these tests do not meet.)
+    let name = unique("session");
+    let workload = format!("workload/{name}");
     let lost_after = LOST_AFTER.to_string();
     let quick = ["--lost-after", lost_after.as_str()];
     let mut alpha = Node::start(test, "alpha", &quick);
@@ -3517,7 +3544,7 @@ fn session_survives_its_node() {
     let recipe = format!(
         "apiVersion: kith.dev/v1\nkind: Volume\nmetadata: {{ name: home }}\nspec: {{ node: alpha, path: home, replicas: 2, sync: 10s }}\n---\n\
          apiVersion: kith.dev/v1\nkind: Secret\nmetadata: {{ name: session-key }}\nspec: {{ data: {{ SESSION_KEY: {key} }} }}\n---\n\
-         apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: session }}\nspec:\n  replicas: 1\n  template:\n    \
+         apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: {name} }}\nspec:\n  replicas: 1\n  template:\n    \
            containers: [{{ name: home, image: img, volumeMounts: [{{ volume: home, path: /home/dev }}] }}]\n    \
            exec:\n      - name: run\n        command: [sh, -c, 'echo \"$SESSION_KEY\" > {seen}/$NODE; exec sleep 300']\n        \
            env: [{{ name: SESSION_KEY, secret: {{ name: session-key, key: SESSION_KEY }} }}, {{ name: NODE, field: node }}]\n",
@@ -3544,7 +3571,7 @@ fn session_survives_its_node() {
     wait_for("the session to run on alpha with its key", || said("alpha") == key);
     // (What beta reads is its own copy of the store, which catches up.)
     wait_for("the Workload to be placed on alpha", || {
-        bound(&beta, "workload/session").as_deref() == Some("alpha")
+        bound(&beta, &workload).as_deref() == Some("alpha")
     });
     wait_for("a copy to be picked", || {
         status(&beta, "volume/home")["replicas"][0].is_string()
@@ -3567,12 +3594,12 @@ fn session_survives_its_node() {
     // The silence, a Raft election if alpha led, the pass that moves the Volume and the pass that
     // places the Workload (two reconciles), and slack.
     let by = deadline_for(Duration::from_secs(LOST_AFTER + 2 * RECONCILE + 15));
-    while bound(replica, "workload/session").as_deref() != Some(picked.as_str()) {
+    while bound(replica, &workload).as_deref() != Some(picked.as_str()) {
         assert!(
             lost_at.elapsed() < by,
             "the Workload is not on {picked} {:?} after its node was lost: {}",
             lost_at.elapsed(),
-            status(replica, "workload/session")
+            status(replica, &workload)
         );
         std::thread::sleep(Duration::from_millis(100));
     }

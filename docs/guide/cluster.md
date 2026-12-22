@@ -389,6 +389,10 @@ NetworkPolicies let in counts as a connection or wakes anything; a refused one i
   hook (the kernel would not count the connection), so it does not have the same-node fast path.
 - A Workload that was never seen idle is counted from when the leader first saw it awake, so a
   new Workload does not sleep at once.
+- **Rolling update.** Every node applies the same rule to each report that keeps `asleep` (and the
+  scheduler's `nodes` and `unschedulable`), so during an OS update use scale to zero only once every
+  node runs a kithd that knows this rule: a kithd that does not keep `asleep` would store another
+  status for the same entry.
 
 ### Rolling updates
 
@@ -426,7 +430,9 @@ is never without a ready replica.
 
 With `--ingress` (and `--mesh`; for nodes with a public address) a node serves HTTPS on 443 for
 every Service with `expose`, by host, passing the connection to the Service's first TCP port;
-port 80 redirects. The ports need CAP_NET_BIND_SERVICE.
+port 80 redirects. The ports need CAP_NET_BIND_SERVICE. Where another process has one of them, the
+node's `status.serves.waiting` (and `kith get node`) says so, and the ingress takes them within half
+a minute of their being free, with no restart; certificates are made and renewed meanwhile.
 
 - **Certificates** live in the Secret `tls-<host>` beside the Service (`tls.crt`, `tls.key`,
   PEM): apply your own, or start with `--acme` (`--acme URL` for another directory; the flag
@@ -645,13 +651,24 @@ the other voters too, and when itself and those within two seconds of it are ove
 those that answered (the leader counted, three at least), the leader's step is not taken and
 the status says why ("no time server set its clock: 2 of 3 voters that answered agree with this
 node's"). Otherwise the leader is followed, so a cluster with no server still keeps one time.
+
+If no time server answers and none has vouched for the leader's clock, the leader checks
+the other voters. In a cluster of at least three voters, a strict majority of **all** voters
+must agree within a single two-second window. Each must differ from the leader by more
+than two seconds. The leader uses the median of the largest such group.
+
+This can correct a clock that booted in 1970. Once the clock has been set, the ten-second
+budget applies. If the clock is hours off, the leader reports the difference and leaves the
+clock alone. Set `spec.ntp` to a reachable time server or correct the clock by hand.
+A correction from voters never counts as a time server's endorsement.
+
 With two voters, or three with one down, a follower has no majority without the leader: it
 follows a leader no server set unless the operator's server set its own clock, so name one in
 `spec.ntp`. A worker follows the control node it uses, as before (it asks no one else).
 
 - Tested: `sh ci/vm.sh --test clockleader` stops three nodes with no time server, starts one
   eight hours ahead, and lets it lead: the other two keep their time within five seconds and
-  say why.
+  say why, and the leader's own check of its voters is refused by the budget.
 
 ### Usage over time
 
@@ -932,7 +949,8 @@ Every node started with `--dns` answers the same names.
   Refused hosts, ones the Namespace does not keep, and roaming or unreachable nodes are left
   out.
 - **Who serves:** a node's `status.serves` says its `dns` port and `ingress: true`, from its own
-  flags (cleared by a restart without them). Its LAN address is the one it was admitted from
+  flags (cleared by a restart without them), and `waiting: <why>` while the ingress has not got its
+  ports. Its LAN address is the one it was admitted from
   (`status.address`, or `status.lan` once the leader has moved that to the mesh); NAT, a moved node or `127.0.0.1` do not count. A roaming node has its mesh
   address. `kith get node` shows both.
 

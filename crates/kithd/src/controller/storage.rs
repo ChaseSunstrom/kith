@@ -823,11 +823,8 @@ pub fn choose(pods: &[Pod], free: u64, reserve: u64) -> Vec<(usize, String)> {
 pub(crate) mod tests {
     use super::*;
 
-    fn dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kithd-storage-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn dir(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(&format!("kithd-storage-{name}"))
     }
 
     fn pod(id: &str, limit: Option<u64>, bytes: u64) -> Pod {
@@ -930,7 +927,6 @@ pub(crate) mod tests {
         std::fs::create_dir_all(state.join(crate::files::REPLICAS).join("default.web-0")).unwrap();
         assert_eq!(Projects::read(&state).next, 1);
         assert!(Projects::usage(&state, "default.web-0").is_none());
-        std::fs::remove_dir_all(state).unwrap();
     }
 
     /// Where the state disk holds projects (as root: ci/vm.sh --test quota), a pod's
@@ -941,7 +937,7 @@ pub(crate) mod tests {
         let state = dir("given");
         if !held_at_write(&state) {
             eprintln!("storage_projects_a_pod_is_given_one_kept_across_starts: skipped: {state:?} holds no projects");
-            return std::fs::remove_dir_all(state).unwrap();
+            return;
         }
         let older = state
             .join(crate::files::REPLICAS)
@@ -975,7 +971,6 @@ pub(crate) mod tests {
         for id in [a, b, a.max(b) + 1] {
             kith_dm_sys::set_project_limit(&state, id, 0, 0).unwrap();
         }
-        std::fs::remove_dir_all(state).unwrap();
     }
 
     /// Where the state disk holds projects: an id a pod gone left held to its limit is given
@@ -990,18 +985,18 @@ pub(crate) mod tests {
             eprintln!(
                 "storage_projects_an_id_is_given_again_only_with_nothing_left_in_it: skipped: {state:?} holds no projects"
             );
-            return std::fs::remove_dir_all(state).unwrap();
+            return;
         }
         // (Ids of its own, far past what other tests on the disk give.)
         let first = 0x4000_0000 + (std::process::id() & 0xffff) * 16;
         kith_dm_sys::set_project_limit(&state, first, 4096, 7).unwrap();
         let mut projects = Projects {
-            state: state.clone(),
+            state: state.to_path_buf(),
             next: first,
         };
         assert_eq!(projects.give("default.a-0", Some(64 * MIB)).unwrap(), first);
         // (Its files with its bytes: its share of this disk's, never the last pod's 7.)
-        let disk = nix::sys::statvfs::statvfs(&state).unwrap();
+        let disk = nix::sys::statvfs::statvfs(state.as_ref()).unwrap();
         let most = files_for(64 * MIB, disk.files(), disk.blocks() * disk.fragment_size());
         assert_eq!(kith_dm_sys::project_limit(&state, first).unwrap(), (64 * MIB, most));
         assert_eq!(Projects::usage(&state, "default.a-0").unwrap().2, most);
@@ -1014,7 +1009,7 @@ pub(crate) mod tests {
         crate::files::sweep(&[&state], &std::collections::BTreeSet::new());
         assert_eq!(kith_dm_sys::project_limit(&state, first).unwrap(), (64 * MIB, most));
         let mut again = Projects {
-            state: state.clone(),
+            state: state.to_path_buf(),
             next: first,
         };
         let b = again.give("default.b-0", Some(MIB)).unwrap();
@@ -1038,7 +1033,6 @@ pub(crate) mod tests {
         for id in [first, b, c] {
             kith_dm_sys::set_project_limit(&state, id, 0, 0).unwrap();
         }
-        std::fs::remove_dir_all(state).unwrap();
     }
 
     /// A flag never set: no test's count is stopped but the one that sets its own.
@@ -1066,10 +1060,10 @@ pub(crate) mod tests {
         for n in 0..8 {
             std::fs::write(root.join(n.to_string()), vec![1u8; MIB as usize]).unwrap();
         }
-        let (all, finished) = count(std::slice::from_ref(&root), u64::MAX, later());
+        let (all, finished) = count(&[root.to_path_buf()], u64::MAX, later());
         assert!((8 * MIB..9 * MIB).contains(&all) && finished, "{all}");
         // Past 2 MiB it stops: a file or two more at most, never the whole.
-        let (stopped, finished) = count(std::slice::from_ref(&root), 2 * MIB, later());
+        let (stopped, finished) = count(&[root.to_path_buf()], 2 * MIB, later());
         assert!(stopped > 2 * MIB && stopped < 4 * MIB && finished, "{stopped}");
         // A sparse file is what it holds on disk, not its length.
         let sparse = dir("sparse");
@@ -1077,12 +1071,9 @@ pub(crate) mod tests {
             .unwrap()
             .set_len(1 << 30)
             .unwrap();
-        assert!(count(std::slice::from_ref(&sparse), u64::MAX, later()).0 < MIB);
+        assert!(count(&[sparse.to_path_buf()], u64::MAX, later()).0 < MIB);
         // A root that is not there is nothing.
         assert_eq!(count(&[root.join("gone")], u64::MAX, later()), (0, true));
-        for d in [root, sparse] {
-            std::fs::remove_dir_all(d).unwrap();
-        }
     }
 
     #[test]
@@ -1107,37 +1098,31 @@ pub(crate) mod tests {
         // A directory swapped for a symlink after it was looked at is not opened through it.
         let parent = open_dir_on(None, b.as_path(), std::fs::metadata(&b).unwrap().dev()).unwrap();
         assert!(open_dir_on(Some(&parent), c"dir", std::fs::metadata(&outside).unwrap().dev()).is_none());
-        for d in [root, outside] {
-            std::fs::remove_dir_all(d).unwrap();
-        }
     }
 
     #[test]
     fn storage_limit_a_count_too_deep_or_too_long_is_unfinished() {
         let root = dir("deep");
-        let mut at = root.clone();
+        let mut at = root.to_path_buf();
         for _ in 0..DEEP + 2 {
             at = at.join("d");
         }
         std::fs::create_dir_all(&at).unwrap();
         std::fs::write(at.join("file"), vec![1u8; MIB as usize]).unwrap();
         // What is below the deepest directory walked is not counted, and the count says so.
-        let (bytes, finished) = count(std::slice::from_ref(&root), u64::MAX, later());
+        let (bytes, finished) = count(&[root.to_path_buf()], u64::MAX, later());
         assert!(!finished && bytes < MIB, "{bytes}");
         // Out of time before it began: unfinished.
         let shallow = dir("shallow");
         std::fs::create_dir(shallow.join("d")).unwrap();
-        assert!(!count(std::slice::from_ref(&shallow), u64::MAX, now()).1);
-        for d in [root, shallow] {
-            std::fs::remove_dir_all(d).unwrap();
-        }
+        assert!(!count(&[shallow.to_path_buf()], u64::MAX, now()).1);
     }
 
     #[test]
     fn storage_limit_a_count_and_a_removal_end_once_kithd_stops() {
         // A wide, deep tree: a count of it is well under way when kithd stops.
         let root = dir("stopped");
-        let mut at = root.clone();
+        let mut at = root.to_path_buf();
         for _ in 0..DEEP - 1 {
             at = at.join("d");
             for i in 0..50 {
@@ -1151,21 +1136,18 @@ pub(crate) mod tests {
         };
         let began = Instant::now();
         let (bytes, finished) = std::thread::scope(|s| {
-            let counting = s.spawn(|| count(std::slice::from_ref(&root), u64::MAX, until));
+            let counting = s.spawn(|| count(&[root.to_path_buf()], u64::MAX, until));
             stop.store(true, Ordering::Relaxed);
             counting.join().unwrap()
         });
         assert!(!finished && began.elapsed() < Duration::from_secs(1), "{bytes}");
         // Stopped, the processes, the open files and the removal give up too.
         assert!(!pids(Path::new("/proc/self"), until).1);
-        assert!(!unlinked(&[std::process::id()], std::slice::from_ref(&root), until).1);
+        assert!(!unlinked(&[std::process::id()], &[root.to_path_buf()], until).1);
         let replica = dir("stopped-replica");
         std::fs::create_dir_all(replica.join("scratch.1")).unwrap();
         sweep(&replica, &stop);
         assert!(replica.join("scratch.1").exists());
-        for d in [root, replica] {
-            std::fs::remove_dir_all(d).unwrap();
-        }
     }
 
     #[test]
@@ -1187,7 +1169,7 @@ pub(crate) mod tests {
     fn storage_limit_a_deleted_file_held_open_is_counted() {
         use std::io::Write;
         let root = dir("unlinked");
-        let roots = std::slice::from_ref(&root);
+        let roots = &[root.to_path_buf()];
         let mut file = std::fs::File::create(root.join("held")).unwrap();
         file.write_all(&vec![1u8; 4 * MIB as usize]).unwrap();
         file.sync_all().unwrap();
@@ -1210,7 +1192,6 @@ pub(crate) mod tests {
         holder.wait().unwrap();
         assert!(held >= before + 4 * MIB && finished, "{held} {before}");
         assert!(unlinked(&holders, roots, later()).0 < held);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1228,7 +1209,6 @@ pub(crate) mod tests {
         // What is not there is not deleted.
         assert!(!deleted(&fds.join("999999")));
         drop((live, read, write, gone));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1242,7 +1222,6 @@ pub(crate) mod tests {
         assert!(all == [1, 2, 3] && finished, "{all:?}");
         // Out of time: not all were read, and it says so.
         assert!(!pids(&top, now()).1);
-        std::fs::remove_dir_all(top).unwrap();
     }
 
     #[test]
@@ -1333,7 +1312,6 @@ pub(crate) mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(left, ["scratch"]);
-        std::fs::remove_dir_all(replica).unwrap();
     }
 
     #[test]
@@ -1434,7 +1412,6 @@ pub(crate) mod tests {
         );
         std::fs::set_permissions(outside.join("shut"), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(outside.join("shut/kept").exists());
-        std::fs::remove_dir_all(top).unwrap();
     }
 
     /// Runs `body` as the test `name` (its `module_path!()` and function) in a child of this test
@@ -1521,7 +1498,6 @@ pub(crate) mod tests {
         chain(&root, 2000);
         assert!(remove_tree(&root, &|| false).unwrap());
         assert_eq!(levels(&top), (0, 0));
-        std::fs::remove_dir_all(top).unwrap();
     }
 
     #[test]
@@ -1563,7 +1539,6 @@ pub(crate) mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["beside", "moved"]);
-        std::fs::remove_dir_all(top).unwrap();
     }
 
     /// The names in `top`, those of the levels of a removal (`scratch.*`) apart from others.
@@ -1587,7 +1562,6 @@ pub(crate) mod tests {
         }
         assert!(remove_tree(&root, &|| false).unwrap());
         assert_eq!(std::fs::read_dir(&top).unwrap().count(), 0);
-        std::fs::remove_dir_all(top).unwrap();
     }
 
     /// A disk with no room makes no level: the directories themselves become the levels, and one
@@ -1619,7 +1593,6 @@ pub(crate) mod tests {
         assert!(remove_tree_with(&root, &|| false, full).unwrap());
         assert_eq!(levels(&top), (0, 1));
         assert!(outside.join("kept").exists());
-        std::fs::remove_dir_all(top).unwrap();
     }
 
     /// A directory another remover took between the listing and the open does not end the removal.
@@ -1641,7 +1614,6 @@ pub(crate) mod tests {
         let level = crate::backups::open_dir(&root).unwrap();
         let gone = std::ffi::CString::new("never-there").unwrap();
         assert!(run.empty(level.as_raw_fd(), &gone).unwrap());
-        std::fs::remove_dir_all(top).unwrap();
     }
 
     #[test]
@@ -1674,7 +1646,6 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_dir(left[0].path()).unwrap().count(), 0);
         sweep_until(&replica, &|| false);
         assert_eq!(levels(&replica), (0, 0));
-        std::fs::remove_dir_all(replica).unwrap();
     }
 
     #[test]
@@ -1689,7 +1660,6 @@ pub(crate) mod tests {
         assert!(top.join("scratch.1").symlink_metadata().is_err());
         assert!(top.join("scratch.2").symlink_metadata().is_err());
         assert!(outside.join("kept").exists());
-        std::fs::remove_dir_all(top).unwrap();
     }
 
     #[test]
@@ -1717,7 +1687,6 @@ pub(crate) mod tests {
         );
         sweep_until(&replica, &|| false);
         assert_eq!(std::fs::read_dir(&replica).unwrap().count(), 0);
-        std::fs::remove_dir_all(replica).unwrap();
     }
 
     /// A pod's count reads its scratch and leaves a `scratch.N` beside it for the sweep job: one
@@ -1741,6 +1710,5 @@ pub(crate) mod tests {
         assert!(aside.join("f").exists(), "the count swept");
         sweep(&replica, &stop);
         assert!(!aside.exists() && live.join("f").exists());
-        std::fs::remove_dir_all(state).unwrap();
     }
 }

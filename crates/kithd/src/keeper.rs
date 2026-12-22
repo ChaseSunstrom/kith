@@ -215,10 +215,8 @@ mod handover {
     use std::os::unix::fs::PermissionsExt;
 
     /// A folder with two programs, `own` and `staged`, each of which writes its name to `log`.
-    fn folder(name: &str, staged_mode: u32) -> (PathBuf, Kept) {
-        let dir = std::env::temp_dir().join(format!("kith-keeper-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn folder(name: &str, staged_mode: u32) -> (crate::scratch::Scratch, Kept) {
+        let dir = crate::scratch::Scratch::new(&format!("kith-keeper-{name}"));
         for (which, mode) in [("own", 0o755), ("staged", staged_mode)] {
             let file = dir.join(which);
             std::fs::write(&file, format!("#!/bin/sh\necho {which} >> {}/log\n", dir.display())).unwrap();
@@ -247,7 +245,6 @@ mod handover {
         // (The staged one handing over again is followed again: a newer kithd staged over it.)
         kept.ended(HANDOVER);
         assert_eq!(ran(&mut kept, &dir), ["staged"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -257,7 +254,6 @@ mod handover {
         kept.ended(HANDOVER);
         assert_eq!((kept.handed, kept.ends.len()), (false, 1));
         assert_eq!(ran(&mut kept, &dir), ["own"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -274,13 +270,11 @@ mod handover {
         kept.ended(1);
         assert_eq!((kept.handed, kept.ends.len()), (false, 1));
         assert_eq!(ran(&mut kept, &dir2), ["own"]);
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]
     fn a_handover_end_does_not_count_toward_the_ten_failures() {
-        let (dir, mut kept) = folder("count", 0o755);
+        let (_dir, mut kept) = folder("count", 0o755);
         for _ in 0..(FAILURES * 3) {
             kept.ended(HANDOVER);
         }
@@ -296,7 +290,6 @@ mod handover {
             kept.ended(1);
         }
         assert_eq!(kept.ends.len(), FAILURES);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -311,8 +304,7 @@ mod container {
         #[test]
         fn a_unit_started_before_a_handover_is_adopted_with_the_same_pid_and_start_time() {
             let id = format!("handover-{}", std::process::id());
-            let root = std::env::temp_dir().join(format!("kith-adopt-handover-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
+            let root = crate::scratch::Scratch::new("kith-adopt-handover");
             // The units of the runtime at `runtime`, where it puts them: its own cgroup below the user's.
             std::fs::create_dir_all(root.join("runtime")).unwrap();
             let Some(units) = kith_runtime::units_cgroup_dir(&root.join("runtime")) else {
@@ -347,7 +339,6 @@ mod container {
             let _ = unit.wait();
             let _ = std::fs::remove_dir(&group);
             let _ = std::fs::remove_dir(&units);
-            let _ = std::fs::remove_dir_all(&root);
             moved.expect("moving the unit into its cgroup");
             let (still, taken_pid, mark, others) = ran.expect("a runtime").expect("the unit is taken back");
             assert_eq!(

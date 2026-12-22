@@ -529,25 +529,42 @@ fi
 
 skip() { echo "skipped: $1"; exit 0; }
 
-# said_in FILE TEXT [F]: TEXT is a grep pattern, or literal with F. A kernel stack-depth record (what a
-# task prints when it exits: "[ts] comm (pid) used greatest stack depth: N bytes left") can land in the
-# middle of a line the guest is writing, which then reads as two lines. TEXT is looked for as written;
-# failing that, with that one record taken out (and its newline) and nothing else. (The serial console
-# ends a line with CR LF, the kernel's and the guest's alike, so the newline may follow a CR.)
+# A timestamped kernel record can land mid-line as the guest writes to the serial
+# console. Remove the record and its LF or CR LF, keeping the guest's own newlines.
+# Kernel boot counters and diagnostic dumps read the original console.
+console_lines() {
+    [ -f "$1" ] || return 1
+    sed -z -E 's/\[ *[0-9]+\.[0-9]+\] [^\r\n]*\r?\n//g' "$1"
+}
+
+# said_in FILE TEXT [G|F]: basic pattern by default or literal with F. Try the
+# original stream first so an intact line needs only one grep.
 said_in() {
     [ -f "$1" ] || return 1
-    grep -aq"${3:-}" -- "$2" "$1" 2>/dev/null && return 0
-    # (Any kernel record, not only the stack-depth one: an EXT4-fs mount line split the state's lines too, T-0098.)
-    sed -z -E 's/\[ *[0-9]+\.[0-9]+\] [^\r\n]*\r?\n//g' "$1" | grep -aq"${3:-}" -- "$2"
+    grep -aq"${3:-G}" -- "$2" "$1" 2>/dev/null && return 0
+    console_lines "$1" | grep -aq"${3:-G}" -- "$2"
+}
+
+# logs_said G|F TEXT FILE... counts guests, even if a guest wrote TEXT many times.
+# Check each file separately, so the end of one cannot complete a line in another.
+logs_said() {
+    vm_match_mode=$1 vm_match_text=$2 vm_matching_logs=0
+    shift 2
+    for vm_console_log do
+        if said_in "$vm_console_log" "$vm_match_text" "$vm_match_mode"; then
+            vm_matching_logs=$((vm_matching_logs + 1))
+        fi
+    done
+    echo "$vm_matching_logs"
 }
 
 # Machine waits match literal text, including brackets and leading hyphens.
 machine_said() { said_in "$1" "$2" F; }
 
-# said_count FILE TEXT: how many lines say TEXT (literal), a line a kernel record split counted once, as said_in reads it.
+# said_count FILE TEXT [F|G] counts matching guest lines. Use G for a basic pattern.
 said_count() {
     [ -f "$1" ] || { echo 0; return; }
-    sed -z -E 's/\[ *[0-9]+\.[0-9]+\] [^\r\n]*\r?\n//g' "$1" | grep -acF -- "$2"
+    console_lines "$1" | grep -ac"${3:-F}" -- "$2" || [ "$?" = 1 ]
 }
 
 # --selftest-said: said_in on fixture logs. A kernel stack-depth record can land in the middle of a
@@ -566,12 +583,17 @@ if [ "$selftest" = said ]; then
     printf 'kithd: init: the state partition now ends where its disk does: 4[    2.009341] EXT4-fs (vda7): mounted filesystem with ordered data mode\r\n07 MB\r\n' >"$st/ext4"
     printf 'still on its disk: no other node holds it[    1.322101] EXT4-fs (dm-1): mounted\r\n yet\r\n-[ready]\r\n' >"$st/beta"
     bad=0
-    # A loop condition (until or while) that greps a console log (a .log file) must use machine_said or
-    # said_count: a raw grep misses a line a kernel record split (T-1735). This catches only such loop
-    # conditions on one line. It does not catch a raw grep after a wait, nor a wait on a raw disk image
-    # (as worker.sh's), which is not a console log; those stay raw.
-    raw=$(grep -nE '(until|while) .*grep -a[a-zA-Z]*F.*\.log' "$(dirname "$0")"/vm/*.sh) || true
-    [ -z "$raw" ] || { echo "vm.sh: selftest: FAIL: a wait on a console log uses a raw grep, not machine_said:" >&2; echo "$raw" >&2; bad=1; }
+    # A raw console search in a loop can miss a split line. Boot counters read
+    # actual kernel records, and raw image checks have no console text to join.
+    raw=$(grep -nE '(until|while) .*grep -[a-zA-Z]+.*\.log' "$(dirname "$0")"/vm/*.sh | grep -v 'Kernel command line') || true
+    [ -z "$raw" ] || { echo "vm.sh: selftest: FAIL: raw console wait" >&2; echo "$raw" >&2; bad=1; }
+    printf 'worker 7 is re%s\r\nady\r\nworker 8 is ready\r\n' "$rec" >"$st/workers"
+    workers='worker [0-9] is ready'
+    [ "$(said_count "$st/workers" "$workers" G)" = 2 ] || { echo "vm.sh: selftest: FAIL: split pattern count" >&2; bad=1; }
+    [ "$(said_count "$st/workers" "$workers")" = 0 ] || { echo "vm.sh: selftest: FAIL: literal count used a pattern" >&2; bad=1; }
+    [ "$(logs_said G "$workers" "$st"/workers "$st"/absent "$st"/missing)" = 1 ] || { echo "vm.sh: selftest: FAIL: count matching guests once" >&2; bad=1; }
+    [ "$(logs_said F "reboot: Restarting system" "$st"/split "$st"/whole "$st"/absent)" = 2 ] || { echo "vm.sh: selftest: FAIL: guest count missed split" >&2; bad=1; }
+    [ "$(logs_said F "$workers" "$st"/workers)" = 0 ] || { echo "vm.sh: selftest: FAIL: literal guest count used a pattern" >&2; bad=1; }
     machine_said "$st/beta" 'still on its disk: no other node holds it yet' || { echo "vm.sh: selftest: FAIL: machine missed the state line" >&2; bad=1; }
     machine_said "$st/beta" '-[ready]' || { echo "vm.sh: selftest: FAIL: machine missed literal brackets" >&2; bad=1; }
     ! machine_said "$st/beta" 'holds it yet.' || { echo "vm.sh: selftest: FAIL: machine invented the suffix" >&2; bad=1; }

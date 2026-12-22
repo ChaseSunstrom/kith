@@ -718,9 +718,8 @@ mod tests {
     use std::path::PathBuf;
     use tar::EntryType::{Char, Directory, Fifo, Link, Regular, Symlink};
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kith-volume-files-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn temp(name: &str) -> crate::scratch::Scratch {
+        let dir = crate::scratch::Scratch::new(&format!("kith-volume-files-{name}"));
         std::fs::create_dir_all(dir.join("volume")).unwrap();
         dir
     }
@@ -837,7 +836,6 @@ mod tests {
         std::fs::create_dir(&again).unwrap();
         sent(&packed, &again).unwrap();
         assert_eq!(names(&again), all);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -868,7 +866,6 @@ mod tests {
             assert_eq!(std::fs::read(into.join("kept")).unwrap(), b"as it was", "{path}");
             assert!(!root.join("evil").exists() && !root.join("kept").exists());
         }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -910,7 +907,6 @@ mod tests {
         sent(&tar_of(&[(Regular, "data", "x", 0o644)]), &into).unwrap();
         assert!(std::fs::symlink_metadata(into.join("data")).unwrap().is_file());
         assert_eq!(names(&outside), [""; 0]);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A file whose time is past the clock's range (all ones in a GNU header: what a tar program
@@ -934,7 +930,6 @@ mod tests {
             (put.files, std::fs::read(into.join("late")).unwrap()),
             (1, b"hi".to_vec())
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -967,7 +962,6 @@ mod tests {
         let cut = &two[..two.len() - 1024 - 512 - 4];
         assert!(sent(cut, &into).is_err());
         assert_eq!(names(&into), ["one", "two"]);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1046,7 +1040,6 @@ mod tests {
                 .unwrap_err()
                 .contains("leaves the volume, or is too deep")
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1085,7 +1078,6 @@ mod tests {
         assert!(read("nowhere").unwrap_err().contains("nowhere"));
         // A put's own directory is no part of the Volume.
         assert!(read(&format!("{STAGING}/half")).unwrap_err().contains(STAGING));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1109,13 +1101,11 @@ mod tests {
         assert_eq!(names[0], "a-dir");
         assert_eq!(names[LISTED - 1], format!("f{:05}", LISTED - 2));
         assert_eq!(listing["truncated"], true);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]
     async fn volume_ls_is_for_who_may_mount_the_volume() {
-        let dir = std::env::temp_dir().join(format!("kithd-volume-ls-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kithd-volume-ls");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -1172,13 +1162,11 @@ mod tests {
             panic!("a path out was listed")
         };
         assert!(why.contains("leaves the volume"), "{why}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn the_routes_are_for_who_may_mount_the_volume_and_carry_its_files() {
-        let dir = std::env::temp_dir().join(format!("kithd-volume-files-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kithd-volume-files");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -1272,6 +1260,5 @@ mod tests {
             }
         }
         assert_eq!(read, "what was sent");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

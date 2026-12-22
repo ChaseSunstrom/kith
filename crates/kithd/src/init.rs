@@ -2286,7 +2286,7 @@ pub fn end(failed: bool) -> ! {
     nix::unistd::sync();
     // (What is mounted from a file of the state, first, and the data disks: both are under it.)
     crate::encrypted::close(std::path::Path::new(STATE));
-    crate::data_disk::boot::close();
+    crate::data_disk::boot::close(failed);
     // (EINVAL: nothing is mounted there, as in the installer.)
     if let Err(e) = nix::mount::umount(STATE).or_else(|e| if e == nix::errno::Errno::EINVAL { Ok(()) } else { Err(e) })
     {
@@ -2795,6 +2795,51 @@ mod tests {
                 "{gone:?}: the late card no longer holds it"
             );
         }
+    }
+
+    /// A late card that holds the way out keeps it when its own lease is renewed: it is the holder,
+    /// so only another card is refused it, and a boot card takes it from a late holder.
+    #[test]
+    fn init_a_late_card_that_holds_the_way_out_may_renew_it() {
+        let mut held = Held::default();
+        held.note_late(5);
+        held.add(
+            5,
+            Has {
+                way: true,
+                ..Has::default()
+            },
+            Vec::new(),
+        );
+        assert!(
+            held.way_for(5, true),
+            "the late holder keeps the way out when it renews"
+        );
+        assert!(!held.way_for(6, true), "another late card is refused");
+        assert!(held.way_for(6, false), "a boot card takes it from a late holder");
+    }
+
+    /// The way-out rule each card is given, as `keep` and `rescan` are given it: a boot card and a
+    /// late card, each refused where another card holds the route, and the holder itself allowed.
+    /// (It is the shared table: these cards are forgotten at the end.)
+    #[test]
+    fn init_the_way_out_rule_each_card_is_given_is_the_held_tables() {
+        held().add(
+            90,
+            Has {
+                way: true,
+                ..Has::default()
+            },
+            Vec::new(),
+        );
+        assert!(
+            !way_of(91, false)(),
+            "a boot card is refused where another boot card holds it"
+        );
+        assert!(!way_of(92, true)(), "a late card is refused where a card holds it");
+        assert!(way_of(90, false)(), "the holder itself keeps it");
+        assert!(way_of(90, true)(), "a late holder keeps it when it renews");
+        held().forget(90);
     }
 
     #[test]
@@ -3388,8 +3433,7 @@ mod tests {
     /// directory lists them in, so the disk of the root is the one a partition label must be on.
     #[test]
     fn booted_and_labelled_read_the_same_slave_of_dm0() {
-        let root = std::env::temp_dir().join(format!("kith-init-{}-slaves", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-init-slaves");
         let slaves = root.join("slaves");
         std::fs::create_dir_all(&slaves).unwrap();
         for (disk_name, part) in [("vdb", "vdb2"), ("vda", "vda3")] {
@@ -3400,7 +3444,6 @@ mod tests {
         let first = root_slave(&slaves).expect("a slave of dm-0");
         assert_eq!(first.file_name().and_then(|n| n.to_str()), Some("vda3"));
         assert_eq!(disk(&first).and_then(|d| d.into_string().ok()).as_deref(), Some("vda"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3591,14 +3634,12 @@ mod tests {
 
     #[test]
     fn an_absent_firmware_variable_is_none_and_a_huge_one_refused() {
-        let dir = std::env::temp_dir().join(format!("kith-efivars-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-efivars");
         let name = "LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
         assert_eq!(variable(&dir, name), Ok(None));
         std::fs::write(dir.join(name), variable_bytes(FIRST)).unwrap();
         assert_eq!(variable(&dir, name), Ok(Some(variable_bytes(FIRST))));
         std::fs::write(dir.join(name), vec![0; 1 << 20]).unwrap();
         assert!(variable(&dir, name).unwrap_err().contains("longer"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

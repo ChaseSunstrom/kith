@@ -38,7 +38,7 @@ pub(crate) fn links_off() -> bool {
 }
 
 use crate::Shared;
-use crate::ingress::{Idle, Limits, Place};
+use crate::ingress::{Idle, Limits, Place, Ports};
 use crate::levels::Reach;
 use futures_util::FutureExt;
 use kith_api::Resource;
@@ -50,7 +50,7 @@ use kith_mesh::pod::{Egress, Range};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1689,11 +1689,12 @@ async fn within<T>(doing: impl Future<Output = std::io::Result<T>>) -> std::io::
 /// this runs (`mesh::follow`): the listeners are then made again.
 ///
 /// With `strays` (a node with the ingress), ports 443 and 80 of the Services' addresses
-/// are not listened on here: the ingress has those ports, and sends what is ours on.
+/// are not listened on here while the ingress has those ports: it sends what is ours on. While it
+/// goes without them they are listened on here, and let go when it asks for them ([`Ports`]).
 pub async fn run(
     shared: Arc<Shared>,
     people: bool,
-    mut strays: Option<mpsc::UnboundedReceiver<TcpStream>>,
+    strays: Option<(mpsc::UnboundedReceiver<TcpStream>, Arc<Ports>)>,
     mut stopping: watch::Receiver<bool>,
 ) {
     let Some(cluster) = &shared.cluster else { return };
@@ -1717,16 +1718,17 @@ pub async fn run(
     });
     tokio::spawn(wake::run(proxy.clone(), stopping.clone()));
     let me = kith_mesh::node_address(prefix, proxy.me());
-    // (False again if the ingress gives up: then the ports are ours after all.)
-    let elsewhere = Arc::new(AtomicBool::new(strays.is_some()));
-    let stray = strays.take().map(|mut strays| {
-        let (proxy, elsewhere) = (proxy.clone(), elsewhere.clone());
+    let ports = strays.as_ref().map(|(_, ports)| ports.clone());
+    let mut ingress = ports.as_ref().map(|ports| ports.ingress());
+    let stray = strays.map(|(mut strays, ports)| {
+        let proxy = proxy.clone();
         tokio::spawn(async move {
             while let Some(stream) = strays.recv().await {
                 let proxy = proxy.clone();
                 tokio::spawn(async move { proxy.stray(stream).await });
             }
-            elsewhere.store(false, Ordering::Relaxed);
+            // (The ingress is gone: the ports are ours after all.)
+            ports.give();
         })
     });
     // On each thread a listener of each port, the kernel spreading the connections between them.
@@ -1742,35 +1744,7 @@ pub async fn run(
         eprintln!("kithd: services: {e}");
     }
     let attached = connect::attach_with(&[], crate::root_part::service_table);
-    let mut kernel = match (attached.v6, attached.v4) {
-        (Ok(()), four) => {
-            eprintln!("kithd: services: the kernel passes connections to a replica here");
-            // (Its IPv4 hook refused: the IPv6 one works, and the Services' IPv4 addresses are kithd's.)
-            // (With a program an earlier kithd left, if there is one, it may still pass: tried to empty each round.)
-            let no4 = match (&four, left) {
-                (Ok(()), _) => V4::Works,
-                (Err(_), true) => V4::Stale,
-                (Err(_), false) => V4::Refused,
-            };
-            if let Err(e) = four {
-                eprintln!(
-                    "kithd: services: the kernel's IPv4 program: {e}: kithd passes the connections to a Service's IPv4 address itself"
-                );
-            }
-            Kernel::Has(Vec::new(), no4)
-        }
-        (Err(e), _) if left => {
-            eprintln!(
-                "kithd: services: kithd passes every connection itself: {e}; the kernel's program an earlier \
-                 kithd left may still pass connections to a replica here, until it is emptied (tried again each round)"
-            );
-            Kernel::Stuck
-        }
-        (Err(e), _) => {
-            eprintln!("kithd: services: kithd passes every connection itself: {e}");
-            Kernel::Off
-        }
-    };
+    let mut kernel = booted(attached, left, &mut |text| eprintln!("{text}"));
     // Making or letting go of a pod wakes a round: the address of one let go may be given
     // to the next.
     let moved = shared
@@ -1780,6 +1754,8 @@ pub async fn run(
         .moved
         .clone();
     let mut probed = BTreeMap::new();
+    // (The Services kithd has left to its proxy for a table's sake, each said of once.)
+    let mut left_out = BTreeSet::new();
     // (With no mesh: the Services' addresses on the loopback; and the listeners that could not bind, said once.)
     // (The Services' IPv4 addresses are on the loopback with a mesh too: the mesh holds none.)
     let mut on_loopback = Loopback::default();
@@ -1862,10 +1838,7 @@ pub async fn run(
                 Default::default()
             };
             proxy.naps.set(ports);
-            let mut plans = match kernel {
-                Kernel::Has(..) => kernel_plan(&state.store, &table, proxy.me()),
-                Kernel::Off | Kernel::Stuck => Vec::new(),
-            };
+            let mut plans = planned(&kernel, &state.store, &table, proxy.me());
             // (The kernel passes a connection past kithd, which would not meet it: a Service
             // that may sleep is kithd's.)
             plans.retain(|plan| !proxy.naps.has(&plan.service));
@@ -1876,7 +1849,14 @@ pub async fn run(
         // again) is taken from the kernel, and only then are the new ones asked. (Taken only:
         // what is added waits for this round's table, with the ports to kithd in it.)
         let asked = where_asked(&shared, &plans);
-        let mut kept = kernel_entries(&plans, &mut probed, &asked, &mut Table::new());
+        let mut kept = kernel_table(
+            &plans,
+            &mut probed,
+            &asked,
+            &mut Table::new(),
+            (prefix, services),
+            &mut left_out,
+        );
         kept.retain(|entry| matches!(&kernel, Kernel::Has(last, _) if last.contains(entry)));
         install(&mut kernel, kept, &listening);
         let metrics = shared.raft.metrics().borrow().clone();
@@ -1889,12 +1869,19 @@ pub async fn run(
                 eprintln!("kithd: services: writing their status: {e}");
             }
         }
-        if matches!(kernel, Kernel::Has(..)) {
+        if probes(&kernel) {
             ask_where(&asked, &mut probed).await;
         }
         // The pods asked again, with nothing that waits from here to the program: a pod let
         // go while its replica was asked, its address maybe another's now, is not passed to.
-        let entries = kernel_entries(&plans, &mut probed, &where_asked(&shared, &plans), &mut wanted);
+        let entries = kernel_table(
+            &plans,
+            &mut probed,
+            &where_asked(&shared, &plans),
+            &mut wanted,
+            (prefix, services),
+            &mut left_out,
+        );
         // The relay, and one listener for each Service port; one whose address is not on
         // the interface yet (the mesh puts it there) is tried again shortly.
         let mut keys: BTreeSet<(IpAddr, u16)> = wanted.keys().copied().collect();
@@ -1905,7 +1892,7 @@ pub async fn run(
                 IpAddr::V4(_) => None,
             })
             .collect();
-        let elsewhere = elsewhere.load(Ordering::Relaxed);
+        let elsewhere = ingress.as_mut().is_some_and(|ingress| *ingress.borrow_and_update());
         // (The ingress has these ports, of the IPv4 and the IPv6 addresses alike: they are not listened on here.)
         let held_by_ingress = ingress_keys(&keys, elsewhere);
         keys.retain(|key| !held_by_ingress.contains(key));
@@ -1980,20 +1967,32 @@ pub async fn run(
             });
             listening.insert(key, tasks.collect());
         }
+        // (An ingress that waits for its ports takes them once none is listened on here.)
+        if let Some(ports) = &ports {
+            ports.proxy_has(listening.keys());
+        }
         // (Only what is listened on is open to the pods, the tables made again when that changes.)
         crate::pods::open_to(&shared, open_keys(&listening, relay, &held_by_ingress));
         install(&mut kernel, entries, &listening);
         let again = Duration::from_millis(if waiting { 500 } else { 5000 });
+        // (The ingress asks for its ports, or gives them up.)
+        let asked = async {
+            match ingress.as_mut().map(|ingress| ingress.changed()) {
+                Some(asked) => drop(asked.await),
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = generation.changed() => {}
             () = moved.notified() => {}
             _ = mesh_port.changed() => {}
+            () = asked => {}
             () = tokio::time::sleep(again) => {}
             _ = stopping.changed() => break,
         }
     }
     // (A kithd that is gone sends nothing the kernel's way: started again, it begins empty.)
-    if let Kernel::Has(..) | Kernel::Stuck = kernel {
+    if let Kernel::Has(..) | Kernel::Stuck { .. } = kernel {
         let _ = connect::attach_with(&[], crate::root_part::service_table);
     }
     on_loopback.hold(BTreeSet::new(), BTreeSet::new());
@@ -2069,18 +2068,69 @@ enum V4 {
 /// The kernel's program on the containers' cgroup, for the network namespace (`u64`, its
 /// cookie) it passes connections of.
 enum Kernel {
-    /// None: kithd passes every connection itself.
-    Off,
+    /// kithd passes every connection itself: the kernel refused the Services' program and it was
+    /// emptied, or it took no program here at all. The program is tried again with a round's entries
+    /// once `retry` has come, and a retry that is refused waits [`RETRY_EVERY`] more.
+    Off { retry: std::time::Instant },
     /// What it has, and what of its IPv4 program ([`V4`]).
     Has(Vec<connect::Entry>, V4),
-    /// One kithd could not empty: it may pass what kithd no longer knows of.
-    Stuck,
+    /// One kithd could not empty, of the IPv6 program (`v6`), the IPv4 one or both: it may pass what
+    /// kithd no longer knows of. Only what is left is emptied: a hook that refuses every program, and
+    /// has none, holds nothing up.
+    Stuck { v6: bool, v4: bool },
 }
+
+/// What kithd makes of its first emptying of the programs (`attached`), where the containers' cgroup was
+/// there before it or not (`was`): only one that was there can have a program an earlier kithd left, and
+/// the kernel says whether it has.
+fn booted(attached: connect::Attached, was: bool, say: &mut impl FnMut(String)) -> Kernel {
+    let left = |said: &std::io::Result<()>| was && connect::left(said);
+    let (v6, v4) = (left(&attached.v6), left(&attached.v4));
+    match (attached.v6, attached.v4) {
+        (Ok(()), four) => {
+            say("kithd: services: the kernel passes connections to a replica here".into());
+            // (Its IPv4 hook refused: the IPv6 one works, and the Services' IPv4 addresses are kithd's.)
+            // (With a program an earlier kithd left, it may still pass: tried to empty each round.)
+            let no4 = match (&four, v4) {
+                (Ok(()), _) => V4::Works,
+                (Err(_), true) => V4::Stale,
+                (Err(_), false) => V4::Refused,
+            };
+            if let Err(e) = four {
+                say(format!(
+                    "kithd: services: the kernel's IPv4 program: {e}: kithd passes the connections to a Service's IPv4 address itself"
+                ));
+            }
+            Kernel::Has(Vec::new(), no4)
+        }
+        (Err(e), _) if v6 || v4 => {
+            say(format!(
+                "kithd: services: kithd passes every connection itself: {e}; the kernel's program an earlier \
+                 kithd left may still pass connections to a replica here, until it is emptied (tried again each round)"
+            ));
+            Kernel::Stuck { v6, v4 }
+        }
+        (Err(e), _) => {
+            say(format!(
+                "kithd: services: the kernel took no program here: {e}; kithd passes every connection itself, \
+                 and tries again each minute"
+            ));
+            Kernel::Off {
+                retry: std::time::Instant::now() + RETRY_EVERY,
+            }
+        }
+    }
+}
+
+/// How long a refused program waits before it is put again: a host that never takes one is asked
+/// every minute, not every round (four requests each time).
+const RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The kernel's program, made again when what it passes changes: never sending a share to
 /// a port of kithd's that is not listened on yet. Refused, it is emptied, and kithd passes
-/// every connection itself from then on; one that could not be emptied either is tried
-/// again at each call until it is (said once, and once more when it is).
+/// every connection itself until a round with entries puts it again, a minute after each
+/// refusal; one that could not be emptied either is tried again at each call until it is
+/// (said once, and once more when it is).
 ///
 /// What it may still pass after it should not, and for how long: a replica gone, until the
 /// round the store's change wakes takes it out (one store read and one program load); a
@@ -2116,48 +2166,120 @@ fn install_with(
     put: &impl Fn(bool, &[connect::Entry]) -> std::io::Result<()>,
     say: &mut impl FnMut(String),
 ) {
-    let (last, v4) = match kernel {
-        Kernel::Off => return,
-        Kernel::Stuck => {
-            if connect::attach_with(&[], put).all().is_ok() {
-                say(
-                    "kithd: services: the kernel's program is emptied at last: kithd passes every connection itself"
-                        .into(),
-                );
-                *kernel = Kernel::Off;
-            }
-            return;
-        }
-        Kernel::Has(last, v4) => (last, v4),
-    };
-    if *v4 == V4::Stale && put(true, &[]).is_ok() {
-        say("kithd: services: the kernel's IPv4 program is emptied at last".into());
-        *v4 = V4::Refused;
-    }
     entries.retain(|entry| {
         entry
             .elsewhere
             .is_none_or(|port| listening.contains_key(&(entry.service.0, port)))
     });
+    // (Emptied, or with nothing there to empty: either way the kernel has none of ours.)
+    let empty = |v4: bool| {
+        let said = put(v4, &[]);
+        if connect::left(&said) { said } else { Ok(()) }
+    };
+    let (last, v4) = match kernel {
+        Kernel::Off { retry } => {
+            // (kithd passes every connection itself meanwhile. A retry is made with a round's entries
+            // once it is due; one refused again waits a minute more, and is said of nothing: the refusal
+            // was said at its first, or at the boot that took no program.)
+            if entries.is_empty() || std::time::Instant::now() < *retry {
+                return;
+            }
+            let attached = connect::attach_with(&entries, put);
+            if attached.v6.is_err() {
+                // (Off is nothing in the kernel. What this retry put on IPv4 is emptied, and only a program
+                // that went in and cannot be emptied is Stuck. A host that takes no program stays Off, asked
+                // again in a minute, and says nothing: it was said at the boot.)
+                let next = std::time::Instant::now() + RETRY_EVERY;
+                *kernel = match attached.v4 {
+                    Err(_) => Kernel::Off { retry: next },
+                    Ok(()) => match empty(true) {
+                        Ok(()) => Kernel::Off { retry: next },
+                        Err(left) => {
+                            say(format!(
+                                "kithd: services: the kernel's IPv4 program went in and could not be emptied ({left}): \
+                                 the one before may still pass connections to a Service's IPv4 address here"
+                            ));
+                            // (The IPv6 one was refused, and Off had none there.)
+                            Kernel::Stuck { v6: false, v4: true }
+                        }
+                    },
+                };
+                return;
+            }
+            // (The IPv6 program is in. An IPv4 one refused is emptied, and kept Refused, or Stale when it cannot
+            // be emptied, as the Has path keeps it: IPv6 keeps its program either way.)
+            let mut v4 = V4::Works;
+            if let Err(e) = attached.v4 {
+                // (An error from the root part is the same whether or not the program went in: a lost or late
+                // answer leaves one in, with entries nobody would empty. So the empty program is asked for:
+                // accepted, nothing is in and IPv4 is Refused; not accepted, IPv4 is Stale and emptied each round.)
+                v4 = match empty(true) {
+                    Ok(()) => {
+                        say(format!(
+                            "kithd: services: the kernel's IPv4 program: {e}: kithd passes the connections to a Service's IPv4 address itself"
+                        ));
+                        V4::Refused
+                    }
+                    Err(left) => {
+                        say(format!(
+                            "kithd: services: the kernel's IPv4 program: {e}; nor could it be emptied ({left}): kithd passes \
+                             the connections to a Service's IPv4 address itself, and keeps trying to empty the program"
+                        ));
+                        V4::Stale
+                    }
+                };
+                entries.retain(|entry| entry.service.0.is_ipv6());
+            }
+            say("kithd: services: the kernel's program passes connections again".into());
+            *kernel = Kernel::Has(entries, v4);
+            return;
+        }
+        Kernel::Stuck { v6, v4 } => {
+            *v6 = *v6 && empty(false).is_err();
+            *v4 = *v4 && empty(true).is_err();
+            if !*v6 && !*v4 {
+                say(
+                    "kithd: services: the kernel's program is emptied at last: kithd passes every connection itself"
+                        .into(),
+                );
+                // (Put again in a minute, as after any refusal: at once, a hook that refuses one program
+                // and is slow to empty the other would have both asked at every round.)
+                *kernel = Kernel::Off {
+                    retry: std::time::Instant::now() + RETRY_EVERY,
+                };
+            }
+            return;
+        }
+        Kernel::Has(last, v4) => (last, v4),
+    };
+    if *v4 == V4::Stale && empty(true).is_ok() {
+        say("kithd: services: the kernel's IPv4 program is emptied at last".into());
+        *v4 = V4::Refused;
+    }
     if entries == *last {
         return;
     }
     let said_v4 = *v4 != V4::Works;
     let attached = connect::attach_with(&entries, put);
     if let Err(e) = attached.v6 {
-        *kernel = match connect::attach_with(&[], put).all() {
+        // (Off is not the end: the program is put again at a later round that has entries to pass.)
+        let (six, four) = (empty(false), empty(true));
+        let (v6, v4) = (six.is_err(), four.is_err());
+        *kernel = match six.and(four) {
             Ok(()) => {
                 say(format!(
-                    "kithd: services: kithd passes every connection itself: the kernel's program: {e}"
+                    "kithd: services: kithd passes every connection itself: the kernel's program: {e}; tried again each minute"
                 ));
-                Kernel::Off
+                Kernel::Off {
+                    retry: std::time::Instant::now() + RETRY_EVERY,
+                }
             }
             Err(left) => {
                 say(format!(
                     "kithd: services: the kernel's program: {e}; nor could it be emptied ({left}): \
                      the one before may still pass connections to a replica here, until it is (tried again each round)"
                 ));
-                Kernel::Stuck
+                Kernel::Stuck { v6, v4 }
             }
         };
         return;
@@ -2170,7 +2292,7 @@ fn install_with(
     if let Err(e) = attached.v4 {
         if !said_v4 {
             // (Emptied if it can be: the one before may still pass to a replica that is gone.)
-            let emptied = put(true, &[]);
+            let emptied = empty(true);
             *v4 = if emptied.is_ok() { V4::Refused } else { V4::Stale };
             let then = match emptied {
                 Ok(()) => String::new(),
@@ -2198,9 +2320,70 @@ struct Plan {
     elsewhere: Option<u16>,
 }
 
+/// The most entries of the kernel's program (the root part's limit for a table, which it refuses
+/// past): the rest are for kithd's proxy.
+const MOST_KERNEL_ENTRIES: usize = crate::root_part::MOST_SERVICE_ENTRIES;
+
+/// The round's table for the kernel: [`kernel_entries`] with each entry the root part would refuse
+/// left out (`told`: the cluster's Service prefix and this node's IPv4 range), and the entries kept
+/// bounded by their size on the wire as well as by their count. What is left out stays with kithd's
+/// own proxy, and each Service is said of once (`left_out`).
+fn kernel_table(
+    plans: &[Plan],
+    probed: &mut Probed,
+    asked: &BTreeMap<(bool, Backend), Vec<IpAddr>>,
+    wanted: &mut Table,
+    told: (Ipv6Addr, Option<Range>),
+    left_out: &mut BTreeSet<(IpAddr, u16)>,
+) -> Vec<connect::Entry> {
+    let mut bytes = 0;
+    kernel_entries_by(plans, probed, asked, wanted, &mut |entry: &connect::Entry| {
+        let why = match crate::root_part::entry_refusal(told.0, told.1, entry) {
+            Some(why) => why,
+            None => {
+                let size = serde_json::to_vec(entry).map_or(usize::MAX, |json| json.len() + 1);
+                if bytes + size <= crate::root_part::MOST_TABLE_BYTES {
+                    bytes += size;
+                    return true;
+                }
+                "the table is full: its entries are more bytes than one request holds".to_string()
+            }
+        };
+        if left_out.insert(entry.service) {
+            eprintln!(
+                "kithd: services: {}:{} is left to kithd's proxy: {why}",
+                entry.service.0, entry.service.1
+            );
+        }
+        false
+    })
+}
+
 /// The most replicas here of one Service port the kernel's program picks between (each
 /// is a few instructions, and a jump over them has to fit).
 const MOST_HERE: usize = 256;
+
+/// The plans the round puts to the kernel: those of [`kernel_plan`] while the kernel has a program
+/// or may be given one (Has, and Off, whose program is refused and tried again), none when it is
+/// one that could not be emptied (Stuck: the round only tries to empty it).
+fn planned(kernel: &Kernel, store: &Store, table: &Table, me: &str) -> Vec<Plan> {
+    match kernel {
+        Kernel::Has(..) | Kernel::Off { .. } => kernel_plan(store, table, me),
+        Kernel::Stuck { .. } => Vec::new(),
+    }
+}
+
+/// Whether a refused program is due to be put again (its entries are then asked for, as a
+/// program that is there is).
+fn retry_due(kernel: &Kernel) -> bool {
+    matches!(kernel, Kernel::Off { retry } if std::time::Instant::now() >= *retry)
+}
+
+/// Whether a round asks the replicas where they answer: for a program that is there, and for a
+/// refused one when its retry is due. A Stuck one is only emptied, and asks nothing.
+fn probes(kernel: &Kernel) -> bool {
+    matches!(kernel, Kernel::Has(..)) || retry_due(kernel)
+}
 
 /// What the kernel may pass on, for `me`: each Service port with a replica here, and no
 /// NetworkPolicy for any of their Workloads (kithd asks those at each connection). The
@@ -2305,11 +2488,25 @@ async fn ask_where(asked: &BTreeMap<(bool, Backend), Vec<IpAddr>>, probed: &mut 
 /// port with one that has not is left to kithd. The ports to kithd for the others go into
 /// `wanted`. First each replica `probed` is forgotten that is not to be asked at the same
 /// addresses now (`asked`): gone from the plans, or its pod let go or made again elsewhere.
+/// (The round uses [`kernel_table`], which also leaves out what the root part would refuse.)
+#[cfg(test)]
 fn kernel_entries(
     plans: &[Plan],
     probed: &mut Probed,
     asked: &BTreeMap<(bool, Backend), Vec<IpAddr>>,
     wanted: &mut Table,
+) -> Vec<connect::Entry> {
+    kernel_entries_by(plans, probed, asked, wanted, &mut |_| true)
+}
+
+/// [`kernel_entries`] with `keep` asked of each entry that is otherwise kept, in order, and entries it
+/// refuses left out.
+fn kernel_entries_by(
+    plans: &[Plan],
+    probed: &mut Probed,
+    asked: &BTreeMap<(bool, Backend), Vec<IpAddr>>,
+    wanted: &mut Table,
+    keep: &mut impl FnMut(&connect::Entry) -> bool,
 ) -> Vec<connect::Entry> {
     probed.retain(|backend, (at, _)| asked.get(backend) == Some(at));
     let mut entries = Vec::new();
@@ -2325,13 +2522,21 @@ fn kernel_entries(
         if let Some(port) = plan.elsewhere {
             wanted.insert((plan.service.0, port), plan.others.clone());
         }
+        // (The root part refuses a table with more entries than its limit, which would leave the
+        // program empty: the ones past it are left to kithd's own proxy, and their ports still listen.)
+        if entries.len() == MOST_KERNEL_ENTRIES {
+            continue;
+        }
         let all = (plan.here.len() + plan.others.len()) as u32;
-        entries.push(connect::Entry {
+        let entry = connect::Entry {
             service: plan.service,
             here,
             all,
             elsewhere: plan.elsewhere,
-        });
+        };
+        if keep(&entry) {
+            entries.push(entry);
+        }
     }
     entries
 }
@@ -4616,6 +4821,152 @@ spec:
         assert!(replica.read_u8().await.is_err());
     }
 
+    /// The round's plans come from [`planned`]: a kernel whose program was refused is given its plans
+    /// (its entries are put again when a retry is due), and one that could not be emptied is given none.
+    #[test]
+    fn a_refused_kernel_is_given_its_plans_and_a_stuck_one_is_not() {
+        let mut store = Store::default();
+        for resource in Resource::from_source(HOME).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        let unit =
+            |replica: u32, node: &str| json!({ "name": "main", "replica": replica, "node": node, "ready": true });
+        store
+            .set_status("Workload/default/web", Some(json!({ "containers": [unit(0, "a")] })))
+            .unwrap();
+        let table = table(&store, kith_mesh::prefix(b"test"), None);
+        let plans = kernel_plan(&store, &table, "a");
+        assert!(!plans.is_empty(), "the fixture has a plan here");
+        let off = Kernel::Off {
+            retry: std::time::Instant::now(),
+        };
+        assert_eq!(
+            planned(&off, &store, &table, "a"),
+            plans,
+            "a refused kernel is given its plans"
+        );
+        assert!(retry_due(&off), "a retry that is due is asked for");
+        let later = Kernel::Off {
+            retry: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        };
+        assert!(!retry_due(&later), "a retry a minute on is not asked for at this round");
+        assert!(planned(&Kernel::Stuck { v6: true, v4: true }, &store, &table, "a").is_empty());
+    }
+
+    /// A table is made from the round's plans as the round makes it: a Workload without `pod: true` has
+    /// a loopback backend (`reachable`), and its entry is one the root part takes; a Service the root
+    /// part would refuse is left out alone, and the rest of the table goes on.
+    #[test]
+    fn a_pod_less_workloads_entry_is_taken_and_a_refused_service_is_left_alone() {
+        let mut store = Store::default();
+        for resource in Resource::from_source(HOME).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        let unit =
+            |replica: u32, node: &str| json!({ "name": "main", "replica": replica, "node": node, "ready": true });
+        store
+            .set_status("Workload/default/web", Some(json!({ "containers": [unit(0, "a")] })))
+            .unwrap();
+        let prefix = kith_mesh::prefix(b"test");
+        let table = table(&store, prefix, None);
+        let mut plans = kernel_plan(&store, &table, "a");
+        assert!(
+            plans
+                .iter()
+                .all(|plan| plan.here.iter().all(|backend| backend.3.is_none()))
+        );
+        // The replica answers on the loopback, as `reachable` says of a backend without a pod.
+        let mut asked = BTreeMap::new();
+        let mut probed = Probed::new();
+        for plan in &plans {
+            for backend in &plan.here {
+                let at = reachable(None, Vec::new(), false);
+                let port = backend.1;
+                asked.insert((false, backend.clone()), at.clone());
+                probed.insert(
+                    (false, backend.clone()),
+                    (at, SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)),
+                );
+            }
+        }
+        // A Service of another range is one the root part refuses: it is left to the proxy alone.
+        plans.push(Plan {
+            service: (IpAddr::V4(std::net::Ipv4Addr::new(100, 88, 0, 1)), 80),
+            here: Vec::new(),
+            others: Vec::new(),
+            elsewhere: None,
+        });
+        let mut left_out = BTreeSet::new();
+        let entries = kernel_table(
+            &plans,
+            &mut probed,
+            &asked,
+            &mut Table::new(),
+            (prefix, None),
+            &mut left_out,
+        );
+        assert_eq!(entries.len(), plans.len() - 1, "{entries:?}");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| crate::root_part::entry_refusal(prefix, None, entry).is_none())
+        );
+        assert!(entries[0].here.iter().all(|at| at.ip().is_loopback()), "{entries:?}");
+        assert_eq!(
+            left_out,
+            BTreeSet::from([(IpAddr::V4(std::net::Ipv4Addr::new(100, 88, 0, 1)), 80)])
+        );
+    }
+
+    /// The table is bounded by its size on the wire as well as its entries: what would not fit one
+    /// request is left to kithd's proxy, and the table kept is one the root part takes whole.
+    #[test]
+    fn a_table_is_bounded_by_its_bytes_as_well_as_its_entries() {
+        let prefix = kith_mesh::prefix(b"test");
+        let backend = |port: u16| ("a".to_string(), port, "Workload/default/w".to_string(), None);
+        let at = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let mut plans = Vec::new();
+        let mut asked = BTreeMap::new();
+        let mut probed = Probed::new();
+        // (120 of 200 backends is some 400 KB of JSON: more than one request holds.)
+        for n in 0..120u16 {
+            let service = (
+                IpAddr::V6(kith_mesh::service_address(prefix, "default", &format!("s{n}"))),
+                80,
+            );
+            let here: Vec<Backend> = (0..200u16).map(|j| backend(10000 + j)).collect();
+            for b in &here {
+                asked.insert((false, b.clone()), vec![at]);
+                probed.insert((false, b.clone()), (vec![at], SocketAddr::new(at, b.1)));
+            }
+            plans.push(Plan {
+                service,
+                here,
+                others: Vec::new(),
+                elsewhere: None,
+            });
+        }
+        let mut left_out = BTreeSet::new();
+        let entries = kernel_table(
+            &plans,
+            &mut probed,
+            &asked,
+            &mut Table::new(),
+            (prefix, None),
+            &mut left_out,
+        );
+        let bytes: usize = entries
+            .iter()
+            .map(|entry| serde_json::to_vec(entry).unwrap().len() + 1)
+            .sum();
+        assert!(bytes <= crate::root_part::MOST_TABLE_BYTES, "{bytes} bytes");
+        assert!(
+            entries.len() < plans.len() && !left_out.is_empty(),
+            "some are left to the proxy"
+        );
+        assert_eq!(entries.len() + left_out.len(), plans.len());
+    }
+
     #[test]
     fn the_kernel_passes_what_no_policy_guards_and_sends_the_rest_on() {
         let mut store = Store::default();
@@ -5444,7 +5795,8 @@ async fn a_stopped_run_leaves_no_service_open_to_the_pods() {
         .unwrap();
     let (stop, stopping) = watch::channel(false);
     let (strays_tx, strays) = mpsc::unbounded_channel::<TcpStream>();
-    let running = tokio::spawn(run(shared.clone(), false, Some(strays), stopping));
+    let ports = Arc::new(Ports::new(true));
+    let running = tokio::spawn(run(shared.clone(), false, Some((strays, ports.clone())), stopping));
     // (With the ingress's strays, port 443 of the Service is held for the ingress: open to the pods, unbound.)
     tokio::time::timeout(Duration::from_secs(20), async {
         while crate::pods::open_services(&shared).is_empty() {
@@ -5463,6 +5815,52 @@ async fn a_stopped_run_leaves_no_service_open_to_the_pods() {
         crate::pods::open_services(&shared).is_empty(),
         "no Service is open to the pods once its run has stopped"
     );
+}
+
+/// While the ingress goes without its ports they are the proxy's to listen on, and once it asks for them
+/// they are not: each is acted on at once, not at the next round of the clock (5 s).
+#[tokio::test]
+async fn the_ingress_ports_change_hands_when_the_ingress_says_so() {
+    if nix::unistd::getuid().is_root() {
+        eprintln!("skipped: root may put the Service's address on the loopback and listen on it");
+        return;
+    }
+    let shared = crate::services::tests::state_with_web("ingress-ports").await;
+    crate::services::tests::apply(
+        &shared,
+        "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web }\nspec: { selector: { app: web }, ports: [{ port: 443, targetPort: 8080 }] }\n",
+    );
+    let (stop, stopping) = watch::channel(false);
+    let (_strays, taken) = mpsc::unbounded_channel::<TcpStream>();
+    let ports = Arc::new(Ports::new(true));
+    let running = tokio::spawn(run(shared.clone(), false, Some((taken, ports.clone())), stopping));
+    // (Open to the pods is what is listened on here, which this process may not on that address, and what the
+    // ingress has.)
+    let open = async |want: bool, within: Duration| {
+        let settled = async {
+            while crate::pods::open_services(&shared).iter().any(|(_, port)| *port == 443) != want {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(within, settled).await.is_ok()
+    };
+    assert!(
+        open(true, Duration::from_secs(20)).await,
+        "the ingress has it at the start"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ports.give();
+    assert!(
+        open(false, Duration::from_secs(3)).await,
+        "given up, it is no longer the ingress's"
+    );
+    ports.ask();
+    assert!(
+        open(true, Duration::from_secs(3)).await,
+        "asked for, it is the ingress's again"
+    );
+    stop.send(true).unwrap();
+    running.await.unwrap();
 }
 
 /// An IPv4 program the kernel refused is put again at the next round, and said once.
@@ -5545,6 +5943,363 @@ fn an_ipv4_program_that_could_not_be_emptied_is_emptied_again() {
     install_with(&mut kernel, entries, &no_listeners, &put, &mut |t| said.push(t));
     assert!(matches!(kernel, Kernel::Has(_, V4::Refused)), "emptied at last");
     assert_eq!(said.len(), 2, "said: {said:?}");
+}
+
+/// A program the kernel refused is not given up: at a later round with entries to pass it is put
+/// again, and each of the two is said once (the refusal, and that it passes again).
+#[test]
+fn a_refused_program_is_put_again_at_a_later_round() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let address: IpAddr = "fd00::1".parse().unwrap();
+    let entries = vec![connect::Entry {
+        service: (address, 80),
+        here: vec![SocketAddr::new(address, 8080)],
+        all: 1,
+        elsewhere: None,
+    }];
+    let refuse6 = AtomicBool::new(true);
+    // (A table with entries is refused; emptying it is not.)
+    let put = |v4: bool, entries: &[connect::Entry]| -> std::io::Result<()> {
+        if !v4 && !entries.is_empty() && refuse6.load(Relaxed) {
+            Err(std::io::Error::other("no hook"))
+        } else {
+            Ok(())
+        }
+    };
+    let no_listeners = BTreeMap::new();
+    let mut said = Vec::new();
+    let mut kernel = Kernel::Has(Vec::new(), V4::Works);
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    assert!(matches!(kernel, Kernel::Off { .. }), "refused, and emptied");
+    // Still refused at the next round: nothing new is said.
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    assert!(matches!(kernel, Kernel::Off { .. }), "still refused");
+    assert_eq!(said.len(), 1, "{said:?}");
+    // A minute on, the retry is due, and the hook takes it: the program passes the entries again.
+    kernel = Kernel::Off {
+        retry: std::time::Instant::now(),
+    };
+    refuse6.store(false, Relaxed);
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    let Kernel::Has(last, _) = &kernel else {
+        panic!("the program is not put again: {} said", said.len())
+    };
+    assert_eq!(*last, entries);
+    assert_eq!(said.len(), 2, "{said:?}");
+}
+
+/// The kernel's program has at most the root part's limit of entries (1024, which it refuses past):
+/// the ones past it are left to kithd's proxy, and a port of one of them still listens for the other
+/// nodes' backends.
+#[test]
+fn kernel_entries_are_at_most_the_root_parts_limit() {
+    let plans: Vec<Plan> = (1..=1025u32)
+        .map(|n| Plan {
+            service: (IpAddr::V4(std::net::Ipv4Addr::from(0x6457_0000 + n)), 80),
+            here: Vec::new(),
+            others: Vec::new(),
+            elsewhere: None,
+        })
+        .chain(std::iter::once(Plan {
+            service: (IpAddr::V4(std::net::Ipv4Addr::new(100, 87, 9, 9)), 81),
+            here: Vec::new(),
+            others: vec![("b".to_string(), 80, "Workload/default/web".to_string(), None)],
+            elsewhere: Some(9000),
+        }))
+        .collect();
+    let mut wanted = Table::new();
+    let entries = kernel_entries(&plans, &mut Probed::new(), &BTreeMap::new(), &mut wanted);
+    assert_eq!(entries.len(), 1024, "the root part's limit");
+    assert!(
+        wanted.contains_key(&(IpAddr::V4(std::net::Ipv4Addr::new(100, 87, 9, 9)), 9000)),
+        "the port past the limit still listens"
+    );
+}
+
+/// A refused program is put again a minute after its refusal, not at each round: a retry that is
+/// refused again waits a minute more, and the program is put only when a retry is due.
+#[test]
+fn a_refused_program_is_tried_again_a_minute_on_and_not_before() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let address: IpAddr = "fd00::1".parse().unwrap();
+    let entries = vec![connect::Entry {
+        service: (address, 80),
+        here: vec![SocketAddr::new(address, 8080)],
+        all: 1,
+        elsewhere: None,
+    }];
+    let refuse6 = AtomicBool::new(true);
+    let calls = AtomicUsize::new(0);
+    let put = |v4: bool, entries: &[connect::Entry]| -> std::io::Result<()> {
+        if !v4 && !entries.is_empty() {
+            calls.fetch_add(1, Relaxed);
+            if refuse6.load(Relaxed) {
+                return Err(std::io::Error::other("no hook"));
+            }
+        }
+        Ok(())
+    };
+    let no_listeners = BTreeMap::new();
+    let mut said = Vec::new();
+    // Due now: the retry is made, and refused.
+    let mut kernel = Kernel::Off {
+        retry: std::time::Instant::now(),
+    };
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    assert_eq!(calls.load(Relaxed), 1, "one retry");
+    let Kernel::Off { retry } = kernel else {
+        panic!("still refused")
+    };
+    assert!(
+        retry >= std::time::Instant::now() + std::time::Duration::from_secs(50),
+        "waits a minute"
+    );
+    // Another round before the minute: no request at all, and nothing said.
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    assert_eq!(calls.load(Relaxed), 1, "not before the minute");
+    assert!(said.is_empty(), "a refused retry is said of nothing: {said:?}");
+    // The minute has come and the hook takes it.
+    refuse6.store(false, Relaxed);
+    kernel = Kernel::Off {
+        retry: std::time::Instant::now(),
+    };
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    let Kernel::Has(last, _) = &kernel else {
+        panic!("the retry takes the program")
+    };
+    assert_eq!(*last, entries);
+    assert_eq!(said.len(), 1, "passes again, said once: {said:?}");
+}
+
+#[cfg(test)]
+fn one_entry(address: &str, port: u16) -> connect::Entry {
+    let address: IpAddr = address.parse().unwrap();
+    connect::Entry {
+        service: (address, 80),
+        here: vec![SocketAddr::new(address, port)],
+        all: 1,
+        elsewhere: None,
+    }
+}
+
+/// A host that takes no program at all (the kernel refuses every put, the empty ones too) stays Off:
+/// the retry is made a minute after each one, nothing is put in between, and nothing is said again.
+#[test]
+fn a_host_that_takes_no_program_stays_off_and_asks_a_minute_on() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let entries = vec![one_entry("fd00::1", 8080)];
+    let calls = AtomicUsize::new(0);
+    let put = |_: bool, _: &[connect::Entry]| -> std::io::Result<()> {
+        calls.fetch_add(1, Relaxed);
+        Err(std::io::Error::other("no hook"))
+    };
+    let no_listeners = BTreeMap::new();
+    let mut said = Vec::new();
+    let mut kernel = Kernel::Off {
+        retry: std::time::Instant::now(),
+    };
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    let Kernel::Off { retry } = kernel else {
+        panic!("a host that takes no program is Off, not Stuck")
+    };
+    assert_eq!(
+        calls.load(Relaxed),
+        2,
+        "one retry: the IPv6 and the IPv4 put, and no emptying"
+    );
+    assert!(
+        retry >= std::time::Instant::now() + std::time::Duration::from_secs(50),
+        "a minute on"
+    );
+    // Inside the minute: no put, and nothing said.
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    assert_eq!(calls.load(Relaxed), 2, "nothing is put within the minute");
+    assert!(matches!(kernel, Kernel::Off { .. }), "still Off");
+    assert!(said.is_empty(), "refused again: said of nothing: {said:?}");
+    // The minute has come: one more retry, refused, and Off again.
+    kernel = Kernel::Off {
+        retry: std::time::Instant::now(),
+    };
+    install_with(&mut kernel, entries, &no_listeners, &put, &mut |t| said.push(t));
+    assert_eq!(calls.load(Relaxed), 4, "the next minute's retry");
+    assert!(matches!(kernel, Kernel::Off { .. }) && said.is_empty(), "{said:?}");
+}
+
+/// A retry whose IPv4 program went in, and cannot be emptied, is Stuck: that program may still pass
+/// connections, so it is said and tried again each round.
+#[test]
+fn a_retry_whose_ipv4_program_went_in_and_cannot_be_emptied_is_stuck() {
+    let entries = vec![one_entry("fd00::1", 8080)];
+    // IPv6 is refused, IPv4 takes the table, and the emptying of IPv4 is refused.
+    let put = |v4: bool, entries: &[connect::Entry]| -> std::io::Result<()> {
+        if !v4 || entries.is_empty() {
+            return Err(std::io::Error::other(if v4 { "no emptying" } else { "no hook" }));
+        }
+        Ok(())
+    };
+    let mut said = Vec::new();
+    let mut kernel = Kernel::Off {
+        retry: std::time::Instant::now(),
+    };
+    install_with(&mut kernel, entries, &BTreeMap::new(), &put, &mut |t| said.push(t));
+    assert!(
+        matches!(kernel, Kernel::Stuck { v6: false, v4: true }),
+        "a program went in and stays"
+    );
+    assert_eq!(said.len(), 1, "{said:?}");
+}
+
+/// Stuck on an IPv4 program alone: only that is emptied, so an IPv6 hook that refuses every program, the
+/// empty one too, does not keep it Stuck; and once it is emptied the programs are put again in a minute.
+#[test]
+fn a_stuck_ipv4_program_is_let_go_though_ipv6_takes_no_program() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let (keeps, asked_v6) = (AtomicBool::new(true), AtomicUsize::new(0));
+    let put = |v4: bool, entries: &[connect::Entry]| -> std::io::Result<()> {
+        if !v4 {
+            asked_v6.fetch_add(1, Relaxed);
+            return Err(std::io::Error::other("no hook"));
+        }
+        match entries.is_empty() && keeps.load(Relaxed) {
+            true => Err(std::io::Error::other("no emptying")),
+            false => Ok(()),
+        }
+    };
+    let entries = vec![one_entry("fd00::1", 8080), one_entry("100.87.0.5", 8080)];
+    let no_listeners = BTreeMap::new();
+    let mut said = Vec::new();
+    let mut kernel = Kernel::Off {
+        retry: std::time::Instant::now(),
+    };
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    assert!(
+        matches!(kernel, Kernel::Stuck { v6: false, v4: true }),
+        "the IPv4 one stays"
+    );
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    assert!(matches!(kernel, Kernel::Stuck { v6: false, v4: true }), "still");
+    keeps.store(false, Relaxed);
+    install_with(&mut kernel, entries, &no_listeners, &put, &mut |t| said.push(t));
+    let Kernel::Off { retry } = kernel else {
+        panic!("emptied, and nothing is left in the kernel")
+    };
+    assert!(
+        retry >= std::time::Instant::now() + std::time::Duration::from_secs(50),
+        "in a minute"
+    );
+    assert_eq!(
+        asked_v6.load(Relaxed),
+        1,
+        "IPv6 has none to empty: asked at the retry alone"
+    );
+    assert_eq!(said.len(), 2, "that it stays, and that it is emptied: {said:?}");
+}
+
+/// What a kithd started again makes of a host whose containers' cgroup is there: with no program of an
+/// earlier kithd's on it (the kernel says so) it is Off, however many of ours it refuses, and what is left is
+/// of the families that have one. A program that is there, or that nobody can say is not, is emptied.
+#[test]
+fn a_kithd_started_again_is_stuck_only_on_a_program_that_is_there() {
+    let none = || Err(std::io::Error::other(format!("no hook{}", connect::NONE_THERE)));
+    let there = || Err(std::io::Error::other("refused"));
+    let boot = |v6, v4, was| {
+        let mut said = Vec::new();
+        let kernel = booted(connect::Attached { v6, v4 }, was, &mut |t| said.push(t));
+        assert!(!said.is_empty());
+        kernel
+    };
+    assert!(
+        matches!(boot(none(), none(), true), Kernel::Off { .. }),
+        "a host that takes no program"
+    );
+    assert!(
+        matches!(boot(none(), Ok(()), true), Kernel::Off { .. }),
+        "its IPv4 one is emptied"
+    );
+    assert!(
+        matches!(boot(there(), there(), false), Kernel::Off { .. }),
+        "no cgroup, no program"
+    );
+    let both = boot(there(), there(), true);
+    assert!(matches!(both, Kernel::Stuck { v6: true, v4: true }));
+    let six = boot(there(), Ok(()), true);
+    assert!(matches!(six, Kernel::Stuck { v6: true, v4: false }));
+    let four = boot(none(), there(), true);
+    assert!(matches!(four, Kernel::Stuck { v6: false, v4: true }));
+    // (IPv6 works: it is not Stuck, and IPv4 is Stale only where a program may be there.)
+    assert!(matches!(boot(Ok(()), none(), true), Kernel::Has(_, V4::Refused)));
+    assert!(matches!(boot(Ok(()), there(), true), Kernel::Has(_, V4::Stale)));
+}
+
+/// IPv4 alone refused on a retry, and its emptying refused too: IPv6 keeps its program with its own
+/// entries, and the IPv4 one is kept Stale, to be emptied at each round, as the Has path keeps one it
+/// cannot empty. The kernel is not Stuck: IPv6 works.
+#[test]
+fn ipv4_alone_refused_on_a_retry_keeps_the_ipv6_program() {
+    let v6 = one_entry("fd00::1", 8080);
+    let v4 = one_entry("100.87.0.5", 8080);
+    // (The IPv4 program is refused, and its emptying too: IPv6 is still no reason to be Stuck.)
+    let put = |v4_program: bool, _: &[connect::Entry]| -> std::io::Result<()> {
+        if v4_program {
+            return Err(std::io::Error::other("no IPv4 hook"));
+        }
+        Ok(())
+    };
+    let mut said = Vec::new();
+    let mut kernel = Kernel::Off {
+        retry: std::time::Instant::now(),
+    };
+    install_with(&mut kernel, vec![v6.clone(), v4], &BTreeMap::new(), &put, &mut |t| {
+        said.push(t)
+    });
+    let Kernel::Has(last, v4_state) = &kernel else {
+        panic!("IPv6 keeps its program")
+    };
+    assert!(*v4_state == V4::Stale, "{v4_state:?}");
+    assert_eq!(*last, vec![v6], "only the IPv6 entries are kept");
+}
+
+/// IPv4 refused on a retry, with the empty IPv4 program accepted: the IPv4 program is Refused, and the
+/// IPv6 one is kept with its entries, as with the emptying refused.
+#[test]
+fn ipv4_refused_on_a_retry_with_an_empty_ipv4_program_accepted_is_refused() {
+    let v6 = one_entry("fd00::1", 8080);
+    let v4 = one_entry("100.87.0.5", 8080);
+    let put = |v4_program: bool, entries: &[connect::Entry]| -> std::io::Result<()> {
+        if v4_program && !entries.is_empty() {
+            return Err(std::io::Error::other("no IPv4 hook"));
+        }
+        Ok(())
+    };
+    let mut said = Vec::new();
+    let mut kernel = Kernel::Off {
+        retry: std::time::Instant::now(),
+    };
+    install_with(&mut kernel, vec![v6.clone(), v4], &BTreeMap::new(), &put, &mut |t| {
+        said.push(t)
+    });
+    let Kernel::Has(last, v4_state) = &kernel else {
+        panic!("IPv6 keeps its program")
+    };
+    assert!(*v4_state == V4::Refused, "{v4_state:?}");
+    assert_eq!(*last, vec![v6], "only the IPv6 entries are kept");
+    assert!(
+        said.iter().all(|line| !line.contains("could not be emptied")),
+        "{said:?}"
+    );
+}
+
+/// The round asks the replicas where they answer for a program that is there, and for a refused one
+/// when its retry is due; a Stuck one asks nothing.
+#[test]
+fn a_round_probes_for_a_program_that_is_there_or_due() {
+    use std::time::{Duration, Instant};
+    assert!(probes(&Kernel::Has(Vec::new(), V4::Works)));
+    assert!(!probes(&Kernel::Stuck { v6: true, v4: true }));
+    assert!(probes(&Kernel::Off { retry: Instant::now() }));
+    assert!(!probes(&Kernel::Off {
+        retry: Instant::now() + Duration::from_secs(60)
+    }));
 }
 
 /// A Service `name` in `namespace`, as an Apply has it.

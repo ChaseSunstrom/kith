@@ -8,6 +8,7 @@
 | `crates/kith-api` | The resource envelope, the built-in kinds, JSON Schemas, and the store (apply, diff, revisions) |
 | `crates/kith-cli` | The `kith` command |
 | `crates/kith-runtime` | Image pulls and containers |
+| `crates/kith-rules` | Test helpers for generating repeatable inputs and finding the shortest sequence of steps that breaks a rule |
 | `crates/kith-store` | The replicated store: Raft (`openraft`) with its log in `redb` |
 | `crates/kith-dns` | The DNS server: wire format, zones, split horizon, forwarding |
 | `crates/kith-sched` | The scheduler, as a pure function from nodes and replicas to a plan |
@@ -29,11 +30,15 @@
 
 ## Development
 
+Install the WebAssembly target once before running the tests. Without it,
+the WASM end-to-end tests skip locally. CI sets `KITH_REQUIRE_WASM=1`,
+so a missing target fails the run.
+
 ```sh
+rustup target add wasm32-unknown-unknown
 cargo test --workspace
 KITH_E2E=1 cargo test -p kithd -p kith-runtime --test e2e   # pulls an image and runs containers
 cargo clippy --workspace --all-targets -- -D warnings
-rustup target add wasm32-unknown-unknown   # once: without it the WASM end-to-end tests skip themselves
 python3 ci/budgets.py            # binary-size and memory budgets, enforced in CI
 python3 ci/bench.py              # the plan's numbers for one node: cached start < 150 ms, 20+ containers under 30 MB of kithd
 python3 ci/bench.py --compare    # kith beside Docker: a cached start, a service name's lookup, one request; a runtime that cannot run here says why

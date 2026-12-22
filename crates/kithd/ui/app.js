@@ -4,7 +4,7 @@
 //
 // What is shown is other people's text (names, messages, logs): it goes into the page as
 // text nodes only, and the page's policy allows no script or style but its own files.
-import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
+import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, removed, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
 import { installPart } from './install.js';
 import { packagesView, versionsView, rolloutView } from './views.js';
 import { dashPart } from './dash.js';
@@ -36,6 +36,8 @@ const state = {
   instance: null,
   /** The keys the watch reported gone, and at which generation (see `absorb`). */
   gone: new Map(),
+  /** Each resource of the list the watch gave, and at which generation (see `absorb`). */
+  seen: new WeakMap(),
   /** The next question is asked whole: after an apply, a delete or a rollback of this page's. */
   whole: false,
   /** What is in view: 'dash' (the overview), 'events', 'packages', 'install' or 'board' (a kind's resources). */
@@ -607,25 +609,30 @@ async function review() {
 /** What kithd just said a resource is, ahead of the watch saying so (see `absorbed`). The next
  *  question is asked whole, so the watch then settles what the list holds. */
 function absorb(resource, sent) {
-  state.resources = absorbed(state.resources, resource, { sent, gone: state.gone });
+  state.resources = absorbed(state.resources, resource, { sent, gone: state.gone, seen: state.seen });
   state.whole = true;
 }
 
 async function remove() {
   const key = state.key;
+  // (The generation the delete was sent at: what the watch reports after it is not undone.)
+  let sent = null;
   const done = await ask({
     title: `Delete ${key}?`,
     body: h('p', {}, 'The cluster stops keeping it, and what it runs or owns goes with it.'),
     yes: 'Delete',
     danger: true,
-    act: () => api('DELETE', `resources/${path(key)}`),
+    act: () => {
+      sent = state.generation;
+      return api('DELETE', `resources/${path(key)}`);
+    },
   });
   if (!done) return;
   toast(`deleted ${key}`);
   state.draft = null;
-  // (The delete is at the generation after the last one seen: an apply sent before it is not brought back.)
-  if (state.generation != null) remembered(state.gone, key, state.generation + 1);
-  state.resources = state.resources.filter((resource) => keyOf(resource) !== key);
+  // (The delete is at a later generation than it was sent at: an apply sent before it is not brought back.)
+  if (sent != null) remembered(state.gone, key, sent + 1);
+  state.resources = removed(state.resources, key, { sent, seen: state.seen });
   // (Asked whole next: what the watch last said of this key is not what the list holds now.)
   state.whole = true;
   location.hash = `#/${state.kind}`;
@@ -889,6 +896,9 @@ async function watch() {
       // whole list is asked for at the start, and kithd answers whole where it cannot say.)
       const after = state.generation == null || poll || !drawn ? '' : question(state.generation, state.instance, whole);
       const got = poll ? { generation: null, resources: await api('GET', 'resources') } : await api('GET', `watch${after}`);
+      // (Another kithd counts its generations from its own start: when the last one reported a key gone says nothing here.)
+      if (got.instance !== undefined && got.instance !== state.instance) state.gone.clear();
+      if (got.generation != null) for (const resource of got.resources) state.seen.set(resource, got.generation);
       if (got.delta) {
         for (const key of got.deleted) remembered(state.gone, key, got.generation);
         for (const resource of got.resources) state.gone.delete(keyOf(resource));
@@ -964,6 +974,8 @@ $('filter').addEventListener('input', (event) => {
 window.addEventListener('scroll', () => {
   if (rowsShown >= rowsTotal) return;
   const box = $('table').parentElement;
+  // (Not while the list is off screen, as on another view: it has no rows to add then.)
+  if (!box.clientHeight) return;
   const near = box.scrollHeight > box.clientHeight
     ? box.scrollTop + box.clientHeight >= box.scrollHeight - 240
     : document.documentElement.scrollHeight - scrollY - innerHeight < 240;

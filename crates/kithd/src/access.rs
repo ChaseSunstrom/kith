@@ -721,7 +721,7 @@ mod tests {
     /// less a refusal than a 403.
     #[tokio::test]
     async fn refused_certificates_are_audited() {
-        let dir = std::env::temp_dir().join(format!("kithd-401-audited-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-401-audited");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -742,7 +742,6 @@ mod tests {
         // One such line a minute: whoever has no certificate does not fill the log.
         assert!(who(&shared, None, "GET", "/v1/watch", None).is_err());
         assert_eq!(shared.audit.tail(10).unwrap().len(), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A Workload runs as an Identity only where that Identity names its namespace (and,
@@ -958,7 +957,7 @@ spec: {role: canary-only, subjects: [agent]}
     /// asked it, on the routes nodes pass on, naming who; anywhere else the name is not read.
     #[tokio::test]
     async fn a_node_caller_has_no_right_of_its_own_and_names_who_asked_only_where_nodes_pass_on() {
-        let dir = std::env::temp_dir().join(format!("kithd-node-caller-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-node-caller");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -1047,6 +1046,5 @@ spec: {role: canary-only, subjects: [agent]}
             (&refused[0]["who"], &refused[0]["ok"]),
             (&"node n1".into(), &false.into())
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -56,8 +56,8 @@ EOF
             # Written on the second node, through the first node's volume; there on the first.
             run write on2 from-n2
             until_job write succeeded
-            grep -aq 'kithd: mounted volume default/data from node n1' "$work/n2.log" || fail "the second node did not say it mounted the volume"
-            grep -aq 'kithd: serving [0-9]* shared volume' "$work/n1.log" || fail "the first node did not say it serves the volume"
+            said_in "$work/n2.log" 'kithd: mounted volume default/data from node n1' || fail "the second node did not say it mounted the volume"
+            said_in "$work/n1.log" 'kithd: serving [0-9]* shared volume' || fail "the first node did not say it serves the volume"
             run again on1 from-n2
             until_job again failed
             refused again from-n2
@@ -184,7 +184,7 @@ EOF
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Shares were not applied"
             waited=0
-            until grep -aq 'kithd: serving [0-9]* shared volume.*; 2 Share(s) to the addresses they name' "$work/n1.log"; do
+            until said_in "$work/n1.log" 'kithd: serving [0-9]* shared volume.*; 2 Share(s) to the addresses they name'; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 60 ] || fail "the first node did not say it serves the Shares"
                 sleep 1
@@ -237,7 +237,7 @@ EOF
             }
             hears() { # N WHAT: wait for node N's console to have said it
                 waited=0
-                until grep -aq "$2" "$work/n$1.log"; do
+                until said_in "$work/n$1.log" "$2"; do
                     waited=$((waited + 1))
                     [ "$waited" -lt 120 ] || fail "the node n$1 did not say: $2"
                     sleep 1
@@ -249,7 +249,7 @@ EOF
             echo sendkey ctrl-alt-delete | socat - "unix-connect:$work/keys2" >/dev/null
             hears 2 'reboot: Restarting system'
             hears 2 'kithd: opened the encrypted volume default/vault'
-            grep -aq 'kithd: handed n2 the key of its volume default/vault' "$work/n1.log" || fail "the first node did not say it handed the volume's key over"
+            said_in "$work/n1.log" 'kithd: handed n2 the key of its volume default/vault' || fail "the first node did not say it handed the volume's key over"
             sealed sealed-again
             until_job sealed-again failed
             any GET "/v1/logs/Job/default/sealed-again?stderr=true" >"$work/sealed.err" 2>/dev/null || true

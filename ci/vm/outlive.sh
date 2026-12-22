@@ -62,7 +62,7 @@ for r in found:
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that kills kithd was not applied"
             waited=0
-            until grep -aq 'kithd: init: kithd ended' "$work/n1.log"; do
+            until said_in "$work/n1.log" 'kithd: init: kithd ended'; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 1200 ] || fail "kithd was not killed: $(grep -a 'kill' "$work/n1.log" | tail -n 3)"
                 sleep 0.1
@@ -78,8 +78,8 @@ EOF
             [ "$back" -le 2000 ] || fail "kithd served again only after $back ms"
             sleep 6
             [ "$(grep -ac 'Kernel command line' "$work/n1.log")" = "$booted" ] || fail "the machine restarted when kithd was killed"
-            [ "$(grep -ac 'kithd: init: kithd ended' "$work/n1.log")" = 1 ] || fail "kithd ended more than once: $(grep -a 'kithd: init:' "$work/n1.log" | tail -n 5)"
-            taken=$(grep -ac 'taken back, as it ran' "$work/n1.log")
+            [ "$(said_count "$work/n1.log" 'kithd: init: kithd ended' G)" = 1 ] || fail "kithd ended more than once: $(grep -a 'kithd: init:' "$work/n1.log" | tail -n 5)"
+            taken=$(said_count "$work/n1.log" 'taken back, as it ran' G)
             [ "$taken" -ge 4 ] || fail "kithd took back $taken units, not the four that ran: $(grep -a 'kithd: ' "$work/n1.log" | tail -n 20)"
             after=$(IFS='|'; for unit in $units_of; do IFS=' '; set -- $unit; process "$@"; done)
             [ "$after" = "$before" ] || fail "a unit was started again: before, $before; after, $after"
@@ -133,7 +133,7 @@ EOF
                 [ "$waited" -lt 180 ] || fail "the machine did not restart when kithd was killed again and again: $(grep -a 'kithd: init:' "$work/n1.log" | tail -n 5)"
                 sleep 1
             done
-            grep -aq 'kithd: init: kithd failed 10 times in a minute' "$work/n1.log" || fail "the machine restarted, but not after ten failures: $(grep -a 'kithd: init:' "$work/n1.log" | tail -n 5)"
+            said_in "$work/n1.log" 'kithd: init: kithd failed 10 times in a minute' || fail "the machine restarted, but not after ten failures: $(grep -a 'kithd: init:' "$work/n1.log" | tail -n 5)"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
             echo "vm.sh: ok: one node: kithd killed (SIGKILL) under a pod of two containers, an exec unit and a Job; the machine did not restart, kithd served again in $back ms and took back all $taken units as they ran (each the same process, its log going on, nothing restarted, readiness kept), the Job that ended while it was gone and the one that ended after both succeeded ($memory); killed ten times in a minute, the machine restarted"
             exit 0

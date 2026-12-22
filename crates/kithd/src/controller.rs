@@ -1576,12 +1576,7 @@ pub(crate) fn template_of(resource: &Resource) -> Result<(Template, u32), String
 /// stored resource, never from what the caller sent.
 pub fn log_of(resource: &Resource, unit: Option<&str>, replica: u32) -> Result<(String, bool), Error> {
     let (template, replicas) = template_of(resource).map_err(Error::Invalid)?;
-    // (One that runs first is asked for by its name; without a name it is not the one meant.)
-    let mut names = template.units().chain(template.init_containers.iter().map(|c| &c.name));
-    let name = match unit {
-        Some(unit) => names.find(|name| *name == unit),
-        None => names.next(),
-    };
+    let name = unit_named(&template, unit);
     let key = resource.key();
     let name = name.ok_or_else(|| Error::NotFound(format!("{key} has no unit `{}`", unit.unwrap_or("?"))))?;
     let numbered = resource.status.as_ref().is_some_and(|s| s.get("nodes").is_some());
@@ -1621,6 +1616,31 @@ pub fn log_of(resource: &Resource, unit: Option<&str>, replica: u32) -> Result<(
         }),
     };
     Ok((id, more))
+}
+
+/// The unit of `template` the logs API is asked for: the one called `unit`, or the first. (One that runs
+/// before the others is asked for by its name; without a name it is not the one meant.)
+fn unit_named<'a>(template: &'a Template, unit: Option<&str>) -> Option<&'a String> {
+    let mut names = template.units().chain(template.init_containers.iter().map(|c| &c.name));
+    match unit {
+        Some(unit) => names.find(|name| *name == unit),
+        None => names.next(),
+    }
+}
+
+/// For the logs API, of a Workload that runs no replica now (stopped or asleep), which [`log_of`] refuses:
+/// the ids whose log files may hold what `replica` last wrote, one for each generation (its status no
+/// longer says which ran). None for anything else. The files stay for as long as the Workload is there.
+pub fn stopped_log_of(resource: &Resource, unit: Option<&str>, replica: u32) -> Option<[String; 2]> {
+    let (template, replicas) = template_of(resource).ok()?;
+    if resource.kind != "Workload" || replicas > 0 {
+        return None;
+    }
+    let name = unit_named(&template, unit)?;
+    let namespace = resource.metadata.namespace.as_deref().unwrap_or_default();
+    let prefix = id_prefix(&resource.kind, namespace, &resource.metadata.name);
+    let id = |second| unit_id(&prefix, replica, second, name).ok();
+    Some([id(false)?, id(true)?])
 }
 
 impl Controller {
@@ -6126,7 +6146,7 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
     #[test]
     fn a_volume_dir_goes_to_the_runtime_as_its_held_descriptor() {
         use std::os::unix::fs::MetadataExt;
-        let root = std::env::temp_dir().join(format!("kith-held-volume-{}", std::process::id()));
+        let root = crate::scratch::Scratch::new("kith-held-volume");
         let (dir, away) = (root.join("data"), root.join("away"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&away).unwrap();
@@ -6141,7 +6161,6 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         let got = std::fs::metadata(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&held.fd()))).unwrap();
         assert_eq!((got.dev(), got.ino()), (before.dev(), before.ino()));
         assert_ne!(got.ino(), std::fs::metadata(&dir).unwrap().ino());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A Volume made for a claim that is gone has its directory removed by its own node once no
@@ -6168,9 +6187,7 @@ spec: { template: { containers: [{ name: run, image: img, volumeMounts: [{ volum
         for resource in Resource::from_source(source).unwrap() {
             store.apply(resource.unwrap()).unwrap();
         }
-        let state = std::env::temp_dir().join(format!("kith-controller-wipe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
-        std::fs::create_dir_all(&state).unwrap();
+        let state = crate::scratch::Scratch::new("kith-controller-wipe");
         let state = state.canonicalize().unwrap();
         let dir = crate::volumes::dir(&store, "default", "db").unwrap();
         let root = crate::volumes::host_dir(&state, &dir).unwrap();
@@ -6194,7 +6211,6 @@ spec: { template: { containers: [{ name: run, image: img, volumeMounts: [{ volum
             kith_store::run(&mut store, kith_store::Command::Delete { key }).unwrap();
         }
         assert!(store.get("Volume/default/db").is_none());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A node set to run alone goes on from its copy once no write has come back for `ALONE_AFTER`.

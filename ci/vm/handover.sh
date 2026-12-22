@@ -58,7 +58,7 @@ EOF
             # kithd-only update is one. The node restarts into slot b, and keeps release a's header there.
             release a 9.0.0 "$(sign a)" a
             until_says "release a taken" "^Done 0 9.0.0 "
-            grep -aq 'kithd: update: 9.0.0 is a full update (a restart): ' "$work/n1.log" || fail "release a was not said to be a full update"
+            said_in "$work/n1.log" 'kithd: update: 9.0.0 is a full update (a restart): ' || fail "release a was not said to be a full update"
             [ "$(booted)" = 2 ] && [ "$(starts 1 b)" = 1 ] || fail "the node did not restart once, into slot b: $(booted) starts, $(starts 1 b) in slot b"
             again "$process_was"
             boot boot1
@@ -70,15 +70,15 @@ EOF
             process_was=$(process Workload ticker tick)
             [ -n "$process_was" ] || fail "the pod says no process: $(said Workload ticker tick)"
             ticks=$(ticked Workload ticker tick)
-            taken=$(grep -ac 'of an earlier run still run, or ended while no kithd did' "$work/n1.log" || true) # (kithd's line for the units it takes back)
+            taken=$(said_count "$work/n1.log" 'of an earlier run still run, or ended while no kithd did' G || true) # (kithd's line for the units it takes back)
             release b 9.0.1 "$(sign b)" b
             until_says "release b (kithd alone) taken" "^Done 0 9.0.1 "
-            grep -aq 'kithd: update: 9.0.1 differs from this system in kithd alone' "$work/n1.log" || fail "release b was not found to differ in kithd alone: $(grep -a 'kithd: update:' "$work/n1.log" | tail -n 3)"
-            grep -aq 'kithd: kith OS 9.0.1 differs in kithd alone: handing over to the kithd staged' "$work/n1.log" || fail "kithd did not hand over: $(grep -a 'kithd: ' "$work/n1.log" | tail -n 5)"
-            ! grep -aq 'kithd: kith OS 9.0.1 is in the other slot: restarting into it' "$work/n1.log" || fail "release b restarted the node"
-            ! grep -aq 'the staged kithd failed within a minute' "$work/n1.log" || fail "the staged kithd failed"
+            said_in "$work/n1.log" 'kithd: update: 9.0.1 differs from this system in kithd alone' || fail "release b was not found to differ in kithd alone: $(grep -a 'kithd: update:' "$work/n1.log" | tail -n 3)"
+            said_in "$work/n1.log" 'kithd: kith OS 9.0.1 differs in kithd alone: handing over to the kithd staged' || fail "kithd did not hand over: $(grep -a 'kithd: ' "$work/n1.log" | tail -n 5)"
+            ! said_in "$work/n1.log" 'kithd: kith OS 9.0.1 is in the other slot: restarting into it' || fail "release b restarted the node"
+            ! said_in "$work/n1.log" 'the staged kithd failed within a minute' || fail "the staged kithd failed"
             [ "$(booted)" = 2 ] && [ "$(starts 1 b)" = 1 ] || fail "the machine restarted for a kithd-only release: $(booted) starts"
-            [ "$(grep -ac 'of an earlier run still run, or ended while no kithd did' "$work/n1.log")" -gt "$taken" ] || fail "the new kithd took no unit back"
+            [ "$(said_count "$work/n1.log" 'of an earlier run still run, or ended while no kithd did' G)" -gt "$taken" ] || fail "the new kithd took no unit back"
             boot boot2
             [ "$bootid" = "$boot_id" ] || fail "the boot id changed over the hand-over: $boot_id, then $bootid"
             [ "$(process Workload ticker tick)" = "$process_was" ] || fail "the pod's process is not the one it was: $process_was, then $(process Workload ticker tick)"
@@ -89,8 +89,8 @@ EOF
             # A release with another kernel is no hand-over: the node restarts into the other slot, a.
             release c 9.0.2 "$(sign c)" c
             until_says "release c (another kernel) taken" "^Done 0 9.0.2 "
-            grep -aq 'kithd: update: 9.0.2 is a full update (a restart): the kernel image differs' "$work/n1.log" || fail "release c was not said to be a full update for its kernel: $(grep -a 'kithd: update:' "$work/n1.log" | tail -n 3)"
-            grep -aq 'kithd: kith OS 9.0.2 is in the other slot: restarting into it' "$work/n1.log" || fail "the node did not restart into the other slot for release c"
+            said_in "$work/n1.log" 'kithd: update: 9.0.2 is a full update (a restart): the kernel image differs' || fail "release c was not said to be a full update for its kernel: $(grep -a 'kithd: update:' "$work/n1.log" | tail -n 3)"
+            said_in "$work/n1.log" 'kithd: kith OS 9.0.2 is in the other slot: restarting into it' || fail "the node did not restart into the other slot for release c"
             [ "$(booted)" = 3 ] && [ "$(starts 1 a)" = 2 ] && [ "$(starts 1 b)" = 1 ] || fail "the node did not restart once into slot a: $(booted) starts, $(starts 1 a) in a, $(starts 1 b) in b"
             again "$process_was"
             boot boot3

@@ -419,23 +419,31 @@ fn allowed(shared: &Shared, caller: &Caller, rights: impl FnOnce(&Store) -> Vec<
         });
         (refused, stored)
     };
-    let Some((verb, kind, namespace, name)) = refused else {
+    let Some(right) = refused else {
         return Ok(());
     };
+    // (The reason is the one held back: a right a stored `Unconfined` holds is not one no Role gives.)
+    let held = held_by_stored(&right, stored);
+    let (verb, kind, namespace, name) = right;
     let verb = word(&verb);
     let place = namespace.map_or(String::new(), |namespace| format!(" in namespace {namespace}"));
     let called = name.map_or(String::new(), |name| format!(" {name}"));
-    let why = match stored && kind == kith_api::kinds::UNCONFINED {
-        true => format!(
-            "{caller} may not {verb} a container without its seccomp filter: a KindDefinition named `Unconfined` \
-             is stored, and no role grants that right until it is renamed or deleted"
-        ),
+    let why = match held {
+        true => unconfined_refusal(caller, &verb),
         false => format!("{caller} may not {verb} {kind}{called}{place}: no Role bound to it allows that"),
     };
     shared
         .audit
         .record(caller, &verb, vec![format!("{kind}{called}{place}")], Err(why.clone()));
     Err(ApiError::Refused(why))
+}
+
+/// The refusal of a right a stored `Unconfined` definition holds back ([`held_by_stored`]), for `verb`.
+fn unconfined_refusal(caller: &Caller, verb: &str) -> String {
+    format!(
+        "{caller} may not {verb} a container without its seccomp filter: a KindDefinition named `Unconfined` \
+         is stored, and no role grants that right until it is renamed or deleted"
+    )
 }
 
 /// For `list` and `watch`: a refusal if `caller` may see nothing of the kind anywhere.
@@ -526,6 +534,8 @@ fn back_takes(store: &Store, key: &str, to: u64) -> Vec<Right> {
 /// and the duress routes (`crypt.rs`), blobs, volume files, restores and the node routes of
 /// `cluster.rs` ask [`permit`] as the request arrives and then `submit` or `write` with no
 /// caller: they are decided once, and a Role taken away meanwhile does not stop them (T-0555).
+/// Every member runs this at apply too (`access_sign::admit`), so it decides from the entry and the
+/// store alone: a rule for a request goes in [`allowed`], before the request is logged.
 /// Before a caller is passed with them, this must learn their commands: seat activity writes a
 /// Status, which it would refuse, and `unlock` of a forgotten NodeKey sends a Delete after
 /// `permit` asked for Apply, which it would ask as Delete.
@@ -533,7 +543,7 @@ pub(crate) fn refused(store: &Store, caller: &Caller, command: &Command) -> Opti
     let asks = match command {
         Command::Apply { resources, .. } => takes(store, resources),
         Command::Rollback { key, to, .. } => back_takes(store, key, *to),
-        Command::Delete { key } => vec![right_of(Verb::Delete, key)],
+        Command::Delete { key } | Command::DeleteVolume { key } => vec![right_of(Verb::Delete, key)],
         // Only the request field can be written by an Identity. The
         // archive list and the outcome belong to the controller.
         Command::Patch { statuses }
@@ -776,19 +786,11 @@ async fn applied_as(
     // Each resource of the body is asked about: one that is not allowed refuses them all.
     allowed(shared, caller, |store| takes(store, &resources))?;
     // (After the right is asked: what a refusal says of the store is for whoever may write to it.)
-    {
-        let state = shared.store.lock().expect("a handler panicked holding the store");
-        crate::kube::hijacks(&state.store, &resources).map_err(|why| ApiError::Store(Error::Invalid(why)))?;
-    }
+    // The questions a dry run asks too (`api_asks`), then the claims. Refused, all of them are audited.
+    // (An Exit's rule and a published port's are asked where it is written: `submit_as`.)
     let claimed = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        let nodes = resources.iter().filter(|resource| resource.kind == "Node");
-        let nodes: Vec<_> = nodes
-            .map(|node| (node.metadata.name.as_str(), Some(&node.spec)))
-            .collect();
-        // (An Exit's rule and a published port's are asked where it is written: `submit_as`.)
-        let stays = access::control_stays(&state.store, &nodes);
-        stays.and_then(|()| crate::releases::claims(&state.store, &resources))
+        api_asks(&state.store, &resources).and_then(|()| crate::releases::claims(&state.store, &resources))
     };
     if let Err(why) = claimed {
         shared.audit.record(caller, verb, what.clone(), Err(why.clone()));
@@ -879,7 +881,8 @@ async fn drain_plan(
     Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Reply<Vec<serde_json::Value>> {
-    permit(&shared, &caller, Verb::Get, |_| vec![("Node".to_string(), None)])?;
+    // (The node's own name is asked: a role that names nodes gives its Identity only those.)
+    permit_key(&shared, &caller, Verb::Get, &format!("Node/{name}"))?;
     drains_here(&shared)?;
     let seen = crate::sched::seen_at(&shared, std::time::Instant::now());
     let grace = shared.lost_after;
@@ -889,9 +892,11 @@ async fn drain_plan(
         store.get(&key).ok_or(Error::NotFound(key))?;
         let grants = Grants::of(&caller, store);
         let lines = crate::sched::drain_lines(store, &seen, grace, &name);
+        // (Each line is asked by its own name: a role that names some Workloads shows only those.)
         let may = |line: &serde_json::Value| {
             let kind = line["kind"].as_str().unwrap_or_default();
-            grants.may(&Verb::Get, kind, line["namespace"].as_str(), None)
+            let named = line["key"].as_str().and_then(|key| key.rsplit('/').next());
+            grants.may(&Verb::Get, kind, line["namespace"].as_str(), named)
         };
         Ok(lines.into_iter().filter(may).collect())
     })
@@ -905,7 +910,7 @@ async fn drain_set(
     Path(name): Path<String>,
     Query(options): Query<DrainOptions>,
 ) -> Reply<Vec<Change>> {
-    permit(&shared, &caller, Verb::Apply, |_| vec![("Node".to_string(), None)])?;
+    permit_key(&shared, &caller, Verb::Apply, &format!("Node/{name}"))?;
     drains_here(&shared)?;
     let key = format!("Node/{name}");
     let Json(mut node) = read(&shared, |store| {
@@ -1027,7 +1032,15 @@ async fn watch(
 ) -> Reply<serde_json::Value> {
     let kind = options.kind.as_deref();
     sight(&shared, &caller, Verb::Watch, kind)?;
-    if let Some(after) = options.after {
+    let own = shared
+        .moves
+        .lock()
+        .expect("a handler panicked holding the change log")
+        .instance;
+    // (Another kithd's generation says nothing of this one's: equal to it by chance, a wait would keep the
+    // caller on the other's list. It is answered at once.)
+    let ours = options.instance.is_none_or(|theirs| theirs == own);
+    if let Some(after) = options.after.filter(|_| ours) {
         let secs = options.wait.unwrap_or(MAX_WATCH_SECS).min(MAX_WATCH_SECS);
         let (mut generation, mut stop) = (shared.generation.subscribe(), shared.stop.subscribe());
         // A timeout is not an error, nor is kithd stopping: the client gets the current state either way.
@@ -1057,11 +1070,6 @@ async fn watch(
     read(&shared, |store| {
         // (Under the store's lock, so the generation and the log match what is read.)
         let now = *shared.generation.borrow();
-        let own = shared
-            .moves
-            .lock()
-            .expect("a handler panicked holding the change log")
-            .instance;
         // (A generation from another instance, or none, is not compared: the whole list is said.)
         if let (Some(1), Some(after), Some(theirs)) = (options.delta, options.after, options.instance)
             && theirs == own
@@ -1191,6 +1199,18 @@ async fn delete(
     deleted(&shared, &caller, key).await.map(Json)
 }
 
+/// The command that deletes `key`, decided by the store alone (the entry is decided at apply with
+/// the store at its index, so a signed request derives the same command: `access_sign::derived`).
+/// A Volume at format 6 is a `DeleteVolume`, refused while a user mounts it; below format 6, or any
+/// other kind, a plain `Delete`. kithd's own deletes (prune, a claim that is gone, a controller's
+/// cleanup) stay plain `Delete`s, as before format 6: see the notes of K-22.
+pub(crate) fn delete_command(store: &Store, key: String) -> Command {
+    match key.starts_with("Volume/") && crate::own_writes::decided_at(store, kith_store::GUARDED) {
+        true => Command::DeleteVolume { key },
+        false => Command::Delete { key },
+    }
+}
+
 /// Delete the resource at `key` as `caller`, if it may: what `DELETE /v1/resources` does.
 pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) -> Result<Resource, ApiError> {
     permit_key(shared, caller, Verb::Delete, &key)?;
@@ -1199,7 +1219,8 @@ pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) 
             access::control_stays(store, &[(node, None)]).map_err(Error::Invalid)
         })?;
     }
-    match change(shared, caller, "delete", vec![key.clone()], Command::Delete { key }).await? {
+    let Json(command) = read(shared, |store| Ok::<_, Error>(delete_command(store, key.clone())))?;
+    match change(shared, caller, "delete", vec![key.clone()], command).await? {
         Done::Deleted(resource) => Ok(*resource),
         _ => Err(odd()),
     }
@@ -1327,6 +1348,16 @@ async fn logs(
     output(&shared, &caller, &key, &options).await
 }
 
+/// Which of `ids` has the log file of `logs` written to last, on either stream; none when none has a file.
+fn last_written(logs: &std::path::Path, ids: [String; 2]) -> Option<String> {
+    let at = |id: &String| {
+        let file = |stream| std::fs::metadata(logs.join(format!("{id}.{stream}"))).and_then(|file| file.modified());
+        [file("out"), file("err")].into_iter().flatten().max()
+    };
+    let written = ids.into_iter().filter_map(|id| at(&id).map(|at| (at, id)));
+    written.max().map(|(_, id)| id)
+}
+
 /// A chunk of what a unit of the resource at `key` wrote, from whichever node it runs on.
 /// (Whether `caller` may read it is asked before, and by the other node of the one it is passed to.)
 pub(crate) async fn output(
@@ -1371,13 +1402,20 @@ pub(crate) async fn output(
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await;
-        let answer = asked.and_then(reqwest::Response::error_for_status).map_err(failed)?;
+        let answer = passed_on_answer(asked, &format!("{key} replica {}", options.replica), &node)?;
         return answer.json().await.map(Json).map_err(failed);
     }
     // `more` is read before the file: when it says the unit is done, the file is complete.
     let Json((id, more)) = read(shared, |store| {
         let resource = store.get(key).ok_or(Error::NotFound(key.to_string()))?;
-        crate::controller::log_of(resource, options.unit.as_deref(), options.replica)
+        let (unit, replica) = (options.unit.as_deref(), options.replica);
+        crate::controller::log_of(resource, unit, replica).or_else(|refused| {
+            // (A stopped Workload has no replica, and its last one's output is still here to read. Only
+            // where it is here: an empty answer for another node's would say it wrote nothing.)
+            let ids = crate::controller::stopped_log_of(resource, unit, replica);
+            let last = ids.and_then(|ids| last_written(&shared.logs, ids));
+            last.map(|id| (id, false)).ok_or(refused)
+        })
     })?;
     let stream = if options.stderr { "err" } else { "out" };
     let old = if options.previous { ".1" } else { "" };
@@ -1434,22 +1472,29 @@ pub(crate) async fn restart_replica(
             .store
             .get(key)
             .ok_or_else(|| ApiError::Store(Error::NotFound(key.to_string())))?;
+        let named = resource
+            .status
+            .as_ref()
+            .and_then(|status| status["nodes"][replica.to_string()].as_str());
         // (Only a replica with a unit can be restarted: with none, the restart would be queued and
-        // answered as done while nothing stops. `status.nodes` may be absent on a daemon with no
-        // cluster, where "" is both its name and a replica's missing node, so it cannot say this.)
+        // answered as done while nothing stops. The unit is the one on the node that runs the replica,
+        // where `status.nodes` names it; a unit that names no node (an older kithd's) is taken as it is.
+        // `status.nodes` may be absent on a daemon with no cluster, where "" is both its name and a
+        // replica's missing node, so it cannot say this.)
         let runs = resource
             .status
             .as_ref()
             .and_then(|status| status["containers"].as_array())
-            .is_some_and(|units| units.iter().any(|unit| unit["replica"] == replica));
+            .is_some_and(|units| {
+                units.iter().any(|unit| {
+                    unit["replica"] == replica
+                        && named.is_none_or(|node| unit["node"].as_str().is_none_or(|on| on == node))
+                })
+            });
         if !runs {
             return Err(ApiError::Store(Error::NotFound(format!("{key} replica {replica}"))));
         }
-        let node = resource
-            .status
-            .as_ref()
-            .and_then(|status| status["nodes"][replica.to_string()].as_str());
-        let node = node.unwrap_or_default().to_string();
+        let node = named.unwrap_or_default().to_string();
         let there = state
             .store
             .get(&format!("Node/{node}"))
@@ -1493,8 +1538,27 @@ pub(crate) async fn restart_replica(
         let e = crate::cluster::why(&e);
         ApiError::Store(Error::Io(format!("asking node {node} to restart the replica: {e}")))
     };
-    let answer = asked.and_then(reqwest::Response::error_for_status).map_err(failed)?;
+    let answer = passed_on_answer(asked, &format!("{key} replica {replica}"), &node)?;
     answer.json().await.map(Json).map_err(failed)
+}
+
+/// What a node says to a request passed on to it: its answer, or its refusal. A 404 is the
+/// other node's word that the thing is not there (`what`), and stays a not found here; any other
+/// refusal, or no answer, is an I/O error that names the node.
+fn passed_on_answer(
+    asked: Result<reqwest::Response, reqwest::Error>,
+    what: &str,
+    node: &str,
+) -> Result<reqwest::Response, ApiError> {
+    match asked {
+        Ok(answer) if answer.status() == reqwest::StatusCode::NOT_FOUND => {
+            Err(ApiError::Store(Error::NotFound(what.to_string())))
+        }
+        asked => asked.and_then(reqwest::Response::error_for_status).map_err(|e| {
+            let e = crate::cluster::why(&e);
+            ApiError::Store(Error::Io(format!("asking node {node}: {e}")))
+        }),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1640,7 +1704,7 @@ mod tests {
     /// a Volume away (leave to write it), a Backup reads a Volume and a Secret.
     #[tokio::test]
     async fn a_share_or_a_backup_reaches_no_further_than_its_writer_may() {
-        let dir = std::env::temp_dir().join(format!("kithd-reach-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-reach");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -1740,14 +1804,13 @@ spec: {}
         let back = |key: &str| allowed(&shared, &bob, |store| back_takes(store, key, 1));
         assert!(back("Share/default/s").is_err(), "bob may not write Volumes");
         assert!(back("Backup/default/b").is_err(), "bob may not read Secrets");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Going back to a revision takes what applying that revision would: a claim that
     /// provisioned asks for its Volume again, at the API and where the leader decides.
     #[tokio::test]
     async fn rollback_takes_what_applying_the_revision_would() {
-        let dir = std::env::temp_dir().join(format!("kithd-back-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-back");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -1808,7 +1871,6 @@ spec: {size: 1Gi}
         assert!(said.contains("may not apply Volume in namespace default"), "{said}");
         assert_eq!(refused(&state.store, &carol, &command(plain)), None);
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A rollback that says the head it read (`base`) is an Apply of the old revision over it:
@@ -1816,7 +1878,7 @@ spec: {size: 1Gi}
     /// as the rollback does (the same resource, as a new revision).
     #[tokio::test]
     async fn rolled_back_with_a_base() {
-        let dir = std::env::temp_dir().join(format!("kithd-rollback-base-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-rollback-base");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let key = "ConfigMap/default/c";
         let put = |value: &str| {
@@ -1846,7 +1908,6 @@ spec: {size: 1Gi}
         assert_eq!(done.after.metadata.revision, Some(5));
         assert_eq!(done.after.spec, first.spec);
         assert_eq!(head(&shared).metadata.revision, Some(5));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A rollback that goes through the apply path (a base, or a Release, Source, KindDefinition
@@ -1854,7 +1915,7 @@ spec: {size: 1Gi}
     /// plain apply is still audited as an apply (T-1726).
     #[tokio::test]
     async fn a_rollback_sent_as_an_apply_is_audited_as_a_rollback() {
-        let dir = std::env::temp_dir().join(format!("kithd-rollback-audit-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-rollback-audit");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let key = "ConfigMap/default/c";
         let put = |value: &str| {
@@ -1894,7 +1955,6 @@ spec: {size: 1Gi}
         // A plain apply is still an apply.
         applied(&shared, &Caller::Admin, vec![put("6")]).await.ok().unwrap();
         assert_eq!(newest(&shared)["verb"].as_str(), Some("apply"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `POST /v1/rollback` with a `base` goes back only over the head it read: a head that
@@ -1903,7 +1963,7 @@ spec: {size: 1Gi}
     /// (T-1547).
     #[tokio::test]
     async fn a_rollback_with_a_base_is_guarded_and_refused_when_signed() {
-        let dir = std::env::temp_dir().join(format!("kithd-rollback-route-base-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-rollback-route-base");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let key = "ConfigMap/default/c";
         let put = |value: &str| {
@@ -1944,14 +2004,36 @@ spec: {size: 1Gi}
             Some(5),
             "a signed rollback with a base changes nothing"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bare Pod whose name is a replica of a Workload is refused by the dry run and by the apply,
+    /// and the apply's refusal is in the audit log as one (the hijack guard is asked on the apply path
+    /// as it is on the dry run's).
+    #[tokio::test]
+    async fn a_hijack_refused_by_the_apply_path_is_in_the_audit_log() {
+        let dir = crate::scratch::Scratch::new("kithd-hijack-audit");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let web = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {name: web, namespace: default}\n\
+                   spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}\n";
+        let bare = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata:\n  name: web-0\n  namespace: default\n  \
+                    annotations:\n    kith.dev/pod: 'true'\nspec: {replicas: 1, template: {containers: [{name: c, image: i}]}}\n";
+        let one = |text: &str| kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        applied(&shared, &Caller::Admin, vec![one(web)]).await.ok().unwrap();
+        assert!(plan(&shared, &Caller::Admin, vec![one(bare)]).await.is_err());
+        assert!(applied(&shared, &Caller::Admin, vec![one(bare)]).await.is_err());
+        let newest = shared.audit.tail(1).unwrap().remove(0);
+        assert_eq!(
+            (newest["verb"].as_str(), newest["ok"].as_bool()),
+            (Some("apply"), Some(false)),
+            "{newest}"
+        );
     }
 
     /// A dry run refuses what the apply refuses, with the same words: a Workload whose identity
     /// does not exist is refused by both (plan asked fewer checks than the apply does).
     #[tokio::test]
     async fn a_dry_run_refuses_what_the_apply_refuses_with_the_same_words() {
-        let dir = std::env::temp_dir().join(format!("kithd-dry-run-parity-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-dry-run-parity");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let text = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {name: w, namespace: default}\n\
                     spec: {identity: nobody, template: {containers: [{name: c, image: i}]}}\n";
@@ -1970,7 +2052,6 @@ spec: {size: 1Gi}
         let applied_ = why(applied(&shared, &Caller::Admin, resources()).await);
         assert_eq!(planned, applied_);
         assert!(planned.contains("nobody"), "{planned}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Role rule that lists `names` (the right to ConfigMaps called `canary`): apply, get,
@@ -1978,7 +2059,7 @@ spec: {size: 1Gi}
     /// and a refusal reads the same for a name that is there and one that is not (no oracle).
     #[tokio::test]
     async fn rule_names_list_and_oracle() {
-        let dir = std::env::temp_dir().join(format!("kithd-rule-names-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-rule-names");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let one = |name: &str, kind: &str| {
             let text =
@@ -2103,7 +2184,6 @@ spec: {}
         assert!(refused(&state.store, &bot, &delete(key)).is_some_and(|why| why.contains("stable")));
         assert_eq!(refused(&state.store, &bot, &delete("ConfigMap/default/canary")), None);
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A template that sets a container's seccomp unconfined, or names the calls its filter
@@ -2111,7 +2191,7 @@ spec: {}
     /// NodeWorkload, or the Job of a CronJob. One that keeps its filter takes nothing of it.
     #[tokio::test]
     async fn an_unconfined_workload_takes_the_unconfined_right() {
-        let dir = std::env::temp_dir().join(format!("kithd-unconfined-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-unconfined");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let one = |text: &str| -> Vec<Resource> {
             kith_api::Resource::from_source(text)
@@ -2169,7 +2249,6 @@ spec: {}
             "a CronJob of a plain template takes nothing"
         );
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Applying an unconfined template needs Unconfined (or *) in no namespace: a Role over
@@ -2177,7 +2256,7 @@ spec: {}
     /// cluster-wide * Role pass, and a plain Workload needs nothing more than Workloads.
     #[tokio::test]
     async fn an_identity_with_only_workload_rights_may_not_apply_unconfined() {
-        let dir = std::env::temp_dir().join(format!("kithd-unconfined-who-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-unconfined-who");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let roles = "
 apiVersion: kith.dev/v1
@@ -2279,7 +2358,6 @@ spec: {}
         assert!(check(&Caller::Identity("erin".into()), &loose).is_ok());
         assert!(check(&Caller::Admin, &loose).is_ok());
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Whoever applies a Release or a Source is written down on it by the server, whatever
@@ -2288,7 +2366,7 @@ spec: {}
     #[tokio::test]
     async fn release_rights_and_source_rights_are_whoever_applied_them() {
         use crate::releases::WRITER;
-        let dir = std::env::temp_dir().join(format!("kithd-writer-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-writer");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let roles = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: bob}\nspec: {}\n---\n\
                      apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: shop}\n\
@@ -2348,7 +2426,6 @@ spec: {}
             Some("bob")
         );
         assert_eq!(written("Release/shop/r").as_deref(), Some("bob"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Going back to a KindDefinition's or a Package's revision is applying it too: the
@@ -2357,7 +2434,7 @@ spec: {}
     #[tokio::test]
     async fn rollback_writer_a_definition_and_a_package_go_back_as_whoever_goes_back() {
         use crate::releases::{KEY, WRITER, bob_is, bobs_key};
-        let dir = std::env::temp_dir().join(format!("kithd-back-writer-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-back-writer");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         {
             let mut state = shared.store.lock().unwrap();
@@ -2421,7 +2498,6 @@ spec: {}
             assert_eq!(back.after.metadata.revision, Some(3), "{key}");
             assert_eq!(was(key), (Some("bob".into()), Some(bobs_key(0).1)), "{key}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A NodeKey is applied by its own node alone: the local socket's admin, a person with a
@@ -2490,7 +2566,7 @@ spec: {}
     #[tokio::test]
     async fn writer_print_the_server_writes_the_identitys_key_whatever_the_client_sent() {
         use crate::releases::{KEY, bob_is, bobs_key};
-        let dir = std::env::temp_dir().join(format!("kithd-writer-print-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-writer-print");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         bob_is(&mut shared.store.lock().unwrap().store, 0);
         let sent = "apiVersion: kith.dev/v1\nkind: Release\n\
@@ -2531,7 +2607,6 @@ spec: {}
                 resource.key()
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A KindDefinition is written down as its applier's too, name and key print, whatever
@@ -2950,6 +3025,21 @@ spec: {}
         assert!(whole.get("delta").is_none(), "{whole}");
         assert_eq!(whole["instance"], own, "{whole}");
         assert_eq!(keys_of(&whole), ["ConfigMap/default/a", "ConfigMap/default/b"]);
+
+        // The other instance's generation is this one's by chance: nothing is waited for, for up to 25 s.
+        let equal = WatchOptions {
+            after: Some(*shared.generation.borrow()),
+            kind: None,
+            wait: None,
+            delta: Some(1),
+            instance: Some(own ^ 1),
+        };
+        let asked = watch(State(shared.clone()), Extension(Caller::Admin), None, Query(equal));
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), asked).await;
+        let Ok(Ok(Json(whole))) = answer else {
+            panic!("another instance's generation is waited on")
+        };
+        assert_eq!(keys_of(&whole), ["ConfigMap/default/a", "ConfigMap/default/b"]);
     }
 
     /// A delta is not given where it cannot be shown: a Role, a RoleBinding or an Identity
@@ -3049,7 +3139,7 @@ spec: {}
     /// and what it ended for is written down.
     #[tokio::test]
     async fn a_watch_ends_when_its_identity_no_longer_stands() {
-        let dir = std::env::temp_dir().join(format!("kithd-watch-identity-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-watch-identity");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3153,14 +3243,13 @@ spec: {role: reader, subjects: [alice]}
                 .iter()
                 .any(|e| e["verb"] == "watch" && e["what"][0] == "Identity/alice")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A Workload's pod watches as its Identity, by what the store says of it: once the
     /// Workload is deleted its watch is told no more.
     #[tokio::test]
     async fn a_watch_by_a_workloads_pod_stands_while_the_store_says_so() {
-        let dir = std::env::temp_dir().join(format!("kithd-watch-workload-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-watch-workload");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3222,14 +3311,13 @@ spec: {role: reader, subjects: [gateway]}
         assert!(watch_as_pod(&shared).await.is_ok());
         shared.store.lock().unwrap().store.delete("Workload/web/proxy").unwrap();
         assert!(matches!(watch_as_pod(&shared).await, Err(ApiError::Unauthorized(_))));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// With the four turns taken a fifth dry run waits (it is not refused), goes on when one
     /// is given back, and changes nothing in the store.
     #[tokio::test]
     async fn dry_runs_wait_for_one_of_four() {
-        let dir = std::env::temp_dir().join(format!("kithd-dry-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-dry");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3253,12 +3341,11 @@ spec: {role: reader, subjects: [gateway]}
         assert_eq!(changes[0].action, kith_api::store::Action::Created);
         assert_eq!(shared.dry_runs.available_permits(), 1);
         assert!(shared.store.lock().unwrap().store.get("ConfigMap/default/c").is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn restarting_a_replica_that_runs_nothing_is_not_found_on_a_daemon_with_no_cluster() {
-        let dir = std::env::temp_dir().join(format!("kithd-restart-none-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-restart-none");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let source = "
 apiVersion: kith.dev/v1
@@ -3287,7 +3374,71 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
         // Replica 0 runs here, so it is still restarted.
         assert!(restart_replica(&shared, &Caller::Admin, key, 0, false).await.is_ok());
         assert!(shared.restarts.lock().unwrap().contains(&(key.to_string(), 0)));
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A replica's unit counts for it only on the node `status.nodes` names for the replica (the
+    /// replica is moving, and the unit on the old node is not one that runs). A unit that names no
+    /// node, from an older kithd, is taken as it is.
+    #[tokio::test]
+    async fn restarting_a_replica_counts_the_unit_on_the_node_that_runs_it() {
+        let dir = crate::scratch::Scratch::new("kithd-restart-node");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let source = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: {name: web, namespace: default}
+spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
+";
+        let key = "Workload/default/web";
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(source).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            let moving = serde_json::json!({
+                "containers": [{ "name": "c", "replica": 0, "node": "b", "state": "running" }],
+                "nodes": { "0": "a" },
+            });
+            state.store.set_status(key, Some(moving)).unwrap();
+        }
+        // The unit is on b, and the replica is a's: nothing runs here for it.
+        let moving = restart_replica(&shared, &Caller::Admin, key, 0, false).await;
+        assert!(
+            matches!(moving, Err(ApiError::Store(Error::NotFound(_)))),
+            "b's unit is not a's replica"
+        );
+        {
+            let mut state = shared.store.lock().unwrap();
+            let older = serde_json::json!({
+                "containers": [{ "name": "c", "replica": 0, "state": "running" }],
+                "nodes": { "0": "a" },
+            });
+            state.store.set_status(key, Some(older)).unwrap();
+        }
+        // A unit with no node is as it was: it is found (here it is a's, on another node, so it is passed on).
+        let older = restart_replica(&shared, &Caller::Admin, key, 0, false).await;
+        assert!(
+            !matches!(older, Err(ApiError::Store(Error::NotFound(_)))),
+            "{}",
+            older.is_ok()
+        );
+    }
+
+    /// What a node's answer to a passed-on request is here: a 404 is the other node's word that the
+    /// thing is not there, so not found; another refusal, or none, is an I/O error; an answer is kept.
+    #[test]
+    fn a_passed_on_404_is_not_found_and_other_refusals_are_io_errors() {
+        let answer = |status: u16| {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(String::new())
+                .unwrap();
+            Ok::<_, reqwest::Error>(reqwest::Response::from(response))
+        };
+        let asked = |status: u16| passed_on_answer(answer(status), "Workload/default/web replica 0", "b");
+        assert!(matches!(asked(404), Err(ApiError::Store(Error::NotFound(_)))));
+        assert!(matches!(asked(500), Err(ApiError::Store(Error::Io(_)))));
+        assert!(asked(200).is_ok());
     }
 
     #[test]
@@ -3313,12 +3464,76 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// What a Workload's replica wrote is read after it is stopped (`replicas: 0`, which `docker stop` of a
+    /// `--restart always` container is), as `docker logs` of a stopped container is: from the file of the
+    /// generation that wrote last. A replica that left no file here is still said not to be there, and so is
+    /// one past the last of a Workload that runs.
+    #[tokio::test]
+    async fn the_log_of_a_stopped_workload_is_read_while_its_file_is_there() {
+        let dir = crate::scratch::Scratch::new("kithd-stopped-log");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        let web = |replicas: u32| {
+            format!(
+                "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{name: web}}\nspec: {{replicas: {replicas}, template: {{containers: [{{name: main, image: img}}]}}}}\n"
+            )
+        };
+        std::fs::create_dir_all(&shared.logs).unwrap();
+        let file = |name: &str| shared.logs.join(name);
+        std::fs::write(file("w_default_web_0_main.out"), "one\n").unwrap();
+        let asked = async |replica: u32| {
+            let options = LogOptions {
+                replica,
+                ..LogOptions::default()
+            };
+            output(&shared, &Caller::Admin, "Workload/default/web", &options).await
+        };
+        let said = |reply: Reply<serde_json::Value>| {
+            let Ok(Json(chunk)) = reply else {
+                panic!("its output is refused")
+            };
+            (chunk["data"].as_str().unwrap().to_string(), chunk["more"] == true)
+        };
+        put(&shared, &web(1)).await;
+        assert_eq!(said(asked(0).await).0, "one\n");
+        assert!(asked(1).await.is_err(), "it runs, and has no replica 1");
+
+        put(&shared, &web(0)).await;
+        assert_eq!(
+            said(asked(0).await),
+            ("one\n".into(), false),
+            "stopped: nothing more comes"
+        );
+        assert!(asked(1).await.is_err(), "a replica that left nothing is not there");
+
+        // A rolling update had replaced it: its second generation wrote last, and that is what is read.
+        std::fs::write(file("w_default_web_0b_main.err"), "two\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let second = std::fs::File::options()
+            .write(true)
+            .open(file("w_default_web_0b_main.err"))
+            .unwrap();
+        second.set_modified(later).unwrap();
+        assert_eq!(
+            said(asked(0).await).0,
+            "",
+            "the second generation's stdout, which has none"
+        );
+        let errors = LogOptions {
+            stderr: true,
+            ..LogOptions::default()
+        };
+        let reply = output(&shared, &Caller::Admin, "Workload/default/web", &errors).await;
+        assert_eq!(said(reply).0, "two\n");
+    }
+
     /// A drain is an apply of the Node: who may not apply Nodes drains none, who may only
     /// read sees the plan and changes nothing, both are in the audit log; a node that does
     /// not exist is not an empty node, and a worker's view is not asked for a plan.
     #[tokio::test]
     async fn replicas_move_rejects_a_non_replica_and_requires_an_administrator() {
-        let root = std::env::temp_dir().join(format!("kith-volume-move-{}", std::process::id()));
+        let root = crate::scratch::Scratch::new("kith-volume-move");
         let shared = crate::replica(None, &root, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3356,12 +3571,63 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
             assert_eq!(status["move"], "b");
             assert_eq!(status["primary"], "a");
         }
-        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A role that names one node (`names: [n1]`) lets its Identity drain that node and no other,
+    /// as it may apply that node (the finding on drain): the drain route asked for every Node.
+    #[tokio::test]
+    async fn drain_follows_the_names_a_role_gives() {
+        let dir = crate::scratch::Scratch::new("kithd-drain-names");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        let source = "
+apiVersion: kith.dev/v1
+kind: Node
+metadata: {name: n1}
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Node
+metadata: {name: n2}
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: {name: one-node}
+spec:
+  rules:
+    - {kinds: [Node], verbs: [apply, get], names: [n1]}
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: {name: carol-one}
+spec: {role: one-node, subjects: [carol]}
+---
+apiVersion: kith.dev/v1
+kind: Identity
+metadata: {name: carol}
+spec: {}
+";
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(source).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let carol = || Extension(Caller::Identity("carol".into()));
+        let set = |node: &str| {
+            let options = Query(DrainOptions { step: "drain".into() });
+            drain_set(State(shared.clone()), carol(), Path(node.to_string()), options)
+        };
+        let status = |e: ApiError| e.into_response().status().as_u16();
+        assert!(set("n1").await.is_ok(), "the node it may apply is drained");
+        assert_eq!(set("n2").await.map(drop).map_err(status), Err(403));
     }
 
     #[tokio::test]
     async fn drain_is_an_apply_of_the_node_by_who_may_and_is_audited() {
-        let dir = std::env::temp_dir().join(format!("kithd-drain-may-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-drain-may");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3455,7 +3721,6 @@ spec: {}
             set(Extension(Caller::Admin), "drain").await.map(drop).map_err(status),
             Err(403)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3571,6 +3836,62 @@ mod stored_pseudo_right_tests {
         assert!(!held_by_stored(&right("Workload"), true));
     }
 
+    /// The request's edge holds back the pseudo-right while a KindDefinition named `Unconfined` is stored, and
+    /// the same entry is admitted at apply: `refused` is what every member runs at apply, so it stays as main has
+    /// it, and only the request's own decision (`allowed`, through `unheld`) holds the right back (K-43 review).
+    #[tokio::test]
+    async fn at_apply_an_entry_the_request_edge_holds_back_is_admitted() {
+        let dir = crate::scratch::Scratch::new("kithd-unconfined-apply");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let setup = "
+apiVersion: kith.dev/v1
+kind: KindDefinition
+metadata: { name: unconfined }
+spec: { group: games.example.com, version: v1, kind: Unconfined, schema: { type: object } }
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: {name: unconfined}
+spec: {rules: [{kinds: [Workload, Unconfined], verbs: [apply]}]}
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: {name: carol-unconfined}
+spec: {role: unconfined, subjects: [carol]}
+---
+apiVersion: kith.dev/v1
+kind: Identity
+metadata: {name: carol}
+spec: {}
+";
+        let loose = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {name: w}\nspec: {template: {containers: [{name: a, image: x, seccomp: {unconfined: true}}]}}\n";
+        let resources: Vec<Resource> = Resource::from_source(loose)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let command = kith_store::Command::Apply {
+            resources: resources.clone(),
+            at: kith_api::store::now(),
+        };
+        let carol = Caller::Identity("carol".into());
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in Resource::from_source(setup).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            // The request's edge: the pseudo-right is held back while the definition is stored.
+            let asks = takes(&state.store, &resources);
+            let grants = Grants::of(&carol, &state.store);
+            let held = unheld(asks, &state.store, |(verb, kind, namespace, name)| {
+                grants.may(verb, kind, namespace.as_deref(), name.as_deref())
+            });
+            assert!(held.is_some(), "the request edge holds the entry back");
+            // At apply, every member decides it so: admitted, as main admits it.
+            assert_eq!(refused(&state.store, &carol, &command), None);
+        }
+    }
+
     /// The first of `rights` not held: a grant `may` does not give, or the pseudo-right while one is
     /// stored. Here nothing is granted but Workloads, so the Job is the one not held.
     #[test]
@@ -3620,7 +3941,7 @@ mod stored_pseudo_right_tests {
     /// definition; neither refusal is the pseudo-right's (the object's kind is no grant's).
     #[tokio::test]
     async fn an_admin_deletes_an_object_of_a_stored_unconfined_kind_and_then_its_definition() {
-        let dir = std::env::temp_dir().join(format!("kithd-stored-unconfined-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-stored-unconfined");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let logged = kith_api::Resource::from_source(
             "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: unconfined }\nspec: { group: games.example.com, version: v1, kind: Unconfined, schema: { type: object } }\n",

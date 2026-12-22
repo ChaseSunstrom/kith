@@ -681,7 +681,7 @@ spec:
 
     #[tokio::test]
     async fn seat_activity_is_for_who_may_apply_seats_and_is_audited() {
-        let dir = std::env::temp_dir().join(format!("kithd-seat-activity-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-seat-activity");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -722,7 +722,6 @@ spec:
             log.iter().any(|line| line.to_string().contains("activity fullscreen")),
             "{log:?}"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A made-up `/proc/asound` and input device file for the seat of `SEATED`, with a sound

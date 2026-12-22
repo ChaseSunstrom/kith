@@ -95,7 +95,7 @@ install() { # N [TOKEN]: the installer, with its answers on a stick, on a blank 
     blank "n$1"
     vm "install-n$1" -m 1024 $(drive "n$1.stick") $(drive "n$1.disk")
     installed "install-n$1" vdb
-    grep -aqF 'shown this once:' "$work/install-n$1.log" || fail "the installer showed no recovery key for n$1"
+    machine_said "$work/install-n$1.log" 'shown this once:' || fail "the installer showed no recovery key for n$1"
 }
 key() { api "$1" GET "/v1/resources/NodeKey/$2"; } # THROUGH NODE: what the cluster holds of its key
 sealed() { key 1 "$1" | grep -q '"sealed": *true'; }
@@ -106,7 +106,7 @@ known() { api 1 GET "/v1/resources/Node/$1"; }
 install 1
 power 1 n1
 hears n1 'sends this token to /v1/claim does: kith1.'
-token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/n1.log")
+token=$(console_lines "$work/n1.log" | grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*')
 tries=0
 until claimed=$(curl -sfk --max-time 10 -H 'Content-Type: application/json' -d "{\"token\":\"${token##* }\",\"name\":\"root\"}" "https://127.0.0.1:$((port + 1))/v1/claim"); do
     tries=$((tries + 1))
@@ -279,7 +279,7 @@ power 4 n4b
 for n in 1 2; do
     hears "n${n}b" 'this machine'"'"'s TPM gave the key of its state: no node was asked'
     hears "n${n}b" "kithd: node n$n serving other nodes"
-    ! grep -aqF 'asking the cluster' "$work/n${n}b.log" || fail "n$n, whose TPM holds its key, asked the cluster for it"
+    ! machine_said "$work/n${n}b.log" 'asking the cluster' || fail "n$n, whose TPM holds its key, asked the cluster for it"
 done
 
 # A leader, between two of the three voters: a write is acknowledged (the store takes none
@@ -303,7 +303,7 @@ for n in 3 4; do
     hears "n${n}b" 'kithd: init: state on /dev/dm-'
 done
 hears n3b "kithd: node n3 serving other nodes"
-! grep -aqF 'opened with' "$work/n1b.log" "$work/n2b.log" "$work/n3b.log" "$work/n4b.log" || fail "a node was opened with something typed at its console"
+[ "$(logs_said F 'opened with' "$work/n1b.log" "$work/n2b.log" "$work/n3b.log" "$work/n4b.log")" -eq 0 ] || fail "a node was opened with something typed at its console"
 
 # The worker has its key and is in the cluster again; both Workloads run, as new processes
 # (their logs hold one more start than before the cut).

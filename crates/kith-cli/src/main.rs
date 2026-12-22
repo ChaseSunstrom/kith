@@ -400,7 +400,7 @@ enum IdentityCommand {
         /// The directory to write them in
         #[arg(long, default_value = ".")]
         out: PathBuf,
-        /// Make the key on the node that holds the CA, as before (a cluster below store format 7
+        /// Make the key on the node that holds the CA, as before (a cluster below store format 6
         /// refuses the key made here: this is the way to make the certificate until it is raised)
         #[arg(long)]
         node_key: bool,
@@ -1289,8 +1289,9 @@ fn one_line(input: &mut impl std::io::BufRead) -> Result<String, String> {
     Ok(line.trim().to_string())
 }
 
-/// What is said when no passphrase was typed or read, or it was left empty.
-const NO_PASSPHRASE: &str = "no passphrase was given: type one, or give one line on stdin";
+/// What is said when no passphrase was typed or read, or it was left empty. (A cluster whose key an
+/// empty passphrase made takes an empty line, which is a line, not the end of the input.)
+const NO_PASSPHRASE: &str = "no passphrase was given: type one, or give one line on stdin (an empty line, on a cluster whose key an empty passphrase made)";
 
 /// kithd, open: its socket, or a node over TLS.
 fn connect(kithd: &Kithd) -> Result<Wire, String> {
@@ -1564,6 +1565,10 @@ fn request<T: serde::de::DeserializeOwned>(kithd: &Kithd, method: &str, path: &s
 /// The passphrase typed for this run's signed writes: asked for once, when the first is signed.
 static PASSPHRASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Set by `kith admin key` when the key it replaces was made of an empty passphrase: that write is
+/// signed with the empty key even where signing is not required, so the cluster checks it.
+static SIGN_ANYWAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Set by a long-running verb (`docker serve`) once it serves: a request thread never prompts.
 static NO_PROMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1600,6 +1605,19 @@ fn stored_admin_key(kithd: &Kithd) -> Result<Option<String>, String> {
         .find_map(|one| one["spec"]["adminKey"].as_str().map(String::from)))
 }
 
+/// Says, on stderr, that the cluster's admin key was made of an empty passphrase: anyone can derive
+/// that key from the cluster id, so its owner should replace it (`kith admin key`). Shown wherever the
+/// cluster's status is, whether or not its writes are signed.
+fn warn_if_empty_admin_key(kithd: &Kithd, cluster: &str) {
+    let stored = stored_admin_key(kithd).ok().flatten();
+    if made_of_empty(stored.as_deref(), cluster) {
+        eprintln!(
+            "kith: this cluster's admin key was made from an empty passphrase: anyone can derive it from the \
+             cluster id. Its owner should set a real one (kith admin key)"
+        );
+    }
+}
+
 /// Whether `stored` is the admin key an empty passphrase makes for `cluster`: what `kith admin key`
 /// could set before it refused an empty passphrase.
 fn made_of_empty(stored: Option<&str>, cluster: &str) -> bool {
@@ -1620,7 +1638,7 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
         return Ok(None);
     }
     let status: serde_json::Value = request(kithd, "GET", "/v1/cluster", b"")?;
-    if status["signing"] != "required" {
+    if status["signing"] != "required" && !SIGN_ANYWAY.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
     }
     let Some(cluster) = status["clusterId"].as_str() else {
@@ -1641,6 +1659,12 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
                 // its writes until its owner sets a real key. `kith admin key` makes no new empty one.)
                 if typed.is_empty() && !made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster) {
                     return fail(NO_PASSPHRASE);
+                }
+                if typed.is_empty() {
+                    eprintln!(
+                        "kith: the admin's key of this cluster was made from an empty passphrase: its writes are signed \
+                         with that, until its owner sets a real key (kith admin key)"
+                    );
                 }
                 let _ = PASSPHRASE.set(typed);
             }
@@ -2010,7 +2034,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         .history(&key)?
                         .into_iter()
                         .find(|was| was.resource.metadata.revision == Some(to))
-                        .ok_or_else(|| format!("{key} has no revision {to}"))?;
+                        .ok_or_else(|| format!("error: {key} has no revision {to}"))?;
                     let mut resource = was.resource;
                     resource.metadata.revision = Some(base);
                     backend
@@ -2280,7 +2304,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         serde_json::from_slice(&done).or_else(|e| fail(format!("reading kithd's reply: {e}")))?;
                     for link in done["leftOut"].as_array().into_iter().flatten() {
                         let link = link.as_str().unwrap_or_default();
-                        eprintln!("left out, a link that points out of the volume: {link}");
+                        eprintln!("left out, a link that points out of the volume: {}", shown(link));
                     }
                     println!(
                         "{} files ({} bytes) are in volume {name} on node {}",
@@ -2656,13 +2680,28 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let Some(cluster_id) = status["clusterId"].as_str() else {
                 return fail("kithd gave no cluster id to derive the key with: update kithd");
             };
+            // (A key an empty passphrase made is replaced by a write signed with that empty key: the key
+            // there is the one that has to check its own replacement, signing required or not.)
+            let made_empty = made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster_id);
+            if made_empty {
+                eprintln!(
+                    "kith: this cluster's admin key is made of an empty passphrase: it is replaced now, and until then \
+                     its writes are signed with that empty key"
+                );
+            }
             let passphrase = admin_passphrase("A passphrase for the admin's key: ", true)?;
             if passphrase.is_empty() {
                 return fail(NO_PASSPHRASE);
             }
             let public = signing::public(&signing::key(&passphrase, cluster_id));
             // (The write below is signed with this same passphrase: the key it sets, if it is the one there.)
-            let _ = PASSPHRASE.set(passphrase);
+            let signer = if made_empty {
+                SIGN_ANYWAY.store(true, std::sync::atomic::Ordering::SeqCst);
+                String::new()
+            } else {
+                passphrase
+            };
+            let _ = PASSPHRASE.set(signer);
             let clusters = backend.list(Some("Cluster"))?;
             let [mut cluster] = <[Resource; 1]>::try_from(clusters)
                 .map_err(|all| format!("error: {} Clusters: exactly one is needed to set its key", all.len()))?;
@@ -2693,11 +2732,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 &format!("/v1/identities/{name}/certificate"),
                 body.as_bytes(),
             )?;
-            let key = made["key"].as_str().filter(|key| !key.is_empty()).unwrap_or(&private);
+            let key = cert_key(node_key, &made, &private)?;
+            if !node_key && made["key"].as_str().is_some_and(|key| !key.is_empty()) {
+                eprintln!("kith: kithd made this key itself (an older kithd): its private half was on the node");
+            }
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
             let files = [
-                (format!("{name}.key"), key),
+                (format!("{name}.key"), key.as_str()),
                 (format!("{name}.crt"), made["cert"].as_str().unwrap_or_default()),
                 ("ca.crt".to_string(), made["ca"].as_str().unwrap_or_default()),
             ];
@@ -2825,6 +2867,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return fail("only kithd knows: leave out --store");
             };
             let reply: serde_json::Value = request(&kithd, "GET", "/v1/cluster", b"")?;
+            if let Some(cluster) = reply["clusterId"].as_str() {
+                warn_if_empty_admin_key(&kithd, cluster);
+            }
             let names = |value: &serde_json::Value| {
                 let names = value.as_array().into_iter().flatten().filter_map(|name| name.as_str());
                 names.collect::<Vec<_>>().join(", ")
@@ -3226,7 +3271,10 @@ fn status_summary(resource: &Resource) -> String {
                     ""
                 };
                 let serves = serves_summary(status);
-                format!("{state} at {}{mesh}{serves}", clean(address))
+                let why = unschedulable_text(&resource.spec)
+                    .map(|why| format!("; {why}"))
+                    .unwrap_or_default();
+                format!("{state} at {}{mesh}{serves}{why}", clean(address))
             }
             (Some(state), _, Some(address)) => format!("{state} at {}", clean(address)),
             // An encrypted Volume that is not open says why (T-1030).
@@ -3239,7 +3287,69 @@ fn status_summary(resource: &Resource) -> String {
     }
 }
 
+/// Why a Node takes no workloads, from its taints: the update's cordon and the drain, each put on by
+/// an update plan (named), by an operator (`owner`), or with no stamp at all, which no plan's end
+/// lifts (an operator does that by hand). `None` when it takes them.
+fn unschedulable_text(spec: &serde_json::Value) -> Option<String> {
+    let said: Vec<String> = spec["taints"]
+        .as_array()?
+        .iter()
+        .filter_map(|taint| {
+            let what = match taint["key"].as_str()? {
+                "kith.dev/update" => "update cordon",
+                "kith.dev/drain" => "drain",
+                _ => return None,
+            };
+            let value = taint["value"].as_str().unwrap_or_default();
+            let owner = value == "owner" || value.starts_with("owner;");
+            let plan = value.strip_prefix("owner;").unwrap_or(value).strip_prefix("plan:");
+            Some(match (plan, owner) {
+                (Some(plan), _) => format!("{what} of update plan {plan}"),
+                (None, true) => format!("{what} by an operator"),
+                (None, false) => format!("{what}, unstamped: no plan's end lifts it"),
+            })
+        })
+        .collect();
+    (!said.is_empty()).then(|| format!("unschedulable: {}", said.join("; ")))
+}
+
+#[cfg(test)]
+mod unschedulable_tests {
+    use super::unschedulable_text;
+    use serde_json::json;
+
+    #[test]
+    fn get_node_says_why_a_node_is_unschedulable_by_plan_operator_or_unstamped() {
+        let by_plan = json!({ "taints": [{ "key": "kith.dev/update", "effect": "noSchedule", "value": "plan:web" }] });
+        assert_eq!(
+            unschedulable_text(&by_plan).as_deref(),
+            Some("unschedulable: update cordon of update plan web")
+        );
+        // An operator cordoned it first, then the update drained it: the drain is the plan's, the cordon the operator's.
+        let both = json!({ "taints": [
+            { "key": "kith.dev/update", "effect": "noSchedule", "value": "owner;plan:web" },
+            { "key": "kith.dev/drain", "effect": "noExecute", "value": "owner" },
+        ] });
+        assert_eq!(
+            unschedulable_text(&both).as_deref(),
+            Some("unschedulable: update cordon of update plan web; drain by an operator")
+        );
+        // The n21 case: an update cordon with no plan stamp, and a drain an operator put on.
+        let unstamped = json!({ "taints": [{ "key": "kith.dev/update", "effect": "noSchedule" }] });
+        assert_eq!(
+            unschedulable_text(&unstamped).as_deref(),
+            Some("unschedulable: update cordon, unstamped: no plan's end lifts it")
+        );
+        assert_eq!(unschedulable_text(&json!({ "taints": [] })), None);
+        assert_eq!(
+            unschedulable_text(&json!({ "taints": [{ "key": "example.com/other" }] })),
+            None
+        );
+    }
+}
+
 /// What a Node says it serves (`status.serves`), for its STATUS: `; serves dns 53, ingress`, or nothing.
+/// An ingress that has not got its ports says why: `ingress (not yet: port 443: Address already in use)`.
 fn serves_summary(status: &serde_json::Value) -> String {
     let serves = &status["serves"];
     let mut said = Vec::new();
@@ -3247,7 +3357,14 @@ fn serves_summary(status: &serde_json::Value) -> String {
         said.push(format!("dns {port}"));
     }
     if serves["ingress"] == true {
-        said.push("ingress".to_string());
+        said.push(match serves["waiting"].as_str() {
+            // (A node's own words: one line, and nothing a terminal acts on.)
+            Some(why) => {
+                let why = why.lines().next().unwrap_or_default();
+                format!("ingress (not yet: {})", why.replace(char::is_control, ""))
+            }
+            None => "ingress".to_string(),
+        });
     }
     if said.is_empty() {
         String::new()
@@ -3526,6 +3643,48 @@ fn encrypt_text(name: &str, cancel: bool, said: &serde_json::Value) -> Result<St
     ))
 }
 
+/// The private key `identity cert` writes, from kithd's reply to the request. With `--node-key` the node made
+/// the key, so its reply must carry it: without one, nothing is written (a reply without it would leave
+/// NAME.key empty and say success). Without the flag the key made here is written, unless the reply
+/// carries one (an older kithd makes its own; its reply's is then the one written, and said).
+fn cert_key(node_key: bool, made: &serde_json::Value, private: &str) -> Result<String, String> {
+    match made["key"].as_str().filter(|key| !key.is_empty()) {
+        Some(key) => Ok(key.to_string()),
+        None if node_key => Err(
+            "error: kithd's reply has no key, and --node-key asks for the node to make one: nothing was written".into(),
+        ),
+        None => Ok(private.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod cert_key_tests {
+    use super::cert_key;
+    use serde_json::json;
+
+    /// `--node-key` writes the node's key, and refuses a reply with none before any file is written.
+    #[test]
+    fn node_key_needs_a_key_in_the_reply() {
+        let made = json!({ "key": "NODE-KEY", "cert": "c" });
+        assert_eq!(cert_key(true, &made, "").unwrap(), "NODE-KEY");
+        let empty = json!({ "key": "", "cert": "c" });
+        let refused = cert_key(true, &empty, "").unwrap_err();
+        assert!(refused.contains("nothing was written"), "{refused}");
+        assert!(cert_key(true, &json!({ "cert": "c" }), "").is_err());
+    }
+
+    /// Without the flag the key made here is written, unless an older kithd's reply carries its own.
+    #[test]
+    fn the_key_made_here_is_written_unless_the_reply_has_one() {
+        assert_eq!(cert_key(false, &json!({ "cert": "c" }), "LOCAL").unwrap(), "LOCAL");
+        assert_eq!(
+            cert_key(false, &json!({ "key": "", "cert": "c" }), "LOCAL").unwrap(),
+            "LOCAL"
+        );
+        assert_eq!(cert_key(false, &json!({ "key": "OLD" }), "LOCAL").unwrap(), "OLD");
+    }
+}
+
 #[cfg(test)]
 mod node_encrypt_tests {
     use super::{Cli, Command, NodeCommand, encrypt_text};
@@ -3774,6 +3933,16 @@ mod drain_tests {
         );
         assert_eq!(lan.lan_address().map(|ip| ip.to_string()).as_deref(), Some("192.0.2.7"));
         assert_eq!(table_row(&lan)[4], "ready at 192.0.2.7:7443; serves dns 53, ingress");
+        // An ingress that has not got its ports says why.
+        let waits = json!({ "ingress": true, "waiting": "port 443: Address already in use" });
+        let waits = node(
+            json!({}),
+            json!({ "address": "192.0.2.7:7443", "state": "ready", "serves": waits }),
+        );
+        assert_eq!(
+            table_row(&waits)[4],
+            "ready at 192.0.2.7:7443; serves ingress (not yet: port 443: Address already in use)"
+        );
         // Moved onto the mesh by the leader: its LAN address is the one it was moved from.
         let moved = node(
             json!({}),
@@ -4043,5 +4212,19 @@ mod set_value_tests {
         }
         assert_eq!(set_value("key=").unwrap(), json!({ "key": "" }));
         assert_eq!(set_value("a.key=null").unwrap(), json!({ "a": { "key": null } }));
+    }
+}
+
+#[cfg(test)]
+mod admin_key_tests {
+    use super::{made_of_empty, signing};
+
+    #[test]
+    fn an_admin_key_made_of_an_empty_passphrase_is_recognised_for_its_cluster_only() {
+        let empty = signing::public(&signing::key("", "c1"));
+        assert!(made_of_empty(Some(&empty), "c1"));
+        assert!(!made_of_empty(Some(&empty), "c2"), "the key is the cluster's own");
+        assert!(!made_of_empty(Some(&signing::public(&signing::key("x", "c1"))), "c1"));
+        assert!(!made_of_empty(None, "c1"));
     }
 }

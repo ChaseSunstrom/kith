@@ -835,45 +835,7 @@ pub async fn run(shared: Arc<Shared>, poll: Duration, mut stopping: watch::Recei
     loop {
         let metrics = shared.raft.metrics().borrow().clone();
         if metrics.current_leader == Some(metrics.id) {
-            let wanted = {
-                let state = shared.store.lock().expect("nothing panics holding the store");
-                wanted(&state.store)
-            };
-            asked.retain(|was, at| wanted.contains(was) && at.elapsed() < poll);
-            let mut said: BTreeMap<String, (&str, Option<String>)> = BTreeMap::new();
-            for wanted in wanted {
-                if asked.contains_key(&wanted) {
-                    continue;
-                }
-                let (state, message) = match fetch(&shared, &wanted).await {
-                    Err(e) => ("error", Some(e)),
-                    Ok((package, passed)) => {
-                        let stored = match package {
-                            None => Ok(()),
-                            Some(package) => {
-                                let at = kith_api::store::now();
-                                let resources = vec![package];
-                                let stored = shared.submit_node(Command::Apply { resources, at }).await;
-                                stored.map(|_| ()).map_err(|e| e.to_string())
-                            }
-                        };
-                        match (stored, passed.is_empty()) {
-                            (Err(e), _) => ("error", Some(e)),
-                            (Ok(()), true) => ("ok", None),
-                            (Ok(()), false) => ("ok", Some(format!("passed over: {}", passed.join("; ")))),
-                        }
-                    }
-                };
-                // (The first thing wrong with a repository is what its status says.)
-                let now = said
-                    .entry(format!("Repository/{}", wanted.repository))
-                    .or_insert(("ok", None));
-                if now.1.is_none() {
-                    *now = (state, message);
-                }
-                asked.insert(wanted, tokio::time::Instant::now());
-            }
-            report(&shared, said).await;
+            round(&shared, &mut asked, poll).await;
         }
         tokio::select! {
             _ = generation.changed() => {}
@@ -881,6 +843,66 @@ pub async fn run(shared: Arc<Shared>, poll: Duration, mut stopping: watch::Recei
             _ = stopping.changed() => break,
         }
     }
+}
+
+/// One round, while this node leads: what each Repository's wants were not asked within `poll` is asked,
+/// and what came back is said in the Repositories' status. A lost lead ends this round, never the task: a
+/// want that was not finished is not marked as asked, so the next round that leads asks it again.
+async fn round(shared: &Shared, asked: &mut BTreeMap<Wanted, tokio::time::Instant>, poll: Duration) {
+    let wanted = {
+        let state = shared.store.lock().expect("nothing panics holding the store");
+        wanted(&state.store)
+    };
+    asked.retain(|was, at| wanted.contains(was) && at.elapsed() < poll);
+    let mut said: BTreeMap<String, (&str, Option<String>)> = BTreeMap::new();
+    // (The wants this round has asked, as far as it went.)
+    let mut answered: Vec<Wanted> = Vec::new();
+    for wanted in wanted {
+        if asked.contains_key(&wanted) {
+            continue;
+        }
+        let (state, message) = match fetch(shared, &wanted).await {
+            Err(e) => ("error", Some(e)),
+            Ok((package, passed)) => {
+                let stored = match package {
+                    None => Ok(()),
+                    Some(package) => {
+                        let at = kith_api::store::now();
+                        let resources = vec![package];
+                        // (Planned from this node's view as the leader: left here, and the round ends, once
+                        // this node leads no more.)
+                        match shared.submit_node_here(Command::Apply { resources, at }).await {
+                            Ok(true) => Ok(()),
+                            Ok(false) => {
+                                // (The statuses this round did not say are not said: the wants it asked are asked
+                                // again by the next round that leads, not left as asked.)
+                                for was in &answered {
+                                    asked.remove(was);
+                                }
+                                return;
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                };
+                match (stored, passed.is_empty()) {
+                    (Err(e), _) => ("error", Some(e)),
+                    (Ok(()), true) => ("ok", None),
+                    (Ok(()), false) => ("ok", Some(format!("passed over: {}", passed.join("; ")))),
+                }
+            }
+        };
+        // (The first thing wrong with a repository is what its status says.)
+        let now = said
+            .entry(format!("Repository/{}", wanted.repository))
+            .or_insert(("ok", None));
+        if now.1.is_none() {
+            *now = (state, message);
+        }
+        answered.push(wanted.clone());
+        asked.insert(wanted, tokio::time::Instant::now());
+    }
+    report(shared, said).await;
 }
 
 /// Say in each Repository's status how asking it went, if that is news.
@@ -898,10 +920,13 @@ async fn report(shared: &Shared, said: BTreeMap<String, (&str, Option<String>)>)
             }
         }
     }
-    if !statuses.is_empty()
-        && let Err(e) = shared.submit(Command::Patch { statuses }).await
-    {
-        eprintln!("kithd: repositories: {e}");
+    if !statuses.is_empty() {
+        match shared.write_here(Command::Patch { statuses }).await {
+            Ok(true) => {}
+            // (This node leads no more: the next leader says the statuses.)
+            Ok(false) => {}
+            Err(e) => eprintln!("kithd: repositories: {e}"),
+        }
     }
 }
 
@@ -1453,6 +1478,109 @@ mod tests {
         assert_eq!(blob.as_slice(), BLOB);
         let reached = reached.lock().unwrap().clone();
         assert!(reached.is_empty(), "the login was sent to another realm: {reached:?}");
+    }
+
+    /// A package's blob as a registry holds it: its files as JSON, `package.yaml` says what it is.
+    fn package_blob() -> Vec<u8> {
+        serde_json::to_vec(&json!({ "package.yaml": "name: maps\nversion: 1.0.0\n" })).unwrap()
+    }
+
+    /// A registry that holds `blob` as its one version of `maps`, and says so in its tags.
+    fn registry_of(blob: Vec<u8>) -> impl Fn(u16, &str, bool) -> Reply + Send + Sync + 'static {
+        let manifest = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": { "mediaType": CONFIG, "digest": digest(b"{}"), "size": 2 },
+            "layers": [{ "mediaType": LAYER, "digest": digest(&blob), "size": blob.len() }],
+            "annotations": { SIGNATURE: "sig" },
+        })
+        .to_string()
+        .into_bytes();
+        let tags = br#"{"name":"kith/maps","tags":["1.0.0"]}"#.to_vec();
+        move |port, path, authed| match path {
+            _ if path.starts_with("/token") => (200, vec![], br#"{"token":"tok"}"#.to_vec()),
+            _ if !authed => {
+                let challenge =
+                    format!("www-authenticate: Bearer realm=\"http://127.0.0.1:{port}/token\",service=\"fake\"");
+                (401, vec![challenge], vec![])
+            }
+            _ if path.contains("/manifests/") => (200, vec![], manifest.clone()),
+            _ if path.contains("/blobs/") => (200, vec![], blob.clone()),
+            _ if path.contains("/tags/list") => (200, vec![], tags.clone()),
+            _ => (404, vec![], vec![]),
+        }
+    }
+
+    /// A round that finds its node leads no more ends there, and does not mark the want as asked: the
+    /// task goes on, and once the node leads again the next round asks and the Package is stored.
+    #[tokio::test]
+    async fn a_round_that_loses_the_lead_leaves_its_want_to_be_asked_once_the_node_leads() {
+        let (port, _) = fake(registry_of(package_blob())).await;
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared =
+            crate::cluster::pinned_peer::shared_with("registry-lead", crate::cluster::pinned_peer::node(&ca, "a"), &[])
+                .await;
+        let source = format!(
+            "apiVersion: kith.dev/v1\nkind: Repository\nmetadata: {{ name: ours }}\nspec: {{ url: '{}' }}\n---\n\
+             apiVersion: kith.dev/v1\nkind: Release\n\
+             metadata: {{ name: mine, annotations: {{ 'kith.dev/written-by': 'local socket' }} }}\n\
+             spec: {{ package: {{ name: maps, repo: ours, version: '^1' }} }}\n",
+            url(port)
+        );
+        {
+            let mut state = shared.store.lock().expect("nothing panics holding the store");
+            for resource in Resource::from_source(&source).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        // Not the leader: the round ends at the write, and the want is not marked as asked.
+        let mut asked = BTreeMap::new();
+        round(&shared, &mut asked, Duration::from_secs(300)).await;
+        assert!(
+            asked.is_empty(),
+            "{} wants were marked asked while the node led no more",
+            asked.len()
+        );
+        assert!(
+            !holds(&shared, "Package/maps-1.0.0"),
+            "a Package was stored while the node led no more"
+        );
+        // It leads again.
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .initialize(BTreeMap::from([(id, kith_store::openraft::BasicNode::new(""))]))
+            .await
+            .unwrap();
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        round(&shared, &mut asked, Duration::from_secs(300)).await;
+        let status = shared
+            .store
+            .lock()
+            .expect("nothing panics holding the store")
+            .store
+            .get("Repository/ours")
+            .and_then(|repository| repository.status.clone());
+        assert!(
+            holds(&shared, "Package/maps-1.0.0"),
+            "the Package did not arrive once the node led again: {status:?} {asked:?}"
+        );
+        assert_eq!(asked.len(), 1, "{asked:?}");
+    }
+
+    fn holds(shared: &Shared, key: &str) -> bool {
+        shared
+            .store
+            .lock()
+            .expect("nothing panics holding the store")
+            .store
+            .get(key)
+            .is_some()
     }
 
     /// The Secret behind a Repository is read as the Repository's writer may read it.

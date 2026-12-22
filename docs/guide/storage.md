@@ -33,6 +33,13 @@ spec:
   delete the claim and apply it again.
 - `provision: true` on a claim with no Volume makes one of its name and size on the ready node
   with the fewest Volumes. Whoever applies such a claim must be allowed to apply a Volume.
+- Once every node runs store format 6, `kith delete Volume/NS/NAME` (and `docker volume rm`) is refused with 409 while
+  a Workload, Job, CronJob or NodeWorkload in that namespace uses the Volume: by its name, by a per-replica mount's
+  `NAME-0`, `NAME-1`... (only a mount marked `perReplica`), through a claim bound to it (or not yet bound, which counts
+  as in use), or as a VM disk. A Job that is over holds nothing and does not count. The refusal names the user and the
+  claim it goes through, and is decided in the log, so a mount made at the same time cannot be left without its Volume. A deletion kithd
+  makes itself (a prune, a claim that is gone) is not refused: it is as before, and it does not wait for the mount to
+  go. Below format 6 the delete is as before.
 - Deleting a claim that provisioned its Volume deletes the Volume and its data on its node
   (only the directory kithd made for it; a link inside that points elsewhere is removed, not
   followed), as Kubernetes does by default. To keep the data, put the annotation
@@ -199,6 +206,10 @@ spec:
   primary and workloads that mount the volume are placed there. A node that comes back is not
   given the volume back automatically. Its old directory is kept beside the replica under the
   hidden name `.PATH.was-TIME`. This may be the only copy of writes made after the last sync.
+- A replica that the cluster takes off `status.replicas` while its node is away loses its sync
+  record then, so when the node comes back and syncs again its copy is saved as `.PATH.was-TIME`
+  once more: each such outage leaves one more saved copy. Check them as above, or remove them with
+  `spec.keepPrevious`.
 - To move the volume back, check `status.replicas` with `kith get volume data -o json`.
   Stop writes first. As an administrator on a control node, run
   `kith volume move data --to alpha` if `alpha` holds a replica. The cluster checks that the
@@ -273,9 +284,10 @@ spec:
   They erase their copies after the owner reports the file gone for a day. A full day
   without contact with the owner can also expire a copy while the Volume is absent.
   This includes a node that is powered off or isolated from the cluster.
-- The timer survives restarts. A node without a known leader defers deletion. Keep the
-  system clock accurate across restarts because elapsed downtime counts toward the day.
-  Reapplying a Volume cancels deletion once the node sees it.
+- The timer survives restarts. A node without a known leader defers deletion, and so does one
+  whose cluster does not confirm within 5 seconds that the node is up to date (its log says so
+  once). Keep the system clock accurate across restarts because elapsed downtime counts toward
+  the day. Reapplying a Volume cancels deletion once the node sees it.
 - A Backup or an Image of the volume is unencrypted. An encrypted volume has a fixed size.
   It cannot be `shared`, have `replicas`, or be in `kith-system`.
 - kith OS provides a seed file system. Without the seed, kithd looks for `mkfs.ext4` in

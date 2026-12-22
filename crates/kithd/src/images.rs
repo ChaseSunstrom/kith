@@ -110,7 +110,7 @@ fn failure(job: &Job, why: &str, now: u64) -> Value {
     failed_fields(why, job.failures.saturating_add(1), now)
 }
 
-/// The status fields of an Image whose make failed `failures` times in a row (red stub: as before).
+/// The status fields of an Image whose make failed `failures` times in a row.
 pub(crate) fn failed_fields(why: &str, failures: u32, now: u64) -> Value {
     let wait = crate::replicas::retry_after(failures).as_secs();
     json!({"message": format!("{why} (retry in {wait} seconds)"), "tried": now, "failures": failures})
@@ -325,14 +325,18 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                     waiting(&state.store),
                 )
             };
-            if !statuses.is_empty()
-                && let Err(e) = shared.submit(Command::Patch { statuses }).await
-            {
-                eprintln!("kithd: waiting images: {e}");
+            // (Planned from this node's view as the leader: put here, or left to the leader that is.)
+            if !statuses.is_empty() {
+                match shared.write_here(Command::Patch { statuses }).await {
+                    Ok(_) => {}
+                    Err(e) => eprintln!("kithd: waiting images: {e}"),
+                }
             }
             for key in gone {
-                match shared.submit_node(Command::Delete { key: key.clone() }).await {
-                    Ok(_) | Err(kith_api::store::Error::NotFound(_)) => {}
+                match shared.submit_node_here(Command::Delete { key: key.clone() }).await {
+                    Ok(true) | Err(kith_api::store::Error::NotFound(_)) => {}
+                    // (This node leads no more: the next leader releases the rest.)
+                    Ok(false) => break,
                     Err(e) => eprintln!("kithd: {key} of a deleted image was not removed: {e}"),
                 }
             }
@@ -1077,8 +1081,7 @@ mod tests {
     /// certificate gets nothing.
     #[tokio::test]
     async fn the_registry_serves_kithds_own_pull_and_no_other() {
-        let root = std::env::temp_dir().join(format!("kith-registry-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-registry");
         let (dir, blobs) = (root.join("volume"), root.join("blobs"));
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("bin/hello"), "#!/bin/sh\necho hello\n").unwrap();
@@ -1140,7 +1143,6 @@ mod tests {
             let pulled = stranger.pull(&format!("localhost:{port}/team/hello:1"), always).await;
             assert!(pulled.is_err(), "a pull with {name} of the door's was served");
         }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The note of what a reference resolved to (the image index under `refs/`) carries its
@@ -1148,9 +1150,8 @@ mod tests {
     /// its own, and one with no number is format 1 (T-0219).
     #[tokio::test]
     async fn state_file_format_image_index_newer_is_refused() {
-        let root = std::env::temp_dir().join(format!("kith-index-format-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let store = kith_runtime::ImageStore::new(root.clone()).unwrap();
+        let root = crate::scratch::Scratch::new("kith-index-format");
+        let store = kith_runtime::ImageStore::new(root.to_path_buf()).unwrap();
         let reference = "localhost:1/team/hello:1";
         let note = root.join("refs").join("localhost:1%2fteam%2fhello:1");
         std::fs::create_dir_all(note.parent().unwrap()).unwrap();
@@ -1167,7 +1168,6 @@ mod tests {
             why.contains(&format!("format {newer}")) && why.contains(&format!("up to format {index}")),
             "{why}"
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Where something else has the registry's port, a start from an own Image says so: the
@@ -1178,8 +1178,8 @@ mod tests {
         let port = other.local_addr().unwrap().port();
         let door = Door::new(port).unwrap();
         let bind = door.bind().unwrap_err().to_string();
-        let root = std::env::temp_dir().join(format!("kith-port-taken-{}", std::process::id()));
-        let mut store = kith_runtime::ImageStore::new(root.clone()).unwrap();
+        let root = crate::scratch::Scratch::new("kith-port-taken");
+        let mut store = kith_runtime::ImageStore::new(root.to_path_buf()).unwrap();
         store.local = Some(door.local.clone());
         let own = format!("localhost:{port}/team/hello:1");
         let pull = store.pull(&own, kith_runtime::PullPolicy::Always);
@@ -1197,7 +1197,6 @@ mod tests {
             door.tls.get().is_none(),
             "a key was made for a registry that is not served"
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The node's own registry is asked for an Image on every pull, as kithd's own store
@@ -1205,8 +1204,7 @@ mod tests {
     /// and the pull says which Image it was. (The ask of an unchanged one is timed.)
     #[tokio::test]
     async fn cached_image_is_asked_for_again_after_it_is_deleted() {
-        let root = std::env::temp_dir().join(format!("kith-cached-image-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-cached-image");
         let (dir, blobs) = (root.join("volume"), root.join("blobs"));
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("bin/hello"), "#!/bin/sh\necho hello\n").unwrap();
@@ -1287,7 +1285,6 @@ mod tests {
                 "{policy:?}: the registry was not asked: {reason}"
             );
         }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Two connections that shake hands and say nothing hold the registry's bound; a third
@@ -1669,8 +1666,7 @@ mod tests {
 
     #[test]
     fn an_image_packed_from_a_directory_is_a_whole_oci_image() {
-        let root = std::env::temp_dir().join(format!("kith-image-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-image");
         let (dir, blobs) = (root.join("volume"), root.join("blobs"));
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("bin/hello"), "#!/bin/sh\necho hello\n").unwrap();
@@ -1717,7 +1713,6 @@ mod tests {
             entries.contains(&("bin/hello".into(), false)) && entries.contains(&("link".into(), true)),
             "{entries:?}"
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn cluster(image_status: Value, job_state: &str) -> Store {

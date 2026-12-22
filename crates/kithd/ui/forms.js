@@ -163,14 +163,25 @@ export function merged(resources, delta) {
 }
 
 /** The list with an apply's answer (`resource`) in place of its key's. Not when the list holds a
- *  revision at least as new, nor when the watch reported the key gone after the request was sent
- *  (`sent`, the generation then, null in poll mode; `gone`: key → the generation it was reported at). */
-export function absorbed(resources, resource, { sent, gone }) {
+ *  revision at least as new, nor when the watch reported the key after the request was sent (`sent`,
+ *  the generation then, null in poll mode): as gone (`gone`: key → the generation it was reported at), or
+ *  as there (`seen`: the list's own copy → the same). A key deleted and made again starts at revision 1, so
+ *  the revisions alone cannot say which of the two is the later one; the watch settles it. */
+export function absorbed(resources, resource, { sent, gone, seen }) {
   const key = keyOf(resource);
   if ((gone.get(key) ?? -1) > (sent ?? -1)) return resources;
   const held = resources.find((other) => keyOf(other) === key);
+  if (held && (seen?.get(held) ?? -1) > (sent ?? -1)) return resources;
   if (held && held.metadata.revision >= resource.metadata.revision) return resources;
   return inKeyOrder([...resources.filter((other) => keyOf(other) !== key), resource]);
+}
+
+/** The list without `key`, which a delete sent at generation `sent` took away: as it is when the watch
+ *  has reported the key there since (`seen`, see [`absorbed`]), for it may have been made again. */
+export function removed(resources, key, { sent, seen }) {
+  const held = resources.find((resource) => keyOf(resource) === key);
+  if (!held || (seen.get(held) ?? -1) > (sent ?? -1)) return resources;
+  return resources.filter((resource) => resource !== held);
 }
 
 /** The keys of `before` that `after` lacks: what a whole list took away. */
@@ -180,11 +191,12 @@ export function vanished(before, after) {
 }
 
 /** The watch's question for changes since generation `after`: with the instance kithd gave (so a
- *  restarted kithd answers whole), and `delta=1` unless the answer must be whole. */
+ *  restarted kithd answers whole), and `delta=1` unless the answer must be whole: that one is
+ *  answered at once (`wait=0`), for it is asked to settle what this page holds, not to learn of a change. */
 export function question(after, instance, whole) {
   const parts = [`after=${after}`];
   if (instance != null) parts.push(`instance=${instance}`);
-  if (!whole) parts.push('delta=1');
+  parts.push(whole ? 'wait=0' : 'delta=1');
   return `?${parts.join('&')}`;
 }
 

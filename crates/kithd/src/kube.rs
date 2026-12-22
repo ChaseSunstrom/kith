@@ -929,10 +929,15 @@ fn taken(store: &Store, namespace: Option<&str>, name: &str) -> bool {
     held("Job", name) || held("Workload", name) || pod_owner(name).is_some_and(|(holder, owner, _)| held(holder, owner))
 }
 
-/// Whether a bare Pod of `namespace` has the name of a pod that `holder`'s resource `name` would run
+/// Whether a bare Pod of `namespace` has the name of a Job, Workload or one of the pods it would run
 /// (any replica: `taken`'s own reading, the other way). Two pods of one name are one to every verb.
 fn shadowed(store: &Store, namespace: Option<&str>, runs: &str, name: &str) -> bool {
     let namespace = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
+    // A Pod held as a Job also reserves its exact name against a Workload,
+    // and vice versa. NodeWorkloads share only the replica names.
+    if matches!(runs, "Job" | "Workload") && held_bare(store, Some(namespace), name).is_some() {
+        return true;
+    }
     ["Job", "Workload"].into_iter().any(|kind| {
         store.list(Some(kind)).any(|held| {
             let here = held
@@ -1564,6 +1569,73 @@ fn table(kind: &Kind, objects: &[Value], at: u64) -> Value {
     })
 }
 
+/// Whether the list `list` in a `kind` is one that [`MERGED`] means, whose items need their key. The table has
+/// the names alone, and the same name in another kind is another list: the `ports` of a NetworkPolicy
+/// need no port, and of a custom resource's `env` nothing is known.
+fn merges(kind: &str, list: &str) -> bool {
+    match kind {
+        "Pod" | "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "CronJob" => true,
+        "Service" => matches!(list, "ports" | "conditions" | "ownerReferences"),
+        "ServiceAccount" => matches!(list, "secrets" | "imagePullSecrets" | "ownerReferences"),
+        _ => list == "ownerReferences",
+    }
+}
+
+/// Why the lists of a `kind` that a merge key names ([`merges`]) are refused, wherever in `value` they are (`list`
+/// is the field it is in), as the API server refuses them with a 422. An item with none of its list's keys
+/// cannot be found again by the next apply, and would be added again each time. A strategic patch
+/// (`apply` is false) is asked that alone, and not of a list-level `replace`, which names no item. A
+/// server-side apply says the whole of its items: they have one key among them, no two the same (a
+/// port's is its number and protocol), and no directive of a strategic patch, which would take
+/// another manager's fields away with no conflict.
+fn refused_lists(kind: &str, list: &str, value: &Value, apply: bool) -> Option<String> {
+    match value {
+        Value::Array(items) => {
+            let keys = MERGED.iter().filter(|(of, _)| *of == list && merges(kind, list));
+            let keys: Vec<&str> = keys.map(|(_, by)| *by).collect();
+            let named = |item: &Value| keys.iter().any(|by| !item[*by].is_null());
+            let whole = |item: &Value| !apply && item["$patch"] == "replace";
+            if !keys.is_empty() && !items.iter().all(|item| named(item) || whole(item)) {
+                return Some(format!(
+                    "{list}: an item has none of its keys ({}): a merge-keyed list needs each item named",
+                    keys.join(", ")
+                ));
+            }
+            if apply
+                && !keys.is_empty()
+                && let Some(by) = items.first().and_then(|first| merge_key(list, first))
+            {
+                let mut seen = BTreeSet::new();
+                for item in items {
+                    if item[by].is_null() {
+                        return Some(format!("{list}: an item has no {by}, which names it"));
+                    }
+                    let key = item_key(by, item);
+                    if !seen.insert(key.clone()) {
+                        return Some(format!("{list}: two items have the key {key}"));
+                    }
+                }
+            }
+            // (Only an item that is merged has lists that are: any other list is written whole, whatever is in it.)
+            let kind = if keys.is_empty() { "" } else { kind };
+            items.iter().find_map(|item| refused_lists(kind, "", item, apply))
+        }
+        Value::Object(map) => map.iter().find_map(|(field, child)| {
+            let directive = field == "$patch"
+                || field == "$retainKeys"
+                || field.starts_with("$setElementOrder/")
+                || field.starts_with("$deleteFromPrimitiveList/");
+            match apply && directive {
+                true => Some(format!(
+                    "{field}: a directive of a strategic merge patch: a server-side apply takes none"
+                )),
+                false => refused_lists(kind, field, child, apply),
+            }
+        }),
+        _ => None,
+    }
+}
+
 /// The field that names an item of the list `list`, where a strategic patch merges it.
 fn merge_key(list: &str, item: &Value) -> Option<&'static str> {
     // (Of a list that two keys name, the item's own; an item with neither is by the last.)
@@ -1599,7 +1671,29 @@ fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
             }
             continue;
         }
-        let by = value.as_array().and_then(|items| merge_key(&field, items.first()?));
+        // (A list whose items do not all carry its key is not merged item by item: each item is
+        // one the next apply could not find again, so the list is replaced, as with no key.)
+        // The key is the first item's that is not a directive (a directive names no item), and only a list whose
+        // items each carry it is merged: a list-level `replace` is no item, and a `delete` needs its key.
+        // (An apply has no directives, and merges what `walk` finds the items of: a list with two items of one key is
+        // one field there, and is replaced here.)
+        let by = value.as_array().and_then(|items| {
+            if ssa {
+                return keyed(&field, items);
+            }
+            let first = items
+                .iter()
+                .find(|item| item.get("$patch").is_none())
+                .or(items.first())?;
+            let by = merge_key(&field, first)?;
+            items
+                .iter()
+                .all(|item| match item.get("$patch").and_then(Value::as_str) {
+                    Some("replace") => true,
+                    _ => !item[by].is_null(),
+                })
+                .then_some(by)
+        });
         match (value, by.filter(|_| strategic)) {
             (Value::Null, _) => drop(into.remove(&field)),
             (Value::Array(items), Some(by)) => merged(into.entry(field).or_insert(Value::Null), items, by, ssa),
@@ -1623,10 +1717,10 @@ fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
     }
 }
 
-/// Whether two items of a list have one key: their `by`, and for a port under server-side
-/// apply (`ssa`) their protocol too, so 53/UDP and 53/TCP are two ports.
+/// Whether two items of a list have one key: their `by`, and under server-side apply (`ssa`) the
+/// rest of their key too (a port's protocol, a constraint's `whenUnsatisfiable`).
 fn same_key(a: &Value, b: &Value, by: &str, ssa: bool) -> bool {
-    a[by] == b[by] && (!ssa || !is_port(by) || protocol(a) == protocol(b))
+    a[by] == b[by] && (!ssa || item_key(by, a) == item_key(by, b))
 }
 
 /// The list of a strategic patch merged into the list that is there: each item into the
@@ -1659,6 +1753,7 @@ fn merged(have: &mut Value, items: Vec<Value>, by: &str, ssa: bool) {
 // ponytail: one budget for the whole patch; per-copy limits if a real patch ever meets these.
 const PATCH_OPS: usize = 256;
 const PATCH_COPY_BYTES: usize = 16 << 20;
+
 /// Refuses `value` put at `pointer` if it would nest past [`MAX_DEPTH`] levels from the root,
 /// before it is built, copied or dropped (each of which recurses). The limit is the one a
 /// submitted resource has, so a document a patch builds is one that can be submitted.
@@ -1878,6 +1973,16 @@ fn is_port(by: &str) -> bool {
     matches!(by, "port" | "containerPort")
 }
 
+/// Whether a list's items are keyed by `by` and one more field as well, under server-side apply:
+/// a topology spread constraint is by its topology key and its `whenUnsatisfiable`, so two may
+/// share the key (the strategic merge patch of Kubernetes still names them by the key alone).
+fn second_key(by: &str) -> Option<&'static str> {
+    match by {
+        "topologyKey" => Some("whenUnsatisfiable"),
+        _ => None,
+    }
+}
+
 /// A port's protocol, TCP when it says none.
 fn protocol(item: &Value) -> &str {
     item["protocol"].as_str().unwrap_or("TCP")
@@ -1889,12 +1994,17 @@ fn item_key(by: &str, item: &Value) -> String {
     if is_port(by) {
         key.insert("protocol".into(), protocol(item).into());
     }
+    if let Some(field) = second_key(by).filter(|field| !item[*field].is_null()) {
+        key.insert(field.into(), item[field].clone());
+    }
     Value::Object(key).to_string()
 }
 
 /// A field path as this build writes it. A port's key from before ports had protocols names it by
 /// its number alone (`k:{"port":53}`): it is given the protocol of the live port with that number
-/// (TCP when it has none), so an owner's paths and the paths a config sets compare exactly.
+/// (TCP when it has none), so an owner's paths and the paths a config sets compare exactly. A
+/// topology constraint's key from before `whenUnsatisfiable` was in it is given the live
+/// constraint's, for the same reason: one key was all a topology key could have then.
 fn renamed(object: &Value, at: &Path) -> Path {
     let mut here = object;
     let mut out = Path::with_capacity(at.len());
@@ -1919,6 +2029,13 @@ fn renamed(object: &Value, at: &Path) -> Path {
             let protocol = items.iter().find(|item| item[by] == key[by]).map_or("TCP", protocol);
             key.insert("protocol".into(), protocol.into());
         }
+        if let Some(field) = second_key("topologyKey").filter(|field| !key.contains_key(*field))
+            && let Some(by) = key.get("topologyKey")
+            && let Some(live) = items.iter().find(|item| item["topologyKey"] == *by)
+            && !live[field].is_null()
+        {
+            key.insert(field.into(), live[field].clone());
+        }
         let key = Value::Object(key);
         here = items
             .iter()
@@ -1939,25 +2056,34 @@ fn matches_key(item: &Value, key: &Value) -> bool {
     })
 }
 
-/// The fields `value` sets, each by its path: a field with a value of its own (a scalar, an
-/// empty mapping, a list no key names) is one, and a mapping or a keyed list is its parts.
-fn leaves(at: &mut Path, list: &str, value: &Value, out: &mut BTreeMap<Path, Value>) {
+/// Each field of `value` that has no fields of its own, by its path: a scalar, an empty mapping, a list
+/// no key names, or a null. A mapping is its fields, and a keyed list its items' (`k:`).
+fn walk(at: &mut Path, list: &str, value: &Value, each: &mut dyn FnMut(&Path, &Value)) {
     let items = value.as_array().and_then(|items| Some((items, keyed(list, items)?)));
     if let Some((items, by)) = items {
         for item in items {
             at.push(format!("k:{}", item_key(by, item)));
-            leaves(at, "", item, out);
+            walk(at, "", item, each);
             at.pop();
         }
     } else if let Some(map) = value.as_object().filter(|map| !map.is_empty()) {
         for (field, value) in map {
             at.push(format!("f:{field}"));
-            leaves(at, field, value, out);
+            walk(at, field, value, each);
             at.pop();
         }
-    } else if !value.is_null() {
-        out.insert(at.clone(), value.clone());
+    } else {
+        each(at, value);
     }
+}
+
+/// The fields `value` sets, each by its path ([`walk`]): a null sets none.
+fn leaves(at: &mut Path, list: &str, value: &Value, out: &mut BTreeMap<Path, Value>) {
+    walk(at, list, value, &mut |at, value| {
+        if !value.is_null() {
+            out.insert(at.clone(), value.clone());
+        }
+    });
 }
 
 /// What nobody manages: who the object is, what it is, and what kithd says of it.
@@ -1970,13 +2096,30 @@ const UNMANAGED: [&[&str]; 6] = [
     &["f:metadata", "f:managedFields"],
 ];
 
+/// Whether nobody manages the field at `at` ([`UNMANAGED`]).
+fn unmanaged(at: &Path) -> bool {
+    let under = |skip: &&[&str]| at.len() >= skip.len() && at.iter().zip(skip.iter().copied()).all(|(a, b)| a == b);
+    UNMANAGED.iter().any(under)
+}
+
+/// The paths of the nulls in an object that a manager sets: a null is the wish to remove that field, so over a
+/// field another manager owns it is a change, as a set is. In an item of a keyed list too: the item is
+/// merged, and its null removes the field there.
+fn nulls_of(object: &Value) -> Vec<Path> {
+    let mut out = Vec::new();
+    walk(&mut Vec::new(), "", object, &mut |at, value| {
+        if value.is_null() && !unmanaged(at) {
+            out.push(at.clone());
+        }
+    });
+    out
+}
+
 /// Every field of `object` that can be managed, by its path, with its value.
 fn fields_of(object: &Value) -> BTreeMap<Path, Value> {
     let mut out = BTreeMap::new();
     leaves(&mut Vec::new(), "", object, &mut out);
-    let under =
-        |at: &Path, skip: &[&str]| at.len() >= skip.len() && at.iter().zip(skip.iter().copied()).all(|(a, b)| a == b);
-    out.retain(|at, _| !UNMANAGED.iter().any(|skip| under(at, skip)));
+    out.retain(|at, _| !unmanaged(at));
     out
 }
 
@@ -2069,8 +2212,8 @@ fn shown(path: &Path) -> String {
     path.iter().map(step).collect()
 }
 
-/// Kubernetes's words for fields another manager has and the apply would change.
-/// The paths of `fields` that overlap `at`: one above it (a prefix of it), or one under it.
+/// The paths of `fields` that overlap `at`: one above it (a prefix of it), one under it, or one that has
+/// a list's items where `at` has a mapping's fields (or the other way): only one of the two can be there.
 fn overlapping(fields: &BTreeSet<Path>, at: &Path) -> Vec<Path> {
     let above = (1..at.len())
         .map(|end| at[..end].to_vec())
@@ -2080,7 +2223,13 @@ fn overlapping(fields: &BTreeSet<Path>, at: &Path) -> Vec<Path> {
         .take_while(|path| path.starts_with(at))
         .filter(|path| path.len() > at.len())
         .cloned();
-    above.chain(under).collect()
+    let other_shape = (0..at.len()).flat_map(|end| {
+        let (parent, other) = (&at[..end], if at[end].starts_with("k:") { "f:" } else { "k:" });
+        let from = [parent, &[other.to_string()]].concat();
+        let theirs = move |path: &&Path| path.starts_with(parent) && path[end].starts_with(other);
+        fields.range(from..).take_while(theirs).cloned()
+    });
+    above.chain(under).chain(other_shape).collect()
 }
 
 /// The value at a path of an object, by its fields and the items its keys name.
@@ -2115,6 +2264,7 @@ fn expanded(object: &Value, at: Path) -> Vec<Path> {
     out
 }
 
+/// Kubernetes's words for fields another manager has and the apply would change.
 fn conflicts(found: &[(String, String, Path)]) -> No {
     let mut by_manager: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for (name, version, path) in found {
@@ -2143,16 +2293,25 @@ fn conflicts(found: &[(String, String, Path)]) -> No {
     status(StatusCode::CONFLICT, "Conflict", why)
 }
 
-/// Takes the field at `path` out of `value`, and what it leaves empty with it; whether `value`
-/// is itself empty then.
-fn unset(value: &mut Value, path: &[String]) -> bool {
+/// Takes the field at `path` out of `value`, and what it leaves empty with it, unless `keep` has the
+/// container at its path (see [`unset_at`]). Returns whether `value` is itself empty then.
+fn unset(value: &mut Value, path: &[String], keep: &BTreeSet<Path>) -> bool {
+    unset_at(value, path, &mut Vec::new(), keep)
+}
+
+/// [`unset`] with `at`, the path of `value` in the object, to tell a container that is `keep` apart: an
+/// apply that empties a mapping or a list item that it sets itself, or another manager owns, leaves it
+/// as it is, empty, and does not take it out with its fields.
+fn unset_at(value: &mut Value, path: &[String], at: &mut Path, keep: &BTreeSet<Path>) -> bool {
     let Some((step, rest)) = path.split_first() else {
         return true;
     };
-    match (value, step.split_once(':')) {
+    at.push(step.clone());
+    let empty = match (value, step.split_once(':')) {
         (Value::Object(map), Some(("f", field))) => {
             if let Some(child) = map.get_mut(field)
-                && unset(child, rest)
+                && unset_at(child, rest, at, keep)
+                && (rest.is_empty() || !keep.contains(&*at))
             {
                 map.remove(field);
             }
@@ -2162,15 +2321,32 @@ fn unset(value: &mut Value, path: &[String]) -> bool {
             let key: Value = serde_json::from_str(key).unwrap_or_default();
             // (A port with no protocol is TCP, as its key says.)
             let named = |item: &Value| matches_key(item, &key);
-            if let Some(at) = items.iter().position(named)
-                && unset(&mut items[at], rest)
+            if let Some(index) = items.iter().position(named)
+                && unset_at(&mut items[index], rest, at, keep)
+                && (rest.is_empty() || !keep.contains(&*at))
             {
-                items.remove(at);
+                items.remove(index);
             }
             items.is_empty()
         }
         _ => false,
-    }
+    };
+    at.pop();
+    empty
+}
+
+/// Whether the field at `at` of `object` is a mapping. A mapping with fields is recorded by its
+/// parts, so a path above another manager's field whose live value is a mapping was set as `{}`.
+fn is_mapping_at(object: &Value, at: &Path) -> bool {
+    value_at(object, at).is_some_and(Value::is_object)
+}
+
+/// Whether `fields` has `at` or a path under it: a field another manager holds, in any part of it.
+fn held_under(fields: &BTreeSet<Path>, at: &Path) -> bool {
+    fields
+        .range(at.clone()..)
+        .next()
+        .is_some_and(|theirs| theirs.starts_with(at))
 }
 
 /// Whether `at` is the key of an item that other managers still have fields of: the item
@@ -2234,33 +2410,11 @@ fn whole_items(
 /// sets, over what is there; the fields `who` set before and leaves out of it taken out, where
 /// no other manager has them. Another manager's field `who` would change is a conflict, but
 /// with `force`, when it is `who`'s.
-/// Refuses a keyed list the API server would: an item with no key, or two with one key (a port's
-/// key is its number and protocol). Under apply such a list cannot be merged item by item, and
-/// is not written whole either, so the refusal names the key.
-fn unique_keys(list: &str, value: &Value) -> Result<(), String> {
-    match value {
-        Value::Array(items) => {
-            if let Some(by) = items.first().and_then(|first| merge_key(list, first)) {
-                let mut seen = BTreeSet::new();
-                for item in items {
-                    if item[by].is_null() {
-                        return Err(format!("{list}: an item has no {by}, which names it"));
-                    }
-                    let key = item_key(by, item);
-                    if !seen.insert(key.clone()) {
-                        return Err(format!("{list}: two items have the key {key}"));
-                    }
-                }
-            }
-            items.iter().try_for_each(|item| unique_keys("", item))
-        }
-        Value::Object(map) => map.iter().try_for_each(|(field, child)| unique_keys(field, child)),
-        _ => Ok(()),
-    }
-}
-
 fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bool) -> Result<Value, No> {
-    unique_keys("", &config).map_err(invalid)?;
+    let kind = config["kind"].as_str().unwrap_or_default();
+    if let Some(why) = refused_lists(kind, "", &config, true) {
+        return Err(invalid(why));
+    }
     let mut live = live.unwrap_or_else(|| json!({}));
     let mut all = managers(&live);
     if let Some(meta) = live.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -2270,16 +2424,39 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     let mut found = Vec::new();
     for (at, value) in &sets {
         for other in all.iter().filter(|other| other.name != who) {
-            if other.fields.contains(at) && held.get(at) != Some(value) {
+            // (An empty mapping over a live mapping is no change to it: a mapping with fields is recorded
+            // by its parts, so its live value is not `{}` and the exact path is not the one it is set at.)
+            let over_mapping = value.as_object().is_some_and(|map| map.is_empty()) && is_mapping_at(&live, at);
+            if other.fields.contains(at) && held.get(at) != Some(value) && !over_mapping {
                 found.push((other.name.clone(), other.version.clone(), at.clone()));
             }
             // (A path that overlaps this one, above it or under it, is another manager's too: a
-            // list set empty over its items, or a leaf set over a mapping that has fields.)
+            // list set empty over its items, or a leaf set over a mapping that has fields. An
+            // empty mapping over a mapping sets nothing under it, so the fields under it are no conflict.)
+            // (The same whichever applied first: a mapping that another set empty, above this path, is
+            // no conflict either.)
             found.extend(
                 overlapping(&other.fields, at)
                     .into_iter()
+                    .filter(|theirs| !(over_mapping && theirs.len() > at.len()))
+                    .filter(|theirs| !(theirs.len() < at.len() && is_mapping_at(&live, theirs)))
                     .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
             );
+        }
+    }
+    // A null is the wish to remove the field: over a field that holds something, and that another manager owns
+    // (or owns a part of), it is a conflict as a set is; with force it takes the field away, and the owner's.
+    // One in a mapping laid over another manager's scalar or list removes that too: the mapping replaces it.
+    for at in nulls_of(&config) {
+        let there = held.keys().any(|path| path.starts_with(&at));
+        let removed = |theirs: &Path| match at.len() > theirs.len() && at.starts_with(theirs) {
+            true => value_at(&live, theirs).is_some() && !is_mapping_at(&live, theirs),
+            false => there || !theirs.starts_with(&at),
+        };
+        for other in all.iter().filter(|other| other.name != who) {
+            let same = other.fields.get(&at).cloned().into_iter();
+            let theirs = same.chain(overlapping(&other.fields, &at)).filter(removed);
+            found.extend(theirs.map(|theirs| (other.name.clone(), other.version.clone(), theirs)));
         }
     }
     found.sort();
@@ -2304,7 +2481,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     let mut gone: Vec<&Path> = mine
         .iter()
         .filter(|at| !sets.contains_key(*at) && !under.contains(*at))
-        .filter(|at| !others.iter().any(|other| other.fields.contains(*at)))
+        .filter(|at| !others.iter().any(|other| held_under(&other.fields, at)))
         .filter(|at| !shielded(at, &others))
         .collect();
     gone.sort_by_key(|at| std::cmp::Reverse(at.len()));
@@ -2312,13 +2489,20 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     patched(&mut object, config, true, true);
     // (An item that goes whole goes first: its key is found while it is whole, and no field of it
     // is then left to look for by a key that a removal has just taken out.)
+    // (A container that the config sets, or another manager has a field of, stays as it is when
+    // its fields go: `{}`, not nothing.)
+    let keep: BTreeSet<Path> = sets
+        .keys()
+        .cloned()
+        .chain(others.iter().flat_map(|other| other.fields.iter().cloned()))
+        .collect();
     let whole = whole_items(&mine, &gone, &sets, &under, &others);
     for item in &whole {
-        unset(&mut object, item);
+        unset(&mut object, item, &keep);
     }
     for at in gone {
         if !whole.iter().any(|item| at.starts_with(item)) {
-            unset(&mut object, at);
+            unset(&mut object, at, &keep);
         }
     }
     let fields: BTreeSet<Path> = sets.into_keys().collect();
@@ -2356,8 +2540,11 @@ fn updated(live: &Value, after: &mut Value) {
         return;
     }
     let (before, now) = (fields_of(live), fields_of(after));
+    // (A path with no value left in `after` is no manager's: the mapping it was in is gone with it.)
     for manager in &mut all {
-        manager.fields.retain(|at| before.get(at) == now.get(at));
+        manager
+            .fields
+            .retain(|at| before.get(at) == now.get(at) && value_at(&*after, at).is_some());
     }
     managed(after, all);
 }
@@ -2759,6 +2946,11 @@ fn held_as(
 ) -> Result<(Vec<Resource>, Vec<String>), Vec<String>> {
     let primary = key(kind, namespace, name);
     let who = format!("{}/{name}:", kind.kind);
+    // What the store keeps of the object is its text, read back by serde_json at 128 levels at most: an object
+    // nested deeper (its managedFields follow its field paths) is refused now, not kept where nothing reads it.
+    if serde_json::from_str::<Value>(&sent.to_string()).is_err() {
+        return Err(vec![format!("{who} is nested too deep for kith to read it back")]);
+    }
     let place = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
     let live = store.get(&primary);
     let made = live.and_then(|live| live.metadata.annotations.get(MADE)).cloned();
@@ -2963,11 +3155,14 @@ impl IntoResponse for Written {
 /// try reads again, so the last one is made on what is there now; after that it is answered Conflict.
 const WRITE_TRIES: usize = 3;
 
-/// The reason a try gives when its apply lost a race: it is never answered, `write` tries again.
+/// The reason a try gives when its apply lost a race. Kith's own: `write` never lets it out, it
+/// answers a Conflict, which is what Kubernetes clients know.
 const RACED: &str = "Raced";
 
 /// A write, made on what it reads under the store's lock and held to it, and read again while a
-/// change of what it read (its own object, or a Service an Ingress is sent with) got in first.
+/// change of what it read (its own object, or a Service an Ingress is sent with) got in first. A
+/// write that loses that race is tried again, unless it is a JSON patch or its tries are spent; then
+/// it is a 409 Conflict, whatever the try said.
 async fn write(
     call: &Call,
     kind: &'static Kind,
@@ -2980,7 +3175,7 @@ async fn write(
     loop {
         match write_once(call, kind, namespace, name, how, body.clone()).await {
             Err(mut no) if no.reason == RACED => {
-                if tries == WRITE_TRIES {
+                if !retried(how) || tries == WRITE_TRIES {
                     no.reason = "Conflict";
                     return Err(no);
                 }
@@ -2989,6 +3184,23 @@ async fn write(
             done => return done,
         }
     }
+}
+
+/// Whether a write that raced another is made again. A JSON patch is not: its own first try may be
+/// the change it raced, and a second would apply it twice.
+fn retried(how: How) -> bool {
+    how != How::JsonPatch
+}
+
+/// The paths a JSON patch sets: the `path` of each operation but a `test`, which only reads its
+/// path. A move or a copy's `from` is not one: its value is read, or taken away.
+fn patch_paths(body: &Value) -> Vec<&str> {
+    body.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|op| op["op"] != "test")
+        .filter_map(|op| op["path"].as_str())
+        .collect()
 }
 
 async fn write_once(
@@ -3097,7 +3309,7 @@ async fn write_once(
         {
             return Err(exists());
         }
-        // And the other way: what runs pods may not be made where a bare Pod has the name of one of them.
+        // And the other way, including a bare Pod held under the other kind.
         if matches!(kind.held, Held::As("Job" | "Workload" | "NodeWorkload"))
             && (how == How::Create || (how == How::Apply && !there))
             && shadowed(&state.store, namespace, holder(kind), &name)
@@ -3113,6 +3325,12 @@ async fn write_once(
             return Err(status(StatusCode::CONFLICT, "AlreadyExists", why));
         }
         let revision = live.and_then(|live| live.metadata.revision);
+        // A strategic patch merges its items into the list it is laid over: an item it cannot name is refused, as an apply is.
+        if matches!(how, How::Patch { strategic: true })
+            && let Some(why) = refused_lists(kind.kind, "", &body, false)
+        {
+            return Err(invalid(why));
+        }
         let mut sent = match (how, before) {
             (How::Create, Some(_)) => return Err(exists()),
             (How::Create | How::Apply, _) => body,
@@ -3142,12 +3360,7 @@ async fn write_once(
                         .map(|meta| meta.remove("annotations"));
                 }
                 // The paths the patch names are the caller's own word, whatever they hold.
-                let named: Vec<&str> = body
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|op| ["path", "from"].into_iter().filter_map(|field| op[field].as_str()))
-                    .collect();
+                let named = patch_paths(&body);
                 unserved_given(&mut patched, live, &named);
                 patched
             }
@@ -4101,7 +4314,7 @@ mod tests {
     /// (403, before any upgrade) for a caller with Exec alone, who still gets a plain exec.
     #[tokio::test]
     async fn exec_root_needs_apply_on_the_kubernetes_route() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-exec-root-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-exec-root");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -4183,14 +4396,13 @@ spec: {role: rooter, subjects: [dana]}
                 assert!(no.why.contains("alice may not apply Workload"), "{}", no.why);
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A status is kithd's own word for what runs: a client's PUT or PATCH of it is refused
     /// in those words, not with the bare 405 of a path nothing is done to.
     #[tokio::test]
     async fn status_is_kithds_own() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-status-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-status");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -4205,7 +4417,6 @@ spec: {role: rooter, subjects: [dana]}
             assert_eq!(no.code, StatusCode::METHOD_NOT_ALLOWED);
             assert!(no.why.contains("status is kithd's own"), "{method}: {}", no.why);
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A headless Service has no address, whatever a status kept from before it was made
@@ -4293,7 +4504,7 @@ spec: {role: rooter, subjects: [dana]}
     /// is headless.
     #[tokio::test]
     async fn a_write_of_a_service_does_not_write_back_the_address_kith_gave_it() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-svc-write-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-svc-write");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "mesh", None, Some("fd00::7")).await;
         served_service(&shared, "pending", None, None).await;
@@ -4335,7 +4546,7 @@ spec: {role: rooter, subjects: [dana]}
     /// and a patch of the claim does not write that name back.
     #[tokio::test]
     async fn a_json_patch_of_a_bound_claim_does_not_write_back_its_volume() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-pvc-patch-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-pvc-patch");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let claim = json!({
             "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": { "name": "data" },
@@ -4450,7 +4661,7 @@ spec: {role: rooter, subjects: [dana]}
     /// written over, and the Ingress is not refused for it.)
     #[tokio::test]
     async fn an_ingress_create_read_again_after_a_service_changed_is_made() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-race-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-race");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "web", None, None).await;
         let ((code, said), web) = ingress_write_raced(&shared, Some(ingress_front()), &[81]).await;
@@ -4468,7 +4679,7 @@ spec: {role: rooter, subjects: [dana]}
     /// spent. The reason is Conflict, not AlreadyExists: the Ingress is not there.
     #[tokio::test]
     async fn an_ingress_create_changed_on_every_try_is_a_conflict_not_already_exists() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-tries-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-tries");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "web", None, None).await;
         let ((code, said), web) = ingress_write_raced(&shared, Some(ingress_front()), &[81, 82, 83]).await;
@@ -4483,7 +4694,7 @@ spec: {role: rooter, subjects: [dana]}
     /// A create of an Ingress that is there is AlreadyExists, and says so as the reason.
     #[tokio::test]
     async fn a_create_of_an_ingress_that_is_there_is_already_exists() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-exists-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-exists");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "web", None, None).await;
         let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
@@ -4497,7 +4708,7 @@ spec: {role: rooter, subjects: [dana]}
     /// and the Ingress is gone.
     #[tokio::test]
     async fn an_ingress_delete_read_again_after_a_service_changed_keeps_the_change() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-delete-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-delete");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "web", None, None).await;
         let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
@@ -4544,7 +4755,7 @@ spec: {role: rooter, subjects: [dana]}
     /// change of it, and who may do neither is not told whether it is there.
     #[tokio::test]
     async fn a_write_is_asked_for_before_anything_is_said_of_what_is_there() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-write-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-write");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -4624,7 +4835,6 @@ spec: {role: writer, subjects: [carol]}
             let gone = delete(&eve, secrets, Some("default"), name, &json!({})).await;
             assert_eq!(gone.err().map(|no| no.code), Some(StatusCode::FORBIDDEN), "{name}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4668,6 +4878,69 @@ spec: {role: writer, subjects: [carol]}
             patched(&mut live.clone(), odd.clone(), true, false);
             patched(&mut json!(7), odd, true, false);
         }
+    }
+
+    /// A JSON patch names the paths it sets: a `test` only reads its path, and a copy or a move
+    /// names a `from` that is only read or taken away.
+    #[test]
+    fn a_json_patch_names_the_paths_it_sets_and_not_the_ones_it_reads() {
+        let patch = json!([
+            { "op": "test", "path": "/spec/clusterIP", "value": "None" },
+            { "op": "copy", "from": "/spec/ports/0", "path": "/spec/ports/1" },
+            { "op": "move", "from": "/spec/a", "path": "/spec/b" },
+            { "op": "replace", "path": "/spec/ports/0/port", "value": 81 },
+        ]);
+        assert_eq!(
+            patch_paths(&patch),
+            vec!["/spec/ports/1", "/spec/b", "/spec/ports/0/port"]
+        );
+    }
+
+    /// A JSON patch that raced is not tried again over its own first try (it would apply twice); a
+    /// strategic patch that raced is.
+    #[test]
+    fn a_json_patch_is_not_tried_again_over_its_own_first_try() {
+        assert!(!retried(How::JsonPatch));
+        assert!(retried(How::Patch { strategic: true }));
+    }
+
+    /// A JSON patch that loses a race is a 409 Conflict, never the internal reason `Raced` (which no
+    /// Kubernetes client knows), and it is not applied: the write that landed in between is kept.
+    #[tokio::test]
+    async fn a_json_patch_that_loses_a_race_is_a_conflict_and_is_not_applied() {
+        let dir = crate::scratch::Scratch::new("kithd-kube-json-raced");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let configs = "namespaces/default/configmaps";
+        let made =
+            json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": "c" }, "data": { "a": "1" } });
+        let (code, body) = sent_as(&shared, "POST", "application/json", configs, &[], made).await;
+        assert_eq!(code, StatusCode::CREATED, "{body}");
+        let rest = format!("{configs}/c");
+        let (reached, go) = hold(&shared, "ConfigMap");
+        let patch = tokio::spawn({
+            let (shared, rest) = (shared.clone(), rest.clone());
+            async move {
+                let ops = json!([{ "op": "add", "path": "/data/b", "value": "2" }]);
+                json_patch_as_served(&shared, &rest, ops).await
+            }
+        });
+        reached.await.unwrap();
+        // The patch has read the ConfigMap. Another writer lands before its patch is applied.
+        let other = json!({ "data": { "c": "3" } });
+        let (code, body) = sent_as(&shared, "PATCH", "application/merge-patch+json", &rest, &[], other).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        go.send(()).unwrap();
+        // A refusal is the whole answer (its code, its reason and its words): the patch must be refused.
+        let no = patch
+            .await
+            .unwrap()
+            .expect_err("the patch was applied over the write that landed");
+        assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
+        assert_eq!(no.reason, "Conflict", "{}", no.why);
+        let (code, now) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{now}");
+        assert_eq!(now["data"]["c"], "3", "the writer's change is kept: {now}");
+        assert!(now["data"]["b"].is_null(), "the patch was applied: {now}");
     }
 
     /// RFC 6902's six operations, in order, over a document: each as the RFC says it works,
@@ -4983,7 +5256,7 @@ spec: {role: writer, subjects: [carol]}
     /// (`kubectl` is the real client of this, in tests/kube.rs; this is the same routes.)
     #[tokio::test]
     async fn a_deployment_and_a_job_of_one_name_are_two_pods_for_get_and_log() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-podnames-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-podnames");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -5065,7 +5338,6 @@ spec: {role: writer, subjects: [carol]}
             let (code, said) = ask("GET", "", &format!("namespaces/default/pods/{pod}/log"), Value::Null).await;
             assert_eq!((code, said.as_str()), (StatusCode::OK, wrote), "{pod}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Pod named `name` that restarts as `policy` says (none: says nothing).
@@ -5094,7 +5366,7 @@ spec: {role: writer, subjects: [carol]}
     /// labels and fields it was sent with.
     #[tokio::test]
     async fn bare_pod_is_a_job_or_a_workload_marked_and_got_by_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let cases = [
             ("never", Some("Never"), "Job"),
@@ -5120,7 +5392,6 @@ spec: {role: writer, subjects: [carol]}
             assert_eq!(pod["spec"]["containers"][0]["env"][0]["value"], "1", "{pod}");
             assert_eq!(pod["status"]["phase"], "Pending", "a pod not run yet is Pending: {pod}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A name a Job, a Workload, another Pod or another owner's pod has is taken (409
@@ -5128,7 +5399,7 @@ spec: {role: writer, subjects: [carol]}
     /// by name; and a Pod is made by who may apply what it comes to, asked before the store is.
     #[tokio::test]
     async fn bare_pod_access_is_the_apply_right_on_the_kind_it_becomes() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-access-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-access");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let roles = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: jobber}\nspec: {}\n---\napiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: jobs}\nspec: {rules: [{kinds: [Job], verbs: [apply]}]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: jobber-jobs}\nspec: {role: jobs, subjects: [jobber]}\n";
         {
@@ -5233,14 +5504,13 @@ spec: {role: writer, subjects: [carol]}
         .await;
         assert_ne!(code, StatusCode::OK, "{said}");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Get and list give a bare Pod as it was sent, by its own name and not NAME-jN, owned by
     /// nothing, with what its Job or Workload says of its run in its status.
     #[tokio::test]
     async fn bare_pod_reads_back_as_sent_by_its_own_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-read-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-read");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         for (name, policy) in [("once", "Never"), ("always", "Always")] {
             let (code, said) = send_pod(&shared, Caller::Admin, a_pod(name, Some(policy))).await;
@@ -5289,7 +5559,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{jobs}");
         assert!(jobs["items"].as_array().unwrap().is_empty(), "{jobs}");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What `serve` answers a request by `caller`: the status and the body as text.
@@ -5358,7 +5627,7 @@ spec: {role: writer, subjects: [carol]}
     /// A followed `kubectl logs` goes on reading while the Identity's certificate stands.
     #[tokio::test]
     async fn a_followed_log_goes_on_while_its_identity_stands() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-log-stands-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-log-stands");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let mut chunks = followed_log_of_alice(&shared, &public, "one\n").await;
@@ -5367,13 +5636,12 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(next_of(&mut chunks).await.as_deref(), Some("two\n"));
         drop(chunks);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A followed `kubectl logs` ends once its Identity is deleted, and its end is audited.
     #[tokio::test]
     async fn a_followed_log_ends_when_its_identity_no_longer_stands() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-log-ends-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-log-ends");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let mut chunks = followed_log_of_alice(&shared, &public, "one\n").await;
@@ -5388,13 +5656,12 @@ spec: {role: writer, subjects: [carol]}
         assert!(said, "{entries:?}");
         drop(chunks);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A followed `kubectl logs` ends once its Identity is given another key, and its end is audited.
     #[tokio::test]
     async fn a_followed_log_ends_when_its_identity_gets_another_key() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-log-rekey-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-log-rekey");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let ca = crate::pki::Ca::create().unwrap();
         let (_, _, public) = ca.issue_user("alice").unwrap();
@@ -5421,14 +5688,13 @@ spec: {role: writer, subjects: [carol]}
         assert!(said, "{entries:?}");
         drop(chunks);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A watch open as alice ends once her Identity is deleted and the store moves on, and that end is audited.
     #[tokio::test]
     async fn a_watch_ends_when_its_identity_no_longer_stands_and_is_audited() {
         use rustls::pki_types::pem::PemObject;
-        let dir = std::env::temp_dir().join(format!("kithd-kube-watch-ends-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-watch-ends");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let reader = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: watcher}\nspec:\n  rules:\n    - {kinds: ['*'], verbs: [get, list, watch]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-watcher}\nspec: {role: watcher, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
@@ -5464,14 +5730,13 @@ spec: {role: writer, subjects: [carol]}
         assert!(said, "{entries:?}");
         drop(chunks);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A StatefulSet whose replica names `NAME-N` pass 63 characters is refused by name, as a
     /// Deployment's is, and one whose names fit is made (it is a Workload too, T-1543).
     #[tokio::test]
     async fn a_statefulset_with_a_replica_name_over_63_characters_is_refused_by_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-long-sts-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-long-sts");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let named = |name: &str| {
             json!({
@@ -5492,7 +5757,6 @@ spec: {role: writer, subjects: [carol]}
         );
         let (code, said) = sent_as(&shared, "POST", "application/json", path, &[], named(&"a".repeat(60))).await;
         assert_eq!(code, StatusCode::CREATED, "{said}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `kubectl delete pod x-0 --dry-run=server` on a replica restarts nothing and answers 200; a delete
@@ -5500,7 +5764,7 @@ spec: {role: writer, subjects: [carol]}
     /// seen restarts that replica.
     #[tokio::test]
     async fn a_dry_run_or_a_stale_delete_of_a_replica_restarts_nothing() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-dry-delete-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-dry-delete");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         two_replicas_of_x(&shared).await;
         let marked = |shared: &Arc<crate::Shared>| shared.restarts.lock().unwrap().len();
@@ -5557,7 +5821,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{said}");
         let (code, said) = pods_of(&shared, bare).await;
         assert_eq!(code, StatusCode::OK, "a dry run deleted a bare pod: {said}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A caller who may delete Ingresses but may not apply Services is refused, and the Ingress and its
@@ -5565,7 +5828,7 @@ spec: {role: writer, subjects: [carol]}
     #[tokio::test]
     async fn an_ingress_is_kept_when_its_services_cannot_be_written_without_it() {
         use rustls::pki_types::pem::PemObject;
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let deleter = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: deleter}\nspec:\n  rules:\n    - {kinds: [KubeObject], verbs: [get, list, delete]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-deleter}\nspec: {role: deleter, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
@@ -5658,7 +5921,6 @@ spec: {role: writer, subjects: [carol]}
         );
         assert!(exposed(&shared), "a Service lost its expose in a refused delete");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Service `name` made through the Kubernetes API, and an Ingress `name` on it at `host`.
@@ -5782,7 +6044,7 @@ spec: {role: writer, subjects: [carol]}
     /// its Services clears the expose of its Service and removes the Ingress.
     #[tokio::test]
     async fn an_ingress_delete_clears_the_expose_of_its_service() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-clears-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-clears");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         service_behind_ingress(&shared, "web", "web.example.org").await;
         assert!(
@@ -5795,14 +6057,13 @@ spec: {role: writer, subjects: [carol]}
         assert!(expose_of(&shared, "web").is_null(), "{}", expose_of(&shared, "web"));
         assert!(service_of(&shared, "web").is_some(), "the Service is gone");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An Ingress delete writes only the Services whose expose it changes: another Service, with its own Ingress,
     /// keeps its expose and its revision.
     #[tokio::test]
     async fn an_ingress_delete_leaves_an_untouched_service_unwritten() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-untouched-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-untouched");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         service_behind_ingress(&shared, "web", "web.example.org").await;
         service_behind_ingress(&shared, "api", "api.example.org").await;
@@ -5824,14 +6085,13 @@ spec: {role: writer, subjects: [carol]}
             "the other Service was written"
         );
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Service a Source made (its SENT note, no MADE note, an owner's annotation and a label) keeps all of them when
     /// an Ingress delete clears its expose: only the expose is written.
     #[tokio::test]
     async fn an_ingress_delete_writes_only_the_expose_of_a_service_a_source_made() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-source-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-source");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         service_behind_ingress(&shared, "web", "web.example.org").await;
         {
@@ -5864,14 +6124,13 @@ spec: {role: writer, subjects: [carol]}
             "the Service's sent note was dropped"
         );
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two Ingresses on one Service, deleted at the same time, leave its expose null: whichever delete lands last
     /// settles the Service from the Ingresses that are left (none).
     #[tokio::test]
     async fn two_ingresses_on_one_service_deleted_together_leave_no_expose() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-together-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-together");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         service_behind_ingress(&shared, "web", "web.example.org").await;
         // (kith refuses a second host on a Service through the API, so the second Ingress is stored as kith keeps one.)
@@ -5906,7 +6165,6 @@ spec: {role: writer, subjects: [carol]}
         assert!(expose_of(&shared, "web").is_null(), "{}", expose_of(&shared, "web"));
         drop(call);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A dry run of an Ingress delete asks the rights the delete asks: a caller who may not write the Services it
@@ -5914,7 +6172,7 @@ spec: {role: writer, subjects: [carol]}
     #[tokio::test]
     async fn a_dry_run_of_an_ingress_delete_is_refused_as_the_delete_is() {
         use rustls::pki_types::pem::PemObject;
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-dry-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-dry");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let deleter = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: deleter}\nspec:\n  rules:\n    - {kinds: [KubeObject], verbs: [get, list, delete]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-deleter}\nspec: {role: deleter, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
@@ -5939,7 +6197,6 @@ spec: {role: writer, subjects: [carol]}
         assert!(ingress_kept(&shared, "web"), "the Ingress was deleted");
         assert!(!expose_of(&shared, "web").is_null(), "the Service lost its expose");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Deployment `x` of two replicas, both running here, and the pods of it by name.
@@ -5978,7 +6235,7 @@ spec: {role: writer, subjects: [carol]}
     /// (The controller's side is `delete_pod_stops_the_replica_and_starts_it_again_ignoring_policy`.)
     #[tokio::test]
     async fn delete_pod_restarts_only_that_replica() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-delete-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-delete");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         two_replicas_of_x(&shared).await;
         let (code, said) = answer_as(
@@ -6050,14 +6307,13 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::NOT_FOUND, "{said}");
         assert_eq!(shared.restarts.lock().unwrap().len(), 1, "only x-0 is marked");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Deleting a pod of a Workload needs the apply right on that Workload: get alone is
     /// refused 403 and nothing is marked; apply takes it. Reading the pod stays get's.
     #[tokio::test]
     async fn delete_pod_access_needs_apply_on_the_workload() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-delete-access-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-delete-access");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let roles = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: readers}\nspec: {rules: [{kinds: [Workload], verbs: [get]}]}\n---\napiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: writers}\nspec: {rules: [{kinds: [Workload], verbs: [apply]}]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: ann-reads}\nspec: {role: readers, subjects: [ann]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-writes}\nspec: {role: writers, subjects: [bob]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: ann}\nspec: {}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: bob}\nspec: {}\n";
         {
@@ -6105,7 +6361,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{said}");
         assert_eq!(shared.restarts.lock().unwrap().len(), 1);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     async fn delete_pod_named(shared: &Arc<crate::Shared>, caller: Caller, name: &str) -> (StatusCode, String) {
@@ -6125,7 +6380,7 @@ spec: {role: writer, subjects: [carol]}
     /// of an owner is still restarted, not deleted; and a delete is a delete (nothing is restarted).
     #[tokio::test]
     async fn bare_pod_delete_removes_the_marked_pod_and_still_restarts_an_owners_replica() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-delete-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-delete");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         two_replicas_of_x(&shared).await;
         for (name, policy, held) in [
@@ -6172,7 +6427,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(marked, [("Workload/default/x".to_string(), 0)]);
         assert!(shared.store.lock().unwrap().store.get("Workload/default/x").is_some());
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Deleting a bare pod needs the delete right on what it is held as: get alone is 403 and the
@@ -6180,7 +6434,7 @@ spec: {role: writer, subjects: [carol]}
     /// delete takes it.
     #[tokio::test]
     async fn bare_pod_delete_needs_the_delete_right_on_its_holder() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-delete-access-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-delete-access");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let mut roles = String::new();
         for (who, verb) in [("ann", "get"), ("bob", "apply"), ("cat", "delete")] {
@@ -6229,14 +6483,13 @@ spec: {role: writer, subjects: [carol]}
             );
         }
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A caller with no right on Jobs or Workloads is told 403, the same, of a name that is a pod
     /// (a bare one, a replica) and of one that is nothing: a delete is no way to find what exists.
     #[tokio::test]
     async fn bare_pod_delete_of_a_caller_with_no_rights_is_403_for_every_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-delete-oracle-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-delete-oracle");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let who = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: nobody}\nspec: {}\n";
         {
@@ -6257,7 +6510,6 @@ spec: {role: writer, subjects: [carol]}
         assert!(answers.windows(2).all(|two| two[0] == two[1]), "{answers:?}");
         assert!(shared.store.lock().unwrap().store.get("Job/default/once").is_some());
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A bare Pod named as a replica of an owner (`x-0` of a Workload `x`, `x-j0` of a Job `x`) and a
@@ -6266,12 +6518,12 @@ spec: {role: writer, subjects: [carol]}
     /// `x-0` do not meet (the Job's pod is `x-j0`), nor does a Pod `x-1` of a Deployment `y`.
     #[tokio::test]
     async fn bare_pod_name_collision() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-collide-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-collide");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let template = |name: &str| json!({ "metadata": { "labels": { "a": name } }, "spec": { "restartPolicy": "Never", "containers": [{ "name": "main", "image": "i" }] } });
         let made = |kind: &str, name: &str| {
             let mut object = json!({ "apiVersion": "apps/v1", "kind": kind, "metadata": { "name": name }, "spec": { "selector": { "matchLabels": { "a": name } }, "template": template(name) } });
-            if kind == "Deployment" {
+            if matches!(kind, "Deployment" | "StatefulSet") {
                 object["spec"]["replicas"] = 1.into();
             }
             if kind == "Job" {
@@ -6285,6 +6537,7 @@ spec: {role: writer, subjects: [carol]}
             let (group, plural) = match kind {
                 "Job" => ("batch", "jobs"),
                 "Deployment" => ("apps", "deployments"),
+                "StatefulSet" => ("apps", "statefulsets"),
                 _ => ("apps", "daemonsets"),
             };
             async move {
@@ -6292,6 +6545,41 @@ spec: {role: writer, subjects: [carol]}
                 answer_as(shared, Caller::Admin, "POST", group, &rest, body).await
             }
         };
+        // A bare Pod and its namesake must conflict even across backing kinds.
+        // Never holds a Pod as a Job, while Always holds it as a Workload.
+        for (pod, policy, kind) in [
+            ("one", Some("Never"), "Deployment"),
+            ("two", Some("Never"), "StatefulSet"),
+            ("three", None, "Job"),
+        ] {
+            let (code, said) = send_pod(&shared, Caller::Admin, a_pod(pod, policy)).await;
+            assert_eq!(code, StatusCode::CREATED, "{pod}: {said}");
+            let (code, said) = create(kind, pod).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{kind} {pod} after Pod {pod}: {said}");
+            let (code, one) = pods_of(&shared, &format!("namespaces/default/pods/{pod}")).await;
+            assert_eq!(code, StatusCode::OK, "{pod}: {one}");
+            assert_eq!(one["metadata"]["labels"]["app"], pod);
+        }
+        let (code, said) = sent_as(
+            &shared,
+            "PATCH",
+            "application/apply-patch+yaml",
+            "namespaces/default/deployments/one",
+            &[("fieldManager", "test")],
+            made("Deployment", "one"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT, "{said}");
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "POST",
+            "apps",
+            "namespaces/else/deployments",
+            made("Deployment", "one"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
         // A Pod `x-0` (a Workload's replica name, whichever it is held as) and `x-j0` (a Job's).
         for (pod, policy, refused, fine) in [
             ("a-0", None, ["Deployment"], ["Job", "DaemonSet"]),
@@ -6341,7 +6629,6 @@ spec: {role: writer, subjects: [carol]}
         let (code, said) = create("Deployment", "h").await;
         assert_eq!(code, StatusCode::CREATED, "{said}");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `kubectl logs` and `exec` on a bare Pod's name find it (a Job-held one and a Workload-held one);
@@ -6349,7 +6636,7 @@ spec: {role: writer, subjects: [carol]}
     /// and one that is nothing, so neither verb tells what exists.
     #[tokio::test]
     async fn bare_pod_logs_and_exec() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-verbs-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-verbs");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let who = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: nobody}\nspec: {}\n";
         {
@@ -6418,7 +6705,6 @@ spec: {role: writer, subjects: [carol]}
             assert!(answers.windows(2).all(|two| two[0] == two[1]), "{verb}: {answers:?}");
         }
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A resource marked `kith.dev/pod` that has the name of a Workload's replica takes nobody's calls: the
@@ -6427,7 +6713,7 @@ spec: {role: writer, subjects: [carol]}
     /// is found, and `once-0` is one while no Workload `once` is there.
     #[tokio::test]
     async fn a_marked_native_apply_cannot_take_a_pods_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-hijack-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-hijack");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let held = |name: &str| {
             let sent = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "default"}});
@@ -6476,7 +6762,6 @@ spec: {role: writer, subjects: [carol]}
         );
         drop(state);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An exec session past the upgrade (the WebSocket's own stage, where the pod is placed) finds a bare
@@ -6484,7 +6769,7 @@ spec: {role: writer, subjects: [carol]}
     #[tokio::test]
     async fn bare_pod_exec_session_places_the_pod() {
         use tokio::io::AsyncReadExt;
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-session-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-session");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         for (name, policy) in [("once", Some("Never")), ("always", None)] {
             let (code, said) = send_pod(&shared, Caller::Admin, a_pod(name, policy)).await;
@@ -6522,7 +6807,6 @@ spec: {role: writer, subjects: [carol]}
             session.abort();
         }
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A caller with a right on one holder kind and not on another is told 404, as of a name that is
@@ -6530,7 +6814,7 @@ spec: {role: writer, subjects: [carol]}
     /// exec and delete tell nothing of what exists beyond what the caller's own rights reach.
     #[tokio::test]
     async fn bare_pod_of_a_holder_without_the_right_is_not_found() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-holder-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-holder");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let mut roles = String::new();
         for (who, kind, verbs) in [
@@ -6617,7 +6901,6 @@ spec: {role: writer, subjects: [carol]}
         let (code, said) = delete_pod_named(&shared, jobber(), "once").await;
         assert_eq!(code, StatusCode::OK, "{said}");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Job that ended with no unit in its status (so no run is counted) is Succeeded or Failed,
@@ -6824,7 +7107,7 @@ spec: {role: writer, subjects: [carol]}
     /// it cannot know what changed, and what it reads it shows no more of than a list does.
     #[tokio::test]
     async fn watch_work_is_what_changed() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-watch-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-watch");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let configmaps = KINDS.iter().find(|kind| kind.plural == "configmaps").unwrap();
         let admin = |shared: &Arc<Shared>| Call {
@@ -6906,14 +7189,13 @@ spec: {role: writer, subjects: [carol]}
         let seen = watch.read();
         assert_eq!(watch.translated, 1999 + 4100, "nothing changed since");
         assert!(seen.found.is_empty() && seen.changed.is_some_and(|changed| changed.is_empty()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A watch shows what a list shows: a change to what the caller may not see is not read
     /// into an object, and a change of what the caller may see (a Role) is read at once.
     #[tokio::test]
     async fn watch_work_shows_what_a_list_shows() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-watch-grants-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-watch-grants");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let configmaps = KINDS.iter().find(|kind| kind.plural == "configmaps").unwrap();
         let source = |namespaces: &str| {
@@ -6980,7 +7262,6 @@ spec: {role: writer, subjects: [carol]}
         watch.tell(seen, false, false);
         let told = String::from_utf8(std::mem::take(&mut watch.due)).unwrap();
         assert_eq!(told.matches("DELETED").count(), 3, "{told}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn map(data: Value) -> Value {
@@ -7297,7 +7578,73 @@ spec: {role: writer, subjects: [carol]}
         let no = apply(Some(b.clone()), web(json!([])), "a", "v1", false).unwrap_err();
         assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
         assert!(no.why.contains("with \"b\""), "{}", no.why);
-        assert!(apply(Some(b), web(json!([])), "a", "v1", true).is_ok());
+        let forced = apply(Some(b), web(json!([])), "a", "v1", true).unwrap();
+        // With force the items are a's: b loses the paths under them, and keeps the fields it has
+        // that a also sets (the container's name and image).
+        let left: Vec<String> = who(&forced)
+            .into_iter()
+            .filter(|(name, _)| name == "b")
+            .flat_map(|(_, fields)| fields)
+            .collect();
+        assert!(left.iter().all(|path| !path.contains("f:env")), "{left:?}");
+        assert!(left.iter().any(|path| path.ends_with("/f:image")), "{left:?}");
+    }
+
+    /// Two constraints may share a topology key when they differ in `whenUnsatisfiable`: under
+    /// server-side apply Kubernetes keys them by both. An object applied before that was keyed by
+    /// the key alone still has its constraint's fields when it is applied again.
+    #[test]
+    fn two_topology_spread_constraints_on_one_key_are_two_items() {
+        let pod = |constraints: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "topologySpreadConstraints": constraints } })
+        };
+        let spread =
+            |when: &str, skew: u64| json!({ "topologyKey": "zone", "whenUnsatisfiable": when, "maxSkew": skew });
+        let two = json!([spread("DoNotSchedule", 1), spread("ScheduleAnyway", 2)]);
+        let made = apply(None, pod(two.clone()), "m", "v1", false).unwrap();
+        assert_eq!(made["spec"]["topologySpreadConstraints"], two, "{made}");
+        let again = apply(Some(made), pod(two.clone()), "m", "v1", false).unwrap();
+        assert_eq!(again["spec"]["topologySpreadConstraints"], two, "{again}");
+        // Two with one key and one `whenUnsatisfiable` are one key, refused as the server refuses them.
+        let same = json!([spread("DoNotSchedule", 1), spread("DoNotSchedule", 2)]);
+        let no = apply(None, pod(same), "m", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::UNPROCESSABLE_ENTITY, "{}", no.why);
+
+        let owned = json!({ "manager": "m", "operation": "Apply", "apiVersion": "v1", "time": "2001-01-01T00:00:00Z",
+            "fieldsType": "FieldsV1", "fieldsV1": { "f:spec": { "f:topologySpreadConstraints": {
+                "k:{\"topologyKey\":\"zone\"}": { "f:maxSkew": {}, "f:topologyKey": {}, "f:whenUnsatisfiable": {} } } } } });
+        let stored = json!({ "apiVersion": "v1", "kind": "Pod",
+            "metadata": { "name": "p", "managedFields": [owned] },
+            "spec": { "topologySpreadConstraints": [spread("DoNotSchedule", 1)] } });
+        let one = json!([spread("DoNotSchedule", 1)]);
+        let next = apply(Some(stored), pod(one.clone()), "m", "v1", false).unwrap();
+        assert_eq!(next["spec"]["topologySpreadConstraints"], one, "{next}");
+    }
+
+    /// An empty mapping (`emptyDir: {}`) sets only itself: another manager's field under it is no
+    /// conflict, and it keeps that field when its own apply leaves the mapping out.
+    #[test]
+    fn an_empty_mapping_sets_nothing_under_it() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let b = apply(None, pod(json!({ "medium": "Memory" })), "b", "v1", false).unwrap();
+        let a = apply(Some(b.clone()), pod(json!({})), "a", "v1", false).unwrap_or_else(|no| panic!("{}", no.why));
+        assert_eq!(
+            a["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]),
+            "{a}"
+        );
+        let bare = json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+            "spec": { "volumes": [{ "name": "data" }] } });
+        let left = apply(Some(a), bare, "a", "v1", false).unwrap_or_else(|no| panic!("{}", no.why));
+        assert_eq!(
+            left["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]),
+            "{left}"
+        );
     }
 
     /// Ownership of a whole list from before its items were keyed is its items' keyed leaves when
@@ -7329,6 +7676,168 @@ spec: {role: writer, subjects: [carol]}
         let no = apply(Some(stored), svc(changed), "a", "v1", false).unwrap_err();
         assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
         assert!(no.why.contains("conflict with \"b\""), "{}", no.why);
+    }
+
+    /// A mapping that an apply empties is kept as `{}` while another manager owns it: the owner of
+    /// `emptyDir: {}` keeps the volume's source when the other manager lets go of its medium.
+    #[test]
+    fn an_emptied_mapping_another_manager_has_is_kept_as_empty() {
+        let pod = |volumes: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "volumes": volumes } });
+        let medium = json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]);
+        let b = apply(None, pod(medium.clone()), "b", "v1", false).unwrap();
+        let a = apply(
+            Some(b),
+            pod(json!([{ "name": "data", "emptyDir": {} }])),
+            "a",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(a["spec"]["volumes"], medium, "{a}");
+        let gone = apply(Some(a), pod(json!([{ "name": "data" }])), "b", "v1", false).unwrap();
+        assert_eq!(
+            gone["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": {} }]),
+            "{gone}"
+        );
+        let owners = who(&gone);
+        assert!(
+            owners
+                .iter()
+                .any(|(name, fields)| name == "a" && fields.iter().any(|at| at.ends_with("f:emptyDir"))),
+            "{owners:?}"
+        );
+    }
+
+    /// A mapping this manager empties is kept as `{}` when it is still set: `emptyDir: {}` after
+    /// `emptyDir: {medium: Memory}` is a volume with an empty source, not no source.
+    #[test]
+    fn an_emptied_mapping_this_manager_sets_is_kept_as_empty() {
+        let pod = |volumes: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "volumes": volumes } });
+        let first = apply(
+            None,
+            pod(json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let emptied = apply(
+            Some(first),
+            pod(json!([{ "name": "data", "emptyDir": {} }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            emptied["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": {} }]),
+            "{emptied}"
+        );
+    }
+
+    /// An empty mapping conflicts with no other manager's field under it, whichever applied first:
+    /// `emptyDir: {}` then another's `emptyDir: {medium: Memory}` is as much accepted as the reverse.
+    #[test]
+    fn an_empty_mapping_conflicts_with_no_field_under_it_in_either_order() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        // An apply without force, as the manager that makes it: each is stated in full, so a repeat is
+        // the same config again, and a change is one field more or another value of one.
+        let step = |live: Value, volume: Value, who: &str| {
+            apply(Some(live), pod(volume.clone()), who, "v1", false)
+                .unwrap_or_else(|no| panic!("{who} applies {volume}: {}", no.why))
+        };
+        let (empty, medium) = (json!({}), json!({ "medium": "Memory" }));
+        let (disk, sized) = (
+            json!({ "medium": "Disk" }),
+            json!({ "medium": "Disk", "sizeLimit": "1Gi" }),
+        );
+        let want = json!([{ "name": "data", "emptyDir": sized.clone() }]);
+        // The empty mapping first: then the other's field under it, again, changed, and with one more.
+        let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
+        let mut live = step(a, medium.clone(), "b");
+        for volume in [medium.clone(), disk.clone(), sized.clone()] {
+            live = step(live, volume, "b");
+        }
+        let live = step(live, empty.clone(), "a");
+        assert_eq!(live["spec"]["volumes"], want, "empty first: {live}");
+        // The field first, then the empty mapping over it: the same rounds, the other way about.
+        let b = apply(None, pod(medium.clone()), "b", "v1", false).unwrap();
+        let mut live = step(b, empty.clone(), "a");
+        for volume in [medium.clone(), disk.clone(), sized.clone()] {
+            live = step(live, volume, "b");
+        }
+        let live = step(live, empty, "a");
+        assert_eq!(live["spec"]["volumes"], want, "field first: {live}");
+    }
+
+    /// Applying `emptyDir: {}` where the live value is a mapping (another manager's field under it) is
+    /// no conflict, so a manager that owns `{}` may apply it again, and one that drops its field under
+    /// the mapping may apply `{}` (the review's sequences, without force).
+    #[test]
+    fn an_empty_mapping_over_a_live_mapping_is_no_conflict() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let (empty, medium) = (json!({}), json!({ "medium": "Memory" }));
+        // A owns the empty mapping, B the field under it; B then applies {} to drop its field.
+        let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
+        let ab = apply(Some(a), pod(medium.clone()), "b", "v1", false).unwrap();
+        let dropped = apply(Some(ab), pod(empty.clone()), "b", "v1", false)
+            .unwrap_or_else(|no| panic!("b drops its field: {}", no.why));
+        assert_eq!(
+            dropped["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": {} }]),
+            "{dropped}"
+        );
+        // A and C own the empty mapping, B the field; A repeats its unchanged apply.
+        let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
+        let c = apply(Some(a), pod(empty.clone()), "c", "v1", false).unwrap();
+        let b = apply(Some(c), pod(medium.clone()), "b", "v1", false).unwrap();
+        let again = apply(Some(b), pod(empty.clone()), "a", "v1", false)
+            .unwrap_or_else(|no| panic!("a repeats {{}} under b's field: {}", no.why));
+        assert_eq!(
+            again["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": medium }]),
+            "{again}"
+        );
+    }
+
+    /// A path with no value left in the object is no manager's: when the update takes the whole
+    /// mapping out, another manager's `{}` and the field under it go, and the field's owner may apply
+    /// it again without a conflict with the mapping that is gone.
+    #[test]
+    fn a_path_with_no_value_left_is_dropped_by_an_update() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let (empty, medium) = (json!({}), json!({ "medium": "Memory" }));
+        let a = apply(None, pod(empty), "a", "v1", false).unwrap();
+        let ab = apply(Some(a), pod(medium.clone()), "b", "v1", false).unwrap();
+        // A PUT takes the emptyDir out of the object.
+        let mut after = ab.clone();
+        after["spec"]["volumes"] = json!([{ "name": "data" }]);
+        updated(&ab, &mut after);
+        let owners = who(&after);
+        assert!(
+            owners
+                .iter()
+                .all(|(_, fields)| fields.iter().all(|at| !at.contains("f:emptyDir"))),
+            "no owner keeps a path under a mapping that is gone: {owners:?}"
+        );
+        let back = apply(Some(after), pod(medium.clone()), "b", "v1", false)
+            .unwrap_or_else(|no| panic!("b applies its field again: {}", no.why));
+        assert_eq!(
+            back["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": medium }]),
+            "{back}"
+        );
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
@@ -7401,6 +7910,23 @@ spec: {role: writer, subjects: [carol]}
             }
             Err(no) => (no.code, json!(no.why)),
         }
+    }
+
+    /// A JSON patch of `rest` as `serve` answers it, with a refusal as the whole `No` (its code, its
+    /// reason and its words), which `sent_as` cuts down to the words.
+    async fn json_patch_as_served(shared: &Arc<crate::Shared>, rest: &str, ops: Value) -> Result<(), No> {
+        let mut request = axum::http::Request::builder()
+            .method("PATCH")
+            .header(header::CONTENT_TYPE, "application/json-patch+json")
+            .body(())
+            .unwrap();
+        request.extensions_mut().insert(Caller::Admin);
+        let (parts, ()) = request.into_parts();
+        let asked: Asked = std::iter::empty().collect();
+        let body = ops.to_string();
+        serve(shared.clone(), parts, group_of(rest), rest, asked, body.as_bytes())
+            .await
+            .map(|_| ())
     }
 
     const DEPLOYMENTS: &str = "namespaces/default/deployments";
@@ -7486,7 +8012,7 @@ spec: {role: writer, subjects: [carol]}
     /// revisions held, numbered as the revision that last held it; the live one is not twice.
     #[tokio::test]
     async fn rollout_history_lists_one_read_only_replica_set_per_kept_template() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-history-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-history");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2", "v3"]).await;
         let sets = replica_sets(&shared).await;
@@ -7551,14 +8077,13 @@ spec: {role: writer, subjects: [carol]}
             .map(|(image, revision, replicas, _)| (image.as_str(), revision.as_str(), *replicas))
             .collect();
         assert_eq!(seen, [("v1", "1", 0), ("v3", "3", 0), ("v2", "5", 3)]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A history ReplicaSet is read: a write or a delete of one, or of any, is a
     /// `MethodNotAllowed` Status that says to change the Deployment, and changes nothing.
     #[tokio::test]
     async fn rollout_history_replica_sets_are_refused_every_write() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-history-write-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-history-write");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2"]).await;
         let sets = replica_sets(&shared).await;
@@ -7598,14 +8123,13 @@ spec: {role: writer, subjects: [carol]}
         )
         .await;
         assert_eq!(owner["metadata"]["generation"], 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Deployment whose replica names `NAME-N` pass 63 characters is refused by name through
     /// the Kubernetes API (it applies through `submitted`), and one that fits is made.
     #[tokio::test]
     async fn a_deployment_with_a_replica_name_over_63_characters_is_refused_by_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-long-name-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-long-name");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let named = |name: &str| {
             let mut body = deployment_of("example.org/web");
@@ -7629,7 +8153,6 @@ spec: {role: writer, subjects: [carol]}
         )
         .await;
         assert_eq!(code, StatusCode::CREATED, "{said}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The JSON patch `kubectl rollout undo` sends for the ReplicaSet `set`: its template
@@ -7653,7 +8176,7 @@ spec: {role: writer, subjects: [carol]}
     /// revision (a patch would have kept the replicas), and the history shows it.
     #[tokio::test]
     async fn rollout_undo_goes_back_by_the_stores_rollback() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-undo-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-undo");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2"]).await;
         // v3 at three replicas, so that a rollback to v2 is told from a patch of its template.
@@ -7715,14 +8238,13 @@ spec: {role: writer, subjects: [carol]}
         let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], again).await;
         assert_eq!(code, StatusCode::OK, "{done}");
         assert_eq!(done["metadata"]["generation"], 4, "{done}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A write that lands between `kubectl rollout undo` reading the Deployment and its rollback
     /// being applied is not written over: the undo is a 409 Conflict and changes nothing.
     #[tokio::test]
     async fn rollout_undo_head_moved() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-undo-moved-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-undo-moved");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2", "v3"]).await;
         let rest = format!("{DEPLOYMENTS}/x");
@@ -7760,7 +8282,6 @@ spec: {role: writer, subjects: [carol]}
         );
         assert_eq!(head.spec["replicas"], 5);
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A JSON patch that is not a return to a template the Deployment kept is a patch: a new
@@ -7768,7 +8289,7 @@ spec: {role: writer, subjects: [carol]}
     /// changes more than the template and annotations is not taken for an undo.
     #[tokio::test]
     async fn rollout_undo_is_only_a_return_to_a_kept_template() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-undo-not-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-undo-not");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2"]).await;
         let rest = format!("{DEPLOYMENTS}/x");
@@ -7806,7 +8327,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{done}");
         assert_eq!(done["spec"]["template"]["spec"]["containers"][0]["image"], "v9");
         assert_eq!(done["spec"]["replicas"], 4, "a patch keeps what it does not say");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Deployment with annotations (`kubectl apply` leaves one, Helm several) is sent back
@@ -7814,7 +8334,7 @@ spec: {role: writer, subjects: [carol]}
     /// and the rollback is the store's, bringing back what the revision held.
     #[tokio::test]
     async fn rollout_undo_of_an_annotated_deployment_is_still_the_rollback() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-undo-notes-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-undo-notes");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let mut first = deployment_of("v1");
         first["metadata"]["annotations"] =
@@ -7857,7 +8377,6 @@ spec: {role: writer, subjects: [carol]}
             "a rollback: the first revision again"
         );
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only a name that is a Deployment's name and ten hex digits can be an earlier revision's
@@ -7871,5 +8390,630 @@ spec: {role: writer, subjects: [carol]}
         assert!(!may_be_history("x", Some("x-y-0123456789")));
         assert!(!may_be_history("x", Some("x")));
         assert!(!may_be_history("x", Some("xy-0123456789")));
+    }
+}
+
+/// The rules of the apply path, over generated manifests (kith-rules): what the write path
+/// accepts is read back at every depth, and applying the same file again leaves the stored
+/// object as it was, also for an object as an older version stored it (without managedFields).
+#[cfg(test)]
+mod rules {
+    use super::*;
+    use kith_rules::{Rng, check};
+
+    const KEYS: [&str; 14] = [
+        "name",
+        "port",
+        "protocol",
+        "targetPort",
+        "ports",
+        "selector",
+        "data",
+        "labels",
+        "rules",
+        "host",
+        "paths",
+        "value",
+        "items",
+        "x",
+    ];
+    const WORDS: [&str; 8] = ["", "a", "TCP", "80", "10.0.0.1", "None", "true", "djE="];
+
+    /// The manifest of each kind a client applies: a valid base, which `graft` then changes.
+    fn base(kind: &str) -> Value {
+        let pod = json!({ "restartPolicy": "Never", "containers": [{ "name": "j", "image": "busybox" }] });
+        match kind {
+            "Service" => {
+                json!({ "spec": { "selector": { "app": "web" }, "ports": [{ "port": 80, "protocol": "TCP" }] } })
+            }
+            "ConfigMap" => json!({ "data": { "k": "v" } }),
+            "Secret" => json!({ "data": { "k": "djE=" } }),
+            "PersistentVolumeClaim" => {
+                json!({ "spec": { "accessModes": ["ReadWriteOnce"], "resources": { "requests": { "storage": "1Gi" } } } })
+            }
+            "Deployment" | "StatefulSet" | "DaemonSet" => {
+                json!({ "spec": { "replicas": 1, "selector": { "matchLabels": { "app": "web" } }, "template": { "metadata": { "labels": { "app": "web" } }, "spec": { "containers": [{ "name": "web", "image": "nginx" }] } } } })
+            }
+            "Job" => json!({ "spec": { "template": { "spec": pod } } }),
+            "CronJob" => {
+                json!({ "spec": { "schedule": "* * * * *", "jobTemplate": { "spec": { "template": { "spec": pod } } } } })
+            }
+            "Ingress" => {
+                json!({ "spec": { "rules": [{ "host": "a.example", "http": { "paths": [{ "path": "/", "pathType": "Prefix", "backend": { "service": { "name": "web", "port": { "number": 80 } } } }] } }] } })
+            }
+            "Role" | "ClusterRole" => {
+                json!({ "rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["get"] }] })
+            }
+            "RoleBinding" | "ClusterRoleBinding" => {
+                json!({ "roleRef": { "kind": "Role", "name": "r", "apiGroup": "rbac.authorization.k8s.io" }, "subjects": [{ "kind": "ServiceAccount", "name": "s", "namespace": "default" }] })
+            }
+            "IngressClass" => json!({ "spec": { "controller": "kith.dev/ingress" } }),
+            "PodDisruptionBudget" => {
+                json!({ "spec": { "minAvailable": 1, "selector": { "matchLabels": { "app": "web" } } } })
+            }
+            _ => json!({}),
+        }
+    }
+
+    fn gen_value(rng: &mut Rng, depth: u32) -> Value {
+        match rng.below(if depth == 0 { 4 } else { 7 }) {
+            0 => Value::Null,
+            1 => json!(rng.below(100)),
+            2 => json!(rng.chance(2)),
+            3 => json!(rng.pick(&WORDS)),
+            4 => {
+                let mut items = Vec::new();
+                for _ in 0..rng.below(3) {
+                    items.push(gen_value(rng, depth - 1));
+                }
+                Value::Array(items)
+            }
+            _ => {
+                let mut fields = serde_json::Map::new();
+                for _ in 0..=rng.below(3) {
+                    fields.insert(rng.pick(&KEYS).to_string(), gen_value(rng, depth - 1));
+                }
+                Value::Object(fields)
+            }
+        }
+    }
+
+    /// Puts a random field into a random object of `at`, down to `depth` levels (a list is one of its items).
+    fn graft(rng: &mut Rng, at: &mut Value, depth: u32) {
+        if let Value::Array(items) = at
+            && !items.is_empty()
+        {
+            let one = rng.below(items.len() as u64) as usize;
+            return graft(rng, &mut items[one], depth);
+        }
+        let Some(fields) = at.as_object_mut() else { return };
+        if rng.chance(2) {
+            fields.insert(rng.pick(&KEYS).to_string(), gen_value(rng, 4));
+        }
+        if depth > 0 && !fields.is_empty() {
+            let keys: Vec<String> = fields.keys().cloned().collect();
+            let key = rng.pick(&keys).clone();
+            if let Some(child) = fields.get_mut(&key) {
+                graft(rng, child, depth - 1);
+            }
+        }
+    }
+
+    /// Puts a null over a random field that is there, at any depth (a list is one of its items).
+    fn null_one(rng: &mut Rng, at: &mut Value) {
+        match at {
+            Value::Object(fields) if !fields.is_empty() => {
+                let keys: Vec<String> = fields.keys().cloned().collect();
+                let child = &mut fields[rng.pick(&keys).as_str()];
+                match child {
+                    Value::Object(_) | Value::Array(_) if !rng.chance(6) => null_one(rng, child),
+                    _ => *child = Value::Null,
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                let one = rng.below(items.len() as u64) as usize;
+                null_one(rng, &mut items[one]);
+            }
+            _ => {}
+        }
+    }
+
+    fn gen_manifest(rng: &mut Rng) -> Value {
+        let kinds: Vec<&Kind> = KINDS.iter().filter(|kind| !matches!(kind.held, Held::Made)).collect();
+        let kind = *rng.pick(&kinds);
+        let mut object = base(kind.kind);
+        object["apiVersion"] = version_of(kind.group).into();
+        object["kind"] = kind.kind.into();
+        object["metadata"] = json!({ "name": *rng.pick(&["web", "a-b"]), "namespace": "default" });
+        for _ in 0..rng.below(4) {
+            graft(rng, &mut object, 4);
+        }
+        // A field nested deep: serde_json reads 128 levels, and what the store keeps of an object (with its
+        // managedFields, which follow its field paths) is read back from text, so it can be too deep to read.
+        if rng.chance(4) {
+            let mut chain = json!(1);
+            for _ in 0..110 + rng.below(30) {
+                chain = json!({ "x": chain });
+            }
+            object["x"] = chain;
+        }
+        object
+    }
+
+    /// Smaller manifests: without a field, with a field replaced by null, and with a part of a
+    /// list or a map dropped.
+    fn shrink(value: &Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        match value {
+            Value::Object(fields) => {
+                for key in fields.keys() {
+                    let mut smaller = fields.clone();
+                    smaller.remove(key);
+                    out.push(Value::Object(smaller));
+                }
+                for (key, child) in fields {
+                    for smaller in shrink(child) {
+                        let mut copy = fields.clone();
+                        copy.insert(key.clone(), smaller);
+                        out.push(Value::Object(copy));
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for at in 0..items.len() {
+                    let mut smaller = items.clone();
+                    smaller.remove(at);
+                    out.push(Value::Array(smaller));
+                }
+                for (at, child) in items.iter().enumerate() {
+                    for smaller in shrink(child) {
+                        let mut copy = items.clone();
+                        copy[at] = smaller;
+                        out.push(Value::Array(copy));
+                    }
+                }
+            }
+            Value::Null => {}
+            _ => out.push(Value::Null),
+        }
+        out
+    }
+
+    fn kind_of(manifest: &Value) -> Option<&'static Kind> {
+        KINDS.iter().find(|kind| {
+            manifest["kind"] == kind.kind
+                && manifest["apiVersion"] == version_of(kind.group)
+                && !matches!(kind.held, Held::Made)
+        })
+    }
+
+    /// The write path for one object, as the handler runs it for an apply: the body is what is
+    /// sent, laid over `was` (the stored object, as `raw` gives it), and held as kith resources.
+    fn write(
+        store: &Store,
+        kind: &'static Kind,
+        name: &str,
+        was: Option<Value>,
+        body: &Value,
+    ) -> Result<(Vec<Resource>, Value), String> {
+        let namespace = kind.namespaced.then_some(kith_api::DEFAULT_NAMESPACE);
+        let mut sent = body.clone();
+        sent["apiVersion"] = version_of(kind.group).into();
+        sent["kind"] = kind.kind.into();
+        sent["metadata"]["name"] = name.into();
+        if let Some(sent) = sent.as_object_mut() {
+            sent.remove("status");
+        }
+        let object = apply(was, sent, "rule", &version_of(kind.group), false)
+            .map_err(|_| "the apply refuses the object".to_string())?;
+        let (resources, _) = held_as(store, kind, namespace, name, &object).map_err(|why| why.join("; "))?;
+        Ok((resources, object))
+    }
+
+    fn stored(resources: Vec<Resource>) -> Result<Store, String> {
+        let mut store = Store::default();
+        for resource in resources {
+            store.apply(resource).map_err(|e| e.to_string())?;
+        }
+        Ok(store)
+    }
+
+    /// The stored object of `key`, read back: it must be readable by `raw` and by `served`.
+    fn read_back(store: &Store, key: &str) -> Result<Value, String> {
+        let resource = store.get(key).ok_or_else(|| format!("{key} is not stored"))?;
+        let (_, object) = raw(resource).ok_or_else(|| format!("{key} is stored, but raw cannot read it back"))?;
+        served(resource).ok_or_else(|| format!("{key} is stored, but served cannot read it back"))?;
+        Ok(object)
+    }
+
+    /// `true` when the rule applies: the write path accepts the manifest.
+    fn rule(pair: &(Value, Value)) -> Result<bool, String> {
+        let manifest = &pair.0;
+        // The request is read first: a body that does not parse (serde_json reads 128 levels) is not accepted.
+        if serde_json::from_str::<Value>(&manifest.to_string()).is_err() {
+            return Ok(false);
+        }
+        let Some(kind) = kind_of(manifest) else {
+            return Ok(false);
+        };
+        let name = manifest["metadata"]["name"].as_str().unwrap_or_default().to_string();
+        // A name the store refuses is refused before the write path (the request's checks), so it is not this rule's.
+        let valid = !name.is_empty()
+            && name.len() <= 63
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name.ends_with(|c: char| c.is_ascii_alphanumeric());
+        if !valid {
+            return Ok(false);
+        }
+        let namespace = kind.namespaced.then_some(kith_api::DEFAULT_NAMESPACE);
+        let Ok((first, _)) = write(&Store::default(), kind, &name, None, manifest) else {
+            return Ok(false);
+        };
+        let primary = key(kind, namespace, &name);
+        let store = stored(first)?;
+        let once = read_back(&store, &primary)?;
+        // Applying the same file again leaves the stored object as it is.
+        let (again, _) = write(&store, kind, &name, Some(once.clone()), manifest)
+            .map_err(|why| format!("the same file, accepted once, is refused again: {why}"))?;
+        let twice = read_back(&stored(again)?, &primary)?;
+        if twice != once {
+            return Err(format!(
+                "the second apply changed the stored object:\n    before {once}\n    after  {twice}"
+            ));
+        }
+        // An object an older version stored has no managedFields: the first apply over it may
+        // change it, but a second apply of the same file must not.
+        let mut older = once.clone();
+        older["metadata"]
+            .as_object_mut()
+            .map(|meta| meta.remove("managedFields"));
+        let Ok((from_old, _)) = write(&store, kind, &name, Some(older.clone()), manifest) else {
+            return Err("an object stored by an older version is refused by the same file".into());
+        };
+        let then = read_back(&stored(from_old)?, &primary)?;
+        let (settled, _) = write(&store, kind, &name, Some(then.clone()), manifest)
+            .map_err(|why| format!("the second apply over an older object is refused: {why}"))?;
+        let last = read_back(&stored(settled)?, &primary)?;
+        if last != then {
+            return Err(format!(
+                "over an object an older version stored, the second apply changed it again:\n    after first  {then}\n    after second {last}"
+            ));
+        }
+        second_manager(&once, &pair.1)?;
+        Ok(true)
+    }
+
+    /// Two managers of one object, the second applying a different manifest over the first's result. Refused,
+    /// nothing changes. Taken, every field the first manager owns that the second does not touch (neither it
+    /// nor one of its ancestors or descendants) keeps its value.
+    fn second_manager(once: &Value, second: &Value) -> Result<(), String> {
+        let Ok(taken) = apply(Some(once.clone()), second.clone(), "other", "v1", false) else {
+            return Ok(());
+        };
+        let owned: BTreeSet<Path> = managers(once)
+            .into_iter()
+            .filter(|manager| manager.name == "rule")
+            .flat_map(|manager| manager.fields)
+            .collect();
+        // A null over a field the first manager owns is a conflict, so it is refused above: one taken is a bug.
+        let nulled = nulls_of(second);
+        let touched: Vec<Path> = fields_of(second).into_keys().collect();
+        let (before, after) = (fields_of(once), fields_of(&taken));
+        for at in owned {
+            if nulled.iter().any(|null| at.starts_with(null)) {
+                return Err(format!(
+                    "a null over the first manager's {} was taken without a conflict",
+                    shown(&at)
+                ));
+            }
+            let shared = touched.iter().any(|t| t.starts_with(&at) || at.starts_with(t));
+            if !shared && before.get(&at) != after.get(&at) {
+                return Err(format!(
+                    "the first manager's {} changed under a second manager that does not set it: {:?} became {:?}",
+                    shown(&at),
+                    before.get(&at),
+                    after.get(&at)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Two different manifests of one object (the same kind and name): the second is the first with more
+    /// fields grafted in, and one time in two with a null over one that is there, in a list's item too.
+    fn gen_pair(rng: &mut Rng) -> (Value, Value) {
+        let first = gen_manifest(rng);
+        let mut second = first.clone();
+        for _ in 0..1 + rng.below(3) {
+            graft(rng, &mut second, 4);
+        }
+        if rng.chance(2) {
+            null_one(rng, &mut second);
+        }
+        (first, second)
+    }
+
+    fn shrink_pair(pair: &(Value, Value)) -> Vec<(Value, Value)> {
+        let first = shrink(&pair.0).into_iter().map(|smaller| (smaller, pair.1.clone()));
+        let second = shrink(&pair.1).into_iter().map(|smaller| (pair.0.clone(), smaller));
+        first.chain(second).collect()
+    }
+
+    #[test]
+    fn apply_round_trip_leaves_the_stored_object_unchanged() {
+        let ran = check(
+            "apply then read back then apply again, and a second manager",
+            40,
+            1500,
+            150,
+            gen_pair,
+            shrink_pair,
+            rule,
+        );
+        eprintln!("apply rule: {ran:?}");
+    }
+}
+
+/// The list-level directives of a strategic patch (a `replace` item, a keyed `delete`) and the refusal of
+/// an item a merge-keyed list cannot find again (what Kubernetes answers 422 to).
+#[cfg(test)]
+mod directives {
+    use super::*;
+
+    /// Why a strategic patch of `body` is refused.
+    fn refused(body: Value) -> Option<String> {
+        refused_lists("Pod", "", &body, false)
+    }
+
+    fn live() -> Value {
+        json!({ "containers": [{ "name": "a", "image": "x" }, { "name": "b", "image": "y" }] })
+    }
+
+    #[test]
+    fn strategic_list_directives_replace_and_delete() {
+        // A list-level replace in front of the items: the list is the patch's items, whatever it held.
+        let mut object = live();
+        patched(
+            &mut object,
+            json!({ "containers": [{ "$patch": "replace" }, { "name": "web", "image": "nginx" }] }),
+            true,
+            false,
+        );
+        assert_eq!(object, json!({ "containers": [{ "name": "web", "image": "nginx" }] }));
+
+        // A replace alone empties the list.
+        let mut object = live();
+        patched(
+            &mut object,
+            json!({ "containers": [{ "$patch": "replace" }] }),
+            true,
+            false,
+        );
+        assert_eq!(object, json!({ "containers": [] }));
+
+        // A delete with its key takes that one item out.
+        let mut object = live();
+        patched(
+            &mut object,
+            json!({ "containers": [{ "$patch": "delete", "name": "a" }] }),
+            true,
+            false,
+        );
+        assert_eq!(object, json!({ "containers": [{ "name": "b", "image": "y" }] }));
+    }
+
+    #[test]
+    fn a_keyless_item_in_a_merge_keyed_list_is_refused() {
+        assert!(refused(json!({ "containers": [{ "name": "a" }] })).is_none());
+        assert!(
+            refused(json!({ "containers": [{ "image": "x" }] })).is_some(),
+            "no name"
+        );
+        assert!(refused(json!({ "containers": [{ "$patch": "replace" }, { "name": "a" }] })).is_none());
+        assert!(
+            refused(json!({ "containers": [{ "$patch": "delete" }] })).is_some(),
+            "a delete needs its key"
+        );
+        // Nested, as a pod template has it.
+        let nested = json!({ "spec": { "template": { "spec": { "containers": [{ "image": "x" }] } } } });
+        assert!(refused(nested).is_some());
+        // A list that is not merged by key has no key to need.
+        assert!(refused(json!({ "args": [{ "x": 1 }] })).is_none());
+    }
+
+    #[test]
+    fn apply_refuses_a_keyless_item_in_a_merge_keyed_list() {
+        let config = json!({ "kind": "Pod", "containers": [{ "image": "x" }] });
+        assert!(apply(None, config, "a", "v1", false).is_err());
+    }
+
+    /// A list is asked for its keys by its kind: a NetworkPolicy's port may have no `port`, two of a custom
+    /// resource's `ports` may have one number, and its `env` may be anything. They are taken by an apply
+    /// and by a patch, kept as they are, and the same after the same apply.
+    #[test]
+    fn a_list_of_another_kind_with_a_merged_name_needs_no_key() {
+        let policy = json!({ "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": { "name": "p" },
+            "spec": { "podSelector": {}, "ingress": [{ "ports": [{ "protocol": "TCP" }, { "protocol": "UDP" }] }] } });
+        let custom = json!({ "apiVersion": "example.com/v1", "kind": "Gadget", "metadata": { "name": "g" },
+            "spec": { "ports": [{ "from": 1 }, { "from": 2 }], "env": ["A=1", { "value": "x" }], "volumes": [{}] } });
+        let twice = json!({ "apiVersion": "example.com/v1", "kind": "Gadget", "metadata": { "name": "g" },
+            "spec": { "ports": [{ "port": 1, "of": "a" }, { "port": 1, "of": "b" }] } });
+        for object in [policy, custom, twice] {
+            let kind = object["kind"].as_str().unwrap();
+            assert_eq!(refused_lists(kind, "", &object, false), None, "a patch of {object}");
+            let first = apply(None, object.clone(), "a", "v1", false);
+            let first = first.unwrap_or_else(|no| panic!("{object}: {}", no.why));
+            assert_eq!(first["spec"], object["spec"]);
+            let again = apply(Some(first.clone()), object.clone(), "a", "v1", false);
+            assert_eq!(again.unwrap_or_else(|no| panic!("again: {}", no.why)), first);
+        }
+        // The same lists where they are what the table means.
+        for (kind, spec) in [
+            ("Service", json!({ "ports": [{ "protocol": "TCP" }] })),
+            (
+                "Pod",
+                json!({ "containers": [{ "name": "c", "env": [{ "value": "x" }] }] }),
+            ),
+            (
+                "ServiceAccount",
+                json!({ "imagePullSecrets": [{ "name": "a" }, { "name": "a" }] }),
+            ),
+        ] {
+            assert!(refused_lists(kind, "", &spec, true).is_some(), "{kind} {spec}");
+        }
+    }
+
+    /// A server-side apply takes no directive: one would take away what another manager set, and no conflict
+    /// would say so. (Kubernetes knows no such field of the object, and refuses it.)
+    #[test]
+    fn an_apply_takes_no_directive_of_a_strategic_patch() {
+        let pod = |spec: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": spec });
+        let web = json!({ "name": "web", "image": "nginx" });
+        let first = apply(None, pod(json!({ "containers": [web] })), "a", "v1", false).unwrap();
+        for spec in [
+            json!({ "containers": [{ "name": "web", "$patch": "delete" }] }),
+            json!({ "containers": [{ "$patch": "replace" }] }),
+            json!({ "containers": [{ "name": "web", "$retainKeys": ["name"] }] }),
+            json!({ "$patch": "replace" }),
+            json!({ "$setElementOrder/containers": [{ "name": "web" }] }),
+            json!({ "$deleteFromPrimitiveList/finalizers": ["x"] }),
+        ] {
+            for force in [false, true] {
+                let no = apply(Some(first.clone()), pod(spec.clone()), "b", "v1", force);
+                let no = no.expect_err(&format!("{spec} is taken"));
+                assert_eq!(no.code, StatusCode::UNPROCESSABLE_ENTITY, "{spec}: {}", no.why);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod nulls {
+    use super::*;
+
+    fn object(data: Value) -> Value {
+        json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": "x", "namespace": "default" }, "data": data })
+    }
+
+    /// A null in an apply is the wish to remove the field. Over a field another manager owns it is a conflict
+    /// (409 naming the manager) unless forced, and forced it takes the field away and the other manager's
+    /// ownership of it.
+    #[test]
+    fn a_null_over_another_managers_field_is_a_conflict_unless_forced() {
+        let first = apply(None, object(json!({ "k": "v" })), "a", "v1", false).unwrap();
+        let refused = apply(Some(first.clone()), object(json!({ "k": null })), "b", "v1", false).unwrap_err();
+        assert_eq!(
+            refused.code,
+            StatusCode::CONFLICT,
+            "a null over another manager's field: {}",
+            refused.why
+        );
+        assert!(refused.why.contains('a'), "it names the manager: {}", refused.why);
+
+        let forced = apply(Some(first), object(json!({ "k": null })), "b", "v1", true).unwrap();
+        assert!(
+            forced.pointer("/data/k").is_none(),
+            "forced, the null takes the field away"
+        );
+        let owned = vec!["f:data".to_string(), "f:k".to_string()];
+        assert!(
+            !managers(&forced)
+                .iter()
+                .any(|m| m.name == "a" && m.fields.contains(&owned)),
+            "and the first manager no longer owns it"
+        );
+    }
+
+    /// The same in an item of a keyed list, at any depth: a container's field, a mapping of it whole, and an env
+    /// item's. The item is merged by its key, so its null removes the first manager's field.
+    #[test]
+    fn a_null_in_a_keyed_item_over_another_managers_field_is_a_conflict_unless_forced() {
+        let web = |container: Value| {
+            json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web", "namespace": "default" },
+                "spec": { "template": { "spec": { "containers": [container] } } } })
+        };
+        let first = web(
+            json!({ "name": "web", "image": "nginx", "resources": { "limits": { "cpu": "1" } },
+            "env": [{ "name": "A", "value": "1" }], "ports": [{ "containerPort": 80, "hostPort": 8080 }] }),
+        );
+        let first = apply(None, first, "a", "apps/v1", false).unwrap();
+        for (nulled, at) in [
+            (json!({ "name": "web", "resources": null }), "/resources"),
+            (
+                json!({ "name": "web", "resources": { "limits": null } }),
+                "/resources/limits",
+            ),
+            (json!({ "name": "web", "env": null }), "/env"),
+            (
+                json!({ "name": "web", "env": [{ "name": "A", "value": null }] }),
+                "/env/0/value",
+            ),
+            (
+                json!({ "name": "web", "ports": [{ "containerPort": 80, "hostPort": null }] }),
+                "/ports/0/hostPort",
+            ),
+        ] {
+            let no = apply(Some(first.clone()), web(nulled.clone()), "b", "apps/v1", false);
+            let no = no.expect_err(&format!("{nulled} is taken with no conflict"));
+            assert_eq!(no.code, StatusCode::CONFLICT, "{nulled}: {}", no.why);
+            assert!(no.why.contains("with \"a\""), "it names the manager: {}", no.why);
+
+            let forced = apply(Some(first.clone()), web(nulled.clone()), "b", "apps/v1", true).unwrap();
+            let at = format!("/spec/template/spec/containers/0{at}");
+            assert!(first.pointer(&at).is_some() && forced.pointer(&at).is_none(), "{at}");
+            // What the first manager has left is there, and what went is no longer its.
+            let held = fields_of(&forced);
+            for manager in managers(&forced) {
+                assert!(
+                    manager.fields.iter().all(|at| held.contains_key(at)),
+                    "{nulled}: {}",
+                    manager.name
+                );
+            }
+        }
+        // Over a field that nobody set it removes nothing.
+        let none = web(json!({ "name": "web", "command": null, "env": [{ "name": "A", "valueFrom": null }] }));
+        assert!(apply(Some(first), none, "b", "apps/v1", false).is_ok());
+    }
+
+    /// A mapping laid over another manager's list or scalar takes it away, whether it sets a field or only
+    /// has nulls: a conflict, unless forced.
+    #[test]
+    fn a_mapping_over_another_managers_list_or_scalar_is_a_conflict_unless_forced() {
+        let service =
+            |spec: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "x" }, "spec": spec });
+        let first = service(json!({ "ports": [{ "port": 80 }], "type": "ClusterIP", "selector": {} }));
+        let first = apply(None, first, "a", "v1", false).unwrap();
+        for (over, at) in [
+            (json!({ "ports": { "x": 1 } }), "/spec/ports/0"),
+            (json!({ "ports": { "x": null } }), "/spec/ports/0"),
+            (json!({ "ports": {} }), "/spec/ports/0"),
+            (json!({ "type": { "x": 1 } }), "/spec/type"),
+            (json!({ "type": { "x": null } }), "/spec/type"),
+        ] {
+            let no = apply(Some(first.clone()), service(over.clone()), "b", "v1", false);
+            let no = no.expect_err(&format!("{over} is taken with no conflict"));
+            assert_eq!(no.code, StatusCode::CONFLICT, "{over}: {}", no.why);
+            let forced = apply(Some(first.clone()), service(over.clone()), "b", "v1", true).unwrap();
+            assert_ne!(first.pointer(at), forced.pointer(at), "{over}");
+        }
+        // Items over a mapping: the other way round.
+        let mapped = apply(None, service(json!({ "ports": { "x": 1 } })), "a", "v1", false).unwrap();
+        let items = service(json!({ "ports": [{ "port": 80 }] }));
+        let no = apply(Some(mapped), items, "b", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
+        // A null in a mapping that is empty removes nothing.
+        let none = service(json!({ "selector": { "x": null } }));
+        assert!(apply(Some(first), none, "b", "v1", false).is_ok());
+    }
+
+    /// A null over a field nobody manages removes nothing and is no conflict.
+    #[test]
+    fn a_null_over_an_unowned_field_is_no_conflict() {
+        let first = apply(None, object(json!({ "k": "v" })), "a", "v1", false).unwrap();
+        assert!(apply(Some(first), object(json!({ "other": null })), "b", "v1", false).is_ok());
     }
 }

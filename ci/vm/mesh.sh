@@ -24,7 +24,7 @@ for r in sorted((r for r in found if r["kind"] == "Node"), key=lambda r: r["meta
                 [ "$waited" -lt 120 ] || fail "the nodes started with no --mesh and no switch: they say '$said', not 'n1 - n2 - '"
                 sleep 1
             done
-            ! grep -aq 'kithd: mesh address' "$work/n1.log" "$work/n2.log" || fail "a node brought the mesh up with the switch off: $(grep -a 'kithd: mesh' "$work"/n?.log)"
+            [ "$(logs_said G 'kithd: mesh address' "$work/n1.log" "$work/n2.log")" -eq 0 ] || fail "a node brought the mesh up with the switch off: $(grep -a 'kithd: mesh' "$work"/n?.log)"
             # A pod on each node, and a Service whose only replica is on n2.
             cat >"$work/apply.json" <<EOF
 [{"apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"on-n1"},"spec":{"node":"n1","path":"pod"}},
@@ -51,7 +51,7 @@ EOF
                 sleep 1
             done
             for n in 1 2; do
-                grep -aq 'kithd: mesh address .* on kith0' "$work/n$n.log" || fail "n$n did not say its mesh address on kith0: $(grep -a 'mesh' "$work/n$n.log")"
+                said_in "$work/n$n.log" 'kithd: mesh address .* on kith0' || fail "n$n did not say its mesh address on kith0: $(grep -a 'mesh' "$work/n$n.log")"
             done
             # The Service has its address in the mesh's /48, as the nodes do.
             waited=0

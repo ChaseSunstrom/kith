@@ -357,24 +357,57 @@ fn examples_and_schemas() {
 
 #[test]
 fn a_silent_daemon_times_out() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
     let sb = Sandbox::short("silent");
     let socket = sb.path().join("kithd.sock");
-    // Accepts connections (the kernel does) and never answers.
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let began = std::time::Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kith"))
         .args(["--timeout", "1", "get"])
         .env("KITH_SOCKET", &socket)
         .env_remove("KITH_STORE")
-        .output()
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    // Process startup on a busy builder is separate from waiting on a silent
+    // socket. Hold the connection without replying. Bound both waits even if
+    // the CLI stops timing out entirely.
+    let start = Instant::now();
+    let _silent = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && start.elapsed() < Duration::from_secs(30)
+                    && child.try_wait().unwrap().is_none() =>
+            {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("waiting for the CLI to connect: {e}");
+            }
+        }
+    };
+    let connected = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if connected.elapsed() >= Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the CLI did not time out on the silent connection");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8(out.stderr).unwrap();
     assert_eq!(
         err,
         "error: kithd has not answered for 1 s (--timeout sets how long to wait)\n"
     );
-    assert!(began.elapsed() < std::time::Duration::from_secs(10));
 }
 
 /// `kith node encrypt` against a stand-in kithd on a socket: it asks the route the node serves, the
@@ -1749,11 +1782,11 @@ fn admin_key_refuses_an_empty_passphrase_and_writes_nothing() {
             !out.status.success(),
             "{input:?}: an empty passphrase must be refused: {err}"
         );
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "{input:?}: nothing is written: {:?}",
-            seen.lock().unwrap()
-        );
+        assert!(err.contains("no passphrase was given"), "{input:?}: {err}");
+        // A read checks whether the existing key needs replacing. Both
+        // forms of empty input must stop there.
+        let calls = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(calls, ["GET /v1/resources?kind=Cluster "], "{input:?}");
     }
 }
 
@@ -2296,7 +2329,12 @@ fn backup_now_waits_for_the_requested_archive() {
         };
         serde_json::json!({"status":{"tried":98,"backups":[{"at":at}]}}).to_string()
     });
-    let (code, out, err) = kith_at(&socket.0, &["backup", "now", "nightly", "-n", "team", "--timeout", "5"]);
+    // Exercise a stale archive followed by the requested one. Only the
+    // separate timeout case below needs a short deadline.
+    let (code, out, err) = kith_at(
+        &socket.0,
+        &["backup", "now", "nightly", "-n", "team", "--timeout", "30"],
+    );
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("nightly") && out.contains("101"), "{out}");
     let calls = seen.lock().unwrap();
@@ -2308,7 +2346,9 @@ fn backup_now_waits_for_the_requested_archive() {
 
 #[test]
 fn backup_now_reports_a_failed_try_and_times_out_without_a_second_request() {
-    for (tag, tried, expected) in [("failed", 100, "archive failed"), ("waiting", 98, "timeout")] {
+    // Only the still-waiting case needs a short deadline. A busy host may
+    // take over a second to serve even the first reply.
+    for (tag, tried, timeout, expected) in [("failed", 100, "30", "archive failed"), ("waiting", 98, "1", "timeout")] {
         let sb = Sandbox::short(tag);
         let (socket, seen) = fake_kithd(&sb, move |method, _, _| {
             if method == "POST" {
@@ -2316,7 +2356,7 @@ fn backup_now_reports_a_failed_try_and_times_out_without_a_second_request() {
             }
             serde_json::json!({"status":{"tried":tried,"message":"archive failed"}}).to_string()
         });
-        let (code, _, err) = kith_at(&socket.0, &["backup", "now", "nightly", "--timeout", "1"]);
+        let (code, _, err) = kith_at(&socket.0, &["backup", "now", "nightly", "--timeout", timeout]);
         assert_ne!(code, 0);
         assert!(err.contains(expected), "{err}");
         let calls = seen.lock().unwrap();

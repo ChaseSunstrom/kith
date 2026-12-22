@@ -19,6 +19,7 @@ pub const CGROUP: &str = "/sys/fs/cgroup/kith";
 /// address only IPv6 ones ([`program`], [`program4`]). The root part makes the programs of these
 /// (`Request::ServiceTable`), so they cross the socket as they are.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub service: (IpAddr, u16),
     pub here: Vec<SocketAddr>,
@@ -164,6 +165,7 @@ pub struct Attached {
 
 impl Attached {
     /// Both, or the first error.
+    #[cfg(test)]
     pub fn all(self) -> std::io::Result<()> {
         self.v6.and(self.v4)
     }
@@ -184,6 +186,30 @@ pub fn put(v4: bool, program: &[u8]) -> std::io::Result<()> {
     }
 }
 
+/// What ends the error of an emptying that failed where the kernel has no such program at all: nothing
+/// is left to empty, as after one that worked. (In words, for the error crosses the root part's socket
+/// as its text.)
+pub(super) const NONE_THERE: &str = "; the kernel has no such program here";
+
+/// The error `e` of putting a program, said to be of nothing where it was an emptying (`empty`) and the
+/// kernel, asked, has none (`v4`: the IPv4 one) on the containers' cgroup.
+pub fn refused(e: String, empty: bool, v4: bool) -> String {
+    let none = || match File::open(CGROUP) {
+        Ok(cgroup) => kith_dm_sys::connect_filters(&cgroup, v4).is_ok_and(|there| there == 0),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    match empty && none() {
+        true => e + NONE_THERE,
+        false => e,
+    }
+}
+
+/// Whether the kernel may still have a program after an emptying that came to `said`: not when it was
+/// emptied, nor when there is none ([`refused`]).
+pub fn left(said: &std::io::Result<()>) -> bool {
+    said.as_ref().is_err_and(|e| !e.to_string().ends_with(NONE_THERE))
+}
+
 /// Put both programs for `entries` through `put` (`true` for the IPv4 one): the IPv6 one first. The
 /// program itself is made from the entries where `put` is (the root part), so a test can have one refused.
 pub fn attach_with(entries: &[Entry], put: impl Fn(bool, &[Entry]) -> std::io::Result<()>) -> Attached {
@@ -197,6 +223,15 @@ pub fn attach_with(entries: &[Entry], put: impl Fn(bool, &[Entry]) -> std::io::R
 mod tests {
     use super::*;
     use std::net::Ipv6Addr;
+
+    /// An entry crosses the socket as the other requests do: a field it does not know is refused.
+    #[test]
+    fn an_entry_with_an_unknown_field_is_refused() {
+        let known = r#"{"service":["fd00::1",80],"here":[],"all":0,"elsewhere":null}"#;
+        assert!(serde_json::from_str::<Entry>(known).is_ok());
+        let extra = r#"{"service":["fd00::1",80],"here":[],"all":0,"elsewhere":null,"hereafter":1}"#;
+        assert!(serde_json::from_str::<Entry>(extra).is_err());
+    }
 
     /// What a connect() to `to` over `protocol` from the namespace `netns` becomes, as
     /// the kernel would run `program` on it, with `random` what bpf_get_prandom_u32 says;

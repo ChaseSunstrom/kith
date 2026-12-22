@@ -143,6 +143,11 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entry_time: Option<u64>,
+    /// Whether the rules of format 6 run ([`Store::guard`]): until then none of them is. Not
+    /// written while false, so a store from before is written as it was.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    guarded: bool,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -415,6 +420,18 @@ impl Store {
         Ok(())
     }
 
+    /// From here on the rules of format 6 run (the mark, [`Store::guard`]'s caller, is once).
+    #[cfg(feature = "signing")]
+    pub fn guard(&mut self) {
+        self.guarded = true;
+    }
+
+    /// Whether [`Store::guard`] was done.
+    #[cfg(feature = "signing")]
+    pub fn guarded(&self) -> bool {
+        self.guarded
+    }
+
     /// Keep the signers' books, format and entry time of `from`: what an
     /// import brings in is a store, not the cluster's record of what was signed.
     #[cfg(feature = "signing")]
@@ -422,6 +439,7 @@ impl Store {
         self.signers = from.signers;
         self.checked = from.checked;
         self.entry_time = from.entry_time;
+        self.guarded = from.guarded;
     }
 
     /// Would [`Store::nonce`] take `nonce`? The same refusals, nothing changed.

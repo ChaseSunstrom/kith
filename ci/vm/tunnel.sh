@@ -40,7 +40,7 @@ EOF
                 -serial "file:$work/n9.log" -monitor "unix:$work/keys9,server,nowait" </dev/null >/dev/null 2>&1 8>&- &
             vms="$vms $!"
             waited=0
-            until grep -aq 'init: ready' "$work/n9.log" 2>/dev/null; do
+            until said_in "$work/n9.log" 'init: ready' 2>/dev/null; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 120 ] || fail "the WireGuard provider did not start"
                 sleep 1
@@ -65,13 +65,13 @@ EOF
             # The tunnel up and no pod yet: the provider, knocking on kithd's API at the node's
             # end of the tunnel all along, is never answered.
             waited=0
-            until grep -aq 'kithd: exit vpn: tunnel kx[0-9]* up' "$work/n1.log"; do
+            until said_in "$work/n1.log" 'kithd: exit vpn: tunnel kx[0-9]* up'; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 120 ] || fail "the Exit's tunnel did not come up: $(grep -a 'kithd: exit' "$work/n1.log")"
                 sleep 1
             done
             sleep 10
-            grep -aq 'knock: 10.2.0.2:7443' "$work/n9.log" || fail "the provider never knocked on the node's end of the tunnel"
+            said_in "$work/n9.log" 'knock: 10.2.0.2:7443' || fail "the provider never knocked on the node's end of the tunnel"
             ! grep -a 'knock: 10.2.0.2:7443 answered' "$work/n9.log" || fail "the node answered its VPN provider on kithd's API, before any pod"
             cat >"$work/apply.json" <<EOF
 [{"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"probe","namespace":"media"},"spec":{"template":{"pod":true,"exit":"vpn","containers":[
@@ -106,9 +106,9 @@ EOF
             probes "$up" "the tunnel up: the pod reaches outside and its names through it, IPv6 nowhere and its node's DNS not at all"
             published "the tunnel up"
             # Its names were asked of the provider, over UDP and over TCP, and never of its node.
-            grep -aq 'dns: udp kithleak-[0-9]' "$work/n9.log" || fail "the provider was never asked the pod's names over UDP"
-            grep -aq 'dns: tcp kithleak-tcp-' "$work/n9.log" || fail "the provider was never asked the pod's names over TCP"
-            ! grep -aq 'kithleak-node' "$work/n9.log" || fail "a name the pod asked of its node reached the provider"
+            said_in "$work/n9.log" 'dns: udp kithleak-[0-9]' || fail "the provider was never asked the pod's names over UDP"
+            said_in "$work/n9.log" 'dns: tcp kithleak-tcp-' || fail "the provider was never asked the pod's names over TCP"
+            ! said_in "$work/n9.log" 'kithleak-node' || fail "a name the pod asked of its node reached the provider"
 
             # The provider stops answering: nothing of the pod's reaches anywhere, and its
             # published web goes on answering; then back.
@@ -122,7 +122,7 @@ EOF
             secret 6
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the provider's changed Secret was not applied"
             waited=0
-            until [ "$(grep -ac 'kithd: exit vpn: tunnel kx[0-9]* up' "$work/n1.log")" -ge 2 ]; do
+            until [ "$(said_count "$work/n1.log" 'kithd: exit vpn: tunnel kx[0-9]* up' G)" -ge 2 ]; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 120 ] || fail "the Secret changed, and the tunnel was not made again: $(grep -a 'kithd: exit' "$work/n1.log")"
                 sleep 1

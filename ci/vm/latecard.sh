@@ -8,14 +8,14 @@
             # find it within its 5 s scan, bring it up, and ask its network for an address.
             # (Waited for: the lease of the card of the boot may come a moment after the node is up.)
             waited=0
-            until [ "$(grep -ac 'kithd: init: eth[0-9]* has .* by DHCP' "$work/n1.log")" -ge 1 ]; do
+            until [ "$(said_count "$work/n1.log" 'kithd: init: eth[0-9]* has .* by DHCP' G)" -ge 1 ]; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 60 ] || fail "no card of the boot had a DHCP lease in 30 s: $(grep -a 'kithd: init:' "$work/n1.log" | tail -n 5)"
                 sleep 0.5
             done
-            kept=$(grep -ac 'kithd: init: eth[0-9]* has .* by DHCP' "$work/n1.log")
+            kept=$(said_count "$work/n1.log" 'kithd: init: eth[0-9]* has .* by DHCP' G)
             [ "$kept" = 1 ] || fail "before the plug, $kept cards had a lease, not the one: $(grep -a 'kithd: init:' "$work/n1.log" | tail -n 5)"
-            ! grep -aq 'came after boot' "$work/n1.log" || fail "a card came after boot before any was plugged: $(grep -a 'came after boot' "$work/n1.log")"
+            ! said_in "$work/n1.log" 'came after boot' || fail "a card came after boot before any was plugged: $(grep -a 'came after boot' "$work/n1.log")"
             # NAME: a monitor command, to the node.
             # (-t 1: it waits a second for the monitor's answer, which it keeps in $said_by_monitor.)
             monitor() { said_by_monitor=$(printf '%s\n' "$1" | socat -t 1 - "unix-connect:$work/keys1" 2>&1 | tr -d '\r'); }
@@ -50,16 +50,16 @@ EOF
             monitor 'device_add virtio-net-pci,netdev=late,id=latenic,bus=rp1,mac=52:54:00:00:0b:01'
             device_said=$said_by_monitor
             plugged=$(date +%s%N)
-            until grep -aq 'kithd: init: eth[0-9]* came after boot' "$work/n1.log" \
-                && grep -aq 'kithd: init: eth[0-9]* has .* by DHCP' "$work/n1.log" \
-                && [ "$(grep -ac 'kithd: init: eth[0-9]* has .* by DHCP' "$work/n1.log")" -gt "$kept" ]; do
+            until said_in "$work/n1.log" 'kithd: init: eth[0-9]* came after boot' \
+                && said_in "$work/n1.log" 'kithd: init: eth[0-9]* has .* by DHCP' \
+                && [ "$(said_count "$work/n1.log" 'kithd: init: eth[0-9]* has .* by DHCP' G)" -gt "$kept" ]; do
                 [ $(($(date +%s%N) - plugged)) -lt 10000000000 ] || { monitor 'info network'; read_net netfail || true; fail "10 s after the plug the new card had no lease: $(grep -a 'kithd: init:' "$work/n1.log" | tail -n 5); the monitor said to netdev_add: $netdev_said; to device_add: $device_said; of the network: $said_by_monitor; what the node's cards are: $net; what the kernel said of PCI: $(grep -aiE '_OSC|hotplug|pciehp|pcieport|acpiphp|pci 0000:01|virtio_net' "$work/n1.log" | tail -n 16); the log's end: $(tail -n 12 "$work/n1.log")"; }
                 sleep 0.1
             done
             took=$((($(date +%s%N) - plugged) / 1000000))
-            late=$(grep -ao 'kithd: init: eth[0-9]* came after boot' "$work/n1.log" | head -n 1 | cut -d ' ' -f 3)
-            [ "$(grep -ac 'came after boot' "$work/n1.log")" = 1 ] || fail "more than one card came after boot: $(grep -a 'came after boot' "$work/n1.log")"
-            grep -aq "kithd: init: $late has .* by DHCP" "$work/n1.log" || fail "the late card $late took no lease: $(grep -a 'by DHCP' "$work/n1.log")"
+            late=$(console_lines "$work/n1.log" | grep -ao 'kithd: init: eth[0-9]* came after boot' | head -n 1 | cut -d ' ' -f 3)
+            [ "$(said_count "$work/n1.log" 'came after boot' G)" = 1 ] || fail "more than one card came after boot: $(grep -a 'came after boot' "$work/n1.log")"
+            said_in "$work/n1.log" "kithd: init: $late has .* by DHCP" || fail "the late card $late took no lease: $(grep -a 'by DHCP' "$work/n1.log")"
             echo "vm.sh: $late, plugged in after the boot, had a DHCP lease $took ms later" >&2
             # What the host's network is, read by an exec unit: a global address from QEMU's router
             # advertisement (the kernel's SLAAC, kithd asked nothing) on the card that is up since boot,
@@ -71,7 +71,7 @@ EOF
             # has both from the boot card, so the late card's are not used (the resolv.conf below
             # lists 10.0.2.3 alone), and the default routes are what they were.
             [ "$(printf '%s\n' "$net" | grep -o 'default: [a-z0-9]* [0-9A-F]*' | sort || true)" = "$routes_before" ] || fail "the late card changed the default routes: before: $routes_before; after: $net"
-            grep -aq "kithd: init: $late has 10.0.3.[0-9]*/24 by DHCP" "$work/n1.log" || fail "the late card $late did not take a lease of the 10.0.3.0/24 network: $(grep -a 'by DHCP' "$work/n1.log")"
+            said_in "$work/n1.log" "kithd: init: $late has 10.0.3.[0-9]*/24 by DHCP" || fail "the late card $late did not take a lease of the 10.0.3.0/24 network: $(grep -a 'by DHCP' "$work/n1.log")"
             [ "$(printf '%s\n' "$net" | grep -o 'resolv: [0-9.]*' | sort -u)" = 'resolv: 10.0.2.3' ] || fail "/run/resolv.conf does not list the DHCP server alone: $net; kithd said: $(grep -a 'kithd: init:' "$work/n1.log")"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
             echo "vm.sh: ok: one node: a card plugged in after the boot ($late) was brought up and took a DHCP lease in $took ms; eth1 had a SLAAC address with nothing asked; /run/resolv.conf listed the DHCP-given server"

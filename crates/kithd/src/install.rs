@@ -1417,8 +1417,7 @@ mod tests {
 
     #[test]
     fn install_lists_disks_but_never_the_one_it_runs_from() {
-        let sys = std::env::temp_dir().join(format!("kith-install-sys-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sys);
+        let sys = crate::scratch::Scratch::new("kith-install-sys");
         for (name, size, ro) in [
             ("sda", "2048", "0"),
             ("vda", "4096", "0"),
@@ -1445,13 +1444,11 @@ mod tests {
         assert_eq!(names(None), ["sda", "vda"]);
         assert_eq!(names(Some("sda")), ["vda"]);
         assert_eq!(disks(&sys, None)[0].to_string(), "sda (0.0 GB, Stick)");
-        std::fs::remove_dir_all(&sys).unwrap();
     }
 
     #[test]
     fn serial_names_a_disk_whatever_the_kernel_calls_it() {
-        let sys = std::env::temp_dir().join(format!("kith-install-serial-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sys);
+        let sys = crate::scratch::Scratch::new("kith-install-serial");
         for name in ["nvme0n1", "vda", "sda", "sdb"] {
             std::fs::create_dir_all(sys.join(name).join("device")).unwrap();
             std::fs::create_dir_all(sys.join(name).join("queue")).unwrap();
@@ -1464,7 +1461,6 @@ mod tests {
         std::fs::write(sys.join("vda/serial"), "vd-two").unwrap();
         std::fs::write(sys.join("sda/device/vpd_pg80"), b"\0\x80\0\x0cSCSI-ONE  \0\0").unwrap();
         let found = disks(&sys, None);
-        std::fs::remove_dir_all(&sys).unwrap();
         let serials: Vec<_> = found.iter().map(|d| (d.name.as_str(), d.serial.as_str())).collect();
         assert_eq!(
             serials,
@@ -1507,8 +1503,7 @@ mod tests {
 
     #[test]
     fn only_never_picks_a_removable_disk() {
-        let sys = std::env::temp_dir().join(format!("kith-install-removable-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sys);
+        let sys = crate::scratch::Scratch::new("kith-install-removable");
         // A stick seen first (sda), then the machine's own disk (sdb), then a card reader (sdc).
         for (name, size, removable) in [
             ("sda", "2000000000", "1"),
@@ -1536,7 +1531,6 @@ mod tests {
             refused.contains("sda") && refused.contains("sdc") && refused.contains("removable"),
             "{refused}"
         );
-        std::fs::remove_dir_all(&sys).unwrap();
     }
 
     #[test]
@@ -1558,8 +1552,7 @@ mod tests {
 
     #[test]
     fn a_disk_that_changed_size_is_not_written() {
-        let sys = std::env::temp_dir().join(format!("kith-install-resized-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sys);
+        let sys = crate::scratch::Scratch::new("kith-install-resized");
         std::fs::create_dir_all(sys.join("sdb")).unwrap();
         std::fs::write(sys.join("sdb/size"), "4000000000").unwrap();
         std::fs::write(sys.join("sdb/ro"), "0").unwrap();
@@ -1584,7 +1577,6 @@ mod tests {
         // A disk whose size can no longer be read is refused as well.
         std::fs::remove_dir_all(sys.join("sdb")).unwrap();
         assert!(size_unchanged(&sys, &planned).is_err());
-        std::fs::remove_dir_all(&sys).unwrap();
     }
 
     /// An empty ip is no ip: no --advertise word (it was `--advertise :7443`); an ip whose
@@ -1644,15 +1636,13 @@ mod tests {
         );
 
         // A disk whose sysfs has no removable file is not known to be fixed: never the one `only` means.
-        let sys = std::env::temp_dir().join(format!("kith-install-noremovable-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sys);
+        let sys = crate::scratch::Scratch::new("kith-install-noremovable");
         std::fs::create_dir_all(sys.join("sda")).unwrap();
         std::fs::write(sys.join("sda/size"), "4000000000").unwrap();
         std::fs::write(sys.join("sda/ro"), "0").unwrap();
         let unknown = disks(&sys, None);
         assert!(unknown[0].removable);
         assert!(config("disk: only\n", &unknown).unwrap_err().contains("removable"));
-        std::fs::remove_dir_all(&sys).unwrap();
 
         // `only` is for a machine with one disk; a name must be one that is there.
         assert_eq!(config("disk: only\n", &two[..1]).unwrap().0.name, "sda");
@@ -1908,8 +1898,7 @@ mod tests {
     /// The sector size is read from the disk's own queue file, where the kernel says it.
     #[test]
     fn disks_read_the_logical_sector_size_from_sysfs() {
-        let dir = std::env::temp_dir().join(format!("kith-install-sys-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-install-sys");
         for (name, queue) in [("sda", Some("4096")), ("sdb", None)] {
             let block = dir.join(name);
             std::fs::create_dir_all(block.join("queue")).unwrap();
@@ -1921,7 +1910,6 @@ mod tests {
         let found = disks(&dir, None);
         let size = |name: &str| found.iter().find(|disk| disk.name == name).unwrap().logical_block;
         assert_eq!((size("sda"), size("sdb")), (4096, 0));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A disk image of 64 sectors with a GPT whose third partition is `config`, 4 sectors at sector 40.
@@ -1953,8 +1941,7 @@ mod tests {
     /// and one a byte under it is written and reads back whole (T-1574).
     #[test]
     fn a_config_of_64_kib_or_more_is_refused_and_one_under_is_written_whole() {
-        let dir = std::env::temp_dir().join(format!("kith-install-long-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-install-long");
         // A 1 MiB disk, and a config partition of 256 KiB at sector 40.
         std::fs::write(dir.join("image"), image_of("config", 2048, 40, 551)).unwrap();
         std::fs::write(dir.join("disk"), vec![0x5a; 1 << 20]).unwrap();
@@ -1986,7 +1973,6 @@ mod tests {
             "the config was cut or moved"
         );
         assert!(wrote[at + under.len()..at + (64 << 10)].iter().all(|byte| *byte == 0));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A reused disk: what it held past the image (an older install's state, someone's
@@ -1994,8 +1980,7 @@ mod tests {
     /// it later shows none of it; the disk keeps its size.
     #[test]
     fn write_zeroes_what_a_reused_disk_held_past_the_image() {
-        let dir = std::env::temp_dir().join(format!("kith-install-reused-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-install-reused");
         std::fs::write(dir.join("image"), image("config")).unwrap();
         // (Not a multiple of the copy's block, nor of a sector: the end is zeroed to the byte.)
         std::fs::write(dir.join("disk"), vec![0x5a; (3 << 20) + 777]).unwrap();
@@ -2034,7 +2019,6 @@ mod tests {
         let wrote = std::fs::read(dir.join("disk")).unwrap();
         assert_eq!(wrote.len(), (3 << 20) + 777);
         assert!(wrote[64 * 512..].iter().all(|byte| *byte == 0));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The caller is told each change of the percent, and no other call: a block that moves the
@@ -2054,8 +2038,7 @@ mod tests {
     /// the image itself is not touched (T-1354).
     #[test]
     fn zero_after_reports_each_step_up_to_100() {
-        let dir = std::env::temp_dir().join(format!("kith-install-clear-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-install-clear");
         std::fs::write(dir.join("disk"), vec![0x5a; (3 << 20) + 777]).unwrap();
         let mut disk = std::fs::OpenOptions::new()
             .read(true)
@@ -2076,13 +2059,11 @@ mod tests {
             wrote[..64 * 512].iter().all(|byte| *byte == 0x5a),
             "the image was touched"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn install_copies_the_image_and_writes_the_config_where_its_table_says() {
-        let dir = std::env::temp_dir().join(format!("kith-install-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-install");
         let open = |name: &str, bytes: &[u8]| {
             std::fs::write(dir.join(name), bytes).unwrap();
             std::fs::OpenOptions::new()
@@ -2142,7 +2123,6 @@ mod tests {
                 .unwrap_err()
                 .contains("no partition table")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `bytes` as a file in `dir`, open to read and write.
@@ -2160,7 +2140,7 @@ mod tests {
 
     #[test]
     fn install_config_image_never_echoes_the_token_and_takes_raw_images_only() {
-        let dir = std::env::temp_dir().join(format!("kith-config-image-secret-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kith-config-image-secret");
         let made = opened(&dir, "made", &image("config"));
         // A mistyped key under `join:` is a YAML error on the line that holds the token.
         let bad = "disk: sda\njoin:\n  address: 10.0.0.1:7443\n  tokne: abc.def-node\n  token: abc.def-node\n"; // pragma: allowlist secret
@@ -2172,12 +2152,11 @@ mod tests {
         // A qcow2 is told to be raw.
         let qcow2 = opened(&dir, "qcow2", b"QFI\xfb\0\0\0\x03 and the rest");
         assert!(config_image(&qcow2, NODE).unwrap_err().contains("give a raw image"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn install_config_image_writes_what_the_installer_would() {
-        let dir = std::env::temp_dir().join(format!("kith-config-image-same-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kith-config-image-same");
         let source = image("config");
         let made = opened(&dir, "made", &source);
         let said = config_image(&made, NODE).unwrap();
@@ -2191,12 +2170,11 @@ mod tests {
             std::fs::read(dir.join("made")).unwrap(),
             std::fs::read(dir.join("disk")).unwrap()
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn install_config_image_refuses_encrypt_and_size() {
-        let dir = std::env::temp_dir().join(format!("kith-config-image-refuse-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kith-config-image-refuse");
         let source = image("config");
         let made = opened(&dir, "made", &source);
         for (yaml, word) in [
@@ -2212,12 +2190,11 @@ mod tests {
             source,
             "a refusal writes nothing"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn install_config_image_leaves_the_rest_of_the_image_alone() {
-        let dir = std::env::temp_dir().join(format!("kith-config-image-rest-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kith-config-image-rest");
         let source = image("config");
         let made = opened(&dir, "made", &source);
         let long = config_image(&made, NODE).unwrap();
@@ -2237,7 +2214,6 @@ mod tests {
                 .unwrap_err()
                 .contains("no partition named config")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2343,8 +2319,7 @@ mod tests {
     /// tables are cleared, primary and spare, and the install says so.
     #[test]
     fn a_failed_seal_leaves_no_bootable_disk() {
-        let dir = std::env::temp_dir().join(format!("kith-install-seal-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-install-seal");
         // The image's backup table is in its last sector, as a partitioning tool writes one.
         let mut source = image("config");
         source[63 * 512..63 * 512 + 8].copy_from_slice(b"EFI PART");
@@ -2367,7 +2342,6 @@ mod tests {
         let said = sealed(&from, &device, |_, _| Err("the seal failed".into()));
         let now = std::fs::read(&device).unwrap();
         let gone = crate::gpt::guids(&open("disk"), 64);
-        std::fs::remove_dir_all(&dir).unwrap();
 
         let why = said.unwrap_err();
         assert!(why.contains("the seal failed") && why.contains("cleared"), "{why}");
@@ -2385,12 +2359,10 @@ mod tests {
     /// A seal that fails and a clear that fails too: both are said, and the disk is not called clean.
     #[test]
     fn a_failed_clear_is_said_too() {
-        let dir = std::env::temp_dir().join(format!("kith-install-clear-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-install-clear");
         std::fs::write(dir.join("image"), b"").unwrap();
         let from = File::open(dir.join("image")).unwrap();
         let why = sealed(&from, &dir.join("no-disk"), |_, _| Err("the seal failed".into())).unwrap_err();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(
             why.contains("the seal failed") && why.contains("failed too") && why.contains("may boot unencrypted"),
             "{why}"

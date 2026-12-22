@@ -121,7 +121,7 @@ EOF
             case $rolled in *" 0 failed"*) ;; *) fail "the Service web did not answer every request through a rolling update: $rolled" ;; esac
             case $rolled in *one*two* | *two*one*) ;; *) fail "the update did not finish while the Job asked (it should hear both answers): $rolled" ;; esac
             # (Its state disk has no project quotas, as a node's from before: kithd says it counts.)
-            grep -aq "kithd: pods' storage limits are held by a count every 10 s of what each pod wrote" "$work/n1.log" \
+            said_in "$work/n1.log" "kithd: pods' storage limits are held by a count every 10 s of what each pod wrote" \
                 || fail "kithd did not say it counts what pods write on a state disk with no project quotas: $(grep -a 'storage limits' "$work/n1.log")"
             # A node of before beside one with links (T-0326): n1 starts again, now on the mesh, and a
             # second node joins it with KITH_NO_LINK in its environment (kithd says no `link` and

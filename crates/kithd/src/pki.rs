@@ -289,8 +289,6 @@ impl Ca {
         Ok((cert, key.serialize_pem(), key.public_key_pem()))
     }
 
-    /// The certificate of user `name` for `public` (PEM, a P-256 public key the person made): the
-    /// CA signs the key and never has the private half.
     /// Is `public` (PEM) a P-256 public key a person may certify (the same check `issue_user_key`
     /// makes): refused before anything else is done with a request that sends it.
     pub fn check_user_key(public: &str) -> Fallible<()> {
@@ -300,6 +298,8 @@ impl Ca {
         p256_point(spki.as_ref()).map(drop)
     }
 
+    /// The certificate of user `name` for `public` (PEM, a P-256 public key the person made): the
+    /// CA signs the key and never has the private half.
     pub fn issue_user_key(&self, name: &str, public: &str) -> Fallible<String> {
         use rustls::pki_types::pem::PemObject;
         valid_name(name)?;
@@ -1348,7 +1348,7 @@ mod tests {
 
     #[test]
     fn identities_survive_a_restart() {
-        let dir = std::env::temp_dir().join(format!("kith-pki-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kith-pki");
         assert!(load(&dir).unwrap().is_none());
         let ca = Ca::create().unwrap();
         let (cert, key) = ca.issue("alpha").unwrap();
@@ -1375,7 +1375,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(dir.join("ca.key")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1428,8 +1427,7 @@ mod tests {
 
     #[test]
     fn whole_write_replaces_the_file_and_leaves_no_temp_file() {
-        let dir = std::env::temp_dir().join(format!("kith-whole-pki-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-whole-pki");
         let path = dir.join("marker.json");
         // A torn file from before is replaced whole.
         std::fs::write(&path, r#"{"version":"2"#).unwrap();
@@ -1442,7 +1440,6 @@ mod tests {
         assert_eq!(names, [std::ffi::OsString::from("marker.json")]);
         // Into a directory that is not there: an error, and nothing made.
         assert!(write_whole(&dir.join("gone/marker.json"), b"x").is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Does `der`, shown for `host` at `at` (seconds since 1970), verify against the trusted `root`?
@@ -1566,8 +1563,7 @@ mod tests {
     /// exported keeps being the CA.
     #[test]
     fn the_lan_ca_is_kept_beside_the_cluster_ca_key_and_survives_a_restart() {
-        let dir = std::env::temp_dir().join(format!("kith-lan-ca-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-lan-ca");
         let made = Ca::create().unwrap().keep_in(&dir);
         let first = made.lan(&[]).unwrap();
         let mode = |file: &str| {
@@ -1597,15 +1593,13 @@ mod tests {
             .lan(&["home.arpa".to_string()])
             .unwrap();
         assert_eq!(again.cert, other.cert);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A key file that is there but cannot be read is an error, not "no key": a new key made over
     /// it would be the end of the CA every device was given.
     #[test]
     fn an_unreadable_lan_ca_key_is_an_error_and_is_not_made_again() {
-        let dir = std::env::temp_dir().join(format!("kith-lan-ca-unreadable-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-lan-ca-unreadable");
         // A directory in its place: reading it fails with EISDIR (whoever runs the test), not NotFound.
         std::fs::create_dir_all(dir.join("lan-ca.key")).unwrap();
         let ca = Ca::create().unwrap().keep_in(&dir);
@@ -1613,7 +1607,6 @@ mod tests {
         assert!(dir.join("lan-ca.key").is_dir(), "the key's place is left as it was");
         assert!(!dir.join("lan-ca.crt").exists());
         assert!(!dir.join("lan-ca.domains").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The certificate made again for other domains is another certificate to a device (another
@@ -1645,8 +1638,7 @@ mod tests {
             assert_eq!(tag, 0x02);
             serial
         };
-        let dir = std::env::temp_dir().join(format!("kith-lan-ca-serial-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-lan-ca-serial");
         let ca = Ca::create().unwrap().keep_in(&dir);
         let lan = ca.lan(&[]).unwrap();
         let home = ca.lan(&["home.arpa".to_string()]).unwrap();
@@ -1669,7 +1661,6 @@ mod tests {
             modified
         );
         assert!(!dir.join("lan-ca.new").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The LAN CA vouches for no address (name constraints do not hold an IP SAN to a DNS

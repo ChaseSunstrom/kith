@@ -200,8 +200,7 @@ mod tests {
     /// goodbye), and one that holds it off is killed once the grace is over.
     #[tokio::test]
     async fn exec_tty_hangs_up_when_the_client_goes() {
-        let dir = std::env::temp_dir().join(format!("kith-tty-hup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-tty-hup");
         let said = dir.join("said");
         let script = format!(
             "trap 'echo hup > {}; exit 0' HUP; echo ready; sleep 30 & wait",
@@ -231,7 +230,6 @@ mod tests {
             .expect("the session ends when its client goes")
             .unwrap();
         assert!(gone(pid).await, "the process is killed");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `tty` and `root` of the query are asked of the process, and a client that sends neither gets what

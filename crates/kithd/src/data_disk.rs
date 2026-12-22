@@ -1707,3 +1707,202 @@ mod remove {
         assert!(dir.join("entry").exists() && read_key(&dir).is_some());
     }
 }
+
+/// The rule of a data disk's key (kith-rules): over every order of adds cut at each of their points,
+/// removes (refused while the mapping is in use, or done) and restarts, a key is zeroed only once its
+/// entry is `erasing`, and a `ready` disk whose header is on the disk keeps its key. Each step runs
+/// the real `add_with`, `remove` and `finish_erasures` on a disk file in the temp dir; a state is what
+/// the state directory and the disk's header then say, and the search keeps the shortest trace to each.
+#[cfg(test)]
+mod rules {
+    use super::support::{ALL, Fake, Map, ids, rig, room};
+    use super::*;
+    use kith_rules::explore;
+    use std::hash::{Hash, Hasher};
+
+    const SERIAL: &str = "rule-serial";
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// An add, cut at one of its points (or run through).
+        Add(Option<Point>),
+        /// A remove of the disk's id, with the mapping in use or not.
+        Remove { in_use: bool },
+        /// A restart: the mapping is gone, and the erasures a cut left are finished.
+        Boot,
+    }
+
+    /// What the disk and its state directory say: each entry's name, its state and its key, and
+    /// whose header the disk has.
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+    struct Snap {
+        entries: Vec<(String, &'static str, &'static str)>,
+        header: Option<String>,
+        /// A remove refused for the mapping being in use erased a key: the violation.
+        refused_erased: bool,
+    }
+
+    /// A node of the search: the steps that reach it (the shortest trace) and what it says. Two nodes
+    /// are the same when their snapshots are.
+    #[derive(Clone, Debug)]
+    struct Node {
+        trace: Vec<Step>,
+        snap: Snap,
+    }
+
+    impl PartialEq for Node {
+        fn eq(&self, other: &Self) -> bool {
+            self.snap == other.snap
+        }
+    }
+
+    impl Eq for Node {}
+
+    impl Hash for Node {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.snap.hash(state)
+        }
+    }
+
+    /// Runs `trace` from an empty disk, each step on the real functions, and says what is left.
+    fn replay(trace: &[Step]) -> Snap {
+        let (_dir, disk, state) = rig("rule");
+        // (The system disk is another one: the fake disk is not it, so an add is not refused as the root.)
+        let system = support::root("sda");
+        let mut map = Map::new(&disk);
+        let mut refused_erased = false;
+        for step in trace {
+            match *step {
+                Step::Add(cut) => {
+                    let mut hit = |at: Point| match cut {
+                        Some(stop) if stop == at => Err(io::Error::other("cut")),
+                        _ => Ok(()),
+                    };
+                    let _ = add_with(&state, &disk, Some(&system), SERIAL, (false, false), &mut map, &mut hit);
+                }
+                Step::Remove { in_use } => {
+                    if let Some(name) = ids(&state).first()
+                        && let Some(id) = hex_id(name)
+                    {
+                        let whole = whole_keys(&state);
+                        map.fail = in_use.then_some("unmap");
+                        let _ = remove(&state, &disk, &id, SERIAL, &mut map);
+                        map.fail = None;
+                        // A mapping in use keeps its key: a remove it refused erases nothing.
+                        let kept = whole_keys(&state);
+                        refused_erased |= in_use && whole.iter().any(|name| !kept.contains(name));
+                    }
+                }
+                Step::Boot => {
+                    let _ = finish_erasures(&state);
+                }
+            }
+        }
+        Snap {
+            refused_erased,
+            ..snapshot(&state, &disk)
+        }
+    }
+
+    /// The names of the disks whose key is whole.
+    fn whole_keys(state: &Path) -> Vec<String> {
+        ids(state)
+            .into_iter()
+            .filter(|name| {
+                matches!(std::fs::read(state.join("disks").join(name).join("key")),
+                    Ok(bytes) if bytes.len() == 64 && bytes.iter().any(|&byte| byte != 0))
+            })
+            .collect()
+    }
+
+    fn snapshot(state: &Path, disk: &Fake) -> Snap {
+        // (Names are random ids: each is named by its place in the sorted listing, so equal states are equal.)
+        let entries = ids(state)
+            .into_iter()
+            .enumerate()
+            .map(|(at, name)| {
+                let dir = state.join("disks").join(&name);
+                let entry = match read_entry(&dir) {
+                    _ if dir.join(ERASING).is_file() => "erasing",
+                    Some(Entry { ready: true, .. }) => "ready",
+                    Some(_) => "pending",
+                    None => "none",
+                };
+                let key = match std::fs::read(dir.join("key")) {
+                    Ok(bytes) if bytes.len() == 64 && bytes.iter().any(|&byte| byte != 0) => "whole",
+                    Ok(_) => "zero",
+                    Err(_) => "absent",
+                };
+                (format!("E{at}"), entry, key)
+            })
+            .collect();
+        Snap {
+            entries,
+            header: parse(&room(disk))
+                .ok()
+                .and_then(|id| ids(state).iter().position(|name| *name == crate::pki::hex(&id)))
+                .map(|at| format!("E{at}")),
+            refused_erased: false,
+        }
+    }
+
+    /// A key is zeroed only once its entry is `erasing` (forget renames the entry first); an absent key
+    /// is one a `pending` add has not made yet; a `ready` disk whose header is on the disk keeps its key.
+    fn holds(snap: &Snap) -> Result<(), String> {
+        if snap.refused_erased {
+            return Err("a remove refused because the mapping is in use still erased a key".into());
+        }
+        for (name, entry, key) in &snap.entries {
+            if snap.header.as_deref() == Some(name.as_str()) && *entry == "ready" && *key != "whole" {
+                return Err(format!(
+                    "{name} is ready and its header is on the disk, but its key is {key}"
+                ));
+            }
+            if *key == "zero" && *entry != "erasing" {
+                return Err(format!("{name}: its key is zeroed while its entry is {entry}"));
+            }
+            if *key == "absent" && *entry == "ready" {
+                return Err(format!("{name}: its entry is ready, but it has no key"));
+            }
+        }
+        Ok(())
+    }
+
+    fn successors(node: &Node) -> Vec<(Step, Node)> {
+        let mut steps = vec![
+            Step::Add(None),
+            Step::Remove { in_use: false },
+            Step::Remove { in_use: true },
+            Step::Boot,
+        ];
+        steps.extend(ALL.iter().map(|&at| Step::Add(Some(at))));
+        steps
+            .into_iter()
+            .map(|step| {
+                let mut trace = node.trace.clone();
+                trace.push(step);
+                let snap = replay(&trace);
+                (step, Node { trace, snap })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_data_disk_key_is_zeroed_only_once_its_entry_is_erasing() {
+        let init = Node {
+            trace: Vec::new(),
+            snap: replay(&[]),
+        };
+        let states = explore(
+            "a data disk's key is zeroed only once its entry is erasing",
+            init,
+            successors,
+            |node| holds(&node.snap),
+            2_000,
+        );
+        // (Five snapshots are all there are: no disk; a pending add cut before its key, and after it; a header
+        // written and not yet ready; the ready disk. Each remove and restart leads back to one of them.)
+        eprintln!("data disk rule: {states} states");
+        assert!(states >= 5, "the model reached only {states} states");
+    }
+}

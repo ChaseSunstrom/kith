@@ -17,7 +17,7 @@
             }
             console_says() { # N PATTERN HOW-OFTEN WHAT: node N's console has said it that often
                 waited=0
-                until [ "$(grep -ac "$2" "$work/n$1.log")" -ge "$3" ]; do
+                until [ "$(said_count "$work/n$1.log" "$2" G)" -ge "$3" ]; do
                     waited=$((waited + 1))
                     [ "$waited" -lt 300 ] || fail "waited for n$1 to say: $4"
                     sleep 1

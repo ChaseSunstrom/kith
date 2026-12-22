@@ -178,11 +178,19 @@ changed: the generation is older than its record, a change did not record its ke
 Role, a RoleBinding or an Identity changed, since what you may see may then have changed.
 Every reply has an `instance`, which is the same for one kithd run and differs after a
 restart. Send it back with `after` (as `instance=`), because a generation is only
-comparable within one run: a question with another instance, or none, is answered whole.
+comparable within one run: a question with another instance, or none, is answered whole, and one with another instance at once.
 
 The workload controller has no debounce. A change wakes it immediately. A process exit
 or a pending deadline can also wake it, and it checks again after at most 10 seconds
 when idle.
+
+## Going back to a revision
+
+`POST /v1/rollback/KEY?to=N` makes revision N of KEY the current one. With `&base=R` it is
+made over revision R, the head the caller read: the store refuses it if the head has moved
+since, which `kith rollback --base R` relies on. A signed rollback (`spec.signing: required`)
+names no base and is refused with one: the signature covers the revision, not the base, so
+the signer sends the apply of that revision instead.
 
 ## Kinds of your own
 

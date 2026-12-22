@@ -177,7 +177,7 @@ sys.exit(1)
                     -serial "file:$work/n$1.log" -monitor "unix:$work/keys$1,server,nowait" </dev/null >/dev/null 2>&1 8>&- &
                 vms="$vms $!"
                 tries=0
-                until grep -aq 'init: ready' "$work/n$1.log" 2>/dev/null; do
+                until said_in "$work/n$1.log" 'init: ready' 2>/dev/null; do
                     tries=$((tries + 1))
                     [ "$tries" -lt 120 ] || fail "the machine $2 did not start"
                     sleep 1
@@ -210,7 +210,7 @@ print(json.dumps([{"apiVersion": "kith.dev/v1", "kind": "Secret", "metadata": {"
 ' >"$work/exit.json"
             api 1 POST /v1/apply "$work/exit.json" >/dev/null || fail "the Exit vpn, held for the level roamer, was not applied"
             tries=0
-            until grep -aq 'kithd: exit vpn: tunnel kx[0-9]* up' "$work/n1.log"; do
+            until said_in "$work/n1.log" 'kithd: exit vpn: tunnel kx[0-9]* up'; do
                 tries=$((tries + 1))
                 [ "$tries" -lt 120 ] || fail "the Exit's tunnel did not come up: $(grep -a 'kithd: exit' "$work/n1.log")"
                 sleep 1
@@ -322,7 +322,7 @@ PY
             api 1 DELETE /v1/resources/RemotePeer/phone-a >/dev/null || fail "the RemotePeer phone-a was not deleted"
             stopped 8 a-echo "the peer phone-a removed" held fresh
             [ "$(count 8 a-hidden fresh)" = 0 ] || fail "phone-a (guest) reached the Service hidden, which its level does not name"
-            ! grep -aq 'panicked at' "$work/n7.log" "$work/n8.log" "$work/n9.log" || fail "a phone or the provider panicked"
+            [ "$(logs_said G 'panicked at' "$work/n7.log" "$work/n8.log" "$work/n9.log")" -eq 0 ] || fail "a phone or the provider panicked"
             echo "vm.sh: people: the level guest narrowed, the Exit deleted and the peer phone-a removed each cut what was open and new tries within five seconds" >&2
 
             # What a taken leader could append, and no more (T-0848): these nodes run the image of a kithd
@@ -337,7 +337,7 @@ PY
                 grep -aq 'kithd: built with forge: POST /v1/forge appends unchecked entries; never ship this' "$log" || fail "$log has no line saying kithd is built with forge"
             done
             tries=0
-            until grep -aq 'every node checking them' "$work"/n?.log; do
+            until [ "$(logs_said G 'every node checking them' "$work"/n?.log)" -gt 0 ]; do
                 tries=$((tries + 1))
                 [ "$tries" -lt 300 ] || fail "the store was not moved to format 4, where every node checks signed entries"
                 sleep 1

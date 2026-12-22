@@ -5,7 +5,7 @@
 //    (the Rust test `ui_forms` writes that file from the real schemas and runs this).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, prune, question, remembered, resolve, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
+import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, prune, question, remembered, removed, resolve, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
 import { installPart } from './install.js';
 import { MOST, draw as drawCode, qr } from './qr.js';
 import { PANELS, RANGES, busiest, dashPart, format, hues, line, rangeOf, scale, tiles, times } from './dash.js';
@@ -744,6 +744,24 @@ assert.equal(summary({ status: { ready: 0, replicas: 1, containers: [{ message: 
   // Asked in poll mode (no generation to compare): a key reported gone is still not brought back.
   assert.deepEqual(absorbed([], node('b', 1), { sent: null, gone: new Map([['Node/b', 9]]) }), []);
   assert.deepEqual(absorbed([], node('b', 1), { sent: null, gone: new Map() }).map(keyOf), ['Node/b']);
+  // Deleted and made again (its revisions start at 1 again), and the watch said so at 9: the late answer to an
+  // apply sent at 8 is of the one before, though its revision is higher.
+  const again = [node('a', 1)];
+  const seen = new WeakMap([[again[0], 9]]);
+  assert.equal(absorbed(again, node('a', 8), { sent: 8, gone: new Map(), seen }), again, 'the one before is not put back');
+  assert.deepEqual(revisions(absorbed(again, node('a', 2), { sent: 9, gone: new Map(), seen })), [2], 'sent after it was seen: it stands');
+  assert.equal(absorbed(again, node('a', 8), { sent: null, gone: new Map(), seen }), again);
+}
+
+// A delete's answer takes its key off the list, unless the watch has already said the key is there
+// since the request was sent (made again by another): then the list is right as it is.
+{
+  const node = (name, revision) => ({ kind: 'Node', metadata: { name, revision }, status: {} });
+  const list = [node('a', 1), node('b', 1)];
+  const seen = new WeakMap([[list[0], 9], [list[1], 9]]);
+  assert.deepEqual(removed(list, 'Node/a', { sent: 9, seen }).map(keyOf), ['Node/b']);
+  assert.equal(removed(list, 'Node/a', { sent: 8, seen }), list, 'made again at 9, after the delete was sent at 8');
+  assert.deepEqual(removed(list, 'Node/a', { sent: null, seen: new WeakMap() }).map(keyOf), ['Node/b'], 'in poll mode');
 }
 
 // The keys a whole list drops, and the watch question: `delta=1` unless the next answer must be whole.
@@ -751,7 +769,8 @@ assert.equal(summary({ status: { ready: 0, replicas: 1, containers: [{ message: 
   const node = (name) => ({ kind: 'Node', metadata: { name }, status: {} });
   assert.deepEqual(vanished([node('a'), node('b')], [node('b')]), ['Node/a']);
   assert.equal(question(7, 'i1', false), '?after=7&instance=i1&delta=1');
-  assert.equal(question(7, 'i1', true), '?after=7&instance=i1');
+  // (The whole list is what kithd holds now: it does not wait for the next change.)
+  assert.equal(question(7, 'i1', true), '?after=7&instance=i1&wait=0');
   assert.equal(question(7, null, false), '?after=7&delta=1');
   // Keys reported gone are remembered, and no more than 1000 of them.
   const gone = new Map();

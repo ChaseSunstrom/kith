@@ -1477,7 +1477,6 @@ spec: { node: a, path: tiny, size: 1Gi }
         assert!(wipe(&state, &dir(SYSTEM, "/tmp")).is_err());
         assert!(outside.join("precious").exists() && at("web", "data").join("db/file").exists());
         assert!(state.join("volumes/shop/other/db/file").exists());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1536,7 +1535,6 @@ spec: { node: a, path: tiny, size: 1Gi }
         store.delete("Volume/default/db").unwrap();
         let again = host_dir(&state, &held).unwrap();
         assert_eq!(std::fs::read_to_string(again.held().join("kept")).unwrap(), "x");
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1691,11 +1689,8 @@ spec: { node: a, path: tiny, size: 1Gi }
     }
 
     /// A made-up state directory.
-    fn state(name: &str) -> PathBuf {
-        let state = std::env::temp_dir().join(format!("kith-volumes-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
-        std::fs::create_dir_all(&state).unwrap();
-        state.canonicalize().unwrap()
+    fn state(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::canonical(&format!("kith-volumes-{name}"))
     }
 
     fn dir(namespace: &str, path: &str) -> Dir {
@@ -1781,7 +1776,6 @@ spec: { node: a, path: tiny, size: 1Gi }
         // Nothing of it is left beside it either (no level of the removal).
         let beside: Vec<_> = std::fs::read_dir(at("shop", "")).unwrap().flatten().collect();
         assert_eq!(beside.len(), 1, "{beside:?}");
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1806,7 +1800,6 @@ spec: { node: a, path: tiny, size: 1Gi }
         }
         // Nothing outside the root was made by any of that.
         assert!(!state.join("volumes/shop/x").exists() && !state.join("x").exists());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1833,7 +1826,6 @@ spec: { node: a, path: tiny, size: 1Gi }
                 .unwrap_err()
                 .contains("Not a directory")
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A container with the Volume mounted swaps the part `sub` of its path for a link to outside
@@ -1872,7 +1864,6 @@ spec: { node: a, path: tiny, size: 1Gi }
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         assert!(taken > 0, "no directory was taken at all");
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A Volume whose root is a mount (an encrypted one is) is entered, and a mount below its root
@@ -1910,7 +1901,6 @@ spec: { node: a, path: tiny, size: 1Gi }
         let link = state.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(host_dir(&state, &dir(SYSTEM, link.to_str().unwrap())).is_err());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A directory is renamed by the path it was taken at. Its `held` path names a link in
@@ -1924,7 +1914,6 @@ spec: { node: a, path: tiny, size: 1Gi }
         assert!(std::fs::rename(made.held(), &moved).is_err());
         std::fs::rename(made.real(), &moved).unwrap();
         assert!(moved.is_dir());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1946,7 +1935,6 @@ spec: { node: a, path: tiny, size: 1Gi }
         let why = host_dir_under(&state, &dir(SYSTEM, never.to_str().unwrap()), &hardened).unwrap_err();
         assert!(why.contains("hostPaths is off") && !never.exists(), "{why}");
         assert!(host_dir_under(&state, &dir("shop", "kept"), &hardened).is_ok());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A workload whose volumes are all shared goes on any node, and every node may mount them;

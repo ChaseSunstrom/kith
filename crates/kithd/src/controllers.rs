@@ -390,16 +390,23 @@ async fn carry_out(shared: &Shared, steps: Vec<Answer>, seen: &mut BTreeMap<Stri
     {
         let mut status = step.status;
         let mut done = Ok(());
+        // (Planned from this node's view as the leader: once it leads no more, nothing is written
+        // here or recorded, and the leader that is runs them again from its own view.)
         if !step.apply.is_empty() {
             let (resources, at) = (step.apply, kith_api::store::now());
             // (Signed by this node under `spec.signing: required`: every node holds each write to
             // what the writer of the KindDefinition may, `own_writes`.)
-            done = shared.submit_node(Command::Apply { resources, at }).await.map(drop);
+            done = match shared.submit_node_here(Command::Apply { resources, at }).await {
+                Ok(true) => Ok(()),
+                Ok(false) => return,
+                Err(e) => Err(e),
+            };
         }
         for key in step.delete {
             if done.is_ok() {
-                done = match shared.submit_node(Command::Delete { key }).await {
-                    Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+                done = match shared.submit_node_here(Command::Delete { key }).await {
+                    Ok(true) | Err(Error::NotFound(_)) => Ok(()),
+                    Ok(false) => return,
                     Err(e) => Err(e),
                 };
             }
@@ -422,7 +429,11 @@ async fn carry_out(shared: &Shared, steps: Vec<Answer>, seen: &mut BTreeMap<Stri
         }
     }
     if !statuses.is_empty() {
-        let result = shared.submit(Command::Patch { statuses }).await;
+        let result = match shared.write_here(Command::Patch { statuses }).await {
+            Ok(true) => Ok(()),
+            Ok(false) => return,
+            Err(e) => Err(Error::Io(e)),
+        };
         if let Err(e) = &result {
             eprintln!("kithd: controllers: {e}");
         }

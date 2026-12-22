@@ -535,6 +535,26 @@ fn says_take(me: &str, name: &str, rotating: bool) -> bool {
     !rotating || name < me
 }
 
+/// The `takes` this node says of the `nexts` it is shown: the keys it holds (`held`) that
+/// `says_take` allows, at most 64 (the rest are said on the next pass they are not). A node whose own
+/// rotation has switched says none: the peers that take its `next` are what it waits for, and its
+/// `takes` would let an earlier-named node switch too (audit: both switched).
+fn takes_said(
+    me: &str,
+    nexts: &BTreeMap<String, Key>,
+    rotation: Option<&Rotation>,
+    held: impl Fn(&Key) -> bool,
+) -> Vec<String> {
+    let rotating = rotation.is_some();
+    let switched = rotation.is_some_and(|active| active.switched.is_some());
+    nexts
+        .iter()
+        .filter(|(name, key)| !switched && says_take(me, name, rotating) && held(key))
+        .take(64)
+        .map(|(_, key)| hex(key))
+        .collect()
+}
+
 /// Whether a rotation of this node that has not switched yields to an earlier-named node's `next`
 /// (`says_take`): its key is taken away, and it waits for that one, as at a start.
 fn yields_to(me: &str, nexts: &BTreeMap<String, Key>) -> bool {
@@ -701,14 +721,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                     .as_ref()
                     .is_some_and(|(peers, _): &Told| peers.iter().any(|p| p.key == *key))
             };
-            // (At most 64: what a node may say of it; the rest are taken on the next pass they are not.)
-            let rotating = rotation.is_some();
-            let takes: Vec<String> = nexts
-                .iter()
-                .filter(|(name, key)| says_take(me, name, rotating) && held(key))
-                .take(64)
-                .map(|(_, key)| hex(key))
-                .collect();
+            let takes = takes_said(me, &nexts, rotation.as_ref(), held);
             if !takes.is_empty() {
                 mine["takes"] = json!(takes);
             }
@@ -1209,6 +1222,28 @@ mod spec_tests {
         assert_eq!(*shared.mesh_port.borrow(), None);
     }
 
+    /// Which `takes` a node says: all it holds when it is not rotating, the earlier-named ones' while
+    /// it is, and none once its own rotation has switched (audit: two rotations were switched at once).
+    #[test]
+    fn a_switched_rotation_says_no_takes() {
+        let nexts = BTreeMap::from([("node-a".to_string(), [1u8; 32]), ("node-c".to_string(), [2u8; 32])]);
+        let held = |_: &Key| true;
+        assert_eq!(takes_said("node-b", &nexts, None, held).len(), 2);
+        let rotating = Rotation {
+            id: "r".into(),
+            next: [9; 32],
+            need: Vec::new(),
+            since: Instant::now(),
+            switched: None,
+        };
+        assert_eq!(takes_said("node-b", &nexts, Some(&rotating), held), [hex(&[1u8; 32])]);
+        let switched = Rotation {
+            switched: Some(Instant::now()),
+            ..rotating
+        };
+        assert!(takes_said("node-b", &nexts, Some(&switched), held).is_empty());
+    }
+
     /// Two nodes whose rotations begin in one apply (`a` named first), each with the other's `next`
     /// and each saying it takes it: only one may switch to its new key, or both are cut off (audit).
     #[test]
@@ -1554,15 +1589,13 @@ mod tests {
 
     #[test]
     fn whole_torn_or_empty_first_peers_file_is_no_peers() {
-        let dir = std::env::temp_dir().join(format!("kith-whole-mesh-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-whole-mesh");
         let path = first_peers(&dir.join("mesh.key"));
         assert_eq!(path, dir.join("mesh-peers.json"));
         for torn in ["", "[{\"name\":\"b\",\"ke"] {
             crate::pki::write_whole(&path, torn.as_bytes()).unwrap();
             assert!(told(&path).is_empty(), "{torn:?}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn rotation(need: &[&str], since: Instant, switched: Option<Instant>) -> Rotation {
@@ -1726,8 +1759,7 @@ mod tests {
     #[test]
     fn a_key_file_is_written_whole_and_private() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("kith-key-file-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-key-file");
         let path = dir.join("mesh.key");
         let made = private_key(&path).unwrap();
         assert_eq!(read_key(&path).unwrap(), made);
@@ -1746,7 +1778,6 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, BTreeSet::from(["mesh.key".to_string(), "mesh.next".to_string()]));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What holds this node's rotation back is a `next` another node says, and for `ROTATE_WAIT`
@@ -1783,8 +1814,7 @@ mod tests {
     /// restart reads it: done on the new key, and given up on the old one with the done it replaced.
     #[test]
     fn the_done_record_the_commit_writes_names_the_done_it_replaced() {
-        let dir = std::env::temp_dir().join(format!("kith-done-record-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-done-record");
         let key = dir.join("mesh.key");
         let (old, new) = ([1; 32], [2; 32]);
         let r1 = "r1".to_string();
@@ -1793,15 +1823,13 @@ mod tests {
         record(&key, done_record("r2", &new, Some(&r1))).unwrap();
         assert_eq!(recorded(&key, &new), (None, Some("r2".to_string())));
         assert_eq!(recorded(&key, &old), (Some("r2".to_string()), Some("r1".to_string())));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A rotation ended is kept beside `mesh.key` (T-1056): a node that starts again, with
     /// `spec.mesh.rotate` still naming it, does not rotate again, whether or not its status said so.
     #[test]
     fn a_rotation_ended_is_remembered_across_a_restart() {
-        let dir = std::env::temp_dir().join(format!("kith-rotated-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-rotated");
         let key = dir.join("mesh.key");
         let (old, new) = ([1; 32], [2; 32]);
         let read = |public: &Key| recorded(&key, public);
@@ -1842,7 +1870,6 @@ mod tests {
         assert_eq!(to_rotate(Some(r2.clone()), None, Some(&r2)), None);
         assert_eq!(to_rotate(Some(r3.clone()), Some(&r1), Some(&r2)), Some(r3));
         assert_eq!(to_rotate(None, None, None), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A key is exactly 64 lower-case hex digits: one text per key, so that comparing the texts

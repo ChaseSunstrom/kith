@@ -52,12 +52,20 @@ const BODY_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
 const ROOM_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
 
 /// The rate, in bytes a second, a signed body must at least keep up to be read whole: its whole
-/// deadline is [`BODY_PATIENCE`] plus its declared size at this rate.
-const MIN_RATE: usize = if cfg!(test) { 16 << 10 } else { 1 << 20 };
+/// deadline is [`BODY_PATIENCE`] plus its declared size at this rate. A slow honest upload over a
+/// WAN link still passes (a 64 MiB body at 256 KiB/s takes 256 s, its deadline 271 s); at 1 MiB/s it
+/// was cut off (K-11 review).
+const MIN_RATE: usize = if cfg!(test) { 16 << 10 } else { 256 << 10 };
 
-/// The deadline a signed body of `most` bytes has for all of it (see [`read`]).
-fn body_deadline(most: usize) -> std::time::Duration {
-    BODY_PATIENCE + std::time::Duration::from_secs((most / MIN_RATE) as u64)
+/// The rate a signed body that does not declare its length is held to: main's, which is also what a
+/// body of an unknown size was given before the floor (K-43 review: it is not given the floor's time).
+const UNDECLARED_RATE: usize = 1 << 20;
+
+/// The deadline a signed body of `most` bytes has for all of it (see [`read`]): a body that declares its
+/// length is held to [`MIN_RATE`], and one that does not to [`UNDECLARED_RATE`].
+fn body_deadline(most: usize, declared: bool) -> std::time::Duration {
+    let rate = if declared { MIN_RATE } else { UNDECLARED_RATE };
+    BODY_PATIENCE + std::time::Duration::from_secs((most / rate) as u64)
 }
 
 /// The rooms a signed body is read into: the room of the kind of request (the admin's socket's,
@@ -395,7 +403,7 @@ fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]
             applied(read?)
         }
         "DELETE" if let Some(key) = route.strip_prefix("/v1/resources/") => {
-            Ok(Command::Delete { key: unescaped(key)? })
+            Ok(crate::api::delete_command(store, unescaped(key)?))
         }
         "POST" if let Some(key) = route.strip_prefix("/v1/rollback/") => {
             let (key, to) = (unescaped(key)?, options.to.ok_or("a rollback names no revision (to)")?);
@@ -445,7 +453,14 @@ fn same(store: &Store, derived: Command, carried: &Command) -> Result<(), String
             }
             (ours == *theirs).then_some(()).ok_or_else(differs)
         }
-        (Command::Delete { key }, Command::Delete { key: theirs }) if key == *theirs => Ok(()),
+        // (A delete is the DELETE route's: a Volume's is a DeleteVolume from format 6, decided by the
+        // same store that decided the derived command, so a signed request meets the one it makes.)
+        (Command::Delete { key }, Command::Delete { key: theirs })
+        | (Command::DeleteVolume { key }, Command::DeleteVolume { key: theirs })
+            if key == *theirs =>
+        {
+            Ok(())
+        }
         (
             Command::Rollback { key, to, .. },
             Command::Rollback {
@@ -481,8 +496,8 @@ fn certified(
 
 /// The store format from which a certificate entry may carry the key the admin sent. Until then a
 /// build before it refuses every such body, so the same entry would split the members. The rule
-/// that raises FORMAT to this (with its replicated mark) is the store-format batch's.
-pub const KEY_SENT_FORMAT: u32 = 7;
+/// that raises FORMAT to this is the MarkGuarded mark (T-1752, T-1699: K-22), kith_store::GUARDED.
+pub const KEY_SENT_FORMAT: u32 = kith_store::GUARDED;
 
 /// Why a certificate with a key the person made is refused at `format`: the cluster's format has to
 /// be raised first, and the command without a local key (its node's own) still works.
@@ -585,7 +600,9 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         ids(live.status.as_ref()) != ids(new.as_ref())
     };
     let what = match command {
-        Command::Apply { .. } | Command::Delete { .. } | Command::Rollback { .. } => "writes a spec",
+        Command::Apply { .. } | Command::Delete { .. } | Command::DeleteVolume { .. } | Command::Rollback { .. } => {
+            "writes a spec"
+        }
         Command::Import { .. } => "imports a store",
         Command::Patch { statuses } if statuses.iter().any(node) => "sets a Node's certificate or raft id",
         Command::Status { statuses } if statuses.iter().any(|(key, said)| moves(key, said.clone())) => {
@@ -599,7 +616,16 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         {
             "sets a Node's certificate or raft id"
         }
-        _ => return Ok(()),
+        // (Every other variant is listed: a new command must say whether it may be bare, here.)
+        Command::Patch { .. }
+        | Command::Status { .. }
+        | Command::Report { .. }
+        | Command::Signed { .. }
+        | Command::Mark
+        | Command::MarkSigned
+        | Command::MarkChecked
+        | Command::MarkTimed
+        | Command::MarkGuarded => return Ok(()),
     };
     // (The command first: the scan of the store for `required` only runs for such a write.)
     match store.checking() && required(store) {
@@ -614,9 +640,18 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
 fn targets(command: &Command) -> Vec<String> {
     match command {
         Command::Apply { resources, .. } => resources.iter().map(|resource| resource.key()).collect(),
-        Command::Delete { key } | Command::Rollback { key, .. } => vec![key.clone()],
+        Command::Delete { key } | Command::DeleteVolume { key } | Command::Rollback { key, .. } => vec![key.clone()],
         Command::Import { .. } => vec!["(the whole store)".into()],
-        _ => Vec::new(),
+        // (Every variant is listed, so the next one is asked here by the compiler.)
+        Command::Status { .. }
+        | Command::Patch { .. }
+        | Command::Report { .. }
+        | Command::Signed { .. }
+        | Command::Mark
+        | Command::MarkSigned
+        | Command::MarkChecked
+        | Command::MarkTimed
+        | Command::MarkGuarded => Vec::new(),
     }
 }
 
@@ -762,7 +797,9 @@ impl Relay {
             Command::Apply { .. } => {
                 self.method == "POST" && (route == "/v1/apply" || route.starts_with("/v1/rollback/"))
             }
-            Command::Delete { .. } => self.method == "DELETE" && route.starts_with("/v1/resources/"),
+            Command::Delete { .. } | Command::DeleteVolume { .. } => {
+                self.method == "DELETE" && route.starts_with("/v1/resources/")
+            }
             Command::Rollback { .. } => self.method == "POST" && route.starts_with("/v1/rollback/"),
             _ => false,
         }
@@ -839,6 +876,10 @@ async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::B
     use hyper::body::Body as _;
     let (parts, body) = request.into_parts();
     let length = parts.headers.get(axum::http::header::CONTENT_LENGTH);
+    let declared = length
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<usize>().ok())
+        .is_some();
     let (pages, most) = match body.is_end_stream() {
         true => (1, 0),
         false => held(length.and_then(|length| length.to_str().ok())),
@@ -849,7 +890,7 @@ async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::B
     // The whole body has a deadline too, scaled to what it declares by the rate it must at least
     // keep: a peer that trickles holds its room no longer than that, though no gap is long enough
     // to be let go by [`BODY_PATIENCE`].
-    let deadline = tokio::time::Instant::now() + body_deadline(most);
+    let deadline = tokio::time::Instant::now() + body_deadline(most, declared);
     loop {
         let next = tokio::time::timeout(BODY_PATIENCE, tokio::time::timeout_at(deadline, chunks.next())).await;
         let chunk = match next {
@@ -859,7 +900,7 @@ async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::B
                 let why = format!(
                     "a signed request's body was not sent in time (its gaps {} s, its whole {} s), and is let go",
                     BODY_PATIENCE.as_secs(),
-                    body_deadline(most).as_secs()
+                    body_deadline(most, declared).as_secs()
                 );
                 return Err((StatusCode::REQUEST_TIMEOUT, why));
             }
@@ -1068,7 +1109,7 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
                 after.insert(cluster.metadata.name.clone(), cluster.spec.clone());
             }
         }
-        Command::Delete { key } => match named(key) {
+        Command::Delete { key } | Command::DeleteVolume { key } => match named(key) {
             Some(name) => drop(after.remove(&name)),
             None => return Ok(None),
         },
@@ -1091,7 +1132,8 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::Mark
         | Command::MarkSigned
         | Command::MarkChecked
-        | Command::MarkTimed => return Ok(None),
+        | Command::MarkTimed
+        | Command::MarkGuarded => return Ok(None),
     }
     Ok(Some(after))
 }
@@ -1271,6 +1313,22 @@ mod tests {
         second.abort();
     }
 
+    /// A body that does not declare its length is held to main's rate, not the declared floor's: its whole
+    /// deadline is the one main gave it (K-43 review: the floor's time was longer for it).
+    #[test]
+    fn a_body_without_a_declared_length_has_the_deadline_main_gave_it() {
+        let most = LIMIT;
+        let undeclared = body_deadline(most, false);
+        assert_eq!(
+            undeclared,
+            BODY_PATIENCE + std::time::Duration::from_secs((most / UNDECLARED_RATE) as u64)
+        );
+        assert!(
+            body_deadline(most, true) > undeclared,
+            "a declared body has the floor's time"
+        );
+    }
+
     /// The whole body has a deadline scaled to its declared size: one that trickles a byte at a time
     /// is let go at it, though no gap between its bytes is long enough to be let go.
     #[tokio::test]
@@ -1348,10 +1406,10 @@ mod tests {
 
     /// (Format gate) A certificate entry that carries the key the admin sent is refused where the
     /// store is format 4, as the build before it refuses every such body, and taken where the store
-    /// is at [`KEY_SENT_FORMAT`]. (No store is at that format until its marks exist: the decision is
-    /// tested as the format it is made on.)
+    /// is at [`KEY_SENT_FORMAT`] (format 6, raised by `MarkGuarded`). The decision is tested as the
+    /// format it is made on.
     #[test]
-    fn a_certificate_entry_with_a_key_is_refused_at_format_4_and_taken_at_format_7() {
+    fn a_certificate_entry_with_a_key_is_refused_at_format_4_and_taken_at_format_6() {
         let theirs = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let theirs = theirs.public_key_pem();
         let body = serde_json::json!({ "publicKey": theirs }).to_string();
@@ -2017,6 +2075,9 @@ mod tests {
             .map(|of| applies(vec![map("a"), kind(of)]))
             .collect();
         writes.push(Command::Delete { key: "Role/x".into() });
+        writes.push(Command::DeleteVolume {
+            key: "Volume/default/x".into(),
+        });
         writes.push(Command::Rollback {
             key: "Identity/x".into(),
             to: 1,
@@ -2458,6 +2519,46 @@ mod tests {
         assert!(!relay("GET", "/v1/identities/alice/certificate").signs(&identity));
         let apply = relay("POST", "/v1/apply");
         assert!(apply.signs(&applies(vec![map("a")])) && apply.carries(&applies(vec![map("a")])));
+    }
+
+    /// A signed volume delete is the DELETE route's: the request signs and carries either command,
+    /// and the command it makes is what the store's format decides (`derived`), so a signed request
+    /// meets the command it makes at the format it is decided at. Before format 6 it is a Delete, from
+    /// it a DeleteVolume; the other one is not what the request makes.
+    #[test]
+    fn a_signed_volume_delete_is_decided_by_the_store_format() {
+        let key = "Volume/default/fast".to_string();
+        let path = "/v1/resources/Volume/default/fast";
+        let relay = Relay {
+            method: "DELETE".into(),
+            path: path.into(),
+            body: axum::body::Bytes::new(),
+            who: Caller::Admin,
+            room: Arc::new(test_room()),
+        };
+        let (plain, deleting) = (
+            Command::Delete { key: key.clone() },
+            Command::DeleteVolume { key: key.clone() },
+        );
+        assert!(relay.signs(&plain) && relay.signs(&deleting));
+        assert!(relay.carries(&plain) && relay.carries(&deleting));
+        let mut before = Store::default();
+        kith_store::run(&mut before, Command::MarkTimed).unwrap();
+        let mut guarded = before.clone();
+        kith_store::run(&mut guarded, Command::MarkGuarded).unwrap();
+        let decided = |store: &Store| derived(store, &Caller::Admin, "DELETE", path, b"").unwrap();
+        assert!(matches!(decided(&before), Command::Delete { .. }));
+        assert!(matches!(decided(&guarded), Command::DeleteVolume { .. }));
+        assert!(same(&before, decided(&before), &plain).is_ok());
+        assert!(
+            same(&before, decided(&before), &deleting).is_err(),
+            "a DeleteVolume before format 6"
+        );
+        assert!(same(&guarded, decided(&guarded), &deleting).is_ok());
+        assert!(
+            same(&guarded, decided(&guarded), &plain).is_err(),
+            "a plain Delete would skip the mounts"
+        );
     }
 
     /// A signed request is written as signed, and the hook takes it, at a node of its own:

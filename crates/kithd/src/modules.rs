@@ -662,8 +662,7 @@ mod tests {
 
     #[test]
     fn modalias_of_a_made_up_sysfs_and_modules_dir() {
-        let root = std::env::temp_dir().join(format!("kith-modules-{}-sys", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-modules-sys");
         let (sys, lib) = (root.join("sys/devices/pci0000:00/0000:00:03.0"), root.join("lib"));
         std::fs::create_dir_all(&sys).unwrap();
         std::fs::create_dir_all(&lib).unwrap();
@@ -686,7 +685,6 @@ mod tests {
             seen.last().unwrap(),
             &("e1000_x".to_string(), lib.join("kernel/net/e1000_x.ko.xz"))
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     const HASH: &str = "4f0b3e6a1c2d5e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7";
@@ -728,9 +726,8 @@ mod tests {
     }
 
     /// A state with `os/` holding what is named, each `(name, bytes)`.
-    fn state(name: &str, files: &[(&str, usize)]) -> PathBuf {
-        let state = std::env::temp_dir().join(format!("kith-modules-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
+    fn state(name: &str, files: &[(&str, usize)]) -> crate::scratch::Scratch {
+        let state = crate::scratch::Scratch::new(&format!("kith-modules-{name}"));
         std::fs::create_dir_all(state.join("os")).unwrap();
         for (file, size) in files {
             std::fs::write(state.join("os").join(file), vec![0u8; *size]).unwrap();
@@ -749,7 +746,6 @@ mod tests {
         assert!(said.contains("os/modules-b.img") && said.contains("No such"), "{said}");
         let said = open_image(&good, None, &pin()).unwrap_err();
         assert!(said.contains("kith.slot"), "{said}");
-        let _ = std::fs::remove_dir_all(&good);
     }
 
     #[test]
@@ -779,7 +775,6 @@ mod tests {
             let dir = state(name, &files);
             let said = open_image(&dir, Some('a'), &pin()).unwrap_err();
             assert!(said.contains(why), "{name}: {said}");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -788,7 +783,6 @@ mod tests {
         let dir = state("link", &[("real.img", 8192), ("modules-a.img.verity", 4096)]);
         std::os::unix::fs::symlink(dir.join("os/real.img"), dir.join("os/modules-a.img")).unwrap();
         assert!(open_image(&dir, Some('a'), &pin()).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -819,8 +813,7 @@ mod tests {
 
     #[test]
     fn modules_state_pin_is_quiet_only_where_there_is_none() {
-        let dir = std::env::temp_dir().join(format!("kith-modules-{}-pin", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-modules-pin");
         std::fs::create_dir_all(dir.join("isdir")).unwrap();
         std::fs::write(dir.join("binary"), [0xff, 0xfe, 0x00]).unwrap();
         std::fs::write(dir.join("fine"), "hash=1\n").unwrap();
@@ -832,7 +825,6 @@ mod tests {
                 .unwrap_err();
             assert!(why.contains(bad), "{why}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

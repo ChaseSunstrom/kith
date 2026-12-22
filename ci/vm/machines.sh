@@ -51,7 +51,7 @@
                 # (A machine's TPM seals the key of a node the cluster handed it only after kithd has read the firmware's event log;
                 # where the firmware leaves none (Debian's OVMF in a cluster Job, with swtpm: KITH_VM_NO_TPM_LOG=1, set by the Job), no TPM test can go on.)
                 case ${KITH_VM_NO_TPM_LOG:+$2} in "this machine's TPM holds the key"*)
-                    ! grep -aqF 'reading /sys/kernel/security/tpm0/binary_bios_measurements' "$work/$1.log" 2>/dev/null ||
+                    ! machine_said "$work/$1.log" 'reading /sys/kernel/security/tpm0/binary_bios_measurements' 2>/dev/null ||
                         skip "the firmware leaves no TPM event log, which kithd reads to check the system before it seals a key the cluster handed out" ;;
                 esac
                 waited=$((waited + 1))
@@ -216,7 +216,7 @@ sys.exit(1)
         done
         echo quit | socat - "unix-connect:$work/install-cut.mon" >/dev/null
         wait "$vm" || fail "could not stop the installer during the write"
-        ! grep -aqF 'kithd: install: 100%' "$work/install-cut.log" || fail "the installer finished before the cut"
+        ! machine_said "$work/install-cut.log" 'kithd: install: 100%' || fail "the installer finished before the cut"
         tail_at=$(($(stat -c %s "$osdir/kith-os.raw") - 512))
         cmp -s -n 512 -i "$tail_at:0" "$work/alpha.disk" /dev/zero ||
             fail "the end of the image reached the disk before the cut"
@@ -245,7 +245,7 @@ sys.exit(1)
         hears alpha 'has 10.9.0.1/24'
         hears alpha 'kithd: node alpha serving other nodes on 0.0.0.0:7443'
         hears alpha 'sends this token to /v1/claim does: kith1.'
-        token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/alpha.log")
+        token=$(console_lines "$work/alpha.log" | grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*')
         # (Its first listen is as slow as the host is loaded, so the claim waits for as long as the
         # test's time, as hears() does; a count of tries would give about ten seconds on a busy host.)
         end=$(($(date +%s) + time))
@@ -281,7 +281,7 @@ sys.exit(1)
             -netdev "user,id=out,guestfwd=tcp:10.0.2.100:80-cmd:socat - TCP:127.0.0.1:$((port + 9))${net_restrict-,restrict=on}" -device virtio-net-pci,netdev=out \
             -smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=kith.install=http://10.0.2.100/beta.yaml#sha256=$pin"
         installed install-beta sd
-        grep -aq 'kith OS is on sd[a-z] (.*serial kith-beta)' "$work/install-beta.log" || fail "install-beta did not install on the disk with serial kith-beta"
+        said_in "$work/install-beta.log" 'kith OS is on sd[a-z] (.*serial kith-beta)' || fail "install-beta did not install on the disk with serial kith-beta"
         cmp -s -n $((64 << 20)) "$work/spare.disk" /dev/zero || fail "the disk that was not chosen was written to"
         beta() { # LOG: the installed disk, started
             # shellcheck disable=SC2046
@@ -361,7 +361,7 @@ sys.exit(1)
         sleep 3
         shot "$console" key 'kithd: install: kith OS is on'
         cmp -s "$work/$console-first.ppm" "$work/$console-key.ppm" || fail "the recovery screen changed before acknowledgement"
-        ! grep -aqF 'kithd: install: kith OS is on' "$work/$console.log" || fail "the install continued before acknowledgement"
+        ! machine_said "$work/$console.log" 'kithd: install: kith OS is on' || fail "the install continued before acknowledgement"
         printf '\n' | socat - "unix-connect:$work/$console.tty" >/dev/null
         shot "$console" end 'kithd: init: powering off'
         installed "$console" vdb

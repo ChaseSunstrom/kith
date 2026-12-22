@@ -955,6 +955,72 @@ pub(crate) fn patch_failed_fields(why: &str, now: u64, was_oversize: bool) -> Va
     fields
 }
 
+/// Writes the status of a Backup whose own Patch was refused or failed, through `submit`: first with the
+/// fields of [`patch_failed_fields`]; when that is refused and it named `oversize` (a leader built before
+/// the field refuses the whole Patch), with `message` and `tried` alone, which every build takes. `false`
+/// when neither landed.
+async fn write_failed<T, E, Fut>(
+    why: &str,
+    now: u64,
+    clears_oversize: bool,
+    mut submit: impl FnMut(Value) -> Fut,
+) -> bool
+where
+    Fut: Future<Output = std::result::Result<T, E>>,
+{
+    if submit(patch_failed_fields(why, now, clears_oversize)).await.is_ok() {
+        return true;
+    }
+    clears_oversize && submit(patch_failed_fields(why, now, false)).await.is_ok()
+}
+
+/// The fields of a status Patch with `oversize` taken out: what a leader built before the field takes.
+fn without_oversize(fields: &Value) -> Value {
+    let mut fields = fields.clone();
+    if let Some(object) = fields.as_object_mut() {
+        object.remove("oversize");
+    }
+    fields
+}
+
+/// The reason a Backup's status says when its Patch was not written: the archive's own reason when it was
+/// not made (the status write is not the reason it failed), else the write's own error.
+fn failure_reason(refusal: Option<&str>, write_error: &str) -> String {
+    refusal.map_or_else(|| write_error.to_string(), str::to_string)
+}
+
+/// Writes a Backup's status after its Patch `fields` was refused or failed with `write_error` (`refusal`:
+/// the archive's own reason, when it was not made). First the same fields without `oversize`, when they
+/// named it: a leader built before the field refuses the whole Patch, and this one takes the copy or the
+/// refusal. Then the failure, as [`write_failed`] says it, with `oversize` cleared only when `clears_oversize`.
+/// `false` when nothing landed.
+async fn write_after_refusal<T, E, Fut>(
+    fields: &Value,
+    refused: bool,
+    refusal: Option<&str>,
+    write_error: &str,
+    now: u64,
+    clears_oversize: bool,
+    mut submit: impl FnMut(Value) -> Fut,
+) -> bool
+where
+    Fut: Future<Output = std::result::Result<T, E>>,
+{
+    if fields.get("oversize").is_some() {
+        // (A leader built before the field refuses the Patch that names it: that refusal alone drops the field.
+        // Any other failure sends the same fields again, so a mark set now is not lost.)
+        let again = match refused {
+            true => without_oversize(fields),
+            false => fields.clone(),
+        };
+        if submit(again).await.is_ok() {
+            return true;
+        }
+    }
+    let why = failure_reason(refusal, write_error);
+    write_failed(&why, now, clears_oversize, submit).await
+}
+
 /// Sends the archive `blob` of `size` bytes as `object` in one PUT, unless it is over `limit`:
 /// refused before any PUT is sent.
 async fn upload(
@@ -1111,6 +1177,9 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
         let mut expired = Vec::new();
         while let Some((mut job, made)) = work.next().await {
             let mut remove = Vec::new();
+            let refusal = made.as_ref().err().map(|e| e.why.clone());
+            // (Refused for its size again: the mark stays set, as it was, and is not cleared by the failure.)
+            let size = made.as_ref().err().is_some_and(|e| e.oversize);
             let fields = match made {
                 Ok(new) => {
                     let keep = job.spec.keep.map_or(KEEP, |keep| keep as usize);
@@ -1133,10 +1202,23 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             if let Err(e) = shared.submit(Command::Patch { statuses }).await {
                 eprintln!("kithd: backup {}: its status was not written: {e}", job.key);
                 // (Refused whole, as a worker's that names a blob another node made is: said
-                // on it and tried again later, not made anew each round.)
-                let failed = patch_failed_fields(&e.to_string(), now, job.oversize);
-                let statuses = vec![(job.key.clone(), failed.as_object().expect("an object").clone())];
-                if shared.submit(Command::Patch { statuses }).await.is_err() {
+                // on it and tried again later, not made anew each round. The reason said is the
+                // archive's own when it was not made, not the refusal of the status.)
+                let refused = matches!(e, kith_api::store::Error::Invalid(_));
+                let written = write_after_refusal(
+                    &fields,
+                    refused,
+                    refusal.as_deref(),
+                    &e.to_string(),
+                    now,
+                    job.oversize && !size,
+                    |body| {
+                        let statuses = vec![(job.key.clone(), body.as_object().expect("an object").clone())];
+                        shared.submit(Command::Patch { statuses })
+                    },
+                )
+                .await;
+                if !written {
                     checked = 0;
                 }
             } else if !remove.is_empty() {
@@ -1339,11 +1421,8 @@ mod tests {
         super::unpack(archive, &target, cap, false)
     }
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kith-backup-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(&format!("kith-backup-{name}"))
     }
 
     #[test]
@@ -1368,7 +1447,6 @@ mod tests {
         std::fs::remove_file(&parent).unwrap();
         std::fs::create_dir_all(&into).unwrap();
         assert!(Destination::for_volume(&volume).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1388,7 +1466,6 @@ mod tests {
         assert!(moved.join("v/file").exists());
         assert!(outside.join(".v.restoring/file").exists());
         assert!(!outside.join("v/file").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1410,7 +1487,6 @@ mod tests {
         assert!(!dir.join("old").exists());
         assert_eq!(std::fs::read(dir.join("new")).unwrap(), b"new");
         assert!(!scratch.exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1493,7 +1569,6 @@ mod tests {
         // Not over what is there.
         let refused = unpack(&blobs.join(&name), &into, u64::MAX).unwrap_err();
         assert!(refused.contains("restored into an empty volume"), "{refused}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What a workload does to its volume while the node archives it: a directory or a
@@ -1577,7 +1652,6 @@ mod tests {
             let said = archive(&root.join("fits"), &blobs).unwrap_err();
             assert!(said.contains("shut: "), "{said}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1598,7 +1672,6 @@ mod tests {
         let (name, _) = tar.into_inner().unwrap().keep(None).unwrap();
         let _ = unpack(&blobs.join(name), &into, u64::MAX);
         assert!(!root.join("escaped").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn store(status: Value) -> Store {
@@ -1715,6 +1788,114 @@ mod tests {
         assert!(gone.is_empty(), "the good copy is let go: {gone:?}");
     }
 
+    /// An older leader refuses a whole Patch that names `oversize` (the field it does not know). When the
+    /// mark was set, the failed-status write must still land: first with `oversize` cleared, then with
+    /// `message` and `tried` alone, which every build takes. Otherwise `tried` is never stored and the
+    /// archive is made again each round (T-1762 review, K-14).
+    #[tokio::test]
+    async fn a_failed_backup_status_lands_past_an_older_leader_that_refuses_oversize() {
+        let sent = std::sync::Mutex::new(Vec::new());
+        let landed = write_failed("the archive is too big", 2000, true, |fields: Value| {
+            let older_leader_refuses = fields.get("oversize").is_some();
+            sent.lock().unwrap().push(fields);
+            async move { if older_leader_refuses { Err("refused") } else { Ok(()) } }
+        })
+        .await;
+        let sent = sent.into_inner().unwrap();
+        assert!(landed, "{sent:?}");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1], json!({ "message": "the archive is too big", "tried": 2000 }));
+    }
+
+    /// A made copy whose status Patch an older leader refused (it named `oversize`) lands without the field:
+    /// the copy is listed, not made again (K-43 review). A refusal for size again keeps its reason and leaves
+    /// the mark as it was, so it is not cleared (the archive is still too big).
+    #[tokio::test]
+    async fn a_status_the_older_leader_refused_for_oversize_lands_without_it() {
+        let made = json!({
+            "backups": [{ "at": 1, "blob": "x", "size": 1 }],
+            "message": null,
+            "tried": null,
+            "oversize": null
+        });
+        let sent = std::sync::Mutex::new(Vec::new());
+        let landed = write_after_refusal(&made, true, None, "refused", 2000, true, |body: Value| {
+            let older_leader_refuses = body.get("oversize").is_some();
+            sent.lock().unwrap().push(body);
+            async move { if older_leader_refuses { Err("refused") } else { Ok(()) } }
+        })
+        .await;
+        assert!(landed);
+        assert_eq!(
+            sent.into_inner().unwrap(),
+            vec![json!({ "backups": [{ "at": 1, "blob": "x", "size": 1 }], "message": null, "tried": null })]
+        );
+
+        let too_big = json!({ "message": "the archive is too big", "tried": 2000, "oversize": true });
+        let sent = std::sync::Mutex::new(Vec::new());
+        let landed = write_after_refusal(
+            &too_big,
+            true,
+            Some("the archive is too big"),
+            "refused",
+            2000,
+            false,
+            |body: Value| {
+                let older_leader_refuses = body.get("oversize").is_some();
+                sent.lock().unwrap().push(body);
+                async move { if older_leader_refuses { Err("refused") } else { Ok(()) } }
+            },
+        )
+        .await;
+        assert!(landed);
+        assert_eq!(
+            sent.into_inner().unwrap(),
+            vec![json!({ "message": "the archive is too big", "tried": 2000 })]
+        );
+    }
+
+    /// Only a refusal of the status drops `oversize`: any other failure sends the same fields again, so a mark
+    /// set by this Patch lands (K-43 review).
+    #[tokio::test]
+    async fn a_failure_other_than_a_refusal_resends_the_mark() {
+        let fields = json!({ "message": null, "tried": 2000, "oversize": true });
+        let sent = std::sync::Mutex::new(Vec::new());
+        let landed = write_after_refusal(&fields, false, None, "timed out", 2000, false, |body: Value| {
+            sent.lock().unwrap().push(body);
+            async { Ok::<(), &str>(()) }
+        })
+        .await;
+        assert!(landed);
+        assert_eq!(sent.into_inner().unwrap(), vec![fields]);
+    }
+
+    /// The reason a status says is the archive's own when it was not made, and the write's otherwise.
+    #[test]
+    fn a_status_says_the_archives_reason_when_it_was_not_made() {
+        assert_eq!(failure_reason(Some("too big"), "the write failed"), "too big");
+        assert_eq!(failure_reason(None, "the write failed"), "the write failed");
+        let fields = json!({ "message": "m", "tried": 1, "oversize": true, "backups": [] });
+        assert_eq!(
+            without_oversize(&fields),
+            json!({ "message": "m", "tried": 1, "backups": [] })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_backup_status_is_written_once_when_the_leader_takes_it() {
+        let sent = std::sync::Mutex::new(Vec::new());
+        let landed = write_failed("the archive is too big", 2000, false, |fields: Value| {
+            sent.lock().unwrap().push(fields);
+            async { Ok::<(), &str>(()) }
+        })
+        .await;
+        assert!(landed);
+        assert_eq!(
+            sent.into_inner().unwrap(),
+            vec![json!({ "message": "the archive is too big", "tried": 2000 })]
+        );
+    }
+
     #[tokio::test]
     async fn an_archive_over_the_limit_is_refused_before_any_put_and_another_store_is_not_held_to_it() {
         let (bucket, objects) = fake_s3().await;
@@ -1735,7 +1916,6 @@ mod tests {
             objects.lock().unwrap().get("/examplebucket/k/n-1.tar").map(Vec::len),
             Some(100)
         );
-        let _ = std::fs::remove_dir_all(&blobs);
     }
 
     #[test]
@@ -1885,7 +2065,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
         assert!(!root.join(".empty.restoring").exists());
         unpack(&blobs.join(&name), &empty, u64::MAX).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2079,7 +2258,6 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         unpack(&archive, &empty, u64::MAX).unwrap();
         assert!(!root.join(".empty.restoring").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2099,7 +2277,6 @@ mod tests {
         assert!(!root.join(".into.restoring").exists());
         unpack(&archive, &into, real).unwrap();
         assert_eq!(std::fs::metadata(into.join("hole")).unwrap().len(), real);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2127,7 +2304,6 @@ mod tests {
         assert!(!root.join(".into.restoring").exists());
         unpack(&archive, &into, 4 << 20).unwrap();
         assert_eq!(std::fs::metadata(into.join("d299/f")).unwrap().len(), 1);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A directory entry of a tar, of this mode.
@@ -2255,7 +2431,6 @@ mod tests {
         std::fs::create_dir_all(&later).unwrap();
         unpack_to(&latest, &later.canonicalize().unwrap(), 0, u64::MAX).unwrap();
         assert!(later.join("late").is_dir());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2298,7 +2473,6 @@ mod tests {
         for shut in [from.join("shut"), into.join("shut")] {
             std::fs::set_permissions(shut, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The mode and time of what is outside the directory an unpack is in.
@@ -2362,7 +2536,6 @@ mod tests {
             close(&to, swapped).unwrap();
         }
         assert_eq!((mode_and_time(&outside), mode_and_time(&outside.join("d"))), before);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2387,7 +2560,6 @@ mod tests {
         std::fs::create_dir_all(beside.join("restored")).unwrap();
         into_place(&beside, &Destination::open(&dir).unwrap()).unwrap();
         assert!(dir.join("restored").is_dir() && !beside.exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What a move that fails on an empty Volume leaves: the Volume's own directory, mode
@@ -2404,7 +2576,6 @@ mod tests {
         assert!(into_place(&beside, &Destination::open(&dir).unwrap()).is_err());
         let now = std::fs::metadata(&dir).unwrap();
         assert_eq!((now.ino(), now.mode() & 0o7777), (inode, 0o701));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2441,7 +2612,6 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("shut/in")).unwrap(), b"hello");
         assert!(!beside.exists());
         std::fs::set_permissions(dir.join("shut"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2488,7 +2658,6 @@ mod tests {
         let short = blobs.join(short.keep(None).unwrap().0);
         let said = unpack_to(&short, &to, 0, u64::MAX).unwrap_err();
         assert!(said.to_string().contains("ends inside an entry"), "{said}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A GNU sparse entry that says it is near 2^64 bytes long, with sparse maps after it
@@ -2528,7 +2697,6 @@ mod tests {
             let said = unpack_to(&archive, &to, 0, cap).unwrap_err();
             assert!(said.to_string().contains("extended sparse map"), "{cap}: {said}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Restoring `x` leaves alone the directory `x.restoring` beside it (a Volume of that
@@ -2546,7 +2714,6 @@ mod tests {
         unpack(&archive, &dir, u64::MAX).unwrap();
         assert_eq!(std::fs::read(other.join("data")).unwrap(), b"its own");
         assert!(dir.join("a").is_file() && !root.join(".x.restoring").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Removing what an unpack left holds the directories it is inside of, not each one it
@@ -2577,7 +2744,6 @@ mod tests {
         // Nothing there: nothing held.
         assert_eq!(remove_unpacked(&beside), 0);
         std::fs::set_permissions(outside.join("shut"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A chain 2,000 directories deep under what an unpack left (more than `remove_dir_all`
@@ -2597,7 +2763,6 @@ mod tests {
                     .flatten()
                     .map(|e| e.file_name())
                     .collect();
-                let _ = std::fs::remove_dir_all(&root);
                 assert!(left.is_empty(), "{left:?}");
             },
         );
@@ -2628,7 +2793,6 @@ mod tests {
             assert_eq!(left(), 0, "{object} {cap}");
             assert_eq!(into.join("b/c").exists(), fine);
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What a peer or a bucket does that sends without end: `bytes` of them, in chunks and
@@ -2672,7 +2836,6 @@ mod tests {
         // A tar's own overhead is let through: the size, doubled and a megabyte.
         assert_eq!(download_cap(100), 1_048_776);
         assert_eq!(download_cap(u64::MAX), u64::MAX);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -2751,6 +2914,5 @@ mod tests {
             refused.contains("x.tar") && refused.contains("403") && !refused.contains("not-the-key"),
             "{refused}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

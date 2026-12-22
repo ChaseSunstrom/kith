@@ -1003,8 +1003,7 @@ mod tests {
         crate::controller::storage::tests::few_files(
             concat!(module_path!(), "::a_deep_chain_left_by_a_stopped_sync_is_freed"),
             || {
-                let state = std::env::temp_dir().join(format!("kith-replica-deep-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&state);
+                let state = crate::scratch::Scratch::new("kith-replica-deep");
                 let replicas = state.join("replicas");
                 for left in [".sending", ".receiving"] {
                     std::fs::create_dir_all(replicas.join(left)).unwrap();
@@ -1016,7 +1015,6 @@ mod tests {
                     .flatten()
                     .map(|e| e.file_name())
                     .collect();
-                let _ = std::fs::remove_dir_all(&state);
                 assert!(left.is_empty(), "{left:?}");
             },
         );
@@ -1028,8 +1026,7 @@ mod tests {
     /// Volume again and sets its copy aside.
     #[test]
     fn a_sweep_of_the_replica_directories_keeps_what_a_sync_keeps() {
-        let state = std::env::temp_dir().join(format!("kith-replica-sweep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
+        let state = crate::scratch::Scratch::new("kith-replica-sweep");
         let dir = Dir {
             namespace: "default".into(),
             name: "data".into(),
@@ -1043,9 +1040,8 @@ mod tests {
         let receiving = receiving(&state);
         std::fs::create_dir_all(&receiving).unwrap();
         std::fs::write(receiving.join("archive"), "part").unwrap();
-        crate::files::sweep(&[state.as_path()], &BTreeSet::new());
+        crate::files::sweep(&[&state], &BTreeSet::new());
         let kept = (marker.is_file(), receiving.join("archive").is_file());
-        let _ = std::fs::remove_dir_all(&state);
         assert_eq!(kept, (true, true));
     }
 
@@ -1063,8 +1059,7 @@ mod tests {
         crate::controller::storage::tests::few_files(
             concat!(module_path!(), "::a_stopped_sync_leaves_nothing_in_the_sync_state"),
             || {
-                let state = std::env::temp_dir().join(format!("kith-replica-transit-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&state);
+                let state = crate::scratch::Scratch::new("kith-replica-transit");
                 for transit in [sending(&state), receiving(&state)] {
                     std::fs::create_dir_all(&transit).unwrap();
                     crate::controller::storage::tests::chain(&transit, 2000);
@@ -1078,7 +1073,6 @@ mod tests {
                     .flatten()
                     .map(|e| e.file_name())
                     .collect();
-                let _ = std::fs::remove_dir_all(&state);
                 assert!(left.is_empty(), "{left:?}");
             },
         );
@@ -1087,8 +1081,7 @@ mod tests {
     /// A marker is replaced as a whole: its text is the new one, and no temp file is left beside it.
     #[test]
     fn a_marker_is_replaced_whole_with_no_temp_file_left_beside_it() {
-        let root = std::env::temp_dir().join(format!("kith-replica-whole-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-whole");
         let path = root.join("default").join("data");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         write_synced(&path, "a-1\nhash").unwrap();
@@ -1099,7 +1092,6 @@ mod tests {
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!((text.as_str(), names), ("a-2\nhash2", vec!["data".to_string()]));
     }
 
@@ -1118,8 +1110,7 @@ mod tests {
     /// next sync sets the directory aside (its writes, if any, stay in `.PATH.was-TIME`).
     #[test]
     fn a_copy_synced_under_an_earlier_epoch_is_not_trusted_after_a_promotion_and_a_demotion() {
-        let state = std::env::temp_dir().join(format!("kith-replica-epoch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
+        let state = crate::scratch::Scratch::new("kith-replica-epoch");
         let dir = volume_dir();
         let before = store(json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-1" }));
         write_marker(&state, &dir, &epoch_of(&before, &dir), "hash");
@@ -1127,7 +1118,6 @@ mod tests {
         // Promoted to b and demoted back to a between two looks: the epoch is a new one.
         let after = store(json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-3" }));
         let demoted = recorded(&state, &dir, &epoch_of(&after, &dir));
-        let _ = std::fs::remove_dir_all(&state);
         assert_eq!((kept.as_deref(), demoted), (Some("hash"), None));
     }
 
@@ -1135,8 +1125,7 @@ mod tests {
     /// or no longer one of its replicas, the marker goes, outside the sync loop.
     #[test]
     fn settle_drops_the_marker_of_a_volume_this_node_is_not_a_replica_of() {
-        let state = std::env::temp_dir().join(format!("kith-replica-settle-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
+        let state = crate::scratch::Scratch::new("kith-replica-settle");
         let dir = volume_dir();
         write_marker(&state, &dir, "a-1", "hash");
         settle(
@@ -1151,7 +1140,6 @@ mod tests {
             "b",
         );
         let gone = !marker(&state, &dir).is_file();
-        let _ = std::fs::remove_dir_all(&state);
         assert_eq!((kept, gone), (true, true));
     }
 
@@ -1313,8 +1301,7 @@ mod tests {
 
     #[test]
     fn replica_swap_after_parent_replaced_by_link_touches_nothing_outside() {
-        let root = std::env::temp_dir().join(format!("kith-replica-parent-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-parent");
         let (parent, moved, outside) = (root.join("parent"), root.join("moved"), root.join("outside"));
         for folder in [&parent, &outside] {
             std::fs::create_dir_all(folder.join("d")).unwrap();
@@ -1330,7 +1317,6 @@ mod tests {
         assert!(outside.join("d/old").exists() && outside.join(".d.restoring/new").exists());
         assert!(!outside.join(".d.was-7").exists());
         assert!(moved.join("d/new").exists() && moved.join(".d.was-7/old").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// `put_in`'s part after the store is let go: a swap, and the copy it sets aside removed.
@@ -1344,8 +1330,7 @@ mod tests {
 
     #[test]
     fn a_replica_swaps_in_what_it_was_sent_and_sets_aside_what_it_was_not() {
-        let root = std::env::temp_dir().join(format!("kith-replica-swap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-swap");
         let (dir, new) = (root.join("d"), root.join(".d.restoring"));
         let fill = |at: &Path, text: &str| {
             std::fs::create_dir_all(at).unwrap();
@@ -1364,7 +1349,6 @@ mod tests {
         swap_and_remove(&new, &dir, Some(9)).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "three");
         assert_eq!(std::fs::read_to_string(root.join(".d.was-9/file")).unwrap(), "two");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A Volume named `data.old` or `data.was-1` is another Volume's directory beside `data`:
@@ -1372,8 +1356,7 @@ mod tests {
     /// a name no Volume has (a Volume's name starts with a letter or a digit).
     #[test]
     fn a_swap_leaves_a_sibling_volume_named_like_its_set_aside_directories() {
-        let root = std::env::temp_dir().join(format!("kith-replica-sibling-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-sibling");
         let (dir, new) = (root.join("data"), root.join(".data.restoring"));
         let fill = |at: &Path, text: &str| {
             std::fs::create_dir_all(at).unwrap();
@@ -1404,7 +1387,6 @@ mod tests {
             std::fs::read_to_string(root.join("data.old/file")).unwrap(),
             "sibling old"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What a primary sends: a tar of one file of `size` bytes, as bytes taken in.
@@ -1419,8 +1401,7 @@ mod tests {
 
     #[test]
     fn replica_put_in_removes_a_copy_it_was_not_to_keep_after_it_lets_go_of_the_store() {
-        let root = std::env::temp_dir().join(format!("kith-replica-putin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-putin");
         let (into, new, marker) = (root.join("d"), root.join(".d.restoring"), root.join("marker"));
         std::fs::create_dir_all(&new).unwrap();
         let mut state = kith_store::State::default();
@@ -1464,15 +1445,13 @@ mod tests {
             assert!(refused.contains("not a replica"), "{refused}");
         });
         assert!(!new.exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A copy whose Volume's primary changed while it came is not put in: it is of another epoch,
     /// so it is removed (and sent again), and what is held stays as it was.
     #[test]
     fn replica_put_in_drops_a_copy_whose_primary_epoch_moved_while_it_came() {
-        let root = std::env::temp_dir().join(format!("kith-replica-epoch-putin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-epoch-putin");
         let (into, new, marker) = (root.join("d"), root.join(".d.restoring"), root.join("marker"));
         std::fs::create_dir_all(&into).unwrap();
         std::fs::write(into.join("file"), "held").unwrap();
@@ -1519,15 +1498,13 @@ mod tests {
         )
         .unwrap();
         let placed = std::fs::read_to_string(into.join("file")).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
         assert!(refused.contains("primary changed"), "{refused}");
         assert_eq!((kept.as_str(), gone, placed.as_str()), ("held", true, "sent"));
     }
 
     #[test]
     fn replica_put_in_lets_go_of_the_store_before_it_removes_the_copy_it_replaces() {
-        let root = std::env::temp_dir().join(format!("kith-replica-letgo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-letgo");
         let (into, new, marker) = (root.join("d"), root.join(".d.restoring"), root.join("marker"));
         std::fs::create_dir_all(&into).unwrap();
         std::fs::write(into.join("file"), b"old").unwrap();
@@ -1576,13 +1553,11 @@ mod tests {
         assert!(free, "the store is held while the copy it replaces is removed");
         assert_eq!(std::fs::read_to_string(into.join("file")).unwrap(), "new");
         assert!(!root.join(".d.old").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_copy_a_swap_left_beside_a_volume_goes_once_the_volume_is_there() {
-        let root = std::env::temp_dir().join(format!("kith-replica-leftover-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-leftover");
         let (dir, old, own) = (root.join("d"), root.join(".d.old"), root.join(".d.was-9"));
         let fill = |at: &Path, text: &str| {
             std::fs::create_dir_all(at).unwrap();
@@ -1602,13 +1577,11 @@ mod tests {
         assert!(!old.exists(), "the replaced copy is left behind");
         assert!(own.exists());
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "volume");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_sync_takes_the_copy_a_swap_left_out_before_it_asks_for_anything() {
-        let root = std::env::temp_dir().join(format!("kith-replica-sync-leftover-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-sync-leftover");
         let (dir, old) = (root.join("d"), root.join(".d.old"));
         for (at, text) in [(&dir, "volume"), (&old, "replaced")] {
             std::fs::create_dir_all(at).unwrap();
@@ -1623,7 +1596,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "volume");
         // A Volume that cannot be opened is said, not taken for an empty one.
         assert!(leftover_before_sync(|| Err("no such Volume".to_string())).is_err());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1666,8 +1638,7 @@ mod tests {
 
     #[test]
     fn replica_capped_keeps_the_copy_it_had_when_what_is_sent_unpacks_past_the_size() {
-        let root = std::env::temp_dir().join(format!("kith-replica-capped-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-replica-capped");
         let (temp, into) = (root.join("temp"), root.join("d"));
         std::fs::create_dir_all(&into).unwrap();
         std::fs::write(into.join("old"), "before").unwrap();
@@ -1690,7 +1661,6 @@ mod tests {
         place(sent(&temp, 98_304), &temp, &target, 98_304, swapped).unwrap();
         assert_eq!(std::fs::metadata(into.join("big")).unwrap().len(), 98_304);
         assert!(!into.join("old").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1724,8 +1694,7 @@ mod tests {
             axum::body::Body::from_stream(futures_util::stream::iter(chunks))
         };
         tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(serve)).await });
-        let temp = std::env::temp_dir().join(format!("kith-replica-sent-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp);
+        let temp = crate::scratch::Scratch::new("kith-replica-sent");
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut answer = reqwest::get(url).await.unwrap();
         let mut incoming = Incoming::new(&temp).unwrap();
@@ -1735,7 +1704,6 @@ mod tests {
         assert!(said.unwrap_err().contains("more than 3048576 bytes"));
         drop(incoming);
         assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
-        let _ = std::fs::remove_dir_all(&temp);
     }
 
     /// Two replicas that write when they synced at once, each having read the status before the
@@ -1806,8 +1774,7 @@ mod tests {
 
     #[test]
     fn was_cleanup_expires_only_old_directories_for_this_volume() {
-        let root = std::env::temp_dir().join(format!("kith-was-clean-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-was-clean");
         for name in [
             "data",
             ".data.was-9",
@@ -1839,7 +1806,6 @@ mod tests {
         ] {
             assert!(root.join(name).join("file").is_file(), "{name}");
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

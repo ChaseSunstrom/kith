@@ -36,16 +36,24 @@ use std::sync::{Arc, Mutex};
 /// This is the newest a build reads. What it writes is [`format_of`] its store: 1 until the
 /// cluster's one [`Command::Mark`], so a kithd started on a format 1 state leaves it one an
 /// older kithd reads, and going back is possible until every member has the newer. Format 3
-/// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], and 5 after [`Command::MarkTimed`].
-pub const FORMAT: u32 = 5;
+/// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], 5 after
+/// [`Command::MarkTimed`], and 6 after [`Command::MarkGuarded`].
+pub const FORMAT: u32 = 6;
 
-/// The format `store` is written in: 5 once it keeps leader proposal times,
+/// The format that brings the rules of format 6 into force ([`Command::MarkGuarded`]).
+pub const GUARDED: u32 = 6;
+
+/// The format `store` is written in: 6 once it runs the rules of format 6 ([`Command::MarkGuarded`]),
+/// 5 once it keeps leader proposal times,
 /// 4 once every node checks signed entries (a format 3
 /// build refuses every one, and would part from the others on the first: T-0783), 3 once it
 /// keeps the nonces of signed entries (an older build would drop them, and could not run one),
 /// 2 once it keeps when each resource was first made (an older build would drop that, and
 /// order by what is left), 1 before.
 pub fn format_of(store: &Store) -> u32 {
+    if store.guarded() {
+        return GUARDED;
+    }
     if store.entry_time().is_some() {
         return 5;
     }
@@ -205,6 +213,18 @@ pub enum Command {
     MarkChecked,
     /// From this entry, signed proposals carry a time checked by every replica.
     MarkTimed,
+    /// From here on the rules of format 6 run: [`Command::DeleteVolume`] and the rules kithd
+    /// keeps for a node's own signed writes. Once, after [`Command::MarkTimed`] (it brings that
+    /// in too, if the store lacks it), proposed by the leader when every member reads format 6.
+    MarkGuarded,
+    /// Delete a Volume, unless a Workload, Job, CronJob or NodeWorkload in its namespace uses it, by
+    /// any name kithd resolves (see `mounted_by`): decided here, in the log's order, so a mount and a
+    /// removal racing from two clients end in one of the two, never a mount without its Volume.
+    /// Format 6 only. [`Command::Delete`] is unchanged, and kithd's own deletes (a prune, a claim that
+    /// is gone, a controller's cleanup) stay plain Deletes, as before format 6.
+    DeleteVolume {
+        key: String,
+    },
 }
 
 /// The deepest an object a command stores may nest, in levels of its JSON (a resource's own JSON, its
@@ -284,6 +304,7 @@ pub fn came_in(command: &Command) -> u32 {
         } => came_in(command).max(if proposed_at.is_some() { 5 } else { 3 }),
         Command::MarkTimed => 5,
         Command::MarkChecked => 4,
+        Command::MarkGuarded | Command::DeleteVolume { .. } => 6,
     }
 }
 
@@ -378,6 +399,20 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.check();
             Ok(Done::Nothing)
         }
+        Command::MarkGuarded => {
+            run(store, Command::MarkTimed)?;
+            store.guard();
+            Ok(Done::Nothing)
+        }
+        Command::DeleteVolume { key } => {
+            if format_of(store) < GUARDED {
+                return Err(Error::Invalid("a volume delete before the store is in format 6".into()));
+            }
+            if let Some(user) = mounted_by(store, &key)? {
+                return Err(Error::Conflict(format!("{key} is mounted by {user}")));
+            }
+            store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
+        }
         Command::Signed {
             header,
             command,
@@ -399,6 +434,118 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             run(store, *command)
         }
     }
+}
+
+/// The first object in the namespace of the Volume `key` that uses it, if one does: a Workload, Job,
+/// CronJob or NodeWorkload whose spec names it, the way kithd resolves a name a container uses
+/// (`kithd::volumes`). A name is the Volume of that name, or a VolumeClaim of that name that is bound
+/// to it. A claim with no recorded binding may bind this Volume, so it counts (refusing is the safe
+/// answer, and the claim's binding is written by the scheduler). A per-replica mount (`perReplica:
+/// true`) uses `data-0`, `data-1`, ..., so a name with a replica's number after it counts too; a plain
+/// mount does not. A Job that is over holds nothing and counts for nothing. The answer names the user,
+/// and the claim it goes through. `key` that is no Volume is refused; one not there is for
+/// [`Store::delete`] to say.
+fn mounted_by(store: &Store, key: &str) -> Result<Option<String>, Error> {
+    let Some(volume) = store.get(key) else {
+        return Ok(None);
+    };
+    if volume.kind != "Volume" {
+        return Err(Error::Invalid(format!("{key} is not a Volume")));
+    }
+    let name = volume.metadata.name.as_str();
+    let namespace = &volume.metadata.namespace;
+    let users = ["Workload", "Job", "CronJob", "NodeWorkload"]
+        .into_iter()
+        .flat_map(|kind| store.list(Some(kind)))
+        .filter(|user| &user.metadata.namespace == namespace && !is_over(user));
+    for user in users {
+        for used in uses(&user.spec) {
+            if reaches(name, &used) {
+                return Ok(Some(user.key()));
+            }
+            for claim in store
+                .list(Some("VolumeClaim"))
+                .filter(|c| &c.metadata.namespace == namespace)
+            {
+                let bound = claim.status.as_ref().and_then(|status| status["volume"].as_str());
+                if reaches(&claim.metadata.name, &used) && bound.is_none_or(|bound| bound == name) {
+                    // (The answer names the claim the match goes through, and says when it is not bound.)
+                    let unbound = match bound {
+                        Some(_) => "",
+                        None => ", which is not bound yet",
+                    };
+                    return Ok(Some(format!("{} through {}{unbound}", user.key(), claim.key())));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a Job is over, as `sched::wants` says it is: its status says so for its current revision.
+/// It holds nothing, so it uses no Volume either.
+fn is_over(resource: &Resource) -> bool {
+    resource.kind == "Job"
+        && resource.status.as_ref().is_some_and(|status| {
+            status["observedRevision"].as_u64() == resource.metadata.revision
+                && status["state"] != "running"
+                && !status["state"].is_null()
+        })
+}
+
+/// A volume name a spec uses: the one a mount or a VM disk names, and whether it is a per-replica
+/// mount (`perReplica: true`), whose volumes and claims are numbered (`name-0`, `name-1`...). Only a
+/// mount can be per replica: a VM disk is one volume.
+struct Used {
+    name: String,
+    each: bool,
+}
+
+/// The volume names a spec uses: each `volumeMounts` entry's, and each VM disk's, at any depth of it.
+fn uses(spec: &serde_json::Value) -> Vec<Used> {
+    use serde_json::Value;
+    fn walk(value: &Value, found: &mut Vec<Used>) {
+        match value {
+            Value::Object(fields) => {
+                for (field, value) in fields {
+                    let each = match field.as_str() {
+                        "volumeMounts" => Some(true),
+                        "disks" => Some(false),
+                        _ => None,
+                    };
+                    if let Some(each) = each {
+                        for item in value.as_array().into_iter().flatten() {
+                            if let Some(name) = item["volume"].as_str() {
+                                let each = each && item["perReplica"] == true;
+                                found.push(Used {
+                                    name: name.to_string(),
+                                    each,
+                                });
+                            }
+                        }
+                    }
+                    walk(value, found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(spec, &mut found);
+    found
+}
+
+/// Whether a Volume or claim `name` is what `used` reaches: the name itself, or for a per-replica
+/// mount, a numbered one (`data-0` for `data`).
+fn reaches(name: &str, used: &Used) -> bool {
+    if name == used.name {
+        return true;
+    }
+    let number = name
+        .strip_prefix(used.name.as_str())
+        .and_then(|rest| rest.strip_prefix('-'));
+    used.each && number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What `command` asks, under the signature it may be wrapped in.
@@ -428,7 +575,9 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
         | Command::Mark
         | Command::MarkSigned
         | Command::MarkChecked
-        | Command::MarkTimed => Vec::new(),
+        | Command::MarkTimed
+        | Command::MarkGuarded
+        | Command::DeleteVolume { .. } => Vec::new(),
     })
 }
 
@@ -537,6 +686,10 @@ async fn scrub(raft: &Raft, index: u64, key: &str) {
 /// `unschedulable`) and the leader's `asleep` stay. Every other field is as the node says, so it must be one that
 /// every node says the same (it follows from the spec) or the resource must be run by one
 /// node (a Job: its status has a `state`). `None` takes the node's containers out.
+///
+/// This runs at every replica's apply ([`run`]), so its rule may change only behind a format mark,
+/// as [`came_in`] does for a command: a build that keeps the old rule would store another status
+/// for the same entry. `reported_keeps_the_scheduler_and_the_leaders_fields_pinned` pins it.
 pub fn reported(old: Option<serde_json::Value>, node: &str, said: Option<serde_json::Value>) -> serde_json::Value {
     use serde_json::{Map, Value};
     let object = |value: Option<Value>| match value {

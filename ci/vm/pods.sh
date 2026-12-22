@@ -34,8 +34,8 @@ sys.exit(0 if matched and int(matched[1], 16) >> 27 & 1 else 1)'
             three() {
                 cat >"$work/apply.json" <<EOF
 [{"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"$1","labels":{"app":"$1"}},"spec":{"replicas":3,"template":{"pod":true,"containers":[
-  {"name":"web",$2,"ports":[{"port":${cport:-80}}],"readiness":{"tcp":{"port":${cport:-80}}}}]}}},
- {"apiVersion":"kith.dev/v1","kind":"Service","metadata":{"name":"$1"},"spec":{"selector":{"app":"$1"},"ports":[{"port":80,"targetPort":${cport:-80}}]}}${extra:-}]
+  {"name":"web",$2,"ports":[{"port":80}],"readiness":{"tcp":{"port":80}}}]}}},
+ {"apiVersion":"kith.dev/v1","kind":"Service","metadata":{"name":"$1"},"spec":{"selector":{"app":"$1"},"ports":[{"port":80,"targetPort":80}]}}]
 EOF
                 any POST /v1/apply "$work/apply.json" >/dev/null || fail "the pods of $1 were not applied"
                 waited=0
@@ -175,30 +175,6 @@ EOF
                 sleep 1
             done
             api 1 DELETE /v1/resources/Workload/default/gone >/dev/null || fail "the Workload gone was not deleted"
-            stock='no stock image was tried (KITH_E2E=1 pulls one)'
-            if [ "${KITH_E2E:-}" = 1 ]; then
-                # An image as its makers ship it, with nothing said but its name: nginx starts
-                # as root, writes its configuration and its pid in its root, opens /dev/stdout
-                # by name for what it is asked, and listens on port 80.
-                three stock '"image":"mirror.gcr.io/library/nginx:1.27-alpine"'
-                asks ask-stock stock 80
-                grep -q 'HTTP/1.1 200 OK' "$work/ask-stock.out" || fail "nginx did not answer through its Service: $(cat "$work/ask-stock.out")"
-                for replica in 0 1 2; do
-                    any GET "/v1/logs/Workload/default/stock?replica=$replica" >"$work/stock.out" || fail "what nginx $replica wrote could not be read"
-                    grep -q 'GET / HTTP/1.0' "$work/stock.out" || fail "the Service did not pass a request to nginx $replica, or it could not say so on /dev/stdout: $(cat "$work/stock.out")"
-                done
-                stock='three pods of nginx as it is shipped (mirror.gcr.io/library/nginx:1.27-alpine) started the same way, and each said on /dev/stdout that it was asked through their Service'
-                # What packages/web renders (T-1040): the unprivileged build, which runs as
-                # kith runs every container (non-root, read-only root) and listens on 8080,
-                # with its page, a ConfigMap, mounted at its web root.
-                cport=8080
-                extra=',{"apiVersion":"kith.dev/v1","kind":"ConfigMap","metadata":{"name":"webpage"},"spec":{"data":{"index.html":"<h1>Hello from kith</h1>"}}}'
-                three webpage '"image":"docker.io/nginxinc/nginx-unprivileged:1.27-alpine","volumeMounts":[{"configMap":"webpage","path":"/usr/share/nginx/html"}]'
-                unset cport extra
-                asks ask-webpage webpage 80
-                grep -q 'Hello from kith' "$work/ask-webpage.out" || fail "the web package's server did not serve its page: $(cat "$work/ask-webpage.out")"
-                stock="$stock; the web package's image (nginx-unprivileged on 8080, its page mounted) served its page"
-            fi
 
             # A Job of one container: NAME, more of its template, its container, and what the
             # Job comes to say. What it wrote is in $work/NAME.out and .err.
@@ -366,7 +342,7 @@ EOF
             had=$now
             plug 'device_add usb-kbd,id=pad,bus=usb.0'
             comes_to "the session to open the keyboard plugged in" -gt
-            grep -aq 'its input devices changed, and it has them as it runs' "$work/n1.log" || fail "the first node did not say it gave the session the keyboard as it ran"
+            said_in "$work/n1.log" 'its input devices changed, and it has them as it runs' || fail "the first node did not say it gave the session the keyboard as it ran"
             plug 'device_del pad'
             # An app as a workload of its own: a client of the seat is beside the session, and
             # finds the socket the session listens on in the seat's directory, which it may
@@ -434,7 +410,7 @@ EOF
                 done
                 ! grep -q 'fill: /fill was there' "$work/$1.out" || fail "$1 started again with what it wrote in its root: $(cat "$work/$1.out")"
                 ! grep -q 'fill: a write failed' "$work/$1.out" || fail "$1 filled its node's state disk before it was replaced: $(cat "$work/$1.out")"
-                grep -aq "kithd: .*$4" "$work"/n?.log || fail "no node said on its console why $1 was replaced"
+                [ "$(logs_said G "kithd: .*$4" "$work"/n?.log)" -gt 0 ] || fail "no node said on its console why $1 was replaced"
                 api 1 DELETE "/v1/resources/Workload/default/$1" >/dev/null || fail "the Workload $1 was not deleted"
                 echo "vm.sh: $1 replaced and started again from an empty root: $line" >&2
             }
@@ -499,16 +475,59 @@ EOF
             done
             gone=$(printf gone | sha256sum | cut -d ' ' -f 1)
             waited=0
-            until grep -aq "kithd: removed image sha256:$gone, unused for [0-9]* s (past its grace)" "$work"/n?.log; do
+            until [ "$(logs_said G "kithd: removed image sha256:$gone, unused for [0-9]* s (past its grace)" "$work"/n?.log)" -gt 0 ]; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 300 ] || fail "the image of the deleted Workload gone was not removed past its grace: $(grep -ah 'kithd: .*image' "$work"/n?.log)"
                 sleep 1
             done
             pod=$(printf pod | sha256sum | cut -d ' ' -f 1)
-            ! grep -aq "kithd: removed image sha256:$pod" "$work/n1.log" || fail "the image of web was removed from the node it runs on: $(grep -a 'kithd: remov' "$work/n1.log")"
+            ! said_in "$work/n1.log" "kithd: removed image sha256:$pod" || fail "the image of web was removed from the node it runs on: $(grep -a 'kithd: remov' "$work/n1.log")"
             asks ask-after web 80
             grep -q 'web-' "$work/ask-after.out" || fail "web did not answer after an image was removed: $(cat "$work/ask-after.out")"
             grep -ah 'kithd: .*image' "$work"/n?.log | tr -d '\r' | sed 's/^/vm.sh: /' >&2
+
+            # Pull external images after the disk tests. Reclaiming an unused
+            # image on n2 can free more than the 16 MiB left by the ballast
+            # while the test waits for the next pod to cross the reserve.
+            stock='no stock image was tried (KITH_E2E=1 pulls one)'
+            if [ "${KITH_E2E:-}" = 1 ]; then
+                # An image as its makers ship it, with nothing said but its name: nginx starts
+                # as root, writes its configuration and its pid in its root, opens /dev/stdout
+                # by name for what it is asked, and listens on port 80.
+                three stock '"image":"mirror.gcr.io/library/nginx:1.27-alpine"'
+                asks ask-stock stock 80
+                grep -q 'HTTP/1.1 200 OK' "$work/ask-stock.out" || fail "nginx did not answer through its Service: $(cat "$work/ask-stock.out")"
+                for replica in 0 1 2; do
+                    any GET "/v1/logs/Workload/default/stock?replica=$replica" >"$work/stock.out" || fail "what nginx $replica wrote could not be read"
+                    grep -q 'GET / HTTP/1.0' "$work/stock.out" || fail "the Service did not pass a request to nginx $replica, or it could not say so on /dev/stdout: $(cat "$work/stock.out")"
+                done
+                stock='three pods of nginx as it is shipped (mirror.gcr.io/library/nginx:1.27-alpine) started the same way, and each said on /dev/stdout that it was asked through their Service'
+                # Use the package as shipped. The CLI loads its rendered YAML into
+                # a private store so the VM gets the same objects as a local apply.
+                kith=${KITH_OS_BIN:-$(sh "$root/ci/musl.sh")}/kith
+                "$kith" package render "$root/packages/web" --name webpage >"$work/web.yaml"
+                KITH_STORE="$work/web.json" "$kith" apply -f "$work/web.yaml" >&2
+                KITH_STORE="$work/web.json" "$kith" get -o json >"$work/web-resources.json"
+                python3 - "$work/web-resources.json" >"$work/web-apply.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as file:
+    resources = json.load(file)
+for resource in resources:
+    resource["metadata"].pop("revision", None)
+json.dump(resources, sys.stdout)
+PY
+                any POST /v1/apply "$work/web-apply.json" >/dev/null || fail "the rendered web package was not applied"
+                waited=0
+                until line=$(units Workload webpage) && [ "${line%% *}" = 1 ]; do
+                    waited=$((waited + 1))
+                    [ "$waited" -lt 300 ] || fail "waited for the web package to be ready. The Workload says $line"
+                    sleep 1
+                done
+                asks ask-webpage webpage 80
+                grep -q 'HTTP/1.1 200 OK' "$work/ask-webpage.out" || fail "the web package did not answer through its Service"
+                grep -q 'Hello from kith' "$work/ask-webpage.out" || fail "the web package's server did not serve its page: $(cat "$work/ask-webpage.out")"
+                stock="$stock; the rendered web package served its mounted page through its Service"
+            fi
 
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
             echo "vm.sh: ok: two nodes on the mesh and three pods of one Workload on them, each with an address of its own on the mesh and its IPv4 one from its node's range (the second node's from --pod-range, the first's the default; a pod on each said which at its node's DNS), each listening on port 80 as root and writing to its root; a pod of a user who is not root found their Service by its short name and by its Kubernetes one at the node's DNS, was answered by all three through it, reached this machine from behind its node's address, and wrote what it heard to /dev/stdout by name; $stock; a pod that is root made /dev/null again and read it, and could neither make nor read its node's disk; a container that asked for user namespaces started a sandbox of its own in it (bubblewrap: a user namespace, with a /proc and a /dev made in it), one that did not ask started none, and one that is the node's root was not started; a keyboard plugged in while a container held the seat was one more node it could open, and gone from it when pulled, with nothing started again; an app that was a client of the seat was answered on the socket the seat's session listened on in the seat's directory and could make no file there, and one of another user was not let in; a pod past its limit on what it writes, one past it with a file it removed and held open, and one filling its node's state disk past the reserve, were replaced, said why and started again from an empty root; the image of a Workload deleted went from its node once unused for its grace, and that of a running one stayed and its pods answered"

@@ -49,6 +49,8 @@ seccompiler = "0.5"
 host = []
 
 [dev-dependencies]
+# The seeded rules of the tests (generated inputs, state models): in the tree, not the daemon.
+kith-rules = { path = "../kith-rules" }
 # An authority and its certificates, made in the tests (in the tree through kithd).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1", features = ["macros", "rt"] }
