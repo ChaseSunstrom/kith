@@ -43,7 +43,7 @@ fn a_list_of_one_kind_walks_only_that_kind() {
     let names: Vec<_> = store.list(Some("Node")).map(|r| r.metadata.name.clone()).collect();
     let walked = crate::store::VISITS.with(|n| n.get());
     assert_eq!(names, ["n1"]);
-    assert!(walked <= 2, "a list of Node walked {walked} of 10 002 resources");
+    assert_eq!(walked, 1, "a list of Node walked {walked} of 10 002 resources");
     assert_eq!(store.list(None).count(), 10_002);
 }
 
