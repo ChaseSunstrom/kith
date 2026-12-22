@@ -1019,7 +1019,15 @@ async fn watch(
 ) -> Reply<serde_json::Value> {
     let kind = options.kind.as_deref();
     sight(&shared, &caller, Verb::Watch, kind)?;
-    if let Some(after) = options.after {
+    let own = shared
+        .moves
+        .lock()
+        .expect("a handler panicked holding the change log")
+        .instance;
+    // (Another kithd's generation says nothing of this one's: equal to it by chance, a wait would keep the
+    // caller on the other's list. It is answered at once.)
+    let ours = options.instance.is_none_or(|theirs| theirs == own);
+    if let Some(after) = options.after.filter(|_| ours) {
         let secs = options.wait.unwrap_or(MAX_WATCH_SECS).min(MAX_WATCH_SECS);
         let (mut generation, mut stop) = (shared.generation.subscribe(), shared.stop.subscribe());
         // A timeout is not an error, nor is kithd stopping: the client gets the current state either way.
@@ -1049,11 +1057,6 @@ async fn watch(
     read(&shared, |store| {
         // (Under the store's lock, so the generation and the log match what is read.)
         let now = *shared.generation.borrow();
-        let own = shared
-            .moves
-            .lock()
-            .expect("a handler panicked holding the change log")
-            .instance;
         // (A generation from another instance, or none, is not compared: the whole list is said.)
         if let (Some(1), Some(after), Some(theirs)) = (options.delta, options.after, options.instance)
             && theirs == own
@@ -2991,6 +2994,21 @@ spec: {}
         };
         assert!(whole.get("delta").is_none(), "{whole}");
         assert_eq!(whole["instance"], own, "{whole}");
+        assert_eq!(keys_of(&whole), ["ConfigMap/default/a", "ConfigMap/default/b"]);
+
+        // The other instance's generation is this one's by chance: nothing is waited for, for up to 25 s.
+        let equal = WatchOptions {
+            after: Some(*shared.generation.borrow()),
+            kind: None,
+            wait: None,
+            delta: Some(1),
+            instance: Some(own ^ 1),
+        };
+        let asked = watch(State(shared.clone()), Extension(Caller::Admin), None, Query(equal));
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), asked).await;
+        let Ok(Ok(Json(whole))) = answer else {
+            panic!("another instance's generation is waited on")
+        };
         assert_eq!(keys_of(&whole), ["ConfigMap/default/a", "ConfigMap/default/b"]);
     }
 

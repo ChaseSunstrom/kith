@@ -1544,19 +1544,21 @@ fn refused_is_said_with_the_field_and_nothing_is_dropped_in_silence() {
     assert_eq!(cluster.held("workload/web")["spec"]["replicas"], 2);
 
     // What kith's own files made is not shown as a Kubernetes object, nor written over as one.
-    let own = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: own }\nspec:\n  replicas: 1\n  template:\n    exec: [{ name: sleep, command: [sleep, '3600'] }]\n";
-    cluster.write("own.yaml", own);
+    // (Its unit runs on this host: a name of its own, so two runs of these tests do not meet.)
+    let name = unique("own");
+    let own = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: {name} }\nspec:\n  replicas: 1\n  template:\n    exec: [{ name: sleep, command: [sleep, '3600'] }]\n".replace("{name}", &name);
+    cluster.write("own.yaml", &own);
     cluster.kith(&["apply", "-f", "own.yaml"]);
     assert_eq!(
         cluster.ok(&["get", "deployments", "-o", "name"]),
         "deployment.apps/web\n"
     );
-    cluster.write("over.yaml", &WEB.replace("name: web\n", "name: own\n"));
+    cluster.write("over.yaml", &WEB.replace("name: web\n", &format!("name: {name}\n")));
     cluster.refused(
         &["apply", "-f", "over.yaml"],
-        &["Workload/default/own is there, and was not made as a Deployment through this API"],
+        &[format!("Workload/default/{name} is there, and was not made as a Deployment through this API").as_str()],
     );
-    assert!(cluster.held("workload/own")["spec"]["template"]["exec"].is_array());
+    assert!(cluster.held(&format!("workload/{name}"))["spec"]["template"]["exec"].is_array());
     // A StatefulSet and a Deployment are both Workloads: one name is one of them.
     cluster.write("over.yaml", &WEB.replace("kind: Deployment", "kind: StatefulSet"));
     cluster.refused(&["apply", "-f", "over.yaml"], &["was not made as a StatefulSet"]);

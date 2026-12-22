@@ -178,7 +178,7 @@ changed: the generation is older than its record, a change did not record its ke
 Role, a RoleBinding or an Identity changed, since what you may see may then have changed.
 Every reply has an `instance`, which is the same for one kithd run and differs after a
 restart. Send it back with `after` (as `instance=`), because a generation is only
-comparable within one run: a question with another instance, or none, is answered whole.
+comparable within one run: a question with another instance, or none, is answered whole, and one with another instance at once.
 
 The workload controller has no debounce. A change wakes it immediately. A process exit
 or a pending deadline can also wake it, and it checks again after at most 10 seconds
