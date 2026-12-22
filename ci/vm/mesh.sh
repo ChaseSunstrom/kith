@@ -165,12 +165,12 @@ print(carried, back, len(leaks), "; ".join(leaks[:10]))
             waited=0
             # request_join retries for a minute. Observe the actual failure
             # before checking the cleanup, which runs as the join unwinds.
-            until [ -f "$work/n3.log" ] && grep -aFq 'reaching [::1]:1:' "$work/n3.log"; do
+            until machine_said "$work/n3.log" 'reaching [::1]:1:'; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 120 ] || fail "the disconnected join did not reach its refusal"
                 sleep 1
             done
-            grep -aq 'mesh: removed the interface made for this join' "$work/n3.log" ||
+            machine_said "$work/n3.log" 'mesh: removed the interface made for this join' ||
                 fail "the disconnected join left its WireGuard interface"
             echo "vm.sh: ok: two kith OS nodes started with no --mesh, no mesh; the Cluster's spec.mesh turned it on (kith0, an address in the cluster's /48 on each Node) with no reinstall and no restart; a pod on n1 sent through the Service of a pod on n2 over it (reached [$address]:80, every byte back; n1's LAN carried $carried bytes of WireGuard between the nodes and no TCP but kithd's API); the switch off took each node's mesh status back"
             exit 0
