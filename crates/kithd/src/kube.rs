@@ -2140,10 +2140,8 @@ fn conflicts(found: &[(String, String, Path)]) -> No {
     status(StatusCode::CONFLICT, "Conflict", why)
 }
 
-/// Takes the field at `path` out of `value`, and what it leaves empty with it; whether `value`
-/// is itself empty then.
-/// Takes the field at `path` out of `value` (see [`unset_at`]); `keep` are the paths a container
-/// emptied by it is kept at, as `{}` or an empty list.
+/// Takes the field at `path` out of `value`, and what it leaves empty with it, unless `keep` has the
+/// container at its path (see [`unset_at`]). Returns whether `value` is itself empty then.
 fn unset(value: &mut Value, path: &[String], keep: &BTreeSet<Path>) -> bool {
     unset_at(value, path, &mut Vec::new(), keep)
 }
@@ -2184,11 +2182,10 @@ fn unset_at(value: &mut Value, path: &[String], at: &mut Path, keep: &BTreeSet<P
     empty
 }
 
-/// Whether the field at `at` of `fields` is set as an empty mapping (`{}`).
-fn empty_at(fields: &BTreeMap<Path, Value>, at: &Path) -> bool {
-    fields
-        .get(at)
-        .is_some_and(|value| value.as_object().is_some_and(|map| map.is_empty()))
+/// Whether the field at `at` of `object` is a mapping. A mapping with fields is recorded by its
+/// parts, so a path above another manager's field whose live value is a mapping was set as `{}`.
+fn is_mapping_at(object: &Value, at: &Path) -> bool {
+    value_at(object, at).is_some_and(Value::is_object)
 }
 
 /// Whether `fields` has `at` or a path under it: a field another manager holds, in any part of it.
@@ -2309,7 +2306,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
                 overlapping(&other.fields, at)
                     .into_iter()
                     .filter(|theirs| !(empty_map && theirs.len() > at.len()))
-                    .filter(|theirs| !(theirs.len() < at.len() && empty_at(&held, theirs)))
+                    .filter(|theirs| !(theirs.len() < at.len() && is_mapping_at(&live, theirs)))
                     .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
             );
         }
@@ -6502,17 +6499,38 @@ spec: {role: writer, subjects: [carol]}
     /// `emptyDir: {}` then another's `emptyDir: {medium: Memory}` is as much accepted as the reverse.
     #[test]
     fn an_empty_mapping_conflicts_with_no_field_under_it_in_either_order() {
-        let pod = |volumes: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "volumes": volumes } });
-        let medium = json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]);
-        let empty = json!([{ "name": "data", "emptyDir": {} }]);
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        // An apply without force, as the manager that makes it: each is stated in full, so a repeat is
+        // the same config again, and a change is one field more or another value of one.
+        let step = |live: Value, volume: Value, who: &str| {
+            apply(Some(live), pod(volume.clone()), who, "v1", false)
+                .unwrap_or_else(|no| panic!("{who} applies {volume}: {}", no.why))
+        };
+        let (empty, medium) = (json!({}), json!({ "medium": "Memory" }));
+        let (disk, sized) = (
+            json!({ "medium": "Disk" }),
+            json!({ "medium": "Disk", "sizeLimit": "1Gi" }),
+        );
+        let want = json!([{ "name": "data", "emptyDir": sized.clone() }]);
+        // The empty mapping first: then the other's field under it, again, changed, and with one more.
         let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
-        let ab = apply(Some(a), pod(medium.clone()), "b", "v1", false)
-            .unwrap_or_else(|no| panic!("empty first, then a field under it: {}", no.why));
-        assert_eq!(ab["spec"]["volumes"], medium, "{ab}");
+        let mut live = step(a, medium.clone(), "b");
+        for volume in [medium.clone(), disk.clone(), sized.clone()] {
+            live = step(live, volume, "b");
+        }
+        let live = step(live, empty.clone(), "a");
+        assert_eq!(live["spec"]["volumes"], want, "empty first: {live}");
+        // The field first, then the empty mapping over it: the same rounds, the other way about.
         let b = apply(None, pod(medium.clone()), "b", "v1", false).unwrap();
-        let ba = apply(Some(b), pod(empty), "a", "v1", false)
-            .unwrap_or_else(|no| panic!("a field first, then the empty mapping: {}", no.why));
-        assert_eq!(ba["spec"]["volumes"], medium, "{ba}");
+        let mut live = step(b, empty.clone(), "a");
+        for volume in [medium.clone(), disk.clone(), sized.clone()] {
+            live = step(live, volume, "b");
+        }
+        let live = step(live, empty, "a");
+        assert_eq!(live["spec"]["volumes"], want, "field first: {live}");
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
