@@ -36,6 +36,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 rustup target add wasm32-unknown-unknown   # once: without it the WASM end-to-end tests skip themselves
 python3 ci/budgets.py            # binary-size and memory budgets, enforced in CI
 python3 ci/bench.py              # the plan's numbers for one node: cached start < 150 ms, 20+ containers under 30 MB of kithd
+python3 ci/bench.py --compare    # kith beside Docker: a cached start, a service name's lookup, one request; a runtime that cannot run here says why
 ```
 
 The workspace's tests can run on a kith cluster instead, spread over all its nodes, from a commit

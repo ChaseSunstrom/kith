@@ -12,11 +12,19 @@ Opt-in, like the e2e tests: it pulls an image and needs a delegated cgroup.
 
 `--dry-run` alone measures what a dry run costs (time, peak RSS) with 1 000 and 10 000
 resources in the store; it needs no image and no cgroup.
+
+    python3 ci/bench.py --compare [--out FILE]
+
+`--compare` measures the same three things on kith and on Docker (and on Kiri, once it can be
+driven from here): a container run to its first output with its image cached, a lookup of a
+service's name from a container, and one request through that name. Each runtime that cannot
+run here gets a row that says why, and no number. The rows are printed, and written to FILE.
 """
 import glob
 import http.client
 import json
 import os
+import shutil
 import signal
 import socket
 import statistics
@@ -103,6 +111,8 @@ def main():
     target = os.path.join(root, os.environ.get("CARGO_TARGET_DIR", "target"))
     bins = os.path.join(target, "x86_64-unknown-linux-musl", "release")
     os.makedirs(os.path.join(root, "target", "tmp"), exist_ok=True)
+    if "--compare" in sys.argv:
+        return compare_main(root, bins, sys.argv)
     if "--dry-run" in sys.argv:
         with tempfile.TemporaryDirectory(dir=os.path.join(root, "target", "tmp")) as tmp:
             return dry_run(bins, tmp)
@@ -209,6 +219,196 @@ def main():
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}")
     if not all(ok for _, ok, _ in results):
         sys.exit(1)
+
+
+# --compare. The rows sit beside ci/compare.sh's (its k3s rows are the same kind of thing). Each
+# measure is the median of COMPARE_REPEATS runs, with the lowest and highest.
+COMPARE_REPEATS = 5
+COMPARE_SERVE = "mkdir -p /www && echo ok >/www/index.html && httpd -f -p 8080 -h /www"
+COMPARE_LOOKUP_NAME = "web.default.kith"  # (kith's name for a Service: NAME.NAMESPACE.kith)
+
+
+def wait_until(ok, seconds, what):
+    deadline = time.monotonic() + seconds
+    while not ok():
+        if time.monotonic() > deadline:
+            sys.exit(f"{what}: still not so after {seconds} s")
+        time.sleep(0.01)
+
+
+def answered(call, want, what):
+    """The seconds `call()` takes, which must succeed and print `want`: a time for a wrong answer is no number."""
+    began = time.monotonic()
+    got = call()
+    took = time.monotonic() - began
+    if got.returncode != 0 or want not in got.stdout:
+        sys.exit(f"{what}: exit {got.returncode}, said {got.stdout[:200]!r} {got.stderr[:200]!r}")
+    return took
+
+
+def compare_workload(name, command, service_port=None):
+    """A one-replica kith Workload (and its Service, when a port is given) with its first output named."""
+    text = f"""apiVersion: kith.dev/v1
+kind: Workload
+metadata: {{ name: {name}, labels: {{ app: {name} }} }}
+spec:
+  replicas: 1
+  template:
+    containers:
+      - name: main
+        image: {IMAGE}
+        command: [sh, -c, "echo up; {command}"]
+"""
+    if service_port:
+        text += f"        ports: [{{ port: {service_port} }}]\n"
+        text += f"""---
+apiVersion: kith.dev/v1
+kind: Service
+metadata: {{ name: {name} }}
+spec:
+  selector: {{ app: {name} }}
+  ports: [{{ port: {service_port} }}]
+"""
+    return text
+
+
+class Docker:
+    """The three measures on Docker: a container run to its first output, a lookup of a container's
+    name from another on its network, and one request to it. A run's start is timed to within one
+    `docker logs` call, which is the same kind of cost in every run."""
+
+    def __init__(self, image):
+        self.image = image
+        self.tag = f"kithbench-{os.getpid()}"
+
+    def run(self, *args, check=True):
+        return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
+
+    def measure(self):
+        self.run("pull", self.image)
+        starts = []
+        for i in range(COMPARE_REPEATS):
+            name = f"{self.tag}-start{i}"
+            try:
+                began = time.monotonic()
+                self.run("run", "-d", "--name", name, self.image, "sh", "-c", "echo up; sleep 600")
+                wait_until(lambda: "up" in self.run("logs", name, check=False).stdout, 120, f"{name} printed nothing")
+                starts.append(time.monotonic() - began)
+            finally:
+                self.run("rm", "-f", name, check=False)
+        net, server, client = self.tag, f"{self.tag}-web", f"{self.tag}-client"
+        url = f"http://{server}:8080/"
+        self.run("network", "create", net)
+        try:
+            self.run("run", "-d", "--name", server, "--network", net, self.image, "sh", "-c", COMPARE_SERVE)
+            self.run("run", "-d", "--name", client, "--network", net, self.image, "sleep", "600")
+            wait_until(lambda: self.run("exec", client, "wget", "-qO-", url, check=False).returncode == 0, 120, "the server did not answer")
+            lookups = [answered(lambda: self.run("exec", client, "nslookup", server, check=False), "Address", "lookup") for _ in range(COMPARE_REPEATS)]
+            requests = [answered(lambda: self.run("exec", client, "wget", "-qO-", url, check=False), "ok", "request") for _ in range(COMPARE_REPEATS)]
+        finally:
+            self.run("rm", "-f", server, client, check=False)
+            self.run("network", "rm", net, check=False)
+        return {"start": starts, "lookup": lookups, "request": requests}
+
+
+def kith_measure(bins, tmp):
+    """The three measures on kith: a Workload to its first output (its image cached), the lookup of
+    its Service's name from a container, and one request through it. `kith exec` runs the lookup
+    and the request in the client's pod, `client-0`."""
+    socket_path = os.path.join(tmp, "kithd.sock")
+    kith = [os.path.join(bins, "kith"), "--socket", socket_path]
+    daemon = subprocess.Popen([os.path.join(bins, "kithd"), "--state", os.path.join(tmp, "state"), "--socket", socket_path])
+
+    def apply(name, text):
+        path = os.path.join(tmp, name + ".yaml")
+        with open(path, "w") as f:
+            f.write(text)
+        subprocess.run([*kith, "apply", "-f", path], check=True, stdout=subprocess.DEVNULL)
+
+    def up(name):
+        logs = glob.glob(os.path.join(tmp, "state", "logs", f"w_default_{name}_*_main.out"))
+        return len(logs) == 1 and os.path.getsize(logs[0]) > 0
+
+    def exec_in_client(*argv):
+        return subprocess.run([*kith, "exec", "-n", "default", "client-0", "--", *argv], capture_output=True, text=True, check=False)
+
+    try:
+        while not os.path.exists(socket_path):
+            if daemon.poll() is not None:
+                sys.exit("kithd did not start")
+            time.sleep(0.01)
+        starts = []
+        for i in range(COMPARE_REPEATS):
+            name = f"start{i}"
+            began = time.monotonic()
+            apply(name, compare_workload(name, "sleep 600"))
+            wait_until(lambda: up(name), 120, f"{name} printed nothing")
+            starts.append(time.monotonic() - began)
+            subprocess.run([*kith, "delete", f"Workload/{name}"], check=True, stdout=subprocess.DEVNULL)
+        apply("web", compare_workload("web", COMPARE_SERVE, service_port=8080))
+        apply("client", compare_workload("client", "sleep 600"))
+        wait_until(lambda: up("web") and up("client"), 120, "the server and the client did not start")
+        url = "http://web.default.kith:8080/"
+        wait_until(lambda: exec_in_client("wget", "-qO-", url).returncode == 0, 120, "the Service did not answer")
+        lookups = [answered(lambda: exec_in_client("nslookup", COMPARE_LOOKUP_NAME), "Address", "lookup") for _ in range(COMPARE_REPEATS)]
+        requests = [answered(lambda: exec_in_client("wget", "-qO-", url), "ok", "request") for _ in range(COMPARE_REPEATS)]
+    finally:
+        daemon.send_signal(signal.SIGTERM)
+        daemon.wait()
+    return {"start": starts, "lookup": lookups, "request": requests}
+
+
+def format_compare(results):
+    """The rows for `results`: {runtime: its measures, or the reason it did not run}. A measure is
+    its median, with the lowest and highest of its runs; a runtime that did not run has no number."""
+    names = ("kith", "Docker", "Kiri")
+    measures = (
+        ("Cached start (run to its first output)", "start"),
+        ("Service name lookup (from a container)", "lookup"),
+        ("One request through the name", "request"),
+    )
+
+    def cell(value, key):
+        if isinstance(value, str):
+            return value if value.startswith("failed") else f"not run: {value}"
+        found = sorted(value[key])
+        return f"{statistics.median(found) * 1000:.0f} ms ({found[0] * 1000:.0f} to {found[-1] * 1000:.0f}, {len(found)} runs)"
+
+    lines = [f"| | {' | '.join(names)} |", "| --- " * (len(names) + 1) + "|"]
+    for label, key in measures:
+        lines.append(f"| {label} | " + " | ".join(cell(results[name], key) for name in names) + " |")
+    return lines
+
+
+def compare_main(root, bins, argv):
+    out = argv[argv.index("--out") + 1] if "--out" in argv else None
+    results = {}
+    # (Each runtime's failure is its row's: the others still run.)
+    if not os.path.exists(os.path.join(bins, "kithd")) or not os.path.exists(os.path.join(bins, "kith")):
+        results["kith"] = "kithd is not built"
+    else:
+        try:
+            with tempfile.TemporaryDirectory(dir=os.path.join(root, "target", "tmp")) as tmp:
+                results["kith"] = kith_measure(bins, tmp)
+        except (SystemExit, subprocess.CalledProcessError, OSError) as e:
+            results["kith"] = f"failed: {e}"
+    if shutil.which("docker") is None:
+        results["Docker"] = "no docker on PATH"
+    elif subprocess.run(["docker", "info"], capture_output=True).returncode:
+        results["Docker"] = "docker info fails (no daemon, or no access to it)"
+    else:
+        try:
+            results["Docker"] = Docker(IMAGE).measure()
+        except (SystemExit, subprocess.CalledProcessError, OSError) as e:
+            results["Docker"] = f"failed: {e}"
+    # (Kiri's command line is not known to this script: it is said so, not guessed.)
+    results["Kiri"] = "not installed" if shutil.which("kiri") is None else "installed, but bench.py cannot drive it yet"
+    lines = format_compare(results)
+    print("\n".join(lines))
+    if out:
+        with open(out, "w") as f:
+            f.write("\n".join(lines) + "\n")
+    return 0
 
 
 if __name__ == "__main__":
