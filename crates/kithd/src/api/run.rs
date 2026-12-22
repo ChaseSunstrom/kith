@@ -1112,6 +1112,161 @@ spec: {role: other-jobber, subjects: [carol]}
         assert_eq!(hop().await.0, 422);
     }
 
+    /// Under `signing: required` the output of a unit on node b is read through a with the admin's signature
+    /// for b, over the path a asks b: once, by whoever may read it at a, and with no other signature.
+    #[tokio::test]
+    async fn logs_of_a_unit_elsewhere_are_read_with_a_signature_for_its_node() {
+        use base64::Engine;
+        use ring::signature::KeyPair;
+        let world = World::new("logs-signed").await;
+        let (alice, carol) = (world.user("alice"), world.user("carol"));
+        let admin = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let store = format!(
+            "
+apiVersion: kith.dev/v1
+kind: Role
+metadata: {{name: reader}}
+spec: {{rules: [{{kinds: [Workload], verbs: [get]}}]}}
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: {{name: alice-reads}}
+spec: {{role: reader, subjects: [alice]}}
+---
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: {{name: web, namespace: default}}
+spec: {{replicas: 1, template: {{containers: [{{name: main, image: busybox}}]}}}}
+---
+apiVersion: kith.dev/v1
+kind: Cluster
+metadata: {{name: home}}
+spec: {{adminKey: '{}', signing: required}}
+",
+            crate::pki::hex(admin.public_key().as_ref())
+        );
+        for shared in [&world.a, &world.b] {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(&store).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            let unit = json!({"replica": 0, "node": "b", "state": "running"});
+            let status = json!({"nodes": {"0": "b"}, "containers": [unit]});
+            state.store.set_status("Workload/default/web", Some(status)).unwrap();
+        }
+        std::fs::create_dir_all(&world.b.logs).unwrap();
+        std::fs::write(world.b.logs.join("w_default_web_0_main.out"), "said on b\n").unwrap();
+        let cluster = crate::pki::fingerprint(&world.a.cluster.as_ref().unwrap().me.ca).unwrap();
+        let logs = "/v1/logs/Workload/default/web?replica=0&offset=0";
+        // (Alice's own key, which her certificate was made with.)
+        let alices = {
+            use rustls::pki_types::pem::PemObject;
+            let key = world.key_of("alice");
+            let der = rustls::pki_types::PrivatePkcs8KeyDer::from_pem_slice(key.as_bytes()).unwrap();
+            let algorithm = &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING;
+            let rng = ring::rand::SystemRandom::new();
+            ring::signature::EcdsaKeyPair::from_pkcs8(algorithm, der.secret_pkcs8_der(), &rng).unwrap()
+        };
+        let sign_as = |who: &str, target: &str, path: &str, nonce: u32, expires: u64| {
+            let nonce = format!("{nonce:032x}");
+            let asked = crate::access_sign::Asked {
+                method: "GET",
+                path,
+                body: b"",
+            };
+            let message = crate::access_sign::bytes(&cluster, target, &asked, who, expires, &nonce);
+            let rng = ring::rand::SystemRandom::new();
+            let sig = match who {
+                "local socket" => admin.sign(message.as_bytes()).as_ref().to_vec(),
+                _ => alices.sign(&rng, message.as_bytes()).unwrap().as_ref().to_vec(),
+            };
+            let sig = base64::engine::general_purpose::STANDARD.encode(sig);
+            format!("v1; who={who}; target={target}; expires={expires}; nonce={nonce}; sig={sig}")
+        };
+        let soon = kith_api::store::now() + 300;
+        let sign = |target: &str, path: &str, nonce: u32| sign_as("local socket", target, path, nonce, soon);
+        let ask = |client: &reqwest::Client, there: Option<String>| {
+            let ask = client.get(format!("https://127.0.0.1:{}{logs}", world.a_port));
+            let ask = there
+                .into_iter()
+                .fold(ask, |ask, there| ask.header(crate::access_sign::THERE, there));
+            async move {
+                let reply = ask.send().await.unwrap();
+                let status = reply.status().as_u16();
+                (status, reply.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        let (status, said) = ask(&alice, None).await;
+        assert!(
+            status == 500 && said["error"].as_str().unwrap().contains("asking node b"),
+            "{said}"
+        );
+        let here = kith_api::logs_there(logs);
+        let good = sign("b", &here, 1);
+        let (status, said) = ask(&alice, Some(good.clone())).await;
+        assert_eq!((status, said["data"].as_str()), (200, Some("said on b\n")), "{said}");
+        let theirs = world.b.audit.tail(20).unwrap();
+        assert!(
+            !theirs
+                .iter()
+                .any(|entry| entry["ok"] == false && entry["who"] == "local socket via node a")
+        );
+        for (header, why) in [
+            (good, "used already"),
+            (sign("*", &here, 2), "signed for *, not for b"),
+            (sign("a", &here, 3), "signed for a, not for b"),
+            (sign("b", logs, 4), "is not local socket's over this request"),
+            ("v1".to_string(), "does not hold"),
+            (
+                sign_as("local socket", "b", &here, 6, kith_api::store::now() - 60),
+                "the signature expired",
+            ),
+            // (Signed by alice's key in the admin's name, and by the admin's in the name of nobody known.)
+            (
+                sign_as("alice", "b", &here, 7, soon).replace("who=alice", "who=local socket"),
+                "is not local socket's over this request",
+            ),
+        ] {
+            let (status, said) = ask(&alice, Some(header)).await;
+            assert!(
+                status == 403 && said["error"].as_str().unwrap().contains(why),
+                "{why}: {status} {said}"
+            );
+        }
+        // An Identity's own signature is as good as its Roles are: b asks them of alice, by her own name.
+        let (status, said) = ask(&alice, Some(sign_as("alice", "b", &here, 8, soon))).await;
+        assert_eq!((status, said["data"].as_str()), (200, Some("said on b\n")), "{said}");
+        // Each that did not hold has its line here, under alice, and those that did have theirs.
+        let of = |ok: bool| {
+            let lines = world.a.audit.tail(50).unwrap();
+            let lines = lines
+                .into_iter()
+                .filter(|line| line["verb"] == "signed" && line["who"] == "alice");
+            let whats = lines.filter(|line| line["ok"] == ok).map(|line| line["what"].clone());
+            whats.collect::<Vec<_>>()
+        };
+        let what = "GET /v1/logs/Workload/default/web at node b";
+        let held = ["local socket", "alice"].map(|who| json!([format!("{what}, signed by {who}")]));
+        assert_eq!((of(true), of(false)), (held.to_vec(), vec![json!([what]); 7]));
+        // One that held is not written down again in the same minute, as those of a followed log would be.
+        for nonce in 9..13 {
+            let (status, said) = ask(&alice, Some(sign("b", &here, nonce))).await;
+            assert_eq!(status, 200, "{said}");
+        }
+        // (A line of the next minute, if that has begun, says how many came before it.)
+        assert!(
+            of(true).iter().filter(|what| what[1].is_null()).eq(&held),
+            "{:?}",
+            of(true)
+        );
+        // The signature gives carol, who may not read the Workload here, nothing.
+        let (status, said) = ask(&carol, Some(sign("b", &here, 5))).await;
+        assert!(
+            status == 403 && said["error"].as_str().unwrap().contains("no Role"),
+            "{status} {said}"
+        );
+    }
+
     /// Who asked is a node's to say, on what nodes pass on: an Identity that names the local
     /// socket is still itself, and a node that names nobody is given nothing.
     #[tokio::test]

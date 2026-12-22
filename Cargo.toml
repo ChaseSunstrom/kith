@@ -31,6 +31,11 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# The tests of signing derive the admin's key from its passphrase (PBKDF2, 600000 rounds) again and again,
+# in each `kith` they run: seconds each time unless ring is optimized.
+[profile.dev.package.ring]
+opt-level = 3
+
 # PLAN.md §5: LTO, panic=abort; budgets are checked by ci/budgets.py.
 [profile.release]
 lto = "fat"

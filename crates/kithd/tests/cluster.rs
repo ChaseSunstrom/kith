@@ -1905,6 +1905,81 @@ fn admin_key() -> ring::signature::Ed25519KeyPair {
     ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap()
 }
 
+/// `kith apply` turns signing on with the passphrase `kith admin key` was given, and kithd takes that
+/// signature: no passphrase or another changes nothing, and no other change to the open cluster asks for one.
+#[test]
+fn kith_apply_turns_signing_on_with_the_admins_passphrase() {
+    use std::io::Write;
+    let alpha = Node::start("kith_turns_signing_on", "alpha", &[]);
+    wait_for("alpha to list itself", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    // (`setsid`: with no terminal to ask at, the passphrase is read from stdin.)
+    let typed = |args: &[&str], passphrase: &str| {
+        let mut kith = Command::new("setsid")
+            .arg("--wait")
+            .arg(Path::new(env!("CARGO_BIN_EXE_kithd")).with_file_name("kith"))
+            .args(args)
+            .current_dir(&alpha.dir)
+            .env("KITH_SOCKET", "kithd.sock")
+            .env_remove("KITH_STORE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // (One that asks for none may be gone before it is written.)
+        let _ = kith.stdin.take().unwrap().write_all(passphrase.as_bytes());
+        let out = kith.wait_with_output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8_lossy(&said).into_owned())
+    };
+    let file = |kind: &str, name: &str, spec: serde_json::Value| {
+        let text = serde_json::json!({ "apiVersion": "kith.dev/v1", "kind": kind, "metadata": { "name": name }, "spec": spec });
+        std::fs::write(alpha.dir.join("file.yaml"), text.to_string()).unwrap();
+    };
+    let apply = ["apply", "-f", "file.yaml"];
+    let cluster = || -> serde_json::Value {
+        let shown = alpha.ok(&["get", "cluster/home", "-o", "json"]);
+        serde_json::from_str::<serde_json::Value>(&shown).unwrap()["spec"].take()
+    };
+    file("Cluster", "home", serde_json::json!({}));
+    alpha.ok(&apply);
+    let (done, said) = typed(&["admin", "key"], "correct horse\n");
+    assert!(done, "{said}");
+    let key = cluster()["adminKey"].as_str().expect("the key is set").to_string();
+    // The same Cluster, and anything else, asks for nothing.
+    file(
+        "Cluster",
+        "home",
+        serde_json::json!({ "adminKey": key, "signing": "open" }),
+    );
+    let (done, said) = typed(&apply, "");
+    assert!(done, "{said}");
+    file("ConfigMap", "c", serde_json::json!({ "data": { "a": "b" } }));
+    let (done, said) = typed(&apply, "");
+    assert!(done, "{said}");
+
+    file(
+        "Cluster",
+        "home",
+        serde_json::json!({ "adminKey": key, "signing": "required" }),
+    );
+    for (passphrase, why) in [("", "no passphrase was given"), ("another\n", "is not the one")] {
+        let (done, said) = typed(&apply, passphrase);
+        assert!(!done && said.contains(why), "{said}");
+        assert_eq!(cluster()["signing"], "open");
+    }
+    let (done, said) = typed(&apply, "correct horse\n");
+    assert!(done, "{said}");
+    assert_eq!(cluster()["signing"], "required");
+    file("ConfigMap", "c", serde_json::json!({ "data": { "a": "c" } }));
+    let (done, said) = typed(&apply, "");
+    assert!(!done && said.contains("no passphrase was given"), "{said}");
+    let (done, said) = typed(&apply, "correct horse\n");
+    assert!(done, "{said}");
+}
+
 /// Under the Cluster's `spec.signing: required` a node's word for who asked stands only with
 /// their signature, made for the node it reaches (docs/adr-taken-node.md). The test plays a
 /// taken beta with beta's certificate, and the admin with the key of seed [7; 32].
@@ -1945,11 +2020,16 @@ fn signed_hops_alone_stand_once_signing_is_required() {
     alpha.ok(&["apply", "-f", "cluster.yaml"]);
     let other = "ab".repeat(32);
     for (key, more) in [(key.as_str(), ", signing: required"), (other.as_str(), "")] {
-        std::fs::write(alpha.dir.join("cluster.yaml"), cluster(key, more)).unwrap();
-        let (code, _, err) = alpha.kith(&["apply", "-f", "cluster.yaml"]);
+        let signing = if more.is_empty() { "open" } else { "required" };
+        // (Of kithd itself: `kith apply` asks for the passphrase that signs it, and sends it signed.)
+        let body = serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" },
+            "spec": { "adminKey": key, "signing": signing } }]);
+        let mut curl = Command::new("curl");
+        curl.current_dir(&alpha.dir).args(["--unix-socket", "kithd.sock"]);
+        let (code, said) = ask(curl, "POST", "http://kithd/v1/apply", &[], Some(&body.to_string()));
         assert!(
-            code != 0 && err.contains("changed only by a write the admin signed"),
-            "{err}"
+            code != "200" && said.contains("changed only by a write the admin signed"),
+            "{code} {said}"
         );
     }
     // Signed at the local socket, it is; and that signature is good once.

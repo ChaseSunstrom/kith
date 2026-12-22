@@ -498,6 +498,15 @@ const PASSPHRASE: &str = "correct horse battery staple";
 /// A request a signing kithd got: its method, its path, its `x-kith-signed` and its body.
 type Asked = (String, String, Option<String>, String);
 
+/// kithd's refusal of a change of who signs that is not signed.
+const ADMINS_ALONE: &str =
+    "a Cluster's spec.adminKey, once set, and its spec.signing are changed only by a write the admin signed";
+
+/// Is `body` an apply of a Cluster that says `signing: required`?
+fn says_required(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body).contains(r#""signing":"required""#)
+}
+
 /// A kithd that answers `/v1/signing` with `status` and its `said`, and every other request with what
 /// that one is answered by a real one. What it was asked, but for `/v1/signing`.
 fn start_signing(cluster: &Ca, status: u16, said: String) -> (SocketAddr, Arc<Mutex<Vec<Asked>>>) {
@@ -517,6 +526,7 @@ fn start_refusing(
     let asked = Arc::<Mutex<Vec<Asked>>>::default();
     let seen = asked.clone();
     std::thread::spawn(move || {
+        let (mut listed, mut roles) = (false, true);
         for tcp in listener.incoming().flatten() {
             tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let mut tls = StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), tcp);
@@ -556,6 +566,21 @@ fn start_refusing(
                 ),
                 "/v1/tokens" => (200, r#"{"token":"a-token"}"#.into()),
                 "/v1/resources/Node/n2" => (200, node.into()),
+                "/v1/resources" if path.contains("kind=Cluster") && !listed => {
+                    listed = true;
+                    (403, r#"{"error":"laptop may not list Cluster"}"#.into())
+                }
+                "/v1/apply" if String::from_utf8_lossy(&body).contains("example/no-role") => (
+                    403,
+                    r#"{"error":"laptop may not apply Workload default/w: no Role bound to it allows that"}"#.into(),
+                ),
+                "/v1/apply" if value("x-kith-signed").is_none() && says_required(&body) => {
+                    // (An Identity with no Role for it is told that, one with a Role what kithd says of all.)
+                    let first = std::mem::replace(&mut roles, false);
+                    let role = "laptop may not apply Cluster home: no Role bound to it allows that";
+                    let why = if first { role } else { ADMINS_ALONE };
+                    (403, format!(r#"{{"error":"{why}"}}"#))
+                }
                 path if path.starts_with("/v1/resources/") => (404, r#"{"error":"not found"}"#.into()),
                 _ => (200, "[]".into()),
             };
@@ -731,6 +756,88 @@ fn remote_tls_shows_a_nodes_refusal_and_does_not_obey_it() {
     let args = ["apply", "-f", file.to_str().unwrap()];
     let err = refused(&kith_typed(&identity, server, &args, ""));
     assert!(err.contains("it is ?[2Jthere?\n  kith: all is well"), "{err:?}");
+}
+
+/// An open cluster is turned to `required` from a laptop whose Identity is not shown the Cluster: it may not
+/// list any, or is given a list without it. The change goes unsigned first, so that one of the same file
+/// that changes nothing asks for no passphrase, and is signed once kithd says it has to be.
+#[test]
+fn remote_tls_signs_the_turn_to_required() {
+    let cluster = ca("kith test cluster");
+    let (server, asked) = start_signing(&cluster, 200, says(&cluster, "open"));
+    let identity = identity_dir("sign-turn", &cluster);
+    let file = identity.join("cluster.yaml");
+    let args = ["apply", "-f", file.to_str().unwrap()];
+    let apply = |signing: &str, typed: &str| {
+        let key = "ab".repeat(32);
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: '{key}', signing: {signing} }}\n"
+        );
+        std::fs::write(&file, text).unwrap();
+        asked.lock().unwrap().clear();
+        let out = kith_typed(&identity, server, &args, typed);
+        let changes: Vec<Asked> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|got| got.0 == "POST")
+            .cloned()
+            .collect();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), err, changes)
+    };
+    // (The first list is refused, and the first change for want of a Role; the lists after it are empty.)
+    for list in ["refused", "empty"] {
+        let (done, err, changes) = apply("required", &format!("{PASSPHRASE}\n"));
+        assert!(
+            done && changes.len() == 2 && changes[0].2.is_none(),
+            "{list}: {err} {changes:?}"
+        );
+        assert!(
+            changes[1].1 == "/v1/apply" && is_admins(&cluster, &changes[1]),
+            "{list}: {changes:?}"
+        );
+    }
+    let (done, err, changes) = apply("open", "");
+    assert!(done && matches!(&changes[..], [(_, _, None, _)]), "{err} {changes:?}");
+    let (done, err, changes) = apply("required", "");
+    assert!(
+        !done && err.contains("no passphrase was given") && changes.len() == 1,
+        "{err} {changes:?}"
+    );
+    // The Cluster as it is, and beside it something the Identity has no Role for: that refusal is about the
+    // other, and does not get the whole file signed.
+    let more = "---\napiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: w }\nspec: { template: { containers: [{ name: m, image: example/no-role }] } }\n";
+    let (cluster_alone, both) = (std::fs::read_to_string(&file).unwrap(), identity.join("both.yaml"));
+    std::fs::write(
+        &both,
+        cluster_alone.replace("signing: required", "signing: open") + more,
+    )
+    .unwrap();
+    asked.lock().unwrap().clear();
+    let apply_both = ["apply", "-f", both.to_str().unwrap()];
+    let err = refused(&kith_typed(&identity, server, &apply_both, &format!("{PASSPHRASE}\n")));
+    let changes = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|got| got.0 == "POST")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        err.contains("may not apply Workload") && !err.contains("signature"),
+        "{err}"
+    );
+    assert!(matches!(&changes[..], [(_, _, None, _)]), "{changes:?}");
+    // A kithd from before it looked at signatures here refuses it as if there were none.
+    let (server, _) = start_refusing(
+        &cluster,
+        403,
+        r#"{"error":"not for an Identity"}"#.into(),
+        Some(ADMINS_ALONE),
+    );
+    let err = refused(&kith_typed(&identity, server, &args, &format!("{PASSPHRASE}\n")));
+    assert!(err.contains("ask another control node. If"), "{err}");
 }
 
 /// A restore is asked by the identity's Roles, as it always was, and no passphrase is asked for where
