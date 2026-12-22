@@ -53,6 +53,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 
+mod ports;
+pub use ports::Ports;
+
 pub(crate) const ACCOUNT: &str = "Secret/kith-system/acme-account";
 /// The ConfigMap (namespace and name) with the account's thumbprint, which a challenge is
 /// answered with: what a worker that serves ingress has of the account.
@@ -1826,12 +1829,13 @@ enum Woke {
     Minute,
     /// The batch in hand ended.
     Ended(Result<(Batch, Progress), tokio::task::JoinError>),
+    /// The ports are had, or cannot be served.
+    Served(Result<Option<Serving>, tokio::task::JoinError>),
 }
 
-/// The order batch in hand, awaited where it runs: pending while none does (`run` selects on it).
-async fn finished(
-    task: &mut Option<tokio::task::JoinHandle<(Batch, Progress)>>,
-) -> Result<(Batch, Progress), tokio::task::JoinError> {
+/// A task in hand (the order batch, or the wait for the ports), awaited where it runs: pending while
+/// there is none (`run` selects on it).
+async fn finished<T>(task: &mut Option<tokio::task::JoinHandle<T>>) -> Result<T, tokio::task::JoinError> {
     match task {
         Some(task) => task.await,
         None => std::future::pending().await,
@@ -1846,7 +1850,7 @@ async fn finished(
 pub async fn run(
     shared: Arc<Shared>,
     acme: Option<String>,
-    strays: Option<Strays>,
+    strays: Option<(Strays, Arc<Ports>)>,
     mut stopping: watch::Receiver<bool>,
 ) {
     let Some(cluster) = &shared.cluster else { return };
@@ -1854,11 +1858,22 @@ pub async fn run(
     let web = Arc::new(Web::default());
     // (Where the ports cannot be had, the loop goes on without serving: the orders, the cluster's
     // certificates and the LAN names' are still made and kept here, and the proxy takes the ports as
-    // it does. `listen` says why.)
-    let served = match strays {
-        Some(strays) => listen(&shared, prefix, &web, strays).await,
-        None => None,
-    };
+    // it does. They are tried for again off the loop, and this node's status says why it waits.)
+    let mut served = None;
+    let mut opening = None;
+    if let Some((strays, ports)) = strays {
+        match ports.bind().await {
+            Ok(listeners) => served = serving(&shared, prefix, &web, strays, listeners),
+            Err(e) => {
+                ports.wait(e.to_string());
+                let (shared, web) = (shared.clone(), web.clone());
+                opening = Some(tokio::spawn(async move {
+                    let listeners = ports.take(ports::AGAIN).await;
+                    serving(&shared, prefix, &web, strays, listeners)
+                }));
+            }
+        }
+    }
     let me = shared.members.me().to_string();
     // (reqwest's TLS wants to be told once which crypto to use.)
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1980,9 +1995,18 @@ pub async fn run(
             _ = generation.changed() => Woke::Changed,
             () = tokio::time::sleep(Duration::from_secs(60)) => Woke::Minute,
             ended = finished(&mut ordering) => Woke::Ended(ended),
+            got = finished(&mut opening) => Woke::Served(got),
             _ = stopping.changed() => break,
         };
         match woke {
+            // (Looked at again at once, now for what the ingress serves.)
+            Woke::Served(got) => {
+                opening = None;
+                served = got.unwrap_or_else(|e| {
+                    eprintln!("kithd: no ingress: waiting for its ports ended: {e}");
+                    None
+                });
+            }
             // (A change while a batch runs is noted: the batch that ends after it is not held.)
             Woke::Changed => {
                 changed_in_batch = ordering.is_some();
@@ -2012,28 +2036,27 @@ pub async fn run(
     if let Some(task) = ordering.take() {
         task.abort();
     }
+    if let Some(task) = opening.take() {
+        task.abort();
+    }
     if let Some((secure, plain)) = served {
         secure.abort();
         plain.abort();
     }
 }
 
-/// Listen on ports 443 and 80 and serve them from `web`; the two tasks that do, or nothing
-/// (said why) where the ports cannot be had.
-async fn listen(
+/// The two tasks that serve HTTPS and HTTP.
+type Serving = (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>);
+
+/// Serve the listeners of ports 443 and 80 from `web`; the two tasks that do, or nothing
+/// (said why) where TLS cannot be had.
+fn serving(
     shared: &Shared,
     prefix: Ipv6Addr,
     web: &Arc<Web>,
     strays: Strays,
-) -> Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)> {
-    let any = |port: u16| SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port);
-    let (https, http) = match (TcpListener::bind(any(443)).await, TcpListener::bind(any(80)).await) {
-        (Ok(https), Ok(http)) => (https, http),
-        (Err(e), _) | (_, Err(e)) => {
-            eprintln!("kithd: no ingress: ports 443 and 80: {e} (binding them takes CAP_NET_BIND_SERVICE)");
-            return None;
-        }
-    };
+    [https, http]: [TcpListener; 2],
+) -> Option<Serving> {
     let tls = match crate::pki::ingress_config(web.certificates.clone()) {
         Ok(tls) => TlsAcceptor::from(tls),
         Err(e) => {
@@ -4503,7 +4526,8 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         let _busy = tokio::net::TcpListener::bind("[::]:443").await.ok();
         let (strays, _taken) = tokio::sync::mpsc::unbounded_channel();
         let (stop, stopping) = watch::channel(false);
-        let looping = tokio::spawn(run(shared.clone(), None, Some(strays), stopping));
+        let ports = Arc::new(Ports::new(true));
+        let looping = tokio::spawn(run(shared.clone(), None, Some((strays, ports.clone())), stopping));
         let key = "Secret/shop/tls-nas.home.lan";
         let made = async {
             loop {
@@ -4517,6 +4541,8 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         tokio::time::timeout(Duration::from_secs(20), made)
             .await
             .expect("the cluster certificate is made though the ports are busy");
+        // (It says why it waits, and the ports are the proxy's meanwhile.)
+        assert!(ports.waiting().borrow().is_some() && !*ports.ingress().borrow());
         stop.send(true).unwrap();
         looping.await.unwrap();
     }

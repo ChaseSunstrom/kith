@@ -38,7 +38,7 @@ pub(crate) fn links_off() -> bool {
 }
 
 use crate::Shared;
-use crate::ingress::{Idle, Limits, Place};
+use crate::ingress::{Idle, Limits, Place, Ports};
 use crate::levels::Reach;
 use futures_util::FutureExt;
 use kith_api::Resource;
@@ -50,7 +50,7 @@ use kith_mesh::pod::{Egress, Range};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1689,11 +1689,12 @@ async fn within<T>(doing: impl Future<Output = std::io::Result<T>>) -> std::io::
 /// this runs (`mesh::follow`): the listeners are then made again.
 ///
 /// With `strays` (a node with the ingress), ports 443 and 80 of the Services' addresses
-/// are not listened on here: the ingress has those ports, and sends what is ours on.
+/// are not listened on here while the ingress has those ports: it sends what is ours on. While it
+/// goes without them they are listened on here, and let go when it asks for them ([`Ports`]).
 pub async fn run(
     shared: Arc<Shared>,
     people: bool,
-    mut strays: Option<mpsc::UnboundedReceiver<TcpStream>>,
+    strays: Option<(mpsc::UnboundedReceiver<TcpStream>, Arc<Ports>)>,
     mut stopping: watch::Receiver<bool>,
 ) {
     let Some(cluster) = &shared.cluster else { return };
@@ -1717,16 +1718,17 @@ pub async fn run(
     });
     tokio::spawn(wake::run(proxy.clone(), stopping.clone()));
     let me = kith_mesh::node_address(prefix, proxy.me());
-    // (False again if the ingress gives up: then the ports are ours after all.)
-    let elsewhere = Arc::new(AtomicBool::new(strays.is_some()));
-    let stray = strays.take().map(|mut strays| {
-        let (proxy, elsewhere) = (proxy.clone(), elsewhere.clone());
+    let ports = strays.as_ref().map(|(_, ports)| ports.clone());
+    let mut ingress = ports.as_ref().map(|ports| ports.ingress());
+    let stray = strays.map(|(mut strays, ports)| {
+        let proxy = proxy.clone();
         tokio::spawn(async move {
             while let Some(stream) = strays.recv().await {
                 let proxy = proxy.clone();
                 tokio::spawn(async move { proxy.stray(stream).await });
             }
-            elsewhere.store(false, Ordering::Relaxed);
+            // (The ingress is gone: the ports are ours after all.)
+            ports.give();
         })
     });
     // On each thread a listener of each port, the kernel spreading the connections between them.
@@ -1923,7 +1925,7 @@ pub async fn run(
                 IpAddr::V4(_) => None,
             })
             .collect();
-        let elsewhere = elsewhere.load(Ordering::Relaxed);
+        let elsewhere = ingress.as_mut().is_some_and(|ingress| *ingress.borrow_and_update());
         // (The ingress has these ports, of the IPv4 and the IPv6 addresses alike: they are not listened on here.)
         let held_by_ingress = ingress_keys(&keys, elsewhere);
         keys.retain(|key| !held_by_ingress.contains(key));
@@ -1998,14 +2000,26 @@ pub async fn run(
             });
             listening.insert(key, tasks.collect());
         }
+        // (An ingress that waits for its ports takes them once none is listened on here.)
+        if let Some(ports) = &ports {
+            ports.proxy_has(listening.keys());
+        }
         // (Only what is listened on is open to the pods, the tables made again when that changes.)
         crate::pods::open_to(&shared, open_keys(&listening, relay, &held_by_ingress));
         install(&mut kernel, entries, &listening);
         let again = Duration::from_millis(if waiting { 500 } else { 5000 });
+        // (The ingress asks for its ports, or gives them up.)
+        let asked = async {
+            match ingress.as_mut().map(|ingress| ingress.changed()) {
+                Some(asked) => drop(asked.await),
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = generation.changed() => {}
             () = moved.notified() => {}
             _ = mesh_port.changed() => {}
+            () = asked => {}
             () = tokio::time::sleep(again) => {}
             _ = stopping.changed() => break,
         }
@@ -5758,7 +5772,8 @@ async fn a_stopped_run_leaves_no_service_open_to_the_pods() {
         .unwrap();
     let (stop, stopping) = watch::channel(false);
     let (strays_tx, strays) = mpsc::unbounded_channel::<TcpStream>();
-    let running = tokio::spawn(run(shared.clone(), false, Some(strays), stopping));
+    let ports = Arc::new(Ports::new(true));
+    let running = tokio::spawn(run(shared.clone(), false, Some((strays, ports.clone())), stopping));
     // (With the ingress's strays, port 443 of the Service is held for the ingress: open to the pods, unbound.)
     tokio::time::timeout(Duration::from_secs(20), async {
         while crate::pods::open_services(&shared).is_empty() {
@@ -5777,6 +5792,52 @@ async fn a_stopped_run_leaves_no_service_open_to_the_pods() {
         crate::pods::open_services(&shared).is_empty(),
         "no Service is open to the pods once its run has stopped"
     );
+}
+
+/// While the ingress goes without its ports they are the proxy's to listen on, and once it asks for them
+/// they are not: each is acted on at once, not at the next round of the clock (5 s).
+#[tokio::test]
+async fn the_ingress_ports_change_hands_when_the_ingress_says_so() {
+    if nix::unistd::getuid().is_root() {
+        eprintln!("skipped: root may put the Service's address on the loopback and listen on it");
+        return;
+    }
+    let shared = crate::services::tests::state_with_web("ingress-ports").await;
+    crate::services::tests::apply(
+        &shared,
+        "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web }\nspec: { selector: { app: web }, ports: [{ port: 443, targetPort: 8080 }] }\n",
+    );
+    let (stop, stopping) = watch::channel(false);
+    let (_strays, taken) = mpsc::unbounded_channel::<TcpStream>();
+    let ports = Arc::new(Ports::new(true));
+    let running = tokio::spawn(run(shared.clone(), false, Some((taken, ports.clone())), stopping));
+    // (Open to the pods is what is listened on here, which this process may not on that address, and what the
+    // ingress has.)
+    let open = async |want: bool, within: Duration| {
+        let settled = async {
+            while crate::pods::open_services(&shared).iter().any(|(_, port)| *port == 443) != want {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(within, settled).await.is_ok()
+    };
+    assert!(
+        open(true, Duration::from_secs(20)).await,
+        "the ingress has it at the start"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ports.give();
+    assert!(
+        open(false, Duration::from_secs(3)).await,
+        "given up, it is no longer the ingress's"
+    );
+    ports.ask();
+    assert!(
+        open(true, Duration::from_secs(3)).await,
+        "asked for, it is the ingress's again"
+    );
+    stop.send(true).unwrap();
+    running.await.unwrap();
 }
 
 /// An IPv4 program the kernel refused is put again at the next round, and said once.

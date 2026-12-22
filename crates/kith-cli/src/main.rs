@@ -3282,6 +3282,7 @@ fn status_summary(resource: &Resource) -> String {
 }
 
 /// What a Node says it serves (`status.serves`), for its STATUS: `; serves dns 53, ingress`, or nothing.
+/// An ingress that has not got its ports says why: `ingress (not yet: port 443: Address already in use)`.
 fn serves_summary(status: &serde_json::Value) -> String {
     let serves = &status["serves"];
     let mut said = Vec::new();
@@ -3289,7 +3290,14 @@ fn serves_summary(status: &serde_json::Value) -> String {
         said.push(format!("dns {port}"));
     }
     if serves["ingress"] == true {
-        said.push("ingress".to_string());
+        said.push(match serves["waiting"].as_str() {
+            // (A node's own words: one line, and nothing a terminal acts on.)
+            Some(why) => {
+                let why = why.lines().next().unwrap_or_default();
+                format!("ingress (not yet: {})", why.replace(char::is_control, ""))
+            }
+            None => "ingress".to_string(),
+        });
     }
     if said.is_empty() {
         String::new()
@@ -3816,6 +3824,16 @@ mod drain_tests {
         );
         assert_eq!(lan.lan_address().map(|ip| ip.to_string()).as_deref(), Some("192.0.2.7"));
         assert_eq!(table_row(&lan)[4], "ready at 192.0.2.7:7443; serves dns 53, ingress");
+        // An ingress that has not got its ports says why.
+        let waits = json!({ "ingress": true, "waiting": "port 443: Address already in use" });
+        let waits = node(
+            json!({}),
+            json!({ "address": "192.0.2.7:7443", "state": "ready", "serves": waits }),
+        );
+        assert_eq!(
+            table_row(&waits)[4],
+            "ready at 192.0.2.7:7443; serves ingress (not yet: port 443: Address already in use)"
+        );
         // Moved onto the mesh by the leader: its LAN address is the one it was moved from.
         let moved = node(
             json!({}),
