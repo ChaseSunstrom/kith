@@ -173,13 +173,15 @@ a node with no cluster); with a cluster the NODE must be this node, and another 
    or `--quick`'s discard); the small ext4 file system that kith OS carries
    (the seed, below) is written to it and grown to the disk's size
    (`grow`, `lib.rs:155`), as `encrypted.rs` does for a volume; the **header is written last** and
-   synced; the entry is marked `ready`. A cut before the header leaves a disk whose first 4 KiB are
+   synced; the other `pending` entries of the same serial, left by adds no header followed, are
+   forgotten (their keys zeroed and removed, T-1502); the entry is marked `ready`. A cut before the header leaves a disk whose first 4 KiB are
    still zero: `add` again starts over, and nothing else ever finds a half-made disk
    usable (`pending` with no header is "half-made: `disk add` again", and is reported).
    **A cut between the header and `ready`** leaves a header whose id is in a `pending` entry:
    the disk is unknown (known needs `ready`), and its first 4 KiB are no longer zero, so the
-   step-2 rule would refuse it. `add` therefore **resumes** when the header's sum is right and
-   its id is the `pending` entry's of this node: it opens the mapping with the kept key, checks
+   step-2 rule would refuse it. `add` therefore **resumes** when the header's sum is right, its id is
+   the `pending` entry's of this node, and that entry's serial is the one typed for this add (the same
+   serial the disk must show; a `pending` entry of another serial is not resumed): it opens the mapping with the kept key, checks
    that the seed's file system answers, and marks `ready`; if it does not, `--wipe` starts over.
 5. Mounted at `disks/<id>/data` under the state, `nosuid,nodev,noatime`, as `mount_state` does
    (`init.rs:559-584`).
@@ -204,7 +206,9 @@ and the 4 MiB one of a 16 MiB seed got `ENOSPC` in the VM. The grow is at the mo
 **Removing**, `kith node disk remove ID`: unmount (refused while in use), `crypt::remove`
 (`lib.rs:321`), then **the header's 4 KiB is zeroed** (the disk is then plainly unknown again, and
 `--quick` is not needed to start it over), the key's bytes overwritten and `disks/<id>/key`
-removed. A `disk add --wipe` makes it a new one.
+removed. Before the key is zeroed the entry is renamed to `entry.erasing`, so the disk is out of use
+first; a cut after that is finished by the next start, or by a second remove of the id (the reply's
+`finished_erase` says so). A `disk add --wipe` makes it a new one.
 
 **What remove is, and is not.** It is not a full cryptographic erase. The state is ext4 on a
 mapped partition: **the old `key` file can survive** in the file system's journal, in blocks the

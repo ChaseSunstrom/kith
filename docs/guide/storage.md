@@ -44,7 +44,11 @@ spec:
   link in it (in `kith-system`, an absolute host path). A container path that is relative, has
   `..`, or is `/`, `/proc`, `/sys` or `/dev` (or under them) stops the unit. A mount at `/etc`
   stops it too, since it would hide the `resolv.conf` kith binds there: mount under `/etc`, or
-  add a mount at `/etc/resolv.conf` after it (mounts go on in order). A container that ran with such a mount before fails at its next start. An alias of `/etc` made inside the image is not seen.
+  add a mount at `/etc/resolv.conf` (mounts go on parents first, whatever order they are listed in).
+  A container that ran with such a mount before fails at its next start. An alias of `/etc` made inside the image is not seen.
+- Mounts nest: a Volume at `/data/db` beside a scratch or another Volume at `/data` is mounted under it, not hidden by it,
+  whatever order the template lists them in. If the parent is read-only, the child directory must already exist
+  inside it. Files previously written there stay on the parent, hidden while the child is mounted.
 - A Volume named like a claim is what the claim's workloads mount, even if the claim is bound to
   another Volume. The claim's `status.message` says so, naming the Volume.
 - Not yet: `subvolume: true` makes a plain directory; `size` is no quota; an `exec` unit and a
@@ -153,11 +157,25 @@ spec:
   fetches the directory from the node that has the volume (`status.primary`) over the cluster's
   mutual TLS and replaces its own copy; `status.synced-NODE` says when (each replica writes its
   own, so two syncing at once never put the other's time back; `status.synced` is what an older
-  kithd wrote, still read).
+  kithd wrote, still read). A replica skips the download only when its sync record still
+  matches the current primary and the contents are unchanged. Without a matching record,
+  it fetches the whole Volume and saves any existing copy as `.PATH.was-TIME`.
+- Before upgrading, allow space for another full copy. Earlier versions could leave a
+  saved directory after every sync. Check the hidden `.PATH.was-TIME` directories for
+  local writes before deleting them or enabling automatic removal with `spec.keepPrevious`.
 - When the primary is not heard from for `--lost-after`, the replica that synced last becomes
   primary and workloads that mount the volume are placed there. A node that comes back is not
-  given the volume back; what it had is kept beside it as `.PATH.was-TIME`, a hidden name (yours to
-  delete).
+  given the volume back automatically. Its old directory is kept beside the replica under the
+  hidden name `.PATH.was-TIME`. This may be the only copy of writes made after the last sync.
+- To move the volume back, check `status.replicas` with `kith get volume data -o json`.
+  Stop writes first. As an administrator on a control node, run
+  `kith volume move data --to alpha` if `alpha` holds a replica. The cluster checks that the
+  workloads can move, then asks `alpha` for a final sync. The command reports success only once
+  `alpha` is primary. A failed sync leaves the old primary in place. If the command times out,
+  check `status.primary`, `status.move` and `status.move-error` before retrying.
+- Saved directories stay on disk by default. To remove them
+  automatically, set `spec.keepPrevious` on the Volume, for example `keepPrevious: 30d`.
+  After each successful sync, the replica removes saved directories older than this age.
 - A [drain](cluster.md#restarting-a-node-on-purpose) of the primary's node hands the volume over
   and the workloads that mount it move with it: the cluster asks the copy that synced last (a
   control node's before a worker's) to sync now (`status.handover`), and makes it primary only

@@ -107,6 +107,15 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, watch};
 
+/// Build a small index directly from the store's entries. BTreeMap's
+/// collect buffers the entire input and links a stable sort for each value
+/// type. Inserting as we go avoids both costs for these snapshots.
+fn resource_index<K: Ord, V>(entries: impl Iterator<Item = (K, V)>) -> std::collections::BTreeMap<K, V> {
+    let mut index = std::collections::BTreeMap::new();
+    index.extend(entries);
+    index
+}
+
 /// A release key as an argument: an Ed25519 public key, 64 hex digits.
 fn release_key(key: &str) -> Result<String, String> {
     let hex = key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
@@ -120,7 +129,7 @@ struct Args {
     /// Where the store, images and logs live [default: $XDG_STATE_HOME/kith, or /var/lib/kith as root]
     #[arg(long, env = "KITH_STATE", value_name = "DIR")]
     state: Option<PathBuf>,
-    /// Socket to serve the API on [default: $XDG_RUNTIME_DIR/kith/kithd.sock]
+    /// Socket to serve the API on [default: /run/kith/kithd.sock as root, else $XDG_RUNTIME_DIR/kith/kithd.sock]
     #[arg(long, env = "KITH_SOCKET", value_name = "PATH")]
     socket: Option<PathBuf>,
     /// Bytes of output kept per unit and stream before the file is moved aside (one old copy is kept)
@@ -345,6 +354,8 @@ pub struct Shared {
     pub restarts: Mutex<std::collections::BTreeSet<(String, u32)>>,
     /// The tunnels of the Exits this node holds.
     pub exits: Mutex<exits::Exits>,
+    /// The Releases' and Sources' steps the store refused, by owner (`releases::carry_out`).
+    pub refused: Mutex<std::collections::BTreeMap<String, releases::Refusal>>,
     /// Dry runs (`/v1/diff`, `apply?dryRun`) at once, from asking admission to the answer:
     /// the page asks on every edit, and each asks the kinds' WASM. The rest wait their turn.
     pub dry_runs: tokio::sync::Semaphore,
@@ -835,6 +846,7 @@ async fn replica(
         pods: Mutex::default(),
         restarts: Mutex::default(),
         exits: Mutex::default(),
+        refused: Mutex::default(),
         dry_runs: tokio::sync::Semaphore::new(DRY_RUNS),
         order: tokio::sync::RwLock::default(),
         nonces: access_sign::Nonces::default(),
@@ -1052,12 +1064,24 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     let socket = args
         .socket
         .clone()
-        .or_else(kith_api::default_socket)
+        .or_else(|| kith_api::default_socket(nix::unistd::getuid().is_root()))
         .ok_or("no socket path: set --socket")?;
     let fail = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
 
     if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
         return Err(format!("another kithd is already serving {}", socket.display()));
+    }
+    // A kithd started before root's socket moved may still serve the old path (review 5): do not run beside it.
+    // Only when --socket is not given: a path that is asked for is the user's own choice (second review).
+    if args.socket.is_none()
+        && let Some(old) = kith_api::previous_root_socket(nix::unistd::getuid().is_root())
+        && older_kithd_serves(&old, &socket)
+    {
+        return Err(format!(
+            "another kithd is already serving {} (root's socket moved to {}): restart that kithd, then start this one",
+            old.display(),
+            socket.display()
+        ));
     }
     if let Some(dir) = socket.parent() {
         // Owner-only: until RBAC exists, reaching the socket is the permission check.
@@ -1601,8 +1625,79 @@ async fn say_serves(shared: Arc<Shared>, mine: Vec<(&str, serde_json::Value)>, m
     }
 }
 
+/// Whether a kithd started at `new` must not start because a kithd still serves `old`, the socket root had
+/// before the move (review, K-06): only a listener that answers there counts. A socket file that nothing
+/// listens on is no kithd, and a missing file is none either.
+fn older_kithd_serves(old: &std::path::Path, new: &std::path::Path) -> bool {
+    old != new && std::os::unix::net::UnixStream::connect(old).is_ok()
+}
+
+#[cfg(test)]
+mod older_socket_tests {
+    use super::older_kithd_serves;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+
+    fn dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kithd-older-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn older_socket_with_a_live_listener_refuses() {
+        let dir = dir("live");
+        let (old, new) = (dir.join("old.sock"), dir.join("new.sock"));
+        let _listener = UnixListener::bind(&old).unwrap();
+        assert!(
+            older_kithd_serves(&old, &new),
+            "a live listener at the old path did not refuse"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_socket_file_with_no_listener_starts() {
+        let dir = dir("stale");
+        let (old, new) = (dir.join("old.sock"), dir.join("new.sock"));
+        // Bound and dropped: the file stays, and nothing listens on it.
+        drop(UnixListener::bind(&old).unwrap());
+        assert!(old.exists());
+        assert!(
+            !older_kithd_serves(&old, &new),
+            "a socket file with no listener refused the start"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_socket_missing_file_starts() {
+        let dir = dir("missing");
+        let (old, new) = (dir.join("old.sock"), dir.join("new.sock"));
+        assert!(!old.exists());
+        assert!(
+            !older_kithd_serves(&old, &new),
+            "a missing old socket refused the start"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resource_index_preserves_order_and_the_last_value() {
+        let entries = [("gamma", 1), ("alpha", 2), ("beta", 3), ("alpha", 4)];
+        let index = super::resource_index(entries.into_iter());
+        assert_eq!(index.get("absent"), None);
+        assert_eq!(
+            index.into_iter().collect::<Vec<_>>(),
+            [("alpha", 4), ("beta", 3), ("gamma", 1)]
+        );
+        assert!(super::resource_index(std::iter::empty::<(&str, usize)>()).is_empty());
+    }
+
     #[test]
     fn the_root_part_ending_ends_kithd_with_1_returning_or_panicking() {
         for panics in [false, true] {

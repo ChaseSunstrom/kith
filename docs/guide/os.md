@@ -370,11 +370,11 @@ in that state, which is not open when the stick is read. Use the cluster's updat
 ### What an update keeps: the format of the store
 
 ```sh
-cargo test -p kith-store format        # this build reads a state written in formats 1 to 4
+cargo test -p kith-store format        # this build reads a state written in formats 1 to 5
 ```
 
 A node's copy of the cluster's resources is two files in its state, `raft/log.redb` and
-`raft/snapshot.json`, each saying its format, 1, 2, 3 or 4 (a file from before the number is 1).
+`raft/snapshot.json`, each saying its format, 1 through 5 (a file from before the number is 1).
 Format 2 keeps when each resource was first made, apart from its history (which is trimmed): it
 says which of two Services naming one host was there first. A state stays in format 1 until the
 cluster's leader marks the store with one entry in the log, once every other node that keeps the
@@ -394,13 +394,20 @@ files. So:
    says `the store keeps from now on the nonces of signed entries`. It is format 2 with a book
    of the nonces of signed writes in the log, kept so that each is run once; a kithd that
    reads format 3 refuses every such write for now, and none is written yet.
+5. In format 4, every member checks signed writes before applying them.
+6. In format 5, the leader records when it proposes each signed write. Every member
+   refuses a signature that expired more than five minutes earlier or a proposal
+   more than five minutes behind the latest accepted time. Keep the nodes' clocks
+   in sync. A node running a slot still on trial holds back the upgrade. Once the
+   leader records `MarkTimed`, rolling back requires a build that reads format 5
+   or the backup from before the upgrade.
 
 What there was at the mark counts as made at the time of its oldest revision still kept: a
 Service edited more than a hundred times before may count as newer than one that names its host.
 Where that matters, keep the host with its Namespace's `hosts` before updating.
 
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
-  `format-4` are a state as each format writes it. A build that changes what is written takes the next
+  `format-5` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.
@@ -574,8 +581,9 @@ update is held to the floor too when the image holds release keys; with none, a 
 newer or older, on the word of whoever is at the machine.
 
 **The order.** The node that leads picks who goes next: nodes that do not vote on the store
-first, `maxUnavailable` at a time; then the voters, one at a time, each only while every other
-voter is up, and itself last. A node whose turn it is fetches the file, writes its other slot
+first, `maxUnavailable` at a time; then the voters, one at a time across every UpdatePlan (a
+voter another plan has updating or draining is waited for), each only while every other voter
+is up, and itself last. A node whose turn it is fetches the file, writes its other slot
 and restarts. Every node says what it runs in its Node's status (`os.version`, `os.slot`); the
 plan's status says where the rollout is:
 

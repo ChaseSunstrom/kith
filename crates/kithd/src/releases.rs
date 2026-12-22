@@ -646,7 +646,7 @@ fn newers(store: &Store) -> Newer<'_> {
         let found = inputs(store, release, true).ok()?;
         (found.1.spec["version"] != installed).then(|| (release.key(), found))
     };
-    store.list(Some("Release")).filter_map(upgrade).collect()
+    crate::resource_index(store.list(Some("Release")).filter_map(upgrade))
 }
 
 /// Drop the renders of what is gone, and the upgrade of each Release that has none to preview.
@@ -1216,6 +1216,120 @@ fn failed(why: &str, revision: Option<u64>) -> Value {
     json!({ "state": "error", "message": why, "observedRevision": revision })
 }
 
+/// A write the store refused, kept by its owner's key (an orphan delete by `ORPHAN` and its key):
+/// what it was made of, what it said, when, and how many times in a row it was refused with that.
+pub struct Refusal {
+    digest: u64,
+    status: Map<String, Value>,
+    at: std::time::Instant,
+    count: u32,
+}
+
+/// The prefix of an orphan's delete in the map of refusals: an orphan has no status to say so in.
+const ORPHAN: &str = "orphan ";
+
+/// How long a refused write waits before it is proposed again: 5 s after the first refusal of the
+/// same inputs, doubling with each one, to five minutes.
+fn hold(count: u32) -> Duration {
+    Duration::from_secs((5u64 << count.saturating_sub(1).min(6)).min(300))
+}
+
+/// The KindDefinitions a write is checked against, as one digest (for every write of a pass).
+fn kinds_digest(store: &Store) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let kinds: Vec<&Value> = store.list(Some("KindDefinition")).map(|kind| &kind.spec).collect();
+    serde_json::to_string(&kinds).unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What a write proposes, with its owner's revision and the KindDefinitions: one digest, one refusal.
+fn inputs_digest(store: &Store, kinds: u64, owner: &str, apply: &[Resource], delete: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    kinds.hash(&mut hasher);
+    store
+        .get(owner)
+        .and_then(|resource| resource.metadata.revision)
+        .hash(&mut hasher);
+    serde_json::to_string(apply).unwrap_or_default().hash(&mut hasher);
+    delete.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Remembers that the store refused `key`'s write, when the refusal reached the log: only then does
+/// a proposal wake this loop to propose again. One the API turned away before the log is asked
+/// again on the next pass, at no cost. An accepted write forgets the refusal.
+fn remember(shared: &Shared, key: &str, digest: Option<u64>, status: Map<String, Value>, logged: bool) {
+    let mut refused = shared.refused.lock().expect("nothing panics holding the refusals");
+    let Some(digest) = digest.filter(|_| logged) else {
+        refused.remove(key);
+        return;
+    };
+    let count = match refused.get(key) {
+        Some(before) if before.digest == digest => before.count + 1,
+        _ => 1,
+    };
+    refused.insert(
+        key.to_string(),
+        Refusal {
+            digest,
+            status,
+            at: std::time::Instant::now(),
+            count,
+        },
+    );
+}
+
+/// Forgets the refusal of `key`, whose write was accepted.
+fn forget(shared: &Shared, key: &str) {
+    shared
+        .refused
+        .lock()
+        .expect("nothing panics holding the refusals")
+        .remove(key);
+}
+
+/// Whether `key`'s refused write is held: the same inputs, refused less than `hold` ago.
+fn held(refused: &BTreeMap<String, Refusal>, key: &str, digest: u64) -> Option<Map<String, Value>> {
+    let refusal = refused.get(key)?;
+    (refusal.digest == digest && refusal.at.elapsed() < hold(refusal.count)).then(|| refusal.status.clone())
+}
+
+/// Says on the Release's or Source's status that the store refused its step, and remembers it.
+fn refused_step(shared: &Shared, step: &mut Step, why: &str, digest: Option<u64>, logged: bool) {
+    let Value::Object(status) = failed(why, None) else {
+        unreachable!("an object")
+    };
+    let status: Map<String, Value> = status
+        .into_iter()
+        .filter(|(field, _)| field != "observedRevision")
+        .collect();
+    remember(shared, &step.release, digest, status.clone(), logged);
+    let state = shared.store.lock().expect("nothing panics holding the store");
+    step.status = (!said(&state.store, &step.release, &status)).then_some(status);
+}
+
+/// Submits one of this node's own writes, and says whether it reached the log.
+async fn write(shared: &Shared, command: kith_store::Command) -> (Result<(), kith_api::store::Error>, bool) {
+    let (done, logged) = shared.submit_node_logged(command).await;
+    (done.map(|_| ()), logged)
+}
+
+/// A delete, where what is already gone is done.
+async fn delete(shared: &Shared, key: String) -> (Result<(), kith_api::store::Error>, bool) {
+    match write(shared, kith_store::Command::Delete { key }).await {
+        (Err(kith_api::store::Error::NotFound(_)), logged) => (Ok(()), logged),
+        done => done,
+    }
+}
+
+/// Whether the live status of `key` already says each of `status`.
+fn said(store: &Store, key: &str, status: &Map<String, Value>) -> bool {
+    let live = store.get(key).and_then(|release| release.status.as_ref());
+    live.is_some_and(|live| status.iter().all(|(field, value)| &live[field] == value))
+}
+
 /// Plan from the store as it is now, and carry the plan out.
 async fn carry_out_plan(shared: &Shared, renders: &Renders, upgrades: &Renders) {
     let plan = {
@@ -1308,10 +1422,8 @@ fn refuse_access(store: &Store, step: &mut Step) -> bool {
         .into_iter()
         .filter(|(field, _)| field != "observedRevision")
         .collect();
-    let live = store.get(&step.release).and_then(|release| release.status.as_ref());
-    let said = live.is_some_and(|live| status.iter().all(|(field, value)| &live[field] == value));
     (step.apply, step.delete) = (Vec::new(), Vec::new());
-    step.status = (!said).then_some(status);
+    step.status = (!said(store, &step.release, &status)).then_some(status);
     true
 }
 
@@ -1320,57 +1432,107 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
     use kith_api::store::Error;
     use kith_store::Command;
     // (Decided once, from the store as it stands; every node decides alike again at apply.)
-    let (steps, orphans) = {
+    let (steps, orphans, digests) = {
         let state = shared.store.lock().expect("nothing panics holding the store");
+        let mut refused = shared.refused.lock().expect("nothing panics holding the refusals");
+        refused.retain(|key, _| {
+            state
+                .store
+                .get(key.strip_prefix(ORPHAN).unwrap_or(key.as_str()))
+                .is_some()
+        });
+        // (Only a pass with a write to digest pays for the KindDefinitions.)
+        let writes = !orphans.is_empty()
+            || steps
+                .iter()
+                .any(|step| !step.apply.is_empty() || !step.delete.is_empty());
+        let kinds = if writes { kinds_digest(&state.store) } else { 0 };
+        let mut digests = BTreeMap::new();
         let mut steps = steps;
         for step in &mut steps {
             refuse_access(&state.store, step);
+            if step.apply.is_empty() && step.delete.is_empty() {
+                continue;
+            }
+            // (A write the store refused with the same inputs, and not yet due again, is answered as
+            // it was: a proposal that reaches the log wakes this loop to make the next.)
+            let digest = inputs_digest(&state.store, kinds, &step.release, &step.apply, &step.delete);
+            match held(&refused, &step.release, digest) {
+                Some(status) => {
+                    (step.apply, step.delete) = (Vec::new(), Vec::new());
+                    step.status = (!said(&state.store, &step.release, &status)).then_some(status);
+                }
+                None => {
+                    digests.insert(step.release.clone(), digest);
+                }
+            }
         }
         let blocked = state.store.checking() && crate::access_sign::required(&state.store);
         let orphans: Vec<String> = orphans
             .into_iter()
             .filter(|key| !(blocked && crate::own_writes::never_signed(&Command::Delete { key: key.clone() })))
+            .filter(|key| {
+                let memo = format!("{ORPHAN}{key}");
+                let digest = inputs_digest(&state.store, kinds, key, &[], std::slice::from_ref(key));
+                let is_held = held(&refused, &memo, digest).is_some();
+                if !is_held {
+                    digests.insert(memo, digest);
+                }
+                !is_held
+            })
             .collect();
-        (steps, orphans)
+        (steps, orphans, digests)
     };
     // (Signed by this node under `spec.signing: required`: every node holds each to what its owner's
     // writer may, `own_writes`.)
-    let delete = async |key: String| match shared.submit_node(Command::Delete { key }).await {
-        Ok(_) | Err(Error::NotFound(_)) => Ok(()),
-        Err(e) => Err(e),
-    };
     let mut statuses = Vec::new();
     for mut step in steps {
+        let digest = digests.get(&step.release).copied();
         let mut done = Ok(());
         // (A kind is made before what is of it, and unmade after.)
         step.apply.sort_by_key(|resource| resource.kind != "KindDefinition");
         step.delete.sort_by_key(|key| key.starts_with("KindDefinition/"));
         if !step.apply.is_empty() {
             let at = kith_api::store::now();
-            let applied = shared
-                .submit_node(Command::Apply {
-                    resources: step.apply,
-                    at,
-                })
-                .await;
-            if let Err(Error::Invalid(e) | Error::Conflict(e)) = &applied {
-                let Value::Object(status) = failed(e, None) else {
-                    unreachable!("an object")
-                };
-                // (`observedRevision` stays: that revision is the one that fails.)
-                step.status = Some(
-                    status
-                        .into_iter()
-                        .filter(|(field, _)| field != "observedRevision")
-                        .collect(),
-                );
-                step.delete.clear();
-            } else {
-                done = applied.map(|_| ());
+            let resources = std::mem::take(&mut step.apply);
+            let (applied, logged) = write(shared, Command::Apply { resources, at }).await;
+            match applied {
+                Err(Error::Invalid(why) | Error::Conflict(why)) => {
+                    refused_step(shared, &mut step, &why, digest, logged);
+                    step.delete.clear();
+                }
+                applied => {
+                    if applied.is_ok() {
+                        forget(shared, &step.release);
+                    }
+                    done = applied;
+                }
             }
         }
-        for key in step.delete {
-            done = done.and(delete(key).await);
+        // (The first refusal's words say why; the log holds any of them, so it wakes the loop if one did.)
+        let mut refusal: Option<(String, bool)> = None;
+        let mut failed = false;
+        for key in std::mem::take(&mut step.delete) {
+            match delete(shared, key).await {
+                (Ok(()), _) => {}
+                (Err(Error::Invalid(why) | Error::Conflict(why)), logged) => {
+                    refusal = Some(match refusal {
+                        None => (why, logged),
+                        Some((first, any_logged)) => (first, any_logged || logged),
+                    });
+                }
+                (Err(e), _) => {
+                    eprintln!("kithd: releases: {}: {e}", step.release);
+                    failed = true;
+                }
+            }
+        }
+        match refusal {
+            Some((why, logged)) => refused_step(shared, &mut step, &why, digest, logged),
+            // (Not a refusal, so the store did not say no: a planned status would drop from the
+            // Release's or Source's resources what is still there. It is written once the delete is done.)
+            None if failed => step.status = None,
+            None => {}
         }
         match (done, step.status) {
             (Ok(()), Some(status)) => statuses.push((step.release, status)),
@@ -1379,8 +1541,15 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
         }
     }
     for key in orphans {
-        if let Err(e) = delete(key).await {
-            eprintln!("kithd: releases: {e}");
+        let memo = format!("{ORPHAN}{key}");
+        let digest = digests.get(&memo).copied();
+        match delete(shared, key).await {
+            (Ok(()), _) => forget(shared, &memo),
+            (Err(Error::Invalid(why) | Error::Conflict(why)), logged) => {
+                eprintln!("kithd: releases: {why}");
+                remember(shared, &memo, digest, Map::new(), logged);
+            }
+            (Err(e), _) => eprintln!("kithd: releases: {e}"),
         }
     }
     if !statuses.is_empty()
@@ -3385,6 +3554,283 @@ mod tests {
             store.get("Job/shop/mine-maps-pre-upgrade").unwrap().status,
             None,
             "made again"
+        );
+    }
+
+    /// A Source whose resource no KindDefinition makes is refused by the store. Each proposal of
+    /// that Apply is a log entry that wakes the loop, so the same refused step is not proposed again.
+    #[tokio::test]
+    async fn a_refused_source_step_is_not_proposed_again_with_the_same_inputs() {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        use kith_store::{Command, openraft::BasicNode};
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("refused-again", node(&ca, "refused-again-c"), &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .initialize(BTreeMap::from([(id, BasicNode::new(""))]))
+            .await
+            .unwrap();
+        shared
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: {name: s, namespace: kith-system}\nspec: {git: {url: 'https://example.org/a.git'}}\n";
+        let source = Resource::from_source(source).unwrap().remove(0).unwrap();
+        shared
+            .submit_node(Command::Apply {
+                resources: vec![source],
+                at: 0,
+            })
+            .await
+            .unwrap();
+        let thing = "apiVersion: x.example/v1\nkind: Thing\nmetadata: {name: t, namespace: kith-system}\nspec: {}\n";
+        let thing = Resource::from_source(thing).unwrap().remove(0).unwrap();
+        let step = || Step {
+            release: "Source/kith-system/s".into(),
+            apply: vec![thing.clone()],
+            delete: Vec::new(),
+            status: None,
+        };
+        let index = || shared.raft.metrics().borrow().last_log_index;
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        let once = index();
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        assert_eq!(index(), once, "a refused step was proposed again with the same inputs");
+    }
+
+    /// A one-node store that leads, with the Source `kith-system/s` in it to answer for.
+    async fn leading_with_source(tag: &str) -> Arc<Shared> {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        use kith_store::{Command, openraft::BasicNode};
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with(tag, node(&ca, &format!("{tag}-c")), &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .initialize(BTreeMap::from([(id, BasicNode::new(""))]))
+            .await
+            .unwrap();
+        shared
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: {name: s, namespace: kith-system}\nspec: {git: {url: 'https://example.org/a.git'}}\n";
+        let source = Resource::from_source(source).unwrap().remove(0).unwrap();
+        shared
+            .submit_node(Command::Apply {
+                resources: vec![source],
+                at: 0,
+            })
+            .await
+            .unwrap();
+        shared
+    }
+
+    /// A kind that is in use: its KindDefinition is not let go while a GameServer is there.
+    async fn a_kind_in_use(shared: &Shared) {
+        use kith_store::Command;
+        const KIND: &str = "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: gameserver }\nspec: { group: games.example.com, version: v1, kind: GameServer, schema: { type: object } }\n";
+        const OBJECT: &str =
+            "apiVersion: games.example.com/v1\nkind: GameServer\nmetadata: { name: mine, namespace: shop }\nspec: {}\n";
+        for text in [KIND, OBJECT] {
+            let resource = Resource::from_source(text).unwrap().remove(0).unwrap();
+            shared
+                .submit_node(Command::Apply {
+                    resources: vec![resource],
+                    at: 0,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A step's delete that the store refuses (a kind still in use) is held, not proposed again on
+    /// every pass: each proposal is a log entry, and each entry wakes this loop.
+    #[tokio::test]
+    async fn a_refused_step_delete_is_not_proposed_again_with_the_same_inputs() {
+        let shared = leading_with_source("refused-step-delete").await;
+        a_kind_in_use(&shared).await;
+        let step = || Step {
+            release: "Source/kith-system/s".into(),
+            apply: Vec::new(),
+            delete: vec!["KindDefinition/gameserver".into()],
+            status: None,
+        };
+        let index = || shared.raft.metrics().borrow().last_log_index;
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        let once = index();
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        assert_eq!(
+            index(),
+            once,
+            "a refused step delete was proposed again with the same inputs"
+        );
+    }
+
+    /// An orphan's delete that the store refuses is held the same way.
+    #[tokio::test]
+    async fn a_refused_orphan_delete_is_not_proposed_again_with_the_same_inputs() {
+        let shared = leading_with_source("refused-orphan-delete").await;
+        a_kind_in_use(&shared).await;
+        let orphans = || vec!["KindDefinition/gameserver".to_string()];
+        let index = || shared.raft.metrics().borrow().last_log_index;
+        carry_out(&shared, Vec::new(), orphans()).await;
+        let once = index();
+        carry_out(&shared, Vec::new(), orphans()).await;
+        carry_out(&shared, Vec::new(), orphans()).await;
+        assert_eq!(
+            index(),
+            once,
+            "a refused orphan delete was proposed again with the same inputs"
+        );
+    }
+
+    /// A refused step waits, but not past the kind it needs being made: the KindDefinition's coming
+    /// changes its inputs, and the step is tried at once.
+    #[tokio::test]
+    async fn a_refused_step_is_tried_at_once_when_the_kind_it_needs_is_made() {
+        use kith_store::Command;
+        let shared = leading_with_source("refused-then-made").await;
+        let thing = "apiVersion: x.example/v1\nkind: Thing\nmetadata: {name: t, namespace: kith-system}\nspec: {}\n";
+        let thing = Resource::from_source(thing).unwrap().remove(0).unwrap();
+        let step = || Step {
+            release: "Source/kith-system/s".into(),
+            apply: vec![thing.clone()],
+            delete: Vec::new(),
+            status: None,
+        };
+        let index = || shared.raft.metrics().borrow().last_log_index;
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        let once = index();
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        assert_eq!(
+            index(),
+            once,
+            "a refused step was proposed again before its inputs changed"
+        );
+        let kind = "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: thing }\nspec: { group: x.example, version: v1, kind: Thing, schema: { type: object } }\n";
+        let kind = Resource::from_source(kind).unwrap().remove(0).unwrap();
+        shared
+            .submit_node(Command::Apply {
+                resources: vec![kind],
+                at: 0,
+            })
+            .await
+            .unwrap();
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        assert_eq!(shared.store.lock().unwrap().store.list(Some("Thing")).count(), 1);
+    }
+
+    /// A write the API turns away before it reaches the log (a Blob is made by putting its bytes)
+    /// wakes nothing, so it is not held: it is asked again on the next pass, and says so once.
+    #[tokio::test]
+    async fn a_refusal_the_api_gives_before_the_log_is_not_held() {
+        let shared = leading_with_source("refused-before-log").await;
+        let blob =
+            "apiVersion: kith.dev/v1\nkind: Blob\nmetadata: {name: b, namespace: kith-system}\nspec: {size: 2}\n";
+        let blob = Resource::from_source(blob).unwrap().remove(0).unwrap();
+        let step = || Step {
+            release: "Source/kith-system/s".into(),
+            apply: vec![blob.clone()],
+            delete: Vec::new(),
+            status: None,
+        };
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        assert!(
+            shared.refused.lock().unwrap().is_empty(),
+            "a refusal before the log was held"
+        );
+        let said = shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .get("Source/kith-system/s")
+            .and_then(|s| s.status.clone());
+        assert_eq!(said.as_ref().and_then(|s| s["state"].as_str()), Some("error"));
+    }
+
+    /// A delete the store could not take for want of a turn (an access change waits its turn for
+    /// `PATIENCE`, then fails `Io`) is not a refusal: the planned status would drop from the Source
+    /// the resource that is still there, so it is withheld, and the next pass tries the delete again.
+    #[tokio::test]
+    async fn a_delete_that_fails_without_a_refusal_withholds_the_planned_status() {
+        use kith_store::Command;
+        let shared = leading_with_source("delete-no-turn").await;
+        let kind = "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: gameserver }\nspec: { group: games.example.com, version: v1, kind: GameServer, schema: { type: object } }\n";
+        let kind = Resource::from_source(kind).unwrap().remove(0).unwrap();
+        shared
+            .submit_node(Command::Apply {
+                resources: vec![kind],
+                at: 0,
+            })
+            .await
+            .unwrap();
+        let object = |value: Value| match value {
+            Value::Object(object) => object,
+            _ => unreachable!("an object"),
+        };
+        let held = object(json!({ "state": "synced", "resources": ["KindDefinition/gameserver"] }));
+        let held = Command::Patch {
+            statuses: vec![("Source/kith-system/s".into(), held)],
+        };
+        shared.submit_node(held).await.unwrap();
+        let live = || {
+            let state = shared.store.lock().unwrap();
+            let status = state
+                .store
+                .get("Source/kith-system/s")
+                .and_then(|source| source.status.clone());
+            status.and_then(|status| status["resources"].as_array().map(Vec::len))
+        };
+        let planned = object(json!({ "state": "synced", "resources": [] }));
+        let step = || Step {
+            release: "Source/kith-system/s".into(),
+            apply: Vec::new(),
+            delete: vec!["KindDefinition/gameserver".into()],
+            status: Some(planned.clone()),
+        };
+        {
+            // (The access change cannot take its turn: the delete gives up after `PATIENCE`.)
+            let _turn = shared.order.read().await;
+            carry_out(&shared, vec![step()], Vec::new()).await;
+        }
+        assert_eq!(
+            live(),
+            Some(1),
+            "the planned status dropped a resource whose delete was not taken"
+        );
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        assert!(
+            shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get("KindDefinition/gameserver")
+                .is_none()
+        );
+        assert_eq!(
+            live(),
+            Some(0),
+            "the delete taken on the next pass is not in the status"
+        );
+    }
+
+    /// A refusal is held for 5 s after the first, doubling each time, and five minutes at most.
+    #[test]
+    fn a_refusal_is_held_longer_each_time_up_to_five_minutes() {
+        let secs = |count| hold(count).as_secs();
+        assert_eq!(
+            (1..=8).map(secs).collect::<Vec<_>>(),
+            [5, 10, 20, 40, 80, 160, 300, 300]
         );
     }
 }

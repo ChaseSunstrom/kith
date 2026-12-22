@@ -95,6 +95,10 @@ the plan allowed 0.3 ms).
   `--mesh`, or listening on one address) stays at its LAN address, and so does a worker; a node
   with no mesh key does not hold the others back, but the leader stays on the LAN while a control
   node has none.
+- A blob transfer tries the mesh address first. If the connection fails, it can
+  reach the same holder at the LAN address the leader kept. An encrypted node
+  also saves both contacts for its next boot, when its tunnel may still be down.
+  A roaming node has no LAN fallback.
 - The move is reversible: when a moved node stops saying it serves the API on the mesh (it
   restarted without `--mesh`, or with a `--listen` of its own), or the leader's handshake with it
   is more than six minutes old (or missing, once the leader has been looking for six minutes),
@@ -166,9 +170,10 @@ know:
 - A peer's standby for the new key lives 120 seconds from when the node first says it. A slow
   first phase (a peer that takes long to answer) can pass that and make the rotation revert; it
   fails safe, on the old key, and you rotate again under a new name.
-- A rotation given up after a peer was reached (a wait passed, or the interface would not take the
-  key) is kept beside the key file (`mesh.rotated`), so a restart does not try that name again. One
-  given up because no peer was reached is kept in memory only: a restart tries it again.
+- The outcome is kept in `mesh.rotated`, beside `mesh.key`, so a node that starts again does not
+  repeat a rotation it finished or gave up. A crash between that record and the key switch leaves the
+  old key, which counts as given up. One exception: a rotation given up because no peer was reached
+  is not kept, so a restart tries it again.
 - Traffic between the node and its peers pauses from the switch until their next handshake, up to
   half a minute. Rotate a node when that is fine; the others are not touched.
 - A node that stops half way starts on the old key (the file is it), and rotates again at once if
@@ -641,8 +646,13 @@ under `NS/NAME` for the first node by name and `NS/NAME@NODE` for each other.
 - When only a ConfigMap or Secret changes an environment value, each node rolls its own
   replicas independently. A NodeWorkload still updates all at once.
 - A change whose answer was lost with the leader may or may not have happened: `kith get`.
-- Joining needs an empty `--state`; a node that changes address, or a join that died halfway,
-  needs `kith delete node/NAME` and a new token. Only the first node admits, and its tokens do
+- Joining needs an empty `--state`; a node that changes address needs `kith delete node/NAME`
+  and a new token. A join that failed before it finished (no leader, a refusal, kithd stopped)
+  has not spent its token: the same name and token join again while the token lasts (an hour).
+  A join that finished but whose reply was lost has spent it, and its node needs
+  `kith delete node/NAME` and a new token. An empty Node made by hand (an empty spec, no labels,
+  no annotations, no status) does not reserve its name: a join under that name finishes it. Only
+  the first node admits, and its tokens do
   not survive its restart (use `KITH_TOKEN`: `--token` shows in `ps`).
 - Certificates last ten years and are not renewed (a node's is dropped with its Node, an
   Identity's with the Identity). `kith` talks only to the kithd on its own machine.
@@ -724,6 +734,13 @@ program's. `sh ci/vm.sh --test pods` runs this around a drain: the Job waits whi
 drained, then resumes from the step it left.
 
 ### Encrypting a node that was installed plain
+
+**Check both boot slots.** Every installed kith OS image, including the fallback, must
+declare that it can resume encryption after a power cut. A fresh install with one image
+only needs that image. If the command names an older image, update the node until
+both slots have a compatible release, then retry. The check runs before writing the
+key and again at the next boot before the first chunk. A conversion already under
+way resumes from its journal.
 
 ```sh
 kith node drain n1                # nothing may be left running on n1

@@ -734,6 +734,10 @@ pub fn drop_address4(index: u32, address: std::net::Ipv4Addr, bits: u8) -> Resul
 mod tests {
     use super::*;
 
+    /// How to run the tests that need a network namespace of their own (CI runs them so, see ci.yml).
+    const LO_ONLY_HOW: &str =
+        "not root of a network namespace of its own: unshare -Urn cargo test -p kith-mesh --lib lo_only";
+
     /// Takes off what a test put on the loopback, when it ends or panics.
     struct Clean;
     impl Drop for Clean {
@@ -760,10 +764,8 @@ mod tests {
     /// (Anywhere else it is skipped: it must not touch a real loopback.)
     #[test]
     fn lo_only_the_new_gateway() {
-        let own = std::fs::read_link("/proc/self/ns/net").ok();
-        // (Root, and not the namespace of the machine's first process: one of its own.)
-        if !nix::unistd::getuid().is_root() || own.is_none() || std::fs::read_link("/proc/1/ns/net").ok() == own {
-            return eprintln!("skipped: not root of a network namespace of its own");
+        if !crate::netns::own() {
+            return crate::netns::skip("lo_only_the_new_gateway", LO_ONLY_HOW);
         }
         let _lo = LO.lock().unwrap_or_else(|e| e.into_inner());
         up(1).unwrap();
@@ -790,6 +792,36 @@ mod tests {
         assert_eq!(now(), [Ipv4Addr::LOCALHOST, b, other]);
         drop_address4(1, other, 32).unwrap();
         assert_eq!(now(), [Ipv4Addr::LOCALHOST, b]);
+    }
+
+    /// A held address (`address4_for`, so a secondary of the primary beside it) is there again once a new
+    /// primary is up and the held address is put again, which is what kithd's pass does every 500 ms
+    /// (`home.rs`). Whether the kernel takes the secondary off with its primary or promotes it depends on
+    /// `promote_secondaries`, so the test does not assume either: the end state is the same.
+    #[test]
+    fn lo_only_a_held_address_comes_back_once_its_primary_is_dropped() {
+        if !crate::netns::own() {
+            return crate::netns::skip(
+                "lo_only_a_held_address_comes_back_once_its_primary_is_dropped",
+                LO_ONLY_HOW,
+            );
+        }
+        let _lo = LO.lock().unwrap_or_else(|e| e.into_inner());
+        up(1).unwrap();
+        drop(Clean); // what another test left on this namespace's loopback
+        let _clean = Clean;
+        let (primary, held, next) = (
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(198, 51, 100, 50),
+            Ipv4Addr::new(198, 51, 100, 2),
+        );
+        address4(1, primary, 24, None).unwrap();
+        address4_for(1, held, 24, 3600).unwrap();
+        assert!(now().contains(&held));
+        drop_address4(1, primary, 24).unwrap();
+        address4(1, next, 24, None).unwrap();
+        address4_for(1, held, 24, 3600).unwrap();
+        assert_eq!(now(), [Ipv4Addr::LOCALHOST, next, held]);
     }
 
     #[test]
