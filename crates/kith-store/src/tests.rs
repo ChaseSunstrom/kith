@@ -1917,6 +1917,132 @@ fn every_command_has_a_format() {
     }
 }
 
+/// Each command's edge inputs, run on a fixed store in each mark state (format 1 to 5): what each
+/// leaves, as its reply, the statuses of two resources and the store's format, against literals.
+/// The literals are today's meaning. A change to one fails here, and what it needs is a new format
+/// (a mark and `came_in`), not an edit of these literals: an older build would read the new meaning
+/// as the old one (T-1593). The Patch-with-null row is the one a change to Patch's nulls breaks.
+#[test]
+fn every_command_keeps_its_meaning_in_each_format() {
+    use serde_json::{Value, json};
+    // (format, the marks that bring the store to it)
+    let states: [(u32, Vec<Command>); 5] = [
+        (1, vec![]),
+        (2, vec![Command::Mark]),
+        (3, vec![Command::MarkSigned]),
+        (4, vec![Command::MarkChecked]),
+        (5, vec![Command::MarkTimed]),
+    ];
+    // Each row: a name, the command, and what it leaves for the store's format `n` (the signed
+    // row is refused below 3 and at 5, where its proposal time is missing).
+    let a = config("a", "1").key();
+    let b = config("b", "2").key();
+    let rows: Vec<(&str, Command, fn(u32) -> Value)> = vec![
+        (
+            "patch: a null over a field",
+            Command::Patch {
+                statuses: vec![(a.clone(), serde_json::from_value(json!({"x": null})).unwrap())],
+            },
+            |_| json!({"reply": "ok", "a": {"x": null, "y": 2}, "b": null}),
+        ),
+        (
+            "patch: a field of no status",
+            Command::Patch {
+                statuses: vec![(b.clone(), serde_json::from_value(json!({"z": 3})).unwrap())],
+            },
+            |_| json!({"reply": "ok", "a": {"x": 1, "y": 2}, "b": {"z": 3}}),
+        ),
+        (
+            "patch: a null into no status",
+            Command::Patch {
+                statuses: vec![(b.clone(), serde_json::from_value(json!({"z": null})).unwrap())],
+            },
+            |_| json!({"reply": "ok", "a": {"x": 1, "y": 2}, "b": {"z": null}}),
+        ),
+        (
+            "status: none takes the status out",
+            Command::Status {
+                statuses: vec![(a.clone(), None)],
+            },
+            |_| json!({"reply": "ok", "a": null, "b": null}),
+        ),
+        (
+            "report: none from a node that runs nothing",
+            Command::Report {
+                node: "n1".into(),
+                statuses: vec![(a.clone(), None)],
+            },
+            |_| json!({"reply": "ok", "a": {"x": 1, "y": 2, "ready": 0, "containers": []}, "b": null}),
+        ),
+        (
+            "rollback: to a revision there is not",
+            Command::Rollback {
+                key: a.clone(),
+                to: 999,
+                at: 1,
+            },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "delete: a key there is not",
+            Command::Delete {
+                key: "ConfigMap/default/missing".into(),
+            },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "delete: a key there is",
+            Command::Delete { key: b.clone() },
+            |_| json!({"reply": "ok", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "signed: refused below format 3 and at 5 (no proposal time)",
+            signed(
+                "ann",
+                1000,
+                7,
+                Command::Status {
+                    statuses: vec![(a.clone(), Some(json!({"s": 1})))],
+                },
+            ),
+            |n| match n {
+                3 | 4 => json!({"reply": "ok", "a": {"s": 1}, "b": null}),
+                _ => json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+            },
+        ),
+    ];
+    for (format, marks) in states {
+        for (name, command, want) in &rows {
+            let mut store = Store::default();
+            store.put(config("a", "1"));
+            store.put(config("b", "2"));
+            run(
+                &mut store,
+                Command::Status {
+                    statuses: vec![(a.clone(), Some(json!({"x": 1, "y": 2})))],
+                },
+            )
+            .unwrap();
+            for mark in &marks {
+                run(&mut store, mark.clone()).unwrap();
+            }
+            let reply = run(&mut store, command.clone());
+            let status = |key: &str| store.get(key).and_then(|r| r.status.clone());
+            let got = json!({
+                "reply": if reply.is_ok() { "ok" } else { "refused" },
+                "a": status(&a),
+                "b": status(&b),
+            });
+            let want = want(format);
+            assert_eq!(
+                got, want,
+                "{name} in format {format}: a changed meaning needs a new format (a mark and came_in), not a new literal"
+            );
+            assert_eq!(crate::format_of(&store), format, "{name}: the store's format moved");
+        }
+    }
+}
+
 /// A store brought in over one that holds a NodeKey the new one lacks: the log, which has the
 /// write of that key still, is dropped up to the Import as it is applied, with no restart.
 /// (kithd brings a store in only where there is none; this holds for a caller that does not.)
