@@ -7947,7 +7947,7 @@ mod rules {
 
         let paths = materialize(t, base);
         let removed = Cell::new(false);
-        let cleared = clear_kept(&paths.0, &paths.1, &paths.2, || {
+        let cleared = clear_kept(&paths.0, &paths.1, std::slice::from_ref(&paths.2), || {
             // The kernel's removal of an empty cgroup: refused while a process or a child is there.
             if t.procs.is_empty() && !t.child {
                 removed.set(true);
