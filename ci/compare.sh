@@ -20,7 +20,10 @@
 #            is ready, the image being on the node already; the middle of five
 #   lost     a machine that runs a replica is killed (as if its power went): until the
 #            replica is ready on another node
-#   boot     kith only: from starting the first machine until kithd answers on its port
+#   boot     kith only: from starting the first machine until kithd answers on its port.
+#            Its phases, from the serial log polled every 50 ms: the firmware and boot loader
+#            until the kernel's first line, the kernel until kithd is started as init, kithd
+#            until its API answers, and the node until it is ready (the last one of `ready`)
 #   ready    from starting the first machine until the system says that node is ready; for
 #            k3s that is until Alpine takes a login (`login`) and then from starting k3s
 #            by hand, which a machine set up to run it would have started by itself
@@ -87,6 +90,26 @@ rows = {}
 for line in open(raw):
     system, setting, *numbers = line.split()
     rows.setdefault((system, setting), []).append(dict(n.split("=") for n in numbers))
+# A kith boot in four phases, each from the one before, so that in each run they add up to
+# ready: firmware and boot loader (to the kernel's first line), the kernel (to kithd started as
+# init), kithd (to its API answering) and the node (to ready). A run without the stamps (from
+# before they were taken) has only the last phase; a stamp that never came ("-") leaves its
+# phase unmeasured, and the one after it when that starts from it.
+def stamp(run, key):
+    value = run.get(key, "-")
+    return None if value == "-" else float(value)
+for found in rows.values():
+    for run in found:
+        at = {key: stamp(run, key) for key in ("loader", "init", "boot", "ready")}
+        spans = {
+            "firmware": (0.0, at["loader"]),
+            "kernel": (at["loader"], at["init"]),
+            "kithd": (at["init"], at["boot"]),
+            "node": (at["boot"], at["ready"]),
+        }
+        for name, (start, end) in spans.items():
+            if start is not None and end is not None:
+                run[name] = f"{end - start:.3f}"
 def cell(system, setting, what, unit, digits):
     found = [float(r[what]) for r in rows.get((system, setting), []) if r.get(what, "-") != "-"]
     if not found:
@@ -103,6 +126,10 @@ lines = [
 ] + [(f"The same, each told to wait about {setting} s", setting, "lost", "s", 0) for setting in tuned]
 machines = [
     ("From switching a machine on to a node that is ready", "default", "ready", "s", 1),
+    ("From switching a machine on to the kernel's first line (firmware and boot loader)", "default", "firmware", "s", 2),
+    ("Then the kernel, until kithd is started as init", "default", "kernel", "s", 2),
+    ("Then kithd, until its API answers", "default", "kithd", "s", 2),
+    ("Then until the node is ready", "default", "node", "s", 2),
     ("CPU in use on an idle node: the first node / the server", "default", "cpu", "% of one CPU", 1),
     ("CPU in use on an idle node: another node / an agent", "default", "cpu2", "% of one CPU", 1),
     ("On the first node's disk at the end", "default", "disk", "MB", 0),
@@ -250,7 +277,18 @@ used() { awk '{ printf "%d", ($2 - $5) / 1024 }'; } # of "MemTotal: N kB MemAvai
 loop='while :; do echo $(grep -E "^(MemTotal|MemAvailable):" /proc/meminfo) $(head -n 1 /proc/stat); sleep 10; done'
 middle() { sort -n >"$work/sorted" && sed -n "$((($(wc -l <"$work/sorted") + 1) / 2))p" "$work/sorted"; } # of the lines it is given
 mean() { echo $((($1 + $2) / 2)); }
-since() { echo "$(date +%s.%N) $1" | awk '{ printf "%.1f", $1 - $2 }'; } # seconds from then until now
+since() { echo "$(date +%s.%N) $1" | awk '{ printf "%.3f", $1 - $2 }'; } # seconds from then until now
+# The seconds since `begun` (its second argument) until node 1's serial log first holds the line
+# given, polled every 50 ms; "-" when it never does within 30 s, which the table says so of.
+seen() { # PATTERN BEGUN
+    tries=0
+    until grep -aqF "$1" "$work/n1.log" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 600 ] || { echo -; return 0; }
+        sleep 0.05
+    done
+    since "$2"
+}
 # The workloads both systems run, where a run is as each comes (a run told how long to wait
 # for a lost node measures that wait only).
 workloads() { # kith|k3s, and the wait for a lost node or nothing
@@ -279,14 +317,20 @@ kith() { # the wait for a lost node, or nothing
             -smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=kith.hostname=n$1 kith.ip=10.9.0.$1/24 -- --listen 0.0.0.0:7443 --advertise 10.9.0.$1:7443 --mesh 51820 $more ${2:-}"
     }
     field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]], end="")' "$1"; }
+    # (The first node's disk is made before the clock starts: copying the image is not a boot.)
+    [ -f "$work/n1.raw" ] || { cp "$root/target/os/kith-os.raw" "$work/n1.raw" && truncate -s 8G "$work/n1.raw"; }
     begun=$(date +%s.%N)
     node 1 --claim
+    # (The boot in phases, from the machine's start: until the kernel's first line (the firmware
+    # and the boot loader before it), then until the kernel starts kithd as init. kithd's own
+    # phase is the next wait, and `boot` less `init` is that phase; the table takes the differences.)
+    loader=$(seen 'Linux version' "$begun") init=$(seen 'as init process' "$begun")
     tries=0
     until token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/n1.log" 2>/dev/null) && [ -n "$token" ] \
         && [ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 -H 'Content-Type: application/json' -d '{"token":"x","name":"root"}' "https://127.0.0.1:$((port + 1))/v1/claim")" = 403 ]; do
         tries=$((tries + 1))
-        [ "$tries" -lt 600 ] || fail "the first kith node offered no claim, or did not answer"
-        sleep 0.2
+        [ "$tries" -lt 2400 ] || fail "the first kith node offered no claim, or did not answer"
+        sleep 0.05
     done
     # (From the machine's start, firmware included, until kithd answers on its port.)
     boot=$(since "$begun")
@@ -378,7 +422,7 @@ EOF
     lose "${on#n}"
     gone=$(LOST=$on API_EVERY=0.5 api wait 1200 /v1/resources/Workload/default/move \
         '(j["status"].get("ready") == 1) and os.environ["LOST"] not in j["status"]["nodes"].values()') || fail "the replica of the lost node $on ran nowhere else"
-    echo "kith ${1:-default} control=$control worker=$worker apply=$applied lost=$gone boot=$boot ready=$ready disk=$disk $said" >>"$raw"
+    echo "kith ${1:-default} control=$control worker=$worker apply=$applied lost=$gone boot=$boot ready=$ready loader=$loader init=$init disk=$disk $said" >>"$raw"
     note "kith: $(tail -n 1 "$raw")"
 }
 
