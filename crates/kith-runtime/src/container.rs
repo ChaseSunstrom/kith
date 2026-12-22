@@ -5672,6 +5672,25 @@ mod tests {
         assert!(!later.contains("by hand"), "{later}");
     }
 
+    /// The bound on the walk is looked at every 256 entries that are right already, not only at a change.
+    #[test]
+    fn give_looks_at_the_crossing_bound_every_256_entries() {
+        let mut crossing = Budget {
+            top: -1,
+            to: (1000, 1000),
+            until: None,
+            time: std::time::Duration::from_secs(300),
+            crossing: std::time::Instant::now(),
+            bound: std::time::Duration::from_secs(900),
+            entries: 1,
+            visits: 0,
+        };
+        for entry in 1..256 {
+            assert!(crossing.visit().is_ok(), "entry {entry}");
+        }
+        assert!(crossing.visit().is_err(), "the 256th entry");
+    }
+
     /// A tree whose entries are right already still stops at the bound on the whole walk: a bound that
     /// has passed stops it at once (its top is wrong, so the walk is made), and with the bound it has the
     /// same tree is given.
