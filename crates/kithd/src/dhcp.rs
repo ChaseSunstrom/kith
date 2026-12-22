@@ -300,9 +300,17 @@ pub async fn keep(
                 wait
             }
         };
-        tokio::time::sleep(Duration::from_secs(u64::from(pause))).await;
+        // (Woken when the card that held the way out is gone: a card that was not let have it asks
+        // again then, not at its renewal.)
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(u64::from(pause))) => {}
+            () = WAY_FREED.notified() => {}
+        }
     }
 }
+
+/// Told when the card that held the node's way out is gone (init.rs): every [`keep`] asks again.
+pub static WAY_FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[cfg(test)]
 mod tests {

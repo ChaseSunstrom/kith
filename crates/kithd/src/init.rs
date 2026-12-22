@@ -855,7 +855,7 @@ impl Boot {
                 card,
                 self.name.clone(),
                 got(self.dns, false, index),
-                || true,
+                move || held().way_free(index),
                 |_| Ok(()),
             );
             asking.insert(index, tokio::spawn(keep).abort_handle());
@@ -926,6 +926,17 @@ impl Held {
     fn forget(&mut self, index: u32) {
         self.0.retain(|(card, _)| *card != index);
     }
+
+    /// Whether a router the card `index` leased may be the node's way out: no other card holds it
+    /// (a gateway on the command line is held from the start, so it wins).
+    fn way_free(&self, index: u32) -> bool {
+        !self.0.iter().any(|(card, has)| *card != index && has.way)
+    }
+
+    /// Whether the card `index` holds the way out.
+    fn holds_way(&self, index: u32) -> bool {
+        self.0.iter().any(|(card, has)| *card == index && has.way)
+    }
 }
 
 static HAS: std::sync::Mutex<Held> = std::sync::Mutex::new(Held(Vec::new()));
@@ -975,16 +986,18 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
             Some(server) => vec![server],
             None => lease.dns.iter().copied().map(IpAddr::from).collect(),
         };
-        let gave = Has {
-            way: lease.router.is_some(),
-            dns: !servers.is_empty(),
-            ntp: !lease.ntp.is_empty() || lease.router.is_some(),
-        };
         let mut held = held();
         let has = held.all();
         let may = may(late, has);
+        // (A boot card's router is the node's way out only where no other card holds it: the
+        // one the kernel was given is the one kept, and what this card did not set is not held.)
+        let gave = Has {
+            way: lease.router.is_some() && (late || held.way_free(index)),
+            dns: !servers.is_empty(),
+            ntp: !lease.ntp.is_empty() || lease.router.is_some(),
+        };
         if may.ntp {
-            crate::clock::learn(&lease.ntp, lease.router.filter(|_| may.way));
+            crate::clock::learn(&lease.ntp, lease.router.filter(|_| may.way && gave.way));
         }
         if may.dns && (gave.dns || !late) {
             eprintln!("kithd: init: name servers from the lease: {servers:?}");
@@ -1246,7 +1259,12 @@ async fn rescan(
         listing = false;
         for index in gone(&seen, &found) {
             seen.retain(|seen| *seen != index);
+            // (The way out may be another card's now: the cards that were not let have it ask at once.)
+            let owned = held().holds_way(index);
             held().forget(index);
+            if owned {
+                crate::dhcp::WAY_FREED.notify_waiters();
+            }
             waiting().retain(|(card, ..)| *card != index);
             if let Some(task) = asking.remove(&index) {
                 task.abort();
@@ -2092,6 +2110,29 @@ mod tests {
         );
         held.forget(3);
         assert_eq!(held.all(), Has::default());
+    }
+
+    #[test]
+    fn init_a_boot_card_takes_the_way_out_only_where_no_other_card_holds_it() {
+        let way = Has {
+            way: true,
+            ..Has::default()
+        };
+        let mut held = Held::default();
+        // A gateway fixed on the command line (card 2): a DHCP boot card 3 may not replace it.
+        held.add(2, way);
+        assert!(!held.way_free(3));
+        // Card 2's own lease is its own to renew.
+        assert!(held.way_free(2));
+        held.forget(2);
+        // Two DHCP boot cards: the first to lease a router keeps the way out, and the second's
+        // renewal may not take it from the first.
+        held.add(3, way);
+        assert!(!held.way_free(4));
+        assert!(held.way_free(3));
+        // The first is unplugged: the second may have it.
+        held.forget(3);
+        assert!(held.way_free(4));
     }
 
     #[test]
