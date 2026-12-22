@@ -34,17 +34,30 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// The status field that names the Volume's primary epoch: new each time the primary changes.
+pub const EPOCH: &str = "primary-epoch";
 /// What a Volume's status says of its copies (kept when the rest of it is worked out again).
 /// (`handover*`: a drain's request that a copy take the Volume over, and its answer: see
 /// [`handover_writes`].)
-pub const FIELDS: [&str; 6] = [
+pub const FIELDS: [&str; 7] = [
     "primary",
+    EPOCH,
     "replicas",
     "synced",
     "handover",
     "handover-done",
     "handover-error",
 ];
+
+/// A new primary epoch for `primary`: its name and the time now, which no earlier epoch of the
+/// Volume has.
+fn epoch(primary: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{primary}-{nanos}")
+}
 /// How long the node asked to take a Volume over has to say its copy is current: one transfer
 /// (a sync's request is given 600 s, and says so when it fails), as it is asked for one Volume at
 /// a time and its asks go before its other syncs.
@@ -178,13 +191,14 @@ pub fn writes(
             .map(|(field, _)| field)
             .filter(|field| !replicas.iter().any(|node| format!("{SYNCED}{node}") == **field))
             .collect();
-        if status["primary"].as_str() != Some(&primary)
-            || was != replicas
-            || synced.len() != before
-            || !stale.is_empty()
-        {
+        let promoted = status["primary"].as_str() != Some(&primary);
+        if promoted || was != replicas || synced.len() != before || !stale.is_empty() {
             let fields = json!({ "primary": primary, "replicas": replicas, "synced": synced });
             let mut fields = fields.as_object().expect("an object").clone();
+            // (A new primary is a new epoch: what was synced under the old one is not a copy of this now.)
+            if promoted {
+                fields.insert(EPOCH.into(), json!(epoch(&primary)));
+            }
             fields.extend(stale.into_iter().map(|field| (field.clone(), Value::Null)));
             writes.push((key, fields));
         }
@@ -283,6 +297,7 @@ pub fn handover_writes(
                     replicas.sort();
                     let mut fields = nulled(&["handover", "handover-done", "handover-error"]);
                     fields.insert("primary".into(), to.into());
+                    fields.insert(EPOCH.into(), json!(epoch(to)));
                     fields.insert("replicas".into(), json!(replicas));
                     // (No copy any more: its time goes, as `writes` would have it.)
                     if !status[format!("{SYNCED}{to}")].is_null() {
@@ -365,6 +380,52 @@ const COPIES: &str = "volume-copies";
 /// a copy the primary sent (it was the primary's own, once), and is set aside, not replaced.
 fn marker(state: &Path, dir: &Dir) -> PathBuf {
     state.join(COPIES).join(&dir.namespace).join(&dir.name)
+}
+
+/// The hash of the copy last synced of `dir`, if its marker was written under `epoch` (the
+/// Volume's primary epoch now): a copy synced under another primary is not one of this Volume.
+fn recorded(state: &Path, dir: &Dir, epoch: &str) -> Option<String> {
+    let text = std::fs::read_to_string(marker(state, dir)).ok()?;
+    let (then, hash) = text.split_once('\n')?;
+    (then == epoch).then(|| hash.to_string())
+}
+
+/// Removes the marker of each Volume this node is not a replica of now: promoted, demoted,
+/// unreplicated or deleted, so that its copy is not kept on disk as one of the Volume. Run each
+/// round before its syncs, under the store lock (which it holds only for these removals). What
+/// it keeps is also checked by epoch in `recorded`, so a change between two rounds is not missed.
+pub fn settle(state: &Path, store: &Store, me: &str) {
+    let kept: BTreeSet<PathBuf> = crate::volumes::replicated(store)
+        .into_iter()
+        .filter(|(_, dir, _)| replica(store, dir, me))
+        .map(|(_, dir, _)| marker(state, &dir))
+        .collect();
+    let Ok(namespaces) = std::fs::read_dir(state.join(COPIES)) else { return };
+    for namespace in namespaces.flatten() {
+        // (The transit directories `.sending` and `.receiving`, and the `scratch.*` levels, are not namespaces.)
+        let name = namespace.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.starts_with("scratch.") {
+            continue;
+        }
+        for entry in std::fs::read_dir(namespace.path()).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_file() && !kept.contains(&path) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        // (Only if it is empty now.)
+        let _ = std::fs::remove_dir(namespace.path());
+    }
+}
+
+/// The primary epoch of the Volume `dir` in `store`: stamped on each change of primary, so a
+/// copy synced under one epoch is not one of a later one. Empty when there is none yet.
+pub fn epoch_of(store: &Store, dir: &Dir) -> String {
+    let key = format!("Volume/{}/{}", dir.namespace, dir.name);
+    store
+        .get(&key)
+        .and_then(|volume| volume.status.as_ref()?[EPOCH].as_str().map(String::from))
+        .unwrap_or_default()
 }
 
 /// Puts the directory at `new` in the place of `dir`. What was in `dir` goes, unless it is
@@ -550,7 +611,11 @@ async fn sync(
     now: u64,
 ) -> Result<String, String> {
     let marker = marker(state, dir);
-    let have = std::fs::read_to_string(&marker).ok();
+    let epoch = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        epoch_of(&state.store, dir)
+    };
+    let have = recorded(state, dir, &epoch);
     let have = have.as_deref().map(str::trim).filter(|have| crate::blobs::named(have));
     let query = have.map_or(String::new(), |have| format!("?have={have}"));
     let url = format!("https://{address}/v1/volume-copy/{}/{}{query}", dir.namespace, dir.name);
@@ -572,7 +637,7 @@ async fn sync(
     };
     let mut incoming = Incoming::new(&temp).map_err(|e| e.to_string())?;
     crate::backups::receive(&mut answer, &mut incoming, QUIET, crate::backups::download_cap(cap)).await?;
-    let (state, dir, aside) = (state.to_path_buf(), dir.clone(), have.is_none().then_some(now));
+    let (state, dir, aside, epoch) = (state.to_path_buf(), dir.clone(), have.is_none().then_some(now), epoch);
     let shared = shared.clone();
     let placed = tokio::task::spawn_blocking(move || {
         let into = crate::root_part::open(&state, &dir)?;
@@ -584,8 +649,9 @@ async fn sync(
                 crate::backups::remove_unpacked(new);
             })
         })?;
-        let wrote =
-            std::fs::create_dir_all(marker.parent().unwrap_or(&state)).and_then(|()| std::fs::write(&marker, &hash));
+        // (Under the epoch the sync began in: a primary change since then makes it set the copy aside.)
+        let wrote = std::fs::create_dir_all(marker.parent().unwrap_or(&state))
+            .and_then(|()| std::fs::write(&marker, format!("{epoch}\n{hash}")));
         wrote.map_err(|e| format!("{}: {e}", marker.display()))?;
         Ok::<_, String>(hash)
     });
@@ -641,17 +707,18 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
         }
         let Some(cluster) = &shared.cluster else { continue };
         let now = kith_api::store::now();
-        let (mut due, mine) = {
-            let state = shared.store.lock().expect("a handler panicked holding the store");
-            let store = &state.store;
-            let (mut due, mut mine) = (Vec::new(), Vec::new());
+        let mut due = {
+            let held = shared.store.lock().expect("a handler panicked holding the store");
+            let store = &held.store;
+            // (What this node is not a copy of any more goes first: a primary's own, or a Volume gone.)
+            settle(&state, store, &me);
+            let mut due = Vec::new();
             // A drain asks for a copy now, whatever the interval: only the primary's own node
             // is a copy's source, and the ask is answered at most once.
             let asks: BTreeMap<String, u64> = asked(store, &me).into_iter().map(|(key, _, at)| (key, at)).collect();
             answered.retain(|key, _| asks.contains_key(key));
             for (key, dir, _) in crate::volumes::replicated(store) {
                 if dir.node == me {
-                    mine.push(dir);
                     continue;
                 }
                 let Some(volume) = store.get(&key) else { continue };
@@ -671,13 +738,8 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                     due.push((key, dir, there, ask));
                 }
             }
-            (due, mine)
+            due
         };
-        // What this node has as the primary is its own: were it a replica again one day,
-        // what is in it then is not a copy it was sent.
-        for dir in mine {
-            let _ = std::fs::remove_file(marker(&state, &dir));
-        }
         // (What a drain waits for goes before the rest: its wait is for one transfer.)
         due.sort_by_key(|(.., ask)| ask.is_none());
         for (key, dir, there, ask) in due {
@@ -790,6 +852,69 @@ mod tests {
         let kept = (marker.is_file(), receiving.join("archive").is_file());
         let _ = std::fs::remove_dir_all(&state);
         assert_eq!(kept, (true, true));
+    }
+
+    /// The marker a sync writes: the primary epoch it synced under, then the archive's hash.
+    fn write_marker(state: &Path, dir: &Dir, epoch: &str, hash: &str) {
+        let marker = marker(state, dir);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, format!("{epoch}\n{hash}")).unwrap();
+    }
+
+    fn volume_dir() -> Dir {
+        Dir {
+            namespace: "default".into(),
+            name: "data".into(),
+            path: "d".into(),
+            node: "a".into(),
+            encrypted: false,
+        }
+    }
+
+    /// A copy synced while the primary was `a` is not one of the Volume once its primary has gone
+    /// to another node and back in between, with no look at it: the epoch has moved on, so the
+    /// next sync sets the directory aside (its writes, if any, stay in `.PATH.was-TIME`).
+    #[test]
+    fn a_copy_synced_under_an_earlier_epoch_is_not_trusted_after_a_promotion_and_a_demotion() {
+        let state = std::env::temp_dir().join(format!("kith-replica-epoch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let dir = volume_dir();
+        let before = store(json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-1" }));
+        write_marker(&state, &dir, &epoch_of(&before, &dir), "hash");
+        let kept = recorded(&state, &dir, &epoch_of(&before, &dir));
+        // Promoted to b and demoted back to a between two looks: the epoch is a new one.
+        let after = store(json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-3" }));
+        let demoted = recorded(&state, &dir, &epoch_of(&after, &dir));
+        let _ = std::fs::remove_dir_all(&state);
+        assert_eq!((kept.as_deref(), demoted), (Some("hash"), None));
+    }
+
+    /// A marker is kept only while this node is a replica of the Volume: once it is the primary,
+    /// or no longer one of its replicas, the marker goes, outside the sync loop.
+    #[test]
+    fn settle_drops_the_marker_of_a_volume_this_node_is_not_a_replica_of() {
+        let state = std::env::temp_dir().join(format!("kith-replica-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let dir = volume_dir();
+        write_marker(&state, &dir, "a-1", "hash");
+        settle(&state, &store(json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-1" })), "b");
+        let kept = marker(&state, &dir).is_file();
+        settle(&state, &store(json!({ "primary": "b", "replicas": ["a"], "primary-epoch": "b-2" })), "b");
+        let gone = !marker(&state, &dir).is_file();
+        let _ = std::fs::remove_dir_all(&state);
+        assert_eq!((kept, gone), (true, true));
+    }
+
+    /// A promotion stamps the Volume with a new primary epoch, and a status that does not change
+    /// the primary is not given one.
+    #[test]
+    fn a_new_primary_gets_a_new_epoch() {
+        let copy = store(json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-1", "synced": { "b": 100 } }));
+        let lost = |node: &str| (node == "a").then(|| Duration::from_secs(600));
+        let (key, fields) = writes(&copy, &lost, GRACE).pop().unwrap();
+        assert_eq!(key, KEY);
+        let epoch = fields["primary-epoch"].as_str().unwrap_or_default();
+        assert!(fields["primary"] == "b" && epoch.starts_with("b-"), "{fields:?}");
     }
 
     fn store(status: Value) -> Store {
