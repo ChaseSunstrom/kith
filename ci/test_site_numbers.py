@@ -4,9 +4,12 @@ Each test copies the crates, docs and ci folders into a temporary folder and run
 there, so a changed number is the only thing that differs from the tree it was written for.
 """
 
+import datetime
 import importlib.util
+import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -26,11 +29,9 @@ ok   kith apply: peak RSS 2.71 MB (budget 4.00 MB)
 
 
 def copy_tree(tmp):
-    tmp = pathlib.Path(tmp)
-    for name in ("ci", "docs", "crates"):
-        shutil.copytree(ROOT / name, tmp / name, ignore=shutil.ignore_patterns("target"))
-    for name in ("README.md", "Cargo.toml"):
-        shutil.copy(ROOT / name, tmp / name)
+    """The whole tree but its build folders and git's: site_docs.py checks the links of every page, so none can be left out."""
+    tmp = pathlib.Path(tmp) / "tree"
+    shutil.copytree(ROOT, tmp, ignore=shutil.ignore_patterns("target", ".git"))
     return tmp
 
 
@@ -141,6 +142,83 @@ def test_no_run_keeps_the_measured_values_and_their_date():
         n = module.measured(old, run=False)
     assert n["kithd.size"] == 12 and n["measured"] == "2026-11-17" and n["apply.peak"] == 2.71, n
 
+
+
+def test_an_old_size_is_marked_older_and_listed_for_a_run():
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = copy_tree(tmp)
+        run = run_check(tree)
+        page = (tree / "docs/index.html").read_text()
+    assert run.returncode == 0, run.stderr
+    assert 'data-v="kithd.size" data-older=' in page and 'data-when="kithd.size">older, measured 2026-11-17' in page, "the size is not marked"
+    assert "due for a run" in run.stdout and "kithd.size" in run.stdout, run.stdout
+
+
+def test_check_fails_when_an_old_size_is_not_marked():
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = copy_tree(tmp)
+        page = tree / "docs/index.html"
+        page.write_text(re.sub(r' data-older="[^"]*"', "", page.read_text()))
+        run = run_check(tree)
+    assert run.returncode != 0 and "kithd.size" in run.stderr, (run.returncode, run.stderr)
+
+
+def test_a_moved_limit_makes_its_size_older_and_keep_says_what_it_kept():
+    # kithd's limit is raised in the source and --keep writes it: the size keeps its value, its date and the
+    # limit it was measured against, so the page marks it older and --check passes on the marked page.
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = copy_tree(tmp)
+        budgets = tree / "ci/budgets.py"
+        budgets.write_text(budgets.read_text().replace("KITHD_SIZE = 14.35", "KITHD_SIZE = 15.00"))
+        keep = subprocess.run([sys.executable, str(tree / "ci/site_numbers.py"), "--keep"], capture_output=True, text=True, cwd=tree)
+        guide = subprocess.run([sys.executable, str(tree / "ci/site_docs.py")], capture_output=True, text=True, cwd=tree)
+        numbers = json.loads((tree / "docs/numbers.json").read_text())
+        check = run_check(tree)
+    assert guide.returncode == 0, guide.stderr
+    assert keep.returncode == 0, keep.stderr
+    assert "kithd.size" in keep.stderr and "2026-11-17" in keep.stderr, keep.stderr
+    assert numbers["kithd.size"] == 12 and numbers["kithd.size.against"] == 13 and numbers["kithd.size.budget"] == 15, numbers
+    assert check.returncode == 0 and "kithd.size" in check.stdout, (check.stdout, check.stderr)
+
+
+def test_counts_and_limits_have_their_own_date():
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = copy_tree(tmp)
+        before = json.loads((tree / "docs/numbers.json").read_text())
+        keep = subprocess.run([sys.executable, str(tree / "ci/site_numbers.py"), "--keep"], capture_output=True, text=True, cwd=tree)
+        after = json.loads((tree / "docs/numbers.json").read_text())
+    assert keep.returncode == 0, keep.stderr
+    assert after["measured"] == before["measured"] == "2026-11-17", after["measured"]
+    assert after["counted"] == datetime.date.today().isoformat(), after.get("counted")
+
+
+def test_the_remote_figure_is_the_recorded_run_in_development_md():
+    with tempfile.TemporaryDirectory() as tmp:
+        module = load(copy_tree(tmp))
+        n = module.measured({}, run=False)
+    assert n["remote.tests"] == 376 and n["remote.on"] == "2026-12", (n.get("remote.tests"), n.get("remote.on"))
+
+
+def test_a_remote_sentence_that_is_not_found_stops_the_run():
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = copy_tree(tmp)
+        guide = tree / "docs/guide/development.md"
+        guide.write_text(guide.read_text().replace("three kith OS nodes", "three nodes"))
+        module = load(tree)
+        try:
+            module.measured({}, run=False)
+        except SystemExit as stop:
+            assert "development.md" in str(stop.code), stop.code
+            return
+    raise AssertionError("a missing remote sentence did not stop the run")
+
+
+def test_the_hint_for_a_stale_count_names_the_guide_too():
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = copy_tree(tmp)
+        edit_numbers(tree, "crates", 99)
+        run = run_check(tree)
+    assert run.returncode != 0 and "ci/site_docs.py" in run.stderr, run.stderr
 
 if __name__ == "__main__":
     for name, test in list(globals().items()):

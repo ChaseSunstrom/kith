@@ -1,5 +1,6 @@
 {
  "apply.peak": 2.71,
+ "apply.peak.against": 4,
  "apply.peak.budget": 4,
  "by_crate": {
   "kithd": [
@@ -106,13 +107,17 @@
  "cmp.kith.scale": 0.17,
  "cmp.kith.worker": 65,
  "cmp.runs": 3,
+ "counted": "2026-12-21",
  "crates": 15,
  "kinds": 38,
  "kith.size": 2.92,
+ "kith.size.against": 3,
  "kith.size.budget": 3.2,
  "kithd.idle": 4.71,
+ "kithd.idle.against": 9,
  "kithd.idle.budget": 9,
  "kithd.size": 12,
+ "kithd.size.against": 13,
  "kithd.size.budget": 14.35,
  "measured": "2026-11-17",
  "os.image": 282,
@@ -161,7 +166,8 @@
   "kcmp",
   "pidfd_getfd"
  ],
- "remote.tests": 218,
+ "remote.on": "2026-12",
+ "remote.tests": 376,
  "rust_lines": 229380,
  "tests": 2868,
  "version": "1.0.0",
