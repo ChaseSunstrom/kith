@@ -1,11 +1,11 @@
 //! `kith import docker`: the containers `docker inspect` describes as kith resources, what
 //! they cannot carry said by path, and a line per named volume to copy its files in.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[allow(dead_code)]
 mod common;
-use common::Sandbox;
+use common::{Sandbox, kith_command};
 
 const INSPECT: &str = include_str!("fixtures/docker-inspect.json");
 
@@ -19,9 +19,8 @@ fn sandbox(name: &str) -> Sandbox {
 impl Sandbox {
     /// `kith` with `PATH` as given, and `input` on its stdin.
     fn kith(&self, path: &str, input: &str, args: &[&str]) -> (i32, String, String) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kith"))
+        let mut child = kith_command(self.path())
             .args(args)
-            .current_dir(self.path())
             .env("PATH", path)
             .env("KITH_STORE", self.path().join("store/store.json"))
             .stdin(Stdio::piped())

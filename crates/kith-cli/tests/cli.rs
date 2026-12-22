@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::Sandbox;
+use common::{Sandbox, kith_command};
 
 /// Make `path` an executable holding `text`, without this process ever opening it for
 /// writing: while it does, another test thread that forks keeps a copy of the descriptor
@@ -31,9 +31,8 @@ impl Sandbox {
 
     /// Run `kith` in the sandbox; returns (exit code, stdout, stderr).
     fn kith(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+        let out = kith_command(self.path())
             .args(args)
-            .current_dir(self.path())
             .env("KITH_STORE", self.path().join("store/store.json"))
             .output()
             .unwrap();
@@ -61,9 +60,8 @@ fn controller_set_refuses_a_concurrent_edit() {
     // The command reads the module after listing definitions. Hold it there until the second edit lands.
     let fifo = sb.path().join("module");
     assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kith"))
+    let mut child = kith_command(sb.path())
         .args(["controller", "set", "GameServer", "--controller", "module"])
-        .current_dir(sb.path())
         .env("KITH_STORE", sb.path().join("store/store.json"))
         .stderr(std::process::Stdio::piped())
         .spawn()

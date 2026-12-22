@@ -1,14 +1,13 @@
 //! `kith import compose`: a docker-compose file as kith resources, and every key it
 //! does not carry said by path.
 
-use common::Sandbox;
 use kith_api::Resource;
 use kith_kube::{compose, documents};
 use serde_json::{Value, json};
-use std::process::Command;
 
 #[allow(dead_code)]
 mod common;
+use common::{Sandbox, kith_command};
 
 const FIXTURE: &str = include_str!("fixtures/media-stack.yml");
 
@@ -273,9 +272,8 @@ fn compose_two_networks_are_refused_for_a_namespace_is_one() {
 
 impl Sandbox {
     fn kith(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+        let out = kith_command(self.path())
             .args(args)
-            .current_dir(self.path())
             .env("KITH_STORE", self.path().join("store/store.json"))
             .output()
             .unwrap();
