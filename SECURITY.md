@@ -1170,7 +1170,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     to access in a snapshot against the admin keys it already trusts. Format 7 keeps
     signed access requests in replica snapshots, including the body of a mixed apply.
     The admin must sign the complete voter list in `Cluster.spec.voters` before it
-    changes. At format 7 with required signing, access changes need an admin
+    changes. A voter that was taken cannot use up Raft's terms, after which no election
+    could be held: a node takes none above a ceiling that rises with the time (all voters
+    need a kithd that has it, and clocks that are about right). While it is connected it can
+    still disturb elections: shut the machine out. At format 7 with required signing, access changes need an admin
     signature and an Identity certificate request must include its public key.
     A returning machine cannot tell from a snapshot or the log alone whether
     it missed a revocation or Node deletion. With required signing it asks its

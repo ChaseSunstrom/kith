@@ -30,7 +30,7 @@ use kith_store::openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse, VoteRequest,
     VoteResponse,
 };
-use kith_store::openraft::{BasicNode, ChangeMembers};
+use kith_store::openraft::{BasicNode, ChangeMembers, Vote};
 use kith_store::{Command, Done, NodeId, Reply, TypeConfig};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -133,6 +133,7 @@ impl Link {
         what: &str,
         rpc: &Q,
         option: RPCOption,
+        refused: impl FnOnce(&A) -> Option<String>,
     ) -> Result<A, RPCError<NodeId, BasicNode, E>>
     where
         Q: Serialize,
@@ -203,8 +204,14 @@ impl Link {
             ));
             Unreachable::new(&e)
         })?;
-        self.said = None;
         let reply: Result<A, E> = reply.json().await.map_err(|e| NetworkError::new(&e))?;
+        // (openraft takes a higher term from an answer as from a message.)
+        if let Some(why) = reply.as_ref().ok().and_then(refused) {
+            let why = format!("its answer is not taken: {why}");
+            self.say(format!("raft link{to} at {}: {why}", self.address));
+            return Err(unreachable(&why).into());
+        }
+        self.said = None;
         reply.map_err(|e| RemoteError::new(self.target, e).into())
     }
 }
@@ -217,7 +224,12 @@ impl RaftNetwork<TypeConfig> for Link {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Rpc<AppendEntriesResponse<NodeId>> {
-        self.call("append", &rpc, option).await
+        let own = rpc.vote.leader_id().term;
+        let refused = |answer: &AppendEntriesResponse<NodeId>| match answer {
+            AppendEntriesResponse::HigherVote(vote) => crate::terms::refused(own, vote),
+            _ => None,
+        };
+        self.call("append", &rpc, option, refused).await
     }
 
     async fn install_snapshot(
@@ -225,11 +237,15 @@ impl RaftNetwork<TypeConfig> for Link {
         rpc: InstallSnapshotRequest<TypeConfig>,
         option: RPCOption,
     ) -> Rpc<InstallSnapshotResponse<NodeId>, InstallSnapshotError> {
-        self.call("snapshot", &rpc, option).await
+        let own = rpc.vote.leader_id().term;
+        let refused = |answer: &InstallSnapshotResponse<NodeId>| crate::terms::refused(own, &answer.vote);
+        self.call("snapshot", &rpc, option, refused).await
     }
 
     async fn vote(&mut self, rpc: VoteRequest<NodeId>, option: RPCOption) -> Rpc<VoteResponse<NodeId>> {
-        self.call("vote", &rpc, option).await
+        let own = rpc.vote.leader_id().term;
+        let refused = |answer: &VoteResponse<NodeId>| crate::terms::refused(own, &answer.vote);
+        self.call("vote", &rpc, option, refused).await
     }
 }
 
@@ -246,6 +262,21 @@ pub fn router(shared: Arc<Shared>) -> Router {
 
 type Answer<A, E = kith_store::openraft::error::Infallible> = Json<Result<A, RaftError<NodeId, E>>>;
 
+/// Refuses a message whose term is not one to take ([`crate::terms`]).
+fn fits(shared: &Shared, vote: &Vote<NodeId>) -> Result<(), (StatusCode, String)> {
+    let own = shared.raft.metrics().borrow().current_term;
+    let Some(why) = crate::terms::refused(own, vote) else {
+        return Ok(());
+    };
+    let voter = vote.leader_id().voted_for();
+    let name = voter.and_then(|id| voter_name(shared, id));
+    crate::terms::say(
+        &name.map_or("a voter with no Node here".into(), |name| format!("node {name}")),
+        &why,
+    );
+    Err((StatusCode::FORBIDDEN, why))
+}
+
 async fn append(
     State(shared): State<Arc<Shared>>,
     Json(mut rpc): Json<AppendEntriesRequest<TypeConfig>>,
@@ -254,6 +285,7 @@ async fn append(
     // A prefix negotiation can clear the commit sent to Raft below.
     // The signing read still needs the leader's original position.
     let commit = rpc.leader_commit.map(|id| id.index);
+    fits(&shared, &rpc.vote)?;
     let payload = !rpc.entries.is_empty();
     let batch = if payload {
         Some(shared.replication.clone().lock_owned().await)
@@ -440,8 +472,12 @@ pub fn current(shared: &Shared) -> bool {
     )
 }
 
-async fn vote(State(shared): State<Arc<Shared>>, Json(rpc): Json<VoteRequest<NodeId>>) -> Answer<VoteResponse<NodeId>> {
-    Json(shared.raft.vote(rpc).await)
+async fn vote(
+    State(shared): State<Arc<Shared>>,
+    Json(rpc): Json<VoteRequest<NodeId>>,
+) -> Result<Answer<VoteResponse<NodeId>>, (StatusCode, String)> {
+    fits(&shared, &rpc.vote)?;
+    Ok(Json(shared.raft.vote(rpc).await))
 }
 
 async fn snapshot(
@@ -449,6 +485,7 @@ async fn snapshot(
     Json(rpc): Json<InstallSnapshotRequest<TypeConfig>>,
 ) -> Result<Answer<InstallSnapshotResponse<NodeId>, InstallSnapshotError>, (StatusCode, String)> {
     use kith_store::openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
+    fits(&shared, &rpc.vote)?;
     let vote = match shared.raft.with_raft_state(|state| *state.vote_ref()).await {
         Ok(vote) => vote,
         Err(fatal) => return Ok(Json(Err(fatal.into()))),
@@ -3383,7 +3420,7 @@ mod tests {
         let nothing = serde_json::json!({});
         let mut send = async |what: &str| {
             let sent = link
-                .call::<_, serde_json::Value, Infallible>(what, &nothing, option())
+                .call::<_, serde_json::Value, Infallible>(what, &nothing, option(), |_| None)
                 .await;
             sent.map_err(|e| e.to_string())
         };

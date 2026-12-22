@@ -55,6 +55,13 @@ join token": update the joiner first.)
   A failed voter is no longer replaced automatically. With only one voter, changes
   stop whenever that node is down. If you lose a majority, bring enough of the
   original voters back to reach quorum before changing the list.
+- **If the log says `Raft term`** and that a message is refused, a voter is faulty or
+  was taken, or this node's clock is far behind. Check the clocks first (`kith get node/NAME -o yaml`
+  shows its `clock`). Then switch off the voter that the line names, or the one you suspect
+  (its name is what the message says, not proof), and see that the others elect a leader.
+  If a node says at its start that its **stored** term is higher than others take and the
+  other voters go on without it, delete its Node and join it again with an empty state. If
+  they do not, restore every voter from one [backup](os.md#what-an-update-keeps-the-format-of-the-store).
 - **If the admin key is lost**, running workloads, status reports and the current
   voters can continue. Changes to access or voters need another trusted admin key
   or the original passphrase. A node certificate cannot replace it. Without either,

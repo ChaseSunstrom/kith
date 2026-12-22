@@ -395,6 +395,58 @@ These checks establish the effects of the records the receiver can verify.
 They cannot establish that the sender included an unseen final revocation.
 See [What stays open](#what-stays-open).
 
+## Raft's terms
+
+An election is held at a term, a number one higher than the last. Raft takes any higher term it is told of
+and keeps it on disk. A voter that is taken or faulty could send the last one there is (2^64 - 1), once, in
+an append, a request for a vote, a snapshot or its answer to one of those. Nothing can follow it: openraft
+adds one to it, and kithd stops, at every start. The cluster stays down with that voter gone.
+
+**A node takes no term above a ceiling that rises with the time** (T-1825, crates/kithd/src/terms.rs), in
+those three messages and in the answers to them. The ceiling is 2^64 - 2^60 + 2^24 for each second since
+1970. Elections are a second apart, so none get near it, and whatever a taken voter pushes the others to is
+under it again a second later, with room for the next election. It does not end before the year 3058.
+
+What was looked at and left:
+
+- **A fixed highest term.** A taken voter sends that one. The next election needs the one after it, which
+  every node refuses, for good.
+- **A bound on the jump past a node's own term.** The taken voter pushes one honest voter ahead by several
+  steps and leaves the other. Each is then out of the other's bound, and neither is ever elected. Without
+  any bound the two find each other again at once. A bound that stops this has to be the same for all
+  nodes, so that what one takes the others do.
+- **A check that no log entry has a later term than its sender's.** It is not needed for this, and would
+  refuse the honest leader of a cluster that holds such an entry already and runs on.
+
+A node that holds a term above the ceiling, from before there was one, takes the next 128 above its own, so
+a cluster that got there goes on. A new or restored node cannot join that one. A node says at its start if
+its stored term is above the ceiling, and a refused message has a line in the log, one a minute.
+
+The two honest voters of three, over the real routes and certificates, after the third sent its messages and
+was gone:
+
+| what the third voter sent | no bound (before) | a bound on the jump, 2^28 | the ceiling |
+|---|---|---|---|
+| the last term, in all three messages, to both | no leader in 60 s, 3 of 3 | refused, went on | refused, went on |
+| one voter pushed ahead in four steps of 2^28 | 3.1 to 3.9 s | no leader in 60 s, 3 of 3 | 3.1 to 3.9 s |
+| the highest term the ceiling takes, to one | not run | not run | 3.4 to 4.1 s |
+| the same, to both | not run | not run | 3.4 to 4.2 s |
+
+The times are until a new leader took a write. Each is of three runs, on one busy PC, built with a release
+build's settings for assertions and overflow: they show that it recovers, not how fast a real cluster does.
+
+**What this does not hold:**
+
+- A taken voter that is still connected can call one election after the other, and so keep the others from
+  going on. That was so before. It ends when the machine is shut out or switched off.
+- The ceiling is read from each node's clock. If one voter's clock is far ahead during the attack, it can be
+  pushed past what the others take, until their clocks get there. Set the clocks right; if the terms are
+  apart already, replace that voter, or restore every voter from one backup.
+- A voter whose kithd is older takes every term, and is lost to the attack as before. With three voters, one
+  of them taken, both others need the update.
+- It is about the term alone. What else a taken voter that says it leads can do to the log of the others is
+  under [What a taken control node can do today](#what-a-taken-control-node-can-do-today).
+
 ## Rolling updates
 
 Update one member at a time. Format 3 (`MarkSigned`) introduced storage for signed
