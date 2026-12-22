@@ -1,6 +1,5 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2154,SC2034 # (names the driver and its parts share)
-# shellcheck disable=SC2015 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test netboot and crypt: it runs inside the driver's shell, with its
 # variables and functions; not a script to run alone.
             # A network as in a house: one with a DHCP server of its own (ci/dhcpd.py), on a
@@ -628,7 +627,7 @@ with open(sys.argv[1], "r+b") as disk:
                     # A new recovery key, through the other node (which keeps none of it): the
                     # machine's record says it was shown, and the cluster warns no more.
                     new=$(api POST /v1/lock/kith-000902/recovery | field recovery) || fail "the machine made no new recovery key"
-                    [ "${#new}" = 39 ] && [ "$new" != "${recovery##* }" ] || fail "what the machine answered is no new recovery key: $new"
+                    if [ "${#new}" = 39 ] && [ "$new" != "${recovery##* }" ]; then :; else fail "what the machine answered is no new recovery key: $new"; fi
                     comes '"recoverySeen": *true' "the cluster does not say the machine's recovery key was shown"
                     [ "$(api GET /v1/lock | field warning)" = None ] || fail "the cluster still warns once a recovery key was shown: $(api GET /v1/lock)"
                     ! api GET /v1/resources | grep -qF "$new" || fail "the new recovery key is in the store"

@@ -1,6 +1,5 @@
 # shellcheck shell=sh
 # shellcheck disable=SC1091,SC2034,SC2154 # (names the driver and its parts share)
-# shellcheck disable=SC2016 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test install, vps, netboot, crypt, blackout, alone and disk: it runs inside the driver's shell, with its
 # variables and functions; not a script to run alone.
         for tool in curl python3 cpio ${sealing:+swtpm}; do
@@ -321,6 +320,7 @@ sys.exit(1)
         typed 'Join a cluster?' ''
         typed 'Keep its state encrypted' ''
         typed 'will be erased. Type its name again' vda
+        # shellcheck disable=SC2016 # (the console prints the backquotes: a literal to match, not an expansion)
         hears install-gamma 'kithd: install: `vda` is not `vdb`: nothing was written'
         cmp -s -n $((64 << 20)) "$work/gamma.disk" /dev/zero || fail "a disk was written to before its name was typed twice"
         hears install-gamma 'kithd: install: once more.'
