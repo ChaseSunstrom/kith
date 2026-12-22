@@ -20,8 +20,8 @@
 //! window in memory, on the far side, and its sender waits on its own semaphore while the
 //! other streams' frames pass. A peer that sends past a window (or frames this does not
 //! know) has that stream reset, or the link taken down for a malformed frame; and a link
-//! with more frames waiting for its writer than [`MAX_QUEUED`] (a peer that reads nothing
-//! while its streams are read) is taken down too.
+//! with more control frames waiting for its writer than [`MAX_QUEUED`], or more data than
+//! [`MAX_QUEUED_BYTES`] (a peer that reads nothing while its streams are read), is taken down too.
 //
 // ponytail: the link lives until its connection ends or [`Link::close`]; a window is one
 // size for every stream; a `Tx` dropped without [`Tx::end`] ends nothing (the stream is
@@ -47,13 +47,18 @@ const ACCEPTING: usize = super::receive::STREAMS;
 const HEADER: usize = 7;
 /// The most frames the writer takes into one write.
 const BATCH: usize = 256;
-/// The most frames, of every kind, that may wait for the writer. A peer that reads nothing has them
-/// wait: a credit for each read, a reset for each stream it opens and is refused. Past it the link
-/// is taken down.
+/// The most control frames (every kind but `Data`) that may wait for the writer. A peer that reads
+/// nothing has them wait: a credit for each quarter window read, a reset for each stream it opens and
+/// is refused. Past it the link is taken down. (`Data` is bounded by its bytes, below: a window's
+/// bytes are sent in as many frames as they come in, and honest streams may send them small.)
 const MAX_QUEUED: usize = 8 * MAX_STREAMS;
-/// The most `Data` bytes that may wait for the writer: what every stream open at once may have in
-/// its window. Past it the link is taken down.
-const MAX_QUEUED_BYTES: usize = MAX_STREAMS * WINDOW;
+/// What a waiting `Data` frame is charged beyond its bytes, for its allocation: a frame of one byte
+/// costs about as much memory as a few dozen.
+const DATA_CHARGE: usize = 32;
+/// The most `Data` bytes (each frame charged its bytes and [`DATA_CHARGE`]) that may wait for the
+/// writer: what every stream open at once may have in its window, in frames of one byte. Past it the
+/// link is taken down. No honest load reaches it, since each stream's window bounds its bytes.
+const MAX_QUEUED_BYTES: usize = MAX_STREAMS * WINDOW * (1 + DATA_CHARGE);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -141,12 +146,14 @@ impl Shared {
     }
 
     fn send(&self, stream: u32, kind: Kind, bytes: Vec<u8>) {
-        // A peer that reads nothing is answered with a frame each time it makes the link do something
-        // (a reset for each stream it opens and is refused, a credit for each read of its bytes), and
-        // the writer cannot send them: the link goes down when more wait than a link may hold.
-        let waiting = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
-        let data = if kind == Kind::Data { bytes.len() } else { 0 };
-        let waiting_bytes = self.queued_bytes.fetch_add(data, Ordering::Relaxed) + data;
+        // Control frames are counted, `Data` is charged its bytes: the link goes down when more wait
+        // for the writer than a link may hold, of either.
+        let (control, charge) = match kind {
+            Kind::Data => (0, bytes.len() + DATA_CHARGE),
+            _ => (1, 0),
+        };
+        let waiting = self.queued.fetch_add(control, Ordering::Relaxed) + control;
+        let waiting_bytes = self.queued_bytes.fetch_add(charge, Ordering::Relaxed) + charge;
         if waiting > MAX_QUEUED || waiting_bytes > MAX_QUEUED_BYTES {
             return self.down();
         }
@@ -311,7 +318,7 @@ pub struct Rx {
     guard: Arc<Guard>,
     inbox: mpsc::UnboundedReceiver<Event>,
     queued: Arc<AtomicUsize>,
-    /// Bytes handed out by the last read, whose credit is given back on the next.
+    /// Bytes read and not yet given back as credit: given back once a quarter window is owed.
     owed: usize,
     done: Option<bool>,
 }
@@ -349,9 +356,12 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     while waits.recv_many(&mut frames, BATCH).await > 0 {
         out.clear();
         for frame in frames.drain(..) {
-            shared.queued.fetch_sub(1, Ordering::Relaxed);
             if frame.kind == Kind::Data {
-                shared.queued_bytes.fetch_sub(frame.bytes.len(), Ordering::Relaxed);
+                shared
+                    .queued_bytes
+                    .fetch_sub(frame.bytes.len() + DATA_CHARGE, Ordering::Relaxed);
+            } else {
+                shared.queued.fetch_sub(1, Ordering::Relaxed);
             }
             encode(&mut out, frame.stream, frame.kind, &frame.bytes);
             shared.counts.0.fetch_add(1, Ordering::Relaxed);
@@ -497,8 +507,11 @@ impl Rx {
             Some(false) => return Err(reset_error()),
             None => {}
         }
-        let owed = std::mem::take(&mut self.owed);
-        if owed > 0 {
+        // Credit goes back a quarter window at a time: a sender's window is then never empty while the
+        // reader waits, since the bytes it sent are read on before it waits for more (a reader that
+        // reads small pieces would otherwise send a frame for each).
+        if self.owed >= WINDOW / 4 {
+            let owed = std::mem::take(&mut self.owed);
             self.guard
                 .shared
                 .send(self.guard.id, Kind::Credit, (owed as u32).to_be_bytes().to_vec());
@@ -506,7 +519,7 @@ impl Rx {
         match self.inbox.recv().await {
             Some(Event::Data(bytes)) => {
                 self.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
-                self.owed = bytes.len();
+                self.owed += bytes.len();
                 Ok(Some(bytes))
             }
             Some(Event::End) => {
@@ -943,27 +956,121 @@ mod tests {
     }
 
     /// A peer that reads nothing, and sends one byte at a time to a stream whose reader reads each
-    /// of them: a credit is queued to it for each read, and the writer, which its full pipe stops,
-    /// never takes them. Whatever waits is bounded, so the link goes down rather than growing.
+    /// of them: the credits for them wait for the writer, which its full pipe stops, and are a credit
+    /// a quarter window, not one for each read, so what waits stays bounded and the link stays up.
     #[tokio::test]
     async fn a_peer_that_never_reads_cannot_grow_the_credits_queued_to_it_without_end() {
+        const BYTES: usize = 200_000;
         let (near_io, mut far) = tokio::io::duplex(8192);
         let (near, mut incoming) = link(near_io, true);
         far.write_all(&frame(2, Kind::Open, b"")).await.unwrap();
         let mut stream = timeout(WAIT, incoming.accept()).await.unwrap().unwrap();
-        tokio::spawn(async move { while let Ok(Some(_)) = stream.rx.read().await {} });
-        let one = frame(2, Kind::Data, b"x");
-        for _ in 0..200_000 {
-            if far.write_all(&one).await.is_err() {
-                break;
+        let read = Arc::new(AtomicUsize::new(0));
+        let counted = read.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(bytes)) = stream.rx.read().await {
+                counted.fetch_add(bytes.len(), Ordering::SeqCst);
             }
+        });
+        let one = frame(2, Kind::Data, b"x");
+        for _ in 0..BYTES {
+            far.write_all(&one).await.unwrap();
         }
         timeout(WAIT, async {
-            while !near.is_down() {
+            while read.load(Ordering::SeqCst) < BYTES {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("the link is down: the credits waiting for a peer that never reads are bounded");
+        .expect("every byte is read");
+        assert!(
+            !near.is_down(),
+            "a peer that reads nothing, sending small data, is not a flood"
+        );
+        let queued = near.0.queued.load(Ordering::Relaxed);
+        assert!(
+            queued <= BYTES / (WINDOW / 4) + 1,
+            "{queued} credits wait: one for each quarter window"
+        );
+    }
+
+    /// The next frame the far end is sent, as its stream, kind and bytes.
+    async fn read_frame(far: &mut tokio::io::DuplexStream) -> (u32, Kind, Vec<u8>) {
+        let mut head = [0; HEADER];
+        far.read_exact(&mut head).await.unwrap();
+        let kind = Kind::from(head[4]).expect("a frame of the link");
+        let mut bytes = vec![0; usize::from(u16::from_be_bytes([head[5], head[6]]))];
+        far.read_exact(&mut bytes).await.unwrap();
+        (u32::from_be_bytes(head[..4].try_into().unwrap()), kind, bytes)
+    }
+
+    /// A far end that reads nothing for a while, while many streams send small frames each within
+    /// its window: the frames wait for the writer, and that is no flood, so the link stays up and,
+    /// once the far end reads, every byte of every stream arrives in order (T-1415).
+    #[tokio::test]
+    async fn a_stalled_writer_with_many_small_honest_streams_keeps_the_link_up_and_loses_nothing() {
+        const STREAMS: usize = 256;
+        const FRAMES: usize = 200;
+        const SIZE: usize = 64;
+        let (near_io, mut far) = tokio::io::duplex(8192);
+        let (near, _incoming) = link(near_io, true);
+        let mut opened = Vec::new();
+        for _ in 0..STREAMS {
+            opened.push(near.open().unwrap());
+        }
+        for round in 0..FRAMES {
+            for (n, stream) in opened.iter_mut().enumerate() {
+                stream.tx.write(&[(n as u8) ^ (round as u8); SIZE]).await.unwrap();
+            }
+        }
+        // (Nothing has been read at the far end: the writer is stalled, and the frames wait.)
+        assert!(!near.is_down(), "a stalled writer does not take the link down");
+        let mut got = vec![Vec::new(); STREAMS];
+        let mut seen = 0;
+        while seen < STREAMS * FRAMES * SIZE {
+            let (stream, kind, bytes) = timeout(WAIT, read_frame(&mut far)).await.expect("a frame in time");
+            if kind == Kind::Data {
+                seen += bytes.len();
+                got[(stream as usize - 1) / 2].extend(bytes);
+            }
+        }
+        for (n, bytes) in got.iter().enumerate() {
+            let want: Vec<u8> = (0..FRAMES)
+                .flat_map(|round| [(n as u8) ^ (round as u8); SIZE])
+                .collect();
+            assert!(*bytes == want, "stream {n} lost or reordered bytes");
+        }
+        assert!(!near.is_down(), "the link is up after the stall");
+    }
+
+    /// A reader gives credit back a quarter window at a time, not for each read: small reads cost the
+    /// peer no credit until a quarter window is read on (T-1415).
+    #[tokio::test]
+    async fn a_reader_gives_credit_a_quarter_window_at_a_time_not_per_read() {
+        let (near_io, mut far) = tokio::io::duplex(65536);
+        let (_near, mut incoming) = link(near_io, true);
+        far.write_all(&frame(2, Kind::Open, b"")).await.unwrap();
+        let mut stream = timeout(WAIT, incoming.accept()).await.unwrap().unwrap();
+        for _ in 0..64 {
+            far.write_all(&frame(2, Kind::Data, b"x")).await.unwrap();
+        }
+        for _ in 0..64 {
+            assert_eq!(stream.rx.read().await.unwrap().unwrap().len(), 1);
+        }
+        let mut credits = 0;
+        while let Ok((_, kind, _)) = timeout(Duration::from_millis(200), read_frame(&mut far)).await {
+            credits += usize::from(kind == Kind::Credit);
+        }
+        assert_eq!(credits, 0, "64 bytes read is under a quarter window: no credit yet");
+        for _ in 0..17 {
+            far.write_all(&frame(2, Kind::Data, &[7; 1024])).await.unwrap();
+        }
+        for _ in 0..17 {
+            stream.rx.read().await.unwrap().unwrap();
+        }
+        let (_, kind, _) = timeout(WAIT, read_frame(&mut far))
+            .await
+            .expect("a credit once a quarter is read");
+        assert_eq!(kind, Kind::Credit);
     }
 }
