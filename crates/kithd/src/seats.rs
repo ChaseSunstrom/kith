@@ -870,6 +870,11 @@ spec:
         tv.memory = Memory::stand_in();
         let gone = tv.dir.join("input/event9").to_string_lossy().into_owned();
         assert!(!tv.memory.touched(&gone) && tv.memory.refused.is_empty() && tv.memory.said.is_empty());
+        // (The mode refuses the open only for a user who is not root: as root the open succeeds. The
+        // symlink test below covers the retry without it.)
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
         let path = tv.dir.join("input/event0");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let path = path.to_string_lossy().into_owned();
