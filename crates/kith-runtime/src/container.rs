@@ -690,8 +690,14 @@ impl Runtime {
     pub fn new(root: impl Into<PathBuf>) -> Result<Runtime> {
         let root = root.into();
         let images = ImageStore::new(&root)?;
-        fs::create_dir_all(root.join("containers")).ctx("creating the runtime directory")?;
-        fs::create_dir_all(root.join("state")).ctx("creating the runtime directory")?;
+        // (Its user's alone: what containers wrote in their own layers is in the first, open to anyone as
+        // they left it, and another user may come this far, kithd's serving part.)
+        for name in ["containers", "state"] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir)
+                .and_then(|()| fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)))
+                .ctx("creating the runtime directory")?;
+        }
         sweep_scratch(&root).ctx("creating the runtime directory")?;
         nix::sys::prctl::set_child_subreaper(true).ctx("becoming a child subreaper")?;
         let delegated = cgroup_parent()?;
@@ -8363,12 +8369,18 @@ mod tests {
         if !delegated_or_skip() {
             return;
         }
+        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("kith-scratch-swept-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join(format!("{SCRATCH}stale/c"))).unwrap();
         fs::write(root.join(format!("{SCRATCH}stale/c/state.json")), "{}").unwrap();
         fs::write(root.join("enter-1.log"), "").unwrap();
+        let mode = |dir: &str| fs::metadata(root.join(dir)).unwrap().permissions().mode() & 0o7777;
+        // (As kithd made it before: open to every user of the machine.)
+        fs::create_dir_all(root.join("containers")).unwrap();
+        fs::set_permissions(root.join("containers"), fs::Permissions::from_mode(0o755)).unwrap();
         let _runtime = Runtime::new(&root).unwrap();
+        assert_eq!((mode("containers"), mode("state")), (0o700, 0o700));
         assert!(!root.join(format!("{SCRATCH}stale")).exists());
         assert!(
             root.join("enter-1.log").exists(),
