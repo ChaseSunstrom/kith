@@ -1509,6 +1509,32 @@ fn ends(tty: Option<(u16, u16)>) -> io::Result<Ends> {
     })
 }
 
+/// Waits, for at most ten seconds, until the init at `pid` has exec'd its program. Until then its
+/// namespaces are not open to `enter` ("Permission denied", a run in three under load). libcontainer's
+/// init is a fork of this binary, so its exe is this binary's until it execs. It stops early when the
+/// init has exited, or when the pid is another process (its start time is read again each time).
+fn await_exec(pid: i32) {
+    let Ok(own) = fs::read_link("/proc/self/exe") else {
+        return;
+    };
+    let Some(started) = start_time(pid) else { return };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < until {
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
+        if exe.as_ref() != Some(&own) || start_time(pid) != Some(started) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// When the process `pid` started, in clock ticks since boot (field 22 of /proc/PID/stat), if it is there.
+fn start_time(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // (After the command name, which is in parentheses and may hold spaces: field 22 is the 20th after it.)
+    stat.rsplit_once(") ")?.1.split(' ').nth(19)?.parse().ok()
+}
+
 /// [`enter`] with `options`.
 pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> Result<Entered> {
     let what = format!("running a process in container `{id}`");
@@ -1590,6 +1616,7 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
     let init = container
         .pid()
         .ok_or(crate::Error(format!("{what}: it is not running")))?;
+    await_exec(init.as_raw());
     let pidns = File::open(format!("/proc/{init}/ns/pid")).ctx(&what)?;
     // (Refused by name when the kernel will not say: entering without its user namespace is no fallback.)
     let owner = kith_dm_sys::owner_userns(&pidns).ctx(format!(
@@ -5367,6 +5394,55 @@ mod tests {
             "{init:?}"
         );
         assert!(init.len() >= 9, "{init:?}");
+    }
+
+    /// `await_exec` holds until a process has exec'd: a child of this binary that waits for a byte before
+    /// it execs is still this binary's exe while it waits, and is `sleep`'s once it has exec'd.
+    #[test]
+    fn await_exec_holds_until_the_child_has_exec_d_its_program() {
+        // The child is this test binary, run as this test alone: it reads one byte from its stdin, then
+        // execs `sleep` (safe std API). Until the exec its exe is this binary's, as a fork of it would be.
+        const CHILD: &str = "KITH_TEST_AWAIT_EXEC_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut byte = [0u8; 1];
+            let _ = io::Read::read(&mut io::stdin(), &mut byte);
+            let err = std::os::unix::process::CommandExt::exec(Command::new("/bin/sleep").arg("30"));
+            panic!("exec of sleep failed: {err}");
+        }
+        let own = fs::read_link("/proc/self/exe").unwrap();
+        let name = concat!(
+            module_path!(),
+            "::await_exec_holds_until_the_child_has_exec_d_its_program"
+        )
+        .split_once("::")
+        .unwrap()
+        .1;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut gate = child.stdin.take().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+            own,
+            "before its exec, the child is this binary"
+        );
+        let waiter = std::thread::spawn(move || {
+            await_exec(pid);
+            fs::read_link(format!("/proc/{pid}/exe")).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!waiter.is_finished(), "it held on before the exec");
+        io::Write::write_all(&mut gate, b"x").unwrap();
+        let exe = waiter.join().unwrap();
+        assert!(exe.ends_with("sleep"), "it held until the exec: {exe:?}");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// A delete does not block on an init that cannot end yet: while a tenant it left is a zombie in
