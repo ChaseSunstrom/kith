@@ -377,6 +377,38 @@ fn client_config(identity: &Path) -> io::Result<Arc<rustls::ClientConfig>> {
     Ok(config)
 }
 
+/// The id of the cluster the identity in `dir` is of, from the CA certificate a node's own is
+/// checked against ([`dial`]): what is signed for it holds in no other cluster, whatever the node says.
+#[cfg(feature = "remote")]
+pub fn cluster_id(dir: &Path) -> io::Result<String> {
+    cluster_ca(dir).map(|ca| crate::signing::cluster_id(&ca))
+}
+
+#[cfg(not(feature = "remote"))]
+pub fn cluster_id(_: &std::path::Path) -> io::Result<String> {
+    Err(io::Error::other("this kith was built without the remote feature"))
+}
+
+/// The cluster's CA certificate in `dir`: exactly one, as kithd's own reading of its CA (a second one
+/// would be trusted without being named).
+#[cfg(feature = "remote")]
+fn cluster_ca(dir: &Path) -> io::Result<rustls::pki_types::CertificateDer<'static>> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let path = dir.join("ca.crt");
+    let cas = CertificateDer::pem_file_iter(&path)
+        .map_err(io::Error::other)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)?;
+    let [ca] = cas.as_slice() else {
+        return Err(io::Error::other(format!(
+            "{} needs exactly one certificate (the cluster CA), found {}",
+            path.display(),
+            cas.len()
+        )));
+    };
+    Ok(ca.clone())
+}
+
 /// The identity directory `kith identity` leaves: the cluster's ca.crt, and one NAME.crt with
 /// its NAME.key. A key that anyone but its owner can read is refused, and named.
 #[cfg(feature = "remote")]
@@ -413,21 +445,8 @@ fn identity_files(
             ),
         ));
     }
-    // Exactly one, as kithd's own reading of its CA: a second one would be trusted without being named.
-    let ca_path = dir.join("ca.crt");
-    let cas = CertificateDer::pem_file_iter(&ca_path)
-        .map_err(io::Error::other)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(io::Error::other)?;
-    let [ca] = cas.as_slice() else {
-        return Err(io::Error::other(format!(
-            "{} needs exactly one certificate (the cluster CA), found {}",
-            ca_path.display(),
-            cas.len()
-        )));
-    };
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(ca.clone()).map_err(io::Error::other)?;
+    roots.add(cluster_ca(dir)?).map_err(io::Error::other)?;
     let chain = CertificateDer::pem_file_iter(key.with_extension("crt"))
         .map_err(io::Error::other)?
         .collect::<Result<Vec<_>, _>>()

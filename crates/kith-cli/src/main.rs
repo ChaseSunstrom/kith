@@ -1590,7 +1590,7 @@ static NO_PROMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 fn sign_before_serving(backend: &Backend) -> Result<(), String> {
     if let Backend::Daemon(kithd) = backend {
         // (A kithd that is not up yet is no reason not to serve: its calls fail as they come.)
-        match request::<serde_json::Value>(kithd, "GET", "/v1/cluster", b"") {
+        match signing_status(kithd) {
             Err(e) => eprintln!("kith: kithd does not answer yet ({e}): serving; calls fail until it does"),
             Ok(_) => {
                 if let Err(e) = signed(kithd, "POST", "/v1/apply", b"") {
@@ -1638,17 +1638,63 @@ fn made_of_empty(stored: Option<&str>, cluster: &str) -> bool {
 /// The admin's key from it, for the cluster kithd named: one cluster per run.
 static KEY: std::sync::OnceLock<ring::signature::Ed25519KeyPair> = std::sync::OnceLock::new();
 
-/// The signature a request to kithd's socket carries where the cluster says `signing: required`
-/// (none for a node over TLS, an open cluster, or a read of the node's own: kithd reads those as
-/// its own). A read another node may pass on is signed: the logs and a volume's files (kithd's
-/// and this crate's `passed_on`, kith-api). Its key is the passphrase's, salted with the cluster id kithd gives.
+/// Whether a request to a node over TLS is signed where the cluster says `signing: required`: a change
+/// the log keeps as the admin signed it (`access_sign::derived`), and a restore, which another node
+/// takes only signed. All else is asked by the Roles of the Identity whose certificate this is:
+/// - a read, a dry run and `kith run` write no spec, and the certificate says who asks;
+/// - a volume's files, a blob, a disk, netboot, a token and `backup now` are the node's to write;
+/// - a peer, a drain, a lock and duress write a spec that no entry carries a person's signature for:
+///   signed or not, at the socket too, the cluster refuses them under `required`;
+/// - an Identity's certificate, the CA's, the node's status and a volume's move are the socket's alone.
+fn signed_over_tls(method: &str, path: &str) -> bool {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    match method {
+        "POST" if route == "/v1/apply" => query != "dryRun=true",
+        "POST" if route.starts_with("/v1/backups/") => kith_api::passed_on(method, path),
+        "POST" => route.starts_with("/v1/rollback/"),
+        "DELETE" => route.starts_with("/v1/resources/"),
+        _ => false,
+    }
+}
+
+/// What kithd says of its cluster's id (`clusterId`) and of whether changes are signed (`signing`). A
+/// node over TLS says those alone, and its id is not taken from it: the passphrase is stretched with
+/// the id, so a taken node is not to choose one. It is that of the CA the node's certificate was just
+/// checked against, and a node that says another is refused.
+fn signing_status(kithd: &Kithd) -> Result<serde_json::Value, String> {
+    let Route::Node { server, identity } = &kithd.route else {
+        return request(kithd, "GET", "/v1/cluster", b"");
+    };
+    let status: serde_json::Value = match raw_status(kithd, "GET", "/v1/signing", b"") {
+        Ok((_, said)) => serde_json::from_slice(&said).or_else(|e| fail(format!("reading kithd's reply: {e}")))?,
+        // (A kithd from before this route checks no signature here: it is asked as it always was.)
+        Err((403 | 404, _)) => return Ok(serde_json::json!({})),
+        Err((_, why)) => return Err(why),
+    };
+    let own = wire::cluster_id(identity).or_else(fail)?;
+    if status["clusterId"].as_str().is_some_and(|said| said != own) {
+        return fail(format!(
+            "{server} says it is of another cluster than {}: nothing is signed for it. Ask another node, and look at that one",
+            identity.join("ca.crt").display()
+        ));
+    }
+    Ok(serde_json::json!({ "clusterId": own, "signing": status["signing"] }))
+}
+
+/// The signature a request carries where the cluster says `signing: required` (none for an open
+/// cluster, or a read of the node's own: kithd reads those as its own). At kithd's socket a read
+/// another node may pass on is signed: the logs and a volume's files (kithd's and this crate's
+/// `passed_on`, kith-api). Over TLS, what [`signed_over_tls`] says. Its key is the passphrase's, salted
+/// with the cluster's id ([`signing_status`]).
 fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option<String>, String> {
-    if (matches!(method, "GET" | "HEAD") && !kith_api::passed_on(method, path))
-        || !matches!(kithd.route, Route::Socket(_))
-    {
+    let asked_for = match kithd.route {
+        Route::Socket(_) => !matches!(method, "GET" | "HEAD") || kith_api::passed_on(method, path),
+        Route::Node { .. } => signed_over_tls(method, path),
+    };
+    if !asked_for {
         return Ok(None);
     }
-    let status: serde_json::Value = request(kithd, "GET", "/v1/cluster", b"")?;
+    let status = signing_status(kithd)?;
     if status["signing"] != "required" && !SIGN_ANYWAY.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
     }
@@ -2687,7 +2733,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let Backend::Daemon(kithd) = &backend else {
                 return fail("the admin's key is set through kithd: leave out --store");
             };
-            let status: serde_json::Value = request(kithd, "GET", "/v1/cluster", b"")?;
+            let status: serde_json::Value = signing_status(kithd)?;
             let Some(cluster_id) = status["clusterId"].as_str() else {
                 return fail("kithd gave no cluster id to derive the key with: update kithd");
             };
@@ -2726,6 +2772,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("certificates are made by kithd: leave out --store");
             };
+            if let Route::Node { server, .. } = &kithd.route {
+                return fail(format!(
+                    "kithd makes certificates at its own socket alone, not over --server {server}: run kith identity cert on the node that holds the CA"
+                ));
+            }
             // The key is made here: only its public half is sent, which kithd signs, and the private
             // half never leaves this machine (T-1407). A kithd older than this makes the key itself,
             // and says so by its reply's key, which is then the one written.

@@ -1055,6 +1055,52 @@ pub async fn passed(
     )
 }
 
+/// The admin's signature on a request an Identity sent on the TLS port itself: the passphrase was
+/// typed where that Identity's certificate is (`kith --server` from a laptop). None: unsigned, so the
+/// Identity asks by its Roles. One that does not hold is refused under `required`, and under `open`
+/// is none, as at the local socket. (All Identities share one node's part of the port's room.)
+pub async fn direct(shared: &Shared, request: Request) -> (Request, Result<Option<Signed>, (StatusCode, String)>) {
+    let Some(header) = header(&request) else {
+        return (request, Ok(None));
+    };
+    let (method, path) = (request.method().to_string(), path(&request));
+    let (request, bytes, room) = match read(request, &Rooms::peer("an Identity")).await {
+        Ok(read) => read,
+        Err(refused) => return (Request::new(Body::empty()), Err(refused)),
+    };
+    let asked = Asked {
+        method: &method,
+        path: &path,
+        body: &bytes,
+    };
+    let checked = check(shared, &header, &[me(shared), "*"], &asked);
+    let checked = checked.and_then(|signed| match signed.who {
+        Caller::Admin => Ok(signed),
+        _ => Err(format!(
+            "signed by {}: only the admin's signature is taken here",
+            signed.who
+        )),
+    });
+    let signed = match checked {
+        Ok(signed) => Ok(Some(signed.relayed(&method, &path, &bytes, room))),
+        Err(why) if requires(shared) => Err((StatusCode::UNAUTHORIZED, format!("refused: {why}"))),
+        Err(_) => Ok(None),
+    };
+    (request, signed)
+}
+
+/// What a signer on the TLS port asks first (`kith --server`): the cluster's id, and whether a change
+/// must be signed. No more of the node's status, which is the local socket's.
+pub async fn signing(State(shared): State<Arc<Shared>>) -> axum::Json<serde_json::Value> {
+    let cluster = shared.cluster.as_ref();
+    let id = cluster.and_then(|cluster| crate::pki::fingerprint(&cluster.me.ca).ok());
+    let signing = match requires(&shared) {
+        true => "required",
+        false => "open",
+    };
+    axum::Json(serde_json::json!({ "clusterId": id, "signing": signing }))
+}
+
 /// Is an unsigned call at the local socket taken under `required`, as the node, which reads?
 /// (A POST that only reads, `/v1/diff`, is signed like any other: a handler that asks no
 /// Grants is not trusted to read alone.)
@@ -2916,6 +2962,218 @@ mod tests {
             state.store.takes_nonce("local socket", expires, &nonce(1)).is_err(),
             "it was signed: its nonce is spent"
         );
+    }
+
+    /// The admin at a laptop (`kith --server`): under `required`, at format 7, a change signed with the
+    /// admin's key and sent on the TLS port under the certificate of an Identity with no Role of its
+    /// own is the admin's, as at a node's socket. So a taken machine's Node is deleted from there.
+    #[tokio::test]
+    async fn an_admins_signature_over_tls_writes_and_deletes_a_node_at_format_7() {
+        use crate::cluster::pinned_peer::{at, node, shared_with};
+        use crate::cluster::{Cluster, Peer, listen, node_router};
+        let ca = crate::pki::Ca::create().unwrap();
+        let me_there = node(&ca, "tls-c");
+        let shared = shared_with("signed-tls", me_there.clone(), &[at("tls-c", "", None)]).await;
+        let id = shared.raft.metrics().borrow().id;
+        let one = BTreeMap::from([(id, kith_store::openraft::BasicNode::new(""))]);
+        shared.raft.initialize(one).await.unwrap();
+        let leads = shared.raft.wait(Some(std::time::Duration::from_secs(30)));
+        leads.current_leader(id, "leads").await.unwrap();
+        let (cert, key, public) = ca.issue_user("alice").unwrap();
+        let mut alice = resource("apiVersion: kith.dev/v1\nkind: Identity\nmetadata: { name: alice }\nspec: {}\n");
+        alice.spec["publicKey"] = public.into();
+        let hex = crate::pki::hex(admin().public_key().as_ref());
+        let cluster = |more: &str| {
+            resource(&format!(
+                "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: {hex}{more} }}\n"
+            ))
+        };
+        let a_node = |name: &str, spec: &str| {
+            resource(&format!(
+                "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {{ name: {name} }}\nspec: {spec}\n"
+            ))
+        };
+        let first = applies(vec![alice, cluster(""), a_node("taken", "{}")]);
+        shared.write(first).await.unwrap();
+        shared.write(Command::MarkWitnessed).await.unwrap();
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = listen(tcp, crate::pki::server_config(&me_there).unwrap()).unwrap();
+        let app = node_router(shared.clone()).into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let laptop = crate::pki::Identity {
+            name: "alice".into(),
+            ca: ca.cert.clone(),
+            cert,
+            key,
+        };
+        let client = Cluster::new(laptop, None).unwrap().to(&at("tls-c", &address, None));
+        let client = client.unwrap();
+        let cluster_id = crate::pki::fingerprint(&ca.cert).unwrap();
+        let expires = now() + 300;
+        let by = |signer: &Ed25519KeyPair, n: u32, method: &str, path: &str, body: &[u8]| {
+            let asked = Asked { method, path, body };
+            let message = bytes(&cluster_id, "*", &asked, "local socket", expires, &nonce(n));
+            let sig = base64::engine::general_purpose::STANDARD.encode(signer.sign(message.as_bytes()));
+            format!(
+                "v1; who=local socket; target=*; expires={expires}; nonce={}; sig={sig}",
+                nonce(n)
+            )
+        };
+        let send = async |method: &str, path: &str, body: &[u8], header: Option<String>| {
+            let ask = client.request(method.parse().unwrap(), format!("https://{address}{path}"));
+            let ask = ask.header("content-type", "application/json").body(body.to_vec());
+            let ask = header.into_iter().fold(ask, |ask, header| ask.header(SIGNED, header));
+            let reply = ask.send().await.unwrap();
+            (reply.status().as_u16(), reply.text().await.unwrap())
+        };
+        let signed = async |n: u32, method: &str, path: &str, body: &[u8]| {
+            send(method, path, body, Some(by(&admin(), n, method, path, body))).await
+        };
+        let held = |key: &str| shared.store.lock().unwrap().store.get(key).cloned();
+        let batch = |resource: Resource| serde_json::to_vec(&[resource]).unwrap();
+
+        // The turn to `required` is itself the admin's to sign, while the cluster is open.
+        let (code, said) = send("GET", "/v1/signing", b"", None).await;
+        assert_eq!(code, 200, "{said}");
+        let status: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(
+            status,
+            serde_json::json!({ "clusterId": cluster_id, "signing": "open" })
+        );
+        let (code, said) = signed(1, "POST", "/v1/apply", &batch(cluster(", signing: required"))).await;
+        assert_eq!(code, 200, "{said}");
+        assert!(send("GET", "/v1/signing", b"", None).await.1.contains("\"required\""));
+
+        // Alice alone may nothing, signed or not by a key that is not the admin's.
+        let new = batch(a_node("spare", "{ unschedulable: true }"));
+        let (code, said) = send("POST", "/v1/apply", &new, None).await;
+        assert!(code == 403 && held("Node/spare").is_none(), "{code} {said}");
+        let other = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+        let forged = by(&other, 2, "POST", "/v1/apply", &new);
+        let (code, said) = send("POST", "/v1/apply", &new, Some(forged)).await;
+        assert!(code == 401 && said.contains("not local socket's"), "{code} {said}");
+
+        // Signed by the admin: an apply, once and for that body alone; a rollback; and a change of
+        // access, which format 7 takes only where every replica can check it in a snapshot.
+        let header = by(&admin(), 3, "POST", "/v1/apply", &new);
+        let another = batch(a_node("other", "{}"));
+        let (code, said) = send("POST", "/v1/apply", &another, Some(header.clone())).await;
+        assert!(code == 401 && held("Node/other").is_none(), "{code} {said}");
+        let (code, said) = send("POST", "/v1/apply", &new, Some(header.clone())).await;
+        assert_eq!(code, 200, "{said}");
+        let (code, said) = send("POST", "/v1/apply", &new, Some(header)).await;
+        assert!(code == 401 && said.contains("used already"), "{code} {said}");
+        let (code, said) = signed(4, "POST", "/v1/apply", &batch(a_node("spare", "{}"))).await;
+        assert_eq!(code, 200, "{said}");
+        let (code, said) = signed(5, "POST", "/v1/rollback/Node/spare?to=1", b"").await;
+        assert_eq!(code, 200, "{said}");
+        assert_eq!(held("Node/spare").unwrap().spec["unschedulable"], true);
+        let role = resource("apiVersion: kith.dev/v1\nkind: Role\nmetadata: { name: r }\nspec: { rules: [] }\n");
+        let (code, said) = signed(6, "POST", "/v1/apply", &batch(role)).await;
+        assert!(code == 200 && held("Role/r").is_some(), "{code} {said}");
+
+        // The taken machine is shut out.
+        let (code, said) = send("DELETE", "/v1/resources/Node/taken", b"", None).await;
+        assert!(code == 403 && held("Node/taken").is_some(), "{code} {said}");
+        let (code, said) = signed(7, "DELETE", "/v1/resources/Node/taken", b"").await;
+        assert!(code == 200 && held("Node/taken").is_none(), "{code} {said}");
+
+        // A restore is asked with the admin's rights too (there is no such Backup).
+        let restore = "/v1/backups/default/none/restore";
+        assert_eq!(send("POST", restore, b"", None).await.0, 403);
+        assert_eq!(signed(8, "POST", restore, b"").await.0, 404);
+
+        // The log says under whose certificate the admin's signature came.
+        let log = shared.audit.tail(100).unwrap();
+        let came = |who: &str, verb: &str| {
+            log.iter().any(|line| {
+                line["who"] == who
+                    && line["verb"] == verb
+                    && line["ok"] == true
+                    && line["what"][0].as_str().is_some_and(|what| what.contains("Node/taken"))
+            })
+        };
+        assert!(came("alice", "signed") && came("local socket", "delete"), "{log:?}");
+    }
+
+    /// A Node's apply and deletion signed by the admin, with a change of access beside them, hold in a
+    /// snapshot at format 7: a replica that missed them all checks it, takes it and has no such Node.
+    #[tokio::test]
+    async fn a_signed_node_deletion_reaches_a_replica_by_snapshot_at_format_7() {
+        use crate::scratch::Scratch;
+        use kith_store::openraft::storage::RaftStateMachine;
+        use kith_store::openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftSnapshotBuilder};
+        let dirs = [Scratch::new("kith-node-gone"), Scratch::new("kith-node-gone")];
+        let open = |dir: &Scratch| {
+            let audit = Arc::new(crate::audit::Audit::new(dir.join("audit.log")));
+            kith_store::Machine::open(dir, Arc::new(|_| {}), hook(Some(CLUSTER.into()), audit)).unwrap()
+        };
+        let (mut leader, mut follower) = (open(&dirs[0]), open(&dirs[1]));
+        let a_node = |name: &str| {
+            resource(&format!(
+                "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {{ name: {name} }}\nspec: {{}}\n"
+            ))
+        };
+        for replica in [&leader, &follower] {
+            let mut store = required_store();
+            store.apply(a_node("taken")).unwrap();
+            kith_store::run(&mut store, Command::MarkWitnessed).unwrap();
+            replica.state.lock().unwrap().store = store;
+        }
+        let role = resource("apiVersion: kith.dev/v1\nkind: Role\nmetadata: { name: r }\nspec: { rules: [] }\n");
+        let batch = vec![a_node("spare"), role];
+        let body = serde_json::to_vec(&batch).unwrap();
+        let applied = by_admin_entry("*", NOW, &nonce(51), &body, &body, applies(batch));
+        let path = "/v1/resources/Node/taken";
+        let asked = Asked {
+            method: "DELETE",
+            path,
+            body: b"",
+        };
+        let message = bytes(CLUSTER, "*", &asked, "local socket", NOW, &nonce(52));
+        let sig = base64::engine::general_purpose::STANDARD.encode(admin().sign(message.as_bytes()));
+        let deleted = Command::Signed {
+            proposed_at: None,
+            header: format!(
+                "v1; who=local socket; target=*; expires={NOW}; nonce={}; sig={sig}",
+                nonce(52)
+            ),
+            method: "DELETE".into(),
+            path: path.into(),
+            body: String::new(),
+            command: Box::new(Command::Delete {
+                key: "Node/taken".into(),
+            }),
+        };
+        let entries = [applied, deleted].into_iter().enumerate().map(|(at, mut command)| {
+            if let Command::Signed { proposed_at, .. } = &mut command {
+                *proposed_at = Some(NOW);
+            }
+            Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1, kith_store::node_id(LEADER)), at as u64 + 1),
+                payload: EntryPayload::Normal(command),
+            }
+        });
+        for reply in leader.apply(entries.collect::<Vec<_>>()).await.unwrap() {
+            reply.unwrap();
+        }
+        let snapshot = leader.build_snapshot().await.unwrap();
+        let verify = verifier(Some(CLUSTER.into()), None);
+        follower
+            .state
+            .lock()
+            .unwrap()
+            .check_snapshot(&snapshot, &verify)
+            .unwrap();
+        follower
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        let state = follower.state.lock().unwrap();
+        assert!(state.store.get("Node/taken").is_none());
+        assert!(state.store.get("Node/spare").is_some() && state.store.get("Role/r").is_some());
     }
 
     /// A signer is held to its Roles where the entry is applied, as the store then stands.

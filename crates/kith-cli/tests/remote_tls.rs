@@ -573,6 +573,284 @@ fn remote_tls_a_reply_cut_off_without_close_notify_is_an_error() {
     assert!(err.contains("without closing TLS"), "{err}");
 }
 
+/// The admin's passphrase, and the id of `cluster`: the print of its CA certificate, as kithd has it.
+const PASSPHRASE: &str = "correct horse battery staple";
+
+fn cluster_id(cluster: &Ca) -> String {
+    let print = ring::digest::digest(&ring::digest::SHA256, cluster.cert.der());
+    print.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A request a signing kithd got: its method, its path, its `x-kith-signed` and its body.
+type Asked = (String, String, Option<String>, String);
+
+/// A kithd that answers `/v1/signing` with `status` and its `said`, and every other request with what
+/// that one is answered by a real one. What it was asked, but for `/v1/signing`.
+fn start_signing(cluster: &Ca, status: u16, said: String) -> (SocketAddr, Arc<Mutex<Vec<Asked>>>) {
+    let config = server_config(cluster, &node_cert(cluster, &["kith", "node1.node.kith"]));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let asked = Arc::<Mutex<Vec<Asked>>>::default();
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut tls = StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), tcp);
+            let (mut head, mut one) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") && tls.read(&mut one).is_ok_and(|n| n == 1) {
+                head.push(one[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let value = |name: &str| {
+                let mut lines = head.lines().filter_map(|line| line.split_once(": "));
+                lines
+                    .find(|(is, _)| is.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.to_string())
+            };
+            let mut line = head.split(' ').map(String::from);
+            let (Some(method), Some(path)) = (line.next(), line.next()) else {
+                continue;
+            };
+            let mut body = vec![0; value("content-length").map_or(0, |n| n.parse().unwrap())];
+            tls.read_exact(&mut body).unwrap();
+            let node = r#"{"apiVersion":"kith.dev/v1","kind":"Node","metadata":{"name":"n2","revision":1},"spec":{}}"#;
+            let (status, reply) = match path.split('?').next().unwrap() {
+                "/v1/signing" => (status, said.clone()),
+                path if path.starts_with("/v1/rollback/") => {
+                    (200, format!(r#"{{"key":"Node/n2","action":"updated","after":{node}}}"#))
+                }
+                path if path.ends_with("/restore") => (200, r#"{"restored":{"at":7},"volume":"v","node":"n1"}"#.into()),
+                "/v1/tokens" => (200, r#"{"token":"a-token"}"#.into()),
+                path if path.starts_with("/v1/resources/") => (200, node.into()),
+                _ => (200, "[]".into()),
+            };
+            if path != "/v1/signing" {
+                let body = String::from_utf8(body).unwrap();
+                seen.lock().unwrap().push((method, path, value("x-kith-signed"), body));
+            }
+            let head = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            let _ = tls.write_all(format!("{head}{reply}").as_bytes());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+    });
+    (addr, asked)
+}
+
+/// What `/v1/signing` says of `cluster`.
+fn says(cluster: &Ca, signing: &str) -> String {
+    format!(r#"{{"clusterId":"{}","signing":"{signing}"}}"#, cluster_id(cluster))
+}
+
+/// [`kith`] with `typed` as its stdin, and no terminal to ask at (`setsid`).
+fn kith_typed(identity: &Path, server: SocketAddr, args: &[&str], typed: &str) -> Output {
+    let mut kith = Command::new("setsid")
+        .args(["--wait", env!("CARGO_BIN_EXE_kith")])
+        .env_remove("KITH_STORE")
+        .env_remove("KITH_SOCKET")
+        .args(["--server", &server.to_string(), "--timeout", "20", "--identity"])
+        .arg(identity)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // (One that asks for no passphrase may be gone before this is written.)
+    let _ = kith.stdin.take().unwrap().write_all(typed.as_bytes());
+    kith.wait_with_output().unwrap()
+}
+
+/// Is `asked` signed by the admin of `cluster`, over just this request, with kithd's own bytes
+/// (`access_sign::bytes`) and the key of [`PASSPHRASE`]?
+fn is_admins(cluster: &Ca, (method, path, header, body): &Asked) -> bool {
+    use ring::signature::KeyPair;
+    let Some(header) = header else { return false };
+    let id = cluster_id(cluster);
+    let mut seed = [0u8; 32];
+    let rounds = std::num::NonZeroU32::new(600_000).unwrap();
+    let sha = ring::pbkdf2::PBKDF2_HMAC_SHA256;
+    ring::pbkdf2::derive(sha, rounds, id.as_bytes(), PASSPHRASE.as_bytes(), &mut seed);
+    let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let field = |name: &str| {
+        let of = header
+            .split("; ")
+            .find_map(|field| field.strip_prefix(name)?.strip_prefix('='));
+        of.unwrap_or_else(|| panic!("no {name} in {header}")).to_string()
+    };
+    assert_eq!((field("who"), field("target")), ("local socket".into(), "*".into()));
+    let print = ring::digest::digest(&ring::digest::SHA256, body.as_bytes());
+    let print: String = print.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let (expires, nonce) = (field("expires"), field("nonce"));
+    let message = format!("kith-signed-v1\n{id}\n*\n{method}\n{path}\n{print}\nlocal socket\n{expires}\n{nonce}\n");
+    field("sig") == base64(key.sign(message.as_bytes()).as_ref()) && key.public_key().as_ref().len() == 32
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - chunk.len()));
+        for at in 0..4 {
+            text.push(match at <= chunk.len() {
+                true => ALPHABET[(n >> (18 - 6 * at) & 63) as usize] as char,
+                false => '=',
+            });
+        }
+    }
+    text
+}
+
+/// A Node's file in `dir`, to apply.
+fn node_file(dir: &Path) -> String {
+    let file = dir.join("node.yaml");
+    std::fs::write(
+        &file,
+        "apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: n2 }\nspec: { unschedulable: true }\n",
+    )
+    .unwrap();
+    file.to_str().unwrap().to_string()
+}
+
+/// Runs `args` against a cluster that says `signing: required`, the passphrase typed: the one change it
+/// made was `method` on `path`, signed by the admin.
+fn signs(tag: &str, args: &[&str], method: &str, path: &str) {
+    let cluster = ca("kith test cluster");
+    let (server, asked) = start_signing(&cluster, 200, says(&cluster, "required"));
+    let identity = identity_dir(tag, &cluster);
+    let file = node_file(&identity);
+    let args: Vec<&str> = args
+        .iter()
+        .map(|arg| if *arg == "FILE" { &file } else { *arg })
+        .collect();
+    let out = kith_typed(&identity, server, &args, &format!("{PASSPHRASE}\n"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{args:?}: {err}");
+    let said = format!("{err}{}", String::from_utf8_lossy(&out.stdout));
+    assert!(!said.contains(PASSPHRASE), "{said}");
+    let asked = asked.lock().unwrap();
+    let changes: Vec<&Asked> = asked.iter().filter(|(method, ..)| method != "GET").collect();
+    let [change] = changes[..] else {
+        panic!("{args:?}: {asked:?}")
+    };
+    assert_eq!((change.0.as_str(), change.1.as_str()), (method, path));
+    assert!(is_admins(&cluster, change), "{change:?}");
+    // (Nor is the passphrase, or anything but the signature it made, ever sent.)
+    assert!(!format!("{asked:?}").contains(PASSPHRASE), "{asked:?}");
+}
+
+#[test]
+fn remote_tls_signs_the_apply_of_a_node() {
+    signs("sign-apply", &["apply", "-f", "FILE"], "POST", "/v1/apply");
+}
+
+#[test]
+fn remote_tls_signs_the_deletion_of_a_node() {
+    signs("sign-delete", &["delete", "node/n2"], "DELETE", "/v1/resources/Node/n2");
+}
+
+#[test]
+fn remote_tls_signs_the_rollback_of_a_node() {
+    let args = ["rollback", "node/n2", "--to", "1"];
+    signs("sign-rollback", &args, "POST", "/v1/rollback/Node/n2?to=1");
+}
+
+#[test]
+fn remote_tls_signs_a_restore() {
+    let path = "/v1/backups/default/b/restore";
+    signs("sign-restore", &["backup", "restore", "b"], "POST", path);
+}
+
+/// What needs no signature over TLS is asked by the identity's own Roles, and no passphrase is asked
+/// for: with nothing on stdin, asking for one would be refused.
+#[test]
+fn remote_tls_asks_no_passphrase_for_what_the_roles_decide() {
+    let cluster = ca("kith test cluster");
+    let (server, asked) = start_signing(&cluster, 200, says(&cluster, "required"));
+    let identity = identity_dir("sign-none", &cluster);
+    let file = node_file(&identity);
+    for args in [
+        &["get", "node"][..],
+        &["apply", "--dry-run", "-f", &file],
+        &["node", "token"],
+    ] {
+        let out = kith_typed(&identity, server, args, "");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let asked = asked.lock().unwrap();
+    assert!(
+        asked.iter().any(|(_, path, ..)| path == "/v1/apply?dryRun=true") && asked.iter().all(|a| a.2.is_none()),
+        "{asked:?}"
+    );
+}
+
+/// An open cluster, and a kithd from before `/v1/signing` (which refuses an Identity what it does not
+/// know): a change goes as it always did.
+#[test]
+fn remote_tls_signs_nothing_where_the_cluster_is_open_or_its_kithd_older() {
+    let cluster = ca("kith test cluster");
+    for (tag, status, said) in [
+        ("sign-open", 200, says(&cluster, "open")),
+        ("sign-older", 403, r#"{"error":"not for an Identity"}"#.to_string()),
+        ("sign-none-such", 404, String::new()),
+    ] {
+        let (server, asked) = start_signing(&cluster, status, said);
+        let identity = identity_dir(tag, &cluster);
+        let file = node_file(&identity);
+        let out = kith_typed(&identity, server, &["apply", "-f", &file], "");
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+        let asked = asked.lock().unwrap();
+        assert!(
+            matches!(&asked[..], [(_, path, None, _)] if path == "/v1/apply"),
+            "{asked:?}"
+        );
+    }
+}
+
+/// With no passphrase the change is not sent; and a node that says it is of another cluster than its
+/// certificate gets none signed for it, nor does a passphrase stretched with an id of its choosing.
+#[test]
+fn remote_tls_sends_no_change_it_could_not_sign() {
+    let cluster = ca("kith test cluster");
+    let other = says(&ca("some other cluster"), "required");
+    let typed = format!("{PASSPHRASE}\n");
+    for (tag, said, typed, why) in [
+        (
+            "sign-no-passphrase",
+            says(&cluster, "required"),
+            "",
+            "no passphrase was given",
+        ),
+        ("sign-other", other, typed.as_str(), "another cluster"),
+    ] {
+        let (server, asked) = start_signing(&cluster, 200, said);
+        let identity = identity_dir(tag, &cluster);
+        let err = refused(&kith_typed(&identity, server, &["delete", "node/n2"], typed));
+        assert!(err.contains(why) && !err.contains(PASSPHRASE), "{err}");
+        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
+    }
+}
+
+/// kithd makes an Identity's certificate at its socket alone: said before a key is made or a node asked.
+#[test]
+fn remote_tls_says_where_an_identity_certificate_is_made() {
+    let cluster = ca("kith test cluster");
+    let (server, asked) = start_signing(&cluster, 200, says(&cluster, "required"));
+    let identity = identity_dir("sign-cert", &cluster);
+    let args = ["identity", "cert", "bob", "--out", identity.to_str().unwrap()];
+    let err = refused(&kith_typed(&identity, server, &args, ""));
+    assert!(!identity.join("bob.key").exists());
+    assert!(err.contains("on the node that holds the CA"), "{err}");
+    assert!(asked.lock().unwrap().is_empty());
+}
+
 #[test]
 fn remote_tls_refuses_a_node_cert_from_another_ca() {
     let cluster = ca("kith test cluster");

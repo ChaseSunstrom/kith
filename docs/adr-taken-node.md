@@ -481,6 +481,14 @@ text above, the safe way was taken, and each is said here:
   `kith run` spec, a lock's body, a volume file put), the leader refuses the mismatch
   under `required`, so it fails closed. Sign at the node that has the thing, and the
   admin's Cluster changes at the node that leads, until those hops carry as well.
+- **The admin signs over TLS too** (T-1360): `kith --server` signs an apply, a delete, a
+  rollback and a restore with the passphrase's key, as at the socket (`who=local socket`,
+  target `*`), and the TLS port takes that signature under the certificate of any Identity
+  (`access_sign::direct`): the request is then the admin's, relayed and logged as one from a
+  socket is, so format 7 can check its access changes in a snapshot. The audit log names the
+  Identity it came under. The laptop takes the cluster's id from its own `ca.crt`, never from
+  the node, and asks `/v1/signing` only whether to sign. A node that lies there gets an
+  unsigned change, which the cluster refuses. The key of the certificate itself signs nothing yet.
 - **"node:<name>" as a signer** (slice 5): taken only through `own_writes::admit`, with the
   node's own certificate key; see "A node signs its own writes".
 - **`required` is not refused while older nodes report**: kithd does not yet say its

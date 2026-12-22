@@ -1147,7 +1147,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     (a unit's output, a Volume's files, a passphrase, a restore, `kith run`'s hop, a write
     passed to the leader for an Identity) is refused unsigned, naming the node that passed
     it, and written in the audit log; the local socket unsigned is the node itself, which
-    reads, and writes nothing. `spec.adminKey`, once set, and `spec.signing` change only by
+    reads, and writes nothing. Over TLS an Identity's request that carries the admin's
+    signature is the admin's (`kith --server`, the passphrase typed on the laptop): whoever
+    holds the passphrase and any Identity's certificate may do everything, and the audit
+    log names that Identity. `spec.adminKey`, once set, and `spec.signing` change only by
     a write the admin signed; the first key is written unsigned (trust on first use), and
     `open`, the default, takes everything as before.
     At store format 4 with signing required, each member refuses every bare `Apply`,

@@ -159,6 +159,22 @@ something else, is refused before anything is sent. The identity directory must 
 `NAME.key` and its `NAME.crt`; a key that anyone but its owner can read is refused, and `kith`
 says the `chmod 600` to run. The Roles of the identity decide what it may do, as above.
 
+**On a cluster that says `spec.signing: required`** an `apply`, `delete`, `rollback` or
+`backup restore` over `--server` asks for the admin's passphrase, as at a node's socket, and signs the
+change with it. The change is then the admin's, whatever the Roles of the identity allow, so an identity that may
+only read is enough on the laptop. The passphrase and the key made from it stay on the laptop. This
+shuts out a machine that was taken, from anywhere, through any other control node:
+
+```sh
+kith --server HOST:PORT --identity ~/alice delete node/n2
+The admin's passphrase, which signs this change:
+```
+
+Both the laptop's `kith` and the node need this version: an older node refuses the change as unsigned.
+The audit log has a `signed` line that names the identity it came under. `get`, `logs` and `apply
+--dry-run` ask for no passphrase. An identity's certificate (`kith identity cert`) and the CA's (`kith ca
+export`) are made on a node only.
+
 ### Contexts: a name for a cluster
 
 A laptop that reaches one cluster does not want the two flags on every line. A context keeps
@@ -298,7 +314,7 @@ resource and its bindings before deciding whether to keep it.
 
 For example, if the log names `Role/shop`, run `kith get role/shop` and `kith get rolebinding`.
 If the role is no longer needed, remove its unused bindings first. Run `kith delete role/shop`
-through a control node's local socket and give the admin passphrase when prompted.
+through a control node's local socket, or from a laptop with `--server`, and give the admin passphrase when prompted.
 The CLI signs the deletion. Check that `kith get role/shop` reports it missing. You can leave
 `signing: required` in place throughout.
 

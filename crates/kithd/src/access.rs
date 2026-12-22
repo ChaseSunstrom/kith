@@ -176,7 +176,9 @@ impl Grants {
 
 /// What an Identity can reach on the TLS port. A new route is not open to them until it
 /// is named here: name it once its handler asks [`Grants`].
-const FOR_IDENTITIES: [&str; 29] = [
+const FOR_IDENTITIES: [&str; 30] = [
+    // (The cluster's id and whether changes are signed: what `kith --server` signs by.)
+    "/v1/signing",
     "/v1/duress",
     // (A second disk's verbs, data_disk/verbs.rs: asked as a NodeKey is, like /v1/lock.)
     "/v1/disks",
@@ -493,7 +495,7 @@ pub async fn caller(
             .get(FOR)
             .map(|named| named.to_str().unwrap_or_default()),
     );
-    let caller = match caller {
+    let mut caller = match caller {
         Ok(caller) => caller,
         Err((status, why)) => return refuse(status, why).into_response(),
     };
@@ -507,6 +509,25 @@ pub async fn caller(
             Ok(scope) => signed = scope,
             Err((status, why)) => {
                 shared.audit.record(&caller, &method, vec![path], Err(why.clone()));
+                return refuse(status, why).into_response();
+            }
+        }
+    } else if caller.identity().is_some() {
+        // An Identity's request with the admin's signature on it is the admin's, whoever's certificate
+        // it came under. (The audit log says whose: what is done is written as the admin's.)
+        let what = vec![format!("{} {}", request.method(), request.uri().path())];
+        let (direct, checked) = crate::access_sign::direct(&shared, request).await;
+        request = direct;
+        match checked {
+            Ok(scope) => {
+                if scope.is_some() {
+                    shared.audit.record(&caller, "signed", what, Ok(()));
+                    caller = Caller::Admin;
+                }
+                signed = scope;
+            }
+            Err((status, why)) => {
+                shared.audit.record(&caller, "signed", what, Err(why.clone()));
                 return refuse(status, why).into_response();
             }
         }
