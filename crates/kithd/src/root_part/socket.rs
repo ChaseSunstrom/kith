@@ -38,6 +38,9 @@ pub const DEADLINE: Duration = Duration::from_secs(30);
 const GIVE: Duration = Duration::from_secs(960);
 /// How long a call waits for a unit that another lane has in hand: a kill, a tune, a device given.
 const IN_HAND: Duration = Duration::from_secs(1);
+/// More than the root part takes for a program entered into a container that hangs: its wait for the
+/// container's program, and for its own helper.
+const ENTER: Duration = Duration::from_secs(75);
 /// How long is waited for the end of a unit whose making was not answered, where nothing waits for it.
 const LET_GO: Duration = Duration::from_secs(2);
 
@@ -361,9 +364,12 @@ impl Socket {
         Socket {
             beside: Some(Beside {
                 units: Box::new(units),
-                // (Longer than the root part waits for the container's program and for its own helper
-                // together: one entered after its caller gave up would run on with nobody to end it.)
-                enter: Box::new(Socket::new(enter, DEADLINE * 3)),
+                // (Sent only with all of that time left, however long the one before it took: a program
+                // entered after its caller gave up would run on with nobody to end it.)
+                enter: Box::new(Socket {
+                    floor: ENTER,
+                    ..Socket::new(enter, ENTER * 2)
+                }),
                 give: Box::new(Socket::new(give, GIVE)),
                 bulk: Box::new(bulk),
             }),
@@ -416,6 +422,13 @@ impl Socket {
             wait.max(lane.deadline)
         };
         lane.ask_here(call, fds, wait)
+    }
+
+    /// How long a call of `lane` may take, and what of that has to be left when it is sent.
+    #[cfg(test)]
+    pub(super) fn times(&self, lane: Lane) -> (Duration, Duration) {
+        let lane = self.lane(lane);
+        (lane.deadline, lane.floor.min(lane.deadline / 2))
     }
 
     fn ask_here(&self, call: Call, fds: &[BorrowedFd], wait: Duration) -> Result<(Back, Vec<OwnedFd>), String> {

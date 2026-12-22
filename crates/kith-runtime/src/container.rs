@@ -931,6 +931,18 @@ impl Runtime {
     /// with state, and each bundle with none: a container being made when kithd stopped, whose
     /// config.json may be empty after a power cut (and so give no range: see `take_range`).
     fn sweep_left(&self, sys: &Path, kept: &BTreeSet<String>) -> Result<(usize, Vec<Left>)> {
+        self.sweep_left_in(sys, kept, SWEEP)
+    }
+
+    /// [`Runtime::sweep_left`], waiting for what does not end at once for `patience` in all: past it each
+    /// is still killed, and is kept if it has not ended by then.
+    fn sweep_left_in(
+        &self,
+        sys: &Path,
+        kept: &BTreeSet<String>,
+        patience: std::time::Duration,
+    ) -> Result<(usize, Vec<Left>)> {
+        let until = std::time::Instant::now() + patience;
         let (states, bundles) = (self.root.join("state"), self.root.join("containers"));
         let mut left = BTreeSet::new();
         for dir in [&states, &bundles] {
@@ -944,7 +956,11 @@ impl Runtime {
             let cgroup = self.unit_cgroup(sys, &name.to_string_lossy());
             let path = sys.join(cgroup.trim_start_matches('/'));
             let swept = sweep(&state, &bundles.join(&name), &path, || {
-                end_subtree(&path); // (ends it first, then prunes the tenant's cgroups that block its removal)
+                // (Ends it first, then prunes the tenant's cgroups that block its removal.)
+                end_subtree_in(
+                    &path,
+                    END.min(until.saturating_duration_since(std::time::Instant::now())),
+                );
                 // State we cannot load (or none) is removed along with the bundle.
                 if let Ok(mut container) = Container::load(state.clone())
                     && let Err(e) = container.delete(true)
@@ -2850,8 +2866,19 @@ fn entry_cgroup(dir: &Path) -> io::Result<Option<EntryCgroup>> {
 /// descendants, and the wait is for `dir` to have no process (up to 2 s). If processes remain nothing
 /// below `dir` is removed, and `false` says so; the caller's own removal says what is left.
 fn end_subtree(dir: &Path) -> bool {
+    end_subtree_in(dir, END)
+}
+
+/// How long a unit's processes are waited for once they are killed.
+const END: std::time::Duration = std::time::Duration::from_secs(2);
+/// The same for all together that an earlier run left, at a start. (Many on a disk that is gone end late or
+/// never: kithd serves nothing until this is over, and deletes those that are kept later.)
+const SWEEP: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// [`end_subtree`], waiting for `patience`.
+fn end_subtree_in(dir: &Path, patience: std::time::Duration) -> bool {
     let _ = fs::write(dir.join("cgroup.kill"), "1");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let until = std::time::Instant::now() + patience;
     while has_processes(dir) && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -9358,6 +9385,43 @@ mod tests {
         fs::write(cgroup("stuck").join("cgroup.events"), "populated 0\n").unwrap();
         assert!(busy.delete().is_ok());
         assert!(!root.join("containers/stuck").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Many units whose processes do not end have one time for all of them, and each is killed: a start
+    /// that waited for each in turn was over a minute late, and its serving part gave it up.
+    #[test]
+    fn sweep_waits_for_all_that_an_earlier_run_left_together() {
+        let _taking = RANGE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("kith-left-many-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let runtime = Runtime {
+            root: root.clone(),
+            cgroup_parent: format!("/kith-test-left-many-{}", std::process::id()),
+            legacy_parent: None,
+            images: ImageStore::new(root.join("images")).unwrap(),
+            shim: "/proc/self/exe".into(),
+            records: None,
+            output_group: None,
+            overlay_refused: AtomicBool::new(false),
+        };
+        let sys = root.join("sys");
+        fs::create_dir_all(root.join("containers")).unwrap();
+        let names = ["a", "b", "c", "d"];
+        let cgroup = |name: &str| sys.join(runtime.unit_cgroup(&sys, name).trim_start_matches('/'));
+        for name in names {
+            fs::create_dir_all(root.join("state").join(name)).unwrap();
+            fs::create_dir_all(cgroup(name)).unwrap();
+            fs::write(cgroup(name).join("cgroup.events"), "populated 1\n").unwrap();
+        }
+        let began = std::time::Instant::now();
+        let patience = std::time::Duration::from_millis(300);
+        let (removed, left) = runtime.sweep_left_in(&sys, &BTreeSet::new(), patience).unwrap();
+        assert!(began.elapsed() < END, "waited for each: {:?}", began.elapsed());
+        assert_eq!((removed, left.len()), (0, names.len()));
+        for name in names {
+            assert_eq!(fs::read_to_string(cgroup(name).join("cgroup.kill")).unwrap(), "1");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

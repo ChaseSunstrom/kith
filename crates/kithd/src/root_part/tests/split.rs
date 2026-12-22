@@ -357,6 +357,16 @@ fn over_lanes(root: &Direct<Fake>, then: impl FnOnce(&Socket)) {
     });
 }
 
+/// A program entered behind one that hangs is sent only with all the time it may take itself.
+#[test]
+fn a_program_entered_after_a_slow_one_has_its_whole_time() {
+    let lanes = [(); 5].map(|()| socketpair().unwrap().0);
+    let (wait, left) = Socket::lanes(lanes).times(socket::Lane::Enter);
+    // (The runtime's wait for the container's program and for its own helper.)
+    let longest = Duration::from_secs(10 + 60);
+    assert!(left > longest && wait - left > longest, "{wait:?}, {left:?}");
+}
+
 /// A create that was given up on is done all the same, and its unit is held with nobody to delete it:
 /// each try after it was refused, for as long as kithd ran.
 #[test]

@@ -3258,8 +3258,9 @@ impl Controller {
                 for (i, why) in chosen {
                     self.replace(&pods[i].id, began, &why, state);
                 }
-                // A held pod's running units say while it holds all its limit lets it.
-                for pod in &pods {
+                // A held pod's running units say while it holds all its limit lets it. (Of one that was not
+                // counted, what they said stays.)
+                for pod in pods.iter().filter(|pod| !pod.unasked) {
                     let reached = storage::reached(pod);
                     let theirs =
                         |slot: &&mut Slot| storage_pod(slot) == pod.id && slot.handle.is_some() && !slot.leaving;

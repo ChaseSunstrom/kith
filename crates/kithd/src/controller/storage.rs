@@ -803,7 +803,7 @@ pub fn missed(pods: &mut [Pod], last: &mut BTreeSet<String>) -> Vec<usize> {
 /// The pods to replace, by index into `pods`, and why. Every pod past its limit, or with one whose
 /// count did not finish twice in a row (once may be a slow disk, slow for all); while `free` is under `reserve` and none is, the one that wrote the most
 /// (one a count), if what it wrote is a tenth of the reserve or more: replacing a pod that wrote
-/// less frees nothing much.
+/// less frees nothing much. While one was not counted none goes for the reserve: it may be that one.
 pub fn choose(pods: &[Pod], free: u64, reserve: u64) -> Vec<(usize, String)> {
     let over: Vec<(usize, String)> = pods
         .iter()
@@ -826,7 +826,7 @@ pub fn choose(pods: &[Pod], free: u64, reserve: u64) -> Vec<(usize, String)> {
             Some((i, why))
         })
         .collect();
-    if !over.is_empty() || free >= reserve {
+    if !over.is_empty() || free >= reserve || pods.iter().any(|pod| pod.unasked) {
         return over;
     }
     let most = pods.iter().enumerate().max_by_key(|(_, pod)| pod.bytes);
@@ -1313,6 +1313,11 @@ pub(crate) mod tests {
             assert!(choose(&pods, u64::MAX, MIB).is_empty());
         }
         assert!(last.contains("slow"));
+        // Nor does another for it, on a disk that is short: which wrote the most is not known.
+        let mut pods = [unasked(), pod("second", None, MIB)];
+        assert!(choose(&pods, 0, MIB).is_empty());
+        pods[0] = pod("slow", None, 5 * MIB);
+        assert_eq!(choose(&pods, 0, MIB)[0].0, 0);
         // So does a replacement, whatever it was for (`Controller::replace` forgets the miss).
         last.remove("slow");
         let mut slow = [unfinished("slow", Some(10 * MIB))];
