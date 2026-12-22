@@ -1,5 +1,6 @@
 {%- if not values.domains %}{{ required(none, "domains says which names are written: none are without it") }}{%- endif %}
 {%- if values.kind == "unifi" and not values.pin %}{{ required(none, "pin is the SHA-256 of the gateway's certificate: its key can do all its maker may, so it goes to that gateway only") }}{%- endif %}
+{%- if (values.url | lower)[:7] == "http://" and not values.plain %}{{ required(none, "over http:// the server's password can be read by anybody on the way: give an https:// url, or plain: true where that is meant") }}{%- endif %}
 {%- if values.dhcpNetwork and values.kind != "unifi" %}{{ required(none, "dhcpNetwork is for a unifi gateway") }}{%- endif %}
 # What it made, kept on one node: the only record of which names there are its own to remove.
 apiVersion: kith.dev/v1
@@ -42,6 +43,8 @@ spec:
           - { name: DNS_KIND, value: {{ values.kind | tojson }} }
           - { name: DNS_URL, value: {{ values.url | tojson }} }
           - { name: DNS_PIN, value: {{ values.pin | tojson }} }
+          - { name: DNS_PLAIN, value: "{{ values.plain | tojson }}" }
+          - { name: DNS_REMOVE, value: "{{ values.remove | tojson }}" }
           - { name: DNS_DOMAINS, value: {{ values.domains | join(" ") | tojson }} }
           - { name: DNS_ZONES, value: {{ values.zones | join(" ") | tojson }} }
           - { name: DNS_SITE, value: {{ values.site | tojson }} }

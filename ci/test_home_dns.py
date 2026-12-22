@@ -230,7 +230,8 @@ class HomeDns(unittest.TestCase):
         env = {
             "DNS_KIND": kind, "DNS_URL": f"{scheme}://127.0.0.1:{server.server_port}", "DNS_DOMAINS": "example.test",
             "DNS_USER": "ada", "DNS_PASSWORD": "secret", "DNS_TOKEN": "a-token", "KITH_IDENTITY": str(self.pki),
-            "DNS_STATE": str(self.state / "made.json"), "DNS_PIN": self.pin if kind == "unifi" else "", **more,
+            "DNS_STATE": str(self.state / "made.json"), "DNS_PIN": self.pin if kind == "unifi" else "",
+            "DNS_PLAIN": "true", **more,
         }  # fmt: skip
         push.round_of(env, self.names)
 
@@ -399,6 +400,80 @@ class HomeDns(unittest.TestCase):
         self.round("unifi", server)
         left = [p for p in there.policies.values() if p["type"] == "CNAME_RECORD"]
         self.assertEqual((left, "p0" in there.policies), ([], True))
+
+    def test_an_address_written_in_another_way_is_still_its_own(self):
+        """kith keeps an address as it was typed, and a server answers it in its normal form."""
+        self.cluster.append(self.record("six", "all", "six", "AAAA", ["2001:DB8:0:0::1"]))
+
+        class Normal(AdGuard):
+            def __call__(self, method, path, query, body, headers):
+                if path.endswith("/add"):
+                    entry = json.loads(body)
+                    if ":" in entry["answer"]:
+                        body = json.dumps({**entry, "answer": "2001:db8::1"}).encode()
+                return super().__call__(method, path, query, body, headers)
+
+        there = Normal()
+        server = serve(self, there)
+        for _ in range(2):
+            self.round("adguard", server)
+        self.assertIn(("six.example.test", "2001:db8::1"), there.answers())
+        self.assertEqual([s for s in self.said if "did not make" in s], [])
+        self.cluster.pop()
+        self.round("adguard", server)
+        self.assertEqual(there.answers(), self.WANT)
+        # What an earlier version wrote down in the other form is its own too.
+        made = {"records": [["six.example.test", "AAAA", "2001:db8:0::1"]]}
+        (self.state / "old.json").write_text(json.dumps(made))
+        there.rewrites.append({"domain": "six.example.test", "answer": "2001:db8::1"})
+        self.round("adguard", server, DNS_STATE=str(self.state / "old.json"))
+        self.assertNotIn("six.example.test", [name for name, _ in there.answers()])
+
+    def test_of_two_equal_policies_its_own_goes(self):
+        there = UniFi()
+        server = self.unifi(there)
+        self.round("unifi", server)
+        (own,) = [at for at, p in there.policies.items() if p.get("ipv4Address") == "192.0.2.20"]
+        # The owner makes one that says the same, after it in the list; and it is that of the owner that stays.
+        there.policies["mine"] = {**there.policies[own], "id": "mine"}
+        whole = list(self.cluster)
+        self.cluster = [r for r in whole if r["metadata"]["name"] != "nas"]
+        self.round("unifi", server)
+        self.assertEqual((own in there.policies, "mine" in there.policies), (False, True))
+        # Which of two is its own is not known (it stopped before it wrote that down): both stay, and it says so.
+        self.cluster = whole
+        del there.policies["mine"]
+        self.round("unifi", server)
+        made = json.loads((self.state / "made.json").read_text())
+        (self.state / "made.json").write_text(json.dumps({"records": made["records"]}))
+        (own,) = [at for at, p in there.policies.items() if p.get("ipv4Address") == "192.0.2.20"]
+        there.policies["mine"] = {**there.policies[own], "id": "mine"}
+        self.cluster = [r for r in whole if r["metadata"]["name"] != "nas"]
+        self.round("unifi", server)
+        self.assertEqual((own in there.policies, "mine" in there.policies), (True, True))
+        self.assertEqual(len([s for s in self.said if "is there 2 times" in s]), 1, self.said)
+
+    def test_remove_takes_back_all_it_made_and_nothing_else(self):
+        there = UniFi()
+        server = self.unifi(there)
+        before = dict(there.policies)
+        self.round("unifi", server, DNS_DHCP_NETWORK="Home")
+        self.assertGreater(len(there.policies), len(before))
+        # (The cluster need not be there any more.)
+        self.cluster = None
+        self.round("unifi", server, DNS_DHCP_NETWORK="Home", DNS_REMOVE="true")
+        self.assertEqual(there.policies, before)
+        (home,) = [n for n in there.networks.values() if n["name"] == "Home"]
+        self.assertNotIn("dnsServerIpAddressesOverride", home["ipv4Configuration"]["dhcpConfiguration"])
+        puts = len(there.puts)
+        self.round("unifi", server, DNS_REMOVE="true")
+        self.assertEqual(len(there.puts), puts)
+
+    def test_a_password_goes_over_plain_http_only_where_that_is_said(self):
+        server = serve(self, AdGuard())
+        with self.assertRaisesRegex(push.Failed, "plain: true"):
+            self.round("adguard", server, DNS_PLAIN="false")
+        self.assertEqual(server.asked, [])
 
     def test_the_key_goes_to_the_pinned_gateway_only(self):
         there = UniFi()

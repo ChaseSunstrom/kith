@@ -1331,7 +1331,10 @@ fn the_home_dns_package_renders_its_controller() {
         sandbox.write("mine.yaml", values);
         sandbox.kith(&["package", "render", package, "--name", "home-dns", "-f", "mine.yaml"])
     };
-    let (code, out, err) = render("kind: adguard\nurl: http://192.0.2.2:3000\ndomains: [a.test, b.test]\n");
+    let plain = "kind: adguard\nurl: http://192.0.2.2:3000\ndomains: [a.test, b.test]\n";
+    let (code, _, err) = render(plain);
+    assert!(code != 0 && err.contains("plain: true"), "{err}");
+    let (code, out, err) = render(&format!("{plain}plain: true\n"));
     assert_eq!(code, 0, "{err}");
     let made: Vec<serde_json::Value> = out
         .split("\n---\n")
@@ -1348,6 +1351,8 @@ fn the_home_dns_package_renders_its_controller() {
     assert_eq!(named("DNS_DOMAINS").unwrap()["value"], "a.test b.test");
     assert_eq!(named("DNS_PASSWORD").unwrap()["secret"]["key"], "password");
     assert!(named("DNS_TOKEN").is_none());
+    assert_eq!(named("DNS_PLAIN").unwrap()["value"], "true");
+    assert_eq!(named("DNS_REMOVE").unwrap()["value"], "false");
     sandbox.write("rendered.yaml", &out);
     let (code, _, err) = sandbox.kith(&["lint", "-f", "rendered.yaml"]);
     assert_eq!(code, 0, "{err}");

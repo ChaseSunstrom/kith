@@ -4,7 +4,9 @@
   "required": ["kind", "url", "domains"],
   "properties": {
     "kind": { "type": "string", "enum": ["adguard", "technitium", "unifi"], "examples": ["adguard"] },
-    "url": { "type": "string", "minLength": 1, "examples": ["http://192.0.2.2:3000"] },
+    "url": { "type": "string", "minLength": 1, "examples": ["https://192.0.2.2"] },
+    "plain": { "type": "boolean" },
+    "remove": { "type": "boolean" },
     "pin": { "type": "string" },
     "domains": { "type": "array", "items": { "type": "string", "minLength": 1 }, "examples": [["apps.example.test"]] },
     "secret": { "type": "string", "minLength": 1 },

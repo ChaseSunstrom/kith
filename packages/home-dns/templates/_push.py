@@ -11,6 +11,7 @@ What it may do to that server:
 - A name that somebody else's record has is left alone, and said.
 - A read that fails, or a cluster with no node that serves these names, changes nothing.
 - When more than SHRINK percent of what it made is to go at once, it stops and says so.
+- With REMOVE it wants no name at all: what it made goes, and what the DHCP handed out before is back.
 """
 
 import base64
@@ -29,6 +30,25 @@ TYPES = ("A", "AAAA", "CNAME")
 
 class Failed(Exception):
     """Why a round ended: said in the log, and nothing more is changed."""
+
+
+def one_form(record):
+    """A record with its value in the one way it is compared in: an address may be written in several."""
+    name, kind, value = record
+    value = str(value).lower().rstrip(".")
+    try:
+        value = str(ipaddress.ip_address(value)) if kind in ("A", "AAAA") else value
+    except ValueError:
+        pass
+    return name.lower().rstrip("."), kind, value
+
+
+def found_in(entries):
+    """What a server has, as {record: [what it is called there]}: two that say the same are two."""
+    found = {}
+    for record, at in entries:
+        found.setdefault(one_form(record), []).append(at)
+    return found
 
 
 def say(text):
@@ -171,7 +191,7 @@ def wanted(server, domains):
             continue
         name = domain if spec["name"] == "@" else f"{spec['name'].lower()}.{domain}"
         named.add(name)
-        want |= {(name, spec["type"], value.lower().rstrip(".")) for value in spec["values"]}
+        want |= {one_form((name, spec["type"], value)) for value in spec["values"]}
     hosts = set()
     for service in listed(server, "Service"):
         host = ((service["spec"].get("expose")) or {}).get("host")
@@ -210,14 +230,14 @@ class AdGuard:
             entries = []
         if not isinstance(entries, list):
             raise Failed("AdGuard Home did not answer with its rewrites")
-        found = ((e["domain"].lower(), self._kind(e["answer"]), e["answer"].lower()) for e in entries)
-        return {record: record for record in found}
+        return found_in(((e["domain"], self._kind(e["answer"]), e["answer"]), e) for e in entries)
 
     def add(self, record):
         self.server.ask("POST", "/control/rewrite/add", {"domain": record[0], "answer": record[2]})
 
-    def remove(self, record, _):
-        self.server.ask("POST", "/control/rewrite/delete", {"domain": record[0], "answer": record[2]})
+    def remove(self, record, at):
+        # (It takes an entry as it wrote it.)
+        self.server.ask("POST", "/control/rewrite/delete", {"domain": at["domain"], "answer": at["answer"]})
 
 
 class Technitium:
@@ -244,14 +264,14 @@ class Technitium:
         return zone
 
     def records(self):
-        found = {}
+        entries = []
         for zone in self.zones:
             for entry in self._ask("get", domain=zone, zone=zone, listZone="true")["records"]:
                 if entry["type"] in self.FIELD:
-                    value = str(entry["rData"][self.FIELD[entry["type"]]]).lower().rstrip(".")
-                    record = (entry["name"].lower(), entry["type"], value)
-                    found[record] = record
-        return found
+                    value = entry["rData"][self.FIELD[entry["type"]]]
+                    entries.append(((entry["name"], entry["type"], value), None))
+        # (It keeps no two that say the same; one of a zone inside another is read with both.)
+        return {record: at[:1] for record, at in found_in(entries).items()}
 
     def _said(self, record):
         name, kind, value = record
@@ -295,13 +315,13 @@ class UniFi:
         return self.at
 
     def records(self):
-        found = {}
+        entries = []
         kinds = {said: (kind, field) for kind, (said, field) in self.KINDS.items()}
         for policy in self._all(self._site() + "/dns/policies"):
             if policy["type"] in kinds:
                 kind, field = kinds[policy["type"]]
-                found[(policy["domain"].lower(), kind, str(policy[field]).lower().rstrip("."))] = policy["id"]
-        return found
+                entries.append(((policy["domain"], kind, policy[field]), policy["id"]))
+        return found_in(entries)
 
     def add(self, record):
         name, kind, value = record
@@ -309,22 +329,32 @@ class UniFi:
             raise Failed("a UniFi gateway has no wildcard names")
         said, field = self.KINDS[kind]
         policy = {"type": said, "enabled": True, "domain": name, field: value, "ttlSeconds": self.ttl}
-        self.server.ask("POST", self._site() + "/dns/policies", policy)
+        made = self.server.ask("POST", self._site() + "/dns/policies", policy)
+        return made.get("id") if isinstance(made, dict) else None
 
     def remove(self, _, at):
         self.server.ask("DELETE", f"{self._site()}/dns/policies/{at}")
 
-    def dhcp(self, network, servers, state):
-        """The DNS servers the DHCP of `network` hands out: kith's nodes, then the gateway itself."""
+    def _network(self, network):
+        """Where `network` is, all of it, and the part of that which says what its DHCP hands out."""
         at = [n["id"] for n in self._all(self._site() + "/networks") if n["name"] == network]
         if len(at) != 1:
             raise Failed(f"the gateway has {len(at)} networks called {network}")
         path = f"{self._site()}/networks/{at[0]}"
         whole = self.server.ask("GET", path)
-        v4 = (whole or {}).get("ipv4Configuration") or {}
-        dhcp = v4.get("dhcpConfiguration") or {}
+        dhcp = ((whole or {}).get("ipv4Configuration") or {}).get("dhcpConfiguration") or {}
         if dhcp.get("mode") != "SERVER":
             raise Failed(f"the gateway is not the DHCP server of {network}")
+        return path, whole, dhcp
+
+    def _put(self, path, whole):
+        # (A PUT replaces the network: all that was read goes back, but for the two fields it does not take.)
+        self.server.ask("PUT", path, {k: v for k, v in whole.items() if k not in ("id", "metadata")})
+
+    def dhcp(self, network, servers, state):
+        """The DNS servers the DHCP of `network` hands out: kith's nodes, then the gateway itself."""
+        path, whole, dhcp = self._network(network)
+        v4 = whole["ipv4Configuration"]
         # (Four at most. The gateway last, so that a house with every node down still finds other names.)
         want = [at for at in servers if at != v4["hostIpAddress"]][:3] + [v4["hostIpAddress"]]
         now = dhcp.get("dnsServerIpAddressesOverride")
@@ -336,8 +366,20 @@ class UniFi:
             state.write()
         say(f"{network}: DHCP hands out {', '.join(want)} (before: {', '.join(now or ['the gateway'])})")
         dhcp["dnsServerIpAddressesOverride"] = want
-        # (A PUT replaces the network: all that was read goes back, but for the two fields it does not take.)
-        self.server.ask("PUT", path, {k: v for k, v in whole.items() if k not in ("id", "metadata")})
+        self._put(path, whole)
+
+    def dhcp_back(self, state):
+        """What the DHCP of each network handed out before this changed it."""
+        for network, before in list((state.data.get("dhcp") or {}).items()):
+            path, whole, dhcp = self._network(network)
+            if dhcp.get("dnsServerIpAddressesOverride") != before:
+                dhcp["dnsServerIpAddressesOverride"] = before
+                if before is None:
+                    del dhcp["dnsServerIpAddressesOverride"]
+                self._put(path, whole)
+                say(f"{network}: DHCP hands out {', '.join(before or ['the gateway'])} again")
+            del state.data["dhcp"][network]
+            state.write()
 
 
 SERVERS = {"adguard": AdGuard, "technitium": Technitium, "unifi": UniFi}
@@ -361,11 +403,18 @@ class State:
 
     @property
     def made(self):
-        return {tuple(record) for record in self.data["records"]}
+        return {one_form(record) for record in self.data["records"]}
+
+    @property
+    def called(self):
+        """What the server calls a record it made, where it said so."""
+        return self.data.setdefault("called", {})
 
     def write(self, records=None):
         if records is not None:
             self.data["records"] = sorted(records)
+            names = {" ".join(record) for record in records}
+            self.data["called"] = {name: at for name, at in self.called.items() if name in names}
         try:
             with open(self.path + ".new", "w") as f:
                 json.dump(self.data, f, indent=1)
@@ -406,7 +455,16 @@ def step(want, server, state, shrink, said):
     failed, left = [], set()
     for removes, record in todo:
         try:
-            server.remove(record, there[record]) if removes else server.add(record)
+            if removes:
+                same, own = there[record], state.called.get(" ".join(record))
+                if own not in same:
+                    if len(same) > 1:
+                        say(f"{' '.join(record)} is there {len(same)} times, and not all are its own: all are left")
+                        continue
+                    own = same[0]
+                server.remove(record, own)
+            elif at := server.add(record):
+                state.called[" ".join(record)] = at
             say(f"{'removed' if removes else 'added'} {' '.join(record)}")
         except Failed as e:
             # (One it will not take does not keep the others out; a server that takes none is left alone.)
@@ -417,7 +475,7 @@ def step(want, server, state, shrink, said):
     # (What is wanted and its own, there or just asked for, and what did not go. A record of somebody else's that
     # says the same as one of these stays theirs.)
     kept = (made | new) & want | left
-    if kept != state.made:
+    if kept != state.made or new:
         state.write(kept)
     if failed:
         raise Failed("; ".join(failed))
@@ -428,6 +486,14 @@ def names(text):
 
 
 def round_of(env, said):
+    if urllib.parse.urlsplit(env["DNS_URL"]).scheme == "http" and env.get("DNS_PLAIN") != "true":
+        raise Failed("over http:// the password can be read by anybody on the way: use https://, or say plain: true")
+    if env.get("DNS_REMOVE") == "true":
+        server, state = SERVERS[env["DNS_KIND"]](env), State(env.get("DNS_STATE", "/state/made.json"))
+        step(set(), server, state, 100, said)
+        if isinstance(server, UniFi):
+            server.dhcp_back(state)
+        return
     domains = names(env["DNS_DOMAINS"])
     if not domains:
         raise Failed("no domain is named, so no name is its to write")
