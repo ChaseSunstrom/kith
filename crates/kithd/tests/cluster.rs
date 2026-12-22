@@ -1061,13 +1061,10 @@ fn join_when_the_ca_node_does_not_lead() {
     assert_no_own_write_refused(&alpha, leader, &[&alpha, &beta, &gamma, &delta]);
 }
 
-/// A certificate the admin signs for a key the person made (a body with `publicKey`), asked of a CA
-/// node that does not lead, is refused at format 4 (the build before this one refuses every such
-/// entry, so the log could not carry it), and the same request with no body, the node's own key,
-/// still goes through the follower to the leader and is held by every member. (Format 7 is where the
-/// key is taken; no store is there yet.)
+/// At format 6 the CA can pass a signed request with a public key to the leader.
+/// Earlier formats are exercised on fixed stores in access_sign and raft.
 #[test]
-fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_is_refused_at_format_4() {
+fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_member() {
     use ring::signature::KeyPair;
     let (test, signed) = ("cert_follower", "x-kith-signed");
     let mut alpha = Node::start(test, "alpha", &[]);
@@ -1097,11 +1094,11 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_is_refused_at_form
         format!("apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: {key} }}\n");
     std::fs::write(alpha.dir.join("cluster.yaml"), cluster).unwrap();
     alpha.ok(&["apply", "-f", "cluster.yaml"]);
-    let checked = r#""payload":{"Normal":"MarkChecked"}"#;
-    wait_for("all three logs to hold the format 4 mark", || {
+    let guarded = r#""payload":{"Normal":"MarkGuarded"}"#;
+    wait_for("all three logs to hold the format 6 mark", || {
         [&alpha, &beta, &gamma]
             .iter()
-            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(checked)))
+            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(guarded)))
     });
     let at = |node: &Node, method: &str, path: &str, target: &str, nonce: u32, body: &str| {
         let header = signed_by_admin(&id, target, method, path, body.as_bytes(), nonce);
@@ -1129,36 +1126,47 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_is_refused_at_form
     };
     wait_for("alpha to follow", || follows(&alpha));
 
-    // The CA node, not leading, is asked for a certificate for a key the person made: refused where
-    // the format is 4, before anything is passed on, and nothing is written.
-    let path = "/v1/identities/dana/certificate";
-    let made = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let body = serde_json::json!({ "publicKey": made.public_key_pem() }).to_string();
-    let (code, said) = at(&alpha, "POST", path, "*", 2, &body);
-    assert!(
-        code == "409" && said.contains("store format") && said.contains("raised"),
-        "{code} {said}"
-    );
-    assert!(follows(&alpha), "alpha led during the refusal: {}", status(&alpha));
-    assert!(
-        beta.kith(&["get", "Identity/dana"]).0 != 0,
-        "a refused certificate writes nothing"
-    );
-
-    // The same request with no key of its own (the node makes it) goes through the follower to the
-    // leader, and every member holds the Identity with the key the node made.
-    let (code, said) = at(&alpha, "POST", path, "*", 3, "");
-    assert_eq!(code, "200", "{said}");
-    assert!(follows(&alpha), "alpha led during the certificate: {}", status(&alpha));
-    let public = |node: &Node| {
-        let said = node.kith(&["get", "identity/dana", "-o", "json"]).1;
-        let (begin, end) = ("-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----");
-        let from = said.find(begin)?;
-        said.find(end).map(|to| said[from..to].to_string())
+    let public = |node: &Node, name: &str| -> Option<String> {
+        let (code, out, _) = node.kith(&["get", &format!("identity/{name}"), "-o", "json"]);
+        if code != 0 {
+            return None;
+        }
+        let identity: serde_json::Value = serde_json::from_str(&out).unwrap();
+        identity["spec"]["publicKey"].as_str().map(String::from)
     };
-    wait_for("beta and gamma to hold dana's key", || {
-        let (one, two) = (public(&beta), public(&gamma));
-        one.is_some() && one == public(&alpha) && two == one
+    let issue = |name: &str, nonce: u32, body: &str| {
+        let path = format!("/v1/identities/{name}/certificate");
+        let (code, said) = at(&alpha, "POST", &path, "*", nonce, body);
+        assert_eq!(code, "200", "certificate request for {name} failed");
+        assert!(follows(&alpha), "alpha led during the certificate: {}", status(&alpha));
+        let reply: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert!(reply["cert"].as_str().is_some_and(|s| !s.is_empty()));
+        reply
+    };
+
+    // The CA signs the supplied public key and returns no private key.
+    let made = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let supplied = made.public_key_pem();
+    let body = serde_json::json!({ "publicKey": supplied }).to_string();
+    assert!(issue("dana", 2, &body).get("key").is_none());
+    wait_for("every member to hold dana's own key", || {
+        [&alpha, &beta, &gamma]
+            .iter()
+            .all(|node| public(node, "dana").as_deref() == Some(&supplied))
+    });
+
+    // With no supplied key the CA generates one. Use a second Identity so
+    // neither request can pass by observing the other one's committed state.
+    let reply = issue("erin", 3, "");
+    assert!(reply["key"].as_str().is_some_and(|s| !s.is_empty()));
+    wait_for("every member to hold erin's node-generated key", || {
+        let Some(key) = public(&alpha, "erin") else {
+            return false;
+        };
+        !key.is_empty()
+            && key != supplied
+            && public(&beta, "erin").as_ref() == Some(&key)
+            && public(&gamma, "erin").as_ref() == Some(&key)
     });
 }
 
