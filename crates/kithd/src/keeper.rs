@@ -101,6 +101,15 @@ fn block_heard() -> SigSet {
     heard
 }
 
+/// The signals that stop kithd left to the root part, which tells its serving part (split.rs): blocked
+/// in this thread, and so in every one made after it. (Told twice, a kithd ends at once.)
+pub fn leave_signals() {
+    let mut left = SigSet::empty();
+    left.add(Signal::SIGTERM);
+    left.add(Signal::SIGINT);
+    let _ = left.thread_block();
+}
+
 /// Unblocked by kithd once its own handlers are set (main.rs `stops`): kithd is started with the
 /// mask process 1 holds, and a signal blocked with no one to take it is never heard.
 pub fn unblock_heard() {

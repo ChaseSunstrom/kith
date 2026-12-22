@@ -1822,7 +1822,7 @@ pub async fn run(
                     None => reports.push((key, fields)),
                 }
             }
-            let root = nix::unistd::getuid().is_root();
+            let root = crate::split::root();
             for policy in state.store.list(Some("NetworkPolicy")) {
                 let held = Held {
                     root,
@@ -2544,6 +2544,16 @@ fn kernel_entries_by(
 /// `threads` handles on one listener on `at`, one for each thread: one accept queue,
 /// which whichever thread is free takes from, and a port no other socket may share.
 fn listen(at: SocketAddr, threads: usize) -> std::io::Result<Vec<std::net::TcpListener>> {
+    let clones = |listener: std::net::TcpListener| {
+        let mut all = (1..threads)
+            .map(|_| listener.try_clone())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        all.push(listener);
+        Ok(all)
+    };
+    if let Some(listener) = crate::split::low(at, crate::root_part::Proto::Tcp) {
+        return clones(listener?.into());
+    }
     let socket = if at.is_ipv6() {
         tokio::net::TcpSocket::new_v6()?
     } else {
@@ -2552,12 +2562,7 @@ fn listen(at: SocketAddr, threads: usize) -> std::io::Result<Vec<std::net::TcpLi
     socket.set_reuseaddr(true)?;
     socket.bind(at)?;
     // (Not blocking, as a runtime needs: and so are its clones, which share that.)
-    let listener = socket.listen(1024)?.into_std()?;
-    let mut all = (1..threads)
-        .map(|_| listener.try_clone())
-        .collect::<std::io::Result<Vec<_>>>()?;
-    all.push(listener);
-    Ok(all)
+    clones(socket.listen(1024)?.into_std()?)
 }
 
 /// The threads the connections to Services are on, each with a runtime of its own: the

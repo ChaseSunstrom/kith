@@ -295,6 +295,17 @@ fn a_session() {
         said(&mut session, "Workload { metadata: { name: \"a\" } |}"),
         Value::Null
     );
+    // A word right after a character of more than one byte: a dash, an arrow, a quote, an emoji.
+    for before in ["\u{2014}", "\u{2192}", "\u{201c}", "\u{1f600}"] {
+        let text = said(
+            &mut session,
+            &format!("// {before}Work|load\nWorkload {{ metadata: {{ name: \"a\" }} }}"),
+        );
+        assert!(
+            text.as_str().is_some_and(|text| text.starts_with("Workload: ")),
+            "{before}: {text}"
+        );
+    }
 
     // A package's template has the names a template has, and the package's own values.
     let package = dir.join("pkg");

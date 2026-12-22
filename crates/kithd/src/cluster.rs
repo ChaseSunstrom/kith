@@ -1457,6 +1457,9 @@ pub async fn netboot(
         // (Waited for: a netboot that is off has let its sockets go before the answer says so.)
         netboot::off_and_wait().await;
         Ok(netboot::status())
+    } else if crate::split::serving() {
+        // (Its DHCP and TFTP take ports only root may have, and a socket on the card.)
+        Err(crate::split::lacks("netboot"))
     } else {
         async {
             // (Read only now: who may not turn it on has sent 96 MB to nobody.)
@@ -1848,7 +1851,7 @@ pub async fn follow_lease(
         let wanted = if let Some(at) = advertise {
             at
         } else {
-            let asking = crate::init::awaiting_boot_lease();
+            let asking = crate::split::awaiting_boot_lease();
             let card = publishing_card(saved.as_ref(), held, port, &leased.borrow_and_update(), founder, asking);
             let Some(card) = card else {
                 if asking {

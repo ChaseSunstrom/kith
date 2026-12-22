@@ -8,6 +8,8 @@
 //! kith-lock v1
 //! secret: …      32 bytes only this disk has: what the key is wrapped with for the cluster
 //! recovery: …    the key wrapped with the recovery key the installer showed, once
+//! recovery-next: …  the same with a newer one, on a node whose policy has `wipe` off: both open it
+//!                until the newer is typed at the console, and is then the only one
 //! key: …         the key itself, only until another node holds it
 //! tpm: …         the key as this machine's TPM sealed it, if the cluster lets it
 //! tpm-next: …    the same, sealed ahead for the system an update will start (tried after
@@ -93,6 +95,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(crate) mod lock;
+pub use lock::{Keeper, Lock, Locked, Side, keep};
+
 /// Where in the config partition the record is (the node's config is its first 64 kB),
 /// and how long it may be. A copy of it follows, written first: a write cut by a power
 /// cut leaves one of the two whole (T-0596).
@@ -121,6 +126,8 @@ const SUM_LINE: usize = "sum: \n".len() + 64;
 pub struct Record {
     secret: Vec<u8>,
     recovery: Vec<u8>,
+    /// The key wrapped with a newer recovery key that nobody has typed at the console yet.
+    recovery_next: Option<Vec<u8>>,
     key: Option<Vec<u8>>,
     /// The key as this machine's TPM sealed it (tpm.rs).
     tpm: Option<Vec<u8>>,
@@ -250,6 +257,8 @@ fn k1_of(key: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
     k1
 }
 
+/// What is said to one that cannot.
+const PIN_SHAPE: &str = "a PIN is 6 to 32 digits and nothing else (the row above the letters, which a starting machine's console reads as digits whatever its layout)";
 /// What can be a PIN: 6 to 32 digits.
 fn pin_shaped(line: &str) -> bool {
     (6..=32).contains(&line.len()) && line.bytes().all(|byte| byte.is_ascii_digit())
@@ -272,6 +281,8 @@ fn chosen(passphrase: &str) -> bool {
 pub enum By {
     Owner,
     Recovery,
+    /// The recovery key made last, typed for the first time while the one before it opens too.
+    NewRecovery,
     Cluster,
     Tpm,
     Pin,
@@ -538,6 +549,10 @@ impl Record {
             match name {
                 "secret" => record.secret = unhex(value)?,
                 "recovery" => record.recovery = unhex(value)?,
+                "recovery-next" => {
+                    record.recovery_next = unhex(value);
+                    unread(record.recovery_next.is_some(), "recovery-next", said);
+                }
                 "key" => record.key = Some(unhex(value)?),
                 "tpm" => record.tpm = Some(unhex(value)?),
                 "tpm-parent" => {
@@ -603,6 +618,9 @@ impl Record {
             hex(&self.secret),
             hex(&self.recovery)
         );
+        if let Some(next) = &self.recovery_next {
+            text += &format!("recovery-next: {}\n", hex(next));
+        }
         if let Some(key) = &self.key {
             text += &format!("key: {}\n", hex(key));
         }
@@ -640,9 +658,10 @@ impl Record {
             text += "\n";
         }
         // (Last, with as many whole peers as fit the room and its ending zero: the rest are
-        // left out, as a node finds its peers again.)
+        // left out, as a node finds its peers again. What is no address is left out too: with a line's
+        // end in it, it would be a line of this record.)
         let mut line = "peers:".to_string();
-        for peer in &self.peers {
+        for peer in self.peers.iter().filter(|peer| peer_shaped(peer)) {
             if SUM_LINE + text.len() + line.len() + peer.len() + 2 >= ROOM {
                 break;
             }
@@ -812,7 +831,7 @@ impl Record {
     }
 
     /// What the cluster knows this disk by: says nothing of the secret it is made from.
-    fn id(&self) -> String {
+    pub fn id(&self) -> String {
         hex(digest::digest(&digest::SHA256, &[b"kith-lock id", &self.secret[..]].concat()).as_ref())
     }
 }
@@ -895,6 +914,7 @@ fn sealed_record(key: &[u8; 64], secret: &[u8; 32], recovery: &[u8; 16]) -> Reco
     Record {
         secret: secret.to_vec(),
         recovery: wrap(recovery, key),
+        recovery_next: None,
         key: Some(key.to_vec()),
         tpm: None,
         parent: None,
@@ -1037,6 +1057,9 @@ async fn encrypt_by(
         if name != cluster.me.name {
             return at_node(shared, caller, name, "encrypt", json!({ "cancel": cancel })).await;
         }
+        if crate::split::serving() {
+            return Err(crate::split::lacks("encrypting a node that runs"));
+        }
         let config = config().ok_or("no partition is labelled config")?;
         // An update can hold the ESP for an entire download. Wait off the
         // serving thread, then check the drain and config under the usual lock.
@@ -1099,16 +1122,22 @@ fn client() -> reqwest::Client {
     client.build().expect("a client without settings of the machine's")
 }
 
-/// Ask the node at `peer` for the key of `record`.
-async fn asked(client: &reqwest::Client, peer: &str, record: &Record) -> Result<Vec<u8>, String> {
+/// What the node at `peer` hands out for the disk `id`: the wrapped key, as hex.
+async fn answered(client: &reqwest::Client, peer: &str, id: &str) -> Result<String, String> {
     let ask = client.post(format!("https://{peer}/v1/unlock"));
-    let reply = ask.json(&json!({ "id": record.id() })).send().await;
+    let reply = ask.json(&json!({ "id": id })).send().await;
     let reply = reply.map_err(|e| format!("{peer} cannot be reached ({e})"))?;
     if !reply.status().is_success() {
         return Err(refusing(peer));
     }
     let said = reply.json::<Value>().await.ok();
-    let wrapped = said.and_then(|said| unhex(said["wrapped"].as_str()?));
+    let wrapped = said.and_then(|said| said["wrapped"].as_str().map(str::to_string));
+    wrapped.ok_or(format!("what {peer} answered is not this node's key"))
+}
+
+/// Ask the node at `peer` for the key of `record`.
+async fn asked(client: &reqwest::Client, peer: &str, record: &Record) -> Result<Vec<u8>, String> {
+    let wrapped = unhex(&answered(client, peer, &record.id()).await?);
     let key = wrapped.and_then(|wrapped| unwrap(&record.secret, &wrapped));
     key.ok_or(format!("what {peer} answered is not this node's key"))
 }
@@ -1248,6 +1277,14 @@ fn judged(record: &Record, line: &str, pin: Option<&Pin>) -> Typed {
     let code = typed(line);
     if let Some(key) = code.as_ref().and_then(|recovery| unwrap(recovery, &record.recovery)) {
         return Typed::Opens(zeroize::Zeroizing::new(key), By::Recovery);
+    }
+    let next = record.recovery_next.as_ref();
+    if let Some(key) = code
+        .as_ref()
+        .zip(next)
+        .and_then(|(recovery, next)| unwrap(recovery, next))
+    {
+        return Typed::Opens(zeroize::Zeroizing::new(key), By::NewRecovery);
     }
     if let Some(pair) = code.map(|code| duress_key(&code)) {
         use ring::signature::KeyPair;
@@ -1587,6 +1624,7 @@ async fn console(
                     erased = erase();
                     // (And from memory: what was typed before no longer opens either.)
                     (record.recovery, record.pass, pin) = (Vec::new(), None, None);
+                    record.recovery_next = None;
                     // (And no security key opens it either: its lines go, and none is looked for.)
                     (record.fido2, touch) = (Vec::new(), None);
                     forget.send_replace(Some(Arc::new(pair)));
@@ -1919,6 +1957,7 @@ fn renewed(record: &Record, opened: &[u8]) -> (Record, String) {
     let recovery: [u8; 16] = random();
     let with = Record {
         recovery: wrap(&recovery, opened),
+        recovery_next: None,
         seen: true,
         ..record.clone()
     };
@@ -2328,17 +2367,14 @@ fn pin_sealed<T: std::io::Read + std::io::Write>(
         return Err(UNREAD.into());
     }
     let keep = |auth: &[u8]| {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(kept);
-        let kept = file.and_then(|mut file| std::io::Write::write_all(&mut file, auth).and_then(|()| file.sync_all()));
+        let kept = crate::pki::write_whole(kept, auth);
         kept.map_err(|e| format!("keeping the TPM's lockout authorization in the state: {e}"))
     };
-    let held = std::fs::read(kept).ok().map(zeroize::Zeroizing::new);
+    // (One a serving part put there, while there was none, is not this node's: see `split`.)
+    let held = match crate::split::planted(kept) {
+        true => None,
+        false => std::fs::read(kept).ok().map(zeroize::Zeroizing::new),
+    };
     let lockout = tpm.guard(
         pin.len(),
         held.as_deref().map(|h| &h[..]),
@@ -2640,6 +2676,16 @@ struct SealProgress {
 }
 
 impl SealProgress {
+    /// Whether a seal is to be made now. Beside a key still on disk a seal keeps nothing. Replace a
+    /// seal that does not fit this system or lacks its storage key's name.
+    fn due(&self, record: &Record, seal: bool, on_trial: impl FnOnce() -> bool, now: impl Fn() -> Instant) -> bool {
+        let wanted = seal
+            && record.key.is_none()
+            && !(self.fits && record.parent.is_some() && (record.tpm.is_some() || record.pin.is_some()));
+        let refused = || self.refused.as_ref().map(|(at, _)| now().duration_since(*at));
+        wanted && seal_ready(on_trial(), refused())
+    }
+
     /// One wake of the keeper. Publish the reason for a refusal until the retry succeeds.
     async fn step(
         &mut self,
@@ -2649,17 +2695,7 @@ impl SealProgress {
         now: impl Fn() -> Instant,
         attempt: impl AsyncFnOnce(&Record) -> Result<Record, String>,
     ) -> Value {
-        // Beside a key still on disk a seal keeps nothing. Replace a seal that does
-        // not fit this system or lacks its storage key's name.
-        let due = seal
-            && record.key.is_none()
-            && !(self.fits && record.parent.is_some() && (record.tpm.is_some() || record.pin.is_some()));
-        if due
-            && seal_ready(
-                on_trial(),
-                self.refused.as_ref().map(|(at, _)| now().duration_since(*at)),
-            )
-        {
+        if self.due(record, seal, on_trial, &now) {
             match attempt(record).await {
                 Ok(with) => {
                     eprintln!("kithd: this machine's TPM holds the key of its state, for this system");
@@ -2677,6 +2713,12 @@ impl SealProgress {
     }
 }
 
+/// What a peer is written as in the lock record: a word of an address, and no more of it than one is.
+/// (The line it is in ends at a line's end, and is read by its words.)
+fn peer_shaped(peer: &str) -> bool {
+    (1..=128).contains(&peer.len()) && peer.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 /// Before the state is open there may be no working mesh or new view of
 /// the cluster. Remember the leader's LAN contact behind each moved peer.
 fn boot_peers<'a>(nodes: impl Iterator<Item = &'a kith_api::Resource>, me: &str) -> Vec<String> {
@@ -2692,368 +2734,9 @@ fn boot_peers<'a>(nodes: impl Iterator<Item = &'a kith_api::Resource>, me: &str)
             }
         }
     }
+    // (A node says its own address: one that is none is not asked, and holds up no other's.)
+    peers.retain(|peer| peer_shaped(peer));
     peers
-}
-
-/// For as long as the node runs: have the cluster hold the key and take it off the disk
-/// once another node does; restart when the cluster locks this node, and end when it
-/// wipes it. `opened`: the key the state was opened with, and who gave it at this start
-/// (the cluster: so it was not locked). A missing NodeKey is given again. The node may
-/// create its registration once. Only the owner may change one already there.
-///
-/// And the TPM's seal: made while the cluster's NodeKey says `seal` and the node is not
-/// locked, and only when a cluster handed the key out this start and the running system is
-/// signed and predicted ([`again`]); a refused one is tried again every [`UNSEALED_RETRY`].
-/// Dropped as soon as the NodeKey says otherwise; the NodeKey's status says which, and why not.
-///
-/// And the passphrase: its line is written when one is given ([`pass`]), and dropped when
-/// one is taken away or the cluster locks this node.
-pub async fn keep(
-    shared: Arc<Shared>,
-    config: PathBuf,
-    mut record: Record,
-    (opened, by): (Vec<u8>, By),
-    keys: crate::update::Keys,
-    mut stopping: tokio::sync::watch::Receiver<bool>,
-) {
-    let Some(cluster) = &shared.cluster else {
-        return;
-    };
-    let (me, id, client) = (format!("NodeKey/{}", cluster.me.name), record.id(), client());
-    let mut generation = shared.generation.subscribe();
-    let write = |record: &Record| {
-        let disk = File::options().read(true).write(true).open(&config);
-        let wrote = disk.map_err(|e| e.to_string()).and_then(|disk| record.write(&disk, AT));
-        wrote.inspect_err(|e| eprintln!("kithd: {e}")).is_ok()
-    };
-    // (Locked before this start: then it was opened with the recovery key, by its owner,
-    // and stays open.)
-    let mut was_locked = (!matches!(by, By::Owner | By::Recovery | By::Key)).then_some(false);
-    // Whether the record's seal is one this system opens, and why none could be made.
-    let mut progress = SealProgress {
-        fits: matches!(by, By::Tpm | By::Pin),
-        refused: None,
-    };
-    let (chosen, mut chosen_here) = tokio::sync::mpsc::channel::<Chosen>(1);
-    let _ = CHOSEN.set(chosen);
-    let mut shut = false;
-    // The seal made ahead that was tried to be promoted last (once each: one that does not
-    // open here is not asked of the TPM again every half minute).
-    let mut promote_tried = None::<(Vec<u8>, u8)>;
-    // (Typed at the console: somebody has this disk's recovery key.)
-    if by == By::Recovery && !record.seen {
-        let with = Record {
-            seen: true,
-            ..record.clone()
-        };
-        if write(&with) {
-            record = with;
-        }
-    }
-    loop {
-        let (registered, mine, peers) = {
-            let state = shared.store.lock().expect("nothing panics holding the store");
-            let this = |key: &&kith_api::Resource| {
-                let wrapped = key.spec["wrapped"].as_str().and_then(unhex);
-                let key_held = wrapped.and_then(|wrapped| unwrap(&record.secret, &wrapped));
-                key.spec["id"] == id.as_str() && (gone(key) || key_held.as_ref() == Some(&opened))
-            };
-            let held = state.store.get(&me);
-            let mine = held.filter(this);
-            let peers = boot_peers(state.store.list(Some("Node")), &cluster.me.name);
-            (
-                held.is_some(),
-                mine.map(|key| (key.spec.clone(), key.status.clone())),
-                peers,
-            )
-        };
-        let (mine, said) = mine.unzip();
-        // (A node whose own policy takes no wipe from the cluster: its record is kept, and
-        // the cluster's duress codes are not made its own. A wipe is then as the cluster
-        // forgetting its key: it runs on, and opens next with its recovery key alone.)
-        let wipes = crate::policy::get().allows("wipe");
-        match (&mine, record.key.clone()) {
-            (Some(spec), _) if spec["wiped"] == true && wipes => {
-                eprintln!(
-                    "kithd: the cluster has wiped this node: its lock record is erased and its state can no longer be opened"
-                );
-                if let Err(e) = erase(&config) {
-                    eprintln!("kithd: erasing the lock record: {e}");
-                }
-                init::POWER_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
-                shared.stop.send_replace(true);
-                return;
-            }
-            (Some(spec), key) => {
-                let locked = spec["locked"] == true;
-                // (Forgotten, by the cluster's duress code: this node runs on, and what
-                // opens it with no node asked goes as it does when it is locked. Its
-                // recovery key is then what opens it, until `kith node unlock`.)
-                let forgotten = spec["forgotten"] == true || spec["wiped"] == true;
-                if spec["wiped"] == true && !shut {
-                    eprintln!(
-                        "kithd: the cluster has wiped this node, and this node's policy takes no wipe from the cluster (wipe is off): its lock record is kept, it runs on, and opens next with its recovery key alone"
-                    );
-                } else if forgotten && !shut {
-                    eprintln!(
-                        "kithd: the cluster has forgotten the key of this node's state (its duress code was typed): this node runs on, and opens next with its recovery key alone"
-                    );
-                }
-                let seal = spec["seal"] == true && !locked && !forgotten;
-                shut = locked || forgotten;
-                // (What opens the state with no node asked goes when the cluster says so.)
-                // (And the duress codes the cluster made: known here with no node in reach.)
-                let public = |field: &str| spec[field].as_str().and_then(unhex).filter(|key| key.len() == 32);
-                let left = Record {
-                    duress: if wipes { public("duress") } else { record.duress.clone() },
-                    duress_all: if wipes {
-                        public("duressAll")
-                    } else {
-                        record.duress_all.clone()
-                    },
-                    ..ways_left(&record, seal, shut)
-                };
-                if left != record && write(&left) {
-                    if left.tpm != record.tpm {
-                        eprintln!("kithd: this machine's TPM no longer holds the key of its state");
-                    }
-                    if left.pass != record.pass {
-                        eprintln!(
-                            "kithd: the cluster no longer hands this node's key out: its passphrase no longer opens its state"
-                        );
-                    }
-                    if left.pin != record.pin {
-                        eprintln!(
-                            "kithd: the cluster no longer hands this node's key out: its PIN no longer opens its state"
-                        );
-                    }
-                    if left.fido2 != record.fido2 {
-                        eprintln!(
-                            "kithd: the cluster no longer hands this node's key out: its fido2 keys no longer open its state"
-                        );
-                    }
-                    adopt(&mut record, left);
-                }
-                // (A seal that could not be dropped is tried again: restarted beside it,
-                // the node would open by its TPM, locked or not. And so a passphrase.)
-                if locked && was_locked == Some(false) && opens_nothing_asked(&record) {
-                    // (This node's store may be behind, just after an unlock: a peer that
-                    // still hands the key out says it is not locked, or not yet.)
-                    let mut stale = false;
-                    for peer in &peers {
-                        stale = stale || asked(&client, peer, &record).await.is_ok();
-                    }
-                    if !stale {
-                        eprintln!("kithd: the cluster has locked this node: restarting, to wait until it is unlocked");
-                        shared.stop.send_replace(true);
-                        return;
-                    }
-                } else {
-                    was_locked = Some(locked);
-                }
-                if let Some(key) = key {
-                    for peer in &peers {
-                        if asked(&client, peer, &record).await.as_ref() == Ok(&key) {
-                            let held = Record {
-                                key: None,
-                                peers: peers.clone(),
-                                ..record.clone()
-                            };
-                            if write(&held) {
-                                eprintln!(
-                                    "kithd: {peer} holds the key of this node's state: it is no longer on this node's disk"
-                                );
-                                record = held;
-                            }
-                            break;
-                        }
-                    }
-                } else if record.peers != peers && !peers.is_empty() {
-                    record.peers = peers.clone();
-                    write(&record);
-                }
-                // (The system runs and is good: the seal made ahead for it, if it opens here,
-                // takes the old seal's place. Tried once for each seal ahead.)
-                let ahead = record
-                    .next
-                    .clone()
-                    .or(record.pin_next.clone())
-                    .filter(|seal| !seal.is_empty());
-                if let Some(seal) = ahead.filter(|seal| {
-                    crate::os::GOOD.load(std::sync::atomic::Ordering::Relaxed)
-                        && promotions_used(&promote_tried, seal) < PROMOTE_TRIES
-                }) {
-                    let (now, key, at) = (record.clone(), opened.clone(), config.clone());
-                    let made = tokio::task::spawn_blocking(move || {
-                        let mut tpm = crate::tpm::open()?;
-                        promoted(&mut tpm, &now, &key, &at)
-                    });
-                    let made = made.await.unwrap_or_else(|_| Err("promoting failed".into()));
-                    // (A failure is tried again at a later wake; done, or refused, is not.)
-                    promote_tried = Some(promotion_tried(&promote_tried, &seal, made.is_ok()));
-                    match made {
-                        Ok(Some(with)) => {
-                            eprintln!(
-                                "kithd: this machine's TPM seal for this system is the one made ahead: the old seal is dropped"
-                            );
-                            record = with;
-                            progress.fits = true;
-                        }
-                        Ok(None) => {}
-                        Err(why) => eprintln!("kithd: the seal made ahead is not promoted: {why}"),
-                    }
-                }
-                let status = progress
-                    .step(&mut record, seal, crate::os::on_trial, Instant::now, async |record| {
-                        // (A cluster handed the key out this start: it opened by one, or a peer
-                        // answers with it. Only then is the system checked, off the runtime.)
-                        let mut handed = by == By::Cluster;
-                        for peer in &peers {
-                            if handed {
-                                break;
-                            }
-                            handed = asked(&client, peer, record).await.as_ref() == Ok(&opened);
-                        }
-                        let system = if handed {
-                            let keys = keys.clone();
-                            let checked = tokio::task::spawn_blocking(move || system_vouched(&keys));
-                            checked
-                                .await
-                                .unwrap_or_else(|_| Err("checking the running system failed".into()))
-                        } else {
-                            Ok(())
-                        };
-                        again(seal, handed, || system).and_then(|()| {
-                            let mut tpm = crate::tpm::open()?;
-                            sealed_anew(&mut tpm, record, &opened, &config)
-                        })
-                    })
-                    .await;
-                if said.flatten().as_ref() != Some(&status) {
-                    let statuses = vec![(me.clone(), Some(status))];
-                    if let Err(e) = shared.submit(Command::Status { statuses }).await {
-                        eprintln!("kithd: saying whether this node's key is sealed: {e}");
-                    }
-                }
-            }
-            (None, _) if registered => {
-                eprintln!("kithd: this node's registered key does not match its disk");
-            }
-            (None, _) => {
-                let key = to_hold(&cluster.me.name, &id, &record.secret, &opened);
-                // (It waits for a leader, for longer than a shutdown may take: the next start gives it.)
-                let given = tokio::select! {
-                    given = register_key(&shared, key) => given,
-                    _ = stopping.wait_for(|stop| *stop) => return,
-                };
-                if let Err(e) = given {
-                    eprintln!("kithd: giving the cluster this node's key to hold: {e}");
-                }
-            }
-        }
-        tokio::select! {
-            _ = generation.changed() => {}
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-            _ = stopping.changed() => return,
-            Some((change, done)) = chosen_here.recv() => match change {
-                // (Whoever asked has gone already: no key is made for nobody to see.)
-                Change::Recovery if done.is_closed() => {}
-                Change::Recovery => {
-                    let (with, recovery) = renewed(&record, &opened);
-                    let wrote = write(&with);
-                    let said = wrote.then_some(Some(recovery));
-                    let shown = done.send(said.ok_or("the lock record could not be written".to_string())).is_ok();
-                    // (Whoever asked is gone, and nobody was shown the new key: the one
-                    // somebody has is put back. Where that fails, the new one stays.)
-                    if wrote && (shown || !write(&record)) {
-                        record = with;
-                    }
-                }
-                Change::Passphrase(passphrase) => {
-                    let pass = match passphrase {
-                        None => Ok(None),
-                        _ if shut => Err("the cluster does not hand this node's key out (locked, or forgotten): unlock it first".to_string()),
-                        Some(passphrase) => {
-                            // (Off the threads that serve: it takes its memory and its time.)
-                            let key = opened.clone();
-                            let made = tokio::task::spawn_blocking(move || Pass::new(&passphrase, &key, COST)).await;
-                            let made = made.ok().flatten().map(Some);
-                            made.ok_or("no key could be drawn from the passphrase (19 MiB of memory are needed)".to_string())
-                        }
-                    };
-                    let with = pass.and_then(|pass| {
-                        let with = Record { pass, ..record.clone() };
-                        let wrote = write(&with).then_some(with);
-                        wrote.ok_or("the lock record could not be written".to_string())
-                    });
-                    let _ = done.send(with.map(|with| {
-                        record = with;
-                        None
-                    }));
-                }
-                Change::Pin(None) => {
-                    // (The record's `tpm:` comes back by itself where the NodeKey says seal.)
-                    let with = Record {
-                        pin: None,
-                        pin_next: None,
-                        ..record.clone()
-                    };
-                    let wrote = write(&with);
-                    if wrote {
-                        record = with;
-                    }
-                    let _ = done.send(wrote.then_some(None).ok_or("the lock record could not be written".into()));
-                }
-                Change::Pin(Some(_)) if shut => {
-                    let _ = done.send(Err("the cluster does not hand this node's key out (locked, or forgotten): unlock it first".into()));
-                }
-                Change::Fido2Ready => {
-                    let _ = done.send(fido2_ready(&record, shut).map(|()| None));
-                }
-                // (Checked again: the record, or the cluster's word, may have changed while the
-                // keys were touched. Written in the record's order, read back, proven.)
-                Change::Fido2(new) => {
-                    let _ = done.send(change_keys(&mut record, &opened, new.as_deref(), &config, shut));
-                }
-                Change::Ahead(_) if record.tpm.is_none() && record.pin.is_none() => {
-                    let _ = done.send(Ok(None));
-                }
-                Change::Ahead(boots) => {
-                    // (Off the threads that serve: the TPM takes its time.)
-                    let (now, key, at) = (record.clone(), opened.clone(), config.clone());
-                    let made = tokio::task::spawn_blocking(move || {
-                        let log = measurements()?;
-                        let mut tpm = crate::tpm::open()?;
-                        let over = ahead_over(&mut tpm, &log, &boots)?;
-                        ahead_sealed(&mut tpm, &now, &key, &at, &over)
-                    });
-                    let made = made.await.unwrap_or_else(|_| Err("sealing ahead failed".into()));
-                    let _ = done.send(made.map(|with| {
-                        record = with;
-                        eprintln!("kithd: this machine's TPM holds the key of its state for the next system too (tpm-next:)");
-                        Some("sealed ahead".to_string())
-                    }));
-                }
-                Change::Pin(Some(pin)) => {
-                    // (Off the threads that serve: the TPM takes its time.)
-                    let (now, key, at) = (record.clone(), opened.clone(), config.clone());
-                    let made = tokio::task::spawn_blocking(move || {
-                        let mut tpm = crate::tpm::open()?;
-                        pin_sealed(&mut tpm, &now, &key, pin.as_bytes(), &at, &lockout_kept())
-                    });
-                    let made = made.await.unwrap_or_else(|_| Err("sealing under the PIN failed".into()));
-                    let _ = done.send(made.map(|(with, lockout)| {
-                        record = with;
-                        eprintln!("kithd: this machine's TPM and its PIN open its state; its TPM alone no longer does");
-                        Some(format!(
-                            "this TPM refuses every PIN after {} wrong ones, and allows one more every {} seconds",
-                            lockout.max, lockout.interval
-                        ))
-                    }));
-                }
-            },
-        }
-    }
 }
 
 /// The node and wrapped key the store hands out for the disk of this `id`. Every NodeKey
@@ -3498,14 +3181,19 @@ async fn register_key(shared: &Shared, key: kith_api::Resource) -> Result<(), ki
     shared.submit_node(Command::Apply { resources, at }).await.map(drop)
 }
 
-/// The NodeKey node `name` gives the cluster to hold: the key of its disk `id`, wrapped
-/// with the `secret` only that disk has.
-fn to_hold(name: &str, id: &str, secret: &[u8], key: &[u8]) -> kith_api::Resource {
+/// The NodeKey node `name` gives the cluster to hold: the key of its disk `id`, `wrapped`
+/// with the secret only that disk has, as hex.
+fn held_as(name: &str, id: &str, wrapped: &str) -> kith_api::Resource {
     let held = json!({
         "apiVersion": "kith.dev/v1", "kind": "NodeKey",
-        "metadata": { "name": name }, "spec": { "id": id, "wrapped": hex(&wrap(secret, key)) },
+        "metadata": { "name": name }, "spec": { "id": id, "wrapped": wrapped },
     });
     serde_json::from_value(held).expect("a NodeKey")
+}
+
+#[cfg(test)]
+fn to_hold(name: &str, id: &str, secret: &[u8], key: &[u8]) -> kith_api::Resource {
+    held_as(name, id, &hex(&wrap(secret, key)))
 }
 
 /// The NodeKeys a forget of the disk `id` wipes, as they are to be written: the one of
@@ -3562,7 +3250,11 @@ fn forgetting(store: &kith_api::store::Store, id: &str, nonce: &[u8], signature:
 /// record is erased with it), or forgotten (the cluster's duress code: the node has its
 /// record, and its recovery key opens it).
 fn gone(key: &kith_api::Resource) -> bool {
-    key.spec["wiped"] == true || key.spec["forgotten"] == true
+    gone_by(&key.spec)
+}
+
+fn gone_by(spec: &Value) -> bool {
+    spec["wiped"] == true || spec["forgotten"] == true
 }
 
 /// `POST /v1/forget {id}` → `{nonce}`, then `POST /v1/forget {id, nonce, signature}`: a
@@ -3801,8 +3493,7 @@ pub async fn pin(
             return Err(UNTRIED.to_string());
         }
         if pin.as_ref().is_some_and(|pin| !pin_shaped(pin)) {
-            let why = "a PIN is 6 to 32 digits and nothing else (the row above the letters, which a starting machine's console reads as digits whatever its layout)";
-            return Err(why.to_string());
+            return Err(PIN_SHAPE.to_string());
         }
         let cluster = shared.cluster.as_ref();
         let cluster = cluster.ok_or("this node is in no cluster: the key of its state is its own to keep")?;
@@ -5251,6 +4942,7 @@ mod tests {
         let record = Record {
             secret: vec![7; 32],
             recovery: vec![1, 2, 3],
+            recovery_next: Some(vec![4, 5]),
             key: Some(vec![9; 64]),
             tpm: Some(vec![5; 300]),
             parent: Some(vec![6; 34]),
@@ -6091,6 +5783,7 @@ mod fido2_fixture {
         Record {
             secret: vec![7; 32],
             recovery: wrap(&[1; 16], &KEY),
+            recovery_next: None,
             key: Some(KEY.to_vec()),
             // (The PIN's way and its next seal are the longest; a plain seal is beside no PIN.)
             tpm: None,

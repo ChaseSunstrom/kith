@@ -24,6 +24,9 @@ pub struct Pod {
     pub finished: bool,
     /// Its last count did not finish either (`missed`).
     pub again: bool,
+    /// It was not counted: the root part, which counts, was not reached. Nothing is known of it, and
+    /// nothing is done for it.
+    pub unasked: bool,
     /// It is held to its limit as it writes (`Projects`): its bytes are its project's, read
     /// and not counted, and a write past its limit fails rather than it being replaced.
     pub held: bool,
@@ -48,6 +51,9 @@ const NEAR: u64 = 64 << 10;
 /// and is mounted to hold them (`-O quota,project`, `prjquota`), and kithd is root, who puts
 /// a pod's directories in its project. Elsewhere what a pod wrote is counted every 10 s.
 pub fn held_at_write(state: &Path) -> bool {
+    if let Some(told) = crate::split::told() {
+        return told.held;
+    }
     nix::unistd::getuid().is_root() && kith_dm_sys::projects_held(state)
 }
 
@@ -128,6 +134,9 @@ impl Projects {
     /// holds nothing yet. Done before each of its containers starts, so what it starts with
     /// is held.
     pub fn give(&mut self, pod: &str, limit: Option<u64>) -> std::io::Result<u32> {
+        if crate::split::serving() {
+            return crate::root_part::more::project(pod, limit);
+        }
         let dir = crate::files::of(&self.state, pod)?;
         let had = kith_dm_sys::project(&dir)?.0;
         let id = match had {
@@ -397,6 +406,9 @@ pub fn unlinked(pids: &[u32], roots: &[PathBuf], until: Until) -> (u64, bool) {
 /// Moves the directory `scratch` aside, to a new name beside it (`scratch.N`): what is made at
 /// `scratch` next is empty. False when there is none.
 pub fn aside(scratch: &Path) -> bool {
+    if crate::split::serving() {
+        return crate::root_part::more::aside(scratch.parent(), false);
+    }
     std::fs::rename(scratch, scratch_name(scratch)).is_ok()
 }
 
@@ -415,6 +427,10 @@ fn scratch_name(near: &Path) -> PathBuf {
 /// leftovers in `replicas/` make their levels beside the directory they remove: those trees are
 /// set aside in `gone/` and removed by `files::remove_gone`, not this.)
 pub fn sweep(replica: &Path, stop: &AtomicBool) {
+    if crate::split::serving() {
+        crate::root_part::more::aside(Some(replica), true);
+        return;
+    }
     sweep_until(replica, &|| stop.load(Ordering::Relaxed));
 }
 
@@ -445,6 +461,9 @@ fn sweep_until(replica: &Path, halted: &dyn Fn() -> bool) {
 /// keep open after deleting them, each within `SPELL`. It removes nothing: a scratch set aside
 /// is the sweep's (`sweep`, a job of its own), so a huge one holds no pod's count.
 pub fn measure(mut pod: Pod, roots: &[PathBuf], cgroups: &[PathBuf], stop: &AtomicBool) -> Pod {
+    if crate::split::serving() {
+        return crate::root_part::more::measured(pod, cgroups);
+    }
     // (Asked of the root part, which reads the project's numbers of the state disk it holds.)
     let usage = pod.held.then(|| crate::root_part::usage(&pod.id)).flatten();
     pod.held = usage.is_some();
@@ -764,7 +783,11 @@ pub fn missed(pods: &mut [Pod], last: &mut BTreeSet<String>) -> Vec<usize> {
     let mut first = Vec::new();
     let mut now = BTreeSet::new();
     for (i, pod) in pods.iter_mut().enumerate() {
-        if pod.finished || pod.limit.is_none() {
+        // (One that was not counted is as it was at the last count.)
+        if pod.unasked && last.contains(&pod.id) {
+            now.insert(pod.id.clone());
+        }
+        if pod.unasked || pod.finished || pod.limit.is_none() {
             continue;
         }
         pod.again = last.contains(&pod.id);
@@ -780,7 +803,7 @@ pub fn missed(pods: &mut [Pod], last: &mut BTreeSet<String>) -> Vec<usize> {
 /// The pods to replace, by index into `pods`, and why. Every pod past its limit, or with one whose
 /// count did not finish twice in a row (once may be a slow disk, slow for all); while `free` is under `reserve` and none is, the one that wrote the most
 /// (one a count), if what it wrote is a tenth of the reserve or more: replacing a pod that wrote
-/// less frees nothing much.
+/// less frees nothing much. While one was not counted none goes for the reserve: it may be that one.
 pub fn choose(pods: &[Pod], free: u64, reserve: u64) -> Vec<(usize, String)> {
     let over: Vec<(usize, String)> = pods
         .iter()
@@ -803,7 +826,7 @@ pub fn choose(pods: &[Pod], free: u64, reserve: u64) -> Vec<(usize, String)> {
             Some((i, why))
         })
         .collect();
-    if !over.is_empty() || free >= reserve {
+    if !over.is_empty() || free >= reserve || pods.iter().any(|pod| pod.unasked) {
         return over;
     }
     let most = pods.iter().enumerate().max_by_key(|(_, pod)| pod.bytes);
@@ -834,6 +857,7 @@ pub(crate) mod tests {
             bytes,
             finished: true,
             again: false,
+            unasked: false,
             held: false,
             files: 0,
             most: 0,
@@ -1277,6 +1301,23 @@ pub(crate) mod tests {
         let mut slow = [unfinished("slow", Some(10 * MIB))];
         assert_eq!(missed(&mut slow, &mut last), [0]);
         assert!(choose(&slow, u64::MAX, MIB).is_empty());
+        // One that the root part was not asked for says nothing: no healthy pod goes for it, however often,
+        // and a count that missed before it still counts.
+        let unasked = || Pod {
+            unasked: true,
+            ..unfinished("slow", Some(10 * MIB))
+        };
+        for _ in 0..3 {
+            let mut pods = [unasked()];
+            assert!(missed(&mut pods, &mut last).is_empty());
+            assert!(choose(&pods, u64::MAX, MIB).is_empty());
+        }
+        assert!(last.contains("slow"));
+        // Nor does another for it, on a disk that is short: which wrote the most is not known.
+        let mut pods = [unasked(), pod("second", None, MIB)];
+        assert!(choose(&pods, 0, MIB).is_empty());
+        pods[0] = pod("slow", None, 5 * MIB);
+        assert_eq!(choose(&pods, 0, MIB)[0].0, 0);
         // So does a replacement, whatever it was for (`Controller::replace` forgets the miss).
         last.remove("slow");
         let mut slow = [unfinished("slow", Some(10 * MIB))];

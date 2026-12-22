@@ -708,15 +708,15 @@ struct Collected {
 }
 
 fn collect(state: &Path, units: Option<&Path>) -> Collected {
-    let text = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let text = |name: &str| std::fs::read_to_string(crate::split::proc(name)).unwrap_or_default();
     // (A partition has no entry in /sys/block: the whole disk is counted, not both.)
     let whole = |name: &str| Path::new("/sys/block").join(name).exists();
     let reading = sample(
-        &text("/proc/stat"),
-        &text("/proc/meminfo"),
-        &text("/proc/diskstats"),
-        &text("/proc/net/dev"),
-        &text("/proc/loadavg"),
+        &text("stat"),
+        &text("meminfo"),
+        &text("diskstats"),
+        &text("net/dev"),
+        &text("loadavg"),
         whole,
     );
     let disk = nix::sys::statvfs::statvfs(state).ok().map(|disk| {

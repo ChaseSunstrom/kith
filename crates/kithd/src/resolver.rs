@@ -85,12 +85,13 @@ const LIMIT: Duration = Duration::from_secs(5);
 /// What `command` printed, killed (and an error) if it is still running after `limit`. The output is
 /// read after it ends: resolvectl's is far under a pipe's size, so it never blocks on a full one.
 fn output_within(command: &mut Command, limit: Duration) -> Result<Output, String> {
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::piped());
+    // (Awaited: the root part of a split node collects the children nobody waits for, as they end.)
+    let spawned = kith_runtime::spawn_awaited(|| command.spawn(), |child: &std::process::Child| Some(child.id()));
+    let (mut child, _awaited) = spawned.map_err(|e| e.to_string())?;
     let start = Instant::now();
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         if start.elapsed() >= limit {

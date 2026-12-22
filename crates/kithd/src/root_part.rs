@@ -19,7 +19,7 @@
 //! [`restore`] and [`volume_gone`] ask them) names a Volume as the store does and has the
 //! directory derived here, beneath `<state>/volumes`, from the state directory the Book has;
 //! and `Run` ([`run`]) is the node's policy on `POST /v1/run`, asked before the program is
-//! started. `Update`, `Reboot` and `Lock` of the Node family are not built.
+//! started. `Lock` of the Node family is asked by [`More`]; `Update` and `Reboot` are not built.
 //!
 //! A claim is of the node's devices, not of a unit's, as it is for `Create`: any unit made here
 //! may be given a device any claim granted, and a `Plug` or `Unplug` is no finer than that.
@@ -31,27 +31,30 @@
 //! [`Book`] counts what crosses ([`Kind`]): the ADR's table of what a hot path costs is
 //! asserted against it (the `crossings` tests).
 //
-// ponytail: Create and Start take what only this process has (an Image, a Handle): they are
-// not in [`Request`]. Over the socket (`mod socket`, `--split`) they are calls of their own that
-// name the unit by its id, and the root part keeps the handle; the controller's own Create,
-// Start and the rest stay in this process until the root part is confined (T-0811). Said here
-// so that they are not taken for a gap in `check`.
+// ponytail: Create and Start take what only the process that has the runtime has (an Image, a
+// Handle): they are not in [`Request`]. Over the socket (`mod socket`, `--split`) they are calls of
+// their own that name the unit by its id, and the root part keeps the handle. Said here so that
+// they are not taken for a gap in `check`.
 
+pub mod more;
 mod socket;
+mod unit;
 
-use socket::{Limits, SPLIT, Socket};
+use more::{More, Rest, Said};
+use socket::{Facts, Limits, SPLIT, Socket};
+pub use unit::{Engine, Made};
 
 use crate::pods::{Given, Pods};
 use crate::policy::Policy;
 use crate::services::connect::Entry;
 use crate::volumes::Dir;
-use kith_runtime::{Handle, Idle, Image, ImageStore, Mount, Runtime, Unit};
+use kith_runtime::{Idle, Image, ImageStore, Mount, Runtime, Unit};
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -104,8 +107,9 @@ pub enum Proto {
 /// file stays the old key until `Commit`; every step before it can be undone by `Revert`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyStep {
-    /// A new key made and written beside the file's (`mesh.next`, atomically, for the node alone):
-    /// its public key comes back.
+    /// A new key made, and kept by this process alone: its public key comes back, and is written beside the key
+    /// file (`mesh.next`), for a start to know the interface by. (The private one is in no file: with `--split`
+    /// it could be another's choice there, or be kept by another name.)
     Make,
     /// The interface run on the new key: its public key comes back.
     Use,
@@ -225,6 +229,8 @@ pub enum Request {
     /// and their backends, and none of its bytes (T-1089). Empty entries put a program that passes
     /// nothing, so every connection is kithd's again.
     ServiceTable { v4: bool, entries: Vec<Entry> },
+    /// What only a serving part that is a process of its own asks ([`more`]).
+    More(Box<More>),
 }
 
 /// Where a Volume's data is, as the Volume says it (`volumes::Dir`, but for the node it is on:
@@ -248,6 +254,17 @@ impl Place {
             encrypted: dir.encrypted,
         }
     }
+
+    /// The Volume's directory as `volumes` names one, on this node.
+    fn dir(self) -> Dir {
+        Dir {
+            namespace: self.namespace,
+            name: self.name,
+            path: self.path,
+            node: String::new(),
+            encrypted: self.encrypted,
+        }
+    }
 }
 
 /// What a request gives back.
@@ -269,6 +286,8 @@ pub enum Reply {
     Seen(Vec<kith_mesh::Seen>),
     /// Done, and there is nothing to give back.
     Done,
+    /// What a [`More`] came to, and the descriptors beside it.
+    More(Said, Vec<OwnedFd>),
 }
 
 /// A container to make, as the serving part has it made: the unit, what its image is, and
@@ -361,6 +380,8 @@ pub fn check(request: &Request) -> Result<(), String> {
         | Request::MeshSeen { .. }
         | Request::MeshDown { .. }
         | Request::MeshKey { .. } => Ok(()),
+        // (Against the ports of this node's own arguments: [`more::check`], as it is acted on.)
+        Request::More(_) => Ok(()),
         // (Digests, and nothing else, become the names of files.)
         Request::Unpack { image, .. } | Request::Drop { image, .. } => digest(image),
         // (A reference is looked up in the store's notes by its escaped form, which is one name
@@ -566,10 +587,20 @@ pub struct Ground {
 /// (`kith_runtime`'s `RANGE`): a user past them is one the runtime refuses.
 const RANGE: u32 = 65536;
 
-/// Whether a unit `container` of the pod `pod` is made a mount of `host` (a path as it is,
-/// links followed), by what the controller mounts: `Some(true)` of what it gives the unit's
-/// user (it made it for the unit, or a volume the unit's workload asks for), `Some(false)` of
-/// what the unit only reads, `None` of all else. The state and memory directories hold more
+/// What the source of a mount is to the unit it is of ([`source`]).
+enum Source {
+    /// Its own: given to its user, to read and to write (it was made for the unit, or is a volume the
+    /// unit's workload asks for).
+    Own,
+    /// Files kithd wrote for it, and writes again while it runs: its user's, and only read. (One that
+    /// had them to write could put a link where root writes next.)
+    Files,
+    /// The pod's, which it only reads, and which no user is given.
+    Pod,
+}
+
+/// What a mount of `host` (a path as it is, links followed) is to a unit `container` of the pod `pod`,
+/// by what the controller mounts; `None` of all else. The state and memory directories hold more
 /// than that (the node's keys, other pods' files): none of it is the unit's to mount, and
 /// neither is a directory that holds only what is.
 ///
@@ -577,7 +608,7 @@ const RANGE: u32 = 65536;
 /// replica's, which keeps its files, scratch and identity: the same but in a rolling update's
 /// second generation, whose pod is the replica's with a `b` (`controller::pod_id`) and which
 /// mounts what the first does.
-fn source(host: &Path, ground: &Ground, pod: &str, replica: &str, container: &str) -> Option<bool> {
+fn source(host: &Path, ground: &Ground, pod: &str, replica: &str, container: &str) -> Option<Source> {
     let parts = |base: &Option<PathBuf>| -> Option<Vec<String>> {
         let rest = host.strip_prefix(base.as_ref()?.canonicalize().ok()?).ok()?;
         Some(
@@ -589,22 +620,22 @@ fn source(host: &Path, ground: &Ground, pod: &str, replica: &str, container: &st
     // (The pod's own, in either directory: a file of a map and a scratch; and in memory its
     // identity's files. The pod's directory itself, in memory, holds its key.)
     let own = |rest: &[&str], identity: bool| match rest {
-        ["replicas", p, "files", c, _, ..] => (p, c) == (&replica, &container),
-        ["replicas", p, "identity", c, ..] => identity && (p, c) == (&replica, &container),
-        ["replicas", p, "scratch", _, ..] => *p == replica,
-        _ => false,
+        ["replicas", p, "files", c, _, ..] if (p, c) == (&replica, &container) => Some(Source::Files),
+        ["replicas", p, "identity", c, ..] if identity && (p, c) == (&replica, &container) => Some(Source::Files),
+        ["replicas", p, "scratch", _, ..] if *p == replica => Some(Source::Own),
+        _ => None,
     };
     if let Some(rest) = parts(&ground.state) {
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         return match rest[..] {
-            ["volumes", _, _, ..] | ["remote", _, _, _, ..] | ["seats", _, ..] => Some(true),
-            ["pods", p, "resolv.conf" | "hosts"] if p == pod => Some(false),
-            _ => own(&rest, false).then_some(true),
+            ["volumes", _, _, ..] | ["remote", _, _, _, ..] | ["seats", _, ..] => Some(Source::Own),
+            ["pods", p, "resolv.conf" | "hosts"] if p == pod => Some(Source::Pod),
+            _ => own(&rest, false),
         };
     }
     let rest = parts(&ground.memory)?;
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-    own(&rest, true).then_some(true)
+    own(&rest, true)
 }
 
 fn check_mount(mount: &Mount, ground: &Ground, id: &str) -> Result<(), String> {
@@ -628,13 +659,15 @@ fn check_mount(mount: &Mount, ground: &Ground, id: &str) -> Result<(), String> {
         return refused("not a directory a unit's mounts are made from: it is no absolute path");
     }
     // (Not judged by its text: a path that is not there is made of nothing the root part saw.)
-    let Ok(real) = host.canonicalize() else {
+    let Ok(mut real) = host.canonicalize() else {
         return refused("a path that does not resolve");
     };
-    // A volume that comes held is mounted, given and bound from its descriptor, and the path
-    // above is only what was judged: the descriptor must be that directory (T-1113).
+    // What comes held is mounted, given and bound from its descriptor: that must be what the path
+    // names (T-1113), and is judged by where it is itself, for a link in the path may lead to it now
+    // and have led elsewhere a moment ago.
     if let Some(held) = &mount.held {
         use std::os::unix::fs::MetadataExt;
+        let itself = std::fs::read_link(format!("/proc/self/fd/{}", held.fd().as_raw_fd()));
         let held = held
             .fd()
             .try_clone_to_owned()
@@ -644,20 +677,26 @@ fn check_mount(mount: &Mount, ground: &Ground, id: &str) -> Result<(), String> {
             (Ok(held), Ok(named)) if (held.dev(), held.ino()) == (named.dev(), named.ino()) => {}
             _ => return refused("the descriptor it is mounted from is not the directory it names"),
         }
+        match itself {
+            Ok(path) => real = path,
+            Err(_) => return refused("the descriptor it is mounted from does not say where it is"),
+        }
     }
     let (pod, container) = id.rsplit_once('_').unwrap_or((id, ""));
     let replica = pod.strip_suffix('b').unwrap_or(pod);
     let given = "not a directory the node gives to a container's user: it may not be given";
     match (source(&real, ground, pod, replica, container), mount.give) {
-        (Some(true), _) => Ok(()),
+        (Some(Source::Own), _) => Ok(()),
+        (Some(Source::Files), _) if mount.read_only => Ok(()),
+        (Some(Source::Files), _) => refused("files kithd writes for the container, mounted read-only or not at all"),
         // (The pod's resolv.conf and hosts are the node's, written for every container in it: one
         // that could write them would answer for the others' names.)
-        (Some(false), false) if mount.read_only => Ok(()),
-        (Some(false), false) => refused("the pod's own file, mounted read-only or not at all"),
+        (Some(Source::Pod), false) if mount.read_only => Ok(()),
+        (Some(Source::Pod), false) => refused("the pod's own file, mounted read-only or not at all"),
         // (Where the node's policy lets the store name a path, it does: a directory of the host's
         // that an admin named is theirs, and given to no one.)
         (None, false) if hostpaths => Ok(()),
-        (Some(false), true) => refused(given),
+        (Some(Source::Pod), true) => refused(given),
         (None, true) if hostpaths => refused(given),
         (None, _) => refused("not a directory a unit's mounts are made from"),
     }
@@ -757,7 +796,7 @@ pub struct Book {
     services: Mutex<Option<ServicesTold>>,
     /// Held by a mesh request from its check to its end: one at a time.
     meshing: Mutex<()>,
-    crossed: [AtomicUsize; 23],
+    crossed: [AtomicUsize; 24],
 }
 
 /// What the root part was told of the cluster's Services, once: the cluster's /48 (every Service
@@ -826,6 +865,8 @@ pub enum Kind {
     Services,
     /// The kernel's program for the Services' entries put (`ServiceTable`): when the table changes.
     Table,
+    /// What only a serving part of its own asks (`More`).
+    More,
 }
 
 impl Book {
@@ -837,7 +878,7 @@ impl Book {
             mesh: Mutex::new(None),
             services: Mutex::new(None),
             meshing: Mutex::new(()),
-            crossed: [const { AtomicUsize::new(0) }; 23],
+            crossed: [const { AtomicUsize::new(0) }; 24],
         }
     }
 
@@ -1007,21 +1048,44 @@ pub fn set_state(dir: PathBuf) {
     BOOK.set_state(dir);
 }
 
+/// `tell` said to the root part too, where it is a process of its own: each keeps a [`Book`], the
+/// serving part's for what it asks itself.
+fn told(tell: more::Tell) -> Result<(), String> {
+    match crate::split::serving() {
+        true => more::done(More::Tell(tell)),
+        false => Ok(()),
+    }
+}
+
+/// The device nodes this node's claims come to now. (Said to a root part of its own when it changes,
+/// and again after a refusal.)
 pub fn claim(devices: impl IntoIterator<Item = PathBuf>) {
-    BOOK.claim(devices);
+    static SAID: Mutex<Option<BTreeSet<PathBuf>>> = Mutex::new(None);
+    let devices: BTreeSet<PathBuf> = devices.into_iter().collect();
+    BOOK.claim(devices.iter().cloned());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::split::serving() && said.as_ref() != Some(&devices) {
+        match told(more::Tell::Claim(devices.clone())) {
+            Ok(()) => *said = Some(devices),
+            Err(why) => eprintln!("kithd: devices the claims came to: {why}"),
+        }
+    }
 }
 
 pub fn set_mesh(interface: String, port: u16, key: PathBuf, name: String) -> Result<(), String> {
-    BOOK.set_mesh(interface, port, key, name)
+    BOOK.set_mesh(interface, port, key, name.clone())?;
+    told(more::Tell::Mesh { port, name })
 }
 
 pub fn set_prefix(prefix: Ipv6Addr) -> Result<(), String> {
-    BOOK.set_prefix(prefix)
+    BOOK.set_prefix(prefix)?;
+    told(more::Tell::Prefix(prefix))
 }
 
 /// The cluster's prefix and this node's IPv4 range of Service addresses, as the Services are started with them.
 pub fn set_services(prefix: Ipv6Addr, range: Option<kith_mesh::pod::Range>) -> Result<(), String> {
-    BOOK.set_services(prefix, range)
+    BOOK.set_services(prefix, range)?;
+    told(more::Tell::Services(prefix, range.is_some()))
 }
 
 /// The Services' addresses on this node's loopback, as the root part of this node holds them (the
@@ -1053,10 +1117,16 @@ pub fn usage(pod: &str) -> Option<(u64, u64, u64)> {
 /// A process run in the container `id` of this node (`kubectl exec`): in its namespaces, as its
 /// user, with its capabilities and filter. Only a unit made here is entered, which is what the
 /// id is checked against; what it reads and writes is the pipes of what comes back.
-// ponytail: not a request of the `Root` trait (the ADR names `Exec(id, argv, tty)`): as the one
-// part of kithd that is root or the node's user, kithd enters it in its own process, and the
-// trait takes it when a root part of its own does (then TTY too).
+/// Asked of the root part where that is a process of its own ([`More::Enter`]).
 pub fn enter(id: &str, argv: &[String], options: kith_runtime::Options) -> Result<kith_runtime::Entered, String> {
+    match crate::split::serving() {
+        true => more::enter_far(id, argv, options),
+        false => enter_here(id, argv, options),
+    }
+}
+
+/// [`enter`], by the process that made the unit.
+fn enter_here(id: &str, argv: &[String], options: kith_runtime::Options) -> Result<kith_runtime::Entered, String> {
     if !BOOK.units.lock().expect("nothing panics holding the book").contains(id) {
         return Err(format!("`{id}` is not a unit made here"));
     }
@@ -1066,6 +1136,9 @@ pub fn enter(id: &str, argv: &[String], options: kith_runtime::Options) -> Resul
 
 /// This process's mesh interface, once it is up: one per node.
 static DEVICE: Mutex<Option<kith_mesh::Device>> = Mutex::new(None);
+/// The key that is to replace the one in the key file, from [`KeyStep::Make`] on. A kithd that ends before
+/// [`KeyStep::Commit`] starts on the old one, and the replacement is given up (`mesh::recorded`).
+static NEXT: Mutex<Option<kith_mesh::Key>> = Mutex::new(None);
 
 fn device<T>(then: impl FnOnce(&mut kith_mesh::Device) -> std::io::Result<T>) -> Result<T, String> {
     let mut held = DEVICE.lock().expect("nothing panics holding the device");
@@ -1094,6 +1167,15 @@ pub trait Hands {
     /// Whether `path` is the network namespace of a pod this root part made.
     fn owns_netns(&self, path: &Path) -> bool;
     fn create(&self, create: Create) -> Result<Self::Made, String>;
+    /// Whether the volumes of `unit` take long to be given to its user, and so are given before it is
+    /// made ([`Hands::give`]).
+    fn gives_long(&self, _image: &Image, _unit: &Unit) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// The volumes of the unit `id` given to its user, which [`Hands::create`] else does.
+    fn give(&self, _id: &str, _image: &Image, _unit: &Unit) -> Result<(), String> {
+        Err("these hands give nothing".into())
+    }
     /// An exec unit: a command of the node's own, in a cgroup but no container.
     fn exec(&self, id: &str, unit: &Unit, out: File, err: File) -> Result<Self::Made, String>;
     /// The units a run before this one left, and these hands take back, by id with the mark each
@@ -1116,6 +1198,28 @@ pub trait Hands {
     ) -> Vec<String>;
     fn plug(&self, made: &Self::Made, device: &Path) -> Result<(), String>;
     fn unplug(&self, made: &Self::Made, device: &Path) -> Result<(), String>;
+
+    // A root part that is a process of its own (`--split`), and the serving part's side of it.
+    /// What the serving part is told of a unit made.
+    fn facts(&self, _: &Self::Made) -> Facts {
+        Facts::default()
+    }
+    /// The units an earlier run left, but `kept`, removed; those that would not go, with their
+    /// device nodes.
+    fn sweep(&self, _: &BTreeSet<String>) -> Vec<(String, Vec<PathBuf>, Self::Made)> {
+        Vec::new()
+    }
+    /// What only a root part of its own is asked.
+    fn more(&self, _: &Book, _: More, _: Vec<File>) -> Result<(Said, Vec<OwnedFd>), String> {
+        Err("this root part is no process of its own".into())
+    }
+    /// A unit the root part holds, as these hands have one; and which it is, if it is one of those.
+    fn far(&self, _: socket::Held, _: Facts) -> Option<Self::Made> {
+        None
+    }
+    fn held<'m>(&self, _: &'m Self::Made) -> Option<&'m socket::Held> {
+        None
+    }
 
     // The mesh: the node's one WireGuard interface, which is the machine's whatever else these
     // hands are (so these are what they are by default, and a test says another).
@@ -1168,31 +1272,33 @@ pub trait Hands {
     /// only `Commit` writes it: until then the old key is the node's, and `Revert` puts the
     /// interface back on it.
     fn mesh_key(&self, step: KeyStep, key: &Path) -> Result<Option<kith_mesh::Key>, String> {
-        let next = crate::mesh::next_path(key);
-        let (io, read) = (
-            |e: std::io::Error| e.to_string(),
-            |path: &Path| crate::mesh::read_key(path),
-        );
+        let io = |e: std::io::Error| e.to_string();
+        let next = || NEXT.lock().expect("nothing panics holding the next key");
+        let made = || (*next()).ok_or("this kithd made no key that is to replace the mesh's");
         match step {
             KeyStep::Make => {
-                let made = crate::mesh::make_key(&next).map_err(io)?;
-                kith_mesh::public_of(&made).map(Some).map_err(io)
+                let made = crate::mesh::random_key().map_err(io)?;
+                let public = kith_mesh::public_of(&made).map_err(io)?;
+                crate::mesh::write_key(&crate::mesh::next_path(key), &public).map_err(io)?;
+                *next() = Some(made);
+                Ok(Some(public))
             }
             KeyStep::Use => {
-                let new = read(&next).map_err(io)?;
+                let new = made()?;
                 let public = kith_mesh::public_of(&new).map_err(io)?;
                 device(|device| device.set_private_key(&new))?;
                 Ok(Some(public))
             }
             KeyStep::Revert => {
                 // (Only an interface that is not on the file's key is touched: a set expires its sessions.)
-                let old = read(key).map_err(io)?;
+                let old = crate::mesh::read_key(key).map_err(io)?;
                 let public = kith_mesh::public_of(&old).map_err(io)?;
                 let held = DEVICE.lock().expect("nothing panics holding the device").is_some();
                 if held && device(|device| device.public_key())? != public {
                     device(|device| device.set_private_key(&old))?;
                 }
-                match std::fs::remove_file(&next) {
+                *next() = None;
+                match std::fs::remove_file(crate::mesh::next_path(key)) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
                     _ => Ok(None),
                 }
@@ -1200,14 +1306,14 @@ pub trait Hands {
             KeyStep::Commit => {
                 // (Never the file of a key the interface is not running on: that would be a node
                 // that is gone from the mesh at its next start.)
-                let new = read(&next).map_err(io)?;
+                let new = made()?;
                 if device(|device| device.public_key())? != kith_mesh::public_of(&new).map_err(io)? {
                     return Err("the interface is not on the new key".into());
                 }
                 crate::mesh::write_key(key, &new).map_err(io)?;
-                // (The file is the key now: a `mesh.next` left behind is the same key, and the next
-                // `Make` writes over it. An error here would be a refusal of what is done.)
-                let _ = std::fs::remove_file(&next);
+                *next() = None;
+                // (The file is the key now. An error here would be a refusal of what is done.)
+                let _ = std::fs::remove_file(crate::mesh::next_path(key));
                 Ok(None)
             }
         }
@@ -1373,9 +1479,9 @@ pub trait Root {
     // handle is this process's, as for `start`. Each is [`check`]ed, and a unit that is not one
     // made here, or a device no claim granted, is refused.
     //
-    // ponytail: the cgroup is the handle's, which the runtime made from the id; over a socket
-    // (`Socket`) the root part holds the handle itself and the caller's is the id alone (`Held`).
-    // The controller's own units stay in this process until the root part is confined (T-0811).
+    // The cgroup is the handle's, which the runtime made from the id; over a socket (`Socket`) the
+    // root part holds the handle itself and the caller's is the id alone (`Held`, in the
+    // controller's [`Made`]).
     fn kill(&self, made: &mut Self::Made, id: &str) -> Result<(), String>;
     /// A refused or failed delete gives the handle back, unless the unit is gone.
     fn delete(&self, made: Self::Made, id: &str) -> Result<(), (Option<Self::Made>, String)>;
@@ -1398,8 +1504,8 @@ pub struct Direct<'a, H: Hands = Nobody> {
     book: &'a Book,
     /// The node's own policy, unless a test says another.
     policy: Option<Policy>,
-    /// The root part as a process of its own (`--split`): a request that has no handle goes
-    /// there, and is counted and checked there. Only [`Direct::new`] and [`Direct::today`] set it.
+    /// The root part as a process of its own (`--split`): everything goes there, and is counted and
+    /// checked there. Set in the serving part alone ([`serving`]).
     via: Option<&'a Socket>,
 }
 
@@ -1464,6 +1570,10 @@ pub struct Today<'a> {
     /// None for [`Direct::units`], which makes no pod.
     pods: Option<&'a Mutex<Pods>>,
     runtime: Option<&'a Runtime>,
+    /// The units it holds for a serving part, and the rest of what it holds for one: a root part
+    /// that is a process of its own has them ([`serve_split`]).
+    units: Option<&'a socket::Units<Made>>,
+    rest: Option<&'a Rest>,
 }
 
 impl<'a> Today<'a> {
@@ -1473,7 +1583,44 @@ impl<'a> Today<'a> {
 }
 
 impl Hands for Today<'_> {
-    type Made = Handle;
+    type Made = Made;
+
+    fn facts(&self, made: &Made) -> Facts {
+        made.facts()
+    }
+
+    fn sweep(&self, kept: &BTreeSet<String>) -> Vec<(String, Vec<PathBuf>, Made)> {
+        let Some(runtime) = self.runtime else { return Vec::new() };
+        match runtime.cleanup_but(kept) {
+            Ok((old, left)) => {
+                if old > 0 {
+                    eprintln!("kithd: removed {old} unit(s) left by an earlier run");
+                }
+                left.into_iter()
+                    .map(|left| (left.id, left.devices, left.handle.into()))
+                    .collect()
+            }
+            Err(why) => {
+                eprintln!("kithd: removing the units an earlier run left: {why}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn more(&self, book: &Book, more: More, files: Vec<File>) -> Result<(Said, Vec<OwnedFd>), String> {
+        more::act(self, book, more, files)
+    }
+
+    fn far(&self, held: socket::Held, facts: Facts) -> Option<Made> {
+        Some(Made::there(held, facts))
+    }
+
+    fn held<'m>(&self, made: &'m Made) -> Option<&'m socket::Held> {
+        match made {
+            Made::There(there) => Some(&there.held),
+            Made::Here(_) => None,
+        }
+    }
 
     fn pod(
         &self,
@@ -1486,6 +1633,9 @@ impl Hands for Today<'_> {
         owner: &str,
         egress: Option<Vec<kith_mesh::pod::Egress>>,
     ) -> Result<Given, String> {
+        if let Some(rest) = self.rest {
+            rest.own_pod(net, exit.is_some())?;
+        }
         let mut pods = self.pods()?.lock().expect("nothing panics holding the pods");
         pods.given(state, id, namespace, hostname, net, exit, owner, egress)
     }
@@ -1500,7 +1650,7 @@ impl Hands for Today<'_> {
             .is_some_and(|pods| pods.lock().expect("nothing panics holding the pods").owns_netns(path))
     }
 
-    fn create(&self, create: Create) -> Result<Handle, String> {
+    fn create(&self, create: Create) -> Result<Made, String> {
         let runtime = self.runtime.ok_or("this root part has no runtime")?;
         let Create {
             id,
@@ -1509,55 +1659,79 @@ impl Hands for Today<'_> {
             out,
             err,
         } = create;
-        runtime.create(id, image, unit, out, err).map_err(|e| e.to_string())
+        let made = runtime.create(id, image, unit, out, err);
+        made.map(Made::from).map_err(|e| e.to_string())
     }
 
-    fn exec(&self, id: &str, unit: &Unit, out: File, err: File) -> Result<Handle, String> {
+    fn gives_long(&self, image: &Image, unit: &Unit) -> Result<bool, String> {
+        kith_runtime::gives_long(image, unit).map_err(|e| e.to_string())
+    }
+
+    fn give(&self, id: &str, image: &Image, unit: &Unit) -> Result<(), String> {
+        kith_runtime::give(id, image, unit).map_err(|e| e.to_string())
+    }
+
+    fn exec(&self, id: &str, unit: &Unit, out: File, err: File) -> Result<Made, String> {
         let runtime = self.runtime.ok_or("this root part has no runtime")?;
-        runtime.exec(id, unit, out, err).map_err(|e| e.to_string())
+        let made = runtime.exec(id, unit, out, err);
+        made.map(Made::from).map_err(|e| e.to_string())
     }
 
-    fn adopt(&self) -> BTreeMap<String, (Handle, String)> {
-        self.runtime.map(Runtime::adopt).unwrap_or_default()
+    fn adopt(&self) -> BTreeMap<String, (Made, String)> {
+        let taken = self.runtime.map(Runtime::adopt).unwrap_or_default();
+        taken
+            .into_iter()
+            .map(|(id, (handle, mark))| (id, (handle.into(), mark)))
+            .collect()
     }
 
-    fn is(&self, made: &Handle, id: &str) -> bool {
+    fn is(&self, made: &Made, id: &str) -> bool {
         // (`{cgroup_parent}/kith-{id}`, whichever way the runtime made it: created, exec, adopted.)
-        made.cgroup.file_name().and_then(|name| name.to_str()) == Some(&format!("kith-{id}"))
+        made.cgroup().file_name().and_then(|name| name.to_str()) == Some(&format!("kith-{id}"))
     }
 
-    fn start(&self, mut made: Handle, id: &str, mark: &str) -> Result<Handle, (Handle, String)> {
+    fn start(&self, mut made: Made, id: &str, mark: &str) -> Result<Made, (Made, String)> {
         let Some(runtime) = self.runtime else {
             return Err((made, "this root part has no runtime".into()));
         };
         // Written down before it runs: a unit may end kithd at once, and one that ran with no
         // record would be run again by the next.
-        runtime.record(id, &made, mark);
-        match made.start() {
+        let started = made.handle_mut().and_then(|handle| {
+            runtime.record(id, handle, mark);
+            handle.start().map_err(|e| e.to_string())
+        });
+        match started {
             Ok(()) => Ok(made),
-            Err(e) => Err((made, e.to_string())),
+            Err(e) => Err((made, e)),
         }
     }
 
-    fn kill(&self, made: &mut Handle) -> Result<(), String> {
-        made.kill().map_err(|e| e.to_string())
+    fn kill(&self, made: &mut Made) -> Result<(), String> {
+        made.handle_mut()?.kill().map_err(|e| e.to_string())
     }
 
-    fn delete(&self, made: Handle) -> Result<(), (Option<Handle>, String)> {
-        made.delete()
-            .map_err(|undeleted| (undeleted.handle.map(|handle| *handle), undeleted.error.to_string()))
+    fn delete(&self, made: Made) -> Result<(), (Option<Made>, String)> {
+        match made {
+            Made::Here(handle) => handle
+                .delete()
+                .map_err(|undeleted| (undeleted.handle.map(Made::Here), undeleted.error.to_string())),
+            there => {
+                let why = there.handle().err().unwrap_or_default();
+                Err((Some(there), why))
+            }
+        }
     }
 
-    fn tune(&self, made: &Handle, guaranteed: Option<u64>, cpu_millis: Option<u64>, idle: Option<Idle>) -> Vec<String> {
-        kith_runtime::tune(&made.cgroup, guaranteed, cpu_millis, idle)
+    fn tune(&self, made: &Made, guaranteed: Option<u64>, cpu_millis: Option<u64>, idle: Option<Idle>) -> Vec<String> {
+        kith_runtime::tune(made.cgroup(), guaranteed, cpu_millis, idle)
     }
 
-    fn plug(&self, made: &Handle, device: &Path) -> Result<(), String> {
-        made.plug(device).map_err(|e| e.to_string())
+    fn plug(&self, made: &Made, device: &Path) -> Result<(), String> {
+        made.handle()?.plug(device).map_err(|e| e.to_string())
     }
 
-    fn unplug(&self, made: &Handle, device: &Path) -> Result<(), String> {
-        made.unplug(device).map_err(|e| e.to_string())
+    fn unplug(&self, made: &Made, device: &Path) -> Result<(), String> {
+        made.handle()?.unplug(device).map_err(|e| e.to_string())
     }
 }
 
@@ -1580,6 +1754,8 @@ impl<'a> Direct<'a, Today<'a>> {
                 Today {
                     pods: Some(pods),
                     runtime,
+                    units: None,
+                    rest: None,
                 },
                 &BOOK,
             )
@@ -1589,18 +1765,19 @@ impl<'a> Direct<'a, Today<'a>> {
 
 impl Direct<'static, Today<'static>> {
     /// For the Units family alone: the handles are the caller's, and it makes no pod.
-    //
-    // ponytail: a root part of the controller's own process (the one `BOOK` is), and not over the
-    // socket: the controller keeps its handles until the root part is a confined process of its
-    // own (T-0811), when it holds them and the controller names them by id alone (`Held`).
     pub fn units() -> Self {
-        Direct::with(
-            Today {
-                pods: None,
-                runtime: None,
-            },
-            &BOOK,
-        )
+        Direct {
+            via: SPLIT.get(),
+            ..Direct::with(
+                Today {
+                    pods: None,
+                    runtime: None,
+                    units: None,
+                    rest: None,
+                },
+                &BOOK,
+            )
+        }
     }
 }
 
@@ -1684,6 +1861,32 @@ impl<'a, H: Hands> Direct<'a, H> {
             root: nix::unistd::getuid().is_root(),
         }
     }
+
+    /// Whether the unit `id` was made here and is not gone, whoever has it in hand.
+    fn made_here(&self, id: &str) -> bool {
+        let units = self.book.units.lock().expect("nothing panics holding the book");
+        units.contains(id)
+    }
+
+    /// The volumes of the unit `id` given to its user before it is made ([`Hands::give`]), if a unit
+    /// may be made as `unit` is ([`check_unit`]).
+    fn give(&self, id: &str, image: &Image, unit: &Unit) -> Result<(), String> {
+        check_unit(id, unit, &self.ground(), &|path| self.hands.owns_netns(path))?;
+        self.hands.give(id, image, unit)
+    }
+}
+
+impl<H: Hands> Direct<'_, H> {
+    /// The root part's process and the unit it holds, where `made` is one of those.
+    fn there<'m>(&self, made: &'m H::Made) -> Option<(&Socket, &'m socket::Held)> {
+        Some((self.via?, self.hands.held(made)?))
+    }
+
+    /// A unit the root part's process made, as these hands have it.
+    fn taken(&self, socket: &Socket, id: &str, held: socket::Held) -> Result<H::Made, String> {
+        let made = self.hands.far(held, socket.facts(id));
+        made.ok_or_else(|| "these hands hold no unit of another process's".into())
+    }
 }
 
 impl<H: Hands> Root for Direct<'_, H> {
@@ -1698,6 +1901,10 @@ impl<H: Hands> Root for Direct<'_, H> {
     }
 
     fn create(&self, create: Create) -> Result<H::Made, String> {
+        if let Some(socket) = self.via {
+            let id = create.id.to_string();
+            return socket.create(create).and_then(|held| self.taken(socket, &id, held));
+        }
         self.book.count(Kind::Create);
         check_create(&create, &self.ground(), &|path| self.hands.owns_netns(path))?;
         let id = create.id.to_string();
@@ -1708,6 +1915,10 @@ impl<H: Hands> Root for Direct<'_, H> {
     }
 
     fn exec(&self, id: &str, unit: &Unit, out: File, err: File) -> Result<H::Made, String> {
+        if let Some(socket) = self.via {
+            let held = socket.exec(id, unit, out, err)?;
+            return self.taken(socket, id, held);
+        }
         self.book.count(Kind::Create);
         check_unit(id, unit, &self.ground(), &|path| self.hands.owns_netns(path))?;
         let made = self.hands.exec(id, unit, out, err)?;
@@ -1716,6 +1927,13 @@ impl<H: Hands> Root for Direct<'_, H> {
     }
 
     fn adopt(&self) -> BTreeMap<String, (H::Made, String)> {
+        if let Some(socket) = self.via {
+            let taken = socket.adopt().into_iter().filter_map(|(id, (held, mark))| {
+                let made = self.taken(socket, &id, held).ok()?;
+                Some((id, (made, mark)))
+            });
+            return taken.collect();
+        }
         let mut taken = self.hands.adopt();
         taken.retain(|id, _| match self.book.made(id.clone()) {
             Ok(()) => true,
@@ -1728,6 +1946,12 @@ impl<H: Hands> Root for Direct<'_, H> {
     }
 
     fn start(&self, made: H::Made, id: &str, mark: &str) -> Result<H::Made, (H::Made, String)> {
+        if let Some((socket, held)) = self.there(&made) {
+            return match socket.start(held.clone(), id, mark) {
+                Ok(_) => Ok(made),
+                Err((_, why)) => Err((made, why)),
+            };
+        }
         self.book.count(Kind::Start);
         let plain = !mark.is_empty() && mark.len() <= 256 && mark.chars().all(|c| c.is_ascii_alphanumeric());
         let refused =
@@ -1739,12 +1963,21 @@ impl<H: Hands> Root for Direct<'_, H> {
     }
 
     fn kill(&self, made: &mut H::Made, id: &str) -> Result<(), String> {
+        if let Some((socket, held)) = self.there(made) {
+            return socket.kill(&mut held.clone(), id);
+        }
         self.unit(Kind::Kill, Request::Kill { id: id.into() })?;
         self.bound(made, id)?;
         self.hands.kill(made)
     }
 
     fn delete(&self, made: H::Made, id: &str) -> Result<(), (Option<H::Made>, String)> {
+        if let Some((socket, held)) = self.there(&made) {
+            // (Back only where the root part still has it.)
+            let deleted = socket.delete(held.clone(), id);
+            crate::split::deleted(id, deleted.is_ok());
+            return deleted.map_err(|(held, why)| (held.map(|_| made), why));
+        }
         let refused = self
             .unit(Kind::Delete, Request::Delete { id: id.into() })
             .and_then(|()| self.bound(&made, id));
@@ -1767,6 +2000,9 @@ impl<H: Hands> Root for Direct<'_, H> {
         cpu_millis: Option<u64>,
         idle: Option<Idle>,
     ) -> Result<Vec<String>, String> {
+        if let Some((socket, held)) = self.there(made) {
+            return socket.tune(held, id, guaranteed, cpu_millis, idle);
+        }
         self.unit(
             Kind::Tune,
             Request::Tune {
@@ -1781,6 +2017,9 @@ impl<H: Hands> Root for Direct<'_, H> {
     }
 
     fn plug(&self, made: &H::Made, id: &str, device: &Path) -> Result<(), String> {
+        if let Some((socket, held)) = self.there(made) {
+            return socket.plug(held, id, device);
+        }
         self.unit(
             Kind::Plug,
             Request::Plug {
@@ -1793,6 +2032,9 @@ impl<H: Hands> Root for Direct<'_, H> {
     }
 
     fn unplug(&self, made: &H::Made, id: &str, device: &Path) -> Result<(), String> {
+        if let Some((socket, held)) = self.there(made) {
+            return socket.unplug(held, id, device);
+        }
         self.unit(
             Kind::Unplug,
             Request::Unplug {
@@ -1932,13 +2174,7 @@ impl<H: Hands> Direct<'_, H> {
             Request::Volume { volume } | Request::Open { volume } | Request::Restore { volume } => volume,
             _ => return Err("not a request of the volumes".into()),
         };
-        let dir = Dir {
-            namespace: volume.namespace,
-            name: volume.name,
-            path: volume.path,
-            node: String::new(),
-            encrypted: volume.encrypted,
-        };
+        let dir = volume.dir();
         crate::volumes::host_dir_under(&state, &dir, &self.policy()).map(Reply::Dir)
     }
 
@@ -1973,6 +2209,7 @@ impl<H: Hands> Direct<'_, H> {
             Request::Run { .. } => Kind::Run,
             Request::ServiceAddresses { .. } => Kind::Services,
             Request::ServiceTable { .. } => Kind::Table,
+            Request::More(_) => Kind::More,
         });
         // (Where run is off that is what is said, not the shape of what was asked.)
         if matches!(request, Request::Run { .. })
@@ -1981,10 +2218,14 @@ impl<H: Hands> Direct<'_, H> {
             return Err(why);
         }
         check(&request)?;
-        if !files.is_empty() && !matches!(request, Request::Unpack { .. }) {
+        if !files.is_empty() && !matches!(request, Request::Unpack { .. } | Request::More(_)) {
             return Err("only an unpack comes with files".into());
         }
         match request {
+            Request::More(more) => self
+                .hands
+                .more(self.book, *more, files)
+                .map(|(said, fds)| Reply::More(said, fds)),
             Request::Kill { .. }
             | Request::Delete { .. }
             | Request::Tune { .. }
@@ -2045,36 +2286,47 @@ impl<H: Hands> Direct<'_, H> {
     }
 }
 
-/// `--split`: from here the requests of [`Direct::new`] and [`Direct::today`] that have no handle
-/// cross a socket pair. Returns the root part's end, for [`serve_split`]. Once only.
-pub fn split() -> std::io::Result<std::os::fd::OwnedFd> {
-    let (socket, theirs) = Socket::pair(socket::DEADLINE)?;
+/// This process is the serving part: from here every [`Direct`] asks over these five sockets
+/// ([`socket::Lane`]). Once only.
+pub fn serving(lanes: [OwnedFd; 5]) -> Result<(), String> {
     SPLIT
-        .set(socket)
-        .map_err(|_| std::io::Error::other("the root part is split already"))?;
-    Ok(theirs)
+        .set(Socket::lanes(lanes))
+        .map_err(|_| "the root part is split already".into())
 }
 
-/// The serving part's end closed: the root part returns from [`serve_split`] alone, and kithd
-/// ends with it. (The `confine-probe` build's hook, for ci/vm/privilege.sh.)
-#[cfg(feature = "confine-probe")]
-pub fn end_split() {
-    if let Some(socket) = SPLIT.get() {
-        socket.hangup();
-    }
+/// What an earlier run left that would not go, as the root part said when the units were taken back.
+pub fn remains() -> Vec<(String, Vec<PathBuf>, Made)> {
+    let Some(socket) = SPLIT.get() else { return Vec::new() };
+    let left = socket.remains().into_iter();
+    left.map(|(id, (devices, facts))| (id.clone(), devices, Made::there(socket::Held(id), facts)))
+        .collect()
 }
 
-/// The root part of this node on its end of the socket pair: serves until the serving part's end
-/// is closed. (A thread of this process until the root part is a process of its own: T-0811.)
-pub fn serve_split(pods: &Mutex<Pods>, end: std::os::fd::OwnedFd) {
+/// What the root part holds, for all of its serving part's sockets.
+pub struct Holding {
+    pub pods: Mutex<Pods>,
+    pub runtime: Result<Runtime, String>,
+    pub units: socket::Units<Made>,
+    pub rest: Rest,
+}
+
+/// The root part of this node on its end of one of the sockets: serves until the serving part's end
+/// is closed.
+pub fn serve_split(holding: &Holding, end: OwnedFd) {
     let root = Direct::with(
         Today {
-            pods: Some(pods),
-            runtime: None,
+            pods: Some(&holding.pods),
+            runtime: holding.runtime.as_ref().ok(),
+            units: Some(&holding.units),
+            rest: Some(&holding.rest),
         },
         &BOOK,
     );
-    socket::serve(&root, end, &Limits::default());
+    let limits = Limits {
+        confined: true,
+        ..Limits::default()
+    };
+    socket::serve_units(&root, end, &limits, &holding.units);
 }
 
 /// An image unpacked from its `manifest` and the layer `files`, as the root part of this node
@@ -2121,6 +2373,9 @@ fn asked_of_volumes(state: &Path, request: Request) -> Result<Reply, String> {
     }
     #[cfg(not(test))]
     {
+        if crate::split::serving() && !matches!(request, Request::VolumeGone { .. }) {
+            return Err(crate::split::lacks("a Volume's files read or written by kithd"));
+        }
         let _ = state;
         Direct::new().request(request)
     }
@@ -2138,6 +2393,15 @@ fn dir_of(state: &Path, request: Request) -> Result<crate::volumes::VolumeDir, S
 /// descriptor, so it is read where it was taken: keep it for as long as it is used.
 pub fn volume(state: &Path, dir: &Dir) -> Result<crate::volumes::VolumeDir, String> {
     dir_of(state, Request::Volume { volume: Place::of(dir) })
+}
+
+/// The directory of the Volume `dir` as a unit mounts it: its path, and what it is held by where this
+/// process is the one that makes the unit. (A root part of its own opens it as it makes the unit.)
+pub fn mounted(state: &Path, dir: &Dir) -> Result<(PathBuf, Option<kith_runtime::Held>), String> {
+    match crate::split::serving() {
+        true => more::path(More::Volume(Place::of(dir))).map(|path| (path, None)),
+        false => volume(state, dir).map(crate::controller::held_volume),
+    }
 }
 
 /// The directory of the Volume `dir` to write into (an upload, a replica's copy): the files made
@@ -2160,6 +2424,9 @@ pub fn volume_gone(state: &Path, dir: &Dir) -> Result<(), String> {
 /// Whether this node runs an app for a caller, as the root part has it: `Ok` or why not. The
 /// program is started by the caller.
 pub fn run(via: &str, argv: &[String]) -> Result<(), String> {
+    if crate::split::serving() {
+        return Err(crate::split::lacks("`kith run`"));
+    }
     let (via, argv) = (via.into(), argv.to_vec());
     Direct::new().request(Request::Run { via, argv }).map(drop)
 }
@@ -2168,11 +2435,21 @@ pub fn run(via: &str, argv: &[String]) -> Result<(), String> {
 /// for the first container of a pod, and not for the next (what was told is kept, until the pod
 /// goes). The lock on the pods is not held while the root part is asked.
 pub fn pod<R: Root>(root: &R, pods: &Mutex<Pods>, ask: Request) -> Result<Given, String> {
-    let Request::Pod { id, hostname, exit, .. } = &ask else {
+    let Request::Pod {
+        id,
+        hostname,
+        exit,
+        owner,
+        egress,
+        ..
+    } = &ask
+    else {
         return Err("not a request for a pod".into());
     };
     let tunnel = exit.as_ref().map(|(tunnel, _)| *tunnel);
     let (id, hostname) = (id.clone(), hostname.clone());
+    // (What a serving part of its own keeps of a pod: in one process the root part's is the same.)
+    let of = crate::split::serving().then(|| (owner.clone(), egress.clone()));
     if let Some(told) = pods
         .lock()
         .expect("nothing panics holding the pods")
@@ -2183,9 +2460,11 @@ pub fn pod<R: Root>(root: &R, pods: &Mutex<Pods>, ask: Request) -> Result<Given,
     let Reply::Pod(given) = root.request(ask)? else {
         return Err("the root part answered a request for a pod with something else".into());
     };
-    pods.lock()
-        .expect("nothing panics holding the pods")
-        .remember(&id, tunnel, &given);
+    let mut pods = pods.lock().expect("nothing panics holding the pods");
+    if let Some((owner, egress)) = of {
+        pods.known(&id, &given, tunnel, &owner, egress);
+    }
+    pods.remember(&id, tunnel, &given);
     Ok(given)
 }
 
@@ -2297,6 +2576,8 @@ mod tests {
     use crate::scratch::Scratch;
     use std::path::Path;
 
+    mod split;
+
     fn ask(address: &str, port: u16, proto: Proto) -> Request {
         Request::Bind {
             address: address.parse().unwrap(),
@@ -2323,16 +2604,34 @@ mod tests {
         let _guard = crate::levels::tests::KERNEL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = crate::scratch::Scratch::new("mesh-restart");
         let key = dir.join("mesh.key");
-        let device = "wg-rotate";
-        let up = || Nobody.mesh_up(device, &key, 33131, Ipv6Addr::from(0xfd00u128 << 112 | 1));
+        let device_name = "wg-rotate";
+        let up = || Nobody.mesh_up(device_name, &key, 33131, Ipv6Addr::from(0xfd00u128 << 112 | 1));
         let original = up().unwrap();
         let new = Nobody.mesh_key(KeyStep::Make, &key).unwrap().unwrap();
         assert!(new != original);
         assert!(Nobody.mesh_key(KeyStep::Use, &key).unwrap() == Some(new));
         // A new process starts with no handle. The kernel retains the interface.
-        DEVICE.lock().unwrap().take();
+        let again = || {
+            DEVICE.lock().unwrap().take();
+            NEXT.lock().unwrap().take()
+        };
+        let private = again().unwrap();
+        // (What it knows it by is the public half alone: the private one is in no file.)
+        let next = crate::mesh::next_path(&key);
+        assert!(crate::mesh::read_key(&next).unwrap() == new && new != private);
         let restored = up().unwrap();
         assert!(restored == original);
+        // The private key, as a kithd before this one left it there.
+        device(|device| device.set_private_key(&private)).unwrap();
+        again();
+        crate::mesh::write_key(&next, &private).unwrap();
+        assert!(up().unwrap() == original);
+        // And an interface on a key that nothing here names is another's.
+        device(|device| device.set_private_key(&private)).unwrap();
+        again();
+        std::fs::remove_file(&next).unwrap();
+        assert!(up().unwrap_err().contains("different key"));
+        *DEVICE.lock().unwrap() = kith_mesh::Device::open(device_name).unwrap();
         DEVICE.lock().unwrap().take().unwrap().remove().unwrap();
     }
 
@@ -2492,6 +2791,7 @@ mod tests {
                 hostname: hostname.into(),
                 files: [dir.join("resolv.conf"), dir.join("hosts")],
                 address: "10.0.0.2".parse().unwrap(),
+                number: 2,
             })
         }
 
@@ -2506,8 +2806,20 @@ mod tests {
             path == Path::new(NETNS)
         }
 
+        fn gives_long(&self, _: &Image, unit: &Unit) -> Result<bool, String> {
+            let long = self.failing.lock().unwrap().contains(&"gives_long");
+            Ok(long && unit.mounts.iter().any(|mount| mount.give))
+        }
+
+        fn give(&self, _: &str, _: &Image, _: &Unit) -> Result<(), String> {
+            self.slow("give")
+        }
+
         fn create(&self, create: Create) -> Result<String, String> {
             self.said("create");
+            if self.failing.lock().unwrap().contains(&"create_late") {
+                std::thread::sleep(self.took.unwrap_or_default());
+            }
             if create.unit.mounts.iter().any(|mount| mount.held.is_some()) {
                 self.said("create_held");
             }
@@ -2537,6 +2849,11 @@ mod tests {
 
         fn kill(&self, _: &mut String) -> Result<(), String> {
             self.said("kill");
+            for (how, times) in [("kill_late", 1), ("kill_long", 6)] {
+                if self.failing.lock().unwrap().contains(&how) {
+                    std::thread::sleep(self.took.unwrap_or_default() * times);
+                }
+            }
             Ok(())
         }
 
@@ -3002,18 +3319,39 @@ mod tests {
             s("volumes/ns/vol"),
             s("volumes/ns/vol/deeper"),
             s("remote/node/ns/vol"),
-            s("replicas/w_a_b_0/files/c/0"),
             s("replicas/w_a_b_0/scratch/tmp"),
             s("seats/one"),
-            m("replicas/w_a_b_0/files/c/0"),
             m("replicas/w_a_b_0/scratch/tmp"),
-            m("replicas/w_a_b_0/identity/c"),
         ];
         for host in &mine {
             assert_eq!(refused(&with(host, true), &g), None, "{}", host.display());
         }
+        // What kithd writes for it: given to its user the same, and only read.
+        let written = [
+            s("replicas/w_a_b_0/files/c/0"),
+            m("replicas/w_a_b_0/files/c/0"),
+            m("replicas/w_a_b_0/identity/c"),
+        ];
+        let reads = |host: &Path, give: bool| Unit {
+            mounts: vec![Mount {
+                give,
+                read_only: true,
+                ..mount(host, "/data")
+            }],
+            ..plain()
+        };
+        for host in &written {
+            for give in [false, true] {
+                assert_eq!(refused(&reads(host, give), &g), None, "{}", host.display());
+                let why = refused(&with(host, give), &g).unwrap_or_else(|| panic!("{} to write", host.display()));
+                assert!(why.contains("read-only"), "{why}");
+            }
+        }
         // A rolling update's second generation (`w_a_b_0b`, a pod of its own) mounts what the
         // replica keeps, under the first's name, as the first does.
+        for host in &written {
+            assert_eq!(refused_as("w_a_b_0b_c", &reads(host, true), &g), None);
+        }
         for host in &mine {
             assert_eq!(
                 refused_as("w_a_b_0b_c", &with(host, true), &g),
@@ -5497,12 +5835,12 @@ mod tests {
             // The same peer is served still, with the files it has to bring.
             raw_ask(&end, 10, &create, &[file.as_fd(), file.as_fd()]);
             let (back, _) = raw_back(&end).unwrap();
-            assert_eq!(back["said"], json!({"Ok": "Done"}), "{back}");
+            assert_eq!(back["said"]["Ok"]["Made"]["pid"], 0, "{back}");
             // A pipe and a socket are a unit's output too.
             let exec = json!({"Exec": {"id": "w_a_b_0_y", "unit": plain()}});
             raw_ask(&end, 11, &exec, &[pipe.as_fd(), file.as_fd()]);
             let (back, _) = raw_back(&end).unwrap();
-            assert_eq!(back["said"], json!({"Ok": "Done"}), "{back}");
+            assert_eq!(back["said"]["Ok"]["Made"]["pid"], 0, "{back}");
         });
         assert_eq!(root.hands.reached(), ["create", "exec"]);
     }
@@ -5673,6 +6011,8 @@ mod tests {
             assert!(why.contains("in time"), "{why}");
             assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
             drop(stuck);
+            // (Another thread answers the next: on a machine that is busy, later than that.)
+            socket.deadline = Duration::from_secs(30);
             // The lock is let go: the next call is answered.
             let tcp = socket_of(socket.request(ask("127.0.0.1", 0, Proto::Tcp)));
             assert!(TcpListener::from(tcp).local_addr().is_ok());

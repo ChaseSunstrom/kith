@@ -2613,13 +2613,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         let wanted = cli.context.is_some() || (cli.store.is_none() && cli.server.is_none() && cli.socket.is_none());
         let chosen = match (wanted, cli.context.is_some()) {
             (true, true) => context::pick(&context::file()?, cli.context.as_deref())?,
-            // (The file's own current context is not asked for: one that cannot be read is said, and kith goes on without it.)
-            (true, false) => context::file()
-                .and_then(|file| context::pick(&file, None))
-                .unwrap_or_else(|e| {
-                    eprintln!("kith: {e} (going on without a context)");
-                    None
-                }),
+            // (No HOME is no file, as for a service. A file that is there and cannot be used ends it:
+            // what was meant for its cluster would change the one on this machine.)
+            (true, false) => match context::file() {
+                Ok(file) => context::pick(&file, None).map_err(|e| {
+                    let repair = context::repair(&file);
+                    format!("{e} ({repair}; --socket PATH calls the kithd of this machine)")
+                })?,
+                Err(_) => None,
+            },
             (false, _) => None,
         };
         // (An explicit --socket is not sent to a context's server.)
@@ -3351,7 +3353,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 format!("{e}\nNo recovery key was shown. If {name} made one before this failed, the key it had opens it no more: run this again while {name} runs.")
             })?;
             println!(
-                "{name}'s recovery key, shown this once and kept nowhere: write it down. Typed at {name}'s console when it starts and no node hands its key out, it opens its state; the key {name} had before opens it no more.\n\n    {}\n",
+                "{name}'s recovery key, shown this once and kept nowhere: write it down. Typed at {name}'s console when it starts and no node hands its key out, it opens its state; the key {name} had before opens it no more (where {name}'s policy has `wipe` off, it does until this one is typed there once).\n\n    {}\n",
                 made["recovery"].as_str().unwrap_or_default()
             );
         }
@@ -3614,8 +3616,6 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             if !node_key && made["key"].as_str().is_some_and(|key| !key.is_empty()) {
                 eprintln!("kith: kithd made this key itself (an older kithd): its private half was on the node");
             }
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
             let files = [
                 (format!("{name}.key"), key.as_str()),
                 (format!("{name}.crt"), made["cert"].as_str().unwrap_or_default()),
@@ -3624,10 +3624,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             for (file, text) in files {
                 let path = out.join(file);
                 // (The mode is for the key; it does the others no harm.)
-                let mut options = std::fs::OpenOptions::new();
-                let opened = options.write(true).create(true).truncate(true).mode(0o600).open(&path);
-                let written = opened.and_then(|mut file| file.write_all(text.as_bytes()));
-                written.map_err(|e| format!("error: writing {}: {e}", path.display()))?;
+                context::write_private(&path, text).map_err(|e| format!("error: writing {}: {e}", path.display()))?;
             }
             let out = out.display();
             println!(

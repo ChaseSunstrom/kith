@@ -158,13 +158,15 @@ impl Device {
     }
 
     /// Restore the committed key after a restart. A crash may have left
-    /// the device unconfigured, or on the next key between Use and Commit.
+    /// the device unconfigured, or on the next key between Use and Commit
+    /// (`next`: its public half, or the private key as earlier kithds kept it).
     /// No other configured link belongs to this state directory.
     pub fn resume(name: &str, key: &Key, next: Option<&Key>, port: u16, address: Ipv6Addr) -> Result<Device> {
         let mut device = Device::make(name)?;
         if !device.created()
             && let Some(active) = device.configured_key()?
             && active != public_of(key)?
+            && next != Some(&active)
             && Some(active) != next.map(public_of).transpose()?
         {
             return Err(Error::new(
