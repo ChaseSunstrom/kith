@@ -230,6 +230,9 @@ impl VisibleKinds {
                 Value::Null => json!({ "type": "object" }),
                 schema => schema,
             };
+            if !spec["statusSchema"].is_null() {
+                schema["properties"]["status"] = spec["statusSchema"].take();
+            }
             // (The form of a resource of another version is drawn from that one's schema.)
             let mut versions = serde_json::Map::new();
             for other in spec["versions"].as_array_mut().into_iter().flatten() {
@@ -410,13 +413,19 @@ mod tests {
     /// A kind of several versions gives a form for each, by the apiVersion a resource of it has.
     #[test]
     fn ui_schemas_have_each_version_of_a_kind() {
-        let two = format!("{GAME}  versions:\n    - {{ version: v2, schema: {{ type: object, required: [maps] }} }}\n");
+        let two = format!(
+            "{GAME}  statusSchema: {{ type: object, required: [players] }}\n  versions:\n    \
+             - {{ version: v2, schema: {{ type: object, required: [maps] }} }}\n"
+        );
         let store = store(&two);
         let all = kinds(&store, &Grants::of(&Caller::Admin, &store));
         let game = all.last().unwrap();
         assert_eq!(game["schema"]["properties"]["spec"]["required"], json!(["map"]));
         let other = &game["versions"]["games.example.com/v2"];
         assert_eq!(other["properties"]["spec"]["required"], json!(["maps"]));
+        for schema in [&game["schema"], other] {
+            assert_eq!(schema["properties"]["status"]["required"], json!(["players"]));
+        }
         assert_eq!(other["properties"]["apiVersion"]["const"], "games.example.com/v2");
         assert!(other["$defs"]["Metadata"].is_object());
         assert_eq!(game["versions"].as_object().unwrap().len(), 1);

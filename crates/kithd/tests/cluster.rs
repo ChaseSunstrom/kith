@@ -872,9 +872,10 @@ fn a_packages_big_file_outlives_the_leader() {
 }
 
 /// While one of three nodes is not updated yet, an updated one that leads keeps a Package's big file
-/// as text, which the older one reads when it is back, and refuses the new fields with what to wait
-/// for. Once that one is updated too, the file is a blob and the fields are taken.
-#[ignore = "set KITHD_OLDER to a kithd whose newest format is 10 or 11"]
+/// as text, which the older one reads when it is back, and the new fields are in no store, whichever
+/// node is asked and whichever leads. Once that one is updated too, the file is a blob and the fields
+/// are taken.
+#[ignore = "set KITHD_OLDER to a kithd whose newest format is 10"]
 #[test]
 fn an_older_node_holds_back_what_it_cannot_read() {
     let older = std::env::var("KITHD_OLDER").expect("KITHD_OLDER");
@@ -896,6 +897,36 @@ fn an_older_node_holds_back_what_it_cannot_read() {
     });
     let marked = |mark: &str| running_log_entries(&beta).is_some_and(|log| log.contains(mark));
     wait_for("the format the older one reads", || marked("\"MarkDrain\""));
+    // A Source with a new field, asked for at `node` as it is and with null for a value: what is said.
+    let git = "\"git\":{\"url\":\"https://git.invalid/r\"";
+    let ask_for = |node: &Node, spec: &str| {
+        let head = "{\"apiVersion\":\"kith.dev/v1\",\"kind\":\"Source\",\"metadata\":{\"name\":\"s\"}";
+        let mut curl = Command::new("curl");
+        curl.current_dir(&node.dir).args(["--unix-socket", "kithd.sock"]);
+        let body = format!("[{head},\"spec\":{{{spec}}}}}]");
+        ask(curl, "POST", "http://kithd/v1/apply", &[], Some(&body))
+    };
+    let new = [
+        format!("{git},\"signers\":[\"k\"]}}"),
+        format!("{git}}},\"credentials\":null"),
+    ];
+    let in_no_store = |nodes: &[&Node], what: &str| {
+        // (What was asked before this is in each store, if it was ever taken.)
+        let after = format!("apiVersion: kith.dev/v1\nkind: Namespace\nmetadata: {{ name: {what} }}\nspec: {{}}\n");
+        std::fs::write(beta.dir.join("after.yaml"), after).unwrap();
+        beta.ok(&["apply", "-f", "after.yaml"]);
+        for node in nodes {
+            wait_for(what, || node.kith(&["get", &format!("namespace/{what}")]).0 == 0);
+            assert_ne!(node.kith(&["get", "source/s"]).0, 0, "{what}: {}", node.dir.display());
+        }
+    };
+    for spec in &new {
+        for node in [&alpha, &beta] {
+            let (code, said) = ask_for(node, spec);
+            assert_ne!(code, "200", "an older leader: {said}");
+        }
+    }
+    in_no_store(&[&alpha, &beta, &gamma], "older-leads");
     alpha.stop();
     wait_for("an updated leader", || {
         let said = status(&beta);
@@ -933,6 +964,16 @@ fn an_older_node_holds_back_what_it_cannot_read() {
             .1
             .contains(&text)
     });
+    for spec in &new {
+        for node in [&alpha, &beta] {
+            let (code, said) = ask_for(node, spec);
+            assert!(
+                code != "200" && said.contains("after every node is updated"),
+                "{code} {said}"
+            );
+        }
+    }
+    in_no_store(&[&alpha, &beta, &gamma], "older-follows");
     assert!(!marked("\"MarkFields\""));
 
     alpha.stop();

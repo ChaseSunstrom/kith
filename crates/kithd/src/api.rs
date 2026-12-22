@@ -679,36 +679,6 @@ fn api_asks(store: &Store, resources: &[Resource]) -> Result<(), String> {
     access::control_stays(store, &nodes)
 }
 
-/// Fields that came with a store format are taken from its mark on: a member that has not been updated
-/// refuses them when it applies the entry, and its store would part from the others'.
-fn understood(store: &Store, resources: &[Resource]) -> Result<(), String> {
-    const NEW: [(&str, &str); 4] = [
-        ("Source", "/credentials"),
-        ("Source", "/git/signers"),
-        ("KindDefinition", "/statusSchema"),
-        ("KindDefinition", "/versions"),
-    ];
-    if crate::own_writes::decided_at(store, kith_store::FIELDS) {
-        return Ok(());
-    }
-    let new = |resource: &Resource, (kind, at): &(&str, &str)| {
-        resource.kind == *kind && resource.spec.pointer(at).is_some_and(|value| !value.is_null())
-    };
-    for resource in resources {
-        if let Some((_, at)) = NEW.iter().find(|field| new(resource, field)) {
-            return Err(format!(
-                "{}: spec{} can be used only after every node is updated: one that is not would refuse it (the store \
-                 is in format {}, and the field comes with format {})",
-                resource.key(),
-                at.replace('/', "."),
-                kith_store::format_of(store),
-                kith_store::FIELDS,
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// What every write of `resources` is asked, whichever way it comes in: a dry run (`plan`) and the
 /// write itself (`submit_as`) both ask it, so a dry run refuses what the apply refuses, in the same
 /// words (`prefix`: this cluster's, the one its Services' addresses are drawn from).
@@ -717,7 +687,7 @@ pub(crate) fn admissible(
     resources: &[Resource],
     prefix: Option<std::net::Ipv6Addr>,
 ) -> Result<(), String> {
-    understood(store, resources)?;
+    kith_store::fields::understood(store, resources)?;
     crate::blobs::references_kept(store, resources)?;
     crate::exits::admitted(store, resources)?;
     crate::ingress::lan_admitted(store, resources)?;

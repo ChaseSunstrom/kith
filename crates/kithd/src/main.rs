@@ -17,9 +17,9 @@ mod blocklist;
 mod claims;
 mod clock;
 mod cluster;
+mod commits;
 // The serving part's confinement: in unit tests and in the `confine-probe` build, in no release.
 // Nothing applies it to a live serving part yet (docs/adr-privilege.md, "Built so far").
-mod commits;
 #[cfg(any(test, feature = "confine-probe"))]
 mod confine;
 mod continuity;

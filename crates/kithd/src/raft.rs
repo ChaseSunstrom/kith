@@ -1203,6 +1203,11 @@ impl Shared {
     /// ([`Command::check_depth`]), which is asked of every proposal, whichever way it came in.
     fn proposal(&self, mut command: Command) -> Result<Command, String> {
         command.check_depth()?;
+        // (Asked again of what another node passed on: one that is not updated yet knows of no format.)
+        if !command.applied().is_empty() {
+            let state = self.store.lock().expect("a handler panicked holding the store");
+            kith_store::fields::understood(&state.store, command.applied())?;
+        }
         if matches!(command, Command::Register { .. }) {
             return Err("a roaming registration needs the CA node's signature".into());
         }
@@ -4414,6 +4419,86 @@ mod tests {
             "{said:?}"
         );
         assert!(!holds(&shared, "ConfigMap/default/via-4") && holds(&shared, "ConfigMap/default/via-1"));
+    }
+
+    /// A field that came with a format is refused until its mark whichever way it comes in, with a value
+    /// or with null: over the API and in a dry run, from a controller, a Source or a Release, as a node's
+    /// own write, and passed on by another node, which may be one that is not updated yet.
+    #[tokio::test]
+    async fn every_way_in_refuses_a_field_before_its_format() {
+        use crate::cluster::pinned_peer::{at, node};
+        use crate::cluster::{Cluster, listen, node_router};
+        let (shared, ca) = leading("new-field", &["new-field-f"]).await;
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = listen(tcp, pki::server_config(&node(&ca, "new-field-c")).unwrap()).unwrap();
+        let app = node_router(shared.clone()).into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let client = Cluster::new(node(&ca, "new-field-f"), None).unwrap();
+        let client = client.to(&at("new-field-c", &address, None)).unwrap();
+        let passed = async |command: Command| {
+            let call = client.post(format!("https://{address}/v1/raft/write")).json(&command);
+            let said = call.header(access::FOR, "local socket").send().await.unwrap();
+            let said = said.text().await.unwrap();
+            match serde_json::from_str::<Option<(Reply, u64)>>(&said).unwrap().unwrap() {
+                (Ok(_), _) => "taken".to_string(),
+                (Err(why), _) => why.to_string(),
+            }
+        };
+        shared.write_at(Command::MarkDrain).await.unwrap();
+        let api = |said: Result<Vec<kith_api::store::Change>, crate::api::ApiError>| match said {
+            Ok(_) => "taken".to_string(),
+            Err(crate::api::ApiError::Store(why)) => why.to_string(),
+            Err(_) => "refused for something else".to_string(),
+        };
+        let log = |said: Result<Done, Error>| said.map_or_else(|why| why.to_string(), |_| "taken".to_string());
+        let mut asked = 0;
+        for field in kith_store::fields::NEW {
+            for kind in field.kinds {
+                for value in [serde_json::json!(null), serde_json::json!([])] {
+                    let resource = serde_json::json!({
+                        "apiVersion": "kith.dev/v1", "kind": kind, "metadata": { "name": "n" },
+                        "spec": field.around(value),
+                    });
+                    let resources: Vec<kith_api::Resource> = vec![serde_json::from_value(resource).unwrap()];
+                    let apply = || Command::Apply {
+                        resources: resources.clone(),
+                        at: 1,
+                    };
+                    let here = shared.submit_node_here(apply()).await;
+                    let alone = shared.write_here(apply()).await;
+                    let ways = [
+                        (
+                            "API",
+                            api(crate::api::applied(&shared, &Caller::Admin, resources.clone()).await),
+                        ),
+                        (
+                            "dry run",
+                            api(crate::api::plan(&shared, &Caller::Admin, resources.clone()).await),
+                        ),
+                        ("controller", log(shared.submit(apply()).await)),
+                        ("node", log(shared.submit_node(apply()).await)),
+                        ("Source", here.map_or_else(|why| why.to_string(), |_| "taken".into())),
+                        ("leader", alone.map_or_else(|why| why, |_| "taken".into())),
+                        ("log", log(shared.write(apply()).await)),
+                        ("another node", passed(apply()).await),
+                    ];
+                    for (way, said) in ways {
+                        let sentence = format!("spec.{} can be used only after every node is updated", field.at);
+                        assert!(said.contains(&sentence), "{kind}, {way}: {said}");
+                        asked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(asked % 16, 0);
+        assert!(asked >= 64);
+        assert!(!holds(&shared, "Source/default/n") && !holds(&shared, "KindDefinition/n"));
+        shared.write_at(Command::MarkFields).await.unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: n }\n\
+                      spec: { git: { url: 'https://git.example/r', signers: [k] } }\n";
+        let resources = vec![kith_api::Resource::from_source(source).unwrap().remove(0).unwrap()];
+        assert_eq!(passed(Command::Apply { resources, at: 1 }).await, "taken");
     }
 
     /// The store's format is changed only by the leader's own `tend_format`, and a signed entry is

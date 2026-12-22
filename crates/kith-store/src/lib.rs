@@ -14,6 +14,7 @@
 #![allow(clippy::result_large_err)]
 
 mod authority;
+pub mod fields;
 mod log;
 mod machine;
 #[cfg(test)]
@@ -324,6 +325,15 @@ fn map_depth(fields: &serde_json::Map<String, serde_json::Value>) -> usize {
 }
 
 impl Command {
+    /// The resources this command applies, itself or as what somebody signed.
+    pub fn applied(&self) -> &[Resource] {
+        match self {
+            Command::Apply { resources, .. } | Command::Install { resources, .. } => resources,
+            Command::Signed { command, .. } => command.applied(),
+            _ => &[],
+        }
+    }
+
     /// Refused, with what it is and how deep, if what this command would store nests deeper than
     /// [`MAX_OBJECT_DEPTH`]. Asked of every command a node proposes, whichever way it came in (an
     /// apply, a kube request, a patch, a status, a rollback, an import, a signed write, which is asked
@@ -487,6 +497,7 @@ fn install(
         let why = format!("{release} is being deleted: nothing more is made for it");
         return Err(Error::Conflict(why));
     }
+    fields::understood(store, &resources).map_err(Error::Invalid)?;
     store.at(Some(at));
     let changes = store.apply_all(resources);
     store.at(None);
@@ -610,6 +621,7 @@ fn register(store: &mut Store, mut node: Resource, at: u64) -> Reply {
 pub fn run(store: &mut Store, command: Command) -> Reply {
     match command {
         Command::Apply { resources, at } => {
+            fields::understood(store, &resources).map_err(Error::Invalid)?;
             store.at(Some(at));
             let changes = store.apply_all(resources);
             store.at(None);

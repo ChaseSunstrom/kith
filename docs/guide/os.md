@@ -464,8 +464,8 @@ a build that reads format 10 or restore the backup from before the upgrade.
 **Format 11** starts at `MarkFields`. From the mark on, a pushed Package's
 [big files are blobs](packages.md) beside the store and not text in it, and
 these fields are taken: a Source's `credentials` and `git.signers`, and a
-KindDefinition's `statusSchema` and `versions`. Until then they are refused, for
-a node that is not updated would refuse them after the others had taken them.
+KindDefinition's `statusSchema` and `versions`. Until then they are refused,
+whichever node is asked, for a node that is not updated does not know them.
 After the mark, use a build that reads format 11 or restore the backup from
 before the upgrade.
 
@@ -499,7 +499,8 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
 
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
   `format-11` are a state as each format writes it. A build that changes what is written takes the next
-  number, adds a fixture and keeps the old ones.
+  number, adds a fixture and keeps the old ones. A field added to a kind gets a row in
+  `kith_store::fields::NEW` with the format it comes with: it is refused until that format's mark.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.
 - Every `kith_store::Command` is mapped, with no wildcard, to the format that brought it (the
