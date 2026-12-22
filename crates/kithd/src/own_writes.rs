@@ -2370,6 +2370,36 @@ mod tests {
         }
     }
 
+    /// A node's signed report is decided at apply by the same list of fields as a bare one at the edge: the
+    /// run of a delete hook is a field of format 8, and below it refused, as the build before refuses it.
+    /// (Members that took it apart would keep two stores.)
+    #[test]
+    fn own_writes_signed_a_report_names_a_hooks_run_from_format_8_alone() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a"]);
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let exec = serde_json::json!({ "template": { "exec": [{ "name": "a", "command": ["true"] }] } });
+        store.apply(named("Job", "once", exec)).unwrap();
+        let takes = |store: &Store, said: serde_json::Value| {
+            let command = Command::Report {
+                node: "a".into(),
+                statuses: vec![("Job/default/once".into(), Some(said))],
+            };
+            let entry = proposed(sign(&nodes[0], &id, &command));
+            crate::access_sign::admit(store, &id, &entry, kith_store::node_id("a"))
+        };
+        let plain = || serde_json::json!({ "state": "running", "containers": [] });
+        let of_run = || serde_json::json!({ "state": "running", "containers": [], "hookRun": "9-1" });
+        for mark in [Command::MarkChecked, Command::MarkTimed, Command::MarkGuarded] {
+            kith_store::run(&mut store, mark).unwrap();
+            let format = kith_store::format_of(&store);
+            assert_eq!(takes(&store, plain()), Ok(()), "format {format}");
+            assert!(takes(&store, of_run()).is_err(), "format {format}");
+        }
+        kith_store::run(&mut store, Command::MarkHooks).unwrap();
+        assert_eq!(takes(&store, of_run()), Ok(()));
+    }
+
     /// An Install is the leader's, of what the Release's writer may make, with the delete hooks of it and
     /// nothing else of its status; a node never says that a Release goes without its hooks.
     #[test]

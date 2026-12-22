@@ -38,7 +38,7 @@ use crate::Shared;
 use crate::access::{self, Caller, Certificate, Grants};
 use axum::Extension;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -1064,40 +1064,49 @@ async fn delete(
     State(shared): State<Arc<Shared>>,
     Extension(caller): Extension<Caller>,
     Path(key): Path<String>,
-    Query(options): Query<DeleteOptions>,
+    uri: Uri,
 ) -> Reply<Resource> {
-    removed(&shared, &caller, key, options.now).await.map(Json)
+    removed(&shared, &caller, key, &uri).await.map(Json)
 }
 
 /// The command that deletes `key`, decided by the store alone (the entry is decided at apply with
 /// the store at its index, so a signed request derives the same command: `access_sign::derived`).
 /// A Volume at format 6 is a `DeleteVolume`, refused while a user mounts it; below format 6, or any
 /// other kind, a plain `Delete`. kithd's own deletes (prune, a claim that is gone, a controller's
-/// cleanup) stay plain `Delete`s, as before format 6: see the notes of K-22. A Release `now` is a
-/// `DeleteNow` at format 8; below it a plain `Delete` runs no delete hooks either.
-pub(crate) fn delete_command(store: &Store, key: String, now: bool) -> Command {
+/// cleanup) stay plain `Delete`s, as before format 6: see the notes of K-22.
+///
+/// From format 8 the query of `uri` is read ([`DeleteOptions`]): a Release with `?now=true` is a
+/// `DeleteNow`, and a query that cannot be read is refused. Below it the query is not looked at, not even
+/// to refuse it: a member on a build from before does not, and takes the entry (no delete hook runs there).
+pub(crate) fn delete_command(store: &Store, key: String, uri: &Uri) -> Result<Command, String> {
     let at = |format| crate::own_writes::decided_at(store, format);
-    match key.split('/').next() {
-        Some("Volume") if at(kith_store::GUARDED) => Command::DeleteVolume { key },
-        Some("Release") if now && at(kith_store::HOOKS_FORMAT) => Command::DeleteNow { key },
-        _ => Command::Delete { key },
-    }
+    let now = at(kith_store::HOOKS_FORMAT) && {
+        let options = Query::<DeleteOptions>::try_from_uri(uri);
+        options.map_err(|e| format!("{uri}: {}", e.body_text()))?.0.now
+    };
+    Ok(match key.starts_with("Volume/") && at(kith_store::GUARDED) {
+        true => Command::DeleteVolume { key },
+        false if now && key.starts_with("Release/") => Command::DeleteNow { key },
+        false => Command::Delete { key },
+    })
 }
 
 /// Delete the resource at `key` as `caller`, if it may: what `DELETE /v1/resources` does.
 pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) -> Result<Resource, ApiError> {
-    removed(shared, caller, key, false).await
+    removed(shared, caller, key, &Uri::default()).await
 }
 
-/// [`deleted`], and with `now` (`?now=true`) a Release without its delete hooks: audited as that.
-async fn removed(shared: &Arc<Shared>, caller: &Caller, key: String, now: bool) -> Result<Resource, ApiError> {
+/// [`deleted`], and with `?now=true` in `uri` a Release without its delete hooks: audited as that.
+async fn removed(shared: &Arc<Shared>, caller: &Caller, key: String, uri: &Uri) -> Result<Resource, ApiError> {
     permit_key(shared, caller, Verb::Delete, &key)?;
     if let Some(node) = key.strip_prefix("Node/") {
         let Json(()) = read(shared, |store| {
             access::control_stays(store, &[(node, None)]).map_err(Error::Invalid)
         })?;
     }
-    let Json(command) = read(shared, |store| Ok::<_, Error>(delete_command(store, key.clone(), now)))?;
+    let Json(command) = read(shared, |store| {
+        delete_command(store, key.clone(), uri).map_err(Error::Invalid)
+    })?;
     let what = match command {
         Command::DeleteNow { .. } => format!("{key} --now (without its delete hooks)"),
         _ => key,
@@ -1797,16 +1806,11 @@ spec: {size: 1Gi}
         applied(&shared, &Caller::Admin, vec![release]).await.ok().unwrap();
         let statuses = vec![(key.to_string(), with_hooks)];
         shared.submit(Command::Patch { statuses }).await.ok().unwrap();
-        let now = DeleteOptions { now: true };
-        let _ = delete(
-            State(shared.clone()),
-            Extension(Caller::Admin),
-            Path(key.into()),
-            Query(now),
-        )
-        .await
-        .ok()
-        .unwrap();
+        let now = "/v1/resources/Release/shop/mine?now=true".parse().unwrap();
+        let _ = delete(State(shared.clone()), Extension(Caller::Admin), Path(key.into()), now)
+            .await
+            .ok()
+            .unwrap();
         assert!(
             shared.store.lock().unwrap().store.get(key).is_none(),
             "removed below the guarded format"
@@ -1830,8 +1834,13 @@ spec: {size: 1Gi}
         let statuses = vec![(key.to_string(), hooks.as_object().unwrap().clone())];
         shared.submit(Command::Patch { statuses }).await.unwrap();
         let ask = |caller: Caller, now: bool| {
-            let options = Query(DeleteOptions { now });
-            delete(State(shared.clone()), Extension(caller), Path(key.into()), options)
+            let uri = format_args!("/{}", if now { "?now=true" } else { "" }).to_string();
+            delete(
+                State(shared.clone()),
+                Extension(caller),
+                Path(key.into()),
+                uri.parse().unwrap(),
+            )
         };
         let there = || shared.store.lock().unwrap().store.get(key).is_some();
         let Json(kept) = ask(Caller::Admin, false).await.ok().unwrap();

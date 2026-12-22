@@ -361,15 +361,16 @@ fn unescaped(text: &str) -> Result<String, String> {
     String::from_utf8(read).map_err(|e| format!("{text}: {e}"))
 }
 
-/// What a route's query may say.
+/// What a route's query may say. Read for every signed route, at apply, from format 4 on: a field added
+/// here is one a build from before does not read, and a value this one cannot read would be refused by it
+/// alone, so members would keep two stores. A new word is read behind a format, where its route is made
+/// (`now`: `crate::api::delete_command`).
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Options {
     #[serde(default)]
     dry_run: bool,
     to: Option<u64>,
-    #[serde(default)]
-    now: bool,
 }
 
 /// The change `method` on `path` with `body` makes of `store` for `signer`, as `api.rs`'s apply,
@@ -397,7 +398,7 @@ fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]
             applied(read?)
         }
         "DELETE" if let Some(key) = route.strip_prefix("/v1/resources/") => {
-            Ok(crate::api::delete_command(store, unescaped(key)?, options.now))
+            crate::api::delete_command(store, unescaped(key)?, &uri)
         }
         "POST" if let Some(key) = route.strip_prefix("/v1/rollback/") => {
             let (key, to) = (unescaped(key)?, options.to.ok_or("a rollback names no revision (to)")?);
@@ -2517,6 +2518,70 @@ mod tests {
         assert!(apply.signs(&applies(vec![map("a")])) && apply.carries(&applies(vec![map("a")])));
     }
 
+    /// Below format 8 a signed entry makes what the build before this one makes of it, whatever its query
+    /// says of `now`: that build does not read the word, and members that took it apart would keep two
+    /// stores, live and as they replay their logs. An apply and a rollback never read it. Each expectation
+    /// is what fleet/K-22's `derived` answers, written out.
+    #[test]
+    fn a_signed_query_below_format_8_makes_what_the_build_before_made() {
+        let queries = [
+            "",
+            "?now=true",
+            "?now=1",
+            "?now=",
+            "?now",
+            "?now=yes",
+            "?now=true&now=true",
+            "?NOW=1&other=%zz&x",
+        ];
+        let body = maps(&["a"]);
+        for mark in [Command::MarkChecked, Command::MarkTimed, Command::MarkGuarded] {
+            let mut store = Store::default();
+            kith_store::run(&mut store, mark).unwrap();
+            let format = kith_store::format_of(&store);
+            let made = |method: &str, path: String, body: &[u8]| {
+                let made = derived(&store, &Caller::Admin, method, &path, body);
+                format!(
+                    "{:?}",
+                    made.unwrap_or_else(|why| panic!("format {format}: {path}: {why}"))
+                )
+            };
+            for query in queries {
+                // (The bare word `Volume` names no Volume: a plain Delete, at format 6 too.)
+                for key in ["Release/shop/mine", "ConfigMap/shop/x", "Volume"] {
+                    let wanted = Command::Delete { key: key.into() };
+                    let path = format!("/v1/resources/{key}{query}");
+                    assert_eq!(
+                        made("DELETE", path, b""),
+                        format!("{wanted:?}"),
+                        "format {format}: {query}"
+                    );
+                }
+                let applied = made("POST", format!("/v1/apply{query}"), &body);
+                assert_eq!(
+                    applied,
+                    made("POST", "/v1/apply".into(), &body),
+                    "format {format}: {query}"
+                );
+                let more = query.replace('?', "&");
+                let back = Command::Rollback {
+                    key: "ConfigMap/shop/x".into(),
+                    to: 1,
+                    at: 0,
+                };
+                let path = format!("/v1/rollback/ConfigMap/shop/x?to=1{more}");
+                assert_eq!(made("POST", path, b""), format!("{back:?}"), "format {format}: {query}");
+            }
+            // (What that build refuses in a query stays refused.)
+            for path in [
+                "/v1/resources/ConfigMap/shop/x?dryRun=1",
+                "/v1/resources/ConfigMap/shop/x?to=x",
+            ] {
+                assert!(derived(&store, &Caller::Admin, "DELETE", path, b"").is_err(), "{path}");
+            }
+        }
+    }
+
     /// `kith delete --now` of a Release, signed or passed on by a control node that does not lead, is the
     /// DELETE route's with `?now=true`: at format 8 a DeleteNow and nothing else, so that a plain delete
     /// is never taken for one, nor one for a plain delete. Below it, and of another kind, it is a Delete.
@@ -2553,6 +2618,17 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(other, Command::Delete { .. }));
+        // From format 8 every member reads the word: one that cannot be read is refused, an apply and a
+        // rollback still do not read it.
+        for bad in ["?now=1", "?now=", "?now=true&now=true"] {
+            let made = derived(&hooked, &Caller::Admin, "DELETE", &path(bad), b"");
+            assert!(made.is_err(), "{bad}: {made:?}");
+        }
+        assert!(takes(&hooked, "?now=false", &plain) && takes(&hooked, "?other=1", &plain));
+        let body = maps(&["a"]);
+        assert!(derived(&hooked, &Caller::Admin, "POST", "/v1/apply?now=1", &body).is_ok());
+        let back = "/v1/rollback/ConfigMap/shop/x?to=1&now=1";
+        assert!(derived(&hooked, &Caller::Admin, "POST", back, b"").is_ok());
         // (Whoever asks is asked for the right to delete it, again where it is put in the log.)
         let eve = Caller::Identity("eve".into());
         assert!(crate::api::refused(&hooked, &eve, &forced).is_some());
