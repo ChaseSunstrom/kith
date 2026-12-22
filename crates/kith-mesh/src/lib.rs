@@ -173,6 +173,26 @@ pub fn wanted(prefix: Ipv6Addr, me: &str, members: &[Member]) -> Vec<Peer> {
     others().map(peer).collect()
 }
 
+/// What the tests that need a network namespace of their own (`unshare -Urn`) share.
+#[cfg(test)]
+pub(crate) mod netns {
+    /// Root of a network namespace of its own: the one `unshare -Urn` gives, not the machine's first process's.
+    pub(crate) fn own() -> bool {
+        let own = std::fs::read_link("/proc/self/ns/net").ok();
+        nix::unistd::getuid().is_root() && own.is_some() && std::fs::read_link("/proc/1/ns/net").ok() != own
+    }
+
+    /// A skip the CI log shows: `eprintln!` is captured by the harness, and a passing test's output
+    /// is dropped, so the line is written past it, as a GitHub `::warning` annotation.
+    pub(crate) fn skip(test: &str, how: &str) {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "::warning title=SKIP::SKIP (not a pass): {test}: {how}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

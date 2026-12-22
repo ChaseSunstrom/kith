@@ -2072,22 +2072,15 @@ impl Controller {
         apply_restarts(&mut self.slots, &mut marked, Instant::now()).await;
         // A replica found running as both generations by a kithd started again: one is wanted (the
         // new one) and the other held below, so that a restart mid-update stops neither at once.
-        let marks: BTreeMap<String, String> = self
-            .adopted
-            .iter()
-            .map(|(id, (_, was))| (id.clone(), was.clone()))
-            .collect();
+        let marks: BTreeMap<String, String> =
+            crate::resource_index(self.adopted.iter().map(|(id, (_, was))| (id.clone(), was.clone())));
         // (When each started, for the two that are neither as wanted.)
         let starts: BTreeMap<String, u64> = match undecided.is_empty() {
             true => BTreeMap::new(),
-            false => self
-                .adopted
-                .iter()
-                .filter_map(|(id, (handle, _))| {
-                    let stat = std::fs::read_to_string(format!("/proc/{}/stat", handle.pid())).ok()?;
-                    Some((id.clone(), starttime_of(&stat)?))
-                })
-                .collect(),
+            false => crate::resource_index(self.adopted.iter().filter_map(|(id, (handle, _))| {
+                let stat = std::fs::read_to_string(format!("/proc/{}/stat", handle.pid())).ok()?;
+                Some((id.clone(), starttime_of(&stat)?))
+            })),
         };
         let root = nix::unistd::getuid().is_root();
         for (owner, replica) in undecided {
@@ -2506,12 +2499,12 @@ impl Controller {
                 .or_default() += 1;
         }
         // Where a Service looks for a replica: the generation that answers for it.
-        let answering: BTreeMap<String, String> = self
-            .gens
-            .keys()
-            .filter(|(owner, replica)| live_gen(&self.gens, &self.surging, &self.slots, owner, *replica))
-            .map(|(owner, replica)| (pod_of(owner, *replica), pod_id(owner, *replica, true)))
-            .collect();
+        let answering: BTreeMap<String, String> = crate::resource_index(
+            self.gens
+                .keys()
+                .filter(|(owner, replica)| live_gen(&self.gens, &self.surging, &self.slots, owner, *replica))
+                .map(|(owner, replica)| (pod_of(owner, *replica), pod_id(owner, *replica, true))),
+        );
         shared
             .pods
             .lock()
