@@ -1100,8 +1100,8 @@ impl Runtime {
                 ))?;
                 if left > 0 {
                     eprintln!(
-                        "kith: container `{id}`: {left} files of {} have another name too and were not given to user {}: \
-                         the workload may find them not its own",
+                        "kith: container `{id}`: {left} files of {} have another name or changed while given, and were \
+                         not given to user {}: no later start gives them, and the workload may find them not its own",
                         volume.host.display(),
                         user.uid()
                     );
@@ -1641,7 +1641,8 @@ pub struct Options {
     /// would be the node's (see [`own_root`]).
     pub root: bool,
     /// How long to wait, at most, for the container's init to exec its program, where that is
-    /// shorter than the 10 s it is given ([`EXEC_WAIT`]): what a caller with a deadline has left.
+    /// shorter than the 10 s it is given ([`EXEC_WAIT`]). It bounds that wait alone: the helper that
+    /// enters the container has [`HELPER_DEADLINE`], and waits its turn to fork before that.
     pub wait: Option<std::time::Duration>,
 }
 
@@ -3277,8 +3278,9 @@ fn give_path(dir: &Path, namespace: &str, uid: u32, gid: u32) -> io::Result<u32>
 ///
 /// A file with another name too is not given, in this directory or in one outside it (a volume is
 /// one file system, so a link a program made to a file of the node's is one of these): what is
-/// written beside it must not change its owner. The workload may then find such a file not its
-/// own, and the count is what the caller says of it.
+/// written beside it must not change its owner. Nor is one that a program put another in the place of
+/// while it was being given. The workload may then find such a file not its own, and the count is what
+/// the caller says of it. An entry that is gone by then is not counted.
 ///
 /// While entries are being changed the top directory belongs to nobody a container runs as (see
 /// [`Budget::mark`]), so a give that was cut short, whoever it was for, is walked again by the next
@@ -3346,6 +3348,42 @@ fn give_fd_with(
         }
         Ok(None)
     }
+    const DIRECTORY: OFlag = OFlag::O_RDONLY
+        .union(OFlag::O_DIRECTORY)
+        .union(OFlag::O_NOFOLLOW)
+        .union(OFlag::O_CLOEXEC);
+    /// An error for a tree more than `deeper` directories deep. It reads the listings alone, whose entries
+    /// say which are directories, so it looks at no file and changes nothing.
+    fn shallow(mut dir: Dir, to: (u32, u32), deeper: u32, budget: &mut Budget) -> io::Result<()> {
+        let at = dir.as_raw_fd();
+        for entry in dir.iter() {
+            let Some(entry) = there(entry)? else { break };
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            budget.visit()?;
+            let directory = match entry.file_type() {
+                Some(listed) => listed == nix::dir::Type::Directory,
+                // (A file system that does not say it in its listing.)
+                None => there(fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW))?
+                    .is_some_and(|seen| kind(&seen) == SFlag::S_IFDIR),
+            };
+            if !directory {
+                continue;
+            }
+            if deeper == 0 {
+                return Err(too_deep(to));
+            }
+            match Dir::openat(Some(at), name, DIRECTORY, Mode::empty()) {
+                Ok(sub) => shallow(sub, to, deeper - 1, budget)?,
+                // (Gone, or something else by now: the walk sees what it is.)
+                Err(nix::errno::Errno::ENOENT | nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
     /// One directory, streamed: each entry is given (or its directory entered) as it is read, with
     /// nothing of the listing kept, so a directory of any width costs a walk no memory of its own.
     /// The directory's descriptor is its listing too (`fdopendir`), so a walk holds one
@@ -3362,30 +3400,31 @@ fn give_fd_with(
     ) -> io::Result<()> {
         let at = dir.as_raw_fd();
         for entry in dir.iter() {
-            let entry = entry?;
+            // (The directory itself was removed, and so holds nothing more.)
+            let Some(entry) = there(entry)? else { break };
             let name = entry.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
             budget.visit()?;
             // (Its type now, from the directory that holds it: what a program swapped it for
-            // since it was listed is what is seen.)
-            let Some((seen, file)) = look(at, name, (uid, gid))? else {
+            // since it was listed is what is seen. One that is gone by now is nobody's to give.)
+            let Some(looked) = there(look(at, name, (uid, gid)))? else {
+                continue;
+            };
+            let Some((seen, file)) = looked else {
                 *skipped += 1;
                 continue;
             };
             let kind = kind(&seen);
             if kind == SFlag::S_IFDIR {
                 if deeper == 0 {
-                    return Err(io::Error::other(format!(
-                        "directories more than {GIVE_DEEP} deep: no start gives it, {}",
-                        by_hand((uid, gid))
-                    )));
+                    return Err(too_deep((uid, gid)));
                 }
                 // (Opened as an entry of this directory and never through a link.)
-                let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-                let sub = Dir::openat(Some(at), name, flags, Mode::empty())?;
-                walk(sub, (uid, gid), deeper - 1, skipped, budget)?;
+                if let Some(sub) = there(Dir::openat(Some(at), name, DIRECTORY, Mode::empty()))? {
+                    walk(sub, (uid, gid), deeper - 1, skipped, budget)?;
+                }
             } else if alone(&seen) {
                 // (A link is given as the link it is, and no more. One owned as it is wanted already
                 // is only looked at.)
@@ -3403,7 +3442,10 @@ fn give_fd_with(
                         .is_ok_and(|now| alone(&now) && (now.st_dev, now.st_ino) == (seen.st_dev, seen.st_ino))
                     {
                         own(seen.st_uid, seen.st_gid)?;
-                        *skipped += 1;
+                        // (One that has no name left at all is gone, and not left.)
+                        if fstat(file.as_raw_fd())?.st_nlink > 0 {
+                            *skipped += 1;
+                        }
                     }
                 }
             } else {
@@ -3421,7 +3463,9 @@ fn give_fd_with(
         Ok(())
     }
     let has = top.metadata()?;
-    if (has.uid(), has.gid()) == (uid, gid) {
+    // (One wanted by the very owner that marks a give under way says nothing by its top: it is always
+    // walked. Only a folder private to an image's `0:65534` is.)
+    if (has.uid(), has.gid()) == (uid, gid) && (uid, gid) != MARK {
         return Ok(0);
     }
     // (Taken before the walk opens a directory of its own, given back when it is done.)
@@ -3439,8 +3483,32 @@ fn give_fd_with(
         visits: 0,
     };
     budget.crossed()?;
+    // (Its depth before anything is changed: a tree too deep stays the user's it is, who can go on with
+    // it. The listing is one descriptor more than the top's, and closed before the walk opens a file.)
+    let listing = Dir::openat(Some(dir.as_raw_fd()), ".", DIRECTORY, Mode::empty())?;
+    shallow(listing, (uid, gid), GIVE_DEEP, &mut budget)?;
     walk(dir, (uid, gid), GIVE_DEEP, &mut skipped, &mut budget)?;
     Ok(skipped)
+}
+
+/// Who the top directory of a volume is while it is being given (see [`Budget::mark`]).
+const MARK: (u32, u32) = (0, NOBODY);
+
+/// What an entry or a directory gave, or `None` for one that is gone: a program removed it since it was
+/// listed, and nothing of it is left to give.
+fn there<T, E: Into<io::Error>>(found: std::result::Result<T, E>) -> io::Result<Option<T>> {
+    match found.map_err(Into::into) {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn too_deep(to: (u32, u32)) -> io::Error {
+    io::Error::other(format!(
+        "directories more than {GIVE_DEEP} deep: no start gives it, {}",
+        by_hand(to)
+    ))
 }
 
 /// What one walk may still spend (see [`GiveLimit`]). The time of its changes starts with the first one
@@ -3499,8 +3567,8 @@ impl Budget {
 
     /// Makes the top directory root's, with the group `nobody`, before the first change below it. It is
     /// given last and is what the next start looks at, so a walk that is cut short is then never taken
-    /// for one that was done, nor for one not begun, whoever that start is for: a volume is given to no
-    /// root, and a folder private to root is root's group's too.
+    /// for one that was done, nor for one not begun, whoever that start is for ([`MARK`] is no user's a
+    /// volume is given to, and a folder private to that very user is always walked).
     //
     // An owner, and not an attribute beside it: every file system a volume is on keeps one, no program
     // in a container can take it off, and a kithd from before this reads it right (as not given yet).
@@ -3509,7 +3577,7 @@ impl Budget {
         if !nix::unistd::geteuid().is_root() {
             return Ok(());
         }
-        nix::unistd::fchown(self.top, Some(0.into()), Some(NOBODY.into()))?;
+        nix::unistd::fchown(self.top, Some(MARK.0.into()), Some(MARK.1.into()))?;
         Ok(())
     }
 
@@ -5703,6 +5771,111 @@ mod tests {
             );
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tree too deep to be given is found so before anything of it is changed: it stays the user's it
+    /// was, whose next start goes on with it as if nothing had been asked.
+    #[test]
+    fn give_of_a_tree_too_deep_changes_nothing_and_the_old_user_still_starts() {
+        if !as_root("give_of_a_tree_too_deep_changes_nothing_and_the_old_user_still_starts") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kith-give-toodeep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // (Files made before the directory and after it: the listing has some of them before it, whether
+        // it gives the newest first, as a tmpfs does, or the oldest.)
+        for n in 0..64 {
+            if n == 32 {
+                fs::create_dir(dir.join("d")).unwrap();
+            }
+            fs::write(dir.join(format!("file{n}")), "x").unwrap();
+        }
+        give_path(&dir, "", 1000, 1000).unwrap();
+        fs::create_dir_all(dir.join(vec!["d"; 129].join("/"))).unwrap();
+        let before = owners(&dir);
+        let said = give_path(&dir, "", 2000, 2000).unwrap_err().to_string();
+        assert!(
+            said.contains("128 deep") && said.contains("2000:2000 by hand"),
+            "{said}"
+        );
+        assert_eq!(owners(&dir), before);
+        assert_eq!(
+            give_path(&dir, "", 1000, 1000).unwrap(),
+            0,
+            "the old user does not start"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder private to the very owner that marks a give under way is walked at each start: its top
+    /// says nothing of whether the give before was done.
+    #[test]
+    fn give_to_the_owner_that_is_the_mark_is_finished_by_the_next_start() {
+        if !as_root("give_to_the_owner_that_is_the_mark_is_finished_by_the_next_start") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kith-give-mark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        let slots = GiveSlots::new(GIVE_COST);
+        let short = std::time::Duration::from_millis(100);
+        // (Cut short on its way to that owner, and on its way to another.)
+        for (uid, gid) in [MARK, (2000, 2000)] {
+            give_path(&dir, "", 1000, 1000).unwrap();
+            let open = fs::OpenOptions::new().read(true).open(&dir).unwrap();
+            let few = GiveLimit {
+                entries: 2,
+                ..GIVE_LIMIT
+            };
+            assert!(give_fd_with(&slots, short, few, "", open, uid, gid).is_err());
+            assert_eq!(give_path(&dir, "", MARK.0, MARK.1).unwrap(), 0);
+            let all = owners(&dir);
+            assert!(all.iter().all(|(_, u, g)| (*u, *g) == MARK), "{all:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Files and directories that a program makes and removes while the volume is given do not fail the
+    /// give: what is gone when it is looked at is nobody's to give.
+    #[test]
+    fn give_nofollow_passes_over_what_is_removed_meanwhile() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some((uid, gid, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-gone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stop = AtomicBool::new(false);
+        let failed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for n in 0..16 {
+                        fs::write(dir.join(format!("file{n}")), "x").unwrap();
+                        fs::create_dir_all(dir.join(format!("dir{n}/sub"))).unwrap();
+                    }
+                    for n in 0..16 {
+                        fs::remove_file(dir.join(format!("file{n}"))).unwrap();
+                        fs::remove_dir(dir.join(format!("dir{n}/sub"))).unwrap();
+                        fs::remove_dir(dir.join(format!("dir{n}"))).unwrap();
+                    }
+                }
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut failed = None;
+            while std::time::Instant::now() < until && failed.is_none() {
+                nix::unistd::chown(&dir, None, Some(gid.into())).unwrap();
+                failed = give_path(&dir, "", uid, other).err();
+            }
+            stop.store(true, Ordering::Relaxed);
+            failed
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(failed.is_none(), "{failed:?}");
     }
 
     /// A walk that found nothing to change in all the time it has is one no later start gets further

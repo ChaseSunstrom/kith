@@ -162,7 +162,8 @@ pub fn held(health: Health) -> (Probes, watch::Sender<Health>) {
 fn enter_unit(unit: String, why: Arc<Mutex<Option<String>>>, poke: Arc<Notify>) -> Exec {
     Arc::new(move |argv, timeout| {
         let begun = std::time::Instant::now();
-        // (No longer than the probe has: this thread is the only one of it, and the next tick needs it.)
+        // (It waits for the container's program no longer than the probe has: this thread is the probe's
+        // only one, and the next tick needs it. A helper that hangs still holds it for a minute.)
         let options = kith_runtime::Options {
             wait: Some(timeout),
             ..Default::default()
