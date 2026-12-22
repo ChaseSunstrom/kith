@@ -1501,6 +1501,19 @@ fn stored_admin_key(kithd: &Kithd) -> Result<Option<String>, String> {
         .find_map(|one| one["spec"]["adminKey"].as_str().map(String::from)))
 }
 
+/// Says, on stderr, that the cluster's admin key was made of an empty passphrase: anyone can derive
+/// that key from the cluster id, so its owner should replace it (`kith admin key`). Shown wherever the
+/// cluster's status is, whether or not its writes are signed.
+fn warn_if_empty_admin_key(kithd: &Kithd, cluster: &str) {
+    let stored = stored_admin_key(kithd).ok().flatten();
+    if made_of_empty(stored.as_deref(), cluster) {
+        eprintln!(
+            "kith: this cluster's admin key was made from an empty passphrase: anyone can derive it from the \
+             cluster id. Its owner should set a real one (kith admin key)"
+        );
+    }
+}
+
 /// Whether `stored` is the admin key an empty passphrase makes for `cluster`: what `kith admin key`
 /// could set before it refused an empty passphrase.
 fn made_of_empty(stored: Option<&str>, cluster: &str) -> bool {
@@ -2532,6 +2545,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             // (A key an empty passphrase made is replaced by a write signed with that empty key: the key
             // there is the one that has to check its own replacement, signing required or not.)
             let made_empty = made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster_id);
+            if made_empty {
+                eprintln!(
+                    "kith: this cluster's admin key is made of an empty passphrase: it is replaced now, and until then \
+                     its writes are signed with that empty key"
+                );
+            }
             let passphrase = admin_passphrase("A passphrase for the admin's key: ", true)?;
             if passphrase.is_empty() {
                 return fail(NO_PASSPHRASE);
@@ -2690,6 +2709,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return fail("only kithd knows: leave out --store");
             };
             let reply: serde_json::Value = request(&kithd, "GET", "/v1/cluster", b"")?;
+            if let Some(cluster) = reply["clusterId"].as_str() {
+                warn_if_empty_admin_key(&kithd, cluster);
+            }
             let names = |value: &serde_json::Value| {
                 let names = value.as_array().into_iter().flatten().filter_map(|name| name.as_str());
                 names.collect::<Vec<_>>().join(", ")
@@ -3829,5 +3851,19 @@ mod node_lock_tests {
             "/v1/lock/a%2F..%2Fb%3Fx%23y%20z?do=wipe"
         );
         assert!(!lock_path("n1&do=wipe", "lock").contains('&'));
+    }
+}
+
+#[cfg(test)]
+mod admin_key_tests {
+    use super::{made_of_empty, signing};
+
+    #[test]
+    fn an_admin_key_made_of_an_empty_passphrase_is_recognised_for_its_cluster_only() {
+        let empty = signing::public(&signing::key("", "c1"));
+        assert!(made_of_empty(Some(&empty), "c1"));
+        assert!(!made_of_empty(Some(&empty), "c2"), "the key is the cluster's own");
+        assert!(!made_of_empty(Some(&signing::public(&signing::key("x", "c1"))), "c1"));
+        assert!(!made_of_empty(None, "c1"));
     }
 }
