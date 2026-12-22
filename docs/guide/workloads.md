@@ -444,7 +444,7 @@ spec:
   - A port belongs to the first pod of a namespace that has it; another of the same namespace
     waits, one of another namespace is refused. At most 8 ports a pod and 64 a node, none below
     1024 unless the node's policy lists it (`--node-policy low-ports=25+123`), nor one kithd serves on
-    (5000, 7443 and 51820).
+    (5000, 7443, 51820 and 53, the node's DNS: a pod asking for 53 is refused by the node, not at apply).
   - A NetworkPolicy's ingress rules apply to a published port: a LAN client, which is IPv4, is
     matched by an IPv4 `cidr`, and a connection the rules refuse is closed at once.
   - A connection ends after 10 seconds with nothing sent, or 10 minutes once something has been.

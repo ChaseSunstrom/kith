@@ -1398,14 +1398,19 @@ enum Forward {
 
 /// What a leader's answer (not a 429) to a forwarded write is: its reply and index; a refusal
 /// of this node itself (401, 403: asking again gets the same, and the leader's words say why) at
-/// once; a `null` (not the leader any more) asked again; and any other status (a 5xx) asked
-/// again, with the leader, the status and its words as the reason, which the failure keeps.
+/// once, and so a 413 (too large) or a 422 (not a Command), which the leader refuses for good; a
+/// `null` (not the leader any more) asked again; and any other status (a 5xx) asked again, with the
+/// leader, the status and its words as the reason, which the failure keeps.
 fn answered(status: reqwest::StatusCode, said: &str, at: &str) -> Forward {
     if matches!(status.as_u16(), 401 | 403) {
         let words: String = words_of(said).chars().take(300).collect();
         return Forward::Failed(Error::Invalid(format!(
             "the leader at {at} refused ({status}): {words}"
         )));
+    }
+    // (Too large, or not a Command: the leader refuses these for good, so they are not asked again.)
+    if matches!(status.as_u16(), 413 | 422) {
+        return Forward::Failed(refusal_of(status, said));
     }
     if !status.is_success() {
         let words: String = words_of(said).chars().take(300).collect();
@@ -1432,18 +1437,23 @@ fn words_of(said: &str) -> String {
 /// of their own, so they are an Invalid with the words too.
 fn refusal_of(status: reqwest::StatusCode, said: &str) -> Error {
     let words = words_of(said);
+    // (A leader that says no words still says its status: an empty reason is no reason to a client.)
+    let named = || format!("the leader answered {status}");
     match status.as_u16() {
         // (NotFound displays as "{what} not found", so the leader's words lose that ending. A
         // 404 without it is a leader that does not know the route (an older kithd in an update,
-        // which answers with no words): not a missing resource, and not a final refusal.)
+        // which answers with no words): not a missing resource, and not a final refusal: an Io,
+        // which the client may ask again, and kithd does not.)
         404 => match words.strip_suffix(" not found") {
             Some(what) => Error::NotFound(what.to_owned()),
-            None if words.is_empty() => Error::Io(format!("the leader answered {status}")),
-            None => Error::Io(format!("the leader answered {status}: {words}")),
+            None if words.is_empty() => Error::Io(named()),
+            None => Error::Io(format!("{}: {words}", named())),
         },
-        409 => Error::Conflict(words),
+        409 => Error::Conflict(if words.is_empty() { named() } else { words }),
+        // (A 5xx may have made the change: the client looks before it tries again.)
+        500..=599 if words.is_empty() => Error::Io(format!("{}; look before trying again", named())),
         500..=599 => Error::Io(words),
-        _ => Error::Invalid(words),
+        _ => Error::Invalid(if words.is_empty() { named() } else { words }),
     }
 }
 
@@ -1950,8 +1960,24 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// A refusal that says no words still says its status, and a 5xx says to look before it is tried
+    /// again (the leader may have made the change).
+    #[test]
+    fn a_refusal_with_no_words_says_its_status() {
+        use reqwest::StatusCode as S;
+        match refusal_of(S::BAD_GATEWAY, "") {
+            Error::Io(why) => assert!(why.contains("502") && why.contains("look before"), "{why}"),
+            other => panic!("{other}"),
+        }
+        match refusal_of(S::CONFLICT, "") {
+            Error::Conflict(why) => assert!(why.contains("409"), "{why}"),
+            other => panic!("{other}"),
+        }
+    }
+
     /// A leader's refusal of this node (401, 403) ends a forwarded write at once with the leader's
-    /// words; a 5xx or a `null` is asked again; a reply and an index are the answer.
+    /// words; a 5xx or a `null` is asked again; a reply and an index are the answer. Too large (413)
+    /// and not a Command (422) are refused at once too.
     #[test]
     fn a_leaders_refusal_is_not_asked_again() {
         use reqwest::StatusCode as S;
@@ -1979,6 +2005,21 @@ mod tests {
                     assert!(failed.contains(status.as_str()), "{failed}");
                 }
                 _ => panic!("{status} {said} is not asked again with its reason"),
+            }
+        }
+        // Too large, or not a Command: the leader refuses these for good, so they are refused at once.
+        for (status, said) in [(S::PAYLOAD_TOO_LARGE, ""), (S::UNPROCESSABLE_ENTITY, "not a Command")] {
+            match answered(status, said, "10.0.0.3:1") {
+                Forward::Failed(Error::Invalid(why)) => {
+                    // (With no words, the reason is the status: that is what must be named.)
+                    let named = if said.is_empty() {
+                        status.as_u16().to_string()
+                    } else {
+                        said.to_string()
+                    };
+                    assert!(why.contains(&named), "{why}");
+                }
+                _ => panic!("{status} is asked again"),
             }
         }
         // A 200 with `null`: not the leader any more, asked again with no reason.

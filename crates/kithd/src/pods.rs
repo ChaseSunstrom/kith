@@ -819,7 +819,8 @@ fn inside<T: Send>(shared: &Shared, id: &str, make: impl FnOnce() -> std::io::Re
 /// of this node: kithd listens there, and passes each connection, or each datagram, on to
 /// the pod's own IPv4 address (the app sees it, not the LAN client's), until the pod goes or
 /// stops publishing it. No rule of the kernel's is made for it (nothing is passed on that
-/// kithd did not take). Never one of kithd's own ports here (`own`), nor one below 1024.
+/// kithd did not take). Never one of kithd's own ports here (`own`), nor one below 1024 that the
+/// node's policy does not list (`low-ports=`).
 /// Which namespace has each port is kept in this node's own file (`published.json` in its
 /// state), so that it is the same namespace's after kithd starts again ([`keep_for`]).
 //
