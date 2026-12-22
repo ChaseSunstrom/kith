@@ -1717,6 +1717,74 @@ async fn cache_serves_a_repeat_without_asking_upstream_again() {
     assert_eq!((s.entries, s.hits, s.misses), (2, 3, 2));
 }
 
+/// A node that moves to another network is told other resolvers: the answers kept from the old ones
+/// are not given out, and the new resolvers are asked.
+#[tokio::test]
+async fn cache_is_cleared_when_the_resolvers_change_and_the_new_ones_are_asked() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (old, old_asked) = counting_upstream().await;
+    let (new, new_asked) = counting_upstream().await;
+    let cache = Arc::new(Cache::default());
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (u, cache_in) = (udp.local_addr().unwrap(), cache.clone());
+    let (_zones, zones_rx) = watch::channel(Arc::new(zones()));
+    let (told, upstreams) = watch::channel::<Arc<[SocketAddr]>>(vec![old].into());
+    tokio::spawn(serve(udp, tcp, zones_rx, upstreams, vec![], cache_in));
+    let ask = |id| async move { udp_ask_from("127.0.0.1", u, &query(id, "example.com", A, None)).await };
+    ask(31).await;
+    ask(32).await;
+    assert_eq!(old_asked.load(SeqCst), 1, "the second is kept and not asked");
+    // The same list again is no change: nothing is forgotten.
+    told.send(vec![old].into()).unwrap();
+    told.send(vec![new].into()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while cache.stats().entries > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the answers kept from the old resolvers are cleared");
+    ask(33).await;
+    assert_eq!((old_asked.load(SeqCst), new_asked.load(SeqCst)), (1, 1));
+}
+
+/// A set refused by `add_all` takes back everything it added, the name it made too: the name still
+/// answers as it did (not as a name with no records, which would be NODATA) (K-05 review).
+#[test]
+fn a_refused_add_all_leaves_no_entry_for_a_new_name() {
+    let mut records = zones().records;
+    let before = records.lookup("fresh.default.kith", A);
+    assert!(
+        before.as_ref().is_some_and(|f| f.rcode == 3),
+        "{before:?}: a name the zone does not hold"
+    );
+    // 101 A records for one name: the 101st is over the cap, so the whole set is refused.
+    let refused: Vec<Record> = (0..=100u8)
+        .map(|n| rec("fresh.default.kith", Rdata::A(Ipv4Addr::new(192, 0, 2, n))))
+        .collect();
+    assert!(records.add_all(refused).is_err());
+    assert_eq!(
+        records.lookup("fresh.default.kith", A),
+        before,
+        "nothing of the refused set is left behind"
+    );
+}
+
+/// A reply asked before a clear is not kept after it: the resolvers it was asked of may be gone.
+#[test]
+fn a_reply_asked_before_a_clear_is_not_kept_after_it() {
+    let (c, t0) = (Cache::default(), std::time::Instant::now());
+    let q = query(1, "example.com", A, None);
+    let held = |c: &Cache| c.get(&key_of(&q), &q, t0).is_some();
+    let asked = c.generation();
+    c.clear();
+    c.put_since(key_of(&q), &upstream_reply(&q, 1), t0, asked);
+    assert!(!held(&c), "asked before the clear, so not kept");
+    c.put(key_of(&q), &upstream_reply(&q, 1), t0);
+    assert!(held(&c), "asked after it is kept");
+}
+
 #[tokio::test]
 async fn cache_asks_again_for_a_question_with_options_of_the_clients_own() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -1749,6 +1817,40 @@ async fn cache_asks_again_for_a_question_with_options_of_the_clients_own() {
         ask(query(22, "example.com", A, None)).await;
     }
     assert_eq!((asked.load(SeqCst), cache.stats().entries), (3, 1));
+}
+
+/// The compose names of one client: the IPv4 client 10.1.0.5 has `web` at 10.1.0.9 and no other has.
+#[derive(Debug)]
+struct ComposeNames;
+
+impl LocalNames for ComposeNames {
+    fn addresses(&self, client: IpAddr, name: &str) -> Vec<IpAddr> {
+        match (client, name) {
+            (IpAddr::V4(c), "web.docker.svc.cluster.local") if c == Ipv4Addr::new(10, 1, 0, 5) => {
+                vec![IpAddr::V4(Ipv4Addr::new(10, 1, 0, 9))]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn a_compose_name_answers_an_ipv4_client_the_dual_stack_socket_shows_mapped() {
+    // (A server on [::] sees an IPv4 client as its IPv4-mapped IPv6 address, which is the same client.)
+    let z = Zones {
+        local: Some(Arc::new(ComposeNames)),
+        ..zones()
+    };
+    let name = "web.docker.svc.cluster.local";
+    let plain: IpAddr = "10.1.0.5".parse().unwrap();
+    let mapped: IpAddr = "::ffff:10.1.0.5".parse().unwrap();
+    let answer = z.lookup(plain, name, A);
+    assert!(answer.as_ref().is_some_and(|f| !f.answers.is_empty()), "{answer:?}");
+    assert_eq!(
+        z.lookup(mapped, name, A),
+        answer,
+        "the mapped client gets the plain client's answer"
+    );
 }
 
 #[test]

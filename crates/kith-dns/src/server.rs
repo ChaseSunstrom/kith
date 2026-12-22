@@ -104,6 +104,8 @@ struct Shared {
 /// What the cache has for a query that is to go upstream, and the key to keep the reply under.
 struct Cached {
     key: Option<Key>,
+    /// The cache's generation when the question was looked up, before any upstream is asked.
+    generation: u64,
     hit: Option<Vec<u8>>,
 }
 
@@ -119,14 +121,16 @@ impl Shared {
         // back may be for that client alone (its subnet) or echo what is its own (a cookie):
         // it is neither looked up nor kept.
         let key = Query::parse(query).filter(|q| !q.edns_options).map(|q| Key::new(&q));
+        let generation = self.cache.generation();
         let hit = key.as_ref().and_then(|k| self.cache.get(k, query, Instant::now()));
-        Cached { key, hit }
+        Cached { key, generation, hit }
     }
 
-    /// Keeps an upstream's `reply` under `key` (the cache takes only what it should).
-    fn keep(&self, key: Option<Key>, reply: &[u8]) {
+    /// Keeps an upstream's `reply` under `key`, asked under `generation` (the cache takes only what
+    /// it should, and not what was asked before it was last cleared).
+    fn keep(&self, key: Option<Key>, generation: u64, reply: &[u8]) {
         if let Some(key) = key {
-            self.cache.put(key, reply, Instant::now());
+            self.cache.put_since(key, reply, Instant::now(), generation);
         }
     }
 }
@@ -143,8 +147,27 @@ pub async fn serve(
     forwarders: Vec<Cidr>,
     cache: Arc<Cache>,
 ) {
-    let shared = shared(zones, upstreams, forwarders, cache);
-    tokio::join!(serve_udp(udp, shared.clone()), serve_tcp(tcp, shared));
+    let shared = shared(zones, upstreams.clone(), forwarders, cache.clone());
+    tokio::join!(
+        serve_udp(udp, shared.clone()),
+        serve_tcp(tcp, shared),
+        forget_on_change(upstreams, cache)
+    );
+}
+
+/// Empties the cache when the resolvers change: what it holds was asked of the old ones, and a node
+/// that moves to another network must not be told them. A list told again unchanged is no change.
+/// Lives as long as [`serve`] does.
+async fn forget_on_change(mut upstreams: watch::Receiver<Arc<[SocketAddr]>>, cache: Arc<Cache>) {
+    let mut last = upstreams.borrow().clone();
+    while upstreams.changed().await.is_ok() {
+        let now = upstreams.borrow_and_update().clone();
+        if now != last {
+            cache.clear();
+            last = now;
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 /// Serves DNS on one more UDP socket (the house address's: see kithd's home), the same zones
@@ -222,7 +245,7 @@ async fn serve_udp(sock: UdpSocket, sh: Shared) {
             Answer::Forward => {
                 let limit = Query::parse(&buf[..n]).map_or(512, |q| q.udp_limit());
                 // A name asked lately is answered here, with no slot and nothing sent upstream.
-                let Cached { key, hit } = sh.cached(&buf[..n]);
+                let Cached { key, generation, hit } = sh.cached(&buf[..n]);
                 if let Some(hit) = hit {
                     let _ = sock.send_to(&wire::truncate(hit, limit), from).await;
                     continue;
@@ -236,7 +259,7 @@ async fn serve_udp(sock: UdpSocket, sh: Shared) {
                 let (query, sock, upstreams, sh) = (buf[..n].to_vec(), sock.clone(), sh.upstreams(), sh.clone());
                 tokio::spawn(async move {
                     let (reply, _) = forward(&query, &upstreams, false, UPSTREAM_TIMEOUT).await;
-                    sh.keep(key, &reply);
+                    sh.keep(key, generation, &reply);
                     let _ = sock.send_to(&wire::truncate(reply, limit), from).await;
                     drop((permit, held));
                 });
@@ -294,10 +317,10 @@ async fn tcp_connection(mut s: TcpStream, from: SocketAddr, sh: Shared) -> io::R
             Answer::Forward if !may_forward(from.ip(), &sh.forwarders) => wire::failure(&query, REFUSED),
             Answer::Forward => match sh.cached(&query) {
                 Cached { hit: Some(hit), .. } => hit,
-                Cached { key, .. } => match sh.forwards.take(from.ip(), FORWARDS_PER_IP) {
+                Cached { key, generation, .. } => match sh.forwards.take(from.ip(), FORWARDS_PER_IP) {
                     Some(_held) => {
                         let (reply, _) = forward(&query, &sh.upstreams(), true, UPSTREAM_TIMEOUT).await;
-                        sh.keep(key, &reply);
+                        sh.keep(key, generation, &reply);
                         reply
                     }
                     None => servfail(&query),

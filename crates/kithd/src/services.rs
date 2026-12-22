@@ -239,8 +239,15 @@ fn ready_on<'a>(workload: &'a Resource, down: &BTreeSet<&str>) -> BTreeMap<(u32,
 fn open_keys(
     listening: &BTreeMap<(IpAddr, u16), Vec<tokio::task::JoinHandle<()>>>,
     relay: Option<(IpAddr, u16)>,
+    held_by_ingress: &BTreeSet<(IpAddr, u16)>,
 ) -> Vec<(IpAddr, u16)> {
-    listening.keys().copied().filter(|key| Some(*key) != relay).collect()
+    // (The ingress's, of either family: it hands their connections on to the Services, as ours.)
+    listening
+        .keys()
+        .copied()
+        .filter(|key| Some(*key) != relay)
+        .chain(held_by_ingress.iter().copied())
+        .collect()
 }
 
 /// The keys of `keys` on ports 80 and 443 that the ingress has while `elsewhere`: it binds them
@@ -258,6 +265,23 @@ fn stray_key(at: SocketAddrV6) -> (IpAddr, u16) {
     match at.ip().to_ipv4_mapped() {
         Some(v4) => (IpAddr::V4(v4), at.port()),
         None => (IpAddr::V6(*at.ip()), at.port()),
+    }
+}
+
+/// How long a refused stray waits before its refusal is logged again.
+const REFUSED_LOG: Duration = Duration::from_secs(60);
+/// When a refused stray was last logged (see [`stray_log_due`]).
+static REFUSED_STRAY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether a refused stray may be logged now: once in each [`REFUSED_LOG`], by the time `last` holds.
+fn stray_log_due(last: &Mutex<Option<std::time::Instant>>, now: std::time::Instant) -> bool {
+    let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match *last {
+        Some(at) if now.saturating_duration_since(at) < REFUSED_LOG => false,
+        _ => {
+            *last = Some(now);
+            true
+        }
     }
 }
 
@@ -955,18 +979,27 @@ impl Proxy {
 
     /// Apply the Service listener's source check after converting IPv4-mapped addresses.
     /// For a person, `place` then checks the requested Service and port against their list.
-    fn stray_source_ours(&self, from: Ipv6Addr) -> bool {
+    fn stray_takes(&self, from: Ipv6Addr) -> bool {
         self.takes(IpAddr::V6(from).to_canonical(), true)
     }
 
     /// A connection the ingress handed over for a Service address on this node: served for the
-    /// Service it is to, when its source is ours (`stray_source_ours`), and closed otherwise.
+    /// Service it is to, when its source is taken (`stray_takes`), and closed otherwise.
     async fn stray(&self, stream: TcpStream) {
         let (Ok(SocketAddr::V6(at)), Ok(SocketAddr::V6(from))) = (stream.local_addr(), stream.peer_addr()) else {
             return;
         };
-        if self.stray_source_ours(*from.ip()) {
+        self.stray_from(stream, at, *from.ip()).await;
+    }
+
+    /// [`Proxy::stray`] with the source the connection is from given, as the ingress reports it.
+    async fn stray_from(&self, stream: TcpStream, at: SocketAddrV6, from: Ipv6Addr) {
+        if self.stray_takes(from) {
             self.serve(stray_key(at), stream).await;
+        } else if stray_log_due(&REFUSED_STRAY, std::time::Instant::now()) {
+            eprintln!(
+                "kithd: services: a connection the ingress handed over from {from} is refused (not ours, nor a person)"
+            );
         }
     }
 
@@ -1948,10 +1981,7 @@ pub async fn run(
             listening.insert(key, tasks.collect());
         }
         // (Only what is listened on is open to the pods, the tables made again when that changes.)
-        // (The ingress's IPv4 ones are open to the pods as well: it hands them on to the Services.)
-        let mut open = open_keys(&listening, relay);
-        open.extend(held_by_ingress.iter().filter(|(at, _)| at.is_ipv4()).copied());
-        crate::pods::open_to(&shared, open);
+        crate::pods::open_to(&shared, open_keys(&listening, relay, &held_by_ingress));
         install(&mut kernel, entries, &listening);
         let again = Duration::from_millis(if waiting { 500 } else { 5000 });
         tokio::select! {
@@ -1972,6 +2002,8 @@ pub async fn run(
         .flatten()
         .chain(&stray)
         .for_each(tokio::task::JoinHandle::abort);
+    // (Nothing is listened on now: no pod may reach what was, the next run begins empty.)
+    crate::pods::open_to(&shared, Vec::new());
 }
 
 /// The Services' addresses on this node's loopback, with no mesh to carry them (and the IPv4 ones
@@ -2430,17 +2462,17 @@ mod tests {
         let backend = proxy.table.lock().unwrap().values().next().unwrap().clone();
         proxy.table.lock().unwrap().insert((IpAddr::V4(held), 443), backend);
         assert!(
-            proxy.stray_source_ours(held.to_ipv6_mapped()),
+            proxy.stray_takes(held.to_ipv6_mapped()),
             "a Service address held here is a source"
         );
         let peer = kith_mesh::node_address(proxy.prefix, "node-b");
-        assert!(proxy.stray_source_ours(peer), "a mesh peer is");
+        assert!(proxy.stray_takes(peer), "a mesh peer is");
         let loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
-        assert!(proxy.stray_source_ours(loopback), "this node's own IPv4 client is");
+        assert!(proxy.stray_takes(loopback), "this node's own IPv4 client is");
         let outside = "203.0.113.7".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped();
-        assert!(!proxy.stray_source_ours(outside), "an outside IPv4 client is not");
+        assert!(!proxy.stray_takes(outside), "an outside IPv4 client is not");
         assert!(
-            !proxy.stray_source_ours("2001:db8::7".parse().unwrap()),
+            !proxy.stray_takes("2001:db8::7".parse().unwrap()),
             "an outside IPv6 client is not"
         );
     }
@@ -2496,6 +2528,70 @@ mod tests {
         selects_unheld: false,
         publishes: false,
     };
+
+    /// A connection the ingress hands over from a person (of the people's ranges, with `--people`) is
+    /// served for its Service as the Service listeners serve a person: the ingress's port 443 and 80
+    /// are the people's too (T-1759 follow-up). Before, only the mesh and this node's own were let in.
+    #[tokio::test]
+    async fn a_handed_over_connection_from_a_person_is_served_for_its_service() {
+        let replica = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = replica.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut relay, _) = replica.accept().await.unwrap();
+            while relay.read_u8().await.unwrap() != b'\n' {}
+            relay.write_all(b"k").await.unwrap();
+            let mut said = Vec::new();
+            relay.read_to_end(&mut said).await.unwrap();
+            relay.write_all(b"answer").await.unwrap();
+            relay.shutdown().await.unwrap();
+        });
+        let mut proxy = proxy_to_b("handed-over-person", json!({ "port": 1 }), at).await;
+        let people64: Ipv6Addr = "fd12:3456:789a:1::".parse().unwrap();
+        proxy.people = Some(People::new(people64, SERVING));
+        let person: Ipv6Addr = "fd12:3456:789a:1::5".parse().unwrap();
+        let listener = TcpListener::bind("[::]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        proxy
+            .table
+            .lock()
+            .unwrap()
+            .insert((IpAddr::V4(Ipv4Addr::LOCALHOST), port), vec![on_b(AT_B)]);
+        let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let at = SocketAddrV6::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), port, 0, 0);
+        let asking = async {
+            client.write_all(b"ping").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut heard = String::new();
+            client.read_to_string(&mut heard).await.unwrap();
+            heard
+        };
+        let (_, heard) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(proxy.stray_from(stream, at, person), asking)
+        })
+        .await
+        .expect("the connection ends");
+        assert_eq!(
+            heard, "answer",
+            "a person's connection is served as the listeners serve one"
+        );
+    }
+
+    /// A refused stray is logged at once, and then once in each window: a flood of refused strays is
+    /// one line a minute, not one per connection.
+    #[test]
+    fn a_refused_stray_is_logged_once_in_each_window() {
+        let last = Mutex::new(None);
+        let t0 = std::time::Instant::now();
+        assert!(stray_log_due(&last, t0), "the first refusal is logged");
+        assert!(
+            !stray_log_due(&last, t0 + Duration::from_secs(1)),
+            "one in the same window is not"
+        );
+        assert!(stray_log_due(&last, t0 + REFUSED_LOG), "the next window's is");
+    }
 
     /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
     /// runtime to drop there (tokio panics on that).
@@ -2672,7 +2768,7 @@ mod tests {
         proxy.people = Some(people);
         for from in [person, v6_person] {
             assert!(proxy.takes(from, true), "{from}: the Service listeners take a person");
-            assert!(!proxy.takes(from, false), "{from}: the relay and the strays do not");
+            assert!(!proxy.takes(from, false), "{from}: the relay does not");
             assert!(
                 proxy.place(from, (web.into(), 443)).is_some(),
                 "{from}: its level's Service"
@@ -3038,16 +3134,16 @@ spec:
         let mut proxy = proxy_of(state_with_web("stray-served").await, 8080, "Workload/default/web", None);
         let mesh = kith_mesh::node_address(proxy.prefix, "b");
         let person: std::net::Ipv4Addr = "100.89.0.5".parse().unwrap();
-        assert!(proxy.stray_source_ours(mesh));
+        assert!(proxy.stray_takes(mesh));
         assert!(
-            !proxy.stray_source_ours(person.to_ipv6_mapped()),
+            !proxy.stray_takes(person.to_ipv6_mapped()),
             "without --people a person's stray is not served"
         );
         let web = kith_mesh::service_address(proxy.prefix, "default", "web");
         let (people, _) = people_of(&[("100.89.0.5", &[(web, 443)])]);
         proxy.people = Some(people);
         assert!(
-            proxy.stray_source_ours(person.to_ipv6_mapped()),
+            proxy.stray_takes(person.to_ipv6_mapped()),
             "with --people the person's stray is served"
         );
         assert!(
@@ -5248,10 +5344,55 @@ async fn a_port_a_host_wildcard_listener_holds_is_not_open_to_pods() {
         !listening.contains_key(&at(taken)),
         "the bind next to a wildcard listener fails"
     );
+    // The pairs the ingress holds are open to the pods of either family, though kithd listens on none.
+    let (v4, v6) = (IpAddr::from([127, 0, 0, 1]), IpAddr::from(Ipv6Addr::LOCALHOST));
+    let held: BTreeSet<(IpAddr, u16)> = [(v4, 443), (v6, 443)].into_iter().collect();
     assert_eq!(
-        open_keys(&listening, Some(relay)),
-        vec![at(free)],
-        "not the held port, nor the relay's"
+        open_keys(&listening, Some(relay), &held),
+        vec![at(free), (v4, 443), (v6, 443)],
+        "not the held port that failed to bind, nor the relay's; the ingress's pairs, IPv6 too, are"
+    );
+}
+
+/// Stopping a run leaves nothing open to the pods: the Service the run held open for the ingress
+/// (its port 443, which kithd does not listen on) is not kept in the set once the run has stopped (T-1335).
+#[tokio::test]
+async fn a_stopped_run_leaves_no_service_open_to_the_pods() {
+    let shared = crate::services::tests::state_with_web("stopped-run-open").await;
+    crate::services::tests::apply(
+        &shared,
+        "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web }\nspec: { selector: { app: web }, ports: [{ port: 443, targetPort: 8080 }] }\n",
+    );
+    shared
+        .store
+        .lock()
+        .unwrap()
+        .store
+        .set_status(
+            "Workload/default/web",
+            Some(json!({ "containers": [{ "name": "main", "replica": 0, "node": "a", "ready": true, "address": "fd00::9" }] })),
+        )
+        .unwrap();
+    let (stop, stopping) = watch::channel(false);
+    let (strays_tx, strays) = mpsc::unbounded_channel::<TcpStream>();
+    let running = tokio::spawn(run(shared.clone(), false, Some(strays), stopping));
+    // (With the ingress's strays, port 443 of the Service is held for the ingress: open to the pods, unbound.)
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while crate::pods::open_services(&shared).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the Service's port 443 is open to the pods while the run holds it");
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the run stops")
+        .unwrap();
+    drop(strays_tx);
+    assert!(
+        crate::pods::open_services(&shared).is_empty(),
+        "no Service is open to the pods once its run has stopped"
     );
 }
 
