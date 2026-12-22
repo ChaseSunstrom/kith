@@ -3111,6 +3111,17 @@ mod tests {
         assert!(!holds(&other, "ConfigMap/default/not-kept"));
     }
 
+    /// The release controller treats a logged delete of a missing object as complete.
+    /// It must be able to distinguish that result from a failure to submit the delete.
+    #[tokio::test]
+    async fn the_leader_reports_a_missing_delete_as_logged() {
+        let (shared, _) = leading("logged-delete", &[]).await;
+        let key = "ConfigMap/default/missing";
+        let (reply, logged) = shared.submit_node_logged(Command::Delete { key: key.into() }).await;
+        assert!(matches!(reply, Err(Error::NotFound(ref gone)) if gone == key));
+        assert!(logged, "the state machine answered the delete");
+    }
+
     fn map(name: &str) -> kith_api::Resource {
         let text =
             format!("apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: {name}}}\nspec: {{data: {{a: b}}}}\n");
