@@ -217,7 +217,8 @@ pub enum Request {
     },
     /// The kernel's program for the Services' entries, IPv4 (`v4`) or IPv6, put on the containers'
     /// cgroup in place of the one there: made here from the entries, which name the Services' ports
-    /// and their backends, and none of its bytes (T-1089). Empty entries take the program away.
+    /// and their backends, and none of its bytes (T-1089). Empty entries put a program that passes
+    /// nothing in its place: none is detached.
     ServiceTable { v4: bool, entries: Vec<Entry> },
 }
 
@@ -1221,7 +1222,7 @@ pub trait Hands {
 
 /// The kernel's program for the Services' `entries` (IPv4 or IPv6, `v4`) put on the containers'
 /// cgroup, as the root part of this node does it: asked of it, and in this process when there is no
-/// root part of its own (`Direct::new`). Empty entries take the program away.
+/// root part of its own (`Direct::new`). Empty entries put a program that passes nothing in its place.
 pub fn service_table(v4: bool, entries: &[Entry]) -> std::io::Result<()> {
     match Direct::new().request(Request::ServiceTable {
         v4,
@@ -5396,8 +5397,9 @@ mod tests {
     fn root_part_socket_a_request_that_waited_past_its_deadline_is_refused_unread() {
         let (book, prefix) = meshed("a cluster");
         // The first call runs at once, and takes longer than the wait, so the two behind it wait past
-        // it. The wait is a generous second, not the time a loaded machine may take to start the first.
-        let took = Duration::from_millis(1500);
+        // it. The wait is a generous second, not the time a loaded machine may take to start the first:
+        // the first takes 3 s, so the two behind it are refused with 2 s to spare (T-1089 test margin).
+        let took = Duration::from_millis(3000);
         let root = Direct::with(
             Fake {
                 took: Some(took),
