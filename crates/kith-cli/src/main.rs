@@ -11,6 +11,15 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+// Diagnostics are best effort. A closed stderr must not turn an ordinary
+// error into a panic (or abort a release build) and change the exit code.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod context;
 #[cfg(feature = "docker")]
 mod docker_store;
@@ -986,19 +995,14 @@ fn stdout_failed(e: std::io::Error) -> ! {
     if e.kind() == std::io::ErrorKind::BrokenPipe {
         std::process::exit(0);
     }
-    // (Not `eprintln!`: it panics when stderr cannot be written either.)
-    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("kith: writing to stdout: {e}\n"));
+    eprintln!("kith: writing to stdout: {e}");
     std::process::exit(1);
 }
 
 fn main() -> ExitCode {
     // First, before the arguments are read: what musl's start code left writable is shut.
     if let Err(e) = kith_dm_sys::seal_relro() {
-        // (Not `eprintln!`: it panics when stderr cannot be written.)
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!("kith: could not make its tables of functions read-only: {e}\n"),
-        );
+        eprintln!("kith: could not make its tables of functions read-only: {e}");
     }
     let code = match run(Cli::parse()) {
         Ok(code) => code,
@@ -1335,7 +1339,7 @@ fn secret(prompt: &str, twice: bool) -> Result<String, String> {
     let mut unseen = shown.clone();
     unseen.local_flags.remove(LocalFlags::ECHO);
     let typed = |prompt: &str| {
-        eprint!("{prompt}");
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{prompt}"));
         let _ = tcsetattr(&stdin, SetArg::TCSANOW, &unseen);
         let typed = line();
         let _ = tcsetattr(&stdin, SetArg::TCSANOW, &shown);

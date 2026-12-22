@@ -2713,3 +2713,22 @@ fn normal_resource_deletion_has_no_extra_readback() {
     assert_eq!(code, 0, "{err}");
     assert!(seen.lock().unwrap().iter().all(|s| !s.contains("readback")));
 }
+
+#[test]
+fn closed_stderr_preserves_the_error_exit_code() {
+    let sb = Sandbox::new("closed-stderr");
+    let run = || {
+        let mut cmd = kith_command(sb.path());
+        cmd.env("KITH_STORE", sb.path().join("store.json"))
+            .args(["apply", "-f", "missing.yaml"]);
+        cmd
+    };
+    let ordinary = run().output().unwrap();
+    assert_eq!(ordinary.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ordinary.stderr).contains("missing.yaml"));
+    // Close the reader before spawning so even the first diagnostic gets EPIPE.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = run().stderr(writer).status().unwrap();
+    assert_eq!(status.code(), Some(2));
+}
