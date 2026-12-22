@@ -1138,10 +1138,6 @@ spec! {
         /// A Job, in this namespace, that fills the volume: the image is made when it has succeeded.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub job: Option<String>,
-        /// An Image, in this namespace, to put the volume's files on: they are added to its own, or
-        /// take the place of the same path. Its entrypoint, variables and the like stay unless said here.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub from: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub entrypoint: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1154,6 +1150,10 @@ spec! {
         /// How many nodes keep the image's blobs [default: 2].
         #[serde(skip_serializing_if = "Option::is_none")]
         pub copies: Option<u32>,
+        /// An Image, in this namespace, to put the volume's files on: they are added to its own, or
+        /// take the place of the same path. Its entrypoint, variables and the like stay unless said here.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub from: Option<String>,
     }
 
     /// A Volume's directory as an archive, made every so often by the volume's node and

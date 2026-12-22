@@ -28,6 +28,10 @@ pub const NEW: &[Field] = &[
     field(11, &["Source"], "git.signers"),
     field(11, &["KindDefinition"], "statusSchema"),
     field(11, &["KindDefinition"], "versions"),
+    field(11, &["Backup"], "incremental"),
+    field(11, &["Backup"], "encryptedWith"),
+    field(11, &["Image"], "from"),
+    field(11, &["Service"], "expose.link"),
 ];
 
 /// May `resources` be written while the store is in the format it is in? Not with a field that came

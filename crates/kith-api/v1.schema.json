@@ -2725,13 +2725,6 @@
           ],
           "description": "A Job, in this namespace, that fills the volume: the image is made when it has succeeded."
         },
-        "from": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "An Image, in this namespace, to put the volume's files on: they are added to its own, or\ntake the place of the same path. Its entrypoint, variables and the like stay unless said here."
-        },
         "entrypoint": {
           "type": "array",
           "items": {
@@ -2765,6 +2758,13 @@
           "format": "uint32",
           "minimum": 0,
           "description": "How many nodes keep the image's blobs [default: 2]."
+        },
+        "from": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "An Image, in this namespace, to put the volume's files on: they are added to its own, or\ntake the place of the same path. Its entrypoint, variables and the like stay unless said here."
         }
       },
       "required": [
