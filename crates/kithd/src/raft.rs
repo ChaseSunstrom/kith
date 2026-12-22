@@ -248,23 +248,38 @@ type Answer<A, E = kith_store::openraft::error::Infallible> = Json<Result<A, Raf
 
 async fn append(
     State(shared): State<Arc<Shared>>,
-    Json(rpc): Json<AppendEntriesRequest<TypeConfig>>,
+    Json(mut rpc): Json<AppendEntriesRequest<TypeConfig>>,
 ) -> Result<Answer<AppendEntriesResponse<NodeId>>, (StatusCode, String)> {
     use kith_store::openraft::EntryPayload;
+    let mut missing = false;
     if rpc
         .entries
         .iter()
         .any(|entry| matches!(entry.payload, EntryPayload::Membership(_)))
     {
-        shared
+        let prefix = rpc.prev_log_id.map(|id| (&shared.local_log, id));
+        missing = !shared
             .store
             .lock()
             .expect("nothing panics holding the store")
-            .check_append(&rpc.entries, &shared.entry_check)
+            .preview(prefix, &rpc.entries, &shared.entry_check)
             .map_err(|why| (StatusCode::FORBIDDEN, why))?;
+        if missing {
+            // Give Raft the leader's vote and prefix, but never a configuration
+            // we could not check, even if the prefix arrives in the meantime.
+            rpc.entries.clear();
+        }
     }
     let from = rpc.vote.leader_id().voted_for();
-    let answer = shared.raft.append_entries(rpc).await;
+    let mut answer = shared.raft.append_entries(rpc).await;
+    if missing
+        && matches!(
+            answer,
+            Ok(AppendEntriesResponse::Success | AppendEntriesResponse::PartialSuccess(_))
+        )
+    {
+        answer = Ok(AppendEntriesResponse::Conflict);
+    }
     let leader = shared.raft.metrics().borrow().current_leader;
     if accepts(&answer, from, leader) {
         *LEADER_HEARD
@@ -1102,8 +1117,17 @@ impl Shared {
     /// ([`Command::check_depth`]), which is asked of every proposal, whichever way it came in.
     fn proposal(&self, mut command: Command) -> Result<Command, String> {
         command.check_depth()?;
-        if let Command::Signed { proposed_at, .. } = &mut command {
+        if let Command::Signed {
+            proposed_at,
+            header,
+            path,
+            body,
+            command,
+            ..
+        } = &mut command
+        {
             let state = self.store.lock().expect("a handler panicked holding the store");
+            access_sign::verifiable(&state.store, header, path, body, command)?;
             *proposed_at = proposal_time(&state.store);
         }
         Ok(command)
@@ -1804,7 +1828,9 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             3 => "the nonces of signed entries",
             4 => "signed requests as signed entries, every node checking them",
             5 => "leader proposal times on signed entries",
-            _ => "the rules that guard a store's volumes and a node's own signed writes",
+            6 => "the rules that guard a store's volumes and a node's own signed writes",
+            7 => "signed access history and, under required signing, only the admin's signed voter changes",
+            _ => "the rules for this store version",
         };
         let marked = shared.submit(command).await;
         marked.map_err(|e| format!("moving the store to format {wanted}: {e}"))?;
@@ -2071,7 +2097,15 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
             .lock()
             .expect("nothing panics holding the store")
             .voter_policy();
-        membership_change(proposed, approved, &voters, &wanted, there, &workers, metrics.id)
+        membership_change(
+            proposed,
+            approved,
+            membership.get_joint_config(),
+            &wanted,
+            there,
+            &workers,
+            metrics.id,
+        )
     };
     let Some(mut change) = decide(&current) else {
         return Ok(());
@@ -2091,6 +2125,38 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
             None => return Ok(()),
         }
     }
+    // An admin apply can arrive while candidates answer. Decide the actual
+    // step again in proposal order and keep that turn across the joint change.
+    let _turn = if let ChangeMembers::ReplaceAllVoters(goal) = &change {
+        let held = tokio::time::timeout(PATIENCE, shared.order.write())
+            .await
+            .map_err(|_| "an access change is still being ordered")?;
+        let last = shared.raft.metrics().borrow().last_log_index;
+        shared
+            .raft
+            .wait(Some(PATIENCE))
+            .applied_index_at_least(last, "membership decision")
+            .await
+            .map_err(|e| e.to_string())?;
+        {
+            let current = shared.raft.metrics().borrow().clone();
+            if current.current_leader != Some(metrics.id) || current.membership_config != metrics.membership_config {
+                return Ok(());
+            }
+            let state = shared.store.lock().expect("nothing panics holding the store");
+            let configs = membership.get_joint_config();
+            if configs.contains(goal) {
+                state.allow_voters(std::slice::from_ref(goal))?;
+            } else if let Some(from) = configs.last() {
+                state.allow_voters(&[from.clone(), goal.clone()])?;
+            } else {
+                return Err("no voters in the current membership".into());
+            }
+        }
+        Some(held)
+    } else {
+        None
+    };
     eprintln!("kithd: cluster members: {change:?}");
     // Voters that stop being voters keep receiving the store until their Node is deleted.
     let changing = shared.raft.change_membership(change, true);
@@ -2105,7 +2171,7 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
 fn membership_change(
     proposed: Option<ChangeMembers<NodeId, BasicNode>>,
     approved: Option<BTreeSet<NodeId>>,
-    voters: &BTreeSet<NodeId>,
+    configs: &[BTreeSet<NodeId>],
     wanted: &BTreeMap<NodeId, BasicNode>,
     current: &BTreeSet<NodeId>,
     workers: &BTreeSet<NodeId>,
@@ -2117,6 +2183,12 @@ fn membership_change(
     if matches!(proposed, Some(ChangeMembers::AddNodes(_) | ChangeMembers::SetNodes(_))) {
         return proposed;
     }
+    // Complete an admitted joint configuration even if the latest signed
+    // decision is empty, different, or equal to the union of the two sets.
+    if let [_, next] = configs {
+        return Some(ChangeMembers::ReplaceAllVoters(next.clone()));
+    }
+    let [voters] = configs else { return None };
     if !approved.is_empty()
         && approved != *voters
         && approved.is_disjoint(workers)
@@ -3193,9 +3265,30 @@ mod tests {
         let current = BTreeSet::from([1, 2, 3]);
         let goal = BTreeSet::from([1, 2, 4]);
         let known = BTreeMap::from([1, 2, 3, 4].map(|id| (id, BasicNode::new(format!("n{id}")))));
+        let larger = BTreeSet::from([1, 2, 3, 4]);
+        for signed in [larger.clone(), BTreeSet::new(), goal.clone()] {
+            let finish = membership_change(
+                None,
+                Some(signed),
+                &[current.clone(), larger.clone()],
+                &known,
+                &current,
+                &BTreeSet::new(),
+                1,
+            );
+            assert_eq!(finish, Some(ChangeMembers::ReplaceAllVoters(larger.clone())));
+        }
         let automatic = || Some(ChangeMembers::ReplaceAllVoters(goal.clone()));
         let decide = |proposed, approved, present, workers| {
-            membership_change(proposed, approved, &current, &known, &present, &workers, 1)
+            membership_change(
+                proposed,
+                approved,
+                std::slice::from_ref(&current),
+                &known,
+                &present,
+                &workers,
+                1,
+            )
         };
         let none = BTreeSet::new;
         assert_eq!(decide(automatic(), None, goal.clone(), none()), automatic());

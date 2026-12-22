@@ -326,6 +326,7 @@ pub struct Shared {
     pub raft: kith_store::Raft,
     /// Use the apply verifier before giving a membership change to Raft.
     pub entry_check: kith_store::Check,
+    pub local_log: kith_store::Log,
     pub receiving: tokio::sync::Mutex<
         Option<kith_store::openraft::network::snapshot_transport::Streaming<kith_store::TypeConfig>>,
     >,
@@ -852,18 +853,12 @@ async fn replica(
         .map(|cluster| pki::fingerprint(&cluster.me.ca))
         .transpose()
         .map_err(|e| format!("the cluster CA's fingerprint: {e}"))?;
-    let check = access_sign::hook(id, audit.clone());
-    let replica = kith_store::open(
-        &state.join("raft"),
-        kith_store::node_id(name),
-        network,
-        poke,
-        check.clone(),
-    )
-    .await?;
+    let check = access_sign::hook(id.clone(), audit.clone());
+    let replica = kith_store::open(&state.join("raft"), kith_store::node_id(name), network, poke, check).await?;
     let shared = Arc::new(Shared {
         store: replica.state,
-        entry_check: check,
+        entry_check: access_sign::verifier(id, None),
+        local_log: replica.log,
         receiving: tokio::sync::Mutex::new(None),
         raft: replica.raft,
         changed,

@@ -76,36 +76,52 @@ impl State {
         reply
     }
 
-    /// OpenRaft can use a new voter set as soon as the entry is appended, before
-    /// apply. Preview only batches containing a configuration, on a private copy.
+    /// Preview a contiguous batch starting at or before the next unapplied entry.
     pub fn check_append(&self, entries: &[Entry<TypeConfig>], check: &crate::Check) -> Result<(), String> {
+        self.preview(None, entries, check).map(drop)
+    }
+
+    /// OpenRaft uses a configuration before apply. Include local entries between
+    /// apply and the incoming batch. False asks Raft to negotiate a shorter prefix.
+    pub fn preview(
+        &self,
+        prefix: Option<(&crate::Log, LogId<u64>)>,
+        entries: &[Entry<TypeConfig>],
+        check: &crate::Check,
+    ) -> Result<bool, String> {
+        let applied = self.index();
         let Some(last) = entries
             .iter()
-            .rposition(|e| matches!(e.payload, EntryPayload::Membership(_)))
+            .rposition(|e| e.log_id.index > applied && matches!(e.payload, EntryPayload::Membership(_)))
         else {
-            return Ok(());
+            return Ok(true);
         };
         let mut view = self.clone();
-        for entry in &entries[..=last] {
-            if entry.log_id.index <= self.index() {
-                if let EntryPayload::Membership(next) = &entry.payload {
-                    self.allow_membership(next)?;
-                }
-                continue;
-            }
-            match &entry.payload {
+        let mut visit = |entry: Entry<TypeConfig>| {
+            match entry.payload {
                 EntryPayload::Blank => {}
                 EntryPayload::Normal(command) => {
                     // A refusal applies nothing, just as it will in the real log.
-                    let _ = view.execute(entry.log_id, command.clone(), check, &mut None);
+                    let _ = view.execute(entry.log_id, command, check, &mut None);
                 }
-                EntryPayload::Membership(next) => {
-                    view.allow_membership(next)?;
-                    view.membership = StoredMembership::new(Some(entry.log_id), next.clone());
-                }
+                EntryPayload::Membership(next) => view.accept_membership(entry.log_id, next)?,
+            }
+            Ok(())
+        };
+        if let Some((log, prev)) = prefix
+            && prev.index > applied
+            && !log.prefix(applied + 1, prev, &mut visit)?
+        {
+            return Ok(false);
+        }
+        for entry in &entries[..=last] {
+            // A new leader may retransmit committed configurations. They were
+            // admitted in their own position, under the policy at that position.
+            if entry.log_id.index > applied {
+                visit(entry.clone())?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Refuse a bad snapshot before handing its membership or bytes to Raft. The
@@ -371,13 +387,10 @@ impl RaftStateMachine<TypeConfig> for Machine {
                         }
                         reply
                     }
-                    EntryPayload::Membership(membership) => match state.allow_membership(&membership) {
-                        Ok(()) => {
-                            state.membership = StoredMembership::new(Some(entry.log_id), membership);
-                            Ok(crate::Done::Nothing)
-                        }
-                        Err(why) => Err(kith_api::store::Error::Invalid(why)),
-                    },
+                    EntryPayload::Membership(membership) => state
+                        .accept_membership(entry.log_id, membership)
+                        .map(|()| crate::Done::Nothing)
+                        .map_err(kith_api::store::Error::Invalid),
                 });
             }
             (self.changed)(moved);

@@ -375,7 +375,7 @@ cargo test -p kith-store format        # this build reads a state written in for
 ```
 
 A node's copy of the cluster's resources is two files in its state, `raft/log.redb` and
-`raft/snapshot.json`, each saying its format, 1 through 5 (a file from before the number is 1).
+`raft/snapshot.json`, each saying its format, 1 through 7 (a file from before the number is 1).
 Format 2 keeps when each resource was first made, apart from its history (which is trimmed): it
 says which of two Services naming one host was there first. A state stays in format 1 until the
 cluster's leader marks the store with one entry in the log, once every other node that keeps the
@@ -402,13 +402,25 @@ files. So:
    in sync. A node running a slot still on trial holds back the upgrade. Once the
    leader records `MarkTimed`, rolling back requires a build that reads format 5
    or the backup from before the upgrade.
+7. Format 6 starts at `MarkGuarded`. It protects volume deletion and changes
+   the checks on a node's own signed writes.
+8. Format 7 starts at `MarkWitnessed`. Under required signing, sign the full list
+   of voters in the Cluster immediately after the mark. See [voter changes](cluster.md).
+   After the mark, use a build that reads format 7 or recover from the backup
+   made before the upgrade. A trial slot holds back each mark.
+
+For recovery, keep the current state intact until you have verified the backup.
+Stop the daemon before restoring the complete `raft/` directory of that same
+control node. Use a compatible build. Restore log and snapshot together and
+keep each node's own identity. Restoring one old copy cannot undo changes on a
+live majority. A backup of a Volume contains neither file.
 
 What there was at the mark counts as made at the time of its oldest revision still kept: a
 Service edited more than a hundred times before may count as newer than one that names its host.
 Where that matters, keep the host with its Namespace's `hosts` before updating.
 
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
-  `format-5` are a state as each format writes it. A build that changes what is written takes the next
+  `format-7` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.

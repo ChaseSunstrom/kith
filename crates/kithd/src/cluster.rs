@@ -1215,13 +1215,19 @@ async fn issue(
 /// Node says which Raft id is whose, and shown as that id otherwise.
 async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
     let metrics = shared.raft.metrics().borrow().clone();
-    let names: std::collections::BTreeMap<String, String> = {
+    let (names, format, required) = {
         let store = shared.store.lock().expect("a handler panicked holding the store");
         let named = |node: &kith_api::Resource| {
             let id = node.status.as_ref()?["raftId"].as_str()?;
             Some((id.to_string(), node.metadata.name.clone()))
         };
-        store.store.list(Some("Node")).filter_map(named).collect()
+        let names: std::collections::BTreeMap<String, String> =
+            store.store.list(Some("Node")).filter_map(named).collect();
+        (
+            names,
+            kith_store::format_of(&store.store),
+            kith_store::required(&store.store),
+        )
     };
     let me = shared.cluster.as_ref().map_or("this node", |cluster| &cluster.me.name);
     let name = |id: u64| match names.get(&id.to_string()) {
@@ -1235,7 +1241,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
         .cluster
         .as_ref()
         .and_then(|cluster| crate::pki::fingerprint(&cluster.me.ca).ok());
-    let signing = match crate::access_sign::requires(&shared) {
+    let signing = match required {
         true => "required",
         false => "open",
     };
@@ -1262,6 +1268,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
         "node": name(metrics.id),
         "clusterId": id,
         "signing": signing,
+        "storeFormat": format,
         "leader": metrics.current_leader.map(name),
         "learners": by_name(learners.collect()),
         "voters": by_name(voters),

@@ -330,7 +330,9 @@ change alone needs no new signature. The sender cannot choose the initial key or
 these checks by changing its own signing setting.
 
 The replica retains the latest request for each live access object and up to 100 recent
-access requests, including deletes. An older gap, a missing signature or a change that
+access requests, including deletes. It also retains the signed decision that
+authorized the current voters. A later change to learners or addresses leaves that
+decision in place. An older gap, a missing signature or a change that
 cannot be verified from the local state can prevent catch-up by snapshot. In that case
 keep the local copy and retry from a member with the intervening log. Before the mark,
 a required-signing follower can take a snapshot only if its protected state still agrees.
@@ -340,7 +342,12 @@ apply naming the complete set in `spec.voters`. A list left over from an earlier
 does not count. The leader waits for the requested control nodes to catch up and probes
 new voters. A follower checks the proposed configuration before append and again at
 apply. It checks the old and new majorities separately during joint consensus. A snapshot
-can cover both steps. Adding a learner or changing an address leaves the votes alone.
+can cover both steps. A newer decision cannot prevent completion of an already
+admitted joint configuration. An append checks only new entries, after replaying
+the locally stored prefix still waiting for apply. A missing prefix first goes
+through Raft's log matching. Under required signing at format 7, an access write
+needs an admin signature covering the change. To issue an Identity certificate,
+have the client generate the key and sign the request containing its public key.
 
 ## Rolling updates
 
@@ -682,6 +689,12 @@ They were weighed and are not part of this:
   over a holiday must still come back.
 
 ## What stays open
+
+- **Continuity after compaction.** Individual signatures establish which requests
+  an admin signed. They cannot prove a snapshot includes every intervening change.
+  In particular, a follower that never saw a revocation cannot detect its omission
+  from the supplied history. Verifying continuity back to the last trusted position
+  would require an authenticated history shared by the signer and the replica.
 
 - **The CA node mints.** Whoever takes the node with the CA key
   (crates/kithd/src/pki.rs:261-266, crates/kithd/src/pki.rs:275) can issue any certificate

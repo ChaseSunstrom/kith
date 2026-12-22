@@ -1153,7 +1153,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     to access in a snapshot against the admin keys it already trusts. Format 7 keeps
     signed access requests in replica snapshots, including the body of a mixed apply.
     The admin must sign the complete voter list in `Cluster.spec.voters` before it
-    changes. The initial copy of the store and ordinary workload data in snapshots
+    changes. At format 7 with required signing, access changes need an admin
+    signature and an Identity certificate request must include its public key.
+    A snapshot alone cannot prove that it includes every intervening revocation.
+    The initial copy of the store and ordinary workload data in snapshots
     still depend on a trusted source. See docs/adr-taken-node.md for upgrade and
     catch-up limits. One Cluster that
     says `required` makes every node require a signature, and every Cluster's `adminKey`

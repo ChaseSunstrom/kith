@@ -2947,9 +2947,30 @@ fn voter_policy_follows_log_order_across_cluster_names() {
             for reply in machine.apply(entries).await.unwrap() {
                 reply.unwrap();
             }
+            let first = machine.state.lock().unwrap().clone();
             let decision = machine.state.lock().unwrap().voter_policy();
             assert_eq!(decision, Some([crate::node_id("n1")].into()), "{name}");
             let mut home = required_cluster();
+            let mut later = home.clone();
+            later.spec["voters"] = serde_json::json!(["n2"]);
+            machine
+                .apply([apply(33, vec![later])])
+                .await
+                .unwrap()
+                .remove(0)
+                .unwrap();
+            let delete = Command::Delete {
+                key: "Cluster/home".into(),
+            };
+            let mut entry = apply(34, vec![]);
+            entry.payload = EntryPayload::Normal(timed(signed("local socket", 1900, 34, delete), 1800));
+            machine.apply([entry]).await.unwrap().remove(0).unwrap();
+            assert_eq!(
+                machine.state.lock().unwrap().voter_policy(),
+                Some(Default::default()),
+                "deleting a decision must not revive an older one"
+            );
+            *machine.state.lock().unwrap() = first;
             machine
                 .apply([apply(33, vec![home.clone()])])
                 .await
@@ -3056,13 +3077,188 @@ fn membership_needs_joint_consensus_in_the_log_even_with_an_admin_decision() {
         }
         let joint = member(33, vec![[7].into(), [goal].into()]);
         let finish = member(34, vec![[goal].into()]);
+        let both = [joint, finish];
+        {
+            let view = machine.state.lock().unwrap();
+            assert!(view.check_append(std::slice::from_ref(&both[1]), &any()).is_err());
+            assert!(
+                view.check_append(&[member(33, vec![[goal].into(), [7].into()])], &any())
+                    .is_err()
+            );
+            view.check_append(&both, &any()).unwrap();
+        }
+        for reply in machine.apply(both.clone()).await.unwrap() {
+            reply.unwrap();
+        }
+        // After a leader change, the retained prefix can include both old configurations.
+        machine.state.lock().unwrap().check_append(&both, &any()).unwrap();
+    });
+}
+
+#[test]
+fn membership_after_an_unapplied_decision_uses_the_local_log_prefix() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    let dir = Scratch::new();
+    let log = Log::open(&dir.0.join("log.redb")).unwrap();
+    let mut machine = Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+    let id = |i| LogId::new(CommittedLeaderId::new(6, 7), i);
+    let mut cluster = required_cluster();
+    cluster.spec["voters"] = serde_json::json!(["n1"]);
+    let apply = Command::Apply {
+        resources: vec![cluster],
+        at: 1800,
+    };
+    let request = timed(signed("local socket", 1900, 7, apply), 1800);
+    let goal = crate::node_id("n1");
+    let nodes = std::collections::BTreeMap::from([(7, BasicNode::new("n0")), (goal, BasicNode::new("n1"))]);
+    let next = Entry {
+        log_id: id(33),
+        payload: EntryPayload::Membership(Membership::new(vec![[7].into(), [goal].into()], nodes)),
+    };
+    block(async {
+        for reply in machine.apply(fixture_7_entries()).await.unwrap() {
+            reply.unwrap();
+        }
         let view = machine.state.lock().unwrap();
-        assert!(view.check_append(std::slice::from_ref(&finish), &any()).is_err());
+        let incoming = [next];
+        let preview = |prev| view.preview(Some((&log, prev)), &incoming, &any()).unwrap();
+        assert!(!preview(id(32)), "Raft needs to back up first");
+        log.put([Entry {
+            log_id: id(32),
+            payload: EntryPayload::Normal(request),
+        }])
+        .unwrap();
         assert!(
-            view.check_append(&[member(33, vec![[goal].into(), [7].into()])], &any())
-                .is_err()
+            !preview(LogId::new(CommittedLeaderId::new(5, 7), 32)),
+            "a different term also conflicts"
         );
-        view.check_append(&[joint, finish], &any()).unwrap();
+        assert!(preview(id(32)));
+        assert_eq!(view.index(), 31, "the preview must not move apply");
+    });
+}
+
+/// Exercise the actual state machine and Raft entries, with reproducible delivery
+/// cuts. Each leader change can repeat a committed prefix. A follower can restart
+/// at any cut, then read the remaining entries or a compacted state from its peer.
+#[test]
+fn membership_converges_across_restarts_leader_changes_and_compaction() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    use std::collections::{BTreeMap, BTreeSet};
+    let dirs = [Scratch::new(), Scratch::new(), Scratch::new()];
+    let mut machines = dirs
+        .each_ref()
+        .map(|d| Machine::open(&d.0, Arc::new(|_| {}), any()).unwrap());
+    let (b, c) = (node_id("second"), node_id("third"));
+    let nodes = BTreeMap::from([
+        (7, BasicNode::new("first")),
+        (b, BasicNode::new("second")),
+        (c, BasicNode::new("third")),
+    ]);
+    let membership = |sets| EntryPayload::Membership(Membership::new(sets, nodes.clone()));
+    let decision = |n, names: &[&str]| {
+        let mut cluster = required_cluster();
+        if !names.is_empty() {
+            cluster.spec["voters"] = serde_json::json!(names);
+        }
+        let apply = Command::Apply {
+            resources: vec![cluster],
+            at: 1800,
+        };
+        EntryPayload::Normal(timed(signed("local socket", 1900, n, apply), 1800))
+    };
+    let mut seed = 0x51_7a_9b_29_u64;
+    let mut pick = |limit: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 32) as usize) % limit
+    };
+    block(async {
+        for result in machines[0].apply(fixture_7_entries()).await.unwrap() {
+            result.unwrap();
+        }
+        let first = machines[0].state.lock().unwrap().clone();
+        for round in 0..2048 {
+            let goal: BTreeSet<_> = [b, c].into();
+            let mut payloads = vec![decision(8, &["second", "third"])];
+            let pending: &[&str] = if pick(2) == 0 { &["third"] } else { &[] };
+            let cut = pick(4);
+            if cut == 0 {
+                payloads.push(decision(9, pending));
+                payloads.push(decision(10, &["second", "third"]));
+            }
+            payloads.push(membership(vec![[7].into(), goal.clone()]));
+            if cut == 1 {
+                payloads.push(decision(9, pending));
+            }
+            payloads.push(membership(vec![goal.clone()]));
+            if cut == 2 {
+                payloads.push(decision(9, pending));
+            }
+            // Learner or address update after the decision, with the same voters.
+            payloads.push(membership(vec![goal.clone()]));
+            let mut term = 6;
+            let mut leader = 7;
+            let entries: Vec<_> = payloads
+                .into_iter()
+                .enumerate()
+                .map(|(i, payload)| {
+                    if i >= (if cut == 0 { 4 } else { 2 }) && pick(3) == 0 {
+                        term += 1;
+                        leader = if pick(2) == 0 { b } else { c };
+                    }
+                    Entry {
+                        log_id: LogId::new(CommittedLeaderId::new(term, leader), 32 + i as u64),
+                        payload,
+                    }
+                })
+                .collect();
+            let mut full: Option<crate::State> = None;
+            for (i, machine) in machines.iter_mut().enumerate() {
+                let mut at = 0;
+                *machine.state.lock().unwrap() = first.clone();
+                let end = if i == 2 { pick(entries.len()) } else { entries.len() };
+                while at < end {
+                    let through = at + 1 + pick(end - at);
+                    let from = pick(at + 1);
+                    machine
+                        .state
+                        .lock()
+                        .unwrap()
+                        .check_append(&entries[from..through], &any())
+                        .unwrap();
+                    for result in machine.apply(entries[at..through].iter().cloned()).await.unwrap() {
+                        result.unwrap();
+                    }
+                    at = through;
+                    if pick(3) == 0 {
+                        let mut state = machine.state.lock().unwrap();
+                        *state = serde_json::from_slice(&serde_json::to_vec(&*state).unwrap()).unwrap();
+                    }
+                }
+                let state = machine.state.lock().unwrap();
+                let Some(expected) = &full else {
+                    assert_eq!(
+                        state.membership.membership().get_joint_config(),
+                        std::slice::from_ref(&goal)
+                    );
+                    full = Some(state.clone());
+                    continue;
+                };
+                let mut next;
+                let got = if i == 2 {
+                    next = serde_json::from_slice(&serde_json::to_vec(expected).unwrap()).unwrap();
+                    crate::authority::check_snapshot(&state, &mut next, &any())
+                        .unwrap_or_else(|e| panic!("round {round}, cut {cut}, at {end}: {e}"));
+                    &next
+                } else {
+                    &*state
+                };
+                assert_eq!(got.membership, expected.membership);
+                assert_eq!(got.voter_policy(), expected.voter_policy());
+                assert_eq!(got.store, expected.store);
+            }
+        }
     });
 }
 

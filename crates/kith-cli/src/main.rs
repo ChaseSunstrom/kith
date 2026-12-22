@@ -2886,6 +2886,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 println!("leader:    {}", reply["leader"].as_str().unwrap_or("none"));
                 println!("voters:    {}", names(&reply["voters"]));
                 println!("receiving: {}", names(&reply["learners"]));
+                if let Some(format) = reply["storeFormat"].as_u64() {
+                    println!("store format: {format}");
+                    if format < 7 && reply["signing"] == "required" {
+                        eprintln!(
+                            "kith: voters are still automatic until store format 7. Check the leader's update log."
+                        );
+                    }
+                }
                 println!(
                     "this node: {}, change {}",
                     reply["node"].as_str().unwrap_or_default(),

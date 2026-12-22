@@ -83,6 +83,42 @@ impl Log {
         txn.commit().map_err(writing)
     }
 
+    /// Read a single consistent prefix. A different term or a short log means
+    /// Raft must negotiate the preceding entry before we can judge this batch.
+    pub(crate) fn prefix(
+        &self,
+        first: u64,
+        last: LogId<u64>,
+        mut visit: impl FnMut(Entry<TypeConfig>) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let read = |e: &dyn std::fmt::Display| format!("reading the membership prefix: {e}");
+        let txn = self.db.begin_read().map_err(|e| read(&e))?;
+        let table = txn.open_table(LOG).map_err(|e| read(&e))?;
+        let Some(end) = table.get(last.index).map_err(|e| read(&e))? else {
+            return Ok(false);
+        };
+        let end: Entry<TypeConfig> = serde_json::from_slice(end.value()).map_err(|e| read(&e))?;
+        if end.log_id != last {
+            return Ok(false);
+        }
+        // Bound temporary space to one entry in addition to the final one.
+        let mut wanted = first;
+        for item in table.range(first..last.index).map_err(|e| read(&e))? {
+            let (index, value) = item.map_err(|e| read(&e))?;
+            if index.value() != wanted {
+                return Ok(false);
+            }
+            let entry = serde_json::from_slice(value.value()).map_err(|e| read(&e))?;
+            visit(entry)?;
+            wanted += 1;
+        }
+        if wanted != last.index {
+            return Ok(false);
+        }
+        visit(end)?;
+        Ok(true)
+    }
+
     /// Write `entries`, durably.
     pub(crate) fn put(&self, entries: impl IntoIterator<Item = Entry<TypeConfig>>) -> Result<(), Failed> {
         self.write(|txn| {

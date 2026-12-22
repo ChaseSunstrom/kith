@@ -25,11 +25,32 @@ pub(crate) struct Authority {
     requests: BTreeMap<u64, (NodeId, Arc<Command>)>,
     latest: BTreeMap<String, u64>,
     recent: VecDeque<u64>,
+    /// A deletion is a decision too. Do not revive another Cluster's older grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withdrawn: Option<u64>,
+    /// Log position at which these voters were admitted, and the signed apply
+    /// that allowed them. Later learner and address updates do not change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<(u64, u64)>,
 }
 
 impl Authority {
     pub fn empty(&self) -> bool {
-        self.requests.is_empty()
+        self.requests.is_empty() && self.withdrawn.is_none() && self.admission.is_none()
+    }
+
+    fn pinned(&self, index: u64) -> bool {
+        self.admission.is_some_and(|(_, request)| request == index) || self.latest.values().any(|i| *i == index)
+    }
+
+    fn remember(&mut self, admission: Option<(u64, u64)>) {
+        let old = std::mem::replace(&mut self.admission, admission);
+        if let Some((_, index)) = old
+            && !self.pinned(index)
+            && !self.recent.contains(&index)
+        {
+            self.requests.remove(&index);
+        }
     }
 
     fn retain(&mut self, index: u64, leader: NodeId, command: Arc<Command>) {
@@ -37,7 +58,7 @@ impl Authority {
         self.recent.push_back(index);
         if self.recent.len() > HISTORY_LIMIT
             && let Some(old) = self.recent.pop_front()
-            && !self.latest.values().any(|i| *i == old)
+            && !self.pinned(old)
         {
             self.requests.remove(&old);
         }
@@ -46,7 +67,11 @@ impl Authority {
     pub fn record(&mut self, index: u64, leader: NodeId, command: Arc<Command>) {
         let mut replaced = BTreeSet::new();
         for key in protected(&command) {
-            let prior = if matches!(crate::inner(&command), Command::Delete { .. }) {
+            let deleted = matches!(crate::inner(&command), Command::Delete { .. });
+            if key.starts_with("Cluster/") {
+                self.withdrawn = deleted.then_some(index);
+            }
+            let prior = if deleted {
                 self.latest.remove(&key)
             } else {
                 self.latest.insert(key, index)
@@ -59,7 +84,7 @@ impl Authority {
             }
         }
         for old in replaced {
-            if !self.latest.values().any(|i| *i == old) {
+            if !self.pinned(old) {
                 self.requests.remove(&old);
             }
         }
@@ -122,7 +147,15 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
             .map(|id| id.index)
             .filter(|i| *i > local.index() && *i <= next.index())
             .ok_or("snapshot changes voters outside its new log entries")?;
-        Some(index)
+        // A learner/address update can be later than a second Cluster apply.
+        // The claimed position only selects where to recheck the signed history.
+        let admitted = next
+            .authority
+            .admission
+            .map(|(at, _)| at)
+            .filter(|at| *at > local.index() && *at <= index)
+            .unwrap_or(index);
+        Some(admitted)
     } else {
         None
     };
@@ -144,6 +177,7 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
             // Replay up to the membership entry first. A later signature cannot
             // retroactively authorize it, even in a snapshot spanning both.
             transition(before, after, &verified.voters(&expected).unwrap_or_default(), true)?;
+            verified.admitted(at, before, after);
             membership_at = None;
         }
         let Command::Signed {
@@ -173,9 +207,10 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
         verified.record(index, *leader, request.clone());
     }
     next.store.verify_access(&expected, &ACCESS_KINDS)?;
-    if membership_at.is_some() {
+    if let Some(at) = membership_at {
         let approved = verified.voters(&expected).unwrap_or_default();
         transition(before, after, &approved, true)?;
+        verified.admitted(at, before, after);
     }
     next.authority = verified;
     Ok(())
@@ -195,21 +230,47 @@ impl State {
         Some(self.authority.voters(&self.store).unwrap_or_default())
     }
 
-    pub(crate) fn allow_membership(&self, next: &Members) -> Result<(), String> {
+    /// The leader and followers check the same step, including an interrupted joint change.
+    pub fn allow_voters(&self, next: &[Voters]) -> Result<(), String> {
         let Some(approved) = self.voter_policy() else {
             return Ok(());
         };
         let previous = self.membership.membership().get_joint_config();
-        transition(previous, next.get_joint_config(), &approved, false)
+        transition(previous, next, &approved, false)
+    }
+
+    pub(crate) fn accept_membership(&mut self, id: openraft::LogId<NodeId>, next: Members) -> Result<(), String> {
+        let after = next.get_joint_config();
+        self.allow_voters(after)?;
+        let before = self.membership.membership().get_joint_config();
+        if before != after {
+            self.authority.admitted(id.index, before, after);
+        }
+        self.membership = openraft::StoredMembership::new(Some(id), next);
+        Ok(())
     }
 }
 
 impl Authority {
+    fn admitted(&mut self, index: u64, before: &[Voters], after: &[Voters]) {
+        if matches!((before, after), ([_, to], [finish]) if to == finish) {
+            // Already authorized on entering the joint configuration.
+            return;
+        }
+        let request = self
+            .latest
+            .iter()
+            .filter(|(k, _)| k.starts_with("Cluster/"))
+            .map(|(_, i)| *i)
+            .max();
+        self.remember(request.map(|i| (index, i)));
+    }
+
     fn voters(&self, store: &Store) -> Option<Voters> {
         // A cluster may have more than one Cluster resource. The most recently
         // applied one decides. Conflicting instructions in one batch do not decide.
         let mut decision = None;
-        let mut newest = 0;
+        let mut newest = self.withdrawn.unwrap_or_default();
         for live in store.list(Some("Cluster")) {
             let key = live.key();
             let Some(&index) = self.latest.get(&key) else { continue };
@@ -259,9 +320,14 @@ fn transition(previous: &[Voters], next: &[Voters], approved: &Voters, snapshot:
     if previous == next {
         return Ok(());
     }
+    // Admission to [A,B] already authorized B. A newer decision can start
+    // another change, but can never strand the cluster between A and B.
+    if matches!((previous, next), ([_, to], [finish]) if finish == to && !to.is_empty()) {
+        return Ok(());
+    }
     let allowed = match (previous, next) {
-        ([old], [from, to]) => old == from && to == approved,
-        ([_, to], [final_set]) => to == final_set && to == approved,
+        ([old] | [_, old], [from, to]) => old == from && to == approved,
+        ([old, _], [finish]) => old == finish && finish == approved,
         // A snapshot may span both entries of a joint change.
         ([_], [to]) => snapshot && to == approved,
         _ => false,
@@ -276,6 +342,23 @@ fn transition(previous: &[Voters], next: &[Voters], approved: &Voters, snapshot:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_finishes_the_admitted_joint_even_after_the_decision_changes() {
+        let a: Voters = [1, 2].into();
+        let b: Voters = [1, 2, 3].into();
+        let c: Voters = [2, 3].into();
+        let joint = [a.clone(), b.clone()];
+        for pending in [&c, &Voters::new()] {
+            transition(&joint, std::slice::from_ref(&b), pending, false).unwrap();
+            assert!(transition(std::slice::from_ref(&a), &joint, pending, false).is_err());
+            assert!(transition(&joint, std::slice::from_ref(&a), pending, false).is_err());
+        }
+        transition(&joint, std::slice::from_ref(&a), &a, false).unwrap();
+        transition(&joint, &[b.clone(), c.clone()], &c, false).unwrap();
+        assert!(transition(&joint, &[a.clone(), c.clone()], &c, false).is_err());
+        assert!(transition(&joint, std::slice::from_ref(&c), &c, false).is_err());
+    }
 
     /// Creating the snapshot view must not duplicate every signed request body.
     #[test]

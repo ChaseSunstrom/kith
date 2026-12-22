@@ -41,12 +41,29 @@ join token": update the joiner first.)
   control nodes. Keep the rest of the Cluster spec, including the admin key and
   `signing: required`. A list stored before the upgrade needs a fresh signed apply.
   An omitted or empty list keeps the current voters. Workers cannot vote.
-  If you have several Cluster resources, the latest signed apply of a live Cluster
-  decides. Conflicting lists in one apply keep the current voters.
+  Sign the full list immediately after the upgrade and check the applied list on
+  each control node. Until the format 7 mark, voter selection is still automatic.
+  The latest signed Cluster change decides, even if you have several Clusters.
+  Deleting the deciding Cluster or submitting conflicting lists together keeps the
+  present voters. An approved change already in progress can finish first.
 - Check the voters with `kith node status`. Join a replacement first and wait for it
   to catch up. Apply the new list while the old voters still have a majority.
   Wait until the new list appears on the other nodes before removing the old node.
-  With only one voter, changes stop whenever that node is down.
+  A failed voter is no longer replaced automatically. With only one voter, changes
+  stop whenever that node is down. If you lose a majority, bring enough of the
+  original voters back to reach quorum before changing the list.
+- **If the admin key is lost**, running workloads, status reports and the current
+  voters can continue. Changes to access or voters need another trusted admin key
+  or the original passphrase. A node certificate cannot replace it. Without either,
+  recover from a trusted backup made while you still controlled an admin key.
+  Follow the [store upgrade and recovery steps](os.md#what-an-update-keeps-the-format-of-the-store). A backup
+  that requires the lost key cannot restore your ability to sign.
+- **If a replica cannot verify a snapshot**, keep its state. Check the daemon log
+  for the rejected access entry and retry from a member that still has the log.
+  If every member has compacted the gap, verify a healthy source first. While
+  there is still a majority, remove the affected node from the signed voter list,
+  wait for the change to finish, then remove its Node. Join a replacement using
+  a fresh token and empty state, let it catch up and sign the new voter list.
 - `kith delete node/NAME` removes a member. From the next request its certificate is refused
   (`401`, on the API and between nodes) and it leaves the mesh; nothing restarts. To have it
   back, join it again with a new token (the old certificate stays refused). What it already

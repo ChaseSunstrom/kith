@@ -764,6 +764,8 @@ pub fn node_id(name: &str) -> NodeId {
 /// A node's copy of the store.
 pub struct Replica {
     pub raft: Raft,
+    /// The same database as Raft's, for reading the not-yet-applied prefix.
+    pub log: Log,
     /// What has been applied here so far: read from it, change it only through `raft`.
     pub state: Arc<Mutex<State>>,
     /// This node in Raft: the `id` it was first opened with.
@@ -850,7 +852,7 @@ where
         left.map(|key| (index, key))
     };
     let config = Arc::new(settings().validate().map_err(|e| format!("raft settings: {e}"))?);
-    let raft = Raft::new(id, config, network, log, machine).await;
+    let raft = Raft::new(id, config, network, log.clone(), machine).await;
     let raft = raft.map_err(|e| format!("starting the store in {}: {e}", dir.display()))?;
     let scrubbing = raft.clone();
     // (Ends when Raft drops the machine, which holds the sender.)
@@ -863,5 +865,5 @@ where
             scrub(&scrubbing, index, &key).await;
         }
     });
-    Ok(Replica { raft, state, id })
+    Ok(Replica { raft, log, state, id })
 }

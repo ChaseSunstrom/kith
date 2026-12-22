@@ -1116,6 +1116,18 @@ fn as_admin(node: &Node, id: &str, path: &str, nonce: u32, body: &str) -> (Strin
 #[test]
 fn signed_membership_changes_reach_every_replica() {
     let (alpha, beta, gamma, id, key) = three_with_admin("signed_voters");
+    // This learner misses both signed decisions. It must catch up even after
+    // a new leader discovers it has a shorter prefix than the other replicas.
+    let token = alpha.ok(&["node", "token"]);
+    let mut late = Node::start(
+        "signed_voters",
+        "delta",
+        &["--join", &alpha.address(), "--token", token.trim()],
+    );
+    wait_for("the learner to receive the initial cluster", || {
+        late.kith(&["get", "cluster/home", "-o", "json"]).1.contains(&key)
+    });
+    late.stop();
     let nodes = [&alpha, &beta, &gamma];
     wait_for("all three logs to hold the format 7 mark", || {
         nodes.iter().all(|node| {
@@ -1149,6 +1161,36 @@ fn signed_membership_changes_reach_every_replica() {
             .iter()
             .all(|node| status(node).contains("voters:    alpha, beta, gamma"))
     });
+    let (mut former, one, two) = match leader {
+        "alpha" => (alpha, beta, gamma),
+        "beta" => (beta, alpha, gamma),
+        _ => (gamma, alpha, beta),
+    };
+    former.stop();
+    wait_for("the remaining voters to elect a different leader", || {
+        let (left, right) = (status(&one), status(&two));
+        ["alpha", "beta", "gamma"].iter().any(|&name| {
+            let line = format!("leader:    {name}\n");
+            name != leader && left.contains(&line) && right.contains(&line)
+        })
+    });
+    // A leader announcement alone proves nothing. Commit through the new term.
+    let body = serde_json::json!([{ "apiVersion":"kith.dev/v1", "kind":"Cluster", "metadata":{"name":"home","annotations":{"elected":"next-term"}},
+        "spec":{"adminKey":key, "signing":"required", "voters":["alpha","beta","gamma"]} }])
+    .to_string();
+    assert_eq!(as_admin(&one, &id, "/v1/apply", 3, &body).0, "200");
+    late.child = Node::spawn(&late.dir, "delta", late.port, &[]);
+    former.child = Node::spawn(&former.dir, leader, former.port, &[]);
+    wait_for(
+        "all replicas, including the late learner, to receive the new write",
+        || {
+            [&one, &two, &former, &late].iter().all(|node| {
+                node.kith(&["get", "cluster/home", "-o", "json"])
+                    .1
+                    .contains("next-term")
+            })
+        },
+    );
 }
 
 /// At format 6 the CA can pass a signed request with a public key to the leader.
@@ -2586,6 +2628,9 @@ fn the_status_names_the_cluster_and_whether_writes_must_be_signed() {
     let before = status();
     assert_eq!(before["clusterId"], id.as_str(), "{before}");
     assert_eq!(before["signing"], "open", "{before}");
+    let format = before["storeFormat"].as_u64().expect("current store format");
+    assert!((1..=u64::from(kith_store::FORMAT)).contains(&format));
+    assert!(alpha.ok(&["node", "status"]).contains("store format: "));
 
     let key = admin_key()
         .public_key()

@@ -652,6 +652,25 @@ fn targets(command: &Command) -> Vec<String> {
     }
 }
 
+/// A signed change admitted now must still be verifiable after compaction.
+/// Check both a local proposal and the final entry, using the same format gate.
+pub(crate) fn verifiable(store: &Store, header: &str, path: &str, body: &str, command: &Command) -> Result<(), String> {
+    if store.witnessed() && crate::raft::changes_access(command) && required(store) {
+        if kith_store::header(header)?.who != "local socket" {
+            return Err(
+                "access changes need the admin's signed request so every replica can verify its snapshot".into(),
+            );
+        }
+        if certificate_of(path).is_some() && body.is_empty() {
+            return Err(
+                "sign the certificate request with the Identity's public key in its body so replicas can verify it"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// May a node apply `command`, an entry of the log the node `leader` wrote, to `store`? A bare
 /// entry may unless [`bare`] refuses it. A signed one only where all of these hold, in this order: `store` is
 /// in format 4 ([`Store::checking`]); its
@@ -678,6 +697,7 @@ pub fn admit(store: &Store, cluster: &str, command: &Command, leader: kith_store
         return Err("the store is not in format 4, where every member checks signed entries".into());
     }
     let said = kith_store::header(header)?;
+    verifiable(store, header, path, body, command)?;
     store
         .check_entry_time(*proposed_at, said.expires)
         .map_err(|e| e.to_string())?;
@@ -713,10 +733,17 @@ pub fn admit(store: &Store, cluster: &str, command: &Command, leader: kith_store
 /// cluster `cluster` (its id; none: nothing signed is applied). A refusal applies nothing, and
 /// is written in `audit` as `signed`.
 pub fn hook(cluster: Option<String>, audit: Arc<crate::audit::Audit>) -> kith_store::Check {
+    verifier(cluster, Some(audit))
+}
+
+/// Preview has no side effects. Only application of an entry writes its audit record.
+pub fn verifier(cluster: Option<String>, audit: Option<Arc<crate::audit::Audit>>) -> kith_store::Check {
     Arc::new(move |store, command, leader| {
         let Command::Signed { header, path, .. } = command else {
             return bare(store, command).map_err(|why| {
-                audit.record(&"unsigned", "signed", targets(command), Err(why.clone()));
+                if let Some(audit) = &audit {
+                    audit.record(&"unsigned", "signed", targets(command), Err(why.clone()));
+                }
                 kith_api::store::Error::Invalid(format!("refused: {why}"))
             });
         };
@@ -725,8 +752,10 @@ pub fn hook(cluster: Option<String>, audit: Arc<crate::audit::Audit>) -> kith_st
             None => Err("this kithd is not part of a cluster: nothing is signed for it".into()),
         };
         decided.map_err(|why| {
-            let who = kith_store::header(header).map_or("unknown", |read| read.who);
-            audit.record(&who, "signed", vec![path.clone()], Err(why.clone()));
+            if let Some(audit) = &audit {
+                let who = kith_store::header(header).map_or("unknown", |read| read.who);
+                audit.record(&who, "signed", vec![path.clone()], Err(why.clone()));
+            }
             kith_api::store::Error::Invalid(format!("refused: a signed entry: {why}"))
         })
     })
@@ -2414,6 +2443,25 @@ mod tests {
         let mut identity = new_identity(name);
         identity.spec["publicKey"] = public.into();
         applies(vec![identity])
+    }
+
+    #[test]
+    fn witnessed_access_requires_a_request_that_covers_the_identity_key() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem();
+        let mut store = required_store();
+        kith_store::run(&mut store, Command::MarkWitnessed).unwrap();
+        let test = |nonce, body: &[u8]| {
+            let mut request = certificate_entry("alice", nonce, body, body, certified_identity("alice", &key));
+            if let Command::Signed { proposed_at, .. } = &mut request {
+                *proposed_at = Some(NOW);
+            }
+            admit(&store, CLUSTER, &request, kith_store::node_id(LEADER))
+        };
+        let sent = serde_json::json!({ "publicKey": key }).to_string();
+        test(1, sent.as_bytes()).unwrap();
+        assert!(test(2, b"").unwrap_err().contains("public key"));
     }
 
     /// (T-1407) A certificate for a key the person made: the admin signs the public key as the
