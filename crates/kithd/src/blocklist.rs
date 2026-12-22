@@ -28,6 +28,7 @@ use kith_dns::{Block, Cache, Cidr, Names, parse_list};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,7 +52,7 @@ pub struct Want {
 }
 
 enum Source {
-    /// A ConfigMap key: a hash of its text, and the text itself when `Lists::needs` asked for it.
+    /// A ConfigMap key: its revision, and the text itself when `Lists::needs` asked for it.
     Text {
         hash: u64,
         text: Result<Option<String>, String>,
@@ -69,7 +70,7 @@ struct Good {
 #[derive(Default)]
 struct Held {
     spec: Option<DnsBlockListSpec>,
-    /// A hash of the ConfigMap text last read.
+    /// The revision of the ConfigMap last read.
     seen: Option<u64>,
     good: Option<Good>,
     error: Option<String>,
@@ -116,6 +117,8 @@ pub struct Round {
     pub again: bool,
 }
 
+/// A test's stand-in for a ConfigMap's revision: a list's text, hashed.
+#[cfg(test)]
 fn hash_of(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
@@ -396,6 +399,13 @@ fn same(a: &[Block], b: &[Block]) -> bool {
             .all(|(a, b)| Arc::ptr_eq(&a.names, &b.names) && a.null == b.null && a.nets == b.nets)
 }
 
+/// The source of a ConfigMap list, with its text when `lists` needs it. The ConfigMap's revision says
+/// whether it changed: the text is not hashed (a large one would be read whole at each store write).
+fn config_source(lists: &Lists, key: &str, spec: &DnsBlockListSpec, text: &str, revision: u64) -> Source {
+    let text = Ok(lists.needs(key, spec, revision).then(|| text.to_string()));
+    Source::Text { hash: revision, text }
+}
+
 /// The `DNSBlockList`s in the store, with the ConfigMap text of those that have one when it is new.
 fn wants(shared: &Shared, lists: &Lists) -> Vec<(Want, Option<Value>)> {
     let state = shared.store.lock().expect("nothing panics holding the store");
@@ -407,16 +417,16 @@ fn wants(shared: &Shared, lists: &Lists) -> Vec<(Want, Option<Value>)> {
         let source = match &spec.config_map {
             Some(map) => {
                 let key = format!("ConfigMap/kith-system/{}", map.name);
-                let text = state.store.get(&key).and_then(|cm| cm.spec["data"][&map.key].as_str());
+                let config = state.store.get(&key);
+                let text = config.and_then(|cm| cm.spec["data"][&map.key].as_str());
                 match text {
                     None => Source::Text {
                         hash: 0,
                         text: Err(format!("there is no key `{}` in the ConfigMap `{key}`", map.key)),
                     },
                     Some(text) => {
-                        let hash = hash_of(text);
-                        let text = Ok(lists.needs(&resource.key(), &spec, hash).then(|| text.to_string()));
-                        Source::Text { hash, text }
+                        let revision = config.and_then(|cm| cm.metadata.revision).unwrap_or_default();
+                        config_source(lists, &resource.key(), &spec, text, revision)
                     }
                 }
             }
@@ -900,6 +910,37 @@ mod tests {
             "c fits in the names served"
         );
         assert_ne!(lists.status("DNSBlockList/b", "alpha")["state"], "loaded");
+    }
+
+    /// A ConfigMap's text is read again when its revision moves, not when it is hashed: the store
+    /// says when a ConfigMap changed, and a large one is not read whole at each write.
+    #[tokio::test]
+    async fn blocklist_a_config_map_is_read_again_only_when_its_revision_moves() {
+        let (cache, now) = (Cache::default(), Instant::now());
+        let mut lists = Lists::default();
+        let list_spec = || DnsBlockListSpec {
+            config_map: Some(kith_api::kinds::BlockListMap {
+                name: "lists".into(),
+                key: "hosts".into(),
+            }),
+            ..spec()
+        };
+        let text = "ads.example\n";
+        let key = "DNSBlockList/hosts";
+        let held = Want {
+            key: key.into(),
+            spec: list_spec(),
+            source: config_source(&lists, key, &list_spec(), text, 3),
+        };
+        lists.round(vec![(held, None)], now, &cache, "alpha").await;
+        assert!(matches!(
+            config_source(&lists, key, &list_spec(), text, 3),
+            Source::Text { text: Ok(None), .. }
+        ));
+        assert!(matches!(
+            config_source(&lists, key, &list_spec(), text, 4),
+            Source::Text { text: Ok(Some(_)), .. }
+        ));
     }
 
     /// A ConfigMap that is deleted and comes back with the same text is in use again, with no error.

@@ -202,6 +202,49 @@ fn open_unless_abandoned(
     Ok(())
 }
 
+/// Whether `text` (a `/proc/self/mountinfo`) has a mount at `at` whose source is `source`: the
+/// fields are the mount point (the fifth) and, after ` - `, the file system type and the source.
+fn mounts_from(text: &str, at: &Path, source: &str) -> bool {
+    text.lines().any(|line| {
+        let Some((before, after)) = line.split_once(" - ") else {
+            return false;
+        };
+        before
+            .split_ascii_whitespace()
+            .nth(4)
+            .is_some_and(|point| Path::new(point) == at)
+            && after.split_ascii_whitespace().nth(1) == Some(source)
+    })
+}
+
+/// Whether the data disk `real` is mounted at `at` from its mapping now: a kithd that started again
+/// on the same boot finds it so, and must keep it, not map it a second time.
+fn mounted_from_mapping(real: &RealDisk, at: &Path) -> bool {
+    let source = format!("/dev/mapper/{}", seed::mapping(real.name()));
+    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|text| mounts_from(&text, at, &source))
+}
+
+#[cfg(test)]
+mod mountinfo_tests {
+    use super::*;
+
+    /// A restart on the same boot: the data disk's mount is in mountinfo from its mapping, and a
+    /// mount of another source at the same point is not that disk.
+    #[test]
+    fn data_disk_boot_a_mount_of_the_mapping_is_found_in_mountinfo() {
+        let text = "36 25 0:31 / /run/kith/data rw,relatime shared:9 - ext4 /dev/mapper/kith-disk-sdb1 rw\n\
+                    37 25 8:1 / /mnt/other rw - ext4 /dev/sdb1 rw\n";
+        let at = Path::new("/run/kith/data");
+        assert!(mounts_from(text, at, "/dev/mapper/kith-disk-sdb1"));
+        assert!(!mounts_from(text, at, "/dev/mapper/kith-disk-sdb2"));
+        assert!(!mounts_from(
+            text,
+            Path::new("/mnt/other"),
+            "/dev/mapper/kith-disk-sdb1"
+        ));
+    }
+}
+
 /// The disks mounted, as (kernel name, mount point): what [`close`] lets go of.
 static OPEN_NOW: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
@@ -286,6 +329,12 @@ pub async fn run(state: PathBuf) {
                 None => What::Unreadable("its name is not one".into()),
                 Some(real) => judge(&state, &real, &disk.serial, |id, key, at| {
                     claim(&claimed, id)?;
+                    // Still mounted from its mapping (kithd started again on the same boot): kept, not
+                    // mapped a second time, which the kernel refuses while it is in use.
+                    if mounted_from_mapping(&real, at) {
+                        keep(real.name(), at);
+                        return Ok(());
+                    }
                     open_unless_abandoned(
                         &late,
                         || seed::open(&real, at, key),
