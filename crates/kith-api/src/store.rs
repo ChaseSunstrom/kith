@@ -164,6 +164,10 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     signed_drain: bool,
+    /// Nodes say how VMs move after the format 11 mark.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    moves: bool,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -185,6 +189,7 @@ impl PartialEq for Store {
                     store.hooks,
                     store.registration,
                     store.signed_drain,
+                    store.moves,
                 )
             };
             if self.signers != other.signers || marks(self) != marks(other) {
@@ -490,6 +495,16 @@ impl Store {
     }
 
     #[cfg(feature = "signing")]
+    pub fn mark_moves(&mut self) {
+        self.moves = true;
+    }
+
+    #[cfg(feature = "signing")]
+    pub fn moves(&self) -> bool {
+        self.moves
+    }
+
+    #[cfg(feature = "signing")]
     pub fn mark_drain(&mut self) {
         self.signed_drain = true;
     }
@@ -511,6 +526,7 @@ impl Store {
         self.hooks = from.hooks;
         self.registration = from.registration;
         self.signed_drain = from.signed_drain;
+        self.moves = from.moves;
     }
 
     /// From the format 7 mark on, keep the signed requests with the replicated state.

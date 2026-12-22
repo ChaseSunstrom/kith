@@ -40,9 +40,13 @@ use std::sync::{Arc, Mutex};
 /// older kithd reads, and going back is possible until every member has the newer. Format 3
 /// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], 5 after
 /// [`Command::MarkTimed`], 6 after [`Command::MarkGuarded`], 7 after [`Command::MarkWitnessed`],
-/// 8 after [`Command::MarkHooks`], 9 after [`Command::MarkRegistration`] and
-/// 10 after [`Command::MarkDrain`].
-pub const FORMAT: u32 = 10;
+/// 8 after [`Command::MarkHooks`], 9 after [`Command::MarkRegistration`],
+/// 10 after [`Command::MarkDrain`] and 11 after [`Command::MarkMoves`].
+pub const FORMAT: u32 = 11;
+
+/// The first format in which a node says how far a VM's move is (`migrations` of a Workload), and
+/// whether it can keep a guest's memory encrypted (`confidential` of its Node).
+pub const MOVES: u32 = 11;
 
 /// The first format in which an admin may sign a drain or undrain.
 pub const SIGNED_DRAIN: u32 = 10;
@@ -60,7 +64,8 @@ pub const HOOKS_FORMAT: u32 = 8;
 /// The format that brings the rules of format 6 into force ([`Command::MarkGuarded`]).
 pub const GUARDED: u32 = 6;
 
-/// The format `store` is written in: 10 once it verifies signed drains,
+/// The format `store` is written in: 11 once nodes say how VMs move,
+/// 10 once it verifies signed drains,
 /// 9 once it admits roaming Nodes in one write,
 /// 8 once it runs a Release's delete hooks ([`Command::MarkHooks`]),
 /// 7 once it keeps signed requests for snapshots,
@@ -72,6 +77,9 @@ pub const GUARDED: u32 = 6;
 /// 2 once it keeps when each resource was first made (an older build would drop that, and
 /// order by what is left), 1 before.
 pub fn format_of(store: &Store) -> u32 {
+    if store.moves() {
+        return MOVES;
+    }
     if store.signed_drain() {
         return SIGNED_DRAIN;
     }
@@ -266,6 +274,8 @@ pub enum Command {
     /// once every member reads it. Interrupted earlier joins can still
     /// finish with a status patch.
     MarkRegistration,
+    /// Format 11. A node may say how far a VM's move is, once every member takes that word.
+    MarkMoves,
     /// Admit signed drains once all members know the operation.
     MarkDrain,
     /// A new roaming Node with its initial status and public key print.
@@ -382,6 +392,7 @@ pub fn came_in(command: &Command) -> u32 {
         Command::MarkHooks | Command::Install { .. } | Command::DeleteNow { .. } => HOOKS_FORMAT,
         Command::MarkRegistration | Command::Register { .. } => REGISTRATION,
         Command::MarkDrain => SIGNED_DRAIN,
+        Command::MarkMoves => MOVES,
     }
 }
 
@@ -679,6 +690,11 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
         }
         Command::Register { node, at } => register(store, *node, at),
+        Command::MarkMoves => {
+            run(store, Command::MarkDrain)?;
+            store.mark_moves();
+            Ok(Done::Nothing)
+        }
         Command::MarkDrain => {
             run(store, Command::MarkRegistration)?;
             store.mark_drain();
@@ -881,6 +897,7 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
         | Command::MarkHooks
         | Command::MarkRegistration
         | Command::MarkDrain
+        | Command::MarkMoves
         | Command::Register { .. }
         | Command::DeleteNow { .. }
         | Command::DeleteVolume { .. } => Vec::new(),

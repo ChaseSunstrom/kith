@@ -573,6 +573,7 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
         marks.get(&6) == Some(&"MarkGuarded")
             && marks.get(&9) == Some(&"MarkRegistration")
             && marks.get(&10) == Some(&"MarkDrain")
+            && marks.get(&11) == Some(&"MarkMoves")
             && marks.keys().copied().eq(2..=kith_store::FORMAT)
     };
     let marked = |node: &Node| running_log_entries(node).is_some_and(|log| complete(&log));
