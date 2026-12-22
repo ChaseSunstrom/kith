@@ -57,6 +57,12 @@ pub struct Log {
     db: Arc<Database>,
 }
 
+/// Two entries at one committed place: the one a message names, and the one this log has there.
+pub struct Contradiction {
+    pub theirs: LogId<u64>,
+    pub ours: LogId<u64>,
+}
+
 impl Log {
     pub fn open(path: &Path) -> Result<Log, String> {
         let failed = |e: &dyn std::fmt::Display| format!("opening {}: {e}", path.display());
@@ -144,6 +150,38 @@ impl Log {
             }
         }
         Ok(())
+    }
+
+    /// The first of `ids` that is at or below `committed` and is not what this log has there: what is committed is
+    /// the same in every log, so whoever names it tells another story. None where this log cannot tell: an entry
+    /// purged into the snapshot, but the last of them, is not known by its id any more.
+    pub fn contradicts(
+        &self,
+        committed: u64,
+        ids: impl IntoIterator<Item = LogId<u64>>,
+    ) -> Result<Option<Contradiction>, String> {
+        let read = |e: &dyn std::fmt::Display| format!("reading the committed log: {e}");
+        let ids: Vec<_> = ids.into_iter().filter(|id| id.index <= committed).collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let purged = self.meta::<LogId<u64>>("purged").map_err(|e| read(&e))?;
+        let txn = self.db.begin_read().map_err(|e| read(&e))?;
+        let table = txn.open_table(LOG).map_err(|e| read(&e))?;
+        for id in ids {
+            let held = match table.get(id.index).map_err(|e| read(&e))? {
+                Some(entry) => Some(
+                    serde_json::from_slice::<Entry<TypeConfig>>(entry.value())
+                        .map_err(|e| read(&e))?
+                        .log_id,
+                ),
+                None => purged.filter(|purged| purged.index == id.index),
+            };
+            if let Some(held) = held.filter(|held| *held != id) {
+                return Ok(Some(Contradiction { theirs: id, ours: held }));
+            }
+        }
+        Ok(None)
     }
 
     /// Does this log hold the entry `id`, or end its purged part with it? (A log that cannot be read holds none.)

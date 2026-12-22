@@ -1980,6 +1980,112 @@ fn kith_apply_turns_signing_on_with_the_admins_passphrase() {
     assert!(done, "{said}");
 }
 
+/// A machine that was taken, gamma, says it leads and gives beta three entries as committed and alpha one of its own
+/// at the same place. The two cannot go on together. Beta says so in its log, by the name of the node that asks it,
+/// takes nothing back of what it committed, and stays up; so too once it is started again. Reads still work.
+#[test]
+fn a_voter_that_was_told_another_story_says_so_and_starts_again() {
+    let (alpha, mut beta, mut gamma, _, _) = three_with_admin("told_apart");
+    wait_for("the logs to hold the newest mark", || {
+        let marked = |node: &Node| running_log_entries(node).is_some_and(|log| log.contains("MarkDrain"));
+        marked(&alpha) && marked(&beta)
+    });
+    let taken = gamma.dir.join("state/pki");
+    gamma.stop();
+    let id = kith_store::node_id("gamma");
+    let vote = |term: u64| serde_json::json!({ "leader_id": { "term": term, "node_id": id }, "committed": true });
+    let at =
+        |term: u64, index: u64| serde_json::json!({ "leader_id": { "term": term, "node_id": id }, "index": index });
+    let append = |node: &Node,
+                  term: u64,
+                  prev: &serde_json::Value,
+                  entries: Vec<serde_json::Value>,
+                  commit: serde_json::Value| {
+        let rpc =
+            serde_json::json!({ "vote": vote(term), "prev_log_id": prev, "entries": entries, "leader_commit": commit });
+        ask_as_node_with(
+            &node.address(),
+            &taken,
+            "POST",
+            "/v1/raft/append",
+            &[],
+            Some(&rpc.to_string()),
+        )
+    };
+    let last = |node: &Node| -> Option<serde_json::Value> {
+        let log = running_log_entries(node)?;
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&log).ok()?;
+        Some(entries.last()?["log_id"].clone())
+    };
+    // (While gamma says that it leads, at a term of its own each time, nobody else writes: the two logs stand still.)
+    let mut term = 1000;
+    let mut told = false;
+    wait_for("the two to stand at the same entry", || {
+        term += 10;
+        for node in [&alpha, &beta] {
+            let (code, said) = append(node, term, &serde_json::Value::Null, vec![], serde_json::Value::Null);
+            assert_eq!(code, "200", "{said}");
+        }
+        let (Some(a), Some(b)) = (last(&alpha), last(&beta)) else {
+            return false;
+        };
+        if a != b {
+            std::thread::sleep(Duration::from_secs(1));
+            return false;
+        }
+        let index = a["index"].as_u64().unwrap();
+        let blank = |term: u64, index: u64| serde_json::json!({ "log_id": at(term, index), "payload": "Blank" });
+        let three = (1..=3).map(|n| blank(term, index + n)).collect();
+        let (code, said) = append(&beta, term, &b, three, at(term, index + 3));
+        if code != "200" || !said.contains("Success") {
+            return false;
+        }
+        let (code, said) = append(
+            &alpha,
+            term + 1,
+            &a,
+            vec![blank(term + 1, index + 1)],
+            serde_json::Value::Null,
+        );
+        told = code == "200" && said.contains("Success");
+        assert!(told, "{code} {said}");
+        true
+    });
+    assert!(told);
+    let says = |node: &Node| {
+        let console = node.console();
+        let line = console
+            .lines()
+            .find(|line| line.contains("cannot go on together"))
+            .map(String::from);
+        line.is_some_and(|line| line.contains("from node alpha") && line.contains("docs/guide/cluster.md"))
+    };
+    wait_for("beta to say so", || says(&beta));
+    let committed = last(&beta).unwrap();
+    let config = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: after }\nspec: { data: {} }\n";
+    std::fs::write(alpha.dir.join("after.yaml"), config).unwrap();
+    let (code, _, _) = alpha.kith(&["--timeout", "8", "apply", "-f", "after.yaml"]);
+    assert_ne!(code, 0, "no change is taken: beta does not say that it holds it");
+    for again in [false, true] {
+        if again {
+            beta.stop();
+            std::fs::write(beta.dir.join("kithd.log"), "").unwrap();
+            beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
+            wait_for("beta to answer again", || beta.kith(&["get", "node"]).0 == 0);
+            wait_for("beta to say so again", || says(&beta));
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(
+            beta.child.try_wait().unwrap().is_none(),
+            "beta stays up: {}",
+            beta.console()
+        );
+        assert!(!beta.console().contains("panicked"), "{}", beta.console());
+        assert_eq!(beta.kith(&["get", "node"]).0, 0, "reads still work");
+        assert_eq!(last(&beta).unwrap(), committed, "what beta committed stays");
+    }
+}
+
 /// Under the Cluster's `spec.signing: required` a node's word for who asked stands only with
 /// their signature, made for the node it reaches (docs/adr-taken-node.md). The test plays a
 /// taken beta with beta's certificate, and the admin with the key of seed [7; 32].
