@@ -529,11 +529,6 @@ fn node_disk_list_asks_its_route_and_shows_the_disks() {
     assert!(seen.iter().all(|l| l.starts_with("GET /v1/disks/n1 ")), "{seen:?}");
 }
 
-/// A fake carrier (what `waypipe client` is to `kith run`) that writes its pid beside itself,
-/// listens on the socket it is given, takes the connection and then does `after`; and a fake
-/// kithd that answers `101` to the ask and then holds the tunnel (`hold`) or closes it. Starts
-/// `kith run` against them, with its temp dir in the sandbox; the receiver says when the tunnel
-/// is up.
 /// The interpreter the carrier runs under: what the `python3` on PATH says it is, resolved. A
 /// python3 on PATH may be a wrapper; one that answers with itself falls back to /usr/bin/python3.
 fn real_python3() -> std::path::PathBuf {
@@ -556,6 +551,11 @@ fn real_python3() -> std::path::PathBuf {
     }
 }
 
+/// A fake carrier (what `waypipe client` is to `kith run`) that writes its pid beside itself,
+/// listens on the socket it is given, takes the connection and then does `after`; and a fake
+/// kithd that answers `101` to the ask and then holds the tunnel (`hold`) or closes it. Starts
+/// `kith run` against them, with its temp dir in the sandbox; the receiver says when the tunnel
+/// is up.
 fn kith_run(
     sb: &Sandbox,
     tmp: &Path,
