@@ -145,6 +145,9 @@ pub struct Record {
     /// [`FIDO2_KEYS`]; docs/adr-fido2.md section 4).
     fido2: Vec<Fido2>,
     peers: Vec<String>,
+    /// The lines a later kithd wrote that this one does not know, as they were: kept and written
+    /// back, so that a rewrite by this kithd does not drop what a newer one needs.
+    unknown: Vec<String>,
 }
 
 /// How many `fido2:` lines a record holds: two keys, so a lost one does not lock the node
@@ -499,17 +502,20 @@ impl Record {
     fn parse_said(bytes: &[u8], said: &mut dyn FnMut(&str)) -> Option<Record> {
         let text = std::str::from_utf8(bytes.split(|byte| *byte == 0).next()?).ok()?;
         // (One an older kithd wrote has no sum, and is taken as it is.)
+        let mut verified = false;
         if let Some(summed) = text.strip_prefix(FIRST).and_then(|text| text.strip_prefix("\nsum: ")) {
             let (sum, rest) = summed.split_once('\n')?;
             (unhex(sum)?[..] == *digest::digest(&digest::SHA256, rest.as_bytes()).as_ref()).then_some(())?;
+            verified = true;
         }
-        let mut lines = text.lines();
-        (lines.next()? == FIRST).then_some(())?;
+        // (The sum's line, checked above, is the second one when there is a sum: it is no line of the record.)
+        let lines = text.lines().skip(if verified { 2 } else { 1 });
+        (text.lines().next()? == FIRST).then_some(())?;
         let mut record = Record::default();
         for line in lines {
             // (A seal line cut to its bare name is an unreadable one, not a damaged record.)
             let bare = |name: &'static str| line.strip_suffix(':').filter(|n| *n == name).map(|n| (n, ""));
-            let (name, value) = line.split_once(": ").or_else(|| {
+            let Some((name, value)) = line.split_once(": ").or_else(|| {
                 [
                     "tpm-parent",
                     "tpm-pin",
@@ -520,7 +526,15 @@ impl Record {
                 ]
                 .into_iter()
                 .find_map(bare)
-            })?;
+            }) else {
+                // (A line of no form this kithd knows, in a record whose sum verified: a later kithd's,
+                // kept as it is. Under no sum it is damage, as before.)
+                if !verified {
+                    return None;
+                }
+                record.unknown.push(line.to_string());
+                continue;
+            };
             match name {
                 "secret" => record.secret = unhex(value)?,
                 "recovery" => record.recovery = unhex(value)?,
@@ -576,8 +590,8 @@ impl Record {
                 "duress" => record.duress = unhex(value).filter(|key| key.len() == 32),
                 "duress-all" => record.duress_all = unhex(value).filter(|key| key.len() == 32),
                 "peers" => record.peers = value.split_whitespace().map(str::to_string).collect(),
-                // (A line of a later kithd's.)
-                _ => {}
+                // (A line of a later kithd's: kept as it is, and written back as it is.)
+                _ => record.unknown.push(line.to_string()),
             }
         }
         (record.secret.len() == 32).then_some(record)
@@ -619,6 +633,11 @@ impl Record {
             if let Some(key) = key {
                 text += &format!("{name}: {}\n", hex(key));
             }
+        }
+        // (Before the peers, which are the lines trimmed first to fit: these are not.)
+        for line in &self.unknown {
+            text += line;
+            text += "\n";
         }
         // (Last, with as many whole peers as fit the room and its ending zero: the rest are
         // left out, as a node finds its peers again.)
@@ -884,6 +903,7 @@ fn sealed_record(key: &[u8; 64], secret: &[u8; 32], recovery: &[u8; 16]) -> Reco
         next: None,
         pin_next: None,
         peers: Vec::new(),
+        unknown: Vec::new(),
         seen: false,
         duress: None,
         duress_all: None,
@@ -3149,35 +3169,58 @@ pub struct Given {
 
 /// Have NAME, another node, change its own lock record (`what`: its passphrase, its
 /// recovery key) for whoever asked this node, and what it answered.
+/// Sends a request to `first`, and when that did not connect, once to `lan`. A request that was
+/// received may have done what it asked, so it is never sent twice: only a connection that was not made
+/// is tried again.
+async fn send_once_or_lan<F, Fut>(first: &str, lan: Option<&str>, send: F) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn(&str) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+    match send(first).await {
+        Err(e) if e.is_connect() => match lan {
+            Some(lan) => send(lan).await,
+            None => Err(e),
+        },
+        answered => answered,
+    }
+}
+
 async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body: Value) -> Result<Value, String> {
     let cluster = shared.cluster.as_ref().ok_or("this node is in no cluster")?;
     // (Asked by a node, this is the node it meant, or nobody is.)
-    let there = {
+    // (Its mesh address, and its LAN address where `lan_fallback` gives one: read under one lock.)
+    let (there, lan) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        let there = state
+        let node = state
             .store
             .get(&format!("Node/{name}"))
             .filter(|_| caller.node().is_none());
-        there.and_then(crate::view::Upstream::of)
+        let lan = node.and_then(crate::view::lan_fallback).map(str::to_owned);
+        (node.and_then(crate::view::Upstream::of), lan)
     };
     let there = there.ok_or(format!("{name} is not a node known here with an address"))?;
     // (Only the node named is sent it: not another of the cluster at its address.)
-    let ask = cluster.to(&there)?;
-    let ask = ask.post(format!("https://{}/v1/lock/{name}/{what}", there.address));
+    let client = cluster.to(&there)?;
     // (Keys enrolled wait for two plugs and four touches of a person: the node's own bound, and some.)
     let wait = if what == "fido2" {
         kith_api::KEY_ENROL_FORWARD
     } else {
         Duration::from_secs(60)
     };
-    let ask = ask.timeout(wait).json(&body);
     // (For whoever asked this node: the node the record is of asks what they may.)
-    let ask = crate::access_sign::pass_on(ask.header(crate::access::FOR, caller.to_string()));
+    let post = |address: &str| {
+        let ask = client.post(format!("https://{address}/v1/lock/{name}/{what}"));
+        let ask = ask.timeout(wait).json(&body);
+        crate::access_sign::pass_on(ask.header(crate::access::FOR, caller.to_string()))
+    };
     let unreached = |e: reqwest::Error| {
         let e = crate::cluster::why(&e);
         format!("{name} cannot be reached, and its lock record is its own to write ({e})")
     };
-    let answer = ask.send().await.map_err(unreached)?;
+    let answer = send_once_or_lan(&there.address, lan.as_deref(), |address| post(address).send())
+        .await
+        .map_err(unreached)?;
     let fine = answer.status().is_success();
     let said: Value = answer.json().await.map_err(unreached)?;
     match said["error"].as_str() {
@@ -3753,6 +3796,119 @@ mod tests {
         pub fn parse(bytes: &[u8]) -> Option<Record> {
             Record::parse_said(bytes, &mut |_| {})
         }
+    }
+
+    /// A TLS server of `me` on `addr` (a port of its own), answering `body` to every request, and how
+    /// many it received.
+    async fn answering_on(
+        me: &crate::pki::Identity,
+        addr: std::net::SocketAddr,
+        body: &'static str,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let listener = crate::cluster::listen(tcp, crate::pki::server_config(me).unwrap()).unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let counted = received.clone();
+        let app = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(body)
+        });
+        tokio::spawn(async move { drop(axum::serve(listener, app.into_make_service()).await) });
+        received
+    }
+
+    /// A node that has a LAN address, and a mesh address (on the same port, as `lan_fallback` wants):
+    /// its mesh address down, a request goes to the LAN address once and is answered there.
+    #[tokio::test]
+    async fn at_node_asks_the_lan_address_once_when_the_mesh_address_does_not_connect() {
+        use std::net::Ipv4Addr;
+        let ca = crate::pki::Ca::create().unwrap();
+        let b = node(&ca, "b");
+        let print = crate::pki::print_of(&b.cert).unwrap();
+        // The LAN address is live; the mesh address is the same port on another address, nothing there.
+        let lan_port = {
+            let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let lan_sent = answering_on(&b, (Ipv4Addr::LOCALHOST, lan_port).into(), "{}").await;
+        let mesh = format!("[::1]:{lan_port}");
+        let shared = shared_with("at-node-lan", node(&ca, "a"), &[at("b", &mesh, Some(print.clone()))]).await;
+        {
+            let mut state = shared.store.lock().unwrap();
+            let status = json!({ "address": mesh, "lan": format!("127.0.0.1:{lan_port}"), "certificate": print, "raftId": "1", "state": "ready" });
+            state.store.set_status("Node/b", Some(status)).unwrap();
+        }
+        let answer = at_node(&shared, &crate::access::Caller::Admin, "b", "passphrase", json!({})).await;
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(
+            lan_sent.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the LAN address was asked once"
+        );
+    }
+
+    /// A plain-HTTP server on IPv4 loopback answering `body`, and how many requests it received.
+    async fn plain_on(body: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let received = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = received.clone();
+        let app = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(body)
+        });
+        tokio::spawn(async move { drop(axum::serve(tcp, app.into_make_service()).await) });
+        (address, received)
+    }
+
+    /// The request as `at_node` sends it, over plain HTTP for the test's servers.
+    fn post_to(client: &reqwest::Client) -> impl Fn(&str) -> reqwest::RequestBuilder + '_ {
+        move |address| client.post(format!("http://{address}/v1/lock/b/passphrase"))
+    }
+
+    /// A request to a mesh address that does not connect is sent once to the LAN address, and answered there.
+    #[tokio::test]
+    async fn a_request_whose_first_address_does_not_connect_is_sent_once_to_the_lan() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (lan, lan_received) = plain_on("{}").await;
+        // (A port that nothing listens on: bound, then released, so its connection is refused.)
+        let dead = {
+            let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            probe.local_addr().unwrap().to_string()
+        };
+        let client = reqwest::Client::new();
+        let post = post_to(&client);
+        let answer = send_once_or_lan(&dead, Some(&lan), |address| post(address).send()).await;
+        assert_eq!(answer.unwrap().text().await.unwrap(), "{}");
+        assert_eq!(lan_received.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A request the first address received, and answered in a form that is not read, is not sent again
+    /// on the LAN: it may have done what it asked. Only a connection that was not made is tried again.
+    #[tokio::test]
+    async fn a_request_the_first_address_received_is_not_sent_again_on_the_lan() {
+        use std::sync::atomic::Ordering;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (first, first_received) = plain_on("received, and not JSON").await;
+        let (lan, lan_received) = plain_on("{}").await;
+        let client = reqwest::Client::new();
+        let post = post_to(&client);
+        let answer = send_once_or_lan(&first, Some(&lan), |address| post(address).send()).await;
+        assert_eq!(answer.unwrap().text().await.unwrap(), "received, and not JSON");
+        assert_eq!(
+            first_received.load(Ordering::SeqCst),
+            1,
+            "the first address got the request once"
+        );
+        assert_eq!(
+            lan_received.load(Ordering::SeqCst),
+            0,
+            "and the LAN address was not sent it"
+        );
     }
 
     #[test]
@@ -5009,6 +5165,7 @@ mod tests {
             next: Some(vec![4; 20]),
             pin_next: Some(vec![5; 20]),
             peers: vec!["10.0.0.1:7443".into(), "[fd00::2]:7443".into()],
+            unknown: Vec::new(),
         };
         // A tpm-pin: that cannot be read counts as there, and asks no PIN; the rest is read.
         let unread = b"kith-lock v1\nsecret: 0707070707070707070707070707070707070707070707070707070707070707\ntpm-pin: 00 zz\nduress: 0606\n"; // pragma: allowlist secret
@@ -5849,6 +6006,7 @@ mod fido2_fixture {
             pin_next: Some(vec![5; 200]),
             fido2: Vec::new(),
             peers: (0..40).map(|n| format!("10.0.{n}.1:7443")).collect(),
+            unknown: Vec::new(),
         }
     }
 
@@ -7320,5 +7478,51 @@ mod key_dup {
             "{refused}"
         );
         assert_eq!(Record::read(&path).unwrap().unwrap(), record);
+    }
+}
+
+/// A lock record a later kithd wrote, with a line this one does not know: what this one writes
+/// back keeps that line as it was, under a sum that still verifies.
+#[cfg(test)]
+mod unknown_lines {
+    use super::*;
+
+    #[test]
+    fn a_line_this_kithd_does_not_know_is_written_back_as_it_was() {
+        let rest = format!(
+            "secret: {}\nrecovery: {}\nfuture-seal: 0a1b2c\n",
+            hex(&[7; 32]),
+            hex(&[1; 16])
+        );
+        let sum = digest::digest(&digest::SHA256, rest.as_bytes());
+        let later = format!("{FIRST}\nsum: {}\n{rest}", hex(sum.as_ref()));
+        let mut record = Record::parse(later.as_bytes()).expect("a later record is read");
+        assert_eq!(record.key, None, "a line it does not know opens nothing");
+        record.seen = true;
+        let written = record.text();
+        assert!(written.contains("\nfuture-seal: 0a1b2c\n"), "{written}");
+        assert!(Record::parse(written.as_bytes()).is_some(), "the sum does not verify");
+    }
+
+    /// A line of no form this kithd knows (a bare word, a name with no value) is kept under a sum that
+    /// verified, and written back as it was; under no sum the same line is damage, as it was.
+    #[test]
+    fn a_line_of_no_known_form_is_kept_under_a_verified_sum() {
+        let rest = format!(
+            "secret: {}\nrecovery: {}\nflag-word\nlater-name:\n",
+            hex(&[7; 32]),
+            hex(&[1; 16])
+        );
+        let sum = digest::digest(&digest::SHA256, rest.as_bytes());
+        let later = format!("{FIRST}\nsum: {}\n{rest}", hex(sum.as_ref()));
+        let record = Record::parse(later.as_bytes()).expect("a later record is read");
+        let written = record.text();
+        assert!(
+            written.contains("\nflag-word\n") && written.contains("\nlater-name:\n"),
+            "{written}"
+        );
+        assert!(Record::parse(written.as_bytes()).is_some(), "the sum does not verify");
+        let unsummed = format!("{FIRST}\n{rest}");
+        assert!(Record::parse(unsummed.as_bytes()).is_none(), "damage without a sum");
     }
 }
