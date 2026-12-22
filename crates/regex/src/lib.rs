@@ -1,10 +1,12 @@
 //! What the crates.io packages under kithd get when they ask for `regex` (`[patch.crates-io]`
 //! in the workspace's Cargo.toml): regex-lite, by the same authors. kith itself has no regex;
 //! oci-spec has two (an image's name, a process's CPUs) and libcontainer six (the lines of
-//! resctrl's schemata), and the engine and Unicode tables behind those eight were some 700 kB.
+//! resctrl's schemata), and the engine and Unicode tables behind those eight were 839 kB of kithd.
 //!
 //! The difference: `\w`, `\d` and `\s` mean ASCII only, as all eight inputs are by their
 //! formats. Matching stays linear in the input, so a name cannot make it hang.
+//! Seen from outside: an image's tag with a letter that is not ASCII, which OCI does not
+//! allow, was read, and even pulled with a digest behind it. It is no image name now.
 pub use regex_lite::*;
 
 #[cfg(test)]
@@ -62,6 +64,32 @@ mod tests {
                 .size_limit(10 * (1 << 21))
                 .build()
                 .is_ok()
+        );
+    }
+
+    /// Who asks for regex, by Cargo.lock: the crates whose patterns are read above, at the
+    /// versions they were read at (oci-client asks and uses none; protobuf-codegen's one runs
+    /// in a build). For another crate or version, read its patterns first. One that an owner
+    /// writes, or that every replica has to judge alike (`Spec::check`, a store's apply), must
+    /// not come here: `\w`, `\d` and what is refused differ from the engine of an older node.
+    #[test]
+    fn only_the_crates_whose_patterns_were_read_ask_for_regex() {
+        let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock")).unwrap();
+        let mut found = Vec::new();
+        for package in lock.split("[[package]]").filter(|p| p.contains("\n \"regex\",")) {
+            let line = |key: &str| package.lines().find_map(|l| l.strip_prefix(key)?.strip_suffix('"'));
+            let version = line("version = \"").unwrap();
+            let (minor, _patch) = version.rsplit_once('.').unwrap();
+            found.push(format!("{} {minor}", line("name = \"").unwrap()));
+        }
+        assert_eq!(
+            found,
+            [
+                "libcontainer 0.7",
+                "oci-client 0.18",
+                "oci-spec 0.10",
+                "protobuf-codegen 3.7"
+            ]
         );
     }
 }

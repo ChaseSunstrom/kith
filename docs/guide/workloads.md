@@ -74,7 +74,8 @@ on it, unless `--socket` is given. A kithd that root runs only inside a user nam
 ### Images
 
 Images are pulled into a content-addressed store. One already pulled starts without asking the
-registry, so `pullPolicy: always` is how you follow a tag that moves. A file several unpacked
+registry, so `pullPolicy: always` is how you follow a tag that moves. A tag is ASCII letters, digits,
+`_`, `.` and `-`: another one is no image name, also with a digest behind it. A file several unpacked
 images hold alike is one file on the node, hard-linked into each: three nginx images of one Alpine
 base took 44% less disk. An image no unit uses is removed (kithd's log says so), with its layers
 no other image has.
