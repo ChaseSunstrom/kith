@@ -63,8 +63,15 @@ const PROTOCOL: &str = "kith-pod-hop";
 const HOP: Duration = Duration::from_secs(15);
 /// How long a session may take to say how it ended and read the client's close back.
 const FAREWELL: Duration = Duration::from_secs(5);
-/// How long what a process wrote is carried on after it ended (a program it started may hold the pipe).
-const DRAIN: Duration = Duration::from_secs(2);
+/// How long a client may take none of a frame (or of the Status) before it has lost the rest, and its
+/// session with it: a write that makes progress is never cut short, so a slow client keeps all it reads.
+const STALL: Duration = Duration::from_secs(10);
+/// The most a process's pipes give after it has ended, beyond what it wrote (a program it started may
+/// hold a pipe and keep writing to it: see `carry`). What the process wrote is in them already.
+const TAIL: usize = 4 << 20;
+/// How long a pipe may stay silent after its process has ended before it is given up: what the process
+/// wrote is there at once, and a program it started that still holds the pipe is not waited for longer.
+const IDLE: Duration = Duration::from_secs(2);
 /// How long a process on a terminal that went away has to end on its SIGHUP before it is killed.
 const HANGUP: Duration = Duration::from_secs(3);
 /// The size a terminal starts with, until the client's first resize says its own.
@@ -581,12 +588,14 @@ fn status_frames(status: Value, closing: &[u8]) -> Vec<u8> {
 }
 
 /// Says `said`, then waits for `closed` (the client's close read back), then shuts the connection
-/// down: all of it in the [`FAREWELL`] a client that stopped answering is given.
+/// down. The Status is given [`FAREWELL`] without progress, and the close and shutdown that much
+/// more: a client that stopped answering is given up on, one that is slow is not.
 async fn farewell<W: AsyncWrite + Unpin>(to: &Mutex<W>, said: Vec<u8>, closed: impl Future<Output = ()>) {
+    let wrote = tokio::time::timeout(FAREWELL, async { to.lock().await.write_all(&said).await }).await;
+    if !matches!(wrote, Ok(Ok(()))) {
+        return;
+    }
     let _ = tokio::time::timeout(FAREWELL, async {
-        if to.lock().await.write_all(&said).await.is_err() {
-            return;
-        }
         closed.await;
         let _ = to.lock().await.shutdown().await;
     })
@@ -665,21 +674,58 @@ async fn listen<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 /// What a process wrote (to a pipe, or its terminal), as frames of `channel`, until it ends; a client
 /// that did not ask for it (`kept`) has it read and dropped, so the process is not held up writing it.
-async fn carry<W: AsyncWrite + Unpin>(to: &Mutex<W>, channel: u8, pipe: Option<Output>, kept: bool) {
+/// Until the process has ended (`exited`), each read waits for what it writes. After that, reads go on
+/// while the pipe gives data within `IDLE`, and at most `TAIL` more: all the process wrote is in it, and
+/// a program it started that still holds the pipe cannot hold the end back for ever. Only reads are timed
+/// that way; a write is given `STALL` without progress: a client that takes none of it for that long
+/// loses the rest, and `false` says so. Nothing more is then written to it, the Status included, so no
+/// frame is left half sent.
+async fn carry<W: AsyncWrite + Unpin>(
+    to: &Mutex<W>,
+    channel: u8,
+    pipe: Option<Output>,
+    kept: bool,
+    mut exited: watch::Receiver<bool>,
+) -> bool {
     let Some(mut pipe) = pipe else {
-        return;
+        return true;
     };
     let mut chunk = [channel; 1 + (16 << 10)];
+    let mut ended = *exited.borrow();
+    let mut tail = 0;
     loop {
-        match pipe.read(&mut chunk[1..]).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) if kept => {
-                let frame = websocket::encode(Op::Binary, &chunk[..=n], None);
-                if to.lock().await.write_all(&frame).await.is_err() {
-                    return;
-                }
+        let read = if ended {
+            match tokio::time::timeout(IDLE, pipe.read(&mut chunk[1..])).await {
+                Ok(read) => Some(read),
+                Err(_) => return true,
             }
-            Ok(_) => {}
+        } else {
+            tokio::select! {
+                read = pipe.read(&mut chunk[1..]) => Some(read),
+                _ = exited.wait_for(|done| *done) => None,
+            }
+        };
+        let n = match read {
+            Some(Ok(n)) if n > 0 => n,
+            Some(_) => return true,
+            None => {
+                ended = true;
+                continue;
+            }
+        };
+        if ended {
+            tail += n;
+        }
+        if kept {
+            let frame = websocket::encode(Op::Binary, &chunk[..=n], None);
+            match tokio::time::timeout(STALL, async { to.lock().await.write_all(&frame).await }).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return true,
+                Err(_) => return false,
+            }
+        }
+        if ended && tail >= TAIL {
+            return true;
         }
     }
 }
@@ -736,19 +782,29 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let listening = listen(from, to, stdin, pty);
     tokio::pin!(listening);
     let main = async {
-        let drain = async { tokio::join!(carry(to, 1, out, true), carry(to, 2, err, true)) };
+        let (exit, exited) = watch::channel(false);
+        let drain = async { tokio::join!(carry(to, 1, out, true, exited.clone()), carry(to, 2, err, true, exited)) };
         tokio::pin!(drain);
-        let code = tokio::select! {
-            _ = &mut drain => (&mut wait).await,
+        let (carried, code) = tokio::select! {
+            (one, two) = &mut drain => {
+                // A client that stopped taking the output ends the process: the rest is not sent.
+                if !(one && two) {
+                    run.kill();
+                }
+                (one && two, (&mut wait).await)
+            }
             code = &mut wait => {
-                let _ = tokio::time::timeout(DRAIN, &mut drain).await;
-                code
+                // The process has ended: what its pipes hold goes out as it is (see `carry`), and the
+                // client is waited for as long as it takes to take it (a stall ends it).
+                let _ = exit.send(true);
+                let (one, two) = (&mut drain).await;
+                (one && two, code)
             }
         };
-        code.unwrap_or_else(|e| Err(e.to_string()))
+        (carried, code.unwrap_or_else(|e| Err(e.to_string())))
     };
-    let code = tokio::select! {
-        code = main => code,
+    let (carried, code) = tokio::select! {
+        done = main => done,
         _ = &mut listening => {
             // The client is gone: the process goes with it (one on a terminal is hung up on first).
             if tty {
@@ -764,6 +820,10 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return;
         }
     };
+    // A client that stalled has a frame cut short: nothing more goes to it, the Status included.
+    if !carried {
+        return;
+    }
     let said = status_frames(ended(code), &websocket::close_body(1000, ""));
     farewell(to, said, &mut listening).await;
 }
@@ -831,8 +891,13 @@ mod tests {
 
     /// A caller holds at most `PER_CALLER` sessions and the node `SESSIONS_MAX`: the next is a
     /// named 429, and a place given back is free for the next.
+    /// Held by the tests that fill `OPEN` (the cap's own, and a signed hop's places), which is process-wide:
+    /// one of them at a time, so the others see the places they count.
+    static CAP_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn sessions_are_capped_per_caller_and_per_node_and_given_back() {
+        let _cap = CAP_TESTS.blocking_lock();
         // A test runner's sessions on three workers and a tree's stream in beside them (T-1602).
         let runner: Vec<Slot> = (0..21).map(|_| take("cap-runner").unwrap()).collect();
         drop(runner);
@@ -983,6 +1048,68 @@ kind: RoleBinding
 metadata: {name: alice-execer}
 spec: {role: execer, subjects: [alice]}
 ";
+
+    /// Under `signing: required`: the Identity `erin` may exec the pod's Workload, and the cluster says so.
+    const SIGNED_STORE: &str = "
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: {name: erin-execer}
+spec: {role: execer, subjects: [erin]}
+---
+apiVersion: kith.dev/v1
+kind: Cluster
+metadata: {name: home}
+spec: {adminKey: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', signing: required}
+";
+
+    /// A hop to node b as `caller`, with the request signed by `key` (the caller's PEM) for the cluster
+    /// `cluster`, sent by node a the way a signed request is passed on (`x-kith-signed`).
+    async fn ask_signed(
+        client: &reqwest::Client,
+        port: u16,
+        cluster: &str,
+        key: &str,
+        caller: &str,
+        pod: &str,
+        spec: &Value,
+    ) -> (u16, String) {
+        use base64::Engine;
+        use rustls::pki_types::pem::PemObject;
+        let body =
+            serde_json::to_vec(&json!({"namespace": "default", "pod": pod, "caller": caller, "spec": spec})).unwrap();
+        static NONCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = format!("{:032x}", NONCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        let expires = kith_api::store::now() + 300;
+        let asked = crate::access_sign::Asked {
+            method: "POST",
+            path: POD_HOP,
+            body: &body,
+        };
+        let message = crate::access_sign::bytes(cluster, "b", &asked, caller, expires, &nonce);
+        let der = rustls::pki_types::PrivatePkcs8KeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pair = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            der.secret_pkcs8_der(),
+            &rng,
+        )
+        .unwrap();
+        let sig = base64::engine::general_purpose::STANDARD.encode(pair.sign(&rng, message.as_bytes()).unwrap());
+        let signed = format!("v1; who={caller}; target=b; expires={expires}; nonce={nonce}; sig={sig}");
+        let reply = client
+            .post(format!("https://127.0.0.1:{port}{POD_HOP}"))
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, PROTOCOL)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::access_sign::SIGNED, signed)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let status = reply.status().as_u16();
+        let said: Value = reply.json().await.unwrap_or_default();
+        (status, said["error"].as_str().unwrap_or_default().to_string())
+    }
 
     /// What the node the hop is sent to answers when it is asked as node a: the status and what it says.
     async fn ask_hop(client: &reqwest::Client, port: u16, caller: &str, pod: &str, spec: &Value) -> (u16, String) {
@@ -1217,5 +1344,94 @@ spec: {role: rooter, subjects: [dana]}
             .await
             .expect("it returned");
         assert!(started.elapsed() <= Duration::from_secs(6), "{:?}", started.elapsed());
+    }
+
+    /// The places of a signed hop are taken after its signature checks out (T-1523): a caller holding the
+    /// most it may is refused 429 with the open-sessions message for a signed hop, 403 for an unsigned one
+    /// (the cluster says `spec.signing: required`), and the same signed hop gets past the cap once its
+    /// places are given back (422: the container is not one this node made).
+    #[tokio::test]
+    async fn signed_exec_hop_is_capped_per_caller_after_its_signature_checks() {
+        let _cap = CAP_TESTS.lock().await;
+        let world = crate::api::run::tests::World::new("pod-hop-signed").await;
+        world.user("erin");
+        for shared in [&world.a, &world.b] {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(HOP_STORE).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            for resource in kith_api::Resource::from_source(SIGNED_STORE).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            let unit = json!({"replica": 0, "node": "b", "state": "running"});
+            state
+                .store
+                .set_status(
+                    "Workload/default/web",
+                    Some(json!({"nodes": {"0": "b"}, "containers": [unit]})),
+                )
+                .unwrap();
+        }
+        let a = world.a.cluster.as_ref().unwrap().client.clone();
+        let cluster = crate::pki::fingerprint(&world.b.cluster.as_ref().unwrap().me.ca).unwrap();
+        let key = world.key_of("erin");
+        let exec = json!({"exec": {"command": ["true"], "container": null, "stdin": false}});
+        let signed = || ask_signed(&a, world.b_port, &cluster, &key, "erin", "web-0", &exec);
+
+        let (status, why) = signed().await;
+        assert_eq!(status, 422, "a free place: the hop goes on to enter ({why})");
+        assert!(why.contains("not a unit made here"), "{why}");
+
+        let held: Vec<Slot> = (0..PER_CALLER).map(|_| take("erin").unwrap()).collect();
+        let (status, why) = signed().await;
+        assert_eq!(status, 429, "{why}");
+        assert!(why.contains("erin has 32 exec sessions open"), "{why}");
+        assert_eq!(
+            ask_hop(&a, world.b_port, "erin", "web-0", &exec).await.0,
+            403,
+            "unsigned, while capped"
+        );
+        drop(held);
+
+        let (status, why) = signed().await;
+        assert_eq!(status, 422, "given back: the hop goes on again ({why})");
+    }
+
+    /// A process writes 60 KiB and ends with 0, and a client that reads only after 3 seconds (its
+    /// connection holds little) still gets all of it, then the Status and the close: the end of the
+    /// output is not dropped when the process ends before the client takes it (AF2, `pump`'s drain
+    /// gave the pipes 2 seconds in all, and a write cut short by that left the frames broken).
+    #[tokio::test]
+    async fn exec_sends_the_end_of_the_output_to_a_client_that_reads_late() {
+        const SIZE: usize = 60 << 10;
+        let argv = format!("head -c {SIZE} /dev/zero | tr '\\0' a");
+        let run = Entered::on_host(&["sh", "-c", &argv], None).expect("a process on the host");
+        // The client's input stays open and silent: the session is neither ended by it nor by its end.
+        let (from, _client_input) = tokio::io::duplex(64);
+        let (server, mut client) = tokio::io::duplex(1 << 12);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(async move {
+            let to = Mutex::new(server);
+            pump(from, &to, run, false, stop).await;
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut buf = Vec::new();
+        let mut output = Vec::new();
+        let mut status = None;
+        let mut closed = false;
+        while !closed {
+            let f = frame(&mut client, &mut buf).await;
+            match (f.op, f.payload.split_first()) {
+                (Op::Binary, Some((1, rest))) => output.extend_from_slice(rest),
+                (Op::Binary, Some((3, rest))) => status = Some(rest.to_vec()),
+                (Op::Close, _) => closed = true,
+                _ => {}
+            }
+        }
+        assert_eq!(output.len(), SIZE, "every byte the process wrote arrives");
+        assert!(output.iter().all(|&b| b == b'a'), "and they are the process's");
+        let status: Value = serde_json::from_slice(&status.expect("a Status before the close")).unwrap();
+        assert_eq!(status["status"], "Success", "{status}");
+        let _ = tokio::time::timeout(Duration::from_secs(10), pumped).await;
     }
 }

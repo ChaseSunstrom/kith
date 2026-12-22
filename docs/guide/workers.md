@@ -35,7 +35,8 @@ kith exec sampo-worker-n1 -- sh -c 'cd /work && python3 -m pytest -q tests/a'
   node's users); a NodeWorkload's `exec` unit is a process of the host, which it does not enter.
 - **Many at once.** A caller has 32 exec sessions open at a node (64 in all), counted at the
   node it reached and again at the node that runs the pod; one more is refused (`429`, "end one
-  first"), not queued. A node takes 8 TLS handshakes at a time from one address and hangs up on
+  first"), not queued. A client that takes none of the output for 10 s loses its session: the
+  command is ended and no exit status is sent. A node takes 8 TLS handshakes at a time from one address and hangs up on
   the rest, which `kith` tries again for up to its `--timeout` (30 s). A copy has its node's cores up to
   `resources.cpu`, so more commands in it at once than that only wait on each other. A command
   starts with 1024 open files and may raise that to the node's limit itself:
@@ -72,6 +73,10 @@ with the user's own cgroup given to it ([dist/kithd.service](../../dist/kithd.se
   exec "$HOME/.local/bin/kithd" "$@"
   ```
 
+- **Two kithds of one user** (a test node beside the real one, say) each put their containers in a
+  cgroup of their own, `runtime-` and a hash of their directory, below the user's: the same
+  container id in both never shares a cgroup, so one's cleanup cannot end the other's container.
+  A kithd from before keeps the containers it started where they are, until they end.
 - **The io weight** needs the `io` controller in the user's cgroup, and systemd gives a user's
   manager `cpu memory pids` only. As root, once: a file
   `/etc/systemd/system/user@.service.d/delegate.conf` that says `[Service]` and
