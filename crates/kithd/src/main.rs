@@ -365,6 +365,8 @@ pub struct Shared {
     pub exits: Mutex<exits::Exits>,
     /// The exec sessions open on this node, by caller: the caps are this node's.
     pub sessions: Arc<pod_exec::Sessions>,
+    /// The port-forward sessions open on this node, by caller: the caps are this node's too.
+    pub forwards: Arc<kube::portforward::Forwards>,
     /// The Releases' and Sources' steps the store refused, by owner (`releases::carry_out`).
     pub refused: Mutex<std::collections::BTreeMap<String, releases::Refusal>>,
     /// Dry runs (`/v1/diff`, `apply?dryRun`) at once, from asking admission to the answer:
@@ -868,6 +870,7 @@ async fn replica(
         lost_majority: Default::default(),
         exits: Mutex::default(),
         sessions: Arc::default(),
+        forwards: Arc::default(),
         refused: Mutex::default(),
         dry_runs: tokio::sync::Semaphore::new(DRY_RUNS),
         order: tokio::sync::RwLock::default(),

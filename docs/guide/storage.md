@@ -187,6 +187,10 @@ spec:
   kithd wrote, still read). A replica skips the download only when its sync record still
   matches the current primary and the contents are unchanged. Without a matching record,
   it fetches the whole Volume and saves any existing copy as `.PATH.was-TIME`.
+- A replica out of contact for `--lost-after` loses its place in `status.replicas`, and another node
+  takes it. Back in the cluster it is not a replica, so its sync record goes; when it is given the
+  Volume again, its next sync fetches the whole Volume and saves its old copy as `.PATH.was-TIME`.
+  Each such outage leaves one more full copy on that node, kept until `spec.keepPrevious` removes it.
 - Before upgrading, allow space for another full copy. Earlier versions could leave a
   saved directory after every sync. Check the hidden `.PATH.was-TIME` directories for
   local writes before deleting them or enabling automatic removal with `spec.keepPrevious`.

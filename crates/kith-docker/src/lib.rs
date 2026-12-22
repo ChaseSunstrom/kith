@@ -9,8 +9,10 @@
 //! A socket left by a process that was killed (SIGTERM included) is not cleaned up: the next
 //! `listen` on that path finds nobody answering and replaces it.
 
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use ring::digest;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -262,10 +264,26 @@ fn hung_up(reader: &mut BufReader<Clocked>) -> bool {
     }
 }
 
+/// Has the client of a connection gone for good? POLLHUP (or POLLERR) on its socket says both of its
+/// directions are shut. An EOF does not say that: a client that shut only its sending side still reads.
+fn fully_closed(stream: &UnixStream) -> bool {
+    let mut fds = [PollFd::new(stream.as_fd(), PollFlags::empty())];
+    match poll(&mut fds, PollTimeout::ZERO) {
+        Ok(_) => fds[0]
+            .revents()
+            .is_some_and(|events| events.intersects(PollFlags::POLLHUP | PollFlags::POLLERR)),
+        Err(_) => false,
+    }
+}
+
 /// Has a hijacked connection broken? Its client closes its sending side when it has no stdin to send
 /// (the docker CLI does for `run` without `-i`) and goes on reading, so an EOF is not a hang-up here:
-/// only an error is. (A client that left shows by a write that fails.)
+/// a client that shut both sides is (polled, since a quiet container writes nothing to show it), and
+/// so is an error. (A client that left shows by a write that fails.)
 fn broken(reader: &mut BufReader<Clocked>) -> bool {
+    if fully_closed(&reader.get_ref().stream) {
+        return true;
+    }
     reader.get_mut().until = Instant::now() + Duration::from_millis(1);
     match reader.fill_buf() {
         Ok(_) => false,
@@ -634,6 +652,21 @@ mod tests {
 
     fn get(path: &str) -> String {
         format!("GET {path} HTTP/1.1\r\nHost: kith\r\n\r\n")
+    }
+
+    /// A client that shut only its sending side is not gone (it still reads); one that shut both is.
+    #[test]
+    fn a_half_closed_client_is_not_gone_and_a_fully_closed_one_is() {
+        use std::net::Shutdown;
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(Clocked {
+            stream: server,
+            until: Instant::now(),
+        });
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(!broken(&mut reader), "a client that shut its sending side is not gone");
+        drop(client);
+        assert!(broken(&mut reader), "a client that shut both sides is gone");
     }
 
     #[test]

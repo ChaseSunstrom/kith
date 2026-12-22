@@ -251,7 +251,8 @@ fn module_piece(from: &mut impl Read, piece: &Piece, to: &Path) -> Result<(), St
         let mut file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         self::piece(from, &mut file, piece)?;
         file.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, to).map_err(|e| format!("{}: {e}", to.display()))
+        std::fs::rename(&tmp, to).map_err(|e| format!("{}: {e}", to.display()))?;
+        kith_api::sync_parent(to).map_err(|e| format!("{}: {e}", to.display()))
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);

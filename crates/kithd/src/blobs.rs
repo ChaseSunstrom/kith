@@ -112,7 +112,11 @@ impl Incoming {
         // rotted is replaced, not kept (the scrub would find it and remove it). The rename is
         // atomic, and readers with the old file open keep it; a new mtime keeps the file from
         // being removed as one no Blob names yet.
-        let kept = self.file.sync_all().and_then(|()| std::fs::rename(&self.path, &to));
+        let kept = self
+            .file
+            .sync_all()
+            .and_then(|()| std::fs::rename(&self.path, &to))
+            .and_then(|()| kith_api::sync_parent(&to));
         kept.map_err(|e| format!("{}: {e}", to.display()))?;
         Ok((name, self.size))
     }
