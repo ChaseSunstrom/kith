@@ -1330,7 +1330,6 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
             "joining with --roaming",
             args.roaming && !opened.state.join("pki").join("name").exists(),
         ),
-        ("an encrypted state", opened.sealed.is_some()),
     ];
     let root = nix::unistd::getuid().is_root();
     let refused = match root {
@@ -1361,6 +1360,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
             no_runtime: opened.runtime.as_ref().err().cloned(),
             modules: modules::status(),
             trial: os::on_trial(),
+            lock: opened.sealed.as_ref().map(|((record, _), _)| record.id()),
         };
         split::start(split::Start {
             told,
@@ -1390,7 +1390,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
     });
     let mut pods = pods::Pods::default();
     pods.mesh = args.mesh_interface.clone();
-    let rest = root_part::more::Rest::new(
+    let mut rest = root_part::more::Rest::new(
         own_ports(&args)
             .into_iter()
             // (One under 1024 is asked of this part by the server it is for.)
@@ -1400,6 +1400,10 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         args.mesh_interface.clone(),
         tell.clone(),
     );
+    rest.lock = opened.sealed.map(|((record, config), key)| {
+        let keys = update::keys(args.release_key.clone(), &opened.state);
+        Mutex::new(crypt::Keeper::new(record, config, key, keys))
+    });
     let holding = root_part::Holding {
         pods: Mutex::new(pods),
         runtime,
@@ -1704,9 +1708,17 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
                 }
             };
             let key = async {
-                if let Some(((record, config), opened)) = sealed {
-                    let keys = update::keys(args.release_key.clone(), &state);
-                    crypt::keep(shared.clone(), config, record, opened, keys, stopping.clone()).await;
+                let keeper = match split::told() {
+                    Some(told) => told.lock.clone().map(|id| (crypt::Side::There, id)),
+                    None => sealed.map(|((record, config), opened)| {
+                        let keys = update::keys(args.release_key.clone(), &state);
+                        let keeper = crypt::Keeper::new(record, config, opened, keys);
+                        let id = keeper.id();
+                        (crypt::Side::Here(Arc::new(Mutex::new(keeper))), id)
+                    }),
+                };
+                if let Some((side, id)) = keeper {
+                    crypt::keep(shared.clone(), side, id, stopping.clone()).await;
                 }
             };
             let hardware = devices::run(shared.clone(), stopping.clone(), dmem);

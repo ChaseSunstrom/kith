@@ -470,3 +470,33 @@ fn a_pods_network_on_the_mesh_is_this_nodes_own_and_told_once() {
     );
     assert!(rest.own_pod(Some(ours), true).unwrap_err().contains("--split"));
 }
+
+/// The keeper of the lock record behind the socket: every answer it has, as the bytes that cross.
+#[test]
+fn no_reply_of_the_root_part_carries_the_states_key_or_the_records_secret() {
+    use crate::crypt::lock::tests::{all_asked, has_none, keeper};
+    let (book, _state) = book("lock-crosses");
+    let (keeper, secrets, _dir) = keeper();
+    let asked = all_asked(&keeper);
+    let mut held = Held3::default();
+    held.rest.lock = Some(Mutex::new(keeper));
+    let root = held.root(&book);
+    serving(&root, &confined(), |end| {
+        let end = raw(end);
+        for (at, ask) in asked.into_iter().enumerate() {
+            raw_ask(&end, at as u64, &as_call(more(More::Lock(ask))), &[]);
+            let mut back = vec![0; 256 << 10];
+            let (n, fds) = kith_dm_sys::recv_fds(end.as_fd(), &mut back, 4).unwrap();
+            assert!(fds.is_empty());
+            has_none(&back[..n], &secrets);
+            let back: Value = serde_json::from_slice(&back[..n]).unwrap();
+            assert!(back["said"]["Ok"]["More"][0]["Locked"] != Value::Null, "{back}");
+        }
+    });
+    // A node whose state is not encrypted has no keeper to ask.
+    let plain = Held3::default();
+    let why = plain
+        .root(&book)
+        .request(more(More::Lock(crate::crypt::Lock::Recovery)));
+    assert!(why.unwrap_err().contains("not encrypted"));
+}

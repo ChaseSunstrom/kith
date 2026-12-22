@@ -1770,7 +1770,14 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   wrap it under a new recovery key or passphrase. So whoever is root on the node, reads
   its RAM, or finds a hole that reads kithd's memory has the key. The copies kithd
   makes on the way to the TPM are not wiped after use, because the one it keeps is
-  there anyway; a kithd that does not hold the key is a design not built yet (T-0609).
+  there anyway. **With `kithd --split` (off by default) the key and the lock record's
+  secret are in the root part alone** (T-0609), and in none of its answers: a hole that
+  reads the memory of the part that serves the network has neither. What such a hole
+  can still have done, as the NodeKey in the cluster's store can: the node locked, its
+  recovery key, passphrase or PIN replaced by another (which opens nothing without the
+  disk), and, only where the node's own policy has `wipe`, its record erased or its
+  duress codes changed. A passphrase, a PIN and a new recovery key pass through that
+  part, and its memory of them is not wiped.
 - **The offline unlock gives up that the key is not on the machine.** A node that
   opens its encrypted state with no node in reach has its key on its own disk again:
   sealed to its TPM (above), or, with `kith node passphrase` (off unless one is given),

@@ -19,7 +19,7 @@
 //! [`restore`] and [`volume_gone`] ask them) names a Volume as the store does and has the
 //! directory derived here, beneath `<state>/volumes`, from the state directory the Book has;
 //! and `Run` ([`run`]) is the node's policy on `POST /v1/run`, asked before the program is
-//! started. `Update`, `Reboot` and `Lock` of the Node family are not built.
+//! started. `Lock` of the Node family is asked by [`More`]; `Update` and `Reboot` are not built.
 //!
 //! A claim is of the node's devices, not of a unit's, as it is for `Create`: any unit made here
 //! may be given a device any claim granted, and a `Plug` or `Unplug` is no finer than that.

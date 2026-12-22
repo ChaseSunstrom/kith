@@ -80,6 +80,8 @@ pub struct Told {
     pub modules: serde_json::Value,
     /// The system this kithd is of is on trial (`os::on_trial`), until [`Event::Good`].
     pub trial: bool,
+    /// The id of the encrypted state's lock record, whose keeper is in the root part.
+    pub lock: Option<String>,
 }
 
 /// What the root part tells of as it happens.
@@ -219,6 +221,12 @@ const ROOTS: [&str; 12] = [
 /// The files right under the state directory that root's part reads and trusts, and may have none of
 /// (`update.rs`): each with what says as much as none. They are made too, so that the names are taken.
 const SAY_NOTHING: [(&str, &str); 2] = [("os-release-keys", "# none kept yet\n"), ("os-release-floor", "0\n")];
+
+/// Whether what is at `path` was made there by a serving part, so that the root part does not take it
+/// for a file of its own.
+pub fn planted(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.uid() == SERVING_ID)
+}
 
 /// The state directory made ready for a serving part with the user and group `to`, or for a kithd
 /// that is one process again (`None`). Run when no serving part does. What is given is a file of one

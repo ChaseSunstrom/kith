@@ -90,6 +90,9 @@ pub enum More {
     Entered { token: u64, how: Leave },
     /// A package's templates rendered: the job comes beside the request with where to write the answer.
     Render,
+    /// What the lock record of the encrypted state is asked (`crypt::Keeper`): the state's key and the
+    /// record's secret are the root part's, and in no answer.
+    Lock(crate::crypt::Lock),
 }
 
 /// What the root part is told of the cluster and the store. (A second telling that differs is
@@ -164,6 +167,8 @@ pub enum Said {
     Rendered {
         ended: Option<i32>,
     },
+    /// What the keeper of the lock record says.
+    Locked(crate::crypt::Locked),
 }
 
 /// One pod as it was counted (`storage::Pod`'s numbers).
@@ -187,7 +192,7 @@ pub fn check(more: &More, own: &BTreeSet<u16>) -> Result<(), String> {
     match more {
         More::Tell(Tell::Mesh { name, .. } | Tell::Node { name, .. }) => kith_api::check_name(name),
         More::Tell(Tell::Claim(devices)) => few("devices", devices.len()),
-        More::Tell(_) | More::RemoveGone | More::Address | More::Render => Ok(()),
+        More::Tell(_) | More::RemoveGone | More::Address | More::Render | More::Lock(_) => Ok(()),
         More::Open { address, port, .. } => {
             if own.contains(port) || OWN_PORTS.contains(port) {
                 return Err(format!("port {port} is one kithd serves on itself"));
@@ -291,6 +296,8 @@ pub struct Rest {
     pub events: Option<std::sync::mpsc::Sender<crate::split::Event>>,
     /// The cluster's range and this node's name in it, as told.
     node: Mutex<Option<(Ipv6Addr, String)>>,
+    /// The lock record and the key of an encrypted state.
+    pub lock: Option<Mutex<crate::crypt::Keeper>>,
 }
 
 impl Rest {
@@ -509,6 +516,16 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             let ended = crate::releases::render_here(job, to)?;
             Ok((Said::Rendered { ended }, Vec::new()))
         }
+        More::Lock(lock) => {
+            let keeper = rest.lock.as_ref().ok_or("the state of this node is not encrypted")?;
+            let locked = keeper.lock().unwrap_or_else(|e| e.into_inner()).act(lock);
+            // (Not left to the part that asks: what the keeper ends for, ends. Taken as the power button
+            // is, which `split::attend` waits for.)
+            if matches!(locked, crate::crypt::Locked::Stop) {
+                crate::init::BUTTON.notify_one();
+            }
+            Ok((Said::Locked(locked), Vec::new()))
+        }
     }
 }
 
@@ -665,6 +682,14 @@ pub fn yes(more: More) -> Result<bool, String> {
 pub fn path(more: More) -> Result<PathBuf, String> {
     said(more, Vec::new(), |said| match said {
         Said::Path(path) => Some(path),
+        _ => None,
+    })
+}
+
+/// `lock` asked of the keeper of the lock record.
+pub fn lock(lock: crate::crypt::Lock) -> Result<crate::crypt::Locked, String> {
+    said(More::Lock(lock), Vec::new(), |said| match said {
+        Said::Locked(locked) => Some(locked),
         _ => None,
     })
 }

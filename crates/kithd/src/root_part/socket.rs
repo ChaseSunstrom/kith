@@ -85,7 +85,7 @@ impl Lane {
                 | Request::Packages { .. }
                 | Request::VolumeGone { .. } => Lane::Bulk,
                 Request::More(more) => match **more {
-                    More::Enter { .. } | More::PodBack { .. } | More::Volume(_) => Lane::Units,
+                    More::Enter { .. } | More::PodBack { .. } | More::Volume(_) | More::Lock(_) => Lane::Units,
                     More::RemoveGone
                     | More::Aside { sweep: true, .. }
                     | More::Count { .. }
