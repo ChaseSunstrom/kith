@@ -106,7 +106,8 @@ pub struct Pods {
     /// The (address, port) pairs of the Services, the only ones of the node's own a pod reaches by TCP.
     services: Vec<(IpAddr, u16)>,
     /// Where the records are kept (`None`: [`RECORDS`], the node's). Only a test sets it.
-    records: Option<PathBuf>,
+    #[cfg(test)]
+    records: Option<crate::scratch::Scratch>,
     /// Whether the people's table was there when the tables were last made (the guard passes kwg0
     /// then): [`guard_again`] makes them again when that changes.
     people: std::sync::atomic::AtomicBool,
@@ -116,9 +117,10 @@ pub struct Pods {
 /// the node's records, would take them.
 #[cfg(test)]
 pub(crate) fn test_pods() -> Pods {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Pods::with_records(std::env::temp_dir().join(format!("kith-records-{}-{n}", std::process::id())))
+    Pods {
+        records: Some(crate::scratch::Scratch::new("kith-records")),
+        ..Pods::default()
+    }
 }
 
 /// Where each pod made is written down (its number, its exit's tunnel, its address) for a
@@ -193,16 +195,11 @@ fn forget(dir: &Path) {
 impl Pods {
     /// The directory the records of the pods are kept in (see [`RECORDS`]).
     fn records_dir(&self) -> PathBuf {
-        self.records.clone().unwrap_or_else(|| PathBuf::from(RECORDS))
-    }
-
-    /// A `Pods` whose records are kept in `dir`: a test's, so that its sweeps touch no other's.
-    #[cfg(test)]
-    pub(crate) fn with_records(dir: PathBuf) -> Pods {
-        Pods {
-            records: Some(dir),
-            ..Pods::default()
+        #[cfg(test)]
+        if let Some(dir) = &self.records {
+            return dir.to_path_buf();
         }
+        PathBuf::from(RECORDS)
     }
 
     /// The pod `id` (of `namespace`, called `hostname`), made if it is not there yet.
@@ -1587,24 +1584,41 @@ pub async fn names(
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_pod_records_go_with_their_owner() {
+        let other = test_pods();
+        let dir = {
+            let pods = test_pods();
+            let dir = pods.records_dir();
+            assert_ne!(dir, other.records_dir());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("record"), b"one").unwrap();
+            dir
+        };
+        assert!(!dir.exists());
+        assert!(other.records_dir().is_dir());
+    }
+
     /// A gone pod's directory with a chain 2,000 directories deep in it is freed whole.
     #[test]
     fn a_deep_chain_in_a_gone_pods_directory_is_freed() {
         crate::controller::storage::tests::few_files(
             concat!(module_path!(), "::a_deep_chain_in_a_gone_pods_directory_is_freed"),
             || {
-                let state = std::env::temp_dir().join(format!("kith-pod-deep-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&state);
+                let state = crate::scratch::Scratch::new("kith-pod-deep");
                 let (pods, dir) = (state.join("pods"), state.join("pods/w_default_web_0"));
                 std::fs::create_dir_all(&dir).unwrap();
                 crate::controller::storage::tests::chain(&dir, 2000);
                 forget(&dir);
+                // Forget moves the tree out of pods. Run the same deferred
+                // cleanup as the controller under this small descriptor limit.
+                assert!(!crate::files::remove_gone(&state, &|| false));
+                assert_eq!(std::fs::read_dir(state.join(crate::files::GONE)).unwrap().count(), 0);
                 let left: Vec<_> = std::fs::read_dir(&pods)
                     .unwrap()
                     .flatten()
                     .map(|e| e.file_name())
                     .collect();
-                let _ = std::fs::remove_dir_all(&state);
                 assert!(left.is_empty(), "{left:?}");
             },
         );
@@ -1614,8 +1628,8 @@ mod tests {
     /// other pod's directory does.
     #[test]
     fn a_pods_forgetting_removes_the_scratch_levels_left_in_pods() {
-        let pods = std::env::temp_dir().join(format!("kith-pod-scratch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&pods);
+        let state = crate::scratch::Scratch::new("kith-pod-scratch");
+        let pods = state.join("pods");
         for dir in ["w_default_web_0", "w_default_web_1", "scratch.1/a"] {
             std::fs::create_dir_all(pods.join(dir)).unwrap();
         }
@@ -1626,7 +1640,6 @@ mod tests {
             .flatten()
             .map(|e| e.file_name())
             .collect();
-        let _ = std::fs::remove_dir_all(&pods);
         left.sort();
         assert_eq!(left, ["w_default_web_1"]);
     }
@@ -1883,8 +1896,7 @@ mod tests {
     /// it has logged is applied (else no port it keeps for a namespace would be let go).
     #[tokio::test]
     async fn published_port_is_let_go_once_the_store_is_as_new_as_it_was() {
-        let dir = std::env::temp_dir().join(format!("kith-published-current-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-published-current");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300)).await;
         let shared = shared.unwrap();
         let patience = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1892,7 +1904,6 @@ mod tests {
             assert!(std::time::Instant::now() < patience, "never as new as it was");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With no record (a first start, or a file that cannot be read) it is as before: a port
@@ -2399,9 +2410,7 @@ mod tests {
     /// no other file: a record of a wanted pod stays for a kithd that starts again.
     #[test]
     fn sweep_records_removes_only_the_records_of_unwanted_pods() {
-        let dir = std::env::temp_dir().join(format!("kith-records-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-records");
         for id in ["kept", "let-go", "never-taken"] {
             std::fs::write(dir.join(id), "1 - 10.0.0.1").unwrap();
         }
@@ -2412,7 +2421,6 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(left, ["a-directory", "kept"]);
     }
 
@@ -2484,7 +2492,7 @@ mod tests {
     /// made again while they were asked for, they are closed, not given to the new pod.
     #[test]
     fn sockets_made_for_a_pod_let_go_meanwhile_are_not_the_new_pods() {
-        let state = std::env::temp_dir().join("kith-pods-remade");
+        let state = crate::scratch::Scratch::new("kith-pods-remade");
         let pods = std::sync::Mutex::new(test_pods());
         pods.lock().unwrap().pretend("w_a_b_0", &state);
         let root = Remakes(&pods, &state);

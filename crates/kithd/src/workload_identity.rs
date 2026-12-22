@@ -547,8 +547,7 @@ spec: {identity: gateway, template: {containers: [{name: c, image: i}]}}
 
         // A young certificate for the Identity the Workload runs as now is kept; none, an
         // old one, or one for another Identity is made again.
-        let pod = std::env::temp_dir().join(format!("kith-identity-{}", std::process::id()));
-        std::fs::create_dir_all(&pod).unwrap();
+        let pod = crate::scratch::Scratch::new("kith-identity");
         assert!(!fresh(&pod, "reader"));
         let ca = crate::pki::Ca::create().unwrap();
         let key = key_of(&pod).unwrap();
@@ -566,7 +565,6 @@ spec: {identity: gateway, template: {containers: [{name: c, image: i}]}}
         file.set_modified(std::time::SystemTime::now() - crate::pki::WORKLOAD_LIFE / 2)
             .unwrap();
         assert!(!fresh(&pod, "reader"));
-        std::fs::remove_dir_all(&pod).unwrap();
     }
 
     #[test]

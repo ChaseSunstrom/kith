@@ -1247,8 +1247,7 @@ spec: {role: other-jobber, subjects: [carol]}
     /// another kithd (another state directory) or one whose owner cannot be told has going, stays.
     #[tokio::test]
     async fn sweep_removes_the_runs_a_kithd_before_left_and_nothing_else() {
-        let root = std::env::temp_dir().join(format!("kithd-sweep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kithd-sweep");
         let (cgroups, tmp) = (root.join("cgroup"), root.join("tmp"));
         for dir in [
             "cgroup/kith-run-aaaaaaaa-stale",
@@ -1287,7 +1286,6 @@ spec: {role: other-jobber, subjects: [carol]}
             assert!(root.join(kept).exists(), "{kept} was removed");
         }
         sweep(None, &[&root.join("nowhere")], "aaaaaaaa"); // nothing to read is nothing to do
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A run's names carry its kithd's owner id, so the sweep of one state directory can tell
@@ -1307,14 +1305,12 @@ spec: {role: other-jobber, subjects: [carol]}
     /// each pid in `cgroup.procs` is killed.
     #[tokio::test]
     async fn kill_cgroup_kills_the_pids_listed_where_cgroup_kill_cannot_be_written() {
-        let dir = std::env::temp_dir().join(format!("kithd-kill-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kithd-kill");
         std::fs::create_dir_all(dir.join("cgroup.kill")).unwrap();
         let mut sleeper = Command::new("sleep").arg("300").spawn().unwrap();
         std::fs::write(dir.join("cgroup.procs"), format!("{}\n", sleeper.id().unwrap())).unwrap();
         kill_cgroup(&dir);
         let status = tokio::time::timeout(Duration::from_secs(10), sleeper.wait()).await;
-        let _ = std::fs::remove_dir_all(&dir);
         let status = status.expect("not killed").unwrap();
         assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(9));
         kill_cgroup(&dir); // a cgroup that is gone is nothing to kill

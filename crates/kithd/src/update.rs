@@ -3429,7 +3429,7 @@ mod tests {
     /// is gone when the write lands (its cordon taken off, or cordoned by hand since) is left as it is.
     #[tokio::test]
     async fn a_lift_the_nodes_record_asks_for_is_not_made_once_the_record_is_gone() {
-        let dir = std::env::temp_dir().join(format!("kithd-update-lift-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-update-lift");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let by_hand = json!({
             "apiVersion": "kith.dev/v1",
@@ -3457,7 +3457,6 @@ mod tests {
             node.spec
         );
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

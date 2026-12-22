@@ -1154,7 +1154,7 @@ pub(crate) mod tests {
     pub(crate) static KERNEL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A namespace of its own, with nothing of the people's left in it; else the test is skipped.
-    fn alone() -> Option<(std::sync::MutexGuard<'static, ()>, std::path::PathBuf)> {
+    fn alone() -> Option<(std::sync::MutexGuard<'static, ()>, crate::scratch::Scratch)> {
         if std::env::var_os("KITH_E2E").is_none() {
             eprintln!("skipped: set KITH_E2E=1 under unshare -Urn");
             return None;
@@ -1167,7 +1167,7 @@ pub(crate) mod tests {
         }
         let guard = KERNEL.lock().unwrap_or_else(|e| e.into_inner());
         kith_mesh::people::remove().unwrap();
-        let state = std::env::temp_dir().join(format!("kithd-levels-{}", std::process::id()));
+        let state = crate::scratch::Scratch::new("kithd-levels");
         std::fs::create_dir_all(state.join("pki")).unwrap();
         Some((guard, state))
     }
@@ -1378,7 +1378,6 @@ pub(crate) mod tests {
         assert_eq!(peers_on_device(), 2);
 
         kith_mesh::people::remove().unwrap();
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A peer deleted goes off the device, then its rule goes, then its connections are flushed by
@@ -1423,7 +1422,6 @@ pub(crate) mod tests {
         assert!(sources().is_empty());
 
         kith_mesh::people::remove().unwrap();
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A device that will not take the peers off keeps them in the pass's memory too: nothing is
@@ -1480,7 +1478,6 @@ pub(crate) mod tests {
         assert_eq!(peers_on_device(), 0);
 
         kith_mesh::people::remove().unwrap();
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// Review 2.2: a pass that could not take a peer off the device, then fails in the table or the
@@ -1525,7 +1522,6 @@ pub(crate) mod tests {
         assert_eq!(peers_on_device(), 1);
 
         kith_mesh::people::remove().unwrap();
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A start that fails takes away what an earlier start left (its peers and rules): the device is
@@ -1545,8 +1541,6 @@ pub(crate) mod tests {
         assert!(!kith_mesh::people::table_present().unwrap());
         assert!(kith_mesh::exit::people_rules().unwrap().is_empty());
         assert!(!DEVICE_UP.load(Ordering::Acquire));
-
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// Once the device is taken away, no pass makes its table and rules again; a start allows them.
@@ -1566,8 +1560,6 @@ pub(crate) mod tests {
             "no rules made again"
         );
         assert!(kith_mesh::people::device_found().unwrap().is_none());
-
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// What `wanted` asks of a peer on a level that names the exit `somewhere`, by what this node
@@ -1680,6 +1672,5 @@ pub(crate) mod tests {
         assert_eq!(internet_rules(), [(phone, table)]);
 
         kith_mesh::people::remove().unwrap();
-        let _ = std::fs::remove_dir_all(&state);
     }
 }

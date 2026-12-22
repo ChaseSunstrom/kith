@@ -1449,8 +1449,7 @@ mod tests {
     /// most, a key that is none dropped.
     #[test]
     fn netboot_releases_are_the_nodes_keys_and_lan_releases() {
-        let dir = std::env::temp_dir().join(format!("kith-netboot-releases-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-netboot-releases");
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         let held = |given: &[String]| releases_of(given.to_vec(), &dir, true);
         std::fs::write(dir.join("os-release-keys"), format!("# kept\n{b}\n")).unwrap();
@@ -1469,7 +1468,6 @@ mod tests {
             unread.contains("cannot be given") && unread.contains("release keys"),
             "{unread}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A TFTP client as firmware is one: asks with options, acknowledges each block.

@@ -1260,7 +1260,7 @@ mod tests {
         }
         // (One at a time with the levels' tests, which share this namespace.)
         let _kernel = crate::levels::tests::KERNEL.lock().unwrap_or_else(|e| e.into_inner());
-        let state = std::env::temp_dir().join(format!("kithd-people-{}", std::process::id()));
+        let state = crate::scratch::Scratch::new("kithd-people");
         std::fs::create_dir_all(state.join("pki")).unwrap();
         let (port, people64) = (51821, people());
         let ca = crate::pki::Ca::create().unwrap();
@@ -1310,11 +1310,10 @@ mod tests {
         // Without the flag, the start itself takes what the last one left away (the peer too).
         let (stop, stopping) = tokio::sync::watch::channel(false);
         stop.send(true).unwrap();
-        super::device(shared, state.clone(), None, None, "kith0".into(), stopping).await;
+        super::device(shared, state.to_path_buf(), None, None, "kith0".into(), stopping).await;
         assert!(kith_mesh::people::device_found().unwrap().is_none(), "kwg0 is gone");
         assert!(!kith_mesh::people::table_present().unwrap(), "the table is gone");
         assert!(super::said(None, port, None).is_null());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A start whose device does not come up takes back what an earlier start said of it, so no

@@ -243,7 +243,7 @@ mod tests {
         crate::controller::storage::tests::few_files(
             concat!(module_path!(), "::a_deep_chain_in_a_gone_replicas_files_is_freed"),
             || {
-                let base = std::env::temp_dir().join(format!("kith-files-deep-{}", std::process::id()));
+                let base = crate::scratch::Scratch::new("kith-files-deep");
                 let _ = crate::controller::storage::remove_tree(&base, &|| false);
                 for replica in ["w_default_web_0", "w_default_web_1"] {
                     let made = scratch(&base, replica, "cache").unwrap();
@@ -270,7 +270,7 @@ mod tests {
     /// remove it: `remove_gone` does, from its own job, and a kept replica is not touched.
     #[test]
     fn a_gone_replicas_removal_runs_apart_from_the_sweep() {
-        let base = std::env::temp_dir().join(format!("kith-files-aside-{}", std::process::id()));
+        let base = crate::scratch::Scratch::new("kith-files-aside");
         let _ = crate::controller::storage::remove_tree(&base, &|| false);
         for replica in ["w_default_web_0", "w_default_web_1"] {
             let made = scratch(&base, replica, "cache").unwrap();
@@ -301,7 +301,7 @@ mod tests {
         if nix::unistd::geteuid().is_root() {
             return; // root removes in a read-only directory
         }
-        let base = std::env::temp_dir().join(format!("kith-files-stuck-{}", std::process::id()));
+        let base = crate::scratch::Scratch::new("kith-files-stuck");
         let _ = crate::controller::storage::remove_tree(&base, &|| false);
         let stuck = base.join(GONE).join("w_default_web_0.1");
         std::fs::create_dir_all(stuck.join("inner")).unwrap();
@@ -331,8 +331,7 @@ mod tests {
     /// longer in it is gone, and nothing of the directory before is left behind.
     #[test]
     fn a_maps_files_are_replaced_whole_and_never_written_outside() {
-        let base = std::env::temp_dir().join(format!("kith-files-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::scratch::Scratch::new("kith-files");
         let dir = of(&base, "w_default_web_0").unwrap().join("files/web/0");
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
         write(
@@ -381,7 +380,6 @@ mod tests {
             !base.join(REPLICAS).join("w_default_web_0").exists()
                 && base.join(REPLICAS).join("w_default_web_1").exists()
         );
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// A Secret's files are written where the kernel says there is no disk, or not at all.

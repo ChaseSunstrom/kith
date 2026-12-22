@@ -1704,7 +1704,7 @@ mod tests {
     /// a Volume away (leave to write it), a Backup reads a Volume and a Secret.
     #[tokio::test]
     async fn a_share_or_a_backup_reaches_no_further_than_its_writer_may() {
-        let dir = std::env::temp_dir().join(format!("kithd-reach-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-reach");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -1804,14 +1804,13 @@ spec: {}
         let back = |key: &str| allowed(&shared, &bob, |store| back_takes(store, key, 1));
         assert!(back("Share/default/s").is_err(), "bob may not write Volumes");
         assert!(back("Backup/default/b").is_err(), "bob may not read Secrets");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Going back to a revision takes what applying that revision would: a claim that
     /// provisioned asks for its Volume again, at the API and where the leader decides.
     #[tokio::test]
     async fn rollback_takes_what_applying_the_revision_would() {
-        let dir = std::env::temp_dir().join(format!("kithd-back-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-back");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -1872,7 +1871,6 @@ spec: {size: 1Gi}
         assert!(said.contains("may not apply Volume in namespace default"), "{said}");
         assert_eq!(refused(&state.store, &carol, &command(plain)), None);
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A rollback that says the head it read (`base`) is an Apply of the old revision over it:
@@ -1880,7 +1878,7 @@ spec: {size: 1Gi}
     /// as the rollback does (the same resource, as a new revision).
     #[tokio::test]
     async fn rolled_back_with_a_base() {
-        let dir = std::env::temp_dir().join(format!("kithd-rollback-base-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-rollback-base");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let key = "ConfigMap/default/c";
         let put = |value: &str| {
@@ -1910,7 +1908,6 @@ spec: {size: 1Gi}
         assert_eq!(done.after.metadata.revision, Some(5));
         assert_eq!(done.after.spec, first.spec);
         assert_eq!(head(&shared).metadata.revision, Some(5));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A rollback that goes through the apply path (a base, or a Release, Source, KindDefinition
@@ -1918,7 +1915,7 @@ spec: {size: 1Gi}
     /// plain apply is still audited as an apply (T-1726).
     #[tokio::test]
     async fn a_rollback_sent_as_an_apply_is_audited_as_a_rollback() {
-        let dir = std::env::temp_dir().join(format!("kithd-rollback-audit-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-rollback-audit");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let key = "ConfigMap/default/c";
         let put = |value: &str| {
@@ -1958,7 +1955,6 @@ spec: {size: 1Gi}
         // A plain apply is still an apply.
         applied(&shared, &Caller::Admin, vec![put("6")]).await.ok().unwrap();
         assert_eq!(newest(&shared)["verb"].as_str(), Some("apply"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `POST /v1/rollback` with a `base` goes back only over the head it read: a head that
@@ -1967,7 +1963,7 @@ spec: {size: 1Gi}
     /// (T-1547).
     #[tokio::test]
     async fn a_rollback_with_a_base_is_guarded_and_refused_when_signed() {
-        let dir = std::env::temp_dir().join(format!("kithd-rollback-route-base-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-rollback-route-base");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let key = "ConfigMap/default/c";
         let put = |value: &str| {
@@ -2008,7 +2004,6 @@ spec: {size: 1Gi}
             Some(5),
             "a signed rollback with a base changes nothing"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A bare Pod whose name is a replica of a Workload is refused by the dry run and by the apply,
@@ -2016,7 +2011,7 @@ spec: {size: 1Gi}
     /// as it is on the dry run's).
     #[tokio::test]
     async fn a_hijack_refused_by_the_apply_path_is_in_the_audit_log() {
-        let dir = std::env::temp_dir().join(format!("kithd-hijack-audit-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-hijack-audit");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let web = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {name: web, namespace: default}\n\
                    spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}\n";
@@ -2032,14 +2027,13 @@ spec: {size: 1Gi}
             (Some("apply"), Some(false)),
             "{newest}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A dry run refuses what the apply refuses, with the same words: a Workload whose identity
     /// does not exist is refused by both (plan asked fewer checks than the apply does).
     #[tokio::test]
     async fn a_dry_run_refuses_what_the_apply_refuses_with_the_same_words() {
-        let dir = std::env::temp_dir().join(format!("kithd-dry-run-parity-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-dry-run-parity");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let text = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {name: w, namespace: default}\n\
                     spec: {identity: nobody, template: {containers: [{name: c, image: i}]}}\n";
@@ -2058,7 +2052,6 @@ spec: {size: 1Gi}
         let applied_ = why(applied(&shared, &Caller::Admin, resources()).await);
         assert_eq!(planned, applied_);
         assert!(planned.contains("nobody"), "{planned}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Role rule that lists `names` (the right to ConfigMaps called `canary`): apply, get,
@@ -2066,7 +2059,7 @@ spec: {size: 1Gi}
     /// and a refusal reads the same for a name that is there and one that is not (no oracle).
     #[tokio::test]
     async fn rule_names_list_and_oracle() {
-        let dir = std::env::temp_dir().join(format!("kithd-rule-names-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-rule-names");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let one = |name: &str, kind: &str| {
             let text =
@@ -2191,7 +2184,6 @@ spec: {}
         assert!(refused(&state.store, &bot, &delete(key)).is_some_and(|why| why.contains("stable")));
         assert_eq!(refused(&state.store, &bot, &delete("ConfigMap/default/canary")), None);
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A template that sets a container's seccomp unconfined, or names the calls its filter
@@ -2199,7 +2191,7 @@ spec: {}
     /// NodeWorkload, or the Job of a CronJob. One that keeps its filter takes nothing of it.
     #[tokio::test]
     async fn an_unconfined_workload_takes_the_unconfined_right() {
-        let dir = std::env::temp_dir().join(format!("kithd-unconfined-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-unconfined");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let one = |text: &str| -> Vec<Resource> {
             kith_api::Resource::from_source(text)
@@ -2257,7 +2249,6 @@ spec: {}
             "a CronJob of a plain template takes nothing"
         );
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Applying an unconfined template needs Unconfined (or *) in no namespace: a Role over
@@ -2265,7 +2256,7 @@ spec: {}
     /// cluster-wide * Role pass, and a plain Workload needs nothing more than Workloads.
     #[tokio::test]
     async fn an_identity_with_only_workload_rights_may_not_apply_unconfined() {
-        let dir = std::env::temp_dir().join(format!("kithd-unconfined-who-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-unconfined-who");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let roles = "
 apiVersion: kith.dev/v1
@@ -2367,7 +2358,6 @@ spec: {}
         assert!(check(&Caller::Identity("erin".into()), &loose).is_ok());
         assert!(check(&Caller::Admin, &loose).is_ok());
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Whoever applies a Release or a Source is written down on it by the server, whatever
@@ -2376,7 +2366,7 @@ spec: {}
     #[tokio::test]
     async fn release_rights_and_source_rights_are_whoever_applied_them() {
         use crate::releases::WRITER;
-        let dir = std::env::temp_dir().join(format!("kithd-writer-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-writer");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let roles = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: bob}\nspec: {}\n---\n\
                      apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: shop}\n\
@@ -2436,7 +2426,6 @@ spec: {}
             Some("bob")
         );
         assert_eq!(written("Release/shop/r").as_deref(), Some("bob"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Going back to a KindDefinition's or a Package's revision is applying it too: the
@@ -2445,7 +2434,7 @@ spec: {}
     #[tokio::test]
     async fn rollback_writer_a_definition_and_a_package_go_back_as_whoever_goes_back() {
         use crate::releases::{KEY, WRITER, bob_is, bobs_key};
-        let dir = std::env::temp_dir().join(format!("kithd-back-writer-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-back-writer");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         {
             let mut state = shared.store.lock().unwrap();
@@ -2509,7 +2498,6 @@ spec: {}
             assert_eq!(back.after.metadata.revision, Some(3), "{key}");
             assert_eq!(was(key), (Some("bob".into()), Some(bobs_key(0).1)), "{key}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A NodeKey is applied by its own node alone: the local socket's admin, a person with a
@@ -2578,7 +2566,7 @@ spec: {}
     #[tokio::test]
     async fn writer_print_the_server_writes_the_identitys_key_whatever_the_client_sent() {
         use crate::releases::{KEY, bob_is, bobs_key};
-        let dir = std::env::temp_dir().join(format!("kithd-writer-print-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-writer-print");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         bob_is(&mut shared.store.lock().unwrap().store, 0);
         let sent = "apiVersion: kith.dev/v1\nkind: Release\n\
@@ -2619,7 +2607,6 @@ spec: {}
                 resource.key()
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A KindDefinition is written down as its applier's too, name and key print, whatever
@@ -3152,7 +3139,7 @@ spec: {}
     /// and what it ended for is written down.
     #[tokio::test]
     async fn a_watch_ends_when_its_identity_no_longer_stands() {
-        let dir = std::env::temp_dir().join(format!("kithd-watch-identity-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-watch-identity");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3256,14 +3243,13 @@ spec: {role: reader, subjects: [alice]}
                 .iter()
                 .any(|e| e["verb"] == "watch" && e["what"][0] == "Identity/alice")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A Workload's pod watches as its Identity, by what the store says of it: once the
     /// Workload is deleted its watch is told no more.
     #[tokio::test]
     async fn a_watch_by_a_workloads_pod_stands_while_the_store_says_so() {
-        let dir = std::env::temp_dir().join(format!("kithd-watch-workload-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-watch-workload");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3325,14 +3311,13 @@ spec: {role: reader, subjects: [gateway]}
         assert!(watch_as_pod(&shared).await.is_ok());
         shared.store.lock().unwrap().store.delete("Workload/web/proxy").unwrap();
         assert!(matches!(watch_as_pod(&shared).await, Err(ApiError::Unauthorized(_))));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// With the four turns taken a fifth dry run waits (it is not refused), goes on when one
     /// is given back, and changes nothing in the store.
     #[tokio::test]
     async fn dry_runs_wait_for_one_of_four() {
-        let dir = std::env::temp_dir().join(format!("kithd-dry-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-dry");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3356,12 +3341,11 @@ spec: {role: reader, subjects: [gateway]}
         assert_eq!(changes[0].action, kith_api::store::Action::Created);
         assert_eq!(shared.dry_runs.available_permits(), 1);
         assert!(shared.store.lock().unwrap().store.get("ConfigMap/default/c").is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn restarting_a_replica_that_runs_nothing_is_not_found_on_a_daemon_with_no_cluster() {
-        let dir = std::env::temp_dir().join(format!("kithd-restart-none-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-restart-none");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let source = "
 apiVersion: kith.dev/v1
@@ -3390,7 +3374,6 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
         // Replica 0 runs here, so it is still restarted.
         assert!(restart_replica(&shared, &Caller::Admin, key, 0, false).await.is_ok());
         assert!(shared.restarts.lock().unwrap().contains(&(key.to_string(), 0)));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A replica's unit counts for it only on the node `status.nodes` names for the replica (the
@@ -3398,7 +3381,7 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
     /// node, from an older kithd, is taken as it is.
     #[tokio::test]
     async fn restarting_a_replica_counts_the_unit_on_the_node_that_runs_it() {
-        let dir = std::env::temp_dir().join(format!("kithd-restart-node-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-restart-node");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let source = "
 apiVersion: kith.dev/v1
@@ -3439,7 +3422,6 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
             "{}",
             older.is_ok()
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What a node's answer to a passed-on request is here: a 404 is the other node's word that the
@@ -3551,7 +3533,7 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
     /// not exist is not an empty node, and a worker's view is not asked for a plan.
     #[tokio::test]
     async fn replicas_move_rejects_a_non_replica_and_requires_an_administrator() {
-        let root = std::env::temp_dir().join(format!("kith-volume-move-{}", std::process::id()));
+        let root = crate::scratch::Scratch::new("kith-volume-move");
         let shared = crate::replica(None, &root, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3589,14 +3571,13 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
             assert_eq!(status["move"], "b");
             assert_eq!(status["primary"], "a");
         }
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A role that names one node (`names: [n1]`) lets its Identity drain that node and no other,
     /// as it may apply that node (the finding on drain): the drain route asked for every Node.
     #[tokio::test]
     async fn drain_follows_the_names_a_role_gives() {
-        let dir = std::env::temp_dir().join(format!("kithd-drain-names-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-drain-names");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3642,12 +3623,11 @@ spec: {}
         let status = |e: ApiError| e.into_response().status().as_u16();
         assert!(set("n1").await.is_ok(), "the node it may apply is drained");
         assert_eq!(set("n2").await.map(drop).map_err(status), Err(403));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn drain_is_an_apply_of_the_node_by_who_may_and_is_audited() {
-        let dir = std::env::temp_dir().join(format!("kithd-drain-may-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-drain-may");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3741,7 +3721,6 @@ spec: {}
             set(Extension(Caller::Admin), "drain").await.map(drop).map_err(status),
             Err(403)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3862,7 +3841,7 @@ mod stored_pseudo_right_tests {
     /// it, and only the request's own decision (`allowed`, through `unheld`) holds the right back (K-43 review).
     #[tokio::test]
     async fn at_apply_an_entry_the_request_edge_holds_back_is_admitted() {
-        let dir = std::env::temp_dir().join(format!("kithd-unconfined-apply-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-unconfined-apply");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let setup = "
 apiVersion: kith.dev/v1
@@ -3911,7 +3890,6 @@ spec: {}
             // At apply, every member decides it so: admitted, as main admits it.
             assert_eq!(refused(&state.store, &carol, &command), None);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The first of `rights` not held: a grant `may` does not give, or the pseudo-right while one is
@@ -3963,7 +3941,7 @@ spec: {}
     /// definition; neither refusal is the pseudo-right's (the object's kind is no grant's).
     #[tokio::test]
     async fn an_admin_deletes_an_object_of_a_stored_unconfined_kind_and_then_its_definition() {
-        let dir = std::env::temp_dir().join(format!("kithd-stored-unconfined-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-stored-unconfined");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let logged = kith_api::Resource::from_source(
             "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: unconfined }\nspec: { group: games.example.com, version: v1, kind: Unconfined, schema: { type: object } }\n",

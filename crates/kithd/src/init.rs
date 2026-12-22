@@ -3433,8 +3433,7 @@ mod tests {
     /// directory lists them in, so the disk of the root is the one a partition label must be on.
     #[test]
     fn booted_and_labelled_read_the_same_slave_of_dm0() {
-        let root = std::env::temp_dir().join(format!("kith-init-{}-slaves", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-init-slaves");
         let slaves = root.join("slaves");
         std::fs::create_dir_all(&slaves).unwrap();
         for (disk_name, part) in [("vdb", "vdb2"), ("vda", "vda3")] {
@@ -3445,7 +3444,6 @@ mod tests {
         let first = root_slave(&slaves).expect("a slave of dm-0");
         assert_eq!(first.file_name().and_then(|n| n.to_str()), Some("vda3"));
         assert_eq!(disk(&first).and_then(|d| d.into_string().ok()).as_deref(), Some("vda"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3636,14 +3634,12 @@ mod tests {
 
     #[test]
     fn an_absent_firmware_variable_is_none_and_a_huge_one_refused() {
-        let dir = std::env::temp_dir().join(format!("kith-efivars-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-efivars");
         let name = "LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
         assert_eq!(variable(&dir, name), Ok(None));
         std::fs::write(dir.join(name), variable_bytes(FIRST)).unwrap();
         assert_eq!(variable(&dir, name), Ok(Some(variable_bytes(FIRST))));
         std::fs::write(dir.join(name), vec![0; 1 << 20]).unwrap();
         assert!(variable(&dir, name).unwrap_err().contains("longer"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

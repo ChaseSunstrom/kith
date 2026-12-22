@@ -3937,8 +3937,7 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
     #[tokio::test]
     async fn keep_lan_says_a_root_it_cannot_read_once() {
         use crate::cluster::{Cluster, pinned_peer};
-        let dir = std::env::temp_dir().join(format!("kithd-keep-lan-no-ca-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kithd-keep-lan-no-ca");
         std::fs::write(dir.join("lan.key"), "not a key").unwrap();
         let ca = crate::pki::Ca::create().unwrap().keep_in(&dir);
         let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
@@ -3972,7 +3971,6 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
             secret(&state.store, "Secret/shop/tls-web.kith.local")
         };
         assert!(made.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A host that says `issuer: cluster` gets its certificate from the cluster CA, by the node

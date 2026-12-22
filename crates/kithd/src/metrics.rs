@@ -914,8 +914,7 @@ mod tests {
 
     #[test]
     fn metrics_units_are_read_from_their_cgroups() {
-        let dir = std::env::temp_dir().join(format!("kithd-metrics-units-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kithd-metrics-units");
         for (unit, usec, mem) in [
             ("kith-w_default_web_0_a", 4_000_000, 100),
             ("kith-w_default_web_0_b", 1_000_000, 50),
@@ -958,7 +957,6 @@ mod tests {
         assert_eq!(per_workload(&before, &later, 10.0)["shop/nomem"][1], 40.0);
         assert_eq!(by.len(), 4);
         assert!(read_units(&dir.join("nothing here")).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

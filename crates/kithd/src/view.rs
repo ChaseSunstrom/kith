@@ -1394,8 +1394,7 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
     #[tokio::test]
     async fn a_worker_follows_the_control_node_it_names_and_no_other() {
         use axum::routing::get;
-        let dir = std::env::temp_dir().join(format!("kith-follow-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-follow");
         let ca = pki::Ca::create().unwrap();
         let node = |name: &str| {
             let (cert, key) = ca.issue(name).unwrap();
@@ -1465,7 +1464,6 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
         // From here on a change is asked of the control node, and Raft's routes are not served.
         let write = shared.write(Command::Patch { statuses: Vec::new() }).await;
         assert!(write.unwrap_err().to_string().contains("this node is a worker"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A change the control node refuses (403) is a refusal, which the caller may go on from: the next change
@@ -1474,8 +1472,7 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
     #[tokio::test]
     async fn a_worker_change_refused_by_the_control_node_is_a_refusal_and_the_next_is_sent() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = std::env::temp_dir().join(format!("kith-refused-write-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-refused-write");
         let ca = pki::Ca::create().unwrap();
         let node = |name: &str| {
             let (cert, key) = ca.issue(name).unwrap();
@@ -1526,7 +1523,6 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
         let sent = write(&shared, &command).await;
         assert!(sent.is_ok(), "the next change is sent and taken");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A control node that completes the handshake and then never answers the request gives up its
@@ -1534,8 +1530,7 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
     /// (A node that does not even complete the handshake is cut off by the client's 5 s connect timeout.)
     #[tokio::test(start_paused = true)]
     async fn a_view_request_that_gets_no_reply_gives_up_after_silent() {
-        let dir = std::env::temp_dir().join(format!("kith-stalled-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-stalled");
         let ca = pki::Ca::create().unwrap();
         let node = |name: &str| {
             let (cert, key) = ca.issue(name).unwrap();
@@ -1578,14 +1573,12 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
             "{:?}",
             began.elapsed()
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_whole_view_that_replaces_the_store_moves_the_zone_counts() {
         use axum::routing::get;
-        let dir = std::env::temp_dir().join(format!("kith-replace-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kith-replace");
         let ca = pki::Ca::create().unwrap();
         let node = |name: &str| {
             let (cert, key) = ca.issue(name).unwrap();
@@ -1654,14 +1647,12 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
             "the Node count moved past the old store's"
         );
         assert!(built.changed(&state.store), "a changed Node address is a changed zone");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_view_is_kept_whole_for_kithd_alone_and_read_back() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("kith-view-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-view");
         assert!(load(&dir).unwrap().is_none());
         let first = Upstream {
             name: "a".into(),
@@ -1684,7 +1675,6 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
         // A file of a kithd that is newer is not read as if it were this one's.
         std::fs::write(path(&dir), r#"{"format":2,"at":1,"resources":[]}"#).unwrap();
         assert!(load(&dir).unwrap_err().contains("newer kithd"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A control node whose view failed (and was said so) is said to send its view again once a

@@ -1583,9 +1583,8 @@ spec: { node: b, devices: [b-usb0] }
     }
 
     /// A made-up `/sys` with a render node for `card0`.
-    fn sys(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("kith-claims-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    fn sys(name: &str) -> crate::scratch::Scratch {
+        let root = crate::scratch::Scratch::new(&format!("kith-claims-{name}"));
         std::fs::create_dir_all(root.join("class/drm/card0/device/drm/renderD128")).unwrap();
         std::fs::create_dir_all(root.join("class/drm/card0/device/drm/card0")).unwrap();
         root
@@ -1645,8 +1644,6 @@ spec: { node: b, devices: [b-usb0] }
             granted(&self::store(&source), "a", &empty)["Workload/default/train"].devices,
             ["/dev/nvidia0", "/dev/nvidiactl"].map(PathBuf::from)
         );
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&empty);
     }
 
     /// A sound card's Device lists its playback PCM nodes (a control node alone plays nothing):
@@ -1683,7 +1680,6 @@ spec: { node: b, devices: [b-usb0] }
                 .len(),
             3
         );
-        let _ = std::fs::remove_dir_all(&empty);
     }
 
     /// A Device the store holds with a path or node outside /dev, or with a `..`, grants nothing.
@@ -1751,8 +1747,6 @@ spec: { node: b, devices: [b-usb0] }
         let forged = granted(&stored, "a", &root);
         assert!(forged["Workload/default/app"].devices.is_empty());
         assert!(forged["Workload/default/app"].classes.is_empty());
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&empty);
     }
 
     /// A PCI device at `address` in a synthetic `/sys` (`root`), bound to `driver` when there is one.
@@ -1830,7 +1824,6 @@ spec: { node: b, devices: [b-usb0] }
             assert!(on_a["Workload/default/vm"].devices.is_empty(), "{spec}");
             assert!(on_a["Workload/default/vm"].classes.is_empty(), "{spec}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What `scan` finds of a PCI device, written as the store does, is what a VM is handed: its
@@ -1869,7 +1862,6 @@ spec: { node: b, devices: [b-usb0] }
         );
         assert_eq!(root_part_nodes(&on_a).len(), vm.devices.len() - 1);
         assert!(root_part_nodes(&on_a).iter().all(|p| p.starts_with("/dev/")));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A stand-in GPU on `a`, with no real card behind it: `extra` is more labels (`, vram: '1073741824'`).
@@ -2148,7 +2140,6 @@ spec: { node: b, devices: [b-usb0] }
         let on_a = granted(&store, "a", &root);
         assert!(on_a.contains_key("Workload/default/two"));
         assert!(!on_a.contains_key("Workload/default/one"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

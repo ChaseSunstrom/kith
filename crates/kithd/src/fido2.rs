@@ -2213,9 +2213,8 @@ pub mod hidraw {
 
         #[test]
         fn a_fido_device_is_handed_out_once_and_again_when_plugged_in_again() {
-            let root = std::env::temp_dir().join(format!("kith-hidraw-{}", std::process::id()));
+            let root = crate::scratch::Scratch::new("kith-hidraw");
             let (class, dev) = (root.join("class"), root.join("dev"));
-            let _ = std::fs::remove_dir_all(&root);
             let mut tried = HashSet::new();
             assert!(plugged_in(&class, &dev, &mut tried).is_empty(), "no class: no keys");
             std::fs::create_dir_all(&dev).unwrap();
@@ -2244,7 +2243,6 @@ pub mod hidraw {
             add("hidraw2", &[0x06, 0xd0, 0xf1], "1:4");
             add("hidraw3", &[0x06, 0xd0, 0xf1], "one:three");
             assert!(plugged_in(&class, &dev, &mut tried).is_empty());
-            std::fs::remove_dir_all(&root).unwrap();
         }
     }
 }

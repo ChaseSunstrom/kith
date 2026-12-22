@@ -1421,11 +1421,8 @@ mod tests {
         super::unpack(archive, &target, cap, false)
     }
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kith-backup-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(&format!("kith-backup-{name}"))
     }
 
     #[test]
@@ -1450,7 +1447,6 @@ mod tests {
         std::fs::remove_file(&parent).unwrap();
         std::fs::create_dir_all(&into).unwrap();
         assert!(Destination::for_volume(&volume).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1470,7 +1466,6 @@ mod tests {
         assert!(moved.join("v/file").exists());
         assert!(outside.join(".v.restoring/file").exists());
         assert!(!outside.join("v/file").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1492,7 +1487,6 @@ mod tests {
         assert!(!dir.join("old").exists());
         assert_eq!(std::fs::read(dir.join("new")).unwrap(), b"new");
         assert!(!scratch.exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1575,7 +1569,6 @@ mod tests {
         // Not over what is there.
         let refused = unpack(&blobs.join(&name), &into, u64::MAX).unwrap_err();
         assert!(refused.contains("restored into an empty volume"), "{refused}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What a workload does to its volume while the node archives it: a directory or a
@@ -1659,7 +1652,6 @@ mod tests {
             let said = archive(&root.join("fits"), &blobs).unwrap_err();
             assert!(said.contains("shut: "), "{said}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1680,7 +1672,6 @@ mod tests {
         let (name, _) = tar.into_inner().unwrap().keep(None).unwrap();
         let _ = unpack(&blobs.join(name), &into, u64::MAX);
         assert!(!root.join("escaped").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn store(status: Value) -> Store {
@@ -1925,7 +1916,6 @@ mod tests {
             objects.lock().unwrap().get("/examplebucket/k/n-1.tar").map(Vec::len),
             Some(100)
         );
-        let _ = std::fs::remove_dir_all(&blobs);
     }
 
     #[test]
@@ -2075,7 +2065,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
         assert!(!root.join(".empty.restoring").exists());
         unpack(&blobs.join(&name), &empty, u64::MAX).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2269,7 +2258,6 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         unpack(&archive, &empty, u64::MAX).unwrap();
         assert!(!root.join(".empty.restoring").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2289,7 +2277,6 @@ mod tests {
         assert!(!root.join(".into.restoring").exists());
         unpack(&archive, &into, real).unwrap();
         assert_eq!(std::fs::metadata(into.join("hole")).unwrap().len(), real);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2317,7 +2304,6 @@ mod tests {
         assert!(!root.join(".into.restoring").exists());
         unpack(&archive, &into, 4 << 20).unwrap();
         assert_eq!(std::fs::metadata(into.join("d299/f")).unwrap().len(), 1);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A directory entry of a tar, of this mode.
@@ -2445,7 +2431,6 @@ mod tests {
         std::fs::create_dir_all(&later).unwrap();
         unpack_to(&latest, &later.canonicalize().unwrap(), 0, u64::MAX).unwrap();
         assert!(later.join("late").is_dir());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2488,7 +2473,6 @@ mod tests {
         for shut in [from.join("shut"), into.join("shut")] {
             std::fs::set_permissions(shut, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The mode and time of what is outside the directory an unpack is in.
@@ -2552,7 +2536,6 @@ mod tests {
             close(&to, swapped).unwrap();
         }
         assert_eq!((mode_and_time(&outside), mode_and_time(&outside.join("d"))), before);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2577,7 +2560,6 @@ mod tests {
         std::fs::create_dir_all(beside.join("restored")).unwrap();
         into_place(&beside, &Destination::open(&dir).unwrap()).unwrap();
         assert!(dir.join("restored").is_dir() && !beside.exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What a move that fails on an empty Volume leaves: the Volume's own directory, mode
@@ -2594,7 +2576,6 @@ mod tests {
         assert!(into_place(&beside, &Destination::open(&dir).unwrap()).is_err());
         let now = std::fs::metadata(&dir).unwrap();
         assert_eq!((now.ino(), now.mode() & 0o7777), (inode, 0o701));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2631,7 +2612,6 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("shut/in")).unwrap(), b"hello");
         assert!(!beside.exists());
         std::fs::set_permissions(dir.join("shut"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2678,7 +2658,6 @@ mod tests {
         let short = blobs.join(short.keep(None).unwrap().0);
         let said = unpack_to(&short, &to, 0, u64::MAX).unwrap_err();
         assert!(said.to_string().contains("ends inside an entry"), "{said}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A GNU sparse entry that says it is near 2^64 bytes long, with sparse maps after it
@@ -2718,7 +2697,6 @@ mod tests {
             let said = unpack_to(&archive, &to, 0, cap).unwrap_err();
             assert!(said.to_string().contains("extended sparse map"), "{cap}: {said}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Restoring `x` leaves alone the directory `x.restoring` beside it (a Volume of that
@@ -2736,7 +2714,6 @@ mod tests {
         unpack(&archive, &dir, u64::MAX).unwrap();
         assert_eq!(std::fs::read(other.join("data")).unwrap(), b"its own");
         assert!(dir.join("a").is_file() && !root.join(".x.restoring").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Removing what an unpack left holds the directories it is inside of, not each one it
@@ -2767,7 +2744,6 @@ mod tests {
         // Nothing there: nothing held.
         assert_eq!(remove_unpacked(&beside), 0);
         std::fs::set_permissions(outside.join("shut"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A chain 2,000 directories deep under what an unpack left (more than `remove_dir_all`
@@ -2787,7 +2763,6 @@ mod tests {
                     .flatten()
                     .map(|e| e.file_name())
                     .collect();
-                let _ = std::fs::remove_dir_all(&root);
                 assert!(left.is_empty(), "{left:?}");
             },
         );
@@ -2818,7 +2793,6 @@ mod tests {
             assert_eq!(left(), 0, "{object} {cap}");
             assert_eq!(into.join("b/c").exists(), fine);
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What a peer or a bucket does that sends without end: `bytes` of them, in chunks and
@@ -2862,7 +2836,6 @@ mod tests {
         // A tar's own overhead is let through: the size, doubled and a megabyte.
         assert_eq!(download_cap(100), 1_048_776);
         assert_eq!(download_cap(u64::MAX), u64::MAX);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -2941,6 +2914,5 @@ mod tests {
             refused.contains("x.tar") && refused.contains("403") && !refused.contains("not-the-key"),
             "{refused}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

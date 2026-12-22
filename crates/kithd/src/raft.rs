@@ -2899,7 +2899,7 @@ mod tests {
     /// a port another namespace publishes or an Exit that does not list its namespace.
     #[tokio::test]
     async fn every_writer_is_asked_what_an_apply_is() {
-        let dir = std::env::temp_dir().join(format!("kithd-every-writer-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-every-writer");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let workload = |namespace: &str, name: &str, template: serde_json::Value| -> kith_api::Resource {
             let mut template = template;
@@ -2924,7 +2924,6 @@ mod tests {
         let through = serde_json::json!({ "exit": "vpn", "containers": [{}] });
         let refused = write(vec![workload("other", "dl", through)]).await.unwrap_err();
         assert!(refused.ends_with("there is no Exit vpn"), "{refused}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The store is marked (format 2, which a kithd from before does not read) only once

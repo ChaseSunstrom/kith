@@ -6107,7 +6107,7 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
     #[test]
     fn a_volume_dir_goes_to_the_runtime_as_its_held_descriptor() {
         use std::os::unix::fs::MetadataExt;
-        let root = std::env::temp_dir().join(format!("kith-held-volume-{}", std::process::id()));
+        let root = crate::scratch::Scratch::new("kith-held-volume");
         let (dir, away) = (root.join("data"), root.join("away"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&away).unwrap();
@@ -6122,7 +6122,6 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         let got = std::fs::metadata(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&held.fd()))).unwrap();
         assert_eq!((got.dev(), got.ino()), (before.dev(), before.ino()));
         assert_ne!(got.ino(), std::fs::metadata(&dir).unwrap().ino());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A Volume made for a claim that is gone has its directory removed by its own node once no
@@ -6149,9 +6148,7 @@ spec: { template: { containers: [{ name: run, image: img, volumeMounts: [{ volum
         for resource in Resource::from_source(source).unwrap() {
             store.apply(resource.unwrap()).unwrap();
         }
-        let state = std::env::temp_dir().join(format!("kith-controller-wipe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
-        std::fs::create_dir_all(&state).unwrap();
+        let state = crate::scratch::Scratch::new("kith-controller-wipe");
         let state = state.canonicalize().unwrap();
         let dir = crate::volumes::dir(&store, "default", "db").unwrap();
         let root = crate::volumes::host_dir(&state, &dir).unwrap();
@@ -6175,7 +6172,6 @@ spec: { template: { containers: [{ name: run, image: img, volumeMounts: [{ volum
             kith_store::run(&mut store, kith_store::Command::Delete { key }).unwrap();
         }
         assert!(store.get("Volume/default/db").is_none());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A node set to run alone goes on from its copy once no write has come back for `ALONE_AFTER`.

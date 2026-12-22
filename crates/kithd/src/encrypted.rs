@@ -1776,7 +1776,6 @@ mod tests {
             said.contains(&format!("format {newer}")) && said.contains(&format!("up to format {KEY_FORMAT}")),
             "{said}"
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     fn vault() -> Dir {
@@ -1832,7 +1831,6 @@ mod tests {
             given.unwrap() < made.unwrap(),
             "the key is given to the peers before make runs"
         );
-        let _ = (std::fs::remove_dir_all(&peer), std::fs::remove_dir_all(&own));
     }
 
     /// A node's store, as the Nodes of `text` make it (`trust` is what decides a worker).
@@ -1865,7 +1863,6 @@ mod tests {
         assert!(!state.join("volume-keys").exists(), "a worker's keys go");
         // Nothing kept: nothing to delete, and nothing reported.
         assert!(!says(&worker));
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1900,7 +1897,6 @@ mod tests {
         fn wiped<Z: zeroize::ZeroizeOnDrop>(_: &Z) {}
         let held = held_under(&state, &dir, None).unwrap().unwrap();
         wiped(&held);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1923,7 +1919,6 @@ mod tests {
                 .unwrap()
                 .starts_with(b"kith-volume-key format 2\n")
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1937,7 +1932,6 @@ mod tests {
         keep_under(&state, &dir, &key, None).unwrap();
         assert!(!leftover.exists());
         assert!(read_copy(&file).unwrap().as_slice() == key);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1958,7 +1952,6 @@ mod tests {
         strays(&[".vault~9~2.new"]);
         seal_bare(&state, &secret);
         assert!(!left(".vault~9~2.new") && left(".other~9~1.new"));
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -1982,7 +1975,6 @@ mod tests {
         let none = quiet("");
         let _ = forgotten(&none, &state, &mut seen, 0);
         assert_eq!(forgotten(&none, &state, &mut seen, GONE), vec![ghost.clone()]);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -2002,7 +1994,6 @@ mod tests {
         keep_under(&state, &dir, &key, Some(&secret)).unwrap();
         assert!(!pending.exists());
         assert!(std::fs::read(&file).unwrap().starts_with(STAMP));
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -2108,7 +2099,6 @@ mod tests {
             held_under(&state, &bare, None).unwrap().as_deref().map(Vec::as_slice),
             Some(&key[..])
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A plain 64-byte copy a node with a lock secret finds is read while no wrapped copy is kept (a
@@ -2142,7 +2132,6 @@ mod tests {
         );
         assert!(std::fs::read(&file).unwrap().starts_with(b"kith-volume-key format 2\n"));
         assert!(!file.with_file_name(".vault.new").exists());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A bare copy of the same key that cannot be wrapped (its staging write fails) stays bare and is
@@ -2158,7 +2147,6 @@ mod tests {
         std::fs::create_dir(file.with_file_name(".vault.new")).unwrap();
         assert!(keep_under(&state, &dir, &[1u8; KEY], Some(&secret)).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), [1u8; KEY]);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A key copy that is there and is neither a bare key nor a wrapped one (cut short, damaged, an
@@ -2180,7 +2168,6 @@ mod tests {
             assert!(held_under(&state, &dir, Some(&secret)).is_err(), "{junk:?}");
             assert!(held_under(&state, &dir, None).is_err(), "{junk:?}");
         }
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A wrapped copy is for one volume on one node: moved to the name of another it is refused.
@@ -2208,7 +2195,6 @@ mod tests {
             std::fs::copy(kept(&state, &dir), &to).unwrap();
             assert!(held_under(&state, &moved, Some(&secret)).is_err(), "{moved:?}");
         }
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// The copies kept before the node had a lock secret are wrapped at start; once one is wrapped
@@ -2254,7 +2240,6 @@ mod tests {
                 Some(&[1u8; KEY][..])
             );
         }
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A zeroed copy of key length (an erase cut short) is no key: a seal at a start does not wrap it, so
@@ -2269,7 +2254,6 @@ mod tests {
         seal_bare(&state, &secret);
         assert_eq!(std::fs::read(&file).unwrap(), [0u8; KEY]);
         assert_eq!(held_under(&state, &dir, Some(&secret)).unwrap(), None);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A `.NAME.new` a put or a seal cut short left is no copy: a wrapped one there does not stop the
@@ -2291,7 +2275,6 @@ mod tests {
                 .map(Vec::as_slice),
             Some(&key[..])
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// The production keep (`keep_held`, what `put` calls with the holder's secret) wraps the copy under
@@ -2330,7 +2313,6 @@ mod tests {
             bare_refusal(Some(&[5u8; 32][..]), true).is_none(),
             "a wrap is no bare copy"
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// What a peer asking for its volume's key is answered: the key, 204 for none, and a 500 for a
@@ -2354,7 +2336,6 @@ mod tests {
             "{said}"
         );
         assert_eq!(held_answer(Err(said)).status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// With no seed file (a node that is not kith OS) the file system is made by the mkfs.ext4 found
@@ -2402,7 +2383,6 @@ mod tests {
         )
         .unwrap();
         assert!(std::fs::read(&device).unwrap().starts_with(b"seed fs"));
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// `fresh_fs` with no seed, run again while the script is still being written by another test's fork:
@@ -2458,7 +2438,6 @@ mod tests {
             Err(nix::errno::Errno::ESRCH),
             "mkfs (pid {pid}) still runs after its error"
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// Review 2: a stale mapping that is not there is no fault, one in use is said, and a failed
@@ -2511,11 +2490,8 @@ mod tests {
         assert_eq!(empty, None);
     }
 
-    fn state(name: &str) -> PathBuf {
-        let state = std::env::temp_dir().join(format!("kith-encrypted-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
-        std::fs::create_dir_all(&state).unwrap();
-        state.canonicalize().unwrap()
+    fn state(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::canonical(&format!("kith-encrypted-{name}"))
     }
 
     const CLUSTER: &str = "
@@ -2675,7 +2651,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
             held(&state, &dir).unwrap().as_deref().map(Vec::as_slice),
             Some(&other[..])
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// The volume's node makes a key only for a volume that has no file, and only once a node
@@ -2736,7 +2711,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         std::fs::write(state.join("encrypted/default/vault"), b"").unwrap();
         let refused = crate::volumes::host_dir(&state, &plain).unwrap_err();
         assert!(refused.contains("was made encrypted"), "{refused}");
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A volume that is not open says why in its status (`reason`), once, and says no more when
@@ -2821,7 +2795,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         assert_eq!(files_held(&state).unwrap().len(), HELD);
         File::create(folder.join("overflow")).unwrap();
         assert!(files_held(&state).is_none());
-        let _ = std::fs::remove_dir_all(state);
     }
 
     #[test]
@@ -2834,7 +2807,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
             panic!("no key")
         };
         let _: &zeroize::Zeroizing<Vec<u8>> = &keys[0];
-        let _ = std::fs::remove_dir_all(state);
     }
 
     #[test]
@@ -2865,7 +2837,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         timers.save(&state).unwrap();
         assert!(Timers::load(&state).seen.is_empty());
         assert!(path.is_file());
-        let _ = std::fs::remove_dir_all(state);
     }
 
     #[test]
@@ -2898,7 +2869,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         assert!(!due[0].unchanged());
         assert!(timers.due(Some(&store), found(&state), now + GONE, live).is_empty());
         assert!(timers.dirty);
-        let _ = std::fs::remove_dir_all(state);
     }
 
     #[test]
@@ -2908,7 +2878,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         std::fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink(state.join("missing"), root.join("default")).unwrap();
         assert!(files_held(&state).is_none());
-        let _ = std::fs::remove_dir_all(state);
     }
 
     #[test]
@@ -2960,7 +2929,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
                 .due(Some(&store), found(&state), now + GONE + 1, silent)
                 .is_empty()
         );
-        let _ = std::fs::remove_dir_all(state);
     }
 
     /// A node says which volume files it holds (`status.encrypted` of its own Node): the shape of
@@ -3018,7 +2986,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         assert!(patch("a", serde_json::json!({ "encrypted": vec!["x"; 1024] })).is_ok());
         assert!(patch("a", serde_json::json!({ "encrypted": vec!["x"; 1025] })).is_err());
         assert!(patch("b", serde_json::json!({ "encrypted": ["default/vault"] })).is_err());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A key copy is kept while the node it is for says it holds the Volume's file: that node
@@ -3070,7 +3037,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         let gone = Store::default();
         let _ = forgotten(&gone, &state, &mut seen, 6 * GONE);
         assert_eq!(forgotten(&gone, &state, &mut seen, 7 * GONE), [key]);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// What is erased is told by where it is: a key is written over and unlinked, a volume's file
@@ -3098,7 +3064,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         assert_eq!(std::fs::read(&key_copy).unwrap(), vec![0u8; KEY]);
         assert_eq!(std::fs::read(&file_copy).unwrap(), b"sealed");
         assert!(forget(&state, &key).is_ok() && forget_with(&state, &file, &closed, &ok).is_ok());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A volume's file is closed before it is erased: its root unmounted if that is mounted, and
@@ -3164,7 +3129,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         // A mapping that is not there (no such device, or no device mapper) is closed: erased.
         forget_with(&state, &shut, &stuck, &unmap(Some(no_device))).unwrap();
         assert!(!shut.exists());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// The half-made `.NAME.new` of a key kept that was cut short holds a key too: erased when
@@ -3188,7 +3152,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         assert_eq!(forgotten(&none, &state, &mut seen, GONE), vec![ghost.clone()]);
         forget(&state, &ghost).unwrap();
         assert!(!ghost.exists() && live.exists() && other.exists());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// A reason says what went wrong, not where the node keeps its state (`kith get` shows it to
@@ -3206,7 +3169,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         );
         let why = map(&state.join("nothing"), "m", &[1u8; KEY]).unwrap_err();
         assert!(!why.contains(state.to_str().unwrap()), "{why}");
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// What goes wrong is said once for each thing, until it goes right or is another thing.
@@ -3262,7 +3224,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
         assert_eq!(std::fs::read(&copy).unwrap(), vec![0u8; KEY]);
         // (One that is not there is not an error: a second round finds it gone.)
         assert!(erase(&gone).is_ok());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// The volume's file on its node is listed when its Volume is gone (open or not: an open one
@@ -3303,7 +3264,6 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
             listed.contains(&ghost) && !listed.contains(&vault) && listed.contains(&open),
             "{listed:?}"
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 }
 
@@ -3549,8 +3509,7 @@ mod rules {
     #[test]
     fn a_key_copy_is_erased_only_when_its_volume_is_gone() {
         // A key copy of a volume this node's owner holds, with a real file to be its path.
-        let dir = std::env::temp_dir().join(format!("kith-retention-rule-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("kith-retention-rule");
         let path = dir.join("key");
         std::fs::write(&path, [7u8; 64]).unwrap();
         let meta = std::fs::metadata(&path).unwrap();
@@ -3587,7 +3546,6 @@ mod rules {
             },
             200_000,
         );
-        let _ = std::fs::remove_dir_all(&dir);
         eprintln!("retention rule: {states} states");
         assert!(states > 100, "the model reached only {states} states");
     }

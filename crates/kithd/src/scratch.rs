@@ -7,11 +7,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// An empty directory, `<temp dir>/<prefix>-<pid>-<n>`, removed with this value.
 /// Keep it in the test's scope: a task that outlives it writes into a directory that is gone.
+#[derive(Debug)]
 pub struct Scratch(PathBuf);
 
 impl Scratch {
     pub fn new(prefix: &str) -> Scratch {
         Self::in_dir(&std::env::temp_dir(), prefix)
+    }
+
+    /// A state directory whose name matches what the kernel reports for mounts.
+    pub fn canonical(prefix: &str) -> Scratch {
+        let mut dir = Self::new(prefix);
+        dir.0 = dir.0.canonicalize().unwrap();
+        dir
     }
 
     /// A directory in `/tmp` itself, whatever `TMPDIR` is. A unix socket's path is at most 107 bytes,

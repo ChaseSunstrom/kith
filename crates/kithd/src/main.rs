@@ -1704,13 +1704,9 @@ fn older_kithd_serves(old: &std::path::Path, new: &std::path::Path) -> bool {
 mod older_socket_tests {
     use super::older_kithd_serves;
     use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
 
-    fn dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kithd-older-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn dir(tag: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(&format!("kithd-older-{tag}"))
     }
 
     #[test]
@@ -1722,7 +1718,6 @@ mod older_socket_tests {
             older_kithd_serves(&old, &new),
             "a live listener at the old path did not refuse"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1736,7 +1731,6 @@ mod older_socket_tests {
             !older_kithd_serves(&old, &new),
             "a socket file with no listener refused the start"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1748,7 +1742,6 @@ mod older_socket_tests {
             !older_kithd_serves(&old, &new),
             "a missing old socket refused the start"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

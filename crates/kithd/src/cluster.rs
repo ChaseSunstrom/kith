@@ -3335,8 +3335,7 @@ mod tests {
 
         let ca = pki::Ca::create().unwrap();
         let a = pinned_peer::node(&ca, "a");
-        let dir = std::env::temp_dir().join(format!("kithd-same-term-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("kithd-same-term");
         async fn put(shared: &Shared) -> Result<bool, kith_api::store::Error> {
             register_first(shared, "a", "127.0.0.1:1", 1, "p", serde_json::Value::Null).await
         }
@@ -3378,7 +3377,6 @@ mod tests {
         let shared = open(pki::Ca::create().unwrap()).await;
         assert!(!put(&shared).await.unwrap());
         assert!(shared.store.lock().unwrap().store.get("Node/a").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The barrier a follower asks of the leader before it decides (`register_first`): it comes
@@ -3500,7 +3498,7 @@ mod tests {
     /// the body here says when it is read, and it is never.
     #[tokio::test]
     async fn netboot_refuses_a_roleless_identity_before_reading_its_body() {
-        let dir = std::env::temp_dir().join(format!("kithd-netboot-refused-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-netboot-refused");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -3522,7 +3520,6 @@ mod tests {
         let why = axum::body::to_bytes(refused.into_body(), 4096).await.unwrap();
         assert!(String::from_utf8_lossy(&why).contains("carol may not apply Node"));
         assert!(!read.load(Ordering::SeqCst), "the body was read before the refusal");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What the web UI shows once: the token's answer, and a refusal of it, are kept by no cache;

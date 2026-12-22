@@ -1162,10 +1162,8 @@ pub(crate) async fn shared_with_blobs(tag: &str, blobs: &[(&str, &str)]) -> (Arc
 mod tests {
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kith-blob-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn temp(name: &str) -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new(&format!("kith-blob-{name}"))
     }
 
     fn put(dir: &Path, bytes: &[u8], expected: Option<&str>) -> Result<(String, u64), String> {
@@ -1262,7 +1260,6 @@ mod tests {
         // A pipe no one writes to: a read of it waits. On a runtime of one thread, another task
         // must still run while chunks waits on it.
         let dir = temp("chunks-fifo");
-        std::fs::create_dir_all(&dir).unwrap();
         let pipe = dir.join("pipe");
         // (`mkfifo` the program: no unsafe here.)
         assert!(
@@ -1292,19 +1289,16 @@ mod tests {
             .write(true)
             .open(&pipe)
             .and_then(|mut w| w.write_all(b"x"));
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(ran.is_ok(), "a waiting read held the runtime's only thread");
     }
 
     #[tokio::test]
     async fn chunks_gives_a_file_whole() {
         let dir = temp("chunks-whole");
-        std::fs::create_dir_all(&dir).unwrap();
         let bytes: Vec<u8> = (0..200 << 10).map(|i: u32| (i % 251) as u8).collect();
         std::fs::write(dir.join("file"), &bytes).unwrap();
         let file = std::fs::File::open(dir.join("file")).unwrap();
         let read: Vec<u8> = chunks(file).map(|chunk| chunk.unwrap()).concat().await;
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(read, bytes);
     }
 
@@ -1380,7 +1374,6 @@ mod tests {
         // An upload that never ends leaves no file either.
         drop(Incoming::new(&dir).unwrap());
         assert_eq!(held(&dir).1.len(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1393,7 +1386,6 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"the good bytes");
         let (blobs, others) = held(&dir);
         assert_eq!((blobs.len(), others.len()), (1, 0));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

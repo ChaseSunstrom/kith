@@ -4314,7 +4314,7 @@ mod tests {
     /// (403, before any upgrade) for a caller with Exec alone, who still gets a plain exec.
     #[tokio::test]
     async fn exec_root_needs_apply_on_the_kubernetes_route() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-exec-root-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-exec-root");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -4396,14 +4396,13 @@ spec: {role: rooter, subjects: [dana]}
                 assert!(no.why.contains("alice may not apply Workload"), "{}", no.why);
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A status is kithd's own word for what runs: a client's PUT or PATCH of it is refused
     /// in those words, not with the bare 405 of a path nothing is done to.
     #[tokio::test]
     async fn status_is_kithds_own() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-status-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-status");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -4418,7 +4417,6 @@ spec: {role: rooter, subjects: [dana]}
             assert_eq!(no.code, StatusCode::METHOD_NOT_ALLOWED);
             assert!(no.why.contains("status is kithd's own"), "{method}: {}", no.why);
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A headless Service has no address, whatever a status kept from before it was made
@@ -4506,7 +4504,7 @@ spec: {role: rooter, subjects: [dana]}
     /// is headless.
     #[tokio::test]
     async fn a_write_of_a_service_does_not_write_back_the_address_kith_gave_it() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-svc-write-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-svc-write");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "mesh", None, Some("fd00::7")).await;
         served_service(&shared, "pending", None, None).await;
@@ -4548,7 +4546,7 @@ spec: {role: rooter, subjects: [dana]}
     /// and a patch of the claim does not write that name back.
     #[tokio::test]
     async fn a_json_patch_of_a_bound_claim_does_not_write_back_its_volume() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-pvc-patch-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-pvc-patch");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let claim = json!({
             "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": { "name": "data" },
@@ -4663,7 +4661,7 @@ spec: {role: rooter, subjects: [dana]}
     /// written over, and the Ingress is not refused for it.)
     #[tokio::test]
     async fn an_ingress_create_read_again_after_a_service_changed_is_made() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-race-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-race");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "web", None, None).await;
         let ((code, said), web) = ingress_write_raced(&shared, Some(ingress_front()), &[81]).await;
@@ -4681,7 +4679,7 @@ spec: {role: rooter, subjects: [dana]}
     /// spent. The reason is Conflict, not AlreadyExists: the Ingress is not there.
     #[tokio::test]
     async fn an_ingress_create_changed_on_every_try_is_a_conflict_not_already_exists() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-tries-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-tries");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "web", None, None).await;
         let ((code, said), web) = ingress_write_raced(&shared, Some(ingress_front()), &[81, 82, 83]).await;
@@ -4696,7 +4694,7 @@ spec: {role: rooter, subjects: [dana]}
     /// A create of an Ingress that is there is AlreadyExists, and says so as the reason.
     #[tokio::test]
     async fn a_create_of_an_ingress_that_is_there_is_already_exists() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-exists-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-exists");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "web", None, None).await;
         let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
@@ -4710,7 +4708,7 @@ spec: {role: rooter, subjects: [dana]}
     /// and the Ingress is gone.
     #[tokio::test]
     async fn an_ingress_delete_read_again_after_a_service_changed_keeps_the_change() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-delete-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-delete");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "web", None, None).await;
         let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
@@ -4757,7 +4755,7 @@ spec: {role: rooter, subjects: [dana]}
     /// change of it, and who may do neither is not told whether it is there.
     #[tokio::test]
     async fn a_write_is_asked_for_before_anything_is_said_of_what_is_there() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-write-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-write");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -4837,7 +4835,6 @@ spec: {role: writer, subjects: [carol]}
             let gone = delete(&eve, secrets, Some("default"), name, &json!({})).await;
             assert_eq!(gone.err().map(|no| no.code), Some(StatusCode::FORBIDDEN), "{name}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4911,7 +4908,7 @@ spec: {role: writer, subjects: [carol]}
     /// Kubernetes client knows), and it is not applied: the write that landed in between is kept.
     #[tokio::test]
     async fn a_json_patch_that_loses_a_race_is_a_conflict_and_is_not_applied() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-json-raced-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-json-raced");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let configs = "namespaces/default/configmaps";
         let made =
@@ -4944,7 +4941,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{now}");
         assert_eq!(now["data"]["c"], "3", "the writer's change is kept: {now}");
         assert!(now["data"]["b"].is_null(), "the patch was applied: {now}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// RFC 6902's six operations, in order, over a document: each as the RFC says it works,
@@ -5260,7 +5256,7 @@ spec: {role: writer, subjects: [carol]}
     /// (`kubectl` is the real client of this, in tests/kube.rs; this is the same routes.)
     #[tokio::test]
     async fn a_deployment_and_a_job_of_one_name_are_two_pods_for_get_and_log() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-podnames-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-podnames");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
             .await
             .unwrap();
@@ -5342,7 +5338,6 @@ spec: {role: writer, subjects: [carol]}
             let (code, said) = ask("GET", "", &format!("namespaces/default/pods/{pod}/log"), Value::Null).await;
             assert_eq!((code, said.as_str()), (StatusCode::OK, wrote), "{pod}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Pod named `name` that restarts as `policy` says (none: says nothing).
@@ -5371,7 +5366,7 @@ spec: {role: writer, subjects: [carol]}
     /// labels and fields it was sent with.
     #[tokio::test]
     async fn bare_pod_is_a_job_or_a_workload_marked_and_got_by_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let cases = [
             ("never", Some("Never"), "Job"),
@@ -5397,7 +5392,6 @@ spec: {role: writer, subjects: [carol]}
             assert_eq!(pod["spec"]["containers"][0]["env"][0]["value"], "1", "{pod}");
             assert_eq!(pod["status"]["phase"], "Pending", "a pod not run yet is Pending: {pod}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A name a Job, a Workload, another Pod or another owner's pod has is taken (409
@@ -5405,7 +5399,7 @@ spec: {role: writer, subjects: [carol]}
     /// by name; and a Pod is made by who may apply what it comes to, asked before the store is.
     #[tokio::test]
     async fn bare_pod_access_is_the_apply_right_on_the_kind_it_becomes() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-access-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-access");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let roles = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: jobber}\nspec: {}\n---\napiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: jobs}\nspec: {rules: [{kinds: [Job], verbs: [apply]}]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: jobber-jobs}\nspec: {role: jobs, subjects: [jobber]}\n";
         {
@@ -5510,14 +5504,13 @@ spec: {role: writer, subjects: [carol]}
         .await;
         assert_ne!(code, StatusCode::OK, "{said}");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Get and list give a bare Pod as it was sent, by its own name and not NAME-jN, owned by
     /// nothing, with what its Job or Workload says of its run in its status.
     #[tokio::test]
     async fn bare_pod_reads_back_as_sent_by_its_own_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-read-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-read");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         for (name, policy) in [("once", "Never"), ("always", "Always")] {
             let (code, said) = send_pod(&shared, Caller::Admin, a_pod(name, Some(policy))).await;
@@ -5566,7 +5559,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{jobs}");
         assert!(jobs["items"].as_array().unwrap().is_empty(), "{jobs}");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What `serve` answers a request by `caller`: the status and the body as text.
@@ -5635,7 +5627,7 @@ spec: {role: writer, subjects: [carol]}
     /// A followed `kubectl logs` goes on reading while the Identity's certificate stands.
     #[tokio::test]
     async fn a_followed_log_goes_on_while_its_identity_stands() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-log-stands-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-log-stands");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let mut chunks = followed_log_of_alice(&shared, &public, "one\n").await;
@@ -5644,13 +5636,12 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(next_of(&mut chunks).await.as_deref(), Some("two\n"));
         drop(chunks);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A followed `kubectl logs` ends once its Identity is deleted, and its end is audited.
     #[tokio::test]
     async fn a_followed_log_ends_when_its_identity_no_longer_stands() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-log-ends-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-log-ends");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let mut chunks = followed_log_of_alice(&shared, &public, "one\n").await;
@@ -5665,13 +5656,12 @@ spec: {role: writer, subjects: [carol]}
         assert!(said, "{entries:?}");
         drop(chunks);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A followed `kubectl logs` ends once its Identity is given another key, and its end is audited.
     #[tokio::test]
     async fn a_followed_log_ends_when_its_identity_gets_another_key() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-log-rekey-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-log-rekey");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let ca = crate::pki::Ca::create().unwrap();
         let (_, _, public) = ca.issue_user("alice").unwrap();
@@ -5698,14 +5688,13 @@ spec: {role: writer, subjects: [carol]}
         assert!(said, "{entries:?}");
         drop(chunks);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A watch open as alice ends once her Identity is deleted and the store moves on, and that end is audited.
     #[tokio::test]
     async fn a_watch_ends_when_its_identity_no_longer_stands_and_is_audited() {
         use rustls::pki_types::pem::PemObject;
-        let dir = std::env::temp_dir().join(format!("kithd-kube-watch-ends-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-watch-ends");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let reader = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: watcher}\nspec:\n  rules:\n    - {kinds: ['*'], verbs: [get, list, watch]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-watcher}\nspec: {role: watcher, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
@@ -5741,14 +5730,13 @@ spec: {role: writer, subjects: [carol]}
         assert!(said, "{entries:?}");
         drop(chunks);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A StatefulSet whose replica names `NAME-N` pass 63 characters is refused by name, as a
     /// Deployment's is, and one whose names fit is made (it is a Workload too, T-1543).
     #[tokio::test]
     async fn a_statefulset_with_a_replica_name_over_63_characters_is_refused_by_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-long-sts-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-long-sts");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let named = |name: &str| {
             json!({
@@ -5769,7 +5757,6 @@ spec: {role: writer, subjects: [carol]}
         );
         let (code, said) = sent_as(&shared, "POST", "application/json", path, &[], named(&"a".repeat(60))).await;
         assert_eq!(code, StatusCode::CREATED, "{said}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `kubectl delete pod x-0 --dry-run=server` on a replica restarts nothing and answers 200; a delete
@@ -5777,7 +5764,7 @@ spec: {role: writer, subjects: [carol]}
     /// seen restarts that replica.
     #[tokio::test]
     async fn a_dry_run_or_a_stale_delete_of_a_replica_restarts_nothing() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-dry-delete-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-dry-delete");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         two_replicas_of_x(&shared).await;
         let marked = |shared: &Arc<crate::Shared>| shared.restarts.lock().unwrap().len();
@@ -5834,7 +5821,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{said}");
         let (code, said) = pods_of(&shared, bare).await;
         assert_eq!(code, StatusCode::OK, "a dry run deleted a bare pod: {said}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A caller who may delete Ingresses but may not apply Services is refused, and the Ingress and its
@@ -5842,7 +5828,7 @@ spec: {role: writer, subjects: [carol]}
     #[tokio::test]
     async fn an_ingress_is_kept_when_its_services_cannot_be_written_without_it() {
         use rustls::pki_types::pem::PemObject;
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let deleter = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: deleter}\nspec:\n  rules:\n    - {kinds: [KubeObject], verbs: [get, list, delete]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-deleter}\nspec: {role: deleter, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
@@ -5935,7 +5921,6 @@ spec: {role: writer, subjects: [carol]}
         );
         assert!(exposed(&shared), "a Service lost its expose in a refused delete");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Service `name` made through the Kubernetes API, and an Ingress `name` on it at `host`.
@@ -6059,7 +6044,7 @@ spec: {role: writer, subjects: [carol]}
     /// its Services clears the expose of its Service and removes the Ingress.
     #[tokio::test]
     async fn an_ingress_delete_clears_the_expose_of_its_service() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-clears-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-clears");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         service_behind_ingress(&shared, "web", "web.example.org").await;
         assert!(
@@ -6072,14 +6057,13 @@ spec: {role: writer, subjects: [carol]}
         assert!(expose_of(&shared, "web").is_null(), "{}", expose_of(&shared, "web"));
         assert!(service_of(&shared, "web").is_some(), "the Service is gone");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An Ingress delete writes only the Services whose expose it changes: another Service, with its own Ingress,
     /// keeps its expose and its revision.
     #[tokio::test]
     async fn an_ingress_delete_leaves_an_untouched_service_unwritten() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-untouched-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-untouched");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         service_behind_ingress(&shared, "web", "web.example.org").await;
         service_behind_ingress(&shared, "api", "api.example.org").await;
@@ -6101,14 +6085,13 @@ spec: {role: writer, subjects: [carol]}
             "the other Service was written"
         );
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Service a Source made (its SENT note, no MADE note, an owner's annotation and a label) keeps all of them when
     /// an Ingress delete clears its expose: only the expose is written.
     #[tokio::test]
     async fn an_ingress_delete_writes_only_the_expose_of_a_service_a_source_made() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-source-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-source");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         service_behind_ingress(&shared, "web", "web.example.org").await;
         {
@@ -6141,14 +6124,13 @@ spec: {role: writer, subjects: [carol]}
             "the Service's sent note was dropped"
         );
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two Ingresses on one Service, deleted at the same time, leave its expose null: whichever delete lands last
     /// settles the Service from the Ingresses that are left (none).
     #[tokio::test]
     async fn two_ingresses_on_one_service_deleted_together_leave_no_expose() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-together-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-together");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         service_behind_ingress(&shared, "web", "web.example.org").await;
         // (kith refuses a second host on a Service through the API, so the second Ingress is stored as kith keeps one.)
@@ -6183,7 +6165,6 @@ spec: {role: writer, subjects: [carol]}
         assert!(expose_of(&shared, "web").is_null(), "{}", expose_of(&shared, "web"));
         drop(call);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A dry run of an Ingress delete asks the rights the delete asks: a caller who may not write the Services it
@@ -6191,7 +6172,7 @@ spec: {role: writer, subjects: [carol]}
     #[tokio::test]
     async fn a_dry_run_of_an_ingress_delete_is_refused_as_the_delete_is() {
         use rustls::pki_types::pem::PemObject;
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-dry-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-ingress-dry");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
         let deleter = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: deleter}\nspec:\n  rules:\n    - {kinds: [KubeObject], verbs: [get, list, delete]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-deleter}\nspec: {role: deleter, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
@@ -6216,7 +6197,6 @@ spec: {role: writer, subjects: [carol]}
         assert!(ingress_kept(&shared, "web"), "the Ingress was deleted");
         assert!(!expose_of(&shared, "web").is_null(), "the Service lost its expose");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Deployment `x` of two replicas, both running here, and the pods of it by name.
@@ -6255,7 +6235,7 @@ spec: {role: writer, subjects: [carol]}
     /// (The controller's side is `delete_pod_stops_the_replica_and_starts_it_again_ignoring_policy`.)
     #[tokio::test]
     async fn delete_pod_restarts_only_that_replica() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-delete-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-delete");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         two_replicas_of_x(&shared).await;
         let (code, said) = answer_as(
@@ -6327,14 +6307,13 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::NOT_FOUND, "{said}");
         assert_eq!(shared.restarts.lock().unwrap().len(), 1, "only x-0 is marked");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Deleting a pod of a Workload needs the apply right on that Workload: get alone is
     /// refused 403 and nothing is marked; apply takes it. Reading the pod stays get's.
     #[tokio::test]
     async fn delete_pod_access_needs_apply_on_the_workload() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-delete-access-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-delete-access");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let roles = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: readers}\nspec: {rules: [{kinds: [Workload], verbs: [get]}]}\n---\napiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: writers}\nspec: {rules: [{kinds: [Workload], verbs: [apply]}]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: ann-reads}\nspec: {role: readers, subjects: [ann]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-writes}\nspec: {role: writers, subjects: [bob]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: ann}\nspec: {}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: bob}\nspec: {}\n";
         {
@@ -6382,7 +6361,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{said}");
         assert_eq!(shared.restarts.lock().unwrap().len(), 1);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     async fn delete_pod_named(shared: &Arc<crate::Shared>, caller: Caller, name: &str) -> (StatusCode, String) {
@@ -6402,7 +6380,7 @@ spec: {role: writer, subjects: [carol]}
     /// of an owner is still restarted, not deleted; and a delete is a delete (nothing is restarted).
     #[tokio::test]
     async fn bare_pod_delete_removes_the_marked_pod_and_still_restarts_an_owners_replica() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-delete-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-delete");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         two_replicas_of_x(&shared).await;
         for (name, policy, held) in [
@@ -6449,7 +6427,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(marked, [("Workload/default/x".to_string(), 0)]);
         assert!(shared.store.lock().unwrap().store.get("Workload/default/x").is_some());
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Deleting a bare pod needs the delete right on what it is held as: get alone is 403 and the
@@ -6457,7 +6434,7 @@ spec: {role: writer, subjects: [carol]}
     /// delete takes it.
     #[tokio::test]
     async fn bare_pod_delete_needs_the_delete_right_on_its_holder() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-delete-access-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-delete-access");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let mut roles = String::new();
         for (who, verb) in [("ann", "get"), ("bob", "apply"), ("cat", "delete")] {
@@ -6506,14 +6483,13 @@ spec: {role: writer, subjects: [carol]}
             );
         }
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A caller with no right on Jobs or Workloads is told 403, the same, of a name that is a pod
     /// (a bare one, a replica) and of one that is nothing: a delete is no way to find what exists.
     #[tokio::test]
     async fn bare_pod_delete_of_a_caller_with_no_rights_is_403_for_every_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-delete-oracle-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-delete-oracle");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let who = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: nobody}\nspec: {}\n";
         {
@@ -6534,7 +6510,6 @@ spec: {role: writer, subjects: [carol]}
         assert!(answers.windows(2).all(|two| two[0] == two[1]), "{answers:?}");
         assert!(shared.store.lock().unwrap().store.get("Job/default/once").is_some());
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A bare Pod named as a replica of an owner (`x-0` of a Workload `x`, `x-j0` of a Job `x`) and a
@@ -6543,7 +6518,7 @@ spec: {role: writer, subjects: [carol]}
     /// `x-0` do not meet (the Job's pod is `x-j0`), nor does a Pod `x-1` of a Deployment `y`.
     #[tokio::test]
     async fn bare_pod_name_collision() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-collide-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-collide");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let template = |name: &str| json!({ "metadata": { "labels": { "a": name } }, "spec": { "restartPolicy": "Never", "containers": [{ "name": "main", "image": "i" }] } });
         let made = |kind: &str, name: &str| {
@@ -6654,7 +6629,6 @@ spec: {role: writer, subjects: [carol]}
         let (code, said) = create("Deployment", "h").await;
         assert_eq!(code, StatusCode::CREATED, "{said}");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `kubectl logs` and `exec` on a bare Pod's name find it (a Job-held one and a Workload-held one);
@@ -6662,7 +6636,7 @@ spec: {role: writer, subjects: [carol]}
     /// and one that is nothing, so neither verb tells what exists.
     #[tokio::test]
     async fn bare_pod_logs_and_exec() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-verbs-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-verbs");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let who = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: nobody}\nspec: {}\n";
         {
@@ -6731,7 +6705,6 @@ spec: {role: writer, subjects: [carol]}
             assert!(answers.windows(2).all(|two| two[0] == two[1]), "{verb}: {answers:?}");
         }
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A resource marked `kith.dev/pod` that has the name of a Workload's replica takes nobody's calls: the
@@ -6740,7 +6713,7 @@ spec: {role: writer, subjects: [carol]}
     /// is found, and `once-0` is one while no Workload `once` is there.
     #[tokio::test]
     async fn a_marked_native_apply_cannot_take_a_pods_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-hijack-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-hijack");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let held = |name: &str| {
             let sent = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "default"}});
@@ -6789,7 +6762,6 @@ spec: {role: writer, subjects: [carol]}
         );
         drop(state);
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An exec session past the upgrade (the WebSocket's own stage, where the pod is placed) finds a bare
@@ -6797,7 +6769,7 @@ spec: {role: writer, subjects: [carol]}
     #[tokio::test]
     async fn bare_pod_exec_session_places_the_pod() {
         use tokio::io::AsyncReadExt;
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-session-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-session");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         for (name, policy) in [("once", Some("Never")), ("always", None)] {
             let (code, said) = send_pod(&shared, Caller::Admin, a_pod(name, policy)).await;
@@ -6835,7 +6807,6 @@ spec: {role: writer, subjects: [carol]}
             session.abort();
         }
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A caller with a right on one holder kind and not on another is told 404, as of a name that is
@@ -6843,7 +6814,7 @@ spec: {role: writer, subjects: [carol]}
     /// exec and delete tell nothing of what exists beyond what the caller's own rights reach.
     #[tokio::test]
     async fn bare_pod_of_a_holder_without_the_right_is_not_found() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-barepod-holder-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-barepod-holder");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let mut roles = String::new();
         for (who, kind, verbs) in [
@@ -6930,7 +6901,6 @@ spec: {role: writer, subjects: [carol]}
         let (code, said) = delete_pod_named(&shared, jobber(), "once").await;
         assert_eq!(code, StatusCode::OK, "{said}");
         drop(shared);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Job that ended with no unit in its status (so no run is counted) is Succeeded or Failed,
@@ -7137,7 +7107,7 @@ spec: {role: writer, subjects: [carol]}
     /// it cannot know what changed, and what it reads it shows no more of than a list does.
     #[tokio::test]
     async fn watch_work_is_what_changed() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-watch-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-watch");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let configmaps = KINDS.iter().find(|kind| kind.plural == "configmaps").unwrap();
         let admin = |shared: &Arc<Shared>| Call {
@@ -7219,14 +7189,13 @@ spec: {role: writer, subjects: [carol]}
         let seen = watch.read();
         assert_eq!(watch.translated, 1999 + 4100, "nothing changed since");
         assert!(seen.found.is_empty() && seen.changed.is_some_and(|changed| changed.is_empty()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A watch shows what a list shows: a change to what the caller may not see is not read
     /// into an object, and a change of what the caller may see (a Role) is read at once.
     #[tokio::test]
     async fn watch_work_shows_what_a_list_shows() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-watch-grants-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-watch-grants");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let configmaps = KINDS.iter().find(|kind| kind.plural == "configmaps").unwrap();
         let source = |namespaces: &str| {
@@ -7293,7 +7262,6 @@ spec: {role: writer, subjects: [carol]}
         watch.tell(seen, false, false);
         let told = String::from_utf8(std::mem::take(&mut watch.due)).unwrap();
         assert_eq!(told.matches("DELETED").count(), 3, "{told}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn map(data: Value) -> Value {
@@ -8044,7 +8012,7 @@ spec: {role: writer, subjects: [carol]}
     /// revisions held, numbered as the revision that last held it; the live one is not twice.
     #[tokio::test]
     async fn rollout_history_lists_one_read_only_replica_set_per_kept_template() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-history-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-history");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2", "v3"]).await;
         let sets = replica_sets(&shared).await;
@@ -8109,14 +8077,13 @@ spec: {role: writer, subjects: [carol]}
             .map(|(image, revision, replicas, _)| (image.as_str(), revision.as_str(), *replicas))
             .collect();
         assert_eq!(seen, [("v1", "1", 0), ("v3", "3", 0), ("v2", "5", 3)]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A history ReplicaSet is read: a write or a delete of one, or of any, is a
     /// `MethodNotAllowed` Status that says to change the Deployment, and changes nothing.
     #[tokio::test]
     async fn rollout_history_replica_sets_are_refused_every_write() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-history-write-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-history-write");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2"]).await;
         let sets = replica_sets(&shared).await;
@@ -8156,14 +8123,13 @@ spec: {role: writer, subjects: [carol]}
         )
         .await;
         assert_eq!(owner["metadata"]["generation"], 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Deployment whose replica names `NAME-N` pass 63 characters is refused by name through
     /// the Kubernetes API (it applies through `submitted`), and one that fits is made.
     #[tokio::test]
     async fn a_deployment_with_a_replica_name_over_63_characters_is_refused_by_name() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-long-name-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-long-name");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let named = |name: &str| {
             let mut body = deployment_of("example.org/web");
@@ -8187,7 +8153,6 @@ spec: {role: writer, subjects: [carol]}
         )
         .await;
         assert_eq!(code, StatusCode::CREATED, "{said}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The JSON patch `kubectl rollout undo` sends for the ReplicaSet `set`: its template
@@ -8211,7 +8176,7 @@ spec: {role: writer, subjects: [carol]}
     /// revision (a patch would have kept the replicas), and the history shows it.
     #[tokio::test]
     async fn rollout_undo_goes_back_by_the_stores_rollback() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-undo-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-undo");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2"]).await;
         // v3 at three replicas, so that a rollback to v2 is told from a patch of its template.
@@ -8273,14 +8238,13 @@ spec: {role: writer, subjects: [carol]}
         let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], again).await;
         assert_eq!(code, StatusCode::OK, "{done}");
         assert_eq!(done["metadata"]["generation"], 4, "{done}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A write that lands between `kubectl rollout undo` reading the Deployment and its rollback
     /// being applied is not written over: the undo is a 409 Conflict and changes nothing.
     #[tokio::test]
     async fn rollout_undo_head_moved() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-undo-moved-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-undo-moved");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2", "v3"]).await;
         let rest = format!("{DEPLOYMENTS}/x");
@@ -8318,7 +8282,6 @@ spec: {role: writer, subjects: [carol]}
         );
         assert_eq!(head.spec["replicas"], 5);
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A JSON patch that is not a return to a template the Deployment kept is a patch: a new
@@ -8326,7 +8289,7 @@ spec: {role: writer, subjects: [carol]}
     /// changes more than the template and annotations is not taken for an undo.
     #[tokio::test]
     async fn rollout_undo_is_only_a_return_to_a_kept_template() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-undo-not-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-undo-not");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         revised(&shared, "v1", &["v2"]).await;
         let rest = format!("{DEPLOYMENTS}/x");
@@ -8364,7 +8327,6 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(code, StatusCode::OK, "{done}");
         assert_eq!(done["spec"]["template"]["spec"]["containers"][0]["image"], "v9");
         assert_eq!(done["spec"]["replicas"], 4, "a patch keeps what it does not say");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Deployment with annotations (`kubectl apply` leaves one, Helm several) is sent back
@@ -8372,7 +8334,7 @@ spec: {role: writer, subjects: [carol]}
     /// and the rollback is the store's, bringing back what the revision held.
     #[tokio::test]
     async fn rollout_undo_of_an_annotated_deployment_is_still_the_rollback() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-undo-notes-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kithd-kube-undo-notes");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let mut first = deployment_of("v1");
         first["metadata"]["annotations"] =
@@ -8415,7 +8377,6 @@ spec: {role: writer, subjects: [carol]}
             "a rollback: the first revision again"
         );
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only a name that is a Deployment's name and ten hex digits can be an earlier revision's

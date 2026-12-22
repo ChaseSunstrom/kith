@@ -1280,7 +1280,7 @@ mod tests {
     async fn pinned_git_connects_where_it_was_vetted() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let dir = std::env::temp_dir().join(format!("kith-pinned-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("kith-pinned");
         let url = format!("https://kith-pinned.invalid:{port}/x.git");
         let pins = [format!("kith-pinned.invalid:{port}:127.0.0.1")];
         let fetch = fetch_git(&dir, &url, None, None, false, &pins, None);
@@ -1291,7 +1291,6 @@ mod tests {
             }
         });
         let reached = reached.await;
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(reached, Ok(true), "git did not connect to the pinned address");
     }
 
@@ -2057,8 +2056,7 @@ mod tests {
     /// full every interval).
     #[tokio::test]
     async fn a_held_revision_is_not_read_again() {
-        let root = std::env::temp_dir().join(format!("kith-held-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-held");
         let origin = root.join("origin");
         std::fs::create_dir_all(&origin).unwrap();
         std::fs::write(origin.join("a.yaml"), "kind: Node\nmetadata: {name: a}\nspec: {}\n").unwrap();
@@ -2106,15 +2104,13 @@ mod tests {
         .await
         .unwrap();
         assert!(newer.files.contains_key("b.yaml") && !newer.files.contains_key("held-only.yaml"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A repository with a file git cannot make small is not fetched past the bound; a
     /// small one is; and what a directory holds is counted.
     #[tokio::test]
     async fn a_fetch_over_the_disk_bound_is_refused() {
-        let root = std::env::temp_dir().join(format!("kith-bound-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-bound");
         let origin = root.join("origin");
         std::fs::create_dir_all(&origin).unwrap();
         // (A million bytes that do not compress.)
@@ -2145,15 +2141,13 @@ mod tests {
         std::fs::write(held.join("x"), [0; 3000]).unwrap();
         std::fs::write(held.join("in/y"), [0; 5000]).unwrap();
         assert_eq!(disk_used(&held), 8000);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The other arm of the disk bound: no file is over it (git is not stopped), but the
     /// repository as a whole is, and it is dropped.
     #[tokio::test]
     async fn a_fetch_whose_total_is_over_the_bound_is_refused() {
-        let root = std::env::temp_dir().join(format!("kith-total-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::Scratch::new("kith-total");
         let origin = root.join("origin");
         std::fs::create_dir_all(&origin).unwrap();
         std::fs::write(origin.join("a.yaml"), map("a", "red")).unwrap();
@@ -2169,16 +2163,13 @@ mod tests {
         let said = refused.expect_err("the total is over the bound");
         assert!(said.contains("on disk"), "{said}");
         assert!(!root.join("total.git").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What git says past `OUTPUT_LIMIT` is read and thrown away: left in the pipe it
     /// would hold git until `PATIENCE` ran out.
     #[tokio::test]
     async fn git_stdout_past_the_limit_does_not_block_git() {
-        let root = std::env::temp_dir().join(format!("kith-noisy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::scratch::Scratch::new("kith-noisy");
         // (Some 40 MB that is a few bytes in the repository.)
         let commit = "git init -q . && head -c 40000000 /dev/zero > big && git add . && git -c user.name=t -c user.email=t@t commit -qm x";
         sh(&root, commit);
@@ -2187,6 +2178,5 @@ mod tests {
             .await
             .expect("git is not held by a full pipe");
         assert!(said.unwrap_err().contains("bytes to say"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
