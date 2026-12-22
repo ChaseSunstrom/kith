@@ -772,9 +772,12 @@ under `NS/NAME` for the first node by name and `NS/NAME@NODE` for each other.
   and ask for a fresh token. An empty Node with no labels, annotations, status
   or spec fields does not reserve its name. Use `KITH_TOKEN` to keep the token
   out of the process list.
-- If a leader previously recorded a time too far ahead, a signed registration
-  must wait until the Unix time in the refusal. Where signing is open, a new
-  node can still join through the earlier two writes.
+- If a leader recorded a time too far ahead, retry a signed registration
+  when the leader reaches the Unix time in the refusal. The issuer may also
+  have signed with a fast clock while following another leader. In that case,
+  wait for the issuer’s clock to catch up with its earlier signatures. With
+  signing open, either clock error allows the earlier two writes. If the
+  reply was lost, retry with the same unspent token, node name and mesh key.
 - Certificates last ten years and are not renewed (a node's is dropped with its Node, an
   Identity's with the Identity). `kith` talks only to the kithd on its own machine.
 
