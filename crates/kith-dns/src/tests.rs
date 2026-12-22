@@ -2043,7 +2043,8 @@ async fn a_chase_asks_the_upstreams_together_so_a_slow_second_one_still_answers(
 /// the client gets the first upstream's answer, within the chase's second.
 #[tokio::test]
 async fn a_fast_refusal_from_a_later_upstream_does_not_beat_a_good_answer_from_an_earlier_one() {
-    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    // (Later than the head start of 250 ms, so the refusal is asked and must be passed over.)
+    let good = delayed_upstream(Duration::from_millis(400), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
     let refused = canned_upstream(5, 0, vec![]).await;
     let (u, _t, _tx) = start(zones(), vec![good, refused]).await;
     let started = std::time::Instant::now();
@@ -2056,7 +2057,8 @@ async fn a_fast_refusal_from_a_later_upstream_does_not_beat_a_good_answer_from_a
 /// The same for a fast NXDOMAIN from a later upstream: an empty answer does not beat one still in time.
 #[tokio::test]
 async fn a_fast_nxdomain_from_a_later_upstream_does_not_beat_a_good_answer_from_an_earlier_one() {
-    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    // (Later than the head start of 250 ms, so the NXDOMAIN is asked and must be passed over.)
+    let good = delayed_upstream(Duration::from_millis(400), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
     let nxdomain = canned_upstream(3, 0, vec![]).await;
     let (u, _t, _tx) = start(zones(), vec![good, nxdomain]).await;
     let started = std::time::Instant::now();
@@ -2064,6 +2066,30 @@ async fn a_fast_nxdomain_from_a_later_upstream_does_not_beat_a_good_answer_from_
     assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
     assert_eq!((r.rcode(), address.as_deref()), (0, Some(&[9, 9, 9, 9][..])));
+}
+
+/// With the first upstream silent and the second answering NXDOMAIN, the second's empty answer waits
+/// for the first (still in its time), and the third is asked one head start after the second, at
+/// 500 ms, and its answer is the client's.
+#[tokio::test]
+async fn an_empty_answer_waits_for_a_silent_first_upstream_and_the_third_is_asked_after_it() {
+    let silent = silent_upstream().await;
+    let nxdomain = canned_upstream(3, 0, vec![]).await;
+    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let (u, _t, _tx) = start(zones(), vec![silent, nxdomain, good]).await;
+    let started = std::time::Instant::now();
+    let r = udp_ask(u, &query(0x5e, "out.kith", A, None)).await;
+    let elapsed = started.elapsed();
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!(
+        (r.rcode(), address.as_deref()),
+        (0, Some(&[9, 9, 9, 9][..])),
+        "{elapsed:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(1),
+        "{elapsed:?}"
+    );
 }
 
 /// A SERVFAIL from the first upstream is passed over at once: the second is asked then, and its answer
