@@ -2,13 +2,15 @@
 """The numbers the website shows (docs/index.html): measured here, not typed in.
 
     python3 ci/site_numbers.py           measure, write docs/numbers.json, put them in the page
-    python3 ci/site_numbers.py --check   fail if the page shows a number the file lacks, or another
+    python3 ci/site_numbers.py --keep    the same without a run of ci/budgets.py: sizes and memory keep their values and date
+    python3 ci/site_numbers.py --check   fail if the page shows a number the file lacks, or another, or a count or limit the sources do not give
 
 Where each comes from:
-    kith.size, kithd.size, kithd.idle, apply.peak   ci/budgets.py (the static binaries, run here)
+    kith.size, kithd.size, kithd.idle, apply.peak   ci/budgets.py (the static binaries, run here); the page's limits
+                                                    (*.budget) are read from ci/budgets.py's source
     os.update, os.image, os.root                    target/os/ (sh os/build.sh), in MB
     kinds                                           README.md's count, which a test holds to the code
-    tests, vm_tests, crates, rust_lines, refused,   counted in the sources
+    tests, vm_tests, crates, rust_lines, refused,   counted in the sources (vm_tests: ci/vm.sh's vm_test_known)
     refused.names, by_crate
     remote.tests                                    docs/guide/development.md: the seconds ci/remote.sh took on a node
     cmp.*                                           ci/compare.txt (sh ci/compare.sh): the middle run
@@ -21,6 +23,7 @@ In the page, `<b data-n="KEY">` is given the number as its text, and the block
 """
 import argparse
 import datetime
+import importlib.util
 import json
 import pathlib
 import re
@@ -33,36 +36,90 @@ FILE, PAGE, GUIDE = ROOT / "docs/numbers.json", ROOT / "docs/index.html", ROOT /
 MB = 1024 * 1024
 
 
-def measured(old):
-    n = dict(old)
-    said = subprocess.run([sys.executable, ROOT / "ci/budgets.py"], capture_output=True, text=True, check=True).stdout
-    names = {("kith", "binary size"): "kith.size", ("kithd", "binary size"): "kithd.size", ("kithd", "idle RSS"): "kithd.idle", ("kith apply", "peak RSS"): "apply.peak"}
-    for name, what, actual, budget in re.findall(r"^ok\s+(.+?): (.+?) ([\d.]+) MB \(budget ([\d.]+) MB\)", said, re.M):
-        n[names[name, what]], n[names[name, what] + ".budget"] = float(actual), float(budget)
-    for key, file in (("os.update", "kith-os.update"), ("os.image", "kith-os.raw"), ("os.root", "root.squashfs")):
-        if (ROOT / "target/os" / file).exists():
-            n[key] = round((ROOT / "target/os" / file).stat().st_size / MB, 1)
+def counted():
+    """What the sources give, the same whether or not anything runs."""
     sources = [p for p in (ROOT / "crates").rglob("*.rs") if "target" not in p.relative_to(ROOT).parts]
     text = {p: p.read_text() for p in sources}
+    n = {}
     n["kinds"] = int(re.search(r"the (\d+) built-in kinds", (ROOT / "README.md").read_text()).group(1))
     n["tests"] = sum(len(re.findall(r"#\[(?:tokio::)?test\b", t)) for t in text.values())
-    n["vm_tests"] = len(set(re.findall(r"^#\s+sh ci/vm\.sh --test (\w+)", (ROOT / "ci/vm.sh").read_text(), re.M)))
+    n["vm_tests"] = len(vm_tests())
     n["crates"] = sum(1 for p in (ROOT / "crates").iterdir() if p.is_dir())
     n["rust_lines"] = sum(t.count("\n") for t in text.values())
     n["refused.names"] = re.findall(r'^\s+\("(\w+)", libc::SYS_', (ROOT / "crates/kith-runtime/src/seccomp.rs").read_text(), re.M)
     n["refused"] = len(n["refused.names"])
+    n["by_crate"] = {}  # crate: [lines, tests]
+    for path, t in text.items():
+        crate = path.relative_to(ROOT / "crates").parts[0]
+        lines, tests = n["by_crate"].get(crate, [0, 0])
+        n["by_crate"][crate] = [lines + t.count("\n"), tests + len(re.findall(r"#\[(?:tokio::)?test\b", t))]
+    n["version"] = re.search(r'^version = "(.*)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
+    return n
+
+
+def vm_tests():
+    """The names ci/vm.sh's --test takes: the list it checks each name against, which is what a test runs."""
+    listed = re.search(r"^vm_test_known='(.*?)^'", (ROOT / "ci/vm.sh").read_text(), re.S | re.M)
+    return listed.group(1).split()
+
+
+# The limits, as ci/budgets.py sets them (in MB, to the precision it prints): read from its source, so no run is needed.
+LIMITS = ("kith.size.budget", "kithd.size.budget", "kithd.idle.budget", "apply.peak.budget")
+
+
+def budget_limits():
+    spec = importlib.util.spec_from_file_location("budgets", ROOT / "ci/budgets.py")
+    budgets = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(budgets)
+    return {
+        "kith.size.budget": round(budgets.SIZE_BUDGETS["kith"] / MB, 2),
+        "kithd.size.budget": round(budgets.SIZE_BUDGETS["kithd"] / MB, 2),
+        "kithd.idle.budget": round(budgets.KITHD_IDLE_RSS / MB, 2),
+        "apply.peak.budget": round(budgets.RSS_BUDGETS["kith apply"][1] / MB, 2),
+    }
+
+
+def budget_run():
+    """The sizes and memory ci/budgets.py measured in this run. Each one the page shows must have its line."""
+    said = subprocess.run([sys.executable, ROOT / "ci/budgets.py"], capture_output=True, text=True, check=True).stdout
+    shown = {("kith", "binary size"): "kith.size", ("kithd", "binary size"): "kithd.size", ("kithd", "idle RSS"): "kithd.idle", ("kith apply", "peak RSS"): "apply.peak"}
+    values = {}
+    for name, what, actual in re.findall(r"^ok\s+(.+?): (.+?) ([\d.]+) MB \(budget [\d.]+ MB\)", said, re.M):
+        if (name, what) in shown:  # (a line the page does not show, such as kith-remote's, is skipped)
+            values[shown[name, what]] = float(actual)
+    missing = [key for key in shown.values() if key not in values]
+    if missing:
+        sys.exit(f"ci/budgets.py printed no line for {', '.join(missing)}: the page cannot be measured")
+    return values
+
+
+def measured(old, run=True):
+    """Every number the page shows. The counts and limits come from the sources now. The sizes and memory need the run of
+    ci/budgets.py: without it (run False) they keep the value and the date they had."""
+    n = {**old, **counted(), **budget_limits()}
+    if run:
+        n.update(budget_run())
+        for key, file in (("os.update", "kith-os.update"), ("os.image", "kith-os.raw"), ("os.root", "root.squashfs")):
+            if (ROOT / "target/os" / file).exists():
+                n[key] = round((ROOT / "target/os" / file).stat().st_size / MB, 1)
     # The seconds a node's pod took for the workspace's tests: written in the development guide, from one run of ci/remote.sh
     took = re.search(r"whole workspace took (\d+) s", (ROOT / "docs/guide/development.md").read_text())
     if took:
         n["remote.tests"] = int(took.group(1))
-    n["by_crate"] = {}  # crate: [lines, tests]
-    for path, t in text.items():
-        lines, tests = n["by_crate"].setdefault(path.relative_to(ROOT / "crates").parts[0], [0, 0])
-        n["by_crate"][path.relative_to(ROOT / "crates").parts[0]] = [lines + t.count("\n"), tests + len(re.findall(r"#\[(?:tokio::)?test\b", t))]
-    n["version"] = re.search(r'^version = "(.*)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
     n.update(compared())
-    n["measured"] = datetime.date.today().isoformat()
+    if run:
+        n["measured"] = datetime.date.today().isoformat()
     return {k: int(v) if isinstance(v, float) and v == int(v) else v for k, v in sorted(n.items())}
+
+
+# The counts that hold still from one commit to the next, and the limits: docs/numbers.json must give these as the sources do.
+STABLE = ("kinds", "crates", "vm_tests", "refused", "version")
+
+
+def differs(n):
+    """The keys of n that the sources or ci/budgets.py give other values for now."""
+    fresh = {**counted(), **budget_limits()}
+    return [key for key in (*STABLE, *LIMITS) if fresh[key] != n.get(key)]
 
 
 # How many places after the point a measured number keeps (none where not named).
@@ -171,9 +228,15 @@ def embedded(page):
 def main():
     parser = argparse.ArgumentParser(description="Measure the numbers the site shows and write docs/numbers.json, the page and the charts.")
     parser.add_argument("--check", action="store_true", help="measure nothing: fail if the page or charts differ from docs/numbers.json")
-    check = parser.parse_args().check
+    parser.add_argument("--keep", action="store_true", help="run nothing: the sizes and memory keep their values and date, the counts and limits come from the sources")
+    args = parser.parse_args()
+    check = args.check
     old = json.loads(FILE.read_text()) if FILE.exists() else {}
-    n = old if check else measured(old)
+    n = old if check else measured(old, run=not args.keep)
+    if check:
+        stale = differs(n)
+        if stale:
+            sys.exit(f"docs/numbers.json differs from the sources for {', '.join(stale)}: python3 ci/site_numbers.py --keep takes them")
     page, missing = filled(PAGE.read_text(), n)
     if missing:
         sys.exit(f"docs/index.html shows numbers docs/numbers.json lacks: {', '.join(sorted(set(missing)))}")
