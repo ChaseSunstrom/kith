@@ -13,6 +13,13 @@ directory is refused.
 | State disk kept free | `--storage-reserve` (bytes) | as root: 5% of the disk, at most 1 GiB; else 0 |
 | Log file size before it is moved aside | `--log-cap` (bytes) | 10 MiB |
 
+**After the socket moved (root).** Root's default socket is `/run/kith/kithd.sock`, which it was not before
+(it was `$XDG_RUNTIME_DIR/kith/kithd.sock` when a root login session had that variable). A kithd that was
+started before this change and still runs keeps serving the old path: restart it, then `kith` finds it.
+`kith` names the old path when the new one does not answer, and a new kithd will not start beside a kithd
+on it. A kithd that root runs only inside a user namespace (`unshare -r`) and that is started without
+`--socket` or `KITH_SOCKET` needs `/run/kith` to be writable; pass `--socket` there.
+
 - **The store** is a log synced to disk before a change is answered, plus a snapshot now and then:
   the store a cluster uses, with this node as its only member. `kith --store FILE` edits a plain
   file with no daemon, for trying things out.

@@ -259,6 +259,29 @@ fn socket_choice(
     }
 }
 
+/// The socket root had before the root rule: `$XDG_RUNTIME_DIR/kith/kithd.sock`, for root with no
+/// `KITH_SOCKET`. A kithd started before the move may still serve it (review 5): kithd does not start beside
+/// it, and `kith` names it when the new path does not answer.
+pub fn previous_root_socket(root: bool) -> Option<std::path::PathBuf> {
+    previous_choice(
+        root,
+        std::env::var_os("KITH_SOCKET"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
+fn previous_choice(
+    root: bool,
+    kith_socket: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let set = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if !root || set(kith_socket).is_some() {
+        return None;
+    }
+    set(runtime).map(|dir| dir.join("kith/kithd.sock"))
+}
+
 /// Look a kind up by name, ignoring case (`workload` finds `Workload`).
 pub fn kind(name: &str) -> Option<&'static KindInfo> {
     KINDS.iter().find(|k| k.kind.eq_ignore_ascii_case(name))

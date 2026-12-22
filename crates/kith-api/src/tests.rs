@@ -2977,7 +2977,7 @@ fn namespace_blob_quota_checked_in_order_credits_existing_content_and_releases_o
     assert!(store.apply(blob("team", "d", 1)).is_err());
 }
 
-/// T-1466 audit: root's socket is `/run/kith/kithd.sock` whatever its environment says, as kithd's own
+/// The root socket finding of the kith audit (K-06): root's socket is `/run/kith/kithd.sock` whatever its environment says, as kithd's own
 /// `memory_dir` has it: a root login session has `XDG_RUNTIME_DIR` and the service has none, and both must
 /// agree. Not root: `KITH_SOCKET`, then the runtime directory, then `/run` when there is no runtime directory.
 #[test]
@@ -2988,10 +2988,33 @@ fn default_socket_is_roots_run_socket_whatever_the_runtime_directory() {
     let kith = Some(std::ffi::OsString::from("/tmp/x.sock"));
     assert_eq!(super::socket_choice(true, None, xdg.clone(), true), Some(run.clone()));
     assert_eq!(super::socket_choice(true, None, None, true), Some(run.clone()));
-    assert_eq!(super::socket_choice(true, kith.clone(), xdg.clone(), true), Some(PathBuf::from("/tmp/x.sock")));
-    assert_eq!(super::socket_choice(false, None, xdg.clone(), true), Some(PathBuf::from("/run/user/0/kith/kithd.sock")));
+    assert_eq!(
+        super::socket_choice(true, kith.clone(), xdg.clone(), true),
+        Some(PathBuf::from("/tmp/x.sock"))
+    );
+    assert_eq!(
+        super::socket_choice(false, None, xdg.clone(), true),
+        Some(PathBuf::from("/run/user/0/kith/kithd.sock"))
+    );
     assert_eq!(super::socket_choice(false, None, None, true), Some(run.clone()));
     assert_eq!(super::socket_choice(false, None, None, false), None);
     // An empty variable is no value.
-    assert_eq!(super::socket_choice(false, Some("".into()), xdg, true), Some(PathBuf::from("/run/user/0/kith/kithd.sock")));
+    assert_eq!(
+        super::socket_choice(false, Some("".into()), xdg, true),
+        Some(PathBuf::from("/run/user/0/kith/kithd.sock"))
+    );
+}
+
+/// Review 5: a root with `XDG_RUNTIME_DIR` set had its socket there before the root rule. That old path is
+/// named when the new one does not answer, and only for root with no `KITH_SOCKET` (which is the choice).
+#[test]
+fn previous_root_socket_is_the_runtime_directory_one_for_root_only() {
+    use std::path::PathBuf;
+    let xdg = Some(std::ffi::OsString::from("/run/user/0"));
+    let old = PathBuf::from("/run/user/0/kith/kithd.sock");
+    assert_eq!(super::previous_choice(true, None, xdg.clone()), Some(old.clone()));
+    assert_eq!(super::previous_choice(true, Some("".into()), xdg.clone()), Some(old));
+    assert_eq!(super::previous_choice(true, Some("/x.sock".into()), xdg.clone()), None);
+    assert_eq!(super::previous_choice(false, None, xdg), None);
+    assert_eq!(super::previous_choice(true, None, None), None);
 }

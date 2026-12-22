@@ -1059,6 +1059,16 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
         return Err(format!("another kithd is already serving {}", socket.display()));
     }
+    // A kithd started before root's socket moved may still serve the old path (review 5): do not run beside it.
+    if let Some(old) = kith_api::previous_root_socket(nix::unistd::getuid().is_root()).filter(|old| *old != socket)
+        && std::os::unix::net::UnixStream::connect(&old).is_ok()
+    {
+        return Err(format!(
+            "another kithd is already serving {} (root's socket moved to {}): restart that kithd, then start this one",
+            old.display(),
+            socket.display()
+        ));
+    }
     if let Some(dir) = socket.parent() {
         // Owner-only: until RBAC exists, reaching the socket is the permission check.
         std::fs::DirBuilder::new()
