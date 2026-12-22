@@ -17,6 +17,36 @@ fn one(src: &str) -> Resource {
     load(src).pop().unwrap()
 }
 
+/// The store is ordered by key, so one kind's resources are a run of it: a list of Nodes walks that
+/// run, not each of 10 000 ConfigMaps. (`store::VISITS` counts what `list` walks.)
+#[test]
+fn a_list_of_one_kind_walks_only_that_kind() {
+    let mut store = Store::default();
+    for i in 0..10_000 {
+        let map = format!(
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata:\n  name: c{i:05}\n  namespace: default\nspec: {{}}\n"
+        );
+        store.apply(one(&map)).unwrap();
+    }
+    store
+        .apply(one(
+            "apiVersion: kith.dev/v1\nkind: Node\nmetadata:\n  name: n1\nspec: {}\n",
+        ))
+        .unwrap();
+    // A kind whose name starts with another's is not that kind: `NodeKey/` is not `Node/`.
+    store
+        .apply(one(
+            "apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata:\n  name: k1\nspec: {id: k1}\n",
+        ))
+        .unwrap();
+    crate::store::VISITS.with(|n| n.set(0));
+    let names: Vec<_> = store.list(Some("Node")).map(|r| r.metadata.name.clone()).collect();
+    let walked = crate::store::VISITS.with(|n| n.get());
+    assert_eq!(names, ["n1"]);
+    assert!(walked <= 2, "a list of Node walked {walked} of 10 002 resources");
+    assert_eq!(store.list(None).count(), 10_002);
+}
+
 /// The directory a file is in is the one synced by its path: a bare name is the current directory,
 /// and a parent that is not there is an error (a rename into it is not on disk).
 #[test]
