@@ -13,6 +13,12 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    // Let libtest count opt-in cluster cases as ignored on a normal run.
+    println!("cargo::rustc-check-cfg=cfg(kith_e2e)");
+    println!("cargo::rerun-if-env-changed=KITH_E2E");
+    if std::env::var_os("KITH_E2E").is_some() {
+        println!("cargo::rustc-cfg=kith_e2e");
+    }
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     write_site(&dir, &out);

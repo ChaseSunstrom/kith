@@ -1231,11 +1231,21 @@ pub async fn direct(
 pub async fn signing(State(shared): State<Arc<Shared>>) -> axum::Json<serde_json::Value> {
     let cluster = shared.cluster.as_ref();
     let id = cluster.and_then(|cluster| crate::pki::fingerprint(&cluster.me.ca).ok());
+    // Check quorum before taking the store lock. The signing rule and
+    // its applied position must come from the same copy of the store.
+    let connected = crate::raft::current(&shared);
+    let (leader, last) = {
+        let metrics = shared.raft.metrics();
+        let m = metrics.borrow();
+        (m.current_leader, m.last_log_index.unwrap_or_default())
+    };
+    shared.recovery.leader(leader, last);
     let state = shared.store.lock().expect("a handler panicked holding the store");
     let required = required(&state.store);
     let signing = if required { "required" } else { "open" };
     let refused = required && state.store.checking();
-    axum::Json(serde_json::json!({ "clusterId": id, "signing": signing, "bareRefused": refused }))
+    let current = connected && state.index() >= last && shared.recovery.policy_current(leader, state.index());
+    axum::Json(serde_json::json!({ "clusterId": id, "signing": signing, "bareRefused": refused, "current":current }))
 }
 
 /// Is an unsigned call at the local socket taken under `required`, as the node, which reads?
@@ -3425,15 +3435,20 @@ mod tests {
         let status: serde_json::Value = serde_json::from_str(&said).unwrap();
         assert_eq!(
             status,
-            serde_json::json!({ "clusterId": cluster_id, "signing": "open", "bareRefused": false })
+            serde_json::json!({ "clusterId": cluster_id, "signing": "open", "bareRefused": false, "current":true })
         );
         let (code, said) = signed(1, "POST", "/v1/apply", &batch(cluster(", signing: required"))).await;
         assert_eq!(code, 200, "{said}");
         let status: serde_json::Value = serde_json::from_str(&send("GET", "/v1/signing", b"", None).await.1).unwrap();
         assert_eq!(
             status,
-            serde_json::json!({ "clusterId": cluster_id, "signing": "required", "bareRefused": true })
+            serde_json::json!({ "clusterId": cluster_id, "signing": "required", "bareRefused": true, "current":true })
         );
+
+        shared.lost_majority.store(true, std::sync::atomic::Ordering::SeqCst);
+        let isolated: serde_json::Value = serde_json::from_str(&send("GET", "/v1/signing", b"", None).await.1).unwrap();
+        assert_eq!(isolated["current"], false);
+        shared.lost_majority.store(false, std::sync::atomic::Ordering::SeqCst);
 
         // Alice alone may nothing, signed or not by a key that is not the admin's.
         let new = batch(a_node("spare", "{ unschedulable: true }"));

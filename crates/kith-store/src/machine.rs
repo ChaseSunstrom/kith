@@ -36,6 +36,10 @@ const TOUCHED: usize = 4096;
 /// was changed at: what a reader that follows the store reads, instead of all of it.
 #[derive(Debug, Default, Clone)]
 struct Touched {
+    /// Earliest cut known to have the current access decisions and Node
+    /// identities. Ordinary readiness and address changes leave this alone.
+    access_since: u64,
+    nodes: std::collections::BTreeMap<String, crate::NodeAccess>,
     /// Nothing is known of what changed at this index or before.
     floor: u64,
     keys: std::collections::VecDeque<(u64, String)>,
@@ -68,6 +72,7 @@ impl State {
             && let Some(request) = witness
         {
             self.authority.record(id.index, leader, request);
+            self.touched.access_since = id.index;
         }
         // A refused signed entry changed no keys. Its readers read nothing again.
         if signed && reply.is_err() {
@@ -201,9 +206,30 @@ impl State {
         (after >= self.touched.floor).then(|| since.map(|(_, key)| key.as_str()).collect())
     }
 
+    /// Earliest cut whose access records are still represented by this state.
+    pub fn access_since(&self) -> u64 {
+        self.touched.access_since
+    }
+
     /// Keep the keys the command at `index` changes; `None`: it replaced the store.
     fn note(&mut self, index: u64, keys: Option<Vec<String>>) {
         let Some(keys) = keys else { return self.forget() };
+        for key in &keys {
+            if let Some(name) = key.strip_prefix("Node/") {
+                let node = self.store.get(key).map(crate::NodeAccess::of);
+                let known = &mut self.touched.nodes;
+                if node.as_ref() != known.get(name) {
+                    if let Some(value) = node {
+                        known.insert(name.to_owned(), value);
+                    } else {
+                        known.remove(name);
+                    }
+                    self.touched.access_since = index;
+                }
+            } else if crate::authority::access(key) {
+                self.touched.access_since = index;
+            }
+        }
         self.touched.keys.extend(keys.into_iter().map(|key| (index, key)));
         while self.touched.keys.len() > TOUCHED {
             let gone = self.touched.keys.pop_front().expect("it is longer than that");
@@ -214,6 +240,12 @@ impl State {
     /// Nothing is known of what changed up to here.
     fn forget(&mut self) {
         self.touched = Touched {
+            access_since: self.index(),
+            nodes: self
+                .store
+                .list(Some("Node"))
+                .map(|n| (n.metadata.name.clone(), crate::NodeAccess::of(n)))
+                .collect(),
             floor: self.index(),
             keys: Default::default(),
         };

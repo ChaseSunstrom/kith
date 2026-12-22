@@ -1061,6 +1061,44 @@ enum Backend {
     Local(PathBuf),
 }
 
+fn access_kind(kind: &str) -> bool {
+    matches!(kind, "Role" | "RoleBinding" | "Identity" | "KindDefinition" | "Cluster")
+}
+
+/// A readback is advisory. Returning a write error here would invite a
+/// retry of a command the leader has already committed.
+fn readback(socket: &Kithd, expected: std::collections::BTreeMap<String, Option<Resource>>) {
+    if expected.is_empty() {
+        return;
+    }
+    let answer = serde_json::to_vec(&expected)
+        .map_err(|e| e.to_string())
+        .and_then(|body| request::<Vec<String>>(socket, "POST", "/v1/access-readback", &body));
+    eprintln!("kith: this daemon reports the confirmations. Check independently if you do not trust it.");
+    match answer {
+        Ok(missing) if missing.is_empty() => {}
+        Ok(missing) if missing.iter().all(|n| kith_api::check_name(n).is_ok()) => {
+            eprintln!("kith: write succeeded, not yet confirmed by {}", missing.join(", "));
+        }
+        _ => eprintln!(
+            "kith: write succeeded, could not confirm it on every machine. Check access and live Nodes independently."
+        ),
+    }
+}
+
+fn confirm_changes(socket: &Kithd, changes: &[Change]) {
+    let expected = changes
+        .iter()
+        .filter(|change| change.action == Action::Updated && access_kind(&change.after.kind))
+        .map(|change| {
+            let mut after = change.after.clone();
+            after.status = None;
+            (after.key(), Some(after))
+        })
+        .collect();
+    readback(socket, expected);
+}
+
 impl Backend {
     /// This cluster, for a change that is all the user's own words: what is typed, or in a file they gave.
     /// Over `--server` such a change alone is signed with no more asked. One made of what the node
@@ -1127,7 +1165,11 @@ impl Backend {
             Backend::Daemon(socket) => {
                 let body = serde_json::to_vec(&resources).or_else(fail)?;
                 let query = if dry_run { "?dryRun=true" } else { "" };
-                request(socket, "POST", &format!("/v1/apply{query}"), &body)
+                let changes: Vec<Change> = request(socket, "POST", &format!("/v1/apply{query}"), &body)?;
+                if !dry_run {
+                    confirm_changes(socket, &changes);
+                }
+                Ok(changes)
             }
         }
     }
@@ -1226,7 +1268,12 @@ impl Backend {
             Backend::Local(path) => Self::local(path, true, |store| store.delete(key)),
             Backend::Daemon(socket) => {
                 let query = if now { "?now=true" } else { "" };
-                request(socket, "DELETE", &format!("/v1/resources/{}{query}", escape(key)), b"")
+                let deleted: Resource =
+                    request(socket, "DELETE", &format!("/v1/resources/{}{query}", escape(key)), b"")?;
+                if deleted.kind == "Node" || access_kind(&deleted.kind) {
+                    readback(socket, [(key.to_owned(), None)].into());
+                }
+                Ok(deleted)
             }
         }
     }
@@ -1241,7 +1288,11 @@ impl Backend {
     fn rollback(&self, key: &str, to: u64) -> Result<Change, String> {
         match self {
             Backend::Local(path) => Self::local(path, true, |store| store.rollback(key, to)),
-            Backend::Daemon(socket) => request(socket, "POST", &format!("/v1/rollback/{}?to={to}", escape(key)), b""),
+            Backend::Daemon(socket) => {
+                let change = request(socket, "POST", &format!("/v1/rollback/{}?to={to}", escape(key)), b"")?;
+                confirm_changes(socket, std::slice::from_ref(&change));
+                Ok(change)
+            }
         }
     }
 }
@@ -3471,6 +3522,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     reply["node"].as_str().unwrap_or_default(),
                     reply["applied"]
                 );
+            }
+            if let Some(reason) = reply["accessWarning"].as_str() {
+                eprintln!("kith: not current, {reason}");
             }
             for peer in reply["mesh"].as_array().into_iter().flatten() {
                 let shook = match peer["handshake"].as_u64() {

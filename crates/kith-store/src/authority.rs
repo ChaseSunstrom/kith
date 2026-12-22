@@ -13,7 +13,7 @@ pub fn required(store: &Store) -> bool {
     store.list(Some("Cluster")).any(|r| r.spec["signing"] == "required")
 }
 
-fn access(key: &str) -> bool {
+pub(crate) fn access(key: &str) -> bool {
     ACCESS_KINDS.contains(&key.split('/').next().unwrap_or_default())
 }
 
@@ -438,5 +438,150 @@ mod tests {
         };
         let copies = 1 + usize::from(bytes(&authority) != bytes(&view));
         assert_eq!(copies, 1, "a one MiB signed body occupies {copies} distinct buffers");
+    }
+}
+
+/// Access decisions at one applied position. Requests only come from the
+/// verified local log or the result of check_snapshot. A peer can corroborate
+/// this copy, but its answer is never deserialized as commands or applied.
+pub struct Continuity {
+    pub cut: u64,
+    requests: BTreeMap<u64, (NodeId, Arc<Command>)>,
+    pub nodes: BTreeMap<String, NodeAccess>,
+    pub rules: BTreeMap<String, kith_api::Resource>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct NodeAccess {
+    pub raft_id: Option<String>,
+    pub certificate: Option<String>,
+    pub trust: String,
+}
+
+impl NodeAccess {
+    pub(crate) fn of(node: &kith_api::Resource) -> Self {
+        let field = |key: &str| node.status.as_ref().and_then(|s| s[key].as_str()).map(str::to_owned);
+        Self {
+            raft_id: field("raftId"),
+            certificate: field("certificate"),
+            trust: node.spec["trust"].as_str().unwrap_or("control").to_owned(),
+        }
+    }
+}
+
+impl State {
+    /// Refuse to describe a point we can no longer establish. A machine can
+    /// be ahead on ordinary work without missing the requested comparison.
+    pub fn continuity(&self, cut: u64) -> Result<Continuity, String> {
+        if cut > self.index() {
+            return Err(format!("only applied through {}", self.index()));
+        }
+        if cut < self.access_since() {
+            return Err(format!("access or Node history unavailable at {cut}"));
+        }
+        let mut nodes = BTreeMap::new();
+        for node in self.store.list(Some("Node")) {
+            let name = &node.metadata.name;
+            if self
+                .store
+                .get(&format!("Node/{name}"))
+                .is_none_or(|stored| !std::ptr::eq(stored, node))
+            {
+                return Err("Node name differs from its store key".into());
+            }
+            nodes.insert(name.clone(), NodeAccess::of(node));
+        }
+        let mut rules = BTreeMap::new();
+        for kind in ACCESS_KINDS {
+            for r in self.store.list(Some(kind)) {
+                let mut rule = r.clone();
+                rule.status = None;
+                rules.insert(rule.key(), rule);
+            }
+        }
+        Ok(Continuity {
+            cut,
+            requests: self.authority.requests.clone(),
+            nodes,
+            rules,
+        })
+    }
+
+    /// A new registration for this name preceded a verified admin voter
+    /// decision naming it. Status alone cannot establish re-admission.
+    pub fn readmitted(&self, name: &str) -> bool {
+        let Some((born, _)) = self.store.born(&format!("Node/{name}")) else {
+            return false;
+        };
+        let Some(policy) = self.voter_policy() else {
+            return false;
+        };
+        if born == 0 || !policy.contains(&crate::node_id(name)) {
+            return false;
+        }
+        self.store.list(Some("Cluster")).any(|r| {
+            let key = r.key();
+            self.authority.latest.get(&key).is_some_and(|&index| {
+                index > born && self.authority.applied_voters(index, &key, r).as_ref() == Some(&policy)
+            })
+        })
+    }
+
+    pub fn voters(&self) -> BTreeSet<NodeId> {
+        self.membership.membership().voter_ids().collect()
+    }
+}
+
+impl Continuity {
+    /// Ordered, newline-delimited records. The leading field identifies the
+    /// first difference without printing credentials, bodies or peer input.
+    /// Encode after releasing the state lock. Stop even within a single record.
+    pub fn encode(&self, limit: usize) -> Result<Vec<u8>, String> {
+        use std::io::{self, Write};
+        struct Bounded(Vec<u8>, usize);
+        impl Write for Bounded {
+            fn write(&mut self, part: &[u8]) -> io::Result<usize> {
+                if part.len() > self.1 - self.0.len() {
+                    return Err(io::Error::other("access comparison exceeds the byte limit"));
+                }
+                self.0.extend_from_slice(part);
+                Ok(part.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        fn line(out: &mut Bounded, key: &str, value: &impl Serialize) -> Result<(), String> {
+            serde_json::to_writer(&mut *out, &(key, value)).map_err(|e| e.to_string())?;
+            out.write_all(b"\n").map_err(|e| e.to_string())
+        }
+        let mut out = Bounded(Vec::new(), limit);
+        line(&mut out, "cut", &self.cut)?;
+        for (at, request) in &self.requests {
+            line(&mut out, &format!("request {at}"), request)?;
+        }
+        for (name, node) in &self.nodes {
+            line(&mut out, &format!("Node/{name}"), node)?;
+        }
+        for (key, rule) in &self.rules {
+            line(&mut out, key, rule)?;
+        }
+        Ok(out.0)
+    }
+
+    pub fn compare(local: &[u8], peer: &[u8]) -> Result<(), String> {
+        let mut other = peer.split_inclusive(|&b| b == b'\n');
+        for record in local.split_inclusive(|&b| b == b'\n') {
+            if Some(record) != other.next() {
+                let name = serde_json::from_slice::<(String, serde::de::IgnoredAny)>(record)
+                    .map(|(key, _)| key)
+                    .unwrap_or_else(|_| "access record".to_owned());
+                return Err(format!("missing or different {name}"));
+            }
+        }
+        if other.next().is_some() {
+            return Err("extra access or Node record".into());
+        }
+        Ok(())
     }
 }
