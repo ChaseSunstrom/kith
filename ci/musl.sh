@@ -53,19 +53,23 @@ case "${KITHD_FEATURES:-}" in
     *) echo "musl.sh: KITHD_FEATURES knows: forge, fido2-test, confine-probe" >&2; exit 1 ;;
 esac
 out="$dir/$target/release"
+# Let the pinned compiler share repeated instructions within each static binary.
+# Pass its option only to the final link units. Dependencies and tests keep their
+# normal flags. The daemon's startup order accounts for the extra helper calls.
+outline=-Cllvm-args=-enable-machine-outliner=always
 # kith with TLS to a node (cargo feature remote) is built first and kept as kith-remote, beside
 # the default kith, which the size budget weighs; the default build after it leaves kith as it was.
 # Only when KITH_MUSL_REMOTE=1, which the budgets script sets: the other callers want kith alone.
 if [ "${KITH_MUSL_REMOTE:-}" = 1 ]; then
     # (docker: `kith docker serve`, the Docker Engine API front, T-1205: here and not in the default kith.)
-    cargo build --release --quiet --target "$target" -p kith-cli --features remote,docker >&2
+    cargo rustc --release --quiet --target "$target" -p kith-cli --features remote,docker --bin kith -- "$outline" >&2
     cp "$out/kith" "$out/kith-remote"
 fi
 # Separate builds keep Cargo from enabling the daemon's dependencies in the
 # CLI (notably clap colour and live package support). Preserve the same store
 # fields as the joint build when the CLI reads and writes a file.
-cargo build --release --quiet --target "$target" -p kithd >&2
-cargo build --release --quiet --target "$target" -p kith-cli --features kith-api/signing >&2
+cargo rustc --release --quiet --target "$target" -p kithd --bin kithd -- "$outline" >&2
+cargo rustc --release --quiet --target "$target" -p kith-cli --features kith-api/signing --bin kith -- "$outline" >&2
 # Whatever the environment held, this kithd is the one that ships: it has no forge route. (Not
 # "/v1/forge" alone: it is the start of "/v1/forget", which kithd has; the startup line of a
 # forge build is the other thing only that build has.)

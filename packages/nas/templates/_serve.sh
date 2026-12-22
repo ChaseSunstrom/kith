@@ -16,7 +16,7 @@ export LD_PRELOAD=libnss_wrapper.so NSS_WRAPPER_PASSWD="$d/passwd" NSS_WRAPPER_G
 cat >"$d/smb.conf" <<CONF
 [global]
 server role = standalone server
-smb ports = 445
+smb ports = ${KITH_SMB_PORT:-445}
 disable netbios = yes
 server min protocol = SMB3
 smb encrypt = desired

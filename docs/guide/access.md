@@ -12,6 +12,11 @@ kith identity cert alice --out ~/alice    # on the node the cluster was started 
 ```
 
 writes `alice.crt`, `alice.key` and `ca.crt`, and makes `Identity/alice` if it is not there.
+The key is made on the machine that runs the command: only its public half is sent to the
+node, which signs it, so the node never has `alice.key`. On a cluster that requires signed requests
+whose store format is below 7, that key is refused (the command says so: the format has to be
+raised first), and then
+`kith identity cert alice --node-key` makes the key on the node, as before.
 Then say what she may do:
 
 ```yaml
@@ -86,7 +91,7 @@ RoleBindings (it could give itself every right anyway).
       - { kinds: [OSRelease], verbs: [get, list, apply, delete], names: [canary] }
   ```
 - A template with `seccomp` unconfined or allowing calls, or a container with `userNamespaces`
-  (which lets the refused calls back), also needs the right to apply `Unconfined` (in no namespace).
+  (which lets the refused calls back) or `cgroupDelegation` (which makes cgroups on the node), also needs the right to apply `Unconfined` (in no namespace).
 - The certificate stands while the Identity's `publicKey` is its key: `kith identity cert` again
   ends the old one, `kith delete identity/alice` all access.
 - Grant with care: `apply` on Role, RoleBinding or Identity grants oneself anything, and whoever may apply a Workload runs programs on your nodes. A Release or a Source acts with the rights of whoever applied
@@ -94,8 +99,8 @@ RoleBindings (it could give itself every right anyway).
 
 Every change made through a node, and every refusal (a missing certificate, or one that no longer
 stands for its Identity, too), is one line in its audit log (`audit.log` in its state directory,
-4 MB, and four older files `.1` to `.4`): when, who, what, how it went. `kith audit` shows the
-last lines, as does `GET /v1/audit` for an Identity with `get` on `Audit` (no custom kind may take
+4 MB, and four older files `.1` to `.4`): when, who, what, how it went. An entry names at most 100
+things (`whatLeftOut` counts the rest). `kith audit` shows the last lines, as does `GET /v1/audit` for an Identity with `get` on `Audit` (no custom kind may take
 that name). A watch, and a followed `kubectl logs -f`, ends when its Identity is deleted or given another certificate. Permission is
 asked again on the leader as an apply, delete or rollback is put in the log, so a RoleBinding
 deleted meanwhile stops it; a write already in the log stays.
@@ -301,12 +306,13 @@ kithd --node-policy no-exec-units,no-run  # everything but exec units and `kith 
 
 The words: `exec-units`; `root-containers` (off: no container is root without an id range of its
 own, as a pod's on kith OS); `unconfined` (a `seccomp` that is unconfined or allows refused
-calls back, which `userNamespaces` does); `host-users` (containers with `host_users`, a
+calls back, which `userNamespaces` does, or a `cgroupDelegation`); `host-users` (containers with `host_users`, a
 NodeWorkload's: the node's own users; off, no NodeWorkload runs); `node-network` (containers that are no pod); `vms`; `vm-paths` (a VM's kernel,
 firmware or disks as node paths, or a hypervisor other than qemu; `vms` alone runs none of use); `passthrough`; `host-paths` (a Volume in `kith-system` at any path on the node);
 `run` (`kith run`); `wipe` (the cluster erasing this node's key or setting duress codes);
 `devices=gpu+input` (the Device classes a DeviceClaim hands out: `all`, or none after the `=`;
-with classes named, only Devices the node listed itself). `no-` before a word turns it off; they
+with classes named, only Devices the node listed itself); `low-ports=25+123` (the ports below 1024 a
+pod may publish: none unless listed, none under `hardened`). `no-` before a word turns it off; they
 are read left to right. On kith OS they go at the end of what the config partition says (` --
 --node-policy hardened`); elsewhere `KITH_NODE_POLICY` does too.
 

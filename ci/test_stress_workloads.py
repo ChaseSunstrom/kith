@@ -100,9 +100,33 @@ def test_a_row_is_one_line():
     assert "\n" not in line and line.endswith("k3s max_pods=110"), line
 
 
-def test_the_raw_line_is_written_with_printf():
+def only_block(text, nth):
+    """The KITH_COMPARE_ONLY block of compare.sh, from its `if` to the `fi` at its own indent: kith's is the first, k3s's the second."""
+    lines = text.splitlines(keepends=True)
+    start = [i for i, line in enumerate(lines) if line == '    if [ -n "${KITH_COMPARE_ONLY:-}" ]; then\n'][nth]
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == "    fi\n")
+    return "".join(lines[start:end + 1])
+
+
+def run_block(block, raw, **values):
+    """Runs the block as a function, as compare.sh does, with its raw file and the row it is given; `bash -O xpg_echo`
+    makes echo read \\n as a newline, as dash's echo does (dash is not installed here)."""
+    script = "note() { :; }\nf() {\n" + block + "}\nf\n"
+    env = {**os.environ, **values, "raw": raw, "KITH_COMPARE_ONLY": "1"}
+    subprocess.run(["bash", "-O", "xpg_echo", "-c", script], env=env, check=True)
+
+
+def test_the_compare_only_rows_are_one_raw_line_each():
+    # Both blocks write the row with printf: a JSON limit's \n escape must stay two characters in the raw file.
     compare = open(os.path.join(HERE, "compare.sh")).read()
-    assert 'echo "k3s tried' not in compare and 'echo "kith tried' not in compare, "dash's echo turns the JSON's \\n into a newline"
+    out = sw.run(Fake(fail=ValueError("a\nb")), "k3s", {})
+    for nth, var, prefix in ((0, "said", "kith tried "), (1, "more", "k3s tried ")):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = os.path.join(tmp, "raw")
+            run_block(only_block(compare, nth), raw, **{var: json.dumps(out)})
+            with open(raw) as f:
+                lines = f.read().splitlines()
+        assert len(lines) == 1 and json.loads(lines[0][len(prefix):]) == out, (prefix, lines)
 
 
 def test_a_newline_in_the_limit_is_one_raw_line():
@@ -178,6 +202,52 @@ def test_nested_when_vm_sh_skips_with_status_0_is_77():
     with tempfile.TemporaryDirectory() as tmp:
         status, lines = nested_sh("echo skipped: no kvm\nexit 0\n", tmp)
     assert status == 77 and not any(line.startswith("nested ") for line in lines), (status, lines)
+
+
+class Steps:
+    """An api whose inventory moves on one state per call: the last state once they run out."""
+
+    def __init__(self, states):
+        self.states, self.calls = states, 0
+
+    def inventory(self):
+        self.calls += 1
+        return self.states[min(self.calls, len(self.states)) - 1]
+
+
+def inventory_of(names, backends, ready):
+    return [{"kind": "Service", "metadata": {"name": n}, "status": {"backends": backends[n]}} for n in names] + \
+        [{"kind": "Workload", "metadata": {"name": n}, "status": {"ready": ready[n]}} for n in names]
+
+
+def test_backends_becoming_ready_one_by_one_do_not_stall_the_services_wait():
+    # Three Services of three replicas: each replica, then each backend, becomes ready in turn. No Service is
+    # complete until its last backend is, so only the progress counts moving; a stall limit shorter than the
+    # whole run must not stop it.
+    names = ["web0", "web1", "web2"]
+    backends, ready, states = {n: 0 for n in names}, {n: 0 for n in names}, []
+    states.append(inventory_of(names, backends, ready))
+    for n in names:
+        for _ in range(3):
+            ready[n] += 1
+            states.append(inventory_of(names, backends, ready))
+        for _ in range(3):
+            backends[n] += 1
+            states.append(inventory_of(names, backends, ready))
+    api = Steps(states)
+    seconds = sw.wait("the Services to have their three backends", lambda: sw.services(api, names), 3, stall=0.2, every=0.05)
+    assert api.calls == len(states) and seconds > 0.2, (api.calls, seconds)
+
+
+def test_nothing_moving_is_still_a_limit():
+    names = ["web0", "web1", "web2"]
+    still = inventory_of(names, {n: 1 for n in names}, {n: 1 for n in names})
+    try:
+        sw.wait("the Services to have their three backends", lambda: sw.services(Steps([still]), names), 3, stall=0.2, every=0.05)
+    except sw.Limit as stop:
+        assert str(stop).startswith("the Services to have their three backends: 0 of 3 after "), str(stop)
+        return
+    raise AssertionError("a wait with nothing moving did not stop")
 
 
 if __name__ == "__main__":

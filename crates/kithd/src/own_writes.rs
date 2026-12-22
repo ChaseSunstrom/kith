@@ -757,6 +757,70 @@ mod tests {
         super::edge(shared, name, command)
     }
 
+    /// A control node's own write raises a Blob's copies by the rule a worker's does: a Blob it
+    /// made (or that an Image or Backup of its Volume lists), where an Image or a Backup of a
+    /// Volume on this node asks for the copies, whichever kind made the Blob. All four pairs of
+    /// maker and asker are admitted, and a count nobody asks for is not.
+    #[test]
+    fn a_control_node_raises_a_blobs_copies_where_an_image_or_backup_asks() {
+        let source = "apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: a }\nspec: {}\n---\n\
+            apiVersion: kith.dev/v1\nkind: Volume\nmetadata: { name: there }\nspec: { node: a, path: there }\n---\n\
+            apiVersion: kith.dev/v1\nkind: Backup\nmetadata: { name: theirs }\nspec: { volume: there, every: 1d }\n---\n\
+            apiVersion: kith.dev/v1\nkind: Image\nmetadata: { name: packed }\nspec: { volume: there }\n";
+        let fresh = || {
+            let mut store = Store::default();
+            for resource in Resource::from_source(source).unwrap() {
+                store.apply(resource.unwrap()).unwrap();
+            }
+            store
+        };
+        let askers = [
+            (
+                "Image",
+                "kind: Image\nmetadata: { name: packed }\nspec: { volume: there, copies: 3 }\n",
+            ),
+            (
+                "Backup",
+                "kind: Backup\nmetadata: { name: theirs }\nspec: { volume: there, every: 1d, copies: 3 }\n",
+            ),
+        ];
+        let made_here = |name: &str, maker: &str, copies: u64| -> Resource {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "kith.dev/v1", "kind": "Blob",
+                "metadata": { "name": name, "namespace": "default",
+                    "annotations": { crate::blobs::MADE_BY: maker, crate::worker::MADE_ON: "a" } },
+                "spec": { "size": 9, "copies": copies },
+            }))
+            .unwrap()
+        };
+        let apply = |resource: Resource| Command::Apply {
+            resources: vec![resource],
+            at: 0,
+        };
+        let nothing_held = |_: &str| false;
+        for (n, maker) in [crate::blobs::IMAGE, crate::blobs::BACKUP].into_iter().enumerate() {
+            for (asker, source) in askers {
+                let mut store = fresh();
+                let name = format!("{:062x}", 0x60 + n);
+                store.apply(made_here(&name, maker, 1)).unwrap();
+                let asking = Resource::from_source(&format!("apiVersion: kith.dev/v1\n{source}"))
+                    .unwrap()
+                    .remove(0)
+                    .unwrap();
+                store.apply(asking).unwrap();
+                let admitted = super::checked(&store, None, &nothing_held, "a", apply(made_here(&name, maker, 3)));
+                assert!(
+                    admitted.is_ok(),
+                    "made by {maker}, asked for by {asker}: {:?}",
+                    admitted.as_ref().err()
+                );
+                // Four is asked for by no one.
+                let nobody = super::checked(&store, None, &nothing_held, "a", apply(made_here(&name, maker, 4)));
+                assert!(nobody.is_err(), "four copies, asked for by no one, were admitted");
+            }
+        }
+    }
+
     /// Each kind kith knows is classified once: a new kind fails here until it is.
     #[test]
     fn every_kind_is_classified() {
@@ -1262,6 +1326,18 @@ mod tests {
         assert!(
             said(forwarded(&key)).await.contains("Ok"),
             "an admin's lock of it, passed on, is let through"
+        );
+
+        // A node writes its own key once, with its id and its wrapped key and nothing else (worker.rs):
+        // that is the node's own write, and it is accepted (T-1339).
+        let mine = "apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: fwd-k}\nspec: {id: QUFB, wrapped: '00'}\n";
+        let mine = Command::Apply {
+            resources: vec![kith_api::Resource::from_source(mine).unwrap().remove(0).unwrap()],
+            at: kith_api::store::now(),
+        };
+        assert!(
+            said(own(&mine)).await.contains("Ok"),
+            "a node's own key, written once with its id and wrapped key, is accepted"
         );
     }
 

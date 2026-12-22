@@ -18,7 +18,7 @@ use crate::volumes::Dir;
 use axum::Json;
 use axum::extract::{Extension, Path as UrlPath, Query, State};
 use futures_util::StreamExt;
-use kith_api::kinds::{BackupSpec, S3, SecretSpec, Verb, every};
+use kith_api::kinds::{BACKUP_MIN_EVERY, BackupSpec, S3, SecretSpec, Verb, every};
 use kith_api::store::{Error, Store};
 use kith_store::Command;
 use serde_json::{Value, json};
@@ -34,6 +34,9 @@ const ROUND: Duration = Duration::from_secs(10);
 const KEEP: usize = 7;
 /// A backup that failed is tried again after this long, or after `every` if that is less.
 const AGAIN: u64 = 600;
+/// A backup refused for the size of its archive is tried again after `every`, or after this long
+/// when it has none: the archive is read and hashed whole each time, so it is not made often.
+const OVERSIZE: u64 = 6 * 3600;
 /// A bucket that says nothing for this long is given up on.
 const QUIET: Duration = Duration::from_secs(60);
 
@@ -47,6 +50,8 @@ struct Job {
     spec: BackupSpec,
     /// Those there are, oldest first.
     backups: Vec<Value>,
+    /// Whether the last try was refused for the size of its archive (what its status says).
+    oversize: bool,
 }
 
 /// A new Backup starts with one copy. After a gap, make at most one
@@ -66,33 +71,61 @@ fn scheduled(text: &str, since: u64, now: u64) -> bool {
 fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
     let job = |backup: &kith_api::Resource| {
         let spec: BackupSpec = serde_json::from_value(backup.spec.clone()).ok()?;
+        let namespace = backup.metadata.namespace.clone().unwrap_or_else(|| "default".into());
         let status = backup.status.as_ref().unwrap_or(&Value::Null);
         let backups = status["backups"].as_array();
         let last = backups
             .and_then(|entries| entries.last())
             .and_then(|last| last["at"].as_u64());
+        // (A newest copy whose Blob is gone is made again, as images are: at once, unless a try
+        // failed in the last AGAIN.)
+        let gone = backups
+            .and_then(|entries| entries.last())
+            .and_then(|last| last["blob"].as_str())
+            .is_some_and(|blob| store.get(&format!("Blob/{namespace}/{blob}")).is_none());
         let tried = status["tried"].as_u64();
+        let oversize = status["oversize"] == true;
         let since = tried.max(last);
         let requested = status["asked"]
             .as_u64()
             .is_some_and(|asked| Some(asked) > since && asked <= now);
+        // Apply the same minimum to an older stored interval, including retries of large archives.
+        let wait = spec
+            .every
+            .as_deref()
+            .and_then(every)
+            .map(|wait| wait.max(BACKUP_MIN_EVERY));
+        // (The wait after a try that failed, for both reasons it is due: again in AGAIN, or sooner by
+        // `every`. One refused for its size waits `every`, or OVERSIZE: its archive is made whole.)
+        let again = if oversize {
+            wait.unwrap_or(OVERSIZE)
+        } else {
+            wait.unwrap_or(AGAIN).min(AGAIN)
+        };
         let ready = requested
+            || (gone && tried.is_none_or(|tried| now.saturating_sub(tried) >= again))
             || since.is_none_or(|since| {
-                let wait = spec.every.as_deref().and_then(every);
                 if tried > last {
-                    now.saturating_sub(since) >= wait.unwrap_or(AGAIN).min(AGAIN)
+                    now.saturating_sub(since) >= again
                 } else if let Some(wait) = wait {
                     now.saturating_sub(since) >= wait
                 } else {
-                    spec.schedule
-                        .as_deref()
-                        .is_some_and(|text| scheduled(text, since.max(checked), now))
+                    // (Whole minutes, so that an hourly schedule stays hourly. An instant the minimum
+                    // holds back is not lost: rounds before it has passed do not move `checked` past
+                    // it, so it is scanned from the last copy once the minimum has passed.)
+                    let minutes = (now / 60).saturating_sub(since / 60);
+                    let from = if checked.saturating_sub(since) >= BACKUP_MIN_EVERY {
+                        checked
+                    } else {
+                        since
+                    };
+                    minutes >= BACKUP_MIN_EVERY / 60
+                        && spec.schedule.as_deref().is_some_and(|text| scheduled(text, from, now))
                 }
             });
         if !ready {
             return None;
         }
-        let namespace = backup.metadata.namespace.clone().unwrap_or_else(|| "default".into());
         let dir = crate::volumes::dir(store, &namespace, &spec.volume).filter(|dir| dir.node == me)?;
         Some(Job {
             key: backup.key(),
@@ -101,6 +134,7 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
             dir,
             spec,
             backups: backups.cloned().unwrap_or_default(),
+            oversize: status["oversize"] == true,
         })
     };
     store.list(Some("Backup")).filter_map(job).collect()
@@ -863,8 +897,105 @@ fn parallel<F: Future>(work: impl Iterator<Item = F>) -> impl futures_util::Stre
         .buffer_unordered(3)
 }
 
+/// The most one PUT to S3 takes: 5 GiB on AWS. A bigger archive is refused, by name, rather than
+/// sent and refused there (a multipart upload is not made yet).
+const SINGLE_PUT: u64 = 5 << 30;
+
+/// Why a backup was not made: what it says, and whether the archive is too big for its store
+/// (a retry will not fix that for a long while).
+#[derive(Debug)]
+struct Refused {
+    why: String,
+    oversize: bool,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Refused { why, oversize: false }
+    }
+}
+
+/// The most one PUT takes at `endpoint`, if it is held to one: AWS refuses more than 5 GiB.
+/// Another store may take more, so it is not held to that.
+fn single_put_limit(endpoint: &str) -> Option<u64> {
+    let host = reqwest::Url::parse(endpoint).ok()?.host_str()?.to_ascii_lowercase();
+    let aws = host == "amazonaws.com" || host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn");
+    aws.then_some(SINGLE_PUT)
+}
+
+/// The status fields of a Backup that was made: its copies. `oversize` is sent only when it has to
+/// be cleared (it was true), so an older leader that does not know the field accepts the rest.
+pub(crate) fn made_fields(kept: Vec<Value>, was_oversize: bool) -> Value {
+    let mut fields = json!({ "backups": kept, "message": null, "tried": null });
+    if was_oversize {
+        fields["oversize"] = Value::Null;
+    }
+    fields
+}
+
+/// The status fields of a Backup whose archive was not made: `oversize` is sent when the archive is
+/// too big for its store, and cleared when it was and is not.
+pub(crate) fn refused_fields(why: &str, oversize: bool, now: u64, was_oversize: bool) -> Value {
+    let mut fields = json!({ "message": why, "tried": now });
+    if oversize {
+        fields["oversize"] = true.into();
+    } else if was_oversize {
+        fields["oversize"] = Value::Null;
+    }
+    fields
+}
+
+/// The status fields of a Backup whose status could not be written with its own: the failure, and
+/// (when it was refused for its size before) that the mark is cleared.
+pub(crate) fn patch_failed_fields(why: &str, now: u64, was_oversize: bool) -> Value {
+    let mut fields = json!({ "message": why, "tried": now });
+    if was_oversize {
+        fields["oversize"] = Value::Null;
+    }
+    fields
+}
+
+/// Sends the archive `blob` of `size` bytes as `object` in one PUT, unless it is over `limit`:
+/// refused before any PUT is sent.
+async fn upload(
+    bucket: &Bucket,
+    blobs: &Path,
+    blob: &str,
+    object: &str,
+    size: u64,
+    limit: Option<u64>,
+) -> Result<(), Refused> {
+    if let Some(why) = too_big_for_one_put(size, limit) {
+        return Err(Refused { why, oversize: true });
+    }
+    let file = std::fs::File::open(blobs.join(blob)).map_err(|e| e.to_string())?;
+    let body = reqwest::Body::wrap_stream(crate::blobs::chunks(file));
+    s3(bucket, reqwest::Method::PUT, object, Some((body, size))).await?;
+    Ok(())
+}
+
+/// `backups` without the entries whose Blob the store no longer has: they cannot be restored,
+/// so they must not take a place from one that can.
+fn restorable(store: &Store, namespace: &str, backups: Vec<Value>) -> Vec<Value> {
+    backups
+        .into_iter()
+        .filter(|entry| match entry["blob"].as_str() {
+            Some(blob) => store.get(&format!("Blob/{namespace}/{blob}")).is_some(),
+            None => true,
+        })
+        .collect()
+}
+
+/// Why an archive of `size` bytes is not sent to S3 in one PUT of at most `limit`, if it is not.
+fn too_big_for_one_put(size: u64, limit: Option<u64>) -> Option<String> {
+    let limit = limit?;
+    (size > limit).then(|| {
+        format!("the archive is {size} bytes, and one PUT to S3 takes at most {limit} bytes: a multipart upload is not made yet")
+    })
+}
+
 /// One backup of `job`: what `status.backups` says of it.
-async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value, String> {
+async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value, Refused> {
     // (Before the volume is read: a Secret that is not there fails at once, every time.)
     let bucket = job
         .spec
@@ -878,40 +1009,32 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     let archived = tokio::task::spawn_blocking(move || archive(from.held(), &into)).await;
     let (blob, size) = archived.map_err(|e| e.to_string())??;
     let Some(bucket) = bucket else {
-        let key = format!("Blob/{}/{blob}", job.namespace);
-        let there = shared
-            .store
-            .lock()
-            .expect("a handler panicked holding the store")
-            .store
-            .get(&key)
-            .is_some();
-        // (The same bytes as a Blob that is there: it is that Blob, whoever made it.)
-        if !there {
-            let mut spec = json!({ "size": size });
-            if let Some(copies) = job.spec.copies {
-                spec["copies"] = copies.into();
-            }
-            let wanted = json!({
-                "apiVersion": "kith.dev/v1", "kind": "Blob",
-                "metadata": { "name": blob, "namespace": job.namespace, "annotations": { crate::blobs::MADE_BY: crate::blobs::BACKUP } },
-                "spec": spec,
-            });
-            let resources = vec![serde_json::from_value(wanted).map_err(|e| e.to_string())?];
-            let applied = crate::raft::as_node(shared.write(Command::Apply {
-                resources,
-                at: kith_api::store::now(),
-            }))
-            .await;
-            applied.map_err(|e| e.to_string())?;
+        // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
+        // raised to what this Backup asks where this node may raise it.)
+        let node = job.dir.node.as_str();
+        let refused = crate::blobs::write_wanted(shared, |store| {
+            let wanted = crate::blobs::wanted(
+                store,
+                node,
+                &job.namespace,
+                &blob,
+                size,
+                crate::blobs::BACKUP,
+                job.spec.copies,
+            )?;
+            Ok(vec![wanted])
+        })
+        .await?;
+        let mut entry = json!({ "at": at, "size": size, "blob": blob });
+        if !refused.is_empty() {
+            entry["message"] = crate::blobs::copies_message(&refused);
         }
-        return Ok(json!({ "at": at, "size": size, "blob": blob }));
+        return Ok(entry);
     };
     // (The file is no Blob's: the blob store removes it in ten minutes.)
     let object = format!("{}{}/{}-{}.tar", bucket.prefix, job.namespace, job.name, stamp(at));
-    let file = std::fs::File::open(blobs.join(&blob)).map_err(|e| e.to_string())?;
-    let body = reqwest::Body::wrap_stream(crate::blobs::chunks(file));
-    s3(&bucket, reqwest::Method::PUT, &object, Some((body, size))).await?;
+    let limit = single_put_limit(&bucket.endpoint);
+    upload(&bucket, &blobs, &blob, &object, size, limit).await?;
     Ok(json!({ "at": at, "size": size, "object": object }))
 }
 
@@ -991,14 +1114,19 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             let fields = match made {
                 Ok(new) => {
                     let keep = job.spec.keep.map_or(KEEP, |keep| keep as usize);
-                    let (kept, gone) = kept(std::mem::take(&mut job.backups), new, keep);
+                    // (An entry whose Blob is gone cannot be restored: it takes no place from one that can.)
+                    let backups = {
+                        let held = shared.store.lock().expect("a handler panicked holding the store");
+                        restorable(&held.store, &job.namespace, std::mem::take(&mut job.backups))
+                    };
+                    let (kept, gone) = kept(backups, new, keep);
                     remove = gone;
                     eprintln!("kithd: backup {} made ({} kept)", job.key, kept.len());
-                    json!({ "backups": kept, "message": null, "tried": null })
+                    made_fields(kept, job.oversize)
                 }
                 Err(e) => {
-                    eprintln!("kithd: backup {} was not made: {e}", job.key);
-                    json!({ "message": e, "tried": now })
+                    eprintln!("kithd: backup {} was not made: {}", job.key, e.why);
+                    refused_fields(&e.why, e.oversize, now, job.oversize)
                 }
             };
             let statuses = vec![(job.key.clone(), fields.as_object().expect("an object").clone())];
@@ -1006,7 +1134,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 eprintln!("kithd: backup {}: its status was not written: {e}", job.key);
                 // (Refused whole, as a worker's that names a blob another node made is: said
                 // on it and tried again later, not made anew each round.)
-                let failed = json!({ "message": e.to_string(), "tried": now });
+                let failed = patch_failed_fields(&e.to_string(), now, job.oversize);
                 let statuses = vec![(job.key.clone(), failed.as_object().expect("an object").clone())];
                 if shared.submit(Command::Patch { statuses }).await.is_err() {
                     checked = 0;
@@ -1482,6 +1610,8 @@ mod tests {
                     "spec": { "volume": "data", "every": "1h", "keep": 2 } }),
             json!({ "apiVersion": "kith.dev/v1", "kind": "Backup", "metadata": { "name": "of-nothing" },
                     "spec": { "volume": "none", "every": "1h" } }),
+            json!({ "apiVersion": "kith.dev/v1", "kind": "Blob", "metadata": { "name": "x", "namespace": "default" },
+                    "spec": { "size": 1 } }),
         ];
         let resources = resources
             .into_iter()
@@ -1511,6 +1641,104 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_whose_newest_blob_is_gone_is_made_again_at_once_unless_just_tried() {
+        // The newest copy names a Blob the store does not have: due, as images are.
+        let lost = store(json!({ "backups": [{ "at": 1000, "blob": "gone", "size": 1 }] }));
+        assert_eq!(due(&lost, "a", 1000).len(), 1);
+        assert!(due(&lost, "b", 1000).is_empty());
+        // Its Blob is there: nothing to do until the hour is up.
+        let there = store(json!({ "backups": [{ "at": 1000, "blob": "x", "size": 1 }] }));
+        assert!(due(&there, "a", 1000).is_empty());
+        // An S3 object is never looked for in the blob store.
+        let object = store(json!({ "backups": [{ "at": 1000, "object": "d/n-1.tar", "size": 1 }] }));
+        assert!(due(&object, "a", 1000).is_empty());
+        // A try that failed is not repeated for ten minutes, then is.
+        let tried = store(json!({ "backups": [{ "at": 1000, "blob": "gone", "size": 1 }], "tried": 1000 }));
+        assert!(due(&tried, "a", 1599).is_empty());
+        assert_eq!(due(&tried, "a", 1600).len(), 1);
+    }
+
+    #[test]
+    fn an_archive_over_what_one_s3_put_takes_is_refused_by_name_before_it_is_sent() {
+        assert_eq!(too_big_for_one_put(5, Some(5)), None);
+        assert_eq!(too_big_for_one_put(6, None), None, "an endpoint not held to a limit");
+        let why = too_big_for_one_put(6, Some(5)).expect("refused");
+        assert!(why.contains("6 bytes") && why.contains("5 bytes"), "{why}");
+    }
+
+    #[test]
+    fn a_backup_refused_for_its_size_waits_its_every_not_ten_minutes() {
+        let refused =
+            store(json!({ "backups": [{ "at": 1000, "blob": "x", "size": 1 }], "tried": 2000, "oversize": true }));
+        assert!(due(&refused, "a", 2000 + 3599).is_empty());
+        assert_eq!(due(&refused, "a", 2000 + 3600).len(), 1);
+        // Any other failure is tried again in ten minutes, as before.
+        let other = store(json!({ "backups": [{ "at": 1000, "blob": "x", "size": 1 }], "tried": 2000 }));
+        assert_eq!(due(&other, "a", 2600).len(), 1);
+        // The same wait when the newest copy's Blob is gone: a refused archive is not read again sooner.
+        let gone =
+            store(json!({ "backups": [{ "at": 1000, "blob": "gone", "size": 1 }], "tried": 2000, "oversize": true }));
+        assert!(due(&gone, "a", 2000 + 3599).is_empty());
+        assert_eq!(due(&gone, "a", 2000 + 3600).len(), 1);
+    }
+
+    #[test]
+    fn single_put_limit_is_held_to_on_aws_only() {
+        assert_eq!(single_put_limit("https://s3.us-east-1.amazonaws.com"), Some(5 << 30));
+        assert_eq!(single_put_limit("https://bucket.s3.amazonaws.com:443"), Some(5 << 30));
+        assert_eq!(single_put_limit("https://s3.example.org"), None);
+        assert_eq!(single_put_limit("https://minio.lan:9000"), None);
+        assert_eq!(single_put_limit("https://amazonaws.com.evil.example"), None);
+        assert_eq!(
+            single_put_limit("https://s3.cn-north-1.amazonaws.com.cn"),
+            Some(5 << 30)
+        );
+        assert_eq!(
+            single_put_limit("https://bucket.s3.amazonaws.com.cn:443"),
+            Some(5 << 30)
+        );
+        assert_eq!(single_put_limit("https://amazonaws.com.cn.evil.example"), None);
+    }
+
+    #[test]
+    fn a_dead_entry_does_not_push_out_the_good_copy_it_keeps_a_place_from() {
+        let store = store(json!({}));
+        // The newest copy's Blob is gone; the good one before it must stay with the new one (keep 2).
+        let entries = vec![
+            json!({ "at": 1, "blob": "x", "size": 1 }),
+            json!({ "at": 2, "blob": "gone", "size": 1 }),
+        ];
+        let live = restorable(&store, "default", entries);
+        let (now_kept, gone) = kept(live, json!({ "at": 3, "blob": "y", "size": 1 }), 2);
+        let ats: Vec<u64> = now_kept.iter().map(|e| e["at"].as_u64().unwrap()).collect();
+        assert_eq!(ats, [1, 3]);
+        assert!(gone.is_empty(), "the good copy is let go: {gone:?}");
+    }
+
+    #[tokio::test]
+    async fn an_archive_over_the_limit_is_refused_before_any_put_and_another_store_is_not_held_to_it() {
+        let (bucket, objects) = fake_s3().await;
+        let blobs = temp("upload");
+        std::fs::write(blobs.join("blob"), vec![7u8; 100]).unwrap();
+        let refused = upload(&bucket, &blobs, "blob", "k/n-1.tar", 100, Some(10))
+            .await
+            .unwrap_err();
+        assert!(refused.oversize, "{refused:?}");
+        assert!(
+            refused.why.contains("100 bytes") && refused.why.contains("10 bytes"),
+            "{}",
+            refused.why
+        );
+        assert!(objects.lock().unwrap().is_empty(), "a PUT was sent");
+        upload(&bucket, &blobs, "blob", "k/n-1.tar", 100, None).await.unwrap();
+        assert_eq!(
+            objects.lock().unwrap().get("/examplebucket/k/n-1.tar").map(Vec::len),
+            Some(100)
+        );
+        let _ = std::fs::remove_dir_all(&blobs);
+    }
+
+    #[test]
     fn backups_asked_now_runs_once_even_after_a_failure() {
         let job = |asked: u64, tried: u64, made: u64| {
             store(json!({
@@ -1531,6 +1759,73 @@ mod tests {
         assert!(!scheduled("0 0 1 * *", 0, 10 * 86400));
         assert!(scheduled("0 0 1 * *", 0, 31 * 86400 + 59));
         assert!(!scheduled("0 0 1 * *", 31 * 86400, 31 * 86400 + 59));
+    }
+
+    /// A Backup stored with an `every` under an hour (an older version took it), or a schedule that
+    /// fires every minute, is still run no more often than an hour: one archive of a volume at a
+    /// time on a node is not a loop that holds the others back.
+    #[test]
+    fn a_backup_stored_too_often_is_run_no_more_than_hourly() {
+        let stored = |spec: Value| {
+            let mut store = store(json!({"backups":[{"at":100}]}));
+            let mut backup = store.get("Backup/default/nightly").unwrap().clone();
+            backup.spec = spec;
+            store.apply(backup).unwrap();
+            store
+        };
+        let fast = stored(json!({"volume":"data","every":"1s"}));
+        assert!(due(&fast, "a", 100 + 60).is_empty(), "every second is an hour's wait");
+        assert_eq!(due(&fast, "a", 100 + BACKUP_MIN_EVERY).len(), 1);
+        // An old interval also must not re-create an oversized archive every second.
+        let mut refused = fast;
+        refused
+            .set_status("Backup/default/nightly", Some(json!({"tried":100,"oversize":true})))
+            .unwrap();
+        assert!(
+            due(&refused, "a", 100 + 60).is_empty(),
+            "a failed large archive still waits an hour"
+        );
+        assert_eq!(due(&refused, "a", 100 + BACKUP_MIN_EVERY).len(), 1);
+        let minutely = stored(json!({"volume":"data","schedule":"* * * * *"}));
+        assert!(
+            due(&minutely, "a", 100 + 60).is_empty(),
+            "a schedule runs once an hour at most"
+        );
+        assert_eq!(due(&minutely, "a", 100 + BACKUP_MIN_EVERY).len(), 1);
+    }
+
+    /// A schedule's instant that falls inside the minimum since the last copy is delayed until the
+    /// minimum has passed, not lost. Rounds are ten seconds apart, `checked` moving as `run` moves
+    /// it, and each copy made becomes the last one. An hourly schedule stays hourly; a daily one
+    /// still runs after a copy made by hand.
+    #[test]
+    fn a_schedule_held_back_by_the_minimum_is_delayed_not_lost() {
+        let rounds = |mut store: Store, from: u64, to: u64| -> Vec<u64> {
+            let (mut checked, mut made) = (0, Vec::new());
+            for now in (from..to).step_by(10) {
+                let jobs = due_after(&store, "a", checked, now);
+                checked = now;
+                if !jobs.is_empty() {
+                    made.push(now);
+                    let status = json!({ "backups": [{ "at": now }] });
+                    store.set_status("Backup/default/nightly", Some(status)).unwrap();
+                }
+            }
+            made
+        };
+        let scheduled_as = |status: Value, schedule: &str| {
+            let mut store = store(status);
+            let mut backup = store.get("Backup/default/nightly").unwrap().clone();
+            backup.spec = json!({"volume":"data","schedule":schedule});
+            store.apply(backup).unwrap();
+            store
+        };
+        // The last copy at 11:00:07; rounds on the 3 s grid, so 12:00:03 is 3596 s after it.
+        let hourly = scheduled_as(json!({"backups":[{"at":39607}]}), "0 * * * *");
+        assert_eq!(rounds(hourly, 39613, 46820), vec![43203, 46803]);
+        // A manual copy at 02:30; the 03:00 copy is held back until 03:30, then made.
+        let daily = scheduled_as(json!({"backups":[{"at":9000}]}), "0 3 * * *");
+        assert_eq!(rounds(daily, 9003, 12700), vec![12603]);
     }
 
     #[test]
@@ -2399,6 +2694,7 @@ mod tests {
             },
             spec: serde_json::from_value(json!({ "volume": "data", "every": "24h" })).unwrap(),
             backups: vec![],
+            oversize: false,
         };
         for blob in [&theirs, &hand, &own] {
             forget(&shared, &job, &json!({ "at": 1, "size": 2, "blob": blob }))

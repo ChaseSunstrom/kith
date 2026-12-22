@@ -5482,6 +5482,21 @@ mod tests {
             .clone()
     }
 
+    /// `unlock` of a forgotten key takes the key away (it is a Delete), so the node, which
+    /// gives its key again as a new node does, is the one to hold it: the store side of what
+    /// netboot.sh used to check through a live machine (T-1339).
+    #[tokio::test]
+    async fn unlock_of_a_forgotten_key_takes_it_away() {
+        let forgotten = json!({ "id": "aa", "forgotten": true, "duress": "d1", "duressAll": "d2" });
+        let (_dir, shared) = holding("unlock-forgotten", forgotten).await;
+        let (status, said) = locked(&shared, "unlock").await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert!(
+            shared.store.lock().unwrap().store.get("NodeKey/n").is_none(),
+            "the forgotten key is still held"
+        );
+    }
+
     /// A leaked per-node duress code is revoked while the key is forgotten (T-0879): that
     /// takes the node's own code and nothing else, and the key stays forgotten; the other
     /// actions on a forgotten key are refused as before, and a wiped key has no code to take.

@@ -156,9 +156,10 @@ know:
 
 - One node rotates at a time in a cluster, and only with a peer reached; a node with none is
   refused (it would have nothing to prove the new key with). A node waits while another's rotation
-  is under way (it says a `next`), two minutes at most. Name the rotation on one Node at a time:
-  two that start in the same moment can each switch with no key to call the other by, and both
-  revert after two minutes and say `failed` (no node is left without a key).
+  is under way (it says a `next`), two minutes at most. Two rotations named in the same apply do not
+  both switch: the one named first goes on, and the other takes its new key away and waits for it,
+  then starts again under its own name. On the first passes after a kithd start, a rotation waits
+  for its peers' handshakes for two minutes before it is given up.
 - Every peer that is reached has to take the new key. One on an older kithd, which does not, makes
   the rotation revert after two minutes: update the cluster's kithd first. A peer that says a
   `next` and never finishes holds the others back for two minutes, no longer.
@@ -285,7 +286,12 @@ A Service also has an IPv4 address, `status.addressV4`, for a client with no IPv
 it the first free address of the Service range (`--service-range ADDRESS/BITS` or
 `KITH_SERVICE_RANGE`, default `100.87.0.0/16`; give every node the same one), and the Service's name
 answers it as an A record beside the AAAA. kithd holds it on the loopback as a /32 and relays a
-connection to it as it does one to the mesh address. The range is
+connection to it as it does one to the mesh address. On a node with `--ingress`, ports 80 and 443
+of that address are the ingress's (as those of the mesh address are): a connection to them is
+relayed to the Service from a mesh peer, a pod, or a client on the node's own loopback or a Service
+address, and from a person of the people's ranges where the node serves people (as on the other
+ports); a connection from any other address is closed. A pod reaches those addresses on both
+families, as it reaches the others. The range is
 refused if it overlaps the pod range, the people ranges or a network a link of the node holds (a
 default that overlaps is dropped with a warning: that node serves no IPv4 for Services and answers
 no A record, the others do). The default `100.87.0.0/16` is inside `100.64.0.0/10`, the shared
@@ -327,10 +333,13 @@ Existing resources remain readable after an upgrade.
   once and relays everything.
 
 A `NetworkPolicy` decides who may connect to the Workloads it selects through a Service: the
-first ingress rule that fits wins, none means refused. A connection to a node's own address
-bypasses the ingress rules. A `cidr` must be an address and a length within its family
-(`10.0.0.0/8`, `fd00::/8`; not IPv4 written as IPv6, and IPv6 only on ingress, where a caller
-comes from a mesh address), or the policy is refused when it is submitted. One already stored
+first ingress rule that fits wins, none means refused. A published port (`publish`) is held to
+them too, for its LAN clients, whose addresses are IPv4. A LAN client names no node, so a deny
+by `node` keeps every such client out (the status says `partial` for it). A `cidr` must be an address and a length
+within its family (`10.0.0.0/8`, `fd00::/8`; not IPv4 written as IPv6), or the policy is refused
+when it is submitted. On ingress a Service's caller comes from a mesh (IPv6) address, which no
+IPv4 `cidr` matches: a deny of one keeps those callers out, and the status says `partial` for it.
+One already stored
 (a log replays what an older version took) whose `cidr` cannot be read fails closed: in a deny
 it keeps everything out, in an allow it lets nothing in, and the status says `partial`. A deny
 of a `node` on a node with no cluster has no node address to keep out and is left out. Its
@@ -345,7 +354,8 @@ egress rules, which decide where a pod may connect, are below.
   address on its link is dropped. Exec and VM Workloads are not held, and nothing is written
   when kithd is not root. Peers are a `node` or a `cidr`; peers by `namespace` or `selector`
   cannot be told apart yet (an allow rule fits nobody, a deny rule everybody), and the status
-  says `partial` and why until every rule is written on the node, then `enforced`. Not tested:
+  says `partial` and why until every rule is written on the node, then `enforced`. Where kithd is not
+root, or the policy selects an exec or VM Workload or Job (not held), it stays `partial`. Not tested:
   a policy changing under a running pod; access returning after the policy is deleted.
 
 ### Scale to zero: a Service that lets its Workload sleep
@@ -431,7 +441,11 @@ port 80 redirects. The ports need CAP_NET_BIND_SERVICE.
   Service's status, and makes a new one in the last third of its life. The signer is a LAN CA,
   apart from the cluster's root: its own key (which never leaves that node) and a certificate
   with X.509 name constraints for the cluster's LAN domains, `home.arpa`, `lan`, `internal` and
-  `local` unless a Cluster's `spec.lanDomains` names others. `kith ca export [FILE]`, run on the
+  `local` unless a Cluster's `spec.lanDomains` names others. Those must be domains you own: a
+  single label outside the four (`com`) and a public suffix from a short list (`co.uk`, `com.au`
+  and ten more) are refused, because a CA a phone trusts would sign for a whole public domain. The
+  list is partial: a multi-label public suffix it does not have, such as `ac.kr`, is not detected,
+  so never name one. `kith ca export [FILE]`, run on the
   CA's node, writes that certificate (never a key) for a phone or laptop to trust once; a device
   that trusts it takes nothing outside those domains from it. Change the domains and the CA's
   certificate is made again (another serial, the same key): on each device remove the old
@@ -918,7 +932,9 @@ spec:
   under it; `answer: unspecified` gives `0.0.0.0`/`::` instead of NXDOMAIN. The cluster's own
   names are answered first.
 - `kith get dnsblocklist` says `loaded` or why not; `-o yaml` gives names, skipped lines and
-  last read. A failed fetch or a `sha256` mismatch keeps the last good list.
+  last read. A failed fetch or a `sha256` mismatch keeps the last good list. A list that holds names
+  but does not fit the node's bound, as the lists before it in order fill it, says `error` and is not
+  served; it is served again when room frees. A ConfigMap list is read again when its ConfigMap changes.
 - Fetches are https only, never to the node's own networks, no redirects, 32 MiB at most; the
   list's host sees each node ask. At most 1,000,000 names per node (8 bytes each), memory only.
   A CNAME alias of a listed name is not blocked unless listed too.

@@ -20,7 +20,7 @@
 // other lost no byte, and was slower on small turns (kernel 6.18 passes each
 // redirected segment through a worker): 74k kept requests a second where this has 81k.
 
-mod connect;
+pub(crate) mod connect;
 // (A Service's IPv4 address: its allocation, its loopback address and what the DNS answers.)
 pub mod v4;
 // (One link to each node that takes them, opened by `Proxy::linked`; its receiving end is `receive`.)
@@ -49,7 +49,7 @@ use kith_api::store::Store;
 use kith_mesh::pod::{Egress, Range};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -239,8 +239,50 @@ fn ready_on<'a>(workload: &'a Resource, down: &BTreeSet<&str>) -> BTreeMap<(u32,
 fn open_keys(
     listening: &BTreeMap<(IpAddr, u16), Vec<tokio::task::JoinHandle<()>>>,
     relay: Option<(IpAddr, u16)>,
+    held_by_ingress: &BTreeSet<(IpAddr, u16)>,
 ) -> Vec<(IpAddr, u16)> {
-    listening.keys().copied().filter(|key| Some(*key) != relay).collect()
+    // (The ingress's, of either family: it hands their connections on to the Services, as ours.)
+    listening
+        .keys()
+        .copied()
+        .filter(|key| Some(*key) != relay)
+        .chain(held_by_ingress.iter().copied())
+        .collect()
+}
+
+/// The keys of `keys` on ports 80 and 443 that the ingress has while `elsewhere`: it binds them
+/// dual-stack, so a listener of kithd's on one of them, IPv4 included, would clash with it (T-1759).
+fn ingress_keys(keys: &BTreeSet<(IpAddr, u16)>, elsewhere: bool) -> BTreeSet<(IpAddr, u16)> {
+    keys.iter()
+        .copied()
+        .filter(|(_, port)| elsewhere && [443, 80].contains(port))
+        .collect()
+}
+
+/// The Service key a connection the ingress handed over is for: an IPv4 Service address arrives
+/// as an IPv4-mapped one, and is that key.
+fn stray_key(at: SocketAddrV6) -> (IpAddr, u16) {
+    match at.ip().to_ipv4_mapped() {
+        Some(v4) => (IpAddr::V4(v4), at.port()),
+        None => (IpAddr::V6(*at.ip()), at.port()),
+    }
+}
+
+/// How long a refused stray waits before its refusal is logged again.
+const REFUSED_LOG: Duration = Duration::from_secs(60);
+/// When a refused stray was last logged (see [`stray_log_due`]).
+static REFUSED_STRAY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether a refused stray may be logged now: once in each [`REFUSED_LOG`], by the time `last` holds.
+fn stray_log_due(last: &Mutex<Option<std::time::Instant>>, now: std::time::Instant) -> bool {
+    let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match *last {
+        Some(at) if now.saturating_duration_since(at) < REFUSED_LOG => false,
+        _ => {
+            *last = Some(now);
+            true
+        }
+    }
 }
 
 /// The port of `workload` a connection to the Service port `port` goes to.
@@ -350,10 +392,16 @@ pub fn admits(store: &Store, workload: &str, node: Option<&str>, from: IpAddr, p
         for rule in &spec.ingress {
             let allow = rule.action == PolicyAction::Allow;
             let fits = |peer: &Peer| {
-                if !allow && unreadable(peer, true) {
+                if !allow && unreadable(peer, Some(from)) {
                     return true;
                 }
-                let here = peer.node.as_deref().is_none_or(|name| Some(name) == node);
+                let here = match peer.node.as_deref() {
+                    None => true,
+                    // (A LAN client of a published port is named by no node: a deny by one keeps it out,
+                    // and an allow admits it by none.)
+                    Some(_) if node.is_none() && from.is_ipv4() => !allow,
+                    Some(name) => Some(name) == node,
+                };
                 let there = peer.cidr.as_deref().is_none_or(|cidr| within_cidr(cidr, from));
                 here && there && (told_apart(peer) || !allow)
             };
@@ -403,11 +451,16 @@ const EVERYTHING: [(IpAddr, u8); 2] = [
     (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
 ];
 
-/// Does the peer name a `cidr` that cannot be read, or that nothing is matched by: IPv4 on
-/// `ingress` (a caller comes from an IPv6 mesh address)? The API refuses one; this is one stored
-/// before it did. In a deny it fits everything (it must never fail open), in an allow nothing.
-fn unreadable(peer: &Peer, ingress: bool) -> bool {
-    let unmatched = |cidr: &str| parse_cidr(cidr).is_none_or(|(address, _)| ingress && address.is_ipv4());
+/// Does the peer name a `cidr` that cannot be read, or that a caller of `from` is not matched by
+/// at all? (`from`: the ingress caller, `None` for an egress rule.) A mesh caller comes from an
+/// IPv6 address, which no IPv4 cidr matches: a deny of one keeps it out, as a stored one always
+/// did (it must never fail open). A LAN client of a published port is IPv4, and an IPv4 cidr
+/// matches it as any other. In a deny such a peer fits everything, in an allow nothing.
+fn unreadable(peer: &Peer, from: Option<IpAddr>) -> bool {
+    let unmatched = |cidr: &str| match parse_cidr(cidr) {
+        None => true,
+        Some((address, _)) => matches!(from, Some(IpAddr::V6(_))) && address.is_ipv4(),
+    };
     peer.cidr.as_deref().is_some_and(unmatched)
 }
 
@@ -418,7 +471,7 @@ fn egress_rule(rule: &PolicyRule, prefix: Option<Ipv6Addr>) -> Option<Egress> {
         if allow && !told_apart(peer) {
             continue;
         }
-        if !allow && unreadable(peer, false) {
+        if !allow && unreadable(peer, None) {
             to.extend(EVERYTHING);
             continue;
         }
@@ -451,9 +504,49 @@ fn policies<'a>(store: &'a Store, target: &'a Resource) -> impl Iterator<Item = 
     })
 }
 
+/// What this node holds of a policy, beyond the policy: `root` (kithd is root, the only one that
+/// writes its egress rules), `selects_unheld` (the policy selects a Workload or Job with an exec or
+/// VM template, whose pods are not held: [`selects_unheld`]), and `publishes` (it selects one that
+/// publishes a port: [`selects_publishing`]).
+#[derive(Clone, Copy)]
+struct Held {
+    root: bool,
+    selects_unheld: bool,
+    publishes: bool,
+}
+
+/// Whether `policy` selects a Workload or Job of its namespace whose template `holds` is true of.
+fn selects_template(store: &Store, policy: &Resource, holds: impl Fn(&kith_api::kinds::Template) -> bool) -> bool {
+    let Ok(spec) = serde_json::from_value::<NetworkPolicySpec>(policy.spec.clone()) else {
+        return false;
+    };
+    ["Workload", "Job"]
+        .into_iter()
+        .flat_map(|kind| store.list(Some(kind)))
+        .any(|target| {
+            let has = |(label, value): (&String, &String)| target.metadata.labels.get(label) == Some(value);
+            let holds = crate::controller::template_of(target).is_ok_and(|(template, _)| holds(&template));
+            namespace(policy) == namespace(target) && spec.selector.iter().all(has) && holds
+        })
+}
+
+/// Whether `policy` selects a Workload or Job with an exec or VM template: the egress rules are not
+/// written for those pods, so the policy's egress is not enforced for them.
+fn selects_unheld(store: &Store, policy: &Resource) -> bool {
+    selects_template(store, policy, |t| !t.exec.is_empty() || !t.vms.is_empty())
+}
+
+/// Whether `policy` selects a Workload or Job that publishes a port (`publish: true`), whose LAN
+/// clients its ingress rules are matched against ([`admits`]).
+fn selects_publishing(store: &Store, policy: &Resource) -> bool {
+    selects_template(store, policy, |t| {
+        t.containers().any(|c| c.ports.iter().any(|p| p.publish == Some(true)))
+    })
+}
+
 /// What a NetworkPolicy's status is to be told, if it is not already.
-fn policy_unsaid(policy: &Resource, unsent: bool) -> Option<serde_json::Map<String, Value>> {
-    let report = policy_report(policy, unsent);
+fn policy_unsaid(policy: &Resource, unsent: bool, held: Held) -> Option<serde_json::Map<String, Value>> {
+    let report = policy_report(policy, unsent, held);
     if policy.status.as_ref() == Some(&report) {
         return None;
     }
@@ -463,10 +556,16 @@ fn policy_unsaid(policy: &Resource, unsent: bool) -> Option<serde_json::Map<Stri
     Some(fields)
 }
 
+/// Every peer of the rules, in their order.
+fn peers_of(rules: &[PolicyRule]) -> Vec<&Peer> {
+    rules.iter().flat_map(|rule| &rule.peers).collect()
+}
+
 /// What a NetworkPolicy's status says: whether all of it is enforced. `unsent`: this node's
 /// pods' tables could not be made again for a change of rules (`Pods::unsent`): a policy with
-/// egress rules is then not enforced for them yet.
-fn policy_report(policy: &Resource, unsent: bool) -> Value {
+/// egress rules is then not enforced for them yet. `held`: what this node writes of the egress
+/// rules (see [`Held`]): a policy with egress rules is not enforced where they are not written.
+fn policy_report(policy: &Resource, unsent: bool, held: Held) -> Value {
     // (`policies` skips one that cannot be read: the pods it was meant for are not held by it.)
     let Ok(spec) = serde_json::from_value::<NetworkPolicySpec>(policy.spec.clone()) else {
         return json!({ "state": "error", "message": "cannot read this NetworkPolicy: it holds no pod" });
@@ -474,6 +573,20 @@ fn policy_report(policy: &Resource, unsent: bool) -> Value {
     let mut gaps = Vec::new();
     if unsent && !spec.egress.is_empty() {
         gaps.push("egress not enforced yet: this node could not write its pods' rules (tried again)");
+    }
+    if !spec.egress.is_empty() && !held.root {
+        gaps.push("egress not enforced: nothing is written when kithd is not root");
+    }
+    if !spec.egress.is_empty() && held.selects_unheld {
+        gaps.push("egress not enforced for an exec or VM Workload or Job: its pods are not held");
+    }
+    // (A LAN client of a published port names no node: a deny by one keeps every such client out.)
+    let denies_node = spec
+        .ingress
+        .iter()
+        .any(|rule| rule.action != PolicyAction::Allow && rule.peers.iter().any(|peer| peer.node.is_some()));
+    if held.publishes && denies_node {
+        gaps.push("a deny by node keeps every LAN client of a published port out: no node is named for one");
     }
     // (Egress is enforced for a Workload's pods, by `egress_of`'s rules: a pod it holds
     // reaches only what they allow, its DNS included.)
@@ -489,14 +602,18 @@ fn policy_report(policy: &Resource, unsent: bool) -> Value {
              an allow rule lets none of them in, a deny rule keeps everybody out",
         );
     }
-    let cannot = |rules: &[PolicyRule], ingress| {
-        rules
-            .iter()
-            .flat_map(|rule| &rule.peers)
-            .any(|p| unreadable(p, ingress))
-    };
-    if cannot(&spec.ingress, true) || cannot(&spec.egress, false) {
+    let (ingress, egress) = (peers_of(&spec.ingress), peers_of(&spec.egress));
+    let unread = |p: &&Peer| p.cidr.as_deref().is_some_and(|cidr| parse_cidr(cidr).is_none());
+    if ingress.iter().any(unread) || egress.iter().any(unread) {
         gaps.push("a cidr cannot be read: a deny rule keeps everybody out, an allow rule lets nobody in");
+    }
+    // (A mesh caller comes from IPv6: an IPv4 cidr on ingress matches none of them, and is not
+    // unreadable for the published ports' LAN clients.)
+    let mesh_unmatched = |p: &&Peer| unreadable(p, Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+    if ingress.iter().any(|p| mesh_unmatched(p) && !unread(p)) {
+        gaps.push(
+            "an IPv4 cidr on ingress matches no mesh caller (IPv6): a deny keeps those out, an allow lets none in",
+        );
     }
     match gaps.is_empty() {
         // (A message from before has to go: fields that are not written stay.)
@@ -730,6 +847,7 @@ impl Proxy {
             if link.streams() >= receive::STREAMS {
                 return Ok(None);
             }
+            let heard = link.heard();
             let Ok(mut stream) = link.open() else { continue };
             if stream.tx.write(&asking).await.is_err() {
                 continue;
@@ -743,7 +861,10 @@ impl Proxy {
             if !link.is_down() && e.kind() == std::io::ErrorKind::ConnectionReset {
                 return Err(e);
             }
-            if e.kind() == std::io::ErrorKind::TimedOut {
+            // (A link that heard from its node since the asking is moving: its other streams'
+            // bytes are not held up by this one's late answer, so it stays up. The asking is
+            // still `unanswered`: a client that spoke is Lost, one that did not goes on.)
+            if e.kind() == std::io::ErrorKind::TimedOut && link.heard() == heard {
                 link.close();
             }
             match unanswered(e, link.is_down() && attempt == 0, !early.is_empty()) {
@@ -853,6 +974,32 @@ impl Proxy {
                 (IpAddr::V4(_), _) => None,
             },
             _ => self.serving.take(from),
+        }
+    }
+
+    /// Apply the Service listener's source check after converting IPv4-mapped addresses.
+    /// For a person, `place` then checks the requested Service and port against their list.
+    fn stray_takes(&self, from: Ipv6Addr) -> bool {
+        self.takes(IpAddr::V6(from).to_canonical(), true)
+    }
+
+    /// A connection the ingress handed over for a Service address on this node: served for the
+    /// Service it is to, when its source is taken (`stray_takes`), and closed otherwise.
+    async fn stray(&self, stream: TcpStream) {
+        let (Ok(SocketAddr::V6(at)), Ok(SocketAddr::V6(from))) = (stream.local_addr(), stream.peer_addr()) else {
+            return;
+        };
+        self.stray_from(stream, at, *from.ip()).await;
+    }
+
+    /// [`Proxy::stray`] with the source the connection is from given, as the ingress reports it.
+    async fn stray_from(&self, stream: TcpStream, at: SocketAddrV6, from: Ipv6Addr) {
+        if self.stray_takes(from) {
+            self.serve(stray_key(at), stream).await;
+        } else if stray_log_due(&REFUSED_STRAY, std::time::Instant::now()) {
+            eprintln!(
+                "kithd: services: a connection the ingress handed over from {from} is refused (not ours, nor a person)"
+            );
         }
     }
 
@@ -1576,14 +1723,8 @@ pub async fn run(
         let (proxy, elsewhere) = (proxy.clone(), elsewhere.clone());
         tokio::spawn(async move {
             while let Some(stream) = strays.recv().await {
-                let (Ok(SocketAddr::V6(at)), Ok(SocketAddr::V6(from))) = (stream.local_addr(), stream.peer_addr())
-                else {
-                    continue;
-                };
-                if kith_mesh::in_mesh(prefix, *from.ip()) {
-                    let proxy = proxy.clone();
-                    tokio::spawn(async move { proxy.serve((IpAddr::V6(*at.ip()), at.port()), stream).await });
-                }
+                let proxy = proxy.clone();
+                tokio::spawn(async move { proxy.stray(stream).await });
             }
             elsewhere.store(false, Ordering::Relaxed);
         })
@@ -1594,12 +1735,15 @@ pub async fn run(
     let mut generation = shared.generation.subscribe();
     // (A cgroup that was not there has no program an earlier kithd left.)
     let left = std::path::Path::new(connect::CGROUP).exists();
-    let attached = kith_dm_sys::netns_cookie().map(|netns| {
-        let attached = connect::attach(&[], netns);
-        (netns, attached.v6.and(Ok(attached.v4)))
-    });
-    let mut kernel = match attached {
-        Ok((netns, Ok(four))) => {
+    // (The root part makes the programs, and holds the node's network namespace: what it is told of
+    // the Services is what it checks the table against, so it is told first, T-1089.)
+    let services = crate::pods::service_range();
+    if let Err(e) = crate::root_part::set_services(prefix, services) {
+        eprintln!("kithd: services: {e}");
+    }
+    let attached = connect::attach_with(&[], crate::root_part::service_table);
+    let mut kernel = match (attached.v6, attached.v4) {
+        (Ok(()), four) => {
             eprintln!("kithd: services: the kernel passes connections to a replica here");
             // (Its IPv4 hook refused: the IPv6 one works, and the Services' IPv4 addresses are kithd's.)
             // (With a program an earlier kithd left, if there is one, it may still pass: tried to empty each round.)
@@ -1613,16 +1757,16 @@ pub async fn run(
                     "kithd: services: the kernel's IPv4 program: {e}: kithd passes the connections to a Service's IPv4 address itself"
                 );
             }
-            Kernel::Has(netns, Vec::new(), no4)
+            Kernel::Has(Vec::new(), no4)
         }
-        Ok((netns, Err(e))) if left => {
+        (Err(e), _) if left => {
             eprintln!(
                 "kithd: services: kithd passes every connection itself: {e}; the kernel's program an earlier \
                  kithd left may still pass connections to a replica here, until it is emptied (tried again each round)"
             );
-            Kernel::Stuck(netns)
+            Kernel::Stuck
         }
-        Ok((_, Err(e))) | Err(e) => {
+        (Err(e), _) => {
             eprintln!("kithd: services: kithd passes every connection itself: {e}");
             Kernel::Off
         }
@@ -1637,10 +1781,8 @@ pub async fn run(
         .clone();
     let mut probed = BTreeMap::new();
     // (With no mesh: the Services' addresses on the loopback; and the listeners that could not bind, said once.)
-    let mut on_loopback = Loopback::new(prefix);
     // (The Services' IPv4 addresses are on the loopback with a mesh too: the mesh holds none.)
-    let services = crate::pods::service_range();
-    let mut on_loopback4 = services.map(v4::Loopback::new);
+    let mut on_loopback = Loopback::default();
     let mut unbound = BTreeSet::new();
     let mut mesh_port = shared.mesh_port.subscribe();
     let mut port = *mesh_port.borrow_and_update();
@@ -1654,7 +1796,7 @@ pub async fn run(
             listening.clear();
             unbound.clear();
             if port.is_some() {
-                on_loopback.hold(&BTreeSet::new());
+                on_loopback.hold(BTreeSet::new(), on_loopback.v4.clone());
             }
         }
         let relay = port.map(|port| (IpAddr::V6(me), port));
@@ -1704,8 +1846,14 @@ pub async fn run(
                     None => reports.push((key, fields)),
                 }
             }
+            let root = nix::unistd::getuid().is_root();
             for policy in state.store.list(Some("NetworkPolicy")) {
-                reports.extend(policy_unsaid(policy, unsent).map(|fields| (policy.key(), fields)));
+                let held = Held {
+                    root,
+                    selects_unheld: selects_unheld(&state.store, policy),
+                    publishes: selects_publishing(&state.store, policy),
+                };
+                reports.extend(policy_unsaid(policy, unsent, held).map(|fields| (policy.key(), fields)));
             }
             // (Without a cluster nothing tells the Workload to sleep or wake: none is held.)
             let ports = if shared.cluster.is_some() {
@@ -1716,7 +1864,7 @@ pub async fn run(
             proxy.naps.set(ports);
             let mut plans = match kernel {
                 Kernel::Has(..) => kernel_plan(&state.store, &table, proxy.me()),
-                Kernel::Off | Kernel::Stuck(_) => Vec::new(),
+                Kernel::Off | Kernel::Stuck => Vec::new(),
             };
             // (The kernel passes a connection past kithd, which would not meet it: a Service
             // that may sleep is kithd's.)
@@ -1729,7 +1877,7 @@ pub async fn run(
         // what is added waits for this round's table, with the ports to kithd in it.)
         let asked = where_asked(&shared, &plans);
         let mut kept = kernel_entries(&plans, &mut probed, &asked, &mut Table::new());
-        kept.retain(|entry| matches!(&kernel, Kernel::Has(_, last, _) if last.contains(entry)));
+        kept.retain(|entry| matches!(&kernel, Kernel::Has(last, _) if last.contains(entry)));
         install(&mut kernel, kept, &listening);
         let metrics = shared.raft.metrics().borrow().clone();
         if metrics.current_leader == Some(metrics.id) && !reports.is_empty() {
@@ -1758,8 +1906,9 @@ pub async fn run(
             })
             .collect();
         let elsewhere = elsewhere.load(Ordering::Relaxed);
-        // (The ingress has these ports of the IPv6 addresses only.)
-        keys.retain(|(at, port)| !(elsewhere && at.is_ipv6() && [443, 80].contains(port)));
+        // (The ingress has these ports, of the IPv4 and the IPv6 addresses alike: they are not listened on here.)
+        let held_by_ingress = ingress_keys(&keys, elsewhere);
+        keys.retain(|key| !held_by_ingress.contains(key));
         // (No thread, and no listener, before there is a Service: a node that has none
         // has nothing to pass on, and nothing on it waits.)
         if threads.is_empty() && !wanted.is_empty() {
@@ -1770,12 +1919,15 @@ pub async fn run(
         }
         // With no mesh to carry them, the Services' addresses are on the loopback: a pod's
         // connection to one arrives there, and kithd listens on it (T-0723).
-        if port.is_none() {
-            on_loopback.hold(&wanted_at);
-        }
-        if let Some(on_loopback4) = &mut on_loopback4 {
-            on_loopback4.hold(&v4::wanted(&wanted));
-        }
+        let six = match port {
+            None => wanted_at,
+            Some(_) => BTreeSet::new(),
+        };
+        let four = match services {
+            Some(_) => v4::wanted(&wanted),
+            None => BTreeSet::new(),
+        };
+        on_loopback.hold(six, four);
         proxy.turns.keep(&wanted);
         proxy.forget();
         *proxy.table.lock().expect("nothing panics holding the table") = wanted;
@@ -1829,7 +1981,7 @@ pub async fn run(
             listening.insert(key, tasks.collect());
         }
         // (Only what is listened on is open to the pods, the tables made again when that changes.)
-        crate::pods::open_to(&shared, open_keys(&listening, relay));
+        crate::pods::open_to(&shared, open_keys(&listening, relay, &held_by_ingress));
         install(&mut kernel, entries, &listening);
         let again = Duration::from_millis(if waiting { 500 } else { 5000 });
         tokio::select! {
@@ -1841,65 +1993,44 @@ pub async fn run(
         }
     }
     // (A kithd that is gone sends nothing the kernel's way: started again, it begins empty.)
-    if let Kernel::Has(netns, ..) | Kernel::Stuck(netns) = kernel {
-        let _ = connect::attach(&[], netns);
+    if let Kernel::Has(..) | Kernel::Stuck = kernel {
+        let _ = connect::attach_with(&[], crate::root_part::service_table);
     }
-    if port.is_none() {
-        on_loopback.hold(&BTreeSet::new());
-    }
-    if let Some(on_loopback4) = &mut on_loopback4 {
-        on_loopback4.hold(&BTreeSet::new());
-    }
+    on_loopback.hold(BTreeSet::new(), BTreeSet::new());
     listening
         .values()
         .flatten()
         .chain(&stray)
         .for_each(tokio::task::JoinHandle::abort);
+    // (Nothing is listened on now: no pod may reach what was, the next run begins empty.)
+    crate::pods::open_to(&shared, Vec::new());
 }
 
-/// With no mesh, the Services' addresses on the loopback (what the mesh's interface holds
-/// where there is one): the node's own, as a pod's connection to one is sent here, and kithd
-/// listens on it.
+/// The Services' addresses on this node's loopback, with no mesh to carry them (and the IPv4 ones
+/// always): the root part is asked to hold what is wanted, again only when what is wanted changes,
+/// and it is said once when that fails. The root part keeps what it holds, and takes off an earlier
+/// kithd's (T-1470).
+#[derive(Default)]
 struct Loopback {
-    prefix: Ipv6Addr,
-    /// The loopback's index, asked for once.
-    index: Option<u32>,
-    /// What this kithd put there.
-    held: BTreeSet<Ipv6Addr>,
-    /// Whether the Services' addresses an earlier kithd left (one killed) are taken off.
-    cleaned: bool,
+    /// What the root part was last asked to hold, and whether it held it.
+    v6: BTreeSet<Ipv6Addr>,
+    v4: BTreeSet<Ipv4Addr>,
+    held: bool,
     /// What was last said of a failure, said again only when it changes.
     told: Option<String>,
 }
 
-/// The Services' addresses of `prefix` among `present` that are not `wanted`: what a kithd
-/// that was killed left on the loopback.
-fn stale(prefix: Ipv6Addr, present: Vec<Ipv6Addr>, wanted: &BTreeSet<Ipv6Addr>) -> impl Iterator<Item = Ipv6Addr> {
-    let wanted = wanted.clone();
-    present
-        .into_iter()
-        .filter(move |at| kith_mesh::is_service_address(prefix, *at) && !wanted.contains(at))
-}
-
 impl Loopback {
-    fn new(prefix: Ipv6Addr) -> Self {
-        Loopback {
-            prefix,
-            index: None,
-            held: BTreeSet::new(),
-            cleaned: false,
-            told: None,
-        }
-    }
-
-    /// Make the Services' addresses on the loopback `wanted`, saying once what stops it.
-    /// With none wanted and none held (and the stale ones gone) it asks the kernel nothing.
-    fn hold(&mut self, wanted: &BTreeSet<Ipv6Addr>) {
-        if self.cleaned && self.held.is_empty() && wanted.is_empty() {
+    /// Make the Services' addresses `v6` and `v4` held on the loopback. The root part is not asked
+    /// when they are what it already holds.
+    fn hold(&mut self, v6: BTreeSet<Ipv6Addr>, v4: BTreeSet<Ipv4Addr>) {
+        if self.held && self.v6 == v6 && self.v4 == v4 {
             return;
         }
-        let held = self.try_hold(wanted).map_err(|e| e.to_string());
-        match held {
+        let asked = crate::root_part::service_addresses(&v6, &v4);
+        (self.v6, self.v4) = (v6, v4);
+        self.held = asked.is_ok();
+        match asked {
             Ok(()) => self.told = None,
             Err(e) if self.told.as_ref() != Some(&e) => {
                 eprintln!("kithd: services: their addresses on the loopback: {e}");
@@ -1908,25 +2039,19 @@ impl Loopback {
             Err(_) => {}
         }
     }
+}
 
-    fn try_hold(&mut self, wanted: &BTreeSet<Ipv6Addr>) -> std::io::Result<()> {
-        let index = match self.index {
-            Some(index) => index,
-            None => {
-                let index = kith_mesh::cards()?
-                    .1
-                    .ok_or_else(|| std::io::Error::other("no loopback"))?;
-                *self.index.insert(index)
-            }
-        };
-        if !self.cleaned {
-            // (Held, they are taken off below, with whatever else is not wanted.)
-            let present = kith_mesh::addresses6(index)?;
-            self.held.extend(stale(self.prefix, present, wanted));
-            self.cleaned = true;
-        }
-        kith_mesh::hold(index, &mut self.held, wanted)
-    }
+/// The Services' addresses of `prefix` among `present` that are not `wanted`: what a kithd
+/// that was killed left on the loopback.
+pub(crate) fn stale(
+    prefix: Ipv6Addr,
+    present: Vec<Ipv6Addr>,
+    wanted: &BTreeSet<Ipv6Addr>,
+) -> impl Iterator<Item = Ipv6Addr> {
+    let wanted = wanted.clone();
+    present
+        .into_iter()
+        .filter(move |at| kith_mesh::is_service_address(prefix, *at) && !wanted.contains(at))
 }
 
 /// The kernel's IPv4 program, apart from the IPv6 one.
@@ -1947,9 +2072,9 @@ enum Kernel {
     /// None: kithd passes every connection itself.
     Off,
     /// What it has, and what of its IPv4 program ([`V4`]).
-    Has(u64, Vec<connect::Entry>, V4),
+    Has(Vec<connect::Entry>, V4),
     /// One kithd could not empty: it may pass what kithd no longer knows of.
-    Stuck(u64),
+    Stuck,
 }
 
 /// The kernel's program, made again when what it passes changes: never sending a share to
@@ -1973,9 +2098,13 @@ fn install(
     entries: Vec<connect::Entry>,
     listening: &BTreeMap<(IpAddr, u16), Vec<tokio::task::JoinHandle<()>>>,
 ) {
-    install_with(kernel, entries, listening, &connect::put, &mut |text| {
-        eprintln!("{text}")
-    });
+    install_with(
+        kernel,
+        entries,
+        listening,
+        &crate::root_part::service_table,
+        &mut |text| eprintln!("{text}"),
+    );
 }
 
 /// [`install`] with `put` to put each program (`true` for the IPv4 one) and `say` to say what it
@@ -1984,13 +2113,13 @@ fn install_with(
     kernel: &mut Kernel,
     mut entries: Vec<connect::Entry>,
     listening: &BTreeMap<(IpAddr, u16), Vec<tokio::task::JoinHandle<()>>>,
-    put: &impl Fn(bool, &[u8]) -> std::io::Result<()>,
+    put: &impl Fn(bool, &[connect::Entry]) -> std::io::Result<()>,
     say: &mut impl FnMut(String),
 ) {
-    let (netns, last, v4) = match kernel {
+    let (last, v4) = match kernel {
         Kernel::Off => return,
-        Kernel::Stuck(netns) => {
-            if connect::attach_with(&[], *netns, put).all().is_ok() {
+        Kernel::Stuck => {
+            if connect::attach_with(&[], put).all().is_ok() {
                 say(
                     "kithd: services: the kernel's program is emptied at last: kithd passes every connection itself"
                         .into(),
@@ -1999,9 +2128,9 @@ fn install_with(
             }
             return;
         }
-        Kernel::Has(netns, last, v4) => (netns, last, v4),
+        Kernel::Has(last, v4) => (last, v4),
     };
-    if *v4 == V4::Stale && put(true, &connect::program4(&[], *netns)).is_ok() {
+    if *v4 == V4::Stale && put(true, &[]).is_ok() {
         say("kithd: services: the kernel's IPv4 program is emptied at last".into());
         *v4 = V4::Refused;
     }
@@ -2014,9 +2143,9 @@ fn install_with(
         return;
     }
     let said_v4 = *v4 != V4::Works;
-    let attached = connect::attach_with(&entries, *netns, put);
+    let attached = connect::attach_with(&entries, put);
     if let Err(e) = attached.v6 {
-        *kernel = match connect::attach_with(&[], *netns, put).all() {
+        *kernel = match connect::attach_with(&[], put).all() {
             Ok(()) => {
                 say(format!(
                     "kithd: services: kithd passes every connection itself: the kernel's program: {e}"
@@ -2028,7 +2157,7 @@ fn install_with(
                     "kithd: services: the kernel's program: {e}; nor could it be emptied ({left}): \
                      the one before may still pass connections to a replica here, until it is (tried again each round)"
                 ));
-                Kernel::Stuck(*netns)
+                Kernel::Stuck
             }
         };
         return;
@@ -2041,7 +2170,7 @@ fn install_with(
     if let Err(e) = attached.v4 {
         if !said_v4 {
             // (Emptied if it can be: the one before may still pass to a replica that is gone.)
-            let emptied = put(true, &connect::program4(&[], *netns));
+            let emptied = put(true, &[]);
             *v4 = if emptied.is_ok() { V4::Refused } else { V4::Stale };
             let then = match emptied {
                 Ok(()) => String::new(),
@@ -2279,6 +2408,191 @@ fn thread_by(
 mod tests {
     use super::*;
 
+    /// While the ingress has ports 80 and 443, kithd's listeners leave them to it on both families:
+    /// an IPv4 Service address's listener would clash with the ingress's dual-stack one (T-1759).
+    #[test]
+    fn a_service_address_on_80_or_443_is_the_ingress_s_while_it_is_elsewhere() {
+        let at = |text: &str| text.parse::<IpAddr>().unwrap();
+        let keys: BTreeSet<(IpAddr, u16)> = [
+            (at("100.87.0.5"), 443),
+            (at("100.87.0.5"), 80),
+            (at("100.87.0.5"), 8080),
+            (at("fd00::5"), 443),
+            (at("fd00::5"), 8080),
+        ]
+        .into_iter()
+        .collect();
+        let held = ingress_keys(&keys, true);
+        assert!(
+            held.contains(&(at("100.87.0.5"), 443)),
+            "the IPv4 443 is the ingress's: {held:?}"
+        );
+        assert!(
+            held.contains(&(at("100.87.0.5"), 80)),
+            "the IPv4 80 is the ingress's: {held:?}"
+        );
+        assert!(held.contains(&(at("fd00::5"), 443)));
+        assert_eq!(held.len(), 3, "only ports 80 and 443 are the ingress's: {held:?}");
+        assert!(
+            ingress_keys(&keys, false).is_empty(),
+            "nothing is the ingress's without it"
+        );
+    }
+
+    /// A connection the ingress hands over for an IPv4 Service address comes under its IPv4 key, and
+    /// is served from a source this node takes (`is_ours`): a mesh peer, a Service address held here,
+    /// the loopback. Never from an outside address (T-1759).
+    #[tokio::test]
+    async fn a_handed_over_connection_is_for_the_v4_key_and_served_from_our_sources_only() {
+        let proxy = proxy_of(
+            state_with_web("handed-over-v4").await,
+            8080,
+            "Workload/default/web",
+            None,
+        );
+        let mapped = |text: &str| SocketAddrV6::new(text.parse::<Ipv4Addr>().unwrap().to_ipv6_mapped(), 443, 0, 0);
+        assert_eq!(
+            stray_key(mapped("100.87.0.5")),
+            (IpAddr::V4("100.87.0.5".parse().unwrap()), 443)
+        );
+        let mesh = kith_mesh::node_address(proxy.prefix, "node-a");
+        assert_eq!(stray_key(SocketAddrV6::new(mesh, 443, 0, 0)), (IpAddr::V6(mesh), 443));
+
+        let held: Ipv4Addr = "100.87.0.5".parse().unwrap();
+        let backend = proxy.table.lock().unwrap().values().next().unwrap().clone();
+        proxy.table.lock().unwrap().insert((IpAddr::V4(held), 443), backend);
+        assert!(
+            proxy.stray_takes(held.to_ipv6_mapped()),
+            "a Service address held here is a source"
+        );
+        let peer = kith_mesh::node_address(proxy.prefix, "node-b");
+        assert!(proxy.stray_takes(peer), "a mesh peer is");
+        let loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        assert!(proxy.stray_takes(loopback), "this node's own IPv4 client is");
+        let outside = "203.0.113.7".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped();
+        assert!(!proxy.stray_takes(outside), "an outside IPv4 client is not");
+        assert!(
+            !proxy.stray_takes("2001:db8::7".parse().unwrap()),
+            "an outside IPv6 client is not"
+        );
+    }
+
+    /// A real IPv4 connection to a Service on port P, through the listener that takes both families
+    /// (the ingress's `[::]`), reaches its replica: what `stray` makes of the connection the ingress
+    /// hands over. Node b is an old one, which takes the line, says a byte and then answers (T-1759).
+    #[tokio::test]
+    async fn a_real_ipv4_connection_to_a_service_is_served_through_the_dual_stack_listener() {
+        let replica = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = replica.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut relay, _) = replica.accept().await.unwrap();
+            while relay.read_u8().await.unwrap() != b'\n' {}
+            relay.write_all(b"k").await.unwrap();
+            // (Answers once the client has said all, as a replica does.)
+            let mut said = Vec::new();
+            relay.read_to_end(&mut said).await.unwrap();
+            relay.write_all(b"answer").await.unwrap();
+            relay.shutdown().await.unwrap();
+        });
+        let proxy = proxy_to_b("dual-stack-v4", json!({ "port": 1 }), at).await;
+        let listener = TcpListener::bind("[::]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // (Node b's replica, the one the fake relay answers for: not this node's own 8080.)
+        proxy
+            .table
+            .lock()
+            .unwrap()
+            .insert((IpAddr::V4(Ipv4Addr::LOCALHOST), port), vec![on_b(AT_B)]);
+        let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let asking = async {
+            client.write_all(b"ping").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut heard = String::new();
+            client.read_to_string(&mut heard).await.unwrap();
+            heard
+        };
+        let (_, heard) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(proxy.stray(stream), asking)
+        })
+        .await
+        .expect("the connection ends");
+        assert_eq!(heard, "answer");
+    }
+
+    /// A node whose kithd is root and whose policies select no exec or VM Workload.
+    const ROOT_HELD: Held = Held {
+        root: true,
+        selects_unheld: false,
+        publishes: false,
+    };
+
+    /// A connection the ingress hands over from a person (of the people's ranges, with `--people`) is
+    /// served for its Service as the Service listeners serve a person: the ingress's port 443 and 80
+    /// are the people's too (T-1759 follow-up). Before, only the mesh and this node's own were let in.
+    #[tokio::test]
+    async fn a_handed_over_connection_from_a_person_is_served_for_its_service() {
+        let replica = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = replica.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut relay, _) = replica.accept().await.unwrap();
+            while relay.read_u8().await.unwrap() != b'\n' {}
+            relay.write_all(b"k").await.unwrap();
+            let mut said = Vec::new();
+            relay.read_to_end(&mut said).await.unwrap();
+            relay.write_all(b"answer").await.unwrap();
+            relay.shutdown().await.unwrap();
+        });
+        let mut proxy = proxy_to_b("handed-over-person", json!({ "port": 1 }), at).await;
+        let people64: Ipv6Addr = "fd12:3456:789a:1::".parse().unwrap();
+        proxy.people = Some(People::new(people64, SERVING));
+        let person: Ipv6Addr = "fd12:3456:789a:1::5".parse().unwrap();
+        let listener = TcpListener::bind("[::]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        proxy
+            .table
+            .lock()
+            .unwrap()
+            .insert((IpAddr::V4(Ipv4Addr::LOCALHOST), port), vec![on_b(AT_B)]);
+        let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let at = SocketAddrV6::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), port, 0, 0);
+        let asking = async {
+            client.write_all(b"ping").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut heard = String::new();
+            client.read_to_string(&mut heard).await.unwrap();
+            heard
+        };
+        let (_, heard) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(proxy.stray_from(stream, at, person), asking)
+        })
+        .await
+        .expect("the connection ends");
+        assert_eq!(
+            heard, "answer",
+            "a person's connection is served as the listeners serve one"
+        );
+    }
+
+    /// A refused stray is logged at once, and then once in each window: a flood of refused strays is
+    /// one line a minute, not one per connection.
+    #[test]
+    fn a_refused_stray_is_logged_once_in_each_window() {
+        let last = Mutex::new(None);
+        let t0 = std::time::Instant::now();
+        assert!(stray_log_due(&last, t0), "the first refusal is logged");
+        assert!(
+            !stray_log_due(&last, t0 + Duration::from_secs(1)),
+            "one in the same window is not"
+        );
+        assert!(stray_log_due(&last, t0 + REFUSED_LOG), "the next window's is");
+    }
+
     /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
     /// runtime to drop there (tokio panics on that).
     #[tokio::test]
@@ -2454,7 +2768,7 @@ mod tests {
         proxy.people = Some(people);
         for from in [person, v6_person] {
             assert!(proxy.takes(from, true), "{from}: the Service listeners take a person");
-            assert!(!proxy.takes(from, false), "{from}: the relay and the strays do not");
+            assert!(!proxy.takes(from, false), "{from}: the relay does not");
             assert!(
                 proxy.place(from, (web.into(), 443)).is_some(),
                 "{from}: its level's Service"
@@ -2653,7 +2967,8 @@ spec:
         let key = "NetworkPolicy/default/p";
         // What the leader does: write what is not said yet, merged into the status as a Patch does.
         let settle = |store: &mut Store| -> Option<Value> {
-            let fields = policy_unsaid(store.get(key).unwrap(), false)?;
+            let held = ROOT_HELD;
+            let fields = policy_unsaid(store.get(key).unwrap(), false, held)?;
             let mut status = match store.get(key).unwrap().status.clone() {
                 Some(Value::Object(status)) => status,
                 _ => serde_json::Map::new(),
@@ -2680,6 +2995,165 @@ spec:
         let settled = settle(&mut store).unwrap();
         assert_eq!(settled, json!({ "state": "enforced", "message": null }));
         assert!(settle(&mut store).is_none());
+    }
+
+    /// A policy with egress rules is enforced only where they are written: a non-root kithd writes
+    /// none, and an exec or VM Workload is not held; a policy that selects only pods is enforced
+    /// as root, and an ingress-only one is enforced either way.
+    #[test]
+    fn an_egress_policy_is_partial_where_its_pods_are_not_held() {
+        let stored = |workload: &str, policy: &str| {
+            let mut store = Store::default();
+            for source in [workload, policy] {
+                for resource in Resource::from_source(source).unwrap() {
+                    store.put(resource.unwrap());
+                }
+            }
+            store
+        };
+        let pod = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    pod: true\n    containers: [{ name: main, image: example.org/web }]\n";
+        let exec = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    exec: [{ name: run, command: [sleep, inf] }]\n";
+        let vm = "apiVersion: kith.dev/v1\nkind: Job\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    confidential: true\n    vms: [{ name: vm, firmware: /usr/share/ovmf/OVMF.fd, disks: [{ path: /var/d.raw }], memory: 1Gi }]\n";
+        let egress = "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: p }\nspec:\n  selector: { app: web }\n  egress: [{ action: allow, peers: [{ cidr: '10.0.0.0/8' }] }]\n";
+        let ingress = "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: p }\nspec:\n  selector: { app: web }\n  ingress: [{ action: allow, peers: [{ cidr: 'fd00::/8' }] }]\n";
+        let state = |store: &Store, root: bool| {
+            let policy = store.get("NetworkPolicy/default/p").unwrap();
+            let held = Held {
+                root,
+                selects_unheld: selects_unheld(store, policy),
+                publishes: selects_publishing(store, policy),
+            };
+            policy_report(policy, false, held)["state"].clone()
+        };
+        let on_pods = stored(pod, egress);
+        assert_eq!(state(&on_pods, true), "enforced");
+        assert_eq!(
+            state(&on_pods, false),
+            "partial",
+            "a non-root kithd writes no egress rules"
+        );
+        assert_eq!(
+            state(&stored(exec, egress), true),
+            "partial",
+            "an exec Workload is not held"
+        );
+        assert_eq!(state(&stored(vm, egress), true), "partial", "a VM Job is not held");
+        let unselected = stored(exec, &egress.replace("app: web", "app: other"));
+        assert_eq!(
+            state(&unselected, true),
+            "enforced",
+            "a policy that selects no exec or VM is not partial"
+        );
+        assert_eq!(
+            state(&stored(exec, ingress), false),
+            "enforced",
+            "ingress is written by every kithd"
+        );
+    }
+
+    /// An IPv4 cidr on ingress matches a LAN client of a published port, which is IPv4, and no mesh
+    /// caller, which is IPv6: a deny of it keeps the mesh caller out, as a stored one always did.
+    #[test]
+    fn an_ipv4_cidr_on_ingress_matches_a_lan_client_and_keeps_a_mesh_caller_out() {
+        let mut store = Store::default();
+        for source in [
+            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    pod: true\n    containers: [{ name: main, image: example.org/web, ports: [{ port: 8080, publish: true }] }]\n",
+            "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: p }\nspec:\n  selector: { app: web }\n  ingress: [{ action: deny, peers: [{ cidr: '203.0.113.0/24' }] }, { action: allow }]\n",
+        ] {
+            for resource in Resource::from_source(source).unwrap() {
+                store.put(resource.unwrap());
+            }
+        }
+        let web = "Workload/default/web";
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        assert!(
+            !admits(&store, web, None, ip("203.0.113.9"), 8080),
+            "the LAN client it denies"
+        );
+        assert!(
+            admits(&store, web, None, ip("192.0.2.7"), 8080),
+            "a LAN client it does not"
+        );
+        assert!(
+            !admits(&store, web, None, ip("fd12:3456:789a:1::5"), 8080),
+            "a mesh caller stays denied"
+        );
+    }
+
+    /// A deny by node names no node a LAN client of a published port comes from, so it keeps every
+    /// such client out, and the status says `partial` for a Workload that publishes. A mesh caller
+    /// is still told by its node, and a policy with no published port is enforced as before.
+    #[test]
+    fn a_deny_by_node_fails_closed_for_a_published_port_and_says_so() {
+        let mut store = Store::default();
+        for source in [
+            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    pod: true\n    containers: [{ name: main, image: example.org/web, ports: [{ port: 8080, publish: true }] }]\n",
+            "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: p }\nspec:\n  selector: { app: web }\n  ingress: [{ action: deny, peers: [{ node: b }] }, { action: allow }]\n",
+        ] {
+            for resource in Resource::from_source(source).unwrap() {
+                store.put(resource.unwrap());
+            }
+        }
+        let web = "Workload/default/web";
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        assert!(
+            !admits(&store, web, None, ip("192.0.2.7"), 8080),
+            "a LAN client of the port is kept out"
+        );
+        assert!(
+            !admits(&store, web, Some("b"), ip("fd12:3456:789a:1::5"), 8080),
+            "the mesh's node b is denied"
+        );
+        assert!(
+            admits(&store, web, Some("c"), ip("fd12:3456:789a:1::6"), 8080),
+            "a mesh node that is not denied"
+        );
+        let policy = store.get("NetworkPolicy/default/p").unwrap();
+        let held = Held {
+            root: true,
+            selects_unheld: false,
+            publishes: selects_publishing(&store, policy),
+        };
+        let report = policy_report(policy, false, held);
+        assert_eq!(report["state"], "partial", "{report}");
+        assert!(
+            report["message"].as_str().unwrap_or_default().contains("by node"),
+            "{report}"
+        );
+        let no_publish = Held {
+            publishes: false,
+            ..held
+        };
+        assert_eq!(policy_report(policy, false, no_publish)["state"], "enforced");
+    }
+
+    /// A stray (the ingress passed on what is not a node's own address) is served for a mesh
+    /// source, and for a person only where `--people` lists the person, to the places it lists.
+    #[tokio::test]
+    async fn a_stray_is_served_for_the_mesh_and_for_a_person_only_with_people() {
+        let mut proxy = proxy_of(state_with_web("stray-served").await, 8080, "Workload/default/web", None);
+        let mesh = kith_mesh::node_address(proxy.prefix, "b");
+        let person: std::net::Ipv4Addr = "100.89.0.5".parse().unwrap();
+        assert!(proxy.stray_takes(mesh));
+        assert!(
+            !proxy.stray_takes(person.to_ipv6_mapped()),
+            "without --people a person's stray is not served"
+        );
+        let web = kith_mesh::service_address(proxy.prefix, "default", "web");
+        let (people, _) = people_of(&[("100.89.0.5", &[(web, 443)])]);
+        proxy.people = Some(people);
+        assert!(
+            proxy.stray_takes(person.to_ipv6_mapped()),
+            "with --people the person's stray is served"
+        );
+        assert!(
+            proxy.place(person.into(), (web.into(), 443)).is_some(),
+            "its listed port"
+        );
+        assert!(
+            proxy.place(person.into(), (web.into(), 80)).is_none(),
+            "not one it does not list"
+        );
     }
 
     /// A policy whose peer cidr cannot be read: the API refuses one now, so it is written into
@@ -2725,7 +3199,7 @@ spec:
             "[{ action: deny, peers: [{ cidr: 'nonsense' }] }, { action: allow }]",
             none,
         );
-        let report = policy_report(store.get("NetworkPolicy/default/p").unwrap(), false);
+        let report = policy_report(store.get("NetworkPolicy/default/p").unwrap(), false, ROOT_HELD);
         assert_eq!(report["state"], "partial");
         assert!(
             report["message"].as_str().unwrap().contains("cannot be read"),
@@ -2842,7 +3316,7 @@ spec:
         assert!(!admits(&store, web, Some("b"), "fd01::1".parse().unwrap(), 9000));
         // Not for other workloads.
         assert!(asks(&store, other, "c", 1));
-        let report = policy_report(store.get("NetworkPolicy/default/web").unwrap(), false);
+        let report = policy_report(store.get("NetworkPolicy/default/web").unwrap(), false, ROOT_HELD);
         assert_eq!(report, json!({ "state": "enforced", "message": null }));
 
         // Peers by label cannot be told apart yet: allowing them lets nobody in, denying
@@ -2854,7 +3328,7 @@ spec:
             &policy("web", "[{ action: allow, peers: [{ selector: { app: other } }] }]"),
         );
         assert!(!asks(&labels, web, "a", 8080));
-        let report = policy_report(labels.get("NetworkPolicy/default/web").unwrap(), false);
+        let report = policy_report(labels.get("NetworkPolicy/default/web").unwrap(), false, ROOT_HELD);
         assert_eq!(report["state"], "partial");
         let rules = "[{ action: deny, peers: [{ namespace: other }] }, { action: allow }]";
         let mut denied = Store::default();
@@ -2955,7 +3429,7 @@ spec:
         let all = egress_of(&denied, web, Some(prefix)).unwrap();
         assert_eq!(all[0].to, vec![net("0.0.0.0/0"), net("::/0")]);
         // The status says egress is enforced.
-        let report = policy_report(store.get("NetworkPolicy/default/p").unwrap(), false);
+        let report = policy_report(store.get("NetworkPolicy/default/p").unwrap(), false, ROOT_HELD);
         assert_eq!(report["state"], "partial", "(the selector peer)");
         assert!(
             !report["message"]
@@ -2963,7 +3437,7 @@ spec:
                 .unwrap()
                 .contains("egress rules are not enforced")
         );
-        let report = policy_report(denied.get("NetworkPolicy/default/d").unwrap(), false);
+        let report = policy_report(denied.get("NetworkPolicy/default/d").unwrap(), false, ROOT_HELD);
         assert!(report["message"].as_str().unwrap().contains("cannot be told apart"));
         let mut plain = Store::default();
         apply(&mut plain, HOME);
@@ -2975,14 +3449,14 @@ spec:
                 "[{ action: allow, peers: [{ cidr: '10.0.0.0/8' }] }]",
             ),
         );
-        let report = policy_report(plain.get("NetworkPolicy/default/e").unwrap(), false);
+        let report = policy_report(plain.get("NetworkPolicy/default/e").unwrap(), false, ROOT_HELD);
         assert_eq!(report, json!({ "state": "enforced", "message": null }));
         // While this node's pods' tables could not be made again for it, egress is not enforced:
         // the status says so (a policy with no egress rule is not held back by it).
-        let report = policy_report(plain.get("NetworkPolicy/default/e").unwrap(), true);
+        let report = policy_report(plain.get("NetworkPolicy/default/e").unwrap(), true, ROOT_HELD);
         assert_eq!(report["state"], "partial");
         assert!(report["message"].as_str().unwrap().contains("egress not enforced yet"));
-        let report = policy_report(ingress.get("NetworkPolicy/default/i").unwrap(), true);
+        let report = policy_report(ingress.get("NetworkPolicy/default/i").unwrap(), true, ROOT_HELD);
         assert_eq!(report, json!({ "state": "enforced", "message": null }));
         // A policy that cannot be read holds no pod (`policies` skips it): the status is not enforced.
         // (The store refuses one, so this is one it holds from another version of the spec.)
@@ -2990,7 +3464,7 @@ spec:
         let written = json!({
             "apiVersion": "kith.dev/v1", "kind": "NetworkPolicy", "metadata": { "name": "x" }, "spec": spec,
         });
-        let report = policy_report(&serde_json::from_value(written).unwrap(), false);
+        let report = policy_report(&serde_json::from_value(written).unwrap(), false, ROOT_HELD);
         assert_eq!(report["state"], "error");
         assert!(report["message"].as_str().unwrap().contains("holds no pod"));
     }
@@ -4604,6 +5078,91 @@ spec:
         assert!(!link_of(&proxy).is_down());
     }
 
+    /// A node that takes a link (`link\n`, answered `+`), and answers its streams by what they ask
+    /// for: `tick` is answered and sent a tick every tenth of a second; `hang` is held open and never
+    /// answered, so the asking times out at [`CONNECT`] (a node that resets it at [`FOUND`] would not
+    /// reach that).
+    async fn holding_node() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut from, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut link_line = [0; 5];
+                    from.read_exact(&mut link_line).await.unwrap();
+                    from.write_all(b"+").await.unwrap();
+                    let (link, mut incoming) = link::link(from, false);
+                    let mut held = Vec::new();
+                    while let Some(mut stream) = incoming.accept().await {
+                        let asked = stream.rx.read().await.ok().flatten().unwrap_or_default();
+                        let asked = String::from_utf8_lossy(&asked).into_owned();
+                        if asked.contains("hang") {
+                            held.push(stream);
+                        } else {
+                            tokio::spawn(async move {
+                                if stream.tx.write(b"+").await.is_err() {
+                                    return;
+                                }
+                                while stream.tx.write(b"t").await.is_ok() {
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                            });
+                        }
+                    }
+                    drop((link, held));
+                });
+            }
+        });
+        at
+    }
+
+    /// Whether the stream has a frame of the other end's within two seconds.
+    async fn ticked(stream: &mut link::Stream) -> bool {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.rx.read()).await,
+            Ok(Ok(Some(_)))
+        )
+    }
+
+    /// One stream of a link keeps receiving data while a second asking is never answered. The
+    /// link is not closed for that one late answer, so the first stream survives. The second fails
+    /// alone: [`Reached::Lost`] when the client spoke (its bytes go to no other replica), and an
+    /// error, so that the next backend is tried, when it did not.
+    #[tokio::test]
+    async fn a_late_answer_fails_only_its_own_stream_while_the_link_carries_on() {
+        let node = holding_node().await;
+        let proxy = proxy_to_b("link-late", json!({ "port": 1, "kept": true, "link": true }), node).await;
+        let Ok(Reached::Linked(mut ticks)) = proxy.reach(&on_b("tick"), b"").await else {
+            panic!("not a stream of a link");
+        };
+        assert!(ticked(&mut ticks).await, "the first stream receives");
+        let ticking = async {
+            let mut count = 0;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && ticked(&mut ticks).await {
+                count += 1;
+            }
+            count
+        };
+        let silent_asking = on_b("hang");
+        let (silent, count) = tokio::join!(proxy.reach(&silent_asking, b""), ticking);
+        assert!(silent.is_err(), "a client that said nothing goes to the next backend");
+        assert!(
+            count > 10,
+            "the first stream kept receiving while the second waited: {count}"
+        );
+        assert!(!link_of(&proxy).is_down(), "one late answer does not close the link");
+        assert!(ticked(&mut ticks).await, "the first stream survives the late answer");
+        let spoken = proxy.reach(&on_b("hang"), b"spoken").await;
+        assert!(
+            matches!(spoken, Ok(Reached::Lost)),
+            "spoken: ok={} err={:?}",
+            spoken.is_ok(),
+            spoken.as_ref().err().map(|e| e.to_string())
+        );
+        assert!(!link_of(&proxy).is_down() && ticked(&mut ticks).await);
+    }
+
     /// A link that goes down with a client's bytes on it ends that client's connection as a
     /// kept connection's does ([`Reached::Lost`]: they may be with a replica, and go to no other); with
     /// nothing said it is dialled for once more, and then the next backend is tried.
@@ -4785,10 +5344,55 @@ async fn a_port_a_host_wildcard_listener_holds_is_not_open_to_pods() {
         !listening.contains_key(&at(taken)),
         "the bind next to a wildcard listener fails"
     );
+    // The pairs the ingress holds are open to the pods of either family, though kithd listens on none.
+    let (v4, v6) = (IpAddr::from([127, 0, 0, 1]), IpAddr::from(Ipv6Addr::LOCALHOST));
+    let held: BTreeSet<(IpAddr, u16)> = [(v4, 443), (v6, 443)].into_iter().collect();
     assert_eq!(
-        open_keys(&listening, Some(relay)),
-        vec![at(free)],
-        "not the held port, nor the relay's"
+        open_keys(&listening, Some(relay), &held),
+        vec![at(free), (v4, 443), (v6, 443)],
+        "not the held port that failed to bind, nor the relay's; the ingress's pairs, IPv6 too, are"
+    );
+}
+
+/// Stopping a run leaves nothing open to the pods: the Service the run held open for the ingress
+/// (its port 443, which kithd does not listen on) is not kept in the set once the run has stopped (T-1335).
+#[tokio::test]
+async fn a_stopped_run_leaves_no_service_open_to_the_pods() {
+    let shared = crate::services::tests::state_with_web("stopped-run-open").await;
+    crate::services::tests::apply(
+        &shared,
+        "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web }\nspec: { selector: { app: web }, ports: [{ port: 443, targetPort: 8080 }] }\n",
+    );
+    shared
+        .store
+        .lock()
+        .unwrap()
+        .store
+        .set_status(
+            "Workload/default/web",
+            Some(json!({ "containers": [{ "name": "main", "replica": 0, "node": "a", "ready": true, "address": "fd00::9" }] })),
+        )
+        .unwrap();
+    let (stop, stopping) = watch::channel(false);
+    let (strays_tx, strays) = mpsc::unbounded_channel::<TcpStream>();
+    let running = tokio::spawn(run(shared.clone(), false, Some(strays), stopping));
+    // (With the ingress's strays, port 443 of the Service is held for the ingress: open to the pods, unbound.)
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while crate::pods::open_services(&shared).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the Service's port 443 is open to the pods while the run holds it");
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the run stops")
+        .unwrap();
+    drop(strays_tx);
+    assert!(
+        crate::pods::open_services(&shared).is_empty(),
+        "no Service is open to the pods once its run has stopped"
     );
 }
 
@@ -4805,7 +5409,7 @@ fn a_refused_ipv4_program_is_put_again_and_said_once() {
     let entries = vec![entry("100.87.0.1".parse().unwrap()), entry("fd00::1".parse().unwrap())];
     let no_listeners = BTreeMap::new();
     let refuse4 = AtomicBool::new(true);
-    let put = |v4: bool, _: &[u8]| -> std::io::Result<()> {
+    let put = |v4: bool, _: &[connect::Entry]| -> std::io::Result<()> {
         if v4 && refuse4.load(Relaxed) {
             Err(std::io::Error::other("no hook"))
         } else {
@@ -4813,11 +5417,11 @@ fn a_refused_ipv4_program_is_put_again_and_said_once() {
         }
     };
     let mut said = Vec::new();
-    let mut kernel = Kernel::Has(1, Vec::new(), V4::Works);
+    let mut kernel = Kernel::Has(Vec::new(), V4::Works);
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
     assert_eq!(said.len(), 1, "said once: {said:?}");
-    let Kernel::Has(_, last, no4) = &kernel else {
+    let Kernel::Has(last, no4) = &kernel else {
         panic!("kernel gone")
     };
     assert!(
@@ -4827,7 +5431,7 @@ fn a_refused_ipv4_program_is_put_again_and_said_once() {
     // The hook takes it at a later round: both are passed, and a refusal after is said again.
     refuse4.store(false, Relaxed);
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
-    let Kernel::Has(_, last, no4) = &kernel else {
+    let Kernel::Has(last, no4) = &kernel else {
         panic!("kernel gone")
     };
     assert!(*no4 == V4::Works && *last == entries, "IPv4 passed again");
@@ -4852,7 +5456,7 @@ fn an_ipv4_program_that_could_not_be_emptied_is_emptied_again() {
         elsewhere: None,
     }];
     let refuse4 = AtomicBool::new(true);
-    let put = |v4: bool, _: &[u8]| -> std::io::Result<()> {
+    let put = |v4: bool, _: &[connect::Entry]| -> std::io::Result<()> {
         if v4 && refuse4.load(Relaxed) {
             Err(std::io::Error::other("no hook"))
         } else {
@@ -4861,16 +5465,16 @@ fn an_ipv4_program_that_could_not_be_emptied_is_emptied_again() {
     };
     let no_listeners = BTreeMap::new();
     let mut said = Vec::new();
-    let mut kernel = Kernel::Has(1, Vec::new(), V4::Works);
+    let mut kernel = Kernel::Has(Vec::new(), V4::Works);
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
-    assert!(matches!(kernel, Kernel::Has(_, _, V4::Stale)), "not emptied: stale");
+    assert!(matches!(kernel, Kernel::Has(_, V4::Stale)), "not emptied: stale");
     // Nothing changed, and the put still fails: still stale, nothing said again.
     install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
-    assert!(matches!(kernel, Kernel::Has(_, _, V4::Stale)));
+    assert!(matches!(kernel, Kernel::Has(_, V4::Stale)));
     assert_eq!(said.len(), 1, "{said:?}");
     refuse4.store(false, Relaxed);
     install_with(&mut kernel, entries, &no_listeners, &put, &mut |t| said.push(t));
-    assert!(matches!(kernel, Kernel::Has(_, _, V4::Refused)), "emptied at last");
+    assert!(matches!(kernel, Kernel::Has(_, V4::Refused)), "emptied at last");
     assert_eq!(said.len(), 2, "said: {said:?}");
 }
 

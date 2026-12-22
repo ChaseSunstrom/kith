@@ -35,6 +35,29 @@ use tokio::sync::watch;
 
 type Fallible<T> = Result<T, String>;
 
+/// Why a version could not be pulled: it does not check out (it is passed over for an older one),
+/// or the registry could not be asked (that stops the install: an outage must not install an older
+/// version without a word).
+#[derive(Debug)]
+pub enum Pull {
+    Unfit(String),
+    Failed(String),
+}
+
+impl From<String> for Pull {
+    fn from(why: String) -> Pull {
+        Pull::Failed(why)
+    }
+}
+
+impl From<Pull> for String {
+    fn from(pull: Pull) -> String {
+        match pull {
+            Pull::Unfit(why) | Pull::Failed(why) => why,
+        }
+    }
+}
+
 /// The most a package's blob is taken to be: its files' 4 MB, as JSON.
 const BLOB_LIMIT: i64 = 8 << 20;
 /// How long a registry gets for one thing asked of it.
@@ -209,7 +232,7 @@ async fn capped(
     url: &str,
     accept: &str,
     limit: usize,
-) -> Fallible<(Vec<u8>, Option<String>)> {
+) -> Result<(Vec<u8>, Option<String>), Pull> {
     let what = |e: &dyn std::fmt::Display| format!("{reference}: {e}");
     let mut token = web.token.lock().expect("nothing panics holding it").clone();
     loop {
@@ -224,7 +247,7 @@ async fn capped(
             continue;
         }
         if !reply.status().is_success() {
-            return Err(what(&format!("{}: {}", reply.url(), reply.status())));
+            return Err(Pull::Failed(what(&format!("{}: {}", reply.url(), reply.status()))));
         }
         let next = reply.headers().get("link").and_then(|link| link.to_str().ok());
         let next = next.and_then(next_link).map(|next| {
@@ -244,7 +267,9 @@ async fn capped(
             }
         });
         let next = next.transpose()?;
-        let body = read(reply, limit).await.map_err(|e| what(&format!("{url}: {e}")))?;
+        let body = read_within(reply, limit)
+            .await
+            .map_err(|e| e.said(|e| what(&format!("{url}: {e}"))))?;
         return Ok((body, next));
     }
 }
@@ -278,6 +303,29 @@ async fn answer(oci: &Client, web: &Web, reference: &Reference, challenge: &str)
 /// What `reply` says, at most `limit` bytes of it (kith-runtime reads the same way for its own).
 async fn read(reply: reqwest::Response, limit: usize) -> Fallible<Vec<u8>> {
     kith_runtime::read_capped(reply, limit).await.map_err(|e| e.to_string())
+}
+
+/// The reply's body, at most `limit` bytes: a body longer than the manifest says is not the blob it
+/// names, so it is a version that does not check out (`Unfit`); a connection that fails is `Failed`.
+async fn read_within(mut reply: reqwest::Response, limit: usize) -> Result<Vec<u8>, Pull> {
+    let mut body = Vec::new();
+    while let Some(chunk) = reply.chunk().await.map_err(|e| Pull::Failed(e.to_string()))? {
+        if body.len() + chunk.len() > limit {
+            return Err(Pull::Unfit(format!("more than the {limit} bytes it says")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+impl Pull {
+    /// The same outcome, with `f` applied to what it says.
+    fn said(self, f: impl FnOnce(String) -> String) -> Pull {
+        match self {
+            Pull::Unfit(why) => Pull::Unfit(f(why)),
+            Pull::Failed(why) => Pull::Failed(f(why)),
+        }
+    }
 }
 
 /// A token for pulling `reference` (as the `Authorization` value `Bearer …`), from the realm
@@ -447,7 +495,7 @@ pub async fn push(
 ///
 /// `outward`: see the module's note.
 pub async fn pull(url: &str, name: &str, version: &str, outward: bool) -> Fallible<(Vec<u8>, Option<String>)> {
-    pull_as(url, name, version, outward, None).await
+    pull_as(url, name, version, outward, None).await.map_err(String::from)
 }
 
 /// [`pull`], asking as `login` where the registry wants one (Anonymous when none).
@@ -457,19 +505,20 @@ pub async fn pull_as(
     version: &str,
     outward: bool,
     login: Option<&Login>,
-) -> Fallible<(Vec<u8>, Option<String>)> {
+) -> Result<(Vec<u8>, Option<String>), Pull> {
     let (client, reference, mut web) = place(url, name, version, outward)?;
     web.login = login.cloned();
     let tag = at(&web, &reference, &format!("manifests/{version}"));
     let (manifest, _) = capped(&client, &web, &reference, &tag, MANIFEST_TYPE, MANIFEST_LIMIT).await?;
-    let manifest: OciImageManifest = serde_json::from_slice(&manifest).map_err(|e| format!("{reference}: {e}"))?;
+    let manifest: OciImageManifest =
+        serde_json::from_slice(&manifest).map_err(|e| Pull::Unfit(format!("{reference}: {e}")))?;
     let [layer] = manifest.layers.as_slice() else {
-        return Err(format!("{reference}: not a kith package (not one layer)"));
+        return Err(Pull::Unfit(format!("{reference}: not a kith package (not one layer)")));
     };
     if layer.media_type != LAYER || !(0..=BLOB_LIMIT).contains(&layer.size) {
-        return Err(format!(
+        return Err(Pull::Unfit(format!(
             "{reference}: not a kith package, or one over {BLOB_LIMIT} bytes"
-        ));
+        )));
     }
     // (Room for what the manifest says and no more: a registry that sends more fails.)
     let size = usize::try_from(layer.size).unwrap_or_default();
@@ -497,17 +546,43 @@ pub async fn pull_as(
             .await
             .map_err(what)?;
         if !reply.status().is_success() {
-            return Err(what(reply.status().to_string()));
+            return Err(Pull::Failed(what(reply.status().to_string())));
         }
-        blob = read(reply, size).await.map_err(what)?;
+        blob = read_within(reply, size).await.map_err(|e| e.said(what))?;
     } else {
         let pulled = client.pull_blob(&reference, layer, std::io::Cursor::new(blob.as_mut_slice()));
-        patiently(&reference, pulled).await?;
+        // (A blob that does not match the digest its manifest names is a version that does not check
+        // out, as the outward pull finds it below; a registry that does not answer is not.)
+        match tokio::time::timeout(PATIENCE, pulled).await {
+            Ok(Ok(())) => {}
+            Ok(Err(oci_client::errors::OciDistributionError::DigestError(e))) => {
+                return Err(Pull::Unfit(format!("{reference}: {e}")));
+            }
+            // (A blob longer than its manifest's size writes past the buffer, which the client reports as a
+            // write that wrote nothing: the same outcome, so the same verdict.)
+            Ok(Err(oci_client::errors::OciDistributionError::IoError(e)))
+                if e.kind() == std::io::ErrorKind::WriteZero =>
+            {
+                return Err(Pull::Unfit(format!(
+                    "{reference}: more than the {} bytes it says",
+                    layer.size
+                )));
+            }
+            Ok(Err(e)) => return Err(Pull::Failed(format!("{reference}: {e}"))),
+            Err(_) => {
+                return Err(Pull::Failed(format!(
+                    "{reference}: no answer in {} s",
+                    PATIENCE.as_secs()
+                )));
+            }
+        }
     }
     let digest = ring::digest::digest(&ring::digest::SHA256, &blob);
     let digest: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
     if layer.digest != format!("sha256:{digest}") {
-        return Err(format!("{reference}: the blob is not the one its manifest names"));
+        return Err(Pull::Unfit(format!(
+            "{reference}: the blob is not the one its manifest names"
+        )));
     }
     let signature = manifest
         .annotations
@@ -713,7 +788,16 @@ async fn fetch(shared: &Shared, wanted: &Wanted) -> Fallible<(Option<Resource>, 
             Some(_) => return Err(format!("{key} is there already, and not from this repository")),
             None => {}
         }
-        let pulled = pull_as(&wanted.url, &wanted.name, version, false, login.as_ref()).await?;
+        // A version that does not check out is passed over for an older one; a registry that cannot
+        // be asked is not, so the install fails rather than taking an older version unseen.
+        let pulled = match pull_as(&wanted.url, &wanted.name, version, false, login.as_ref()).await {
+            Ok(pulled) => pulled,
+            Err(Pull::Unfit(why)) => {
+                wrong.push(why);
+                continue;
+            }
+            Err(Pull::Failed(why)) => return Err(why),
+        };
         let (blob, signature) = pulled;
         match checked(
             &blob,
@@ -985,6 +1069,79 @@ mod tests {
 
     fn url(port: u16) -> String {
         format!("oci://127.0.0.1:{port}/kith")
+    }
+
+    /// A version that is a plain image (two layers, not a package) is unfit, and is passed over; a
+    /// registry that cannot be reached is not, and stops the install.
+    #[tokio::test]
+    async fn registry_a_version_that_is_not_a_package_is_unfit_and_an_outage_is_not() {
+        let plain = json!({
+            "schemaVersion": 2,
+            "config": { "mediaType": CONFIG, "digest": digest(b"{}"), "size": 2 },
+            "layers": [
+                { "mediaType": LAYER, "digest": digest(BLOB), "size": BLOB.len() },
+                { "mediaType": LAYER, "digest": digest(BLOB), "size": BLOB.len() },
+            ],
+        })
+        .to_string()
+        .into_bytes();
+        let tags = br#"{"name":"kith/pkg","tags":["1.0.0","1.1.0"]}"#.to_vec();
+        let (port, _) = fake(registry(plain, tags)).await;
+        let unfit = pull_as(&url(port), "pkg", "1.1.0", false, None).await.unwrap_err();
+        assert!(matches!(unfit, Pull::Unfit(_)), "{unfit:?}");
+        let outage = pull_as("oci://127.0.0.1:1/kith", "pkg", "1.0.0", false, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(outage, Pull::Failed(_)), "{outage:?}");
+    }
+
+    /// A manifest over the size a manifest may be is a version that does not check out, not a registry
+    /// that cannot be asked: the install passes it over for an older version.
+    #[tokio::test]
+    async fn registry_an_oversized_manifest_is_unfit() {
+        let big = json!({ "schemaVersion": 2, "annotations": { "pad": "x".repeat(MANIFEST_LIMIT + 1) } })
+            .to_string()
+            .into_bytes();
+        let tags = br#"{"name":"kith/pkg","tags":["1.0.0"]}"#.to_vec();
+        let (port, _) = fake(registry(big, tags)).await;
+        let e = pull_as(&url(port), "pkg", "1.0.0", false, None).await.unwrap_err();
+        assert!(matches!(e, Pull::Unfit(_)), "{e:?}");
+    }
+
+    /// A blob longer than its manifest says is a version that does not check out (the blob is not the
+    /// one the manifest names), however it is pulled: here the install's own pull.
+    #[tokio::test]
+    async fn registry_a_blob_longer_than_its_manifest_says_is_unfit() {
+        let longer = json!({
+            "schemaVersion": 2,
+            "config": { "mediaType": CONFIG, "digest": digest(b"{}"), "size": 2 },
+            "layers": [{ "mediaType": LAYER, "digest": digest(BLOB), "size": BLOB.len() - 1 }],
+            "annotations": { SIGNATURE: "sig" },
+        })
+        .to_string()
+        .into_bytes();
+        let tags = br#"{"name":"kith/pkg","tags":["1.0.0"]}"#.to_vec();
+        let (port, _) = fake(registry(longer, tags)).await;
+        let e = pull_as(&url(port), "pkg", "1.0.0", false, None).await.unwrap_err();
+        assert!(matches!(e, Pull::Unfit(_)), "{e:?}");
+    }
+
+    /// A blob that does not match its manifest's digest, pulled the way an install pulls it, is a
+    /// version that does not check out (passed over), not a registry that cannot be asked.
+    #[tokio::test]
+    async fn registry_a_blob_that_does_not_match_its_manifest_is_unfit() {
+        let wrong = json!({
+            "schemaVersion": 2,
+            "config": { "mediaType": CONFIG, "digest": digest(b"{}"), "size": 2 },
+            "layers": [{ "mediaType": LAYER, "digest": digest(b"other bytes"), "size": BLOB.len() }],
+            "annotations": { SIGNATURE: "sig" },
+        })
+        .to_string()
+        .into_bytes();
+        let tags = br#"{"name":"kith/pkg","tags":["1.0.0"]}"#.to_vec();
+        let (port, _) = fake(registry(wrong, tags)).await;
+        let e = pull_as(&url(port), "pkg", "1.0.0", false, None).await.unwrap_err();
+        assert!(matches!(e, Pull::Unfit(_)), "{e:?}");
     }
 
     #[tokio::test]

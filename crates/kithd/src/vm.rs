@@ -40,21 +40,8 @@ pub const PCI: &str = "/sys/bus/pci/devices";
 
 /// The PCI addresses (`0000:01:00.0`) among the device paths a replica was granted.
 pub fn pci(devices: &[PathBuf]) -> Vec<String> {
-    let address = |path: &PathBuf| {
-        let address = path.strip_prefix(PCI).ok()?.to_str()?;
-        // DOMAIN:BUS:DEVICE.FUNCTION in hex, and nothing else (it goes into an option).
-        // (The domain is four digits, or more behind some bridges: `10000:e0:00.0`.)
-        let (domain, rest) = address.split_once(':')?;
-        let shaped = (4..=8).contains(&domain.len())
-            && domain.bytes().all(|b| b.is_ascii_hexdigit())
-            && rest.len() == 7
-            && rest.bytes().enumerate().all(|(at, b)| match at {
-                2 => b == b':',
-                5 => b == b'.',
-                _ => b.is_ascii_hexdigit(),
-            });
-        shaped.then(|| address.to_string())
-    };
+    // (DOMAIN:BUS:DEVICE.FUNCTION in hex, and nothing else: it goes into an option.)
+    let address = |path: &PathBuf| path.to_str().and_then(kith_api::kinds::pci_address).map(str::to_string);
     devices.iter().filter_map(address).collect()
 }
 
@@ -169,7 +156,7 @@ pub fn make_images(state: &Path, images: &[Image]) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     for Image { dir, file, size } in images {
         let said = |why: &dyn std::fmt::Display| format!("volume {}: {file}: {why}", dir.name);
-        let root = crate::volumes::host_dir(state, dir).map_err(|e| format!("volume {}: {e}", dir.name))?;
+        let root = crate::root_part::volume(state, dir).map_err(|e| format!("volume {}: {e}", dir.name))?;
         let at = root.held().join(file);
         // (`create_new` is O_EXCL: it makes nothing where a link is, and does not follow one.)
         let made = std::fs::OpenOptions::new()

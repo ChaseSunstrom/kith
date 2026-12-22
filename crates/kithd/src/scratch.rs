@@ -11,8 +11,18 @@ pub struct Scratch(PathBuf);
 
 impl Scratch {
     pub fn new(prefix: &str) -> Scratch {
+        Self::in_dir(&std::env::temp_dir(), prefix)
+    }
+
+    /// A directory in `/tmp` itself, whatever `TMPDIR` is. A unix socket's path is at most 107 bytes,
+    /// and a long temp dir leaves no room for a socket made under one (the migration socket of a
+    /// replica, in the hop tests).
+    pub fn short(prefix: &str) -> Scratch {
+        Self::in_dir(Path::new("/tmp"), prefix)
+    }
+
+    fn in_dir(base: &Path, prefix: &str) -> Scratch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
         for _ in 0..100 {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let dir = base.join(format!("{prefix}-{}-{n}", std::process::id()));

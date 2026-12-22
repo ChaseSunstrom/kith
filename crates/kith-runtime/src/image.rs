@@ -30,8 +30,41 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::SystemTime;
 
+/// What an unpack says of a layer whose bytes are not those its digest names.
+fn not_what_it_names(digest: &str) -> String {
+    format!("layer {digest} is not what its digest names")
+}
+
+/// Lets go each of `layers` (a manifest's digest and the blob file it is stored as) whose bytes are
+/// not that digest: each file is hashed as it is opened, and removed only if the path still is that
+/// file. A layer that cannot be read is left alone. Returns how many were let go.
+fn let_go_damaged(layers: &[(String, PathBuf)]) -> usize {
+    let mut let_go = 0;
+    for (digest, blob) in layers {
+        let Ok(file) = File::open(blob) else { continue };
+        let Ok(opened) = file.metadata() else { continue };
+        let mut hashed = Hashed(file, ring::digest::Context::new(&ring::digest::SHA256));
+        if std::io::copy(&mut hashed, &mut std::io::sink()).is_err() {
+            continue;
+        }
+        let got = format!("sha256:{}", crate::keyless::hex(hashed.1.finish().as_ref()));
+        if got == *digest {
+            continue;
+        }
+        let still = fs::symlink_metadata(blob).ok().map(|meta| (meta.dev(), meta.ino()));
+        if still == Some((opened.dev(), opened.ino())) && fs::remove_file(blob).is_ok() {
+            let_go += 1;
+        }
+    }
+    let_go
+}
+
 /// The newest format of a `refs/` note this build reads (and writes): a note with no number is 1.
 pub const INDEX_FORMAT: u32 = 1;
+
+/// The version of how an image is unpacked, written in its marker (`config.json`). A marker with
+/// none is from before this was kept; such trees are not unpacked again (see the guide).
+pub const UNPACK_VERSION: u32 = 2;
 
 /// `Err` for a `refs/` note of a format past [`INDEX_FORMAT`]; no `"format"` is 1 (T-0219).
 fn refuse_newer_json(file: &Path, note: Option<&serde_json::Value>) -> Result<()> {
@@ -44,6 +77,27 @@ fn refuse_newer_json(file: &Path, note: Option<&serde_json::Value>) -> Result<()
             file.display()
         ));
     }
+    Ok(())
+}
+
+// The steps an unpack made durable, in order (see `durable`); the tests read them.
+#[cfg(test)]
+thread_local! {
+    static DURABLE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes a step that makes an unpacked image durable, in order (the tests read the notes).
+#[cfg_attr(not(test), allow(unused_variables))]
+fn durable(step: &str) {
+    #[cfg(test)]
+    DURABLE.with(|log| log.borrow_mut().push(step.to_string()));
+}
+
+/// Runs the sync that makes one step of an unpack durable, and notes the step once it has run:
+/// the note is not made without the sync.
+fn synced(step: &str, sync: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    sync()?;
+    durable(step);
     Ok(())
 }
 
@@ -535,20 +589,26 @@ impl ImageStore {
                         return err(format!("layer {digest} is not a regular file"));
                     }
                     if u64::try_from(layer.size).map_or(true, |size| meta.len() > size) {
+                        // The manifest's size is its own word: a file past it is refused as the wrong size,
+                        // and nothing is let go for it (the pull hashes the layer before it lets one go).
                         return err(format!(
-                            "layer {digest} is larger than the {} bytes it is said to be",
+                            "the manifest gives the wrong size of layer {digest}: its file is larger than the {} bytes it says",
                             layer.size
                         ));
                     }
                     let mut hashed = Hashed(file.take(meta.len()), ring::digest::Context::new(&ring::digest::SHA256));
-                    unpack_layer_from(&mut hashed, &layer.media_type, rootfs, budget)?;
-                    // What the tar's end left unread is the layer's too.
-                    std::io::copy(&mut hashed, &mut std::io::sink()).ctx("reading a layer")?;
+                    let unpacked = unpack_layer_from(&mut hashed, &layer.media_type, rootfs, budget);
+                    // What the tar's end left unread is the layer's too. A layer that did not unpack is
+                    // read to its end and checked as well: a damaged one usually trips the tar reader
+                    // before its digest is reached, and it is the digest that says it is damaged.
+                    let rest = std::io::copy(&mut hashed, &mut std::io::sink());
+                    // A read that failed is said as that: only a whole layer that is not its digest is damaged.
+                    rest.ctx("reading a layer")?;
                     let got = format!("sha256:{}", crate::keyless::hex(hashed.1.finish().as_ref()));
-                    match *digest == got {
-                        true => Ok(()),
-                        false => err(format!("layer {digest} is not what its digest names (it is {got})")),
+                    if *digest != got {
+                        return err(format!("{} (it is {got})", not_what_it_names(digest)));
                     }
+                    unpacked
                 })
             },
         )
@@ -706,10 +766,13 @@ impl ImageStore {
         Ok(saved)
     }
 
-    /// The image last resolved here, with no pull, network or writes. A pull reports why
-    /// a note in a newer format cannot be read.
-    pub fn here(&self, reference: &str) -> Option<Image> {
-        self.cached(&parse_reference(reference).ok()?).ok().flatten()
+    /// The image last resolved here, with no pull, network or writes. A note in a format this
+    /// build cannot read is an error that says so, not no image: that is not the same answer.
+    pub fn here(&self, reference: &str) -> Result<Option<Image>> {
+        match parse_reference(reference) {
+            Ok(reference) => self.cached(&reference),
+            Err(_) => Ok(None),
+        }
     }
 
     fn cached(&self, reference: &Reference) -> Result<Option<Image>> {
@@ -742,7 +805,8 @@ impl ImageStore {
     /// Pull `reference` (e.g. `docker.io/library/busybox:1.36`) for this machine's
     /// platform. Under the default policy a reference pulled before is answered
     /// from the store with no network; otherwise the registry says which manifest
-    /// it points at, and layers and unpacked images already stored are reused.
+    /// it points at, and layers and unpacked images already stored are reused. It unpacks in this
+    /// process: kithd pulls with [`pull_with`](Self::pull_with), which unpacks through its root part.
     // ponytail: anonymous pulls only; registry credentials arrive with Secrets in the controller.
     pub async fn pull(&self, reference: &str, policy: PullPolicy) -> Result<Image> {
         self.pull_signed(reference, policy, &[]).await
@@ -753,7 +817,8 @@ impl ImageStore {
     /// digest, found before a layer is fetched, and every layer is fetched by the digest
     /// that manifest gives it: what is unpacked is what was signed, whatever the tag is
     /// made to name meanwhile. An image that is here counts as signed only by the keys a
-    /// signature of it was found by, here, before.
+    /// signature of it was found by, here, before. It unpacks in this process, not through a
+    /// root part: kithd's own pulls go through [`pull_with`](Self::pull_with).
     pub async fn pull_signed(&self, reference: &str, policy: PullPolicy, signed_by: &[String]) -> Result<Image> {
         let unpack = |digest: String, manifest: String, files: Vec<File>| -> Unpacking {
             let store = self.clone();
@@ -867,6 +932,14 @@ impl ImageStore {
                 fetch.push((layer, blob, 1));
             }
         }
+        // Refused before the pull is listed or anything is stored: an image past what kith unpacks
+        // would be refused at unpack, after its layers were downloaded.
+        if bytes_total > Budget::IMAGE.bytes {
+            return err(format!(
+                "image {reference} declares {bytes_total} bytes of layers: more than the {} bytes kith unpacks",
+                Budget::IMAGE.bytes
+            ));
+        }
         let counts = Arc::new(Counts {
             layers: AtomicUsize::new(stored),
             layers_total: manifest.layers.len(),
@@ -917,9 +990,21 @@ impl ImageStore {
                 .iter()
                 .map(|blob| File::open(blob).ctx(format!("opening {}", blob.display())))
                 .collect::<Result<Vec<_>>>()?;
-            unpack(digest.clone(), manifest_text, files)
-                .await
-                .map_err(crate::Error)?;
+            if let Err(why) = unpack(digest.clone(), manifest_text, files).await {
+                // The stored layers are judged by their bytes, never by what the error says: an entry
+                // path in a layer can say anything, and a manifest's size is only its own word.
+                let stored: Vec<(String, PathBuf)> = manifest
+                    .layers
+                    .iter()
+                    .zip(&layers)
+                    .map(|(layer, blob)| (layer.digest.clone(), blob.clone()))
+                    .collect();
+                return Err(crate::Error(match let_go_damaged(&stored) {
+                    0 => why,
+                    1 => format!("{why}; 1 damaged stored layer is let go, so pull again to fetch it"),
+                    n => format!("{why}; {n} damaged stored layers are let go, so pull again to fetch them"),
+                }));
+            }
         }
 
         let cfg = config.config.unwrap_or_default();
@@ -1123,15 +1208,31 @@ fn unpack_with(
         if let Some(index) = index {
             share(&staging.join("rootfs"), index, |from, to| fs::hard_link(from, to));
         }
+        // Durable before the marker says the image is whole: after a power cut the marker must
+        // not sit over a tree the disk never got. The tree is one syncfs, which writes the whole
+        // filesystem holding the store (whatever else is dirty on it waits too: the cost of it is
+        // not measured on a busy disk).
+        let tree = File::open(staging.join("rootfs")).ctx("unpacking")?;
+        synced("tree", || Ok(rustix::fs::syncfs(&tree)?)).ctx("unpacking")?;
         // The marker that the image is complete, so it is written last. It says the layers
-        // it was made of: a removal takes the ones no other image was.
-        let marker = serde_json::json!({ "layers": names });
-        fs::write(staging.join("config.json"), marker.to_string()).ctx("unpacking")?;
+        // it was made of, and the unpack that made it: a removal takes the ones no other image
+        // was, and a later unpack can tell the trees an earlier one left.
+        let marker = staging.join("config.json");
+        let text = serde_json::json!({ "layers": names, "unpack": UNPACK_VERSION });
+        fs::write(&marker, text.to_string()).ctx("unpacking")?;
+        synced("config", || File::open(&marker).and_then(|file| file.sync_all())).ctx("unpacking")?;
+        synced("dir", || File::open(staging).and_then(|dir| dir.sync_all())).ctx("unpacking")?;
         match fs::rename(staging, target) {
             // Another pull of the same image finished first; theirs is as good as ours.
-            Err(_) if target.join("config.json").exists() => Ok(()),
-            other => other.ctx("unpacking"),
+            Err(_) if target.join("config.json").exists() => return Ok(()),
+            other => other.ctx("unpacking")?,
         }
+        durable("renamed");
+        // The rename is on disk too, or a reboot can undo it while the marker stays.
+        if let Some(parent) = target.parent() {
+            synced("images", || File::open(parent).and_then(|dir| dir.sync_all())).ctx("unpacking")?;
+        }
+        Ok(())
     })();
     let _ = fs::remove_dir_all(staging); // already renamed away when all went well
     unpacked
@@ -1391,6 +1492,11 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
     // Where kithd is root every file is its image's user's, as the image says: a container
     // that may write its root, as that user, writes where the image means it to.
     archive.set_preserve_ownerships(nix::unistd::getuid().is_root());
+    // What this layer has written so far. A whiteout applies to the layers below only (OCI),
+    // so it spares these, whatever order the tar put them in.
+    let mut written = std::collections::BTreeSet::new();
+    // The directories whose opaque marker has been applied in this layer.
+    let mut opaque = std::collections::BTreeSet::new();
     for entry in archive.entries().ctx("reading a layer")? {
         let mut entry = entry.map_err(|e| because("reading a layer", e))?;
         if budget.entries == 0 {
@@ -1404,12 +1510,14 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
         if name == ".wh..wh..opq" {
             // Check the marker's own path, so the directory it sits in is the one verified.
             let marker = inside(rootfs, &path)?;
-            for child in fs::read_dir(marker.parent().unwrap_or(rootfs))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                remove(&child.path()).ctx("applying a whiteout")?;
+            let dir = marker.parent().unwrap_or(rootfs);
+            // The first marker of a directory in this layer clears what the layers below held there,
+            // and what the layer writes after it stays: a later marker of the same directory has
+            // nothing left to clear, so it is not walked again (a layer may repeat one many times).
+            if opaque.insert(dir.to_path_buf()) {
+                for child in fs::read_dir(dir).into_iter().flatten().flatten() {
+                    hide(&child.path(), &written).ctx("applying a whiteout")?;
+                }
             }
             continue;
         }
@@ -1417,7 +1525,7 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
             if deleted.is_empty() || deleted == "." || deleted == ".." {
                 return err(format!("layer entry `{}` is a whiteout of nothing", path.display()));
             }
-            remove(&inside(rootfs, &path.with_file_name(deleted))?).ctx("applying a whiteout")?;
+            hide(&inside(rootfs, &path.with_file_name(deleted))?, &written).ctx("applying a whiteout")?;
             continue;
         }
 
@@ -1427,6 +1535,7 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
         }
         // A layer may turn a directory into a file or the other way round.
         let target = inside(rootfs, &path)?;
+        written.insert(target.clone());
         if target == rootfs && !kind.is_dir() {
             return err("a layer replaces the image root with something that is not a directory");
         }
@@ -1455,6 +1564,31 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
         if kind.is_dir() {
             let mode = fs::metadata(&target).ctx("unpacking")?.permissions().mode();
             fs::set_permissions(&target, fs::Permissions::from_mode(mode | 0o700)).ctx("unpacking")?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `written` has `path`, or something under it (a directory this layer makes a child of
+/// is one it wrote). The paths of a set are in order by their components, so whatever is under
+/// `path` comes straight after it: the first one at or past it is the one to ask.
+fn written_under(written: &std::collections::BTreeSet<PathBuf>, path: &Path) -> bool {
+    use std::ops::Bound::{Included, Unbounded};
+    written
+        .range::<Path, _>((Included(path), Unbounded))
+        .next()
+        .is_some_and(|first| first.starts_with(path))
+}
+
+/// A whiteout's removal of `path` from the layers below: what this layer wrote at or under
+/// `path` stays, and so do the directories that hold it; what the layers below put there goes.
+fn hide(path: &Path, written: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<()> {
+    let mut todo = vec![path.to_path_buf()];
+    while let Some(path) = todo.pop() {
+        if !written_under(written, &path) {
+            remove(&path)?;
+        } else if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            todo.extend(fs::read_dir(&path)?.flatten().map(|child| child.path()));
         }
     }
     Ok(())
@@ -1560,7 +1694,7 @@ mod tests {
         let reference: Reference = long.parse().unwrap();
         assert!(store.ref_file(&reference).is_err());
         assert!(store.cached(&reference).unwrap().is_none());
-        assert!(store.here(&long).is_none());
+        assert!(store.here(&long).unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1727,7 +1861,11 @@ mod tests {
         fs::write(&file, future.to_string()).unwrap();
         let error = store.cached(&reference).unwrap_err().to_string();
         assert!(error.contains(&format!("format {}", INDEX_FORMAT + 1)), "{error}");
-        assert!(store.here("busybox").is_none());
+        // A note past this build's format is said so by `here`, not taken for no image; an image
+        // that has no note at all is still none.
+        let said = store.here("busybox").unwrap_err().to_string();
+        assert!(said.contains(&format!("format {}", INDEX_FORMAT + 1)), "{said}");
+        assert!(store.here("alpine").unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1836,6 +1974,321 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("unsupported layer type"), "{e}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A whiteout deletes what the layers below hold, never what its own layer wrote, whatever
+    /// order the tar lists them in: a file before its directory's opaque marker, and a file
+    /// before the single-name marker of the same name.
+    #[test]
+    fn a_whiteout_spares_what_its_own_layer_wrote() {
+        let (dir, rootfs) = sandbox("whiteout-own-layer");
+        let base = [
+            E::Dir("dir", 0o755),
+            E::File("dir/old", "o"),
+            E::Dir("dir/sub", 0o755),
+            E::File("dir/sub/lower", "l"),
+            E::File("x", "from below"),
+        ];
+        unpack_layer(&layer(&dir, "1.tar", &base), TAR, &rootfs).unwrap();
+        let top = [
+            E::File("dir/new", "n"),
+            E::File("dir/sub/deep", "d"),
+            E::File("dir/.wh..wh..opq", ""),
+            E::File("x", "from this layer"),
+            E::File(".wh.x", ""),
+        ];
+        unpack_layer(&layer(&dir, "2.tar", &top), TAR, &rootfs).unwrap();
+        assert_eq!(
+            fs::read_to_string(rootfs.join("dir/new")).unwrap(),
+            "n",
+            "written before the marker"
+        );
+        assert_eq!(
+            fs::read_to_string(rootfs.join("dir/sub/deep")).unwrap(),
+            "d",
+            "under a directory it wrote"
+        );
+        assert_eq!(
+            fs::read_to_string(rootfs.join("x")).unwrap(),
+            "from this layer",
+            "before its own whiteout"
+        );
+        assert!(
+            !rootfs.join("dir/old").exists(),
+            "what the layers below held is deleted"
+        );
+        assert!(
+            !rootfs.join("dir/sub/lower").exists(),
+            "under a directory the layers below held"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An unpacked image is made durable before its marker says it is whole, and renamed into
+    /// place after: the tree, then the marker, then its directory, then the rename, then the
+    /// directory it lands in.
+    #[test]
+    fn an_unpacked_image_is_made_durable_before_it_takes_its_name() {
+        let (dir, _) = sandbox("durable-order");
+        let blob = layer(&dir, "1.tar", &[E::File("bin/hello", "hello")]);
+        DURABLE.with(|log| log.take());
+        unpack_image(
+            &[(blob, TAR.to_string())],
+            &dir.join("staging"),
+            &dir.join("image"),
+            None,
+            Budget::IMAGE,
+        )
+        .unwrap();
+        let steps = DURABLE.with(|log| log.take());
+        assert_eq!(
+            steps,
+            ["tree", "config", "dir", "renamed", "images"],
+            "the order it was made durable in"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An image whose layers, as declared, pass Budget::IMAGE (32 GiB) is refused before any layer
+    /// is asked for: one declared past it, or two that together pass it. The registry holds no
+    /// layer blob, so a request for one would fail with another reason.
+    #[tokio::test]
+    async fn an_image_whose_declared_layers_pass_the_budget_is_refused_before_download() {
+        let limit = Budget::IMAGE.bytes;
+        for declared in [vec![limit + 1], vec![limit / 2 + 1, limit / 2 + 1]] {
+            let (dir, _) = sandbox("declared-budget");
+            let registry = Registry::start(false);
+            let layer = {
+                let mut tar = tar::Builder::new(Vec::new());
+                let mut h = tar::Header::new_gnu();
+                h.set_size(5);
+                h.set_mode(0o644);
+                tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+                tar.into_inner().unwrap()
+            };
+            registry.publish_layer("1", "/bin/one", layer.clone(), 1024);
+            let digest = sha(&layer);
+            let key = "/v2/team/hello/manifests/1";
+            {
+                let mut files = registry.files.lock().unwrap();
+                let mut manifest: serde_json::Value = serde_json::from_slice(&files[key].1).unwrap();
+                manifest["layers"] = declared
+                    .iter()
+                    .map(|size| serde_json::json!({ "mediaType": TAR, "digest": digest, "size": size }))
+                    .collect::<Vec<_>>()
+                    .into();
+                files.get_mut(key).unwrap().1 = manifest.to_string().into_bytes();
+                files.remove(&format!("/v2/team/hello/blobs/{digest}"));
+            }
+            let store = ImageStore::new(dir.join("store")).unwrap();
+            let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
+            let Ok(result) =
+                tokio::time::timeout(Duration::from_secs(20), store.pull(&reference, PullPolicy::Always)).await
+            else {
+                panic!("the pull was still going after 20 s");
+            };
+            let Err(reason) = result else {
+                panic!("pulled an image declared at {declared:?} bytes against a budget of {limit}");
+            };
+            assert!(reason.to_string().contains(&limit.to_string()), "{reason}");
+            let hex = sha256_hex(&digest).unwrap();
+            assert!(!dir.join("store/blobs/sha256").join(hex).exists(), "a layer was kept");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A stored layer that is damaged is found by the pull that unpacks it, and let go there, so
+    /// the next pull of the image fetches it again and succeeds.
+    #[tokio::test]
+    async fn a_damaged_stored_layer_is_let_go_and_fetched_again() {
+        let (dir, _) = sandbox("damaged-layer");
+        let body = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let registry = Layers::start();
+        registry.publish("1", &[(&body, 0)], &[]);
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
+        let image = store.pull(&reference, PullPolicy::Always).await.unwrap();
+        let blob = dir.join("store/blobs/sha256").join(sha256_hex(&sha(&body)).unwrap());
+        fs::write(&blob, vec![b'x'; body.len()]).unwrap();
+        fs::remove_dir_all(image.rootfs.parent().unwrap()).unwrap();
+        let refused = store.pull(&reference, PullPolicy::Always).await;
+        assert!(refused.is_err(), "a damaged layer was unpacked");
+        assert!(!blob.exists(), "the damaged layer is still stored");
+        let again = store.pull(&reference, PullPolicy::Always).await.unwrap();
+        assert!(again.rootfs.join("bin/hello").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two opaque markers in one directory of one layer: what the layer wrote between them stays,
+    /// and what the layers below held there goes, as it does under one marker.
+    #[test]
+    fn a_repeated_opaque_marker_keeps_what_its_layer_wrote() {
+        let (dir, rootfs) = sandbox("opaque-twice");
+        let base = [E::Dir("d", 0o755), E::File("d/old", "o")];
+        unpack_layer(&layer(&dir, "1.tar", &base), TAR, &rootfs).unwrap();
+        let top = [
+            E::File("d/.wh..wh..opq", ""),
+            E::File("d/mine", "m"),
+            E::File("d/.wh..wh..opq", ""),
+        ];
+        unpack_layer(&layer(&dir, "2.tar", &top), TAR, &rootfs).unwrap();
+        assert!(!rootfs.join("d/old").exists(), "what the layers below held is deleted");
+        assert_eq!(fs::read_to_string(rootfs.join("d/mine")).unwrap(), "m");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The marker of an unpacked image says which unpack made it, so a later version can tell
+    /// the trees an earlier one left (see `UNPACK_VERSION`).
+    #[test]
+    fn an_unpacked_image_says_which_unpack_made_it() {
+        let (dir, _) = sandbox("unpack-version");
+        let blob = layer(&dir, "1.tar", &[E::File("bin/hello", "hello")]);
+        unpack_image(
+            &[(blob, TAR.to_string())],
+            &dir.join("staging"),
+            &dir.join("image"),
+            None,
+            Budget::IMAGE,
+        )
+        .unwrap();
+        let marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("image/config.json")).unwrap()).unwrap();
+        assert_eq!(marker["unpack"].as_u64(), Some(u64::from(UNPACK_VERSION)), "{marker}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stored layer with bytes past its descriptor's size is not the layer its digest names: the
+    /// pull that finds it let it go, as it does a damaged one, and the next pull fetches it again.
+    #[tokio::test]
+    async fn a_stored_layer_longer_than_its_descriptor_is_let_go() {
+        let (dir, _) = sandbox("longer-layer");
+        let body = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let registry = Layers::start();
+        registry.publish("1", &[(&body, 0)], &[]);
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
+        let image = store.pull(&reference, PullPolicy::Always).await.unwrap();
+        let blob = dir.join("store/blobs/sha256").join(sha256_hex(&sha(&body)).unwrap());
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&blob)
+            .unwrap()
+            .write_all(b"trailing bytes")
+            .unwrap();
+        fs::remove_dir_all(image.rootfs.parent().unwrap()).unwrap();
+        let why = store
+            .pull(&reference, PullPolicy::Always)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("let go"), "{why}");
+        assert!(!blob.exists(), "the longer layer is still stored");
+        let again = store.pull(&reference, PullPolicy::Always).await.unwrap();
+        assert!(again.rootfs.join("bin/hello").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two images share a stored layer, and the second names its digest with a size too small.
+    /// The layer is good, so the pull that refuses the second keeps it: a manifest's size is its
+    /// own word, and it is not a reason to let a layer another image uses go.
+    #[tokio::test]
+    async fn a_manifest_with_a_wrong_size_does_not_let_go_a_good_shared_layer() {
+        let (dir, _) = sandbox("shared-wrong-size");
+        let body = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let registry = Layers::start();
+        registry.publish("1", &[(&body, 0)], &[]);
+        registry.publish("2", &[(&body, 0)], &[]);
+        {
+            let mut files = registry.files.lock().unwrap();
+            let key = "/v2/team/hello/manifests/2";
+            let mut manifest: serde_json::Value = serde_json::from_slice(&files[key].1).unwrap();
+            manifest["layers"][0]["size"] = 10.into();
+            files.get_mut(key).unwrap().1 = manifest.to_string().into_bytes();
+        }
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let first = format!("127.0.0.1:{}/team/hello:1", registry.port);
+        let second = format!("127.0.0.1:{}/team/hello:2", registry.port);
+        store.pull(&first, PullPolicy::Always).await.unwrap();
+        let blob = dir.join("store/blobs/sha256").join(sha256_hex(&sha(&body)).unwrap());
+        let why = store.pull(&second, PullPolicy::Always).await.unwrap_err().to_string();
+        assert!(why.contains("wrong size"), "{why}");
+        assert!(blob.exists(), "a good layer another image uses was let go: {why}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A layer whose entry path holds the words of another layer's digest error does not get that
+    /// layer let go: what decides it is the bytes of each stored layer, never the error's text.
+    #[tokio::test]
+    async fn an_entry_path_saying_a_digest_is_wrong_does_not_let_go_that_layer() {
+        let (dir, _) = sandbox("crafted-path");
+        let good = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let good_digest = sha(&good);
+        let crafted = {
+            let mut tar = tar::Builder::new(Vec::new());
+            // The tar crate will not write a `..` path, so the name is written as a GNU long name, as a
+            // hostile layer would carry it, and the entry's header holds its first hundred bytes.
+            let path = format!("../{}", not_what_it_names(&good_digest));
+            let mut long = tar::Header::new_gnu();
+            long.set_path("././@LongLink").unwrap();
+            long.set_entry_type(tar::EntryType::new(b'L'));
+            long.set_mode(0o644);
+            long.set_size(path.len() as u64 + 1);
+            long.set_cksum();
+            let mut name = path.clone().into_bytes();
+            name.push(0);
+            tar.append(&long, &name[..]).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.as_old_mut().name[..100].copy_from_slice(&path.as_bytes()[..100]);
+            h.set_size(1);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tar.append(&h, &b"x"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let registry = Layers::start();
+        registry.publish("1", &[(&good, 0), (&crafted, 0)], &[]);
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
+        let why = store
+            .pull(&reference, PullPolicy::Always)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("escapes"), "{why}");
+        let blob = dir.join("store/blobs/sha256").join(sha256_hex(&good_digest).unwrap());
+        assert!(
+            blob.exists(),
+            "a good layer was let go by the text of another layer's entry: {why}"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3910,18 +4363,14 @@ mod tests {
         let store = ImageStore::new(dir.join("store")).unwrap();
         let seen = Arc::default();
         let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
-        let started = std::time::Instant::now();
         let image = store
             .pull_with(&reference, PullPolicy::Always, &[], &unpacking(&store, &seen))
             .await
             .unwrap();
-        let took = started.elapsed();
         assert_eq!(image.downloaded, 6);
+        // The layers were in flight side by side: the peak is the proof, not how long the pull took.
         assert_eq!(registry.peak.load(Ordering::SeqCst), LAYERS_AT_ONCE, "layers at once");
         assert_eq!(*seen.lock().unwrap(), bodies, "unpacked out of order");
-        // Two rounds of 300 ms, not six: a sequential pull takes at least 1.8 s. The bound sits just
-        // below that, so a loaded test node (1.503 s seen) does not fail a pull that ran in parallel.
-        assert!(took < Duration::from_millis(1750), "took {took:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

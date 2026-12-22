@@ -1,6 +1,5 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2154 # (names the driver and its parts share)
-# shellcheck disable=SC2015,SC2295 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test quota: it runs inside the driver's shell, with its
 # variables and functions; not a script to run alone.
             # Each case that held says `quota: ok: CASE`; at the end every one must have.
@@ -56,12 +55,12 @@ print(said[-1] if said else "nothing", end="")
             stopped() { # NAME STEP LIMIT: the write failed at the kernel's quota, at most LIMIT in
                 got=$(result "$1" "$2")
                 wrote=$(printf '%s\n' "$got" | sed -n 's/^failed after \([0-9]*\): .* (os error 122)$/\1/p')
-                [ -n "$wrote" ] && [ "$wrote" -le "$3" ] || fail "$1: $2 said \"$got\": not stopped at the write at its limit of $3 bytes"
+                if [ -n "$wrote" ] && [ "$wrote" -le "$3" ]; then :; else fail "$1: $2 said \"$got\": not stopped at the write at its limit of $3 bytes"; fi
             }
             used() { # NAME STEP LIMIT: statfs of its project's directory says its limit, and no more used
                 got=$(result "$1" "$2")
                 case $got in "size $3 used "*) ;; *) fail "$1: $2 said \"$got\": its project's limit is not $3" ;; esac
-                got=${got#size $3 used }
+                got=${got#size "$3" used }
                 [ "${got%% *}" -le "$3" ] || fail "$1: $2 holds ${got%% *} bytes, past its limit of $3"
             }
             free() { # NAME: what the state disk has free, as a pod with a Volume there sees it
@@ -207,11 +206,12 @@ EOF
             done_ Workload few
             got=$(result many '*/many:1000000')
             made=$(printf '%s\n' "$got" | sed -n 's/^made \([0-9]*\), then: .* (os error 122)$/\1/p')
-            [ -n "$made" ] && [ "$made" -ge 1 ] || fail "many: making files said \"$got\": not stopped at the kernel's quota"
+            if [ -n "$made" ] && [ "$made" -ge 1 ]; then :; else fail "many: making files said \"$got\": not stopped at the kernel's quota"; fi
             got=$(result many '%/')
             most=$(printf '%s\n' "$got" | sed -n 's/^files \([0-9]*\) held [0-9]*$/\1/p')
-            [ -n "$most" ] && [ "$most" -ge 4096 ] && [ "$made" -le "$most" ] && [ "$got" = "files $most held $most" ] \
-                || fail "many: it made $made files, and statfs of its root said \"$got\": not held at a file limit of 4096 or more"
+            if [ -n "$most" ] && [ "$most" -ge 4096 ] && [ "$made" -le "$most" ] && [ "$got" = "files $most held $most" ]; then :; else
+                fail "many: it made $made files, and statfs of its root said \"$got\": not held at a file limit of 4096 or more"
+            fi
             expect few '*/few:100' 'made 100' "a pod beside one at its file limit made no file"
             waited=0
             until line=$(units Workload many) && printf '%s\n' "$line" | grep -Eq 'reached its storage limit: its pod holds [0-9]+ files outside its volumes'; do

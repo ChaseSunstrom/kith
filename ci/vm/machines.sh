@@ -1,6 +1,5 @@
 # shellcheck shell=sh
 # shellcheck disable=SC1091,SC2034,SC2154 # (names the driver and its parts share)
-# shellcheck disable=SC2016 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test install, vps, netboot, crypt, blackout, alone and disk: it runs inside the driver's shell, with its
 # variables and functions; not a script to run alone.
         for tool in curl python3 cpio ${sealing:+swtpm}; do
@@ -62,8 +61,8 @@
         }
         installed() { # NAME DISK: the installer said so and powered the machine off
             wait "$vm" || fail "$1 did not end by itself"
-            grep -aqF "kithd: install: kith OS is on $2" "$work/$1.log" || fail "$1 did not install on $2"
-            grep -aqF 'kithd: init: powering off' "$work/$1.log" || fail "$1 did not power off"
+            machine_said "$work/$1.log" "kithd: install: kith OS is on $2" || fail "$1 did not install on $2"
+            machine_said "$work/$1.log" 'kithd: init: powering off' || fail "$1 did not power off"
         }
         print() { # PORT: who answers TLS there, into $who
             tries=0
@@ -320,7 +319,9 @@ sys.exit(1)
         typed 'Its address, as' ''
         typed 'Join a cluster?' ''
         typed 'Keep its state encrypted' ''
-        typed 'will be erased. Type its name again' vda
+        # (The default answer, empty, is said back as the state NOT encrypted: that is the check.)
+        typed 'will be erased, its state NOT encrypted. Type its name again' vda
+        # shellcheck disable=SC2016 # (the console prints the backquotes: a literal to match, not an expansion)
         hears install-gamma 'kithd: install: `vda` is not `vdb`: nothing was written'
         cmp -s -n $((64 << 20)) "$work/gamma.disk" /dev/zero || fail "a disk was written to before its name was typed twice"
         hears install-gamma 'kithd: install: once more.'
@@ -353,7 +354,7 @@ sys.exit(1)
         typed 'Its address, as' ''
         typed 'Join a cluster?' ''
         typed 'Keep its state encrypted' yes
-        typed 'will be erased. Type its name again' vdb
+        typed 'will be erased, its state encrypted. Type its name again' vdb
         hears "$console" "kithd: install: the node's state is encrypted"
         shot "$console" key 'kithd: install: kith OS is on'
         mv "$work/$console-key.ppm" "$work/$console-first.ppm"
