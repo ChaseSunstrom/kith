@@ -18,7 +18,7 @@ use crate::volumes::Dir;
 use axum::Json;
 use axum::extract::{Extension, Path as UrlPath, Query, State};
 use futures_util::StreamExt;
-use kith_api::kinds::{BackupSpec, S3, SecretSpec, Verb, every};
+use kith_api::kinds::{BACKUP_MIN_EVERY, BackupSpec, S3, SecretSpec, Verb, every};
 use kith_api::store::{Error, Store};
 use kith_store::Command;
 use serde_json::{Value, json};
@@ -78,15 +78,23 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
             .is_some_and(|asked| Some(asked) > since && asked <= now);
         let ready = requested
             || since.is_none_or(|since| {
-                let wait = spec.every.as_deref().and_then(every);
+                // (Held to an hour at least, as the API holds one submitted: a stored one an older
+                // version took too, and a schedule that fires more often, is run once an hour.)
+                let wait = spec
+                    .every
+                    .as_deref()
+                    .and_then(every)
+                    .map(|wait| wait.max(BACKUP_MIN_EVERY));
                 if tried > last {
                     now.saturating_sub(since) >= wait.unwrap_or(AGAIN).min(AGAIN)
                 } else if let Some(wait) = wait {
                     now.saturating_sub(since) >= wait
                 } else {
-                    spec.schedule
-                        .as_deref()
-                        .is_some_and(|text| scheduled(text, since.max(checked), now))
+                    now.saturating_sub(since) >= BACKUP_MIN_EVERY
+                        && spec
+                            .schedule
+                            .as_deref()
+                            .is_some_and(|text| scheduled(text, since.max(checked), now))
                 }
             });
         if !ready {
@@ -1531,6 +1539,26 @@ mod tests {
         assert!(!scheduled("0 0 1 * *", 0, 10 * 86400));
         assert!(scheduled("0 0 1 * *", 0, 31 * 86400 + 59));
         assert!(!scheduled("0 0 1 * *", 31 * 86400, 31 * 86400 + 59));
+    }
+
+    /// A Backup stored with an `every` under an hour (an older version took it), or a schedule that
+    /// fires every minute, is still run no more often than an hour: one archive of a volume at a
+    /// time on a node is not a loop that holds the others back.
+    #[test]
+    fn a_backup_stored_too_often_is_run_no_more_than_hourly() {
+        let stored = |spec: Value| {
+            let mut store = store(json!({"backups":[{"at":100}]}));
+            let mut backup = store.get("Backup/default/nightly").unwrap().clone();
+            backup.spec = spec;
+            store.apply(backup).unwrap();
+            store
+        };
+        let fast = stored(json!({"volume":"data","every":"1s"}));
+        assert!(due(&fast, "a", 100 + 60).is_empty(), "every second is an hour's wait");
+        assert_eq!(due(&fast, "a", 100 + BACKUP_MIN_EVERY).len(), 1);
+        let minutely = stored(json!({"volume":"data","schedule":"* * * * *"}));
+        assert!(due(&minutely, "a", 100 + 60).is_empty(), "a schedule runs once an hour at most");
+        assert_eq!(due(&minutely, "a", 100 + BACKUP_MIN_EVERY).len(), 1);
     }
 
     #[test]
