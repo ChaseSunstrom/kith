@@ -6,9 +6,11 @@
 //! They are root's: a serving part that is a process of its own (`--split`) asks the root part for
 //! each, by the replica's name and the container's (`root_part::more`), and gets the path to mount.
 
+use crate::by_fd;
 use crate::root_part::more::{self, More, Replica};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,65 +102,72 @@ pub fn scratch(base: &Path, replica: &str, name: &str, private: bool) -> io::Res
 /// holds: into a new directory beside the last, which a link (`..data`) is then renamed
 /// to name, so whoever reads sees all of the old or all of the new. They are made the
 /// user's that `dir` is (the container's, once it was given to it).
+///
+/// Each step is taken from the open directory before it and no link is followed: the directory is its
+/// container's user's, who must not come to choose where root writes, whatever it has mounted.
 pub fn write(dir: &Path, files: &BTreeMap<String, String>, mode: u32) -> io::Result<()> {
     if crate::split::serving() {
         return replica_of(dir)
             .and_then(|at| more::write(at, files, mode).map_err(io::Error::other))
             .map(drop);
     }
-    std::fs::create_dir_all(dir)?;
-    let (uid, gid) = std::fs::metadata(dir).map(|has| (has.uid(), has.gid()))?;
-    let own = |path: &Path| match std::os::unix::fs::lchown(path, Some(uid), Some(gid)) {
-        // (Where kithd is not root everything is its user's, the container's one user.)
-        Err(e) if e.kind() != io::ErrorKind::PermissionDenied => Err(e),
-        _ => Ok(()),
-    };
     // Asked again here, where it is written: a key is a name anyone may have given.
     for path in files.keys() {
         kith_api::kinds::inside("a file", path).map_err(io::Error::other)?;
     }
-    let last = std::fs::read_link(dir.join(DATA)).ok();
+    std::fs::create_dir_all(dir)?;
+    let dir = by_fd::open(dir)?;
+    let (uid, gid) = dir.metadata().map(|has| (has.uid(), has.gid()))?;
+    let own = |file: &File| match by_fd::own(file, Some(uid), Some(gid)) {
+        // (Where kithd is not root everything is its user's, the container's one user.)
+        Err(e) if e.kind() != io::ErrorKind::PermissionDenied => Err(e),
+        _ => Ok(()),
+    };
+    let link = |to: &Path, name: &str| -> io::Result<()> {
+        std::os::unix::fs::symlink(to, by_fd::within(&dir, name)?)?;
+        own(&by_fd::at(&dir, name)?)
+    };
+    let last = std::fs::read_link(by_fd::within(&dir, DATA)?).ok();
     let number = |name: &PathBuf| name.to_str()?.strip_prefix("..")?.parse::<u64>().ok();
     let new = format!("..{}", last.as_ref().and_then(number).unwrap_or(0) + 1);
-    let data = dir.join(&new);
     // (Left by a write that was cut short.)
-    let _ = std::fs::remove_dir_all(&data);
-    std::fs::create_dir(&data)?;
+    let _ = std::fs::remove_dir_all(by_fd::within(&dir, &new)?);
+    std::fs::create_dir(by_fd::within(&dir, &new)?)?;
+    let data = by_fd::dir(&dir, &new)?;
     own(&data)?;
     for (path, content) in files {
-        let file = data.join(path);
-        for parent in file.ancestors().skip(1).take_while(|parent| *parent != data) {
-            std::fs::create_dir_all(parent)?;
-            own(parent)?;
+        let mut steps: Vec<&str> = path.split('/').filter(|step| !matches!(*step, "" | ".")).collect();
+        let name = steps.pop().ok_or_else(|| io::Error::other("a file with no name"))?;
+        let mut at = data.try_clone()?;
+        for step in steps {
+            at = by_fd::made(&at, step)?;
+            own(&at)?;
         }
-        std::fs::write(&file, content)?;
-        std::fs::set_permissions(&file, PermissionsExt::from_mode(mode))?;
+        let mut file = by_fd::new(&at, name, 0o600)?;
+        file.write_all(content.as_bytes())?;
+        by_fd::mode(&file, mode)?;
         own(&file)?;
     }
-    let link = dir.join("..new");
-    let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(&new, &link)?;
-    own(&link)?;
-    std::fs::rename(&link, dir.join(DATA))?;
+    let _ = std::fs::remove_file(by_fd::within(&dir, "..new")?);
+    link(Path::new(&new), "..new")?;
+    std::fs::rename(by_fd::within(&dir, "..new")?, by_fd::within(&dir, DATA)?)?;
     // What is at the top: a link per file or directory there, through `..data`.
     let tops: BTreeSet<&str> = files.keys().filter_map(|path| path.split('/').next()).collect();
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let name = entry.file_name();
+    for name in by_fd::names(&dir)? {
+        let at = by_fd::within(&dir, &name)?;
         let name = name.to_string_lossy();
         if name == DATA || name == new.as_str() {
             continue;
         }
         if name.starts_with("..") {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = std::fs::remove_dir_all(at);
         } else if !tops.contains(&*name) {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = std::fs::remove_file(at);
         }
     }
     for top in tops {
-        let link = dir.join(top);
-        if std::fs::symlink_metadata(&link).is_err() {
-            std::os::unix::fs::symlink(Path::new(DATA).join(top), &link)?;
-            own(&link)?;
+        if std::fs::symlink_metadata(by_fd::within(&dir, top)?).is_err() {
+            link(&Path::new(DATA).join(top), top)?;
         }
     }
     Ok(())
@@ -338,6 +347,45 @@ fn said() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Played against a container that has the directory to write: all the while root writes there, it puts
+    /// a link where the new files are to go. What is written is in the directory or nowhere.
+    #[test]
+    fn a_link_put_there_while_the_files_are_written_leads_root_nowhere() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let base = crate::scratch::Scratch::new("kith-files-race");
+        let (dir, out) = (base.join("map"), base.join("out"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(out.join("conf.d")).unwrap();
+        let files: BTreeMap<String, String> = ["a", "conf.d/site"].map(|name| (name.into(), "x".into())).into();
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with("..") && name != DATA && !name.starts_with("..was") {
+                            let _ = std::fs::rename(entry.path(), dir.join("..was"));
+                            let _ = std::os::unix::fs::symlink(&out, entry.path());
+                            let _ = std::fs::remove_dir_all(dir.join("..was"));
+                        }
+                    }
+                }
+            });
+            for _ in 0..2000 {
+                // (That it fails is the container's doing, and its loss.)
+                let _ = write(&dir, &files, 0o444);
+            }
+            over.store(true, Ordering::Relaxed);
+        });
+        let left: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(left, [out.join("conf.d")], "written through a link");
+        assert_eq!(
+            std::fs::read_dir(out.join("conf.d")).unwrap().count(),
+            0,
+            "written through a link"
+        );
+    }
 
     /// A gone replica's directory with a chain 2,000 directories deep a container made in its
     /// scratch is freed, with no level left beside it, and a kept replica's is not touched.

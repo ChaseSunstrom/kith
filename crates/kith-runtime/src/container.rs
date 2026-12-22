@@ -607,6 +607,15 @@ impl Held {
         PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
     }
 
+    /// What is held, whatever it is: it may be one file.
+    fn metadata(&self) -> io::Result<fs::Metadata> {
+        File::from(self.0.try_clone()?).metadata()
+    }
+
+    fn is_dir(&self) -> io::Result<bool> {
+        Ok(self.metadata()?.is_dir())
+    }
+
     /// The directory opened again for reading (the descriptor held may be `O_PATH`, which reads
     /// nothing): the same directory, as a `/proc` link of a descriptor leads to its own.
     fn reopen(&self) -> io::Result<File> {
@@ -3190,7 +3199,11 @@ fn gives(volume: &Mount, uid: u32, root: bool) -> bool {
 // container's user, when a volume is big enough for that to hurt.
 fn give_volume(volume: &Mount, namespace: &str, uid: u32, gid: u32) -> io::Result<u32> {
     let given = match &volume.held {
-        Some(held) => give_fd(held.reopen()?, namespace, uid, gid),
+        Some(held) => match held.is_dir()? {
+            true => give_fd(held.reopen()?, namespace, uid, gid),
+            // (One file of a map, mounted alone.)
+            false => give_file(held, uid, gid),
+        },
         None => give_path(&volume.host, namespace, uid, gid),
     };
     // (Named, so a start that failed on it says which volume.)
@@ -3215,7 +3228,7 @@ fn still_held(unit: &Unit) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     for volume in unit.mounts.iter() {
         let Some(held) = &volume.held else { continue };
-        let (held, named) = (held.reopen()?.metadata()?, fs::symlink_metadata(&volume.host)?);
+        let (held, named) = (held.metadata()?, fs::symlink_metadata(&volume.host)?);
         if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
             return Err(io::Error::other(format!(
                 "{} is no longer the directory it was taken as: it was changed after it was opened",
@@ -3427,6 +3440,16 @@ fn delegate(dir: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     }
     Ok(())
+}
+
+/// [`give_volume`] for one file that is held: as a file of a volume, not given where it has another name.
+fn give_file(file: &Held, uid: u32, gid: u32) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if file.metadata()?.nlink() > 1 {
+        return Ok(1);
+    }
+    std::os::unix::fs::chown(file.path(), Some(uid), Some(gid))?;
+    Ok(0)
 }
 
 /// [`give_volume`] for a directory named by path (a volume that is not held, one file of a map).

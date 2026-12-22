@@ -24,6 +24,7 @@ use kith_dm_sys::{MOST_FDS, recv_fds, send_fds};
 use std::io::ErrorKind;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -784,9 +785,18 @@ fn most_fds(call: &Call) -> usize {
 }
 
 /// What a confined peer's unit is made from, put in place of what the peer said: the image's root is
-/// where this node's store has that digest, and each volume is held by a descriptor opened here. No
-/// unit is the serving part's own user, whose files and process it would then have.
-pub(super) fn own_grounds(state: &Path, image: &mut Image, unit: &mut Unit, volumes: &[usize]) -> Result<(), String> {
+/// where this node's store has that digest, and what each mount is of is held by a descriptor opened
+/// here, once: that is what is judged, given and mounted, and the path is not looked up again. The
+/// peer has directories of its own in the state directory, and would put a link there in between. No
+/// unit is the serving part's own user, whose files and process it would then have. `hostpaths`:
+/// whether the node's policy lets a mount be of anything outside kithd's directories.
+pub(super) fn own_grounds(
+    state: &Path,
+    hostpaths: bool,
+    image: &mut Image,
+    unit: &mut Unit,
+    volumes: &[usize],
+) -> Result<(), String> {
     if !volumes.is_empty() {
         return Err("a confined serving part brings no directory".into());
     }
@@ -798,11 +808,49 @@ pub(super) fn own_grounds(state: &Path, image: &mut Image, unit: &mut Unit, volu
     image.rootfs = root;
     not_the_serving_user(unit, image.user.as_deref())?;
     for mount in &mut unit.mounts {
-        if let Some(held) = crate::volumes::held_under(state, &mount.host)? {
-            mount.held = Some(kith_runtime::Held::new(held));
-        }
+        let held = match crate::volumes::held_under(state, &mount.host)? {
+            Some(volume) => volume,
+            None => source(state, hostpaths, &mount.host)?,
+        };
+        mount.held = Some(kith_runtime::Held::new(held));
     }
     Ok(())
+}
+
+/// What `host`, no Volume's, is, open: in one of kithd's directories, by the names it says and no link
+/// on the way; anywhere else only with `hostpaths`, and then where it leads must not be one of them.
+fn source(state: &Path, hostpaths: bool, host: &Path) -> Result<OwnedFd, String> {
+    let failed = |e: std::io::Error| format!("mount of {}: {e}", host.display());
+    let memory = crate::files::memory_dir();
+    let bases: Vec<PathBuf> = [Some(state), memory.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|base| base.canonicalize().ok())
+        .collect();
+    if let Some((base, rest)) = bases
+        .iter()
+        .find_map(|base| Some((base, host.strip_prefix(base).ok()?)))
+    {
+        let base = crate::by_fd::open(base).map_err(failed)?;
+        let rest = rest.to_str().ok_or("a path that is no text")?;
+        return kith_dm_sys::there(base.as_fd(), rest).map_err(failed);
+    }
+    let refused = |why: &str| Err(format!("mount of {}: {why}", host.display()));
+    if !hostpaths {
+        return refused("not a directory a unit's mounts are made from (hostPaths is off)");
+    }
+    // (An admin's path may have links of theirs on the way: opened once, wherever it leads.)
+    let held = File::options()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_PATH.bits())
+        .open(host)
+        .map(OwnedFd::from)
+        .map_err(failed)?;
+    let real = std::fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).map_err(failed)?;
+    match bases.iter().any(|base| real.starts_with(base)) {
+        true => refused("a link into kithd's own directories"),
+        false => Ok(held),
+    }
 }
 
 fn not_the_serving_user(unit: &Unit, image: Option<&str>) -> Result<(), String> {
@@ -874,7 +922,15 @@ fn handle<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, confined: bool, cal
                     .book
                     .state()
                     .ok_or_else(|| "this root part has no state directory".to_string())
-                    .and_then(|state| own_grounds(&state, &mut image, &mut unit, &volumes));
+                    .and_then(|state| {
+                        own_grounds(
+                            &state,
+                            root.policy().allows("hostPaths"),
+                            &mut image,
+                            &mut unit,
+                            &volumes,
+                        )
+                    });
                 if let Err(why) = grounds {
                     return Out::err(why);
                 }
@@ -905,6 +961,9 @@ fn handle<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, confined: bool, cal
             }
             // (The controller asks the node's policy this where it is the one that runs it: here the
             // asker is not taken at its word.)
+            if confined && !unit.mounts.is_empty() {
+                return Out::err("an exec unit mounts nothing");
+            }
             if confined && let Some(why) = root.policy().refusal("execUnits") {
                 return Out::err(why);
             }

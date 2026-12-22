@@ -72,14 +72,14 @@ fn a_confined_peers_unit_is_made_from_what_the_root_part_has_and_not_from_what_i
     let mut unit = Unit {
         mounts: vec![
             mount(&data, "/data"),
-            mount(&state.join("replicas/w_a_b_0/files"), "/etc/x"),
+            mount(&on_disk(state.join("replicas/w_a_b_0/files/c/x")), "/etc/x"),
         ],
         ..plain()
     };
-    socket::own_grounds(&state, &mut image, &mut unit, &[]).unwrap();
+    socket::own_grounds(&state, false, &mut image, &mut unit, &[]).unwrap();
     assert_eq!(image.rootfs, rootfs, "the root it said was taken");
-    // The Volume is held by a descriptor opened here; what is no Volume's has none.
-    assert!(unit.mounts[0].held.is_some() && unit.mounts[1].held.is_none());
+    // Each is held by a descriptor opened here, the Volume and what is none.
+    assert!(unit.mounts.iter().all(|mount| mount.held.is_some()));
 
     // No image of that digest here, and no digest at all: nothing of the node's is its root.
     for digest in [
@@ -87,7 +87,7 @@ fn a_confined_peers_unit_is_made_from_what_the_root_part_has_and_not_from_what_i
         "../../..",
         "",
     ] {
-        let why = socket::own_grounds(&state, &mut lying(digest), &mut plain(), &[]).unwrap_err();
+        let why = socket::own_grounds(&state, false, &mut lying(digest), &mut plain(), &[]).unwrap_err();
         assert!(why.contains("not on this node") || why.contains("digest"), "{why}");
     }
     // The serving part's own user is no unit's: said by the unit, or by the image alone.
@@ -101,11 +101,11 @@ fn a_confined_peers_unit_is_made_from_what_the_root_part_has_and_not_from_what_i
         (says("4100"), plain()),
         (says("4100:0"), plain()),
     ] {
-        let why = socket::own_grounds(&state, &mut image, &mut unit, &[]).unwrap_err();
+        let why = socket::own_grounds(&state, false, &mut image, &mut unit, &[]).unwrap_err();
         assert!(why.contains("4100"), "{why}");
     }
     // (What the unit says is what it runs as.)
-    assert!(socket::own_grounds(&state, &mut says("4100"), &mut as_user(Some(5)), &[]).is_ok());
+    assert!(socket::own_grounds(&state, false, &mut says("4100"), &mut as_user(Some(5)), &[]).is_ok());
 }
 
 /// A file of the peer's own, open to write: what a unit's output goes to.
@@ -185,6 +185,126 @@ fn no_directory_crosses_to_or_from_a_confined_peer() {
         assert!(why.contains("brings no directory"), "{why}");
         // By its path alone it is made, held here.
         assert!(create(mount(&data, "/data")).is_ok());
+    });
+    assert_eq!(root.hands.reached(), ["create", "create_held"]);
+}
+
+/// Played as a serving part that was taken plays it: it says a directory of its own as the source of a
+/// mount, with a link there that it turns about between the check and the mount.
+#[test]
+fn a_taken_peers_link_is_the_source_of_no_mount_whenever_it_is_put_there() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let (book, state) = book("confined-links");
+    let state = state.canonicalize().unwrap();
+    stored(&state, DIGEST);
+    let data = on_disk(state.join("volumes/shop/data"));
+    let own = on_disk(state.join("raft"));
+    let root = |words: &str| Direct::with(Fake::default(), &book).under(policy(words));
+    let ask = |root: &Direct<Fake>, host: &Path| {
+        let mut said = Ok(());
+        over_socket(root, &confined(), |socket| {
+            let unit = &Unit {
+                mounts: vec![mount(host, "/data")],
+                ..plain()
+            };
+            let image = &lying(DIGEST);
+            let (out, err) = (written(), written());
+            let id = "w_a_b_0_c";
+            said = socket
+                .create(Create {
+                    id,
+                    image,
+                    unit,
+                    out,
+                    err,
+                })
+                .map(drop);
+        });
+        (said, root.hands.reached())
+    };
+    // A link to what a unit may mount, as the last step or on the way: it would pass the check, and be
+    // another by the time it is mounted.
+    symlink(&data, own.join("last")).unwrap();
+    symlink(state.join("volumes"), own.join("way")).unwrap();
+    let shut = root("no-host-paths");
+    for host in [own.join("last"), own.join("way/shop/data")] {
+        let (said, reached) = ask(&shut, &host);
+        assert!(said.is_err(), "{} was mounted", host.display());
+        assert!(reached.is_empty(), "{reached:?}");
+    }
+    // The directory itself is not a unit's to mount.
+    assert!(ask(&shut, &own).0.is_err());
+    // Where hostPaths is on, a path of the node's leads anywhere but into kithd's own directories.
+    let open = root("");
+    let outside = crate::scratch::Scratch::new("kithd-links-outside");
+    symlink(state.join("volumes"), outside.join("in")).unwrap();
+    let why = ask(&open, &outside.join("in/shop/data")).0.unwrap_err();
+    assert!(why.contains("kithd's own directories"), "{why}");
+    assert_eq!(ask(&open, &outside).0, Ok(()));
+
+    // What was opened is what is mounted, whatever its path leads to by then.
+    let mut unit = Unit {
+        mounts: vec![mount(&data, "/data")],
+        ..plain()
+    };
+    socket::own_grounds(&state, false, &mut lying(DIGEST), &mut unit, &[]).unwrap();
+    let ino = std::fs::metadata(&data).unwrap().ino();
+    std::fs::rename(&data, state.join("volumes/shop/was")).unwrap();
+    symlink("/etc", &data).unwrap();
+    let held = unit.mounts[0].held.as_ref().unwrap().fd().try_clone_to_owned().unwrap();
+    assert_eq!(File::from(held).metadata().unwrap().ino(), ino);
+    // And it is refused, for it is not what the unit says any more.
+    let ground = ground(&state, "no-host-paths");
+    assert!(refused(&unit, &ground).is_some());
+}
+
+/// The files of a map are root's to write while the container runs: one that had them writable would put
+/// a link where root writes next.
+#[test]
+fn a_taken_peers_unit_never_has_kithds_own_files_to_write() {
+    let (book, state) = book("confined-files");
+    let state = state.canonicalize().unwrap();
+    stored(&state, DIGEST);
+    let map = on_disk(state.join("replicas/w_a_b_0/files/c/conf"));
+    let one = on_disk(map.join("..1/site.conf"));
+    let root = Direct::with(Fake::default(), &book).under(policy(""));
+    over_socket(&root, &confined(), |socket| {
+        let ask = |host: &Path, read_only: bool, give: bool| {
+            let mount = Mount {
+                read_only,
+                give,
+                ..mount(host, "/data")
+            };
+            let unit = &Unit {
+                mounts: vec![mount],
+                ..plain()
+            };
+            let image = &lying(DIGEST);
+            let (out, err) = (written(), written());
+            let made = socket.create(Create {
+                id: "w_a_b_0_c",
+                image,
+                unit,
+                out,
+                err,
+            });
+            made.map(drop)
+        };
+        for host in [&map, &one] {
+            for give in [false, true] {
+                let why = ask(host, false, give).unwrap_err();
+                assert!(why.contains("read-only"), "{}: {why}", host.display());
+            }
+        }
+        // As the controller mounts it: given to its user, and read.
+        assert_eq!(ask(&one, true, true), Ok(()));
+        // An exec unit runs on the node itself and has no mounts to be judged.
+        let unit = &Unit {
+            mounts: vec![mount(&map, "/data")],
+            ..plain()
+        };
+        let why = socket.exec("w_a_b_0_x", unit, written(), written()).unwrap_err();
+        assert!(why.contains("mounts nothing"), "{why}");
     });
     assert_eq!(root.hands.reached(), ["create", "create_held"]);
 }

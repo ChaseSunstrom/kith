@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -586,10 +586,20 @@ pub struct Ground {
 /// (`kith_runtime`'s `RANGE`): a user past them is one the runtime refuses.
 const RANGE: u32 = 65536;
 
-/// Whether a unit `container` of the pod `pod` is made a mount of `host` (a path as it is,
-/// links followed), by what the controller mounts: `Some(true)` of what it gives the unit's
-/// user (it made it for the unit, or a volume the unit's workload asks for), `Some(false)` of
-/// what the unit only reads, `None` of all else. The state and memory directories hold more
+/// What the source of a mount is to the unit it is of ([`source`]).
+enum Source {
+    /// Its own: given to its user, to read and to write (it was made for the unit, or is a volume the
+    /// unit's workload asks for).
+    Own,
+    /// Files kithd wrote for it, and writes again while it runs: its user's, and only read. (One that
+    /// had them to write could put a link where root writes next.)
+    Files,
+    /// The pod's, which it only reads, and which no user is given.
+    Pod,
+}
+
+/// What a mount of `host` (a path as it is, links followed) is to a unit `container` of the pod `pod`,
+/// by what the controller mounts; `None` of all else. The state and memory directories hold more
 /// than that (the node's keys, other pods' files): none of it is the unit's to mount, and
 /// neither is a directory that holds only what is.
 ///
@@ -597,7 +607,7 @@ const RANGE: u32 = 65536;
 /// replica's, which keeps its files, scratch and identity: the same but in a rolling update's
 /// second generation, whose pod is the replica's with a `b` (`controller::pod_id`) and which
 /// mounts what the first does.
-fn source(host: &Path, ground: &Ground, pod: &str, replica: &str, container: &str) -> Option<bool> {
+fn source(host: &Path, ground: &Ground, pod: &str, replica: &str, container: &str) -> Option<Source> {
     let parts = |base: &Option<PathBuf>| -> Option<Vec<String>> {
         let rest = host.strip_prefix(base.as_ref()?.canonicalize().ok()?).ok()?;
         Some(
@@ -609,22 +619,22 @@ fn source(host: &Path, ground: &Ground, pod: &str, replica: &str, container: &st
     // (The pod's own, in either directory: a file of a map and a scratch; and in memory its
     // identity's files. The pod's directory itself, in memory, holds its key.)
     let own = |rest: &[&str], identity: bool| match rest {
-        ["replicas", p, "files", c, _, ..] => (p, c) == (&replica, &container),
-        ["replicas", p, "identity", c, ..] => identity && (p, c) == (&replica, &container),
-        ["replicas", p, "scratch", _, ..] => *p == replica,
-        _ => false,
+        ["replicas", p, "files", c, _, ..] if (p, c) == (&replica, &container) => Some(Source::Files),
+        ["replicas", p, "identity", c, ..] if identity && (p, c) == (&replica, &container) => Some(Source::Files),
+        ["replicas", p, "scratch", _, ..] if *p == replica => Some(Source::Own),
+        _ => None,
     };
     if let Some(rest) = parts(&ground.state) {
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         return match rest[..] {
-            ["volumes", _, _, ..] | ["remote", _, _, _, ..] | ["seats", _, ..] => Some(true),
-            ["pods", p, "resolv.conf" | "hosts"] if p == pod => Some(false),
-            _ => own(&rest, false).then_some(true),
+            ["volumes", _, _, ..] | ["remote", _, _, _, ..] | ["seats", _, ..] => Some(Source::Own),
+            ["pods", p, "resolv.conf" | "hosts"] if p == pod => Some(Source::Pod),
+            _ => own(&rest, false),
         };
     }
     let rest = parts(&ground.memory)?;
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-    own(&rest, true).then_some(true)
+    own(&rest, true)
 }
 
 fn check_mount(mount: &Mount, ground: &Ground, id: &str) -> Result<(), String> {
@@ -648,13 +658,15 @@ fn check_mount(mount: &Mount, ground: &Ground, id: &str) -> Result<(), String> {
         return refused("not a directory a unit's mounts are made from: it is no absolute path");
     }
     // (Not judged by its text: a path that is not there is made of nothing the root part saw.)
-    let Ok(real) = host.canonicalize() else {
+    let Ok(mut real) = host.canonicalize() else {
         return refused("a path that does not resolve");
     };
-    // A volume that comes held is mounted, given and bound from its descriptor, and the path
-    // above is only what was judged: the descriptor must be that directory (T-1113).
+    // What comes held is mounted, given and bound from its descriptor: that must be what the path
+    // names (T-1113), and is judged by where it is itself, for a link in the path may lead to it now
+    // and have led elsewhere a moment ago.
     if let Some(held) = &mount.held {
         use std::os::unix::fs::MetadataExt;
+        let itself = std::fs::read_link(format!("/proc/self/fd/{}", held.fd().as_raw_fd()));
         let held = held
             .fd()
             .try_clone_to_owned()
@@ -664,20 +676,26 @@ fn check_mount(mount: &Mount, ground: &Ground, id: &str) -> Result<(), String> {
             (Ok(held), Ok(named)) if (held.dev(), held.ino()) == (named.dev(), named.ino()) => {}
             _ => return refused("the descriptor it is mounted from is not the directory it names"),
         }
+        match itself {
+            Ok(path) => real = path,
+            Err(_) => return refused("the descriptor it is mounted from does not say where it is"),
+        }
     }
     let (pod, container) = id.rsplit_once('_').unwrap_or((id, ""));
     let replica = pod.strip_suffix('b').unwrap_or(pod);
     let given = "not a directory the node gives to a container's user: it may not be given";
     match (source(&real, ground, pod, replica, container), mount.give) {
-        (Some(true), _) => Ok(()),
+        (Some(Source::Own), _) => Ok(()),
+        (Some(Source::Files), _) if mount.read_only => Ok(()),
+        (Some(Source::Files), _) => refused("files kithd writes for the container, mounted read-only or not at all"),
         // (The pod's resolv.conf and hosts are the node's, written for every container in it: one
         // that could write them would answer for the others' names.)
-        (Some(false), false) if mount.read_only => Ok(()),
-        (Some(false), false) => refused("the pod's own file, mounted read-only or not at all"),
+        (Some(Source::Pod), false) if mount.read_only => Ok(()),
+        (Some(Source::Pod), false) => refused("the pod's own file, mounted read-only or not at all"),
         // (Where the node's policy lets the store name a path, it does: a directory of the host's
         // that an admin named is theirs, and given to no one.)
         (None, false) if hostpaths => Ok(()),
-        (Some(false), true) => refused(given),
+        (Some(Source::Pod), true) => refused(given),
         (None, true) if hostpaths => refused(given),
         (None, _) => refused("not a directory a unit's mounts are made from"),
     }
@@ -3186,18 +3204,39 @@ mod tests {
             s("volumes/ns/vol"),
             s("volumes/ns/vol/deeper"),
             s("remote/node/ns/vol"),
-            s("replicas/w_a_b_0/files/c/0"),
             s("replicas/w_a_b_0/scratch/tmp"),
             s("seats/one"),
-            m("replicas/w_a_b_0/files/c/0"),
             m("replicas/w_a_b_0/scratch/tmp"),
-            m("replicas/w_a_b_0/identity/c"),
         ];
         for host in &mine {
             assert_eq!(refused(&with(host, true), &g), None, "{}", host.display());
         }
+        // What kithd writes for it: given to its user the same, and only read.
+        let written = [
+            s("replicas/w_a_b_0/files/c/0"),
+            m("replicas/w_a_b_0/files/c/0"),
+            m("replicas/w_a_b_0/identity/c"),
+        ];
+        let reads = |host: &Path, give: bool| Unit {
+            mounts: vec![Mount {
+                give,
+                read_only: true,
+                ..mount(host, "/data")
+            }],
+            ..plain()
+        };
+        for host in &written {
+            for give in [false, true] {
+                assert_eq!(refused(&reads(host, give), &g), None, "{}", host.display());
+                let why = refused(&with(host, give), &g).unwrap_or_else(|| panic!("{} to write", host.display()));
+                assert!(why.contains("read-only"), "{why}");
+            }
+        }
         // A rolling update's second generation (`w_a_b_0b`, a pod of its own) mounts what the
         // replica keeps, under the first's name, as the first does.
+        for host in &written {
+            assert_eq!(refused_as("w_a_b_0b_c", &reads(host, true), &g), None);
+        }
         for host in &mine {
             assert_eq!(
                 refused_as("w_a_b_0b_c", &with(host, true), &g),
