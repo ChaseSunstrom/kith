@@ -734,6 +734,10 @@ pub fn drop_address4(index: u32, address: std::net::Ipv4Addr, bits: u8) -> Resul
 mod tests {
     use super::*;
 
+    /// How to run the tests that need a network namespace of their own (CI runs them so, see ci.yml).
+    const LO_ONLY_HOW: &str =
+        "not root of a network namespace of its own: unshare -Urn cargo test -p kith-mesh --lib lo_only";
+
     /// Takes off what a test put on the loopback, when it ends or panics.
     struct Clean;
     impl Drop for Clean {
@@ -760,10 +764,8 @@ mod tests {
     /// (Anywhere else it is skipped: it must not touch a real loopback.)
     #[test]
     fn lo_only_the_new_gateway() {
-        let own = std::fs::read_link("/proc/self/ns/net").ok();
-        // (Root, and not the namespace of the machine's first process: one of its own.)
-        if !nix::unistd::getuid().is_root() || own.is_none() || std::fs::read_link("/proc/1/ns/net").ok() == own {
-            return eprintln!("skipped: not root of a network namespace of its own");
+        if !crate::netns::own() {
+            return crate::netns::skip("lo_only_the_new_gateway", LO_ONLY_HOW);
         }
         let _lo = LO.lock().unwrap_or_else(|e| e.into_inner());
         up(1).unwrap();

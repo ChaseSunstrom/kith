@@ -544,7 +544,10 @@ mod tests {
     #[test]
     fn a_pods_rules_are_held_and_released() {
         if !nix::unistd::getuid().is_root() || std::env::var_os("KITH_E2E").is_none() {
-            return eprintln!("skipped: KITH_E2E=1 unshare -Urn cargo test -p kith-mesh rules");
+            return crate::netns::skip(
+                "a_pods_rules_are_held_and_released",
+                "KITH_E2E=1 unshare -Urn cargo test -p kith-mesh rules",
+            );
         }
         let mesh = Some(("fd00:1:2::".parse().unwrap(), 48));
         let range = crate::pod::Range::default();
@@ -579,7 +582,10 @@ mod tests {
     #[test]
     fn people_rules_are_the_whole_rule() {
         if !nix::unistd::getuid().is_root() || std::env::var_os("KITH_E2E").is_none() {
-            return eprintln!("skipped: KITH_E2E=1 unshare -Urn cargo test -p kith-mesh people_rules");
+            return crate::netns::skip(
+                "people_rules_are_the_whole_rule",
+                "KITH_E2E=1 unshare -Urn cargo test -p kith-mesh people_rules",
+            );
         }
         let right = vec![
             (PEOPLE_MAIN, false, None, Some(254)),
@@ -626,7 +632,10 @@ mod tests {
     #[test]
     fn a_tunnel_is_made_again_and_taken_away() {
         if !nix::unistd::getuid().is_root() || std::env::var_os("KITH_E2E").is_none() {
-            return eprintln!("skipped: KITH_E2E=1 unshare -Urn cargo test -p kith-mesh tunnel");
+            return crate::netns::skip(
+                "a_tunnel_is_made_again_and_taken_away",
+                "KITH_E2E=1 unshare -Urn cargo test -p kith-mesh tunnel",
+            );
         }
         let tunnel = Tunnel {
             key: [1; 32],
