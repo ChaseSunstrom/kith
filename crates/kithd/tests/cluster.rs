@@ -1686,6 +1686,72 @@ fn signed_hops_alone_stand_once_signing_is_required() {
     );
 }
 
+/// A scan named for another node is passed on to it, and the answer is that node's: alpha asked
+/// to scan on beta says the image is not on beta, which only beta can know, and nothing is
+/// pulled. Under `signing: required` beta's word for a caller is refused unless the admin signed
+/// it for alpha; signed, the scan reaches alpha and says the image is not on alpha.
+#[test]
+fn a_scan_named_for_another_node_is_passed_on_to_it() {
+    use ring::signature::KeyPair;
+    if std::env::var_os("KITH_E2E").is_none() {
+        eprintln!("skipped: set KITH_E2E=1");
+        return;
+    }
+    let (test, signed, by) = ("scan_hop", "x-kith-signed", "x-kith-for");
+    let alpha = Node::start(test, "alpha", &[]);
+    wait_for("alpha to list itself", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let token = alpha.ok(&["node", "token"]);
+    let id = token.trim().split('.').nth(2).unwrap().to_string();
+    let beta = Node::start(test, "beta", &["--join", &alpha.address(), "--token", token.trim()]);
+    wait_for("two nodes with addresses", || {
+        alpha.nodes().iter().filter(|(_, at)| !at.is_empty()).count() == 2
+    });
+
+    // Open: alpha has beta's address, so the scan is passed on, and the not-on-node answer is beta's.
+    let (code, _, err) = alpha.kith(&["image", "scan", "registry.invalid/none:1", "--node", "beta"]);
+    assert!(
+        code != 0 && err.contains("registry.invalid/none:1 is not on node beta") && err.contains("nothing is pulled"),
+        "{err}"
+    );
+
+    // Required, set as the signing test sets it: the admin's key is written unsigned once, then
+    // `required` is signed at the local socket.
+    let key = admin_key()
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let cluster =
+        format!("apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: {key} }}\n");
+    std::fs::write(alpha.dir.join("cluster.yaml"), cluster).unwrap();
+    alpha.ok(&["apply", "-f", "cluster.yaml"]);
+    let body = serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" },
+        "spec": { "adminKey": key, "signing": "required" } }])
+    .to_string();
+    let header = signed_by_admin(&id, "alpha", "POST", "/v1/apply", body.as_bytes(), 1);
+    let mut curl = Command::new("curl");
+    curl.current_dir(&alpha.dir).args(["--unix-socket", "kithd.sock"]);
+    let (code, said) = ask(curl, "POST", "http://kithd/v1/apply", &[(signed, &header)], Some(&body));
+    assert_eq!(code, "200", "{said}");
+
+    // Beta passes on a caller's word alone: refused, naming beta. With the admin's signature for
+    // alpha it reaches alpha's scan, which says the image is not on alpha.
+    let betas = beta.dir.join("state/pki");
+    let scan = "/v1/scan/alpha?image=registry.invalid%2Fnone%3A1&here=true";
+    let hop = |headers: &[(&str, &str)]| ask_as_node_with(&alpha.address(), &betas, "GET", scan, headers, None);
+    let (code, said) = hop(&[(by, "local socket")]);
+    assert!(
+        code == "403" && said.contains("an unsigned caller passed on by node beta"),
+        "{code} {said}"
+    );
+    let header = signed_by_admin(&id, "alpha", "GET", scan, b"", 2);
+    let (code, said) = hop(&[(by, "local socket"), (signed, &header)]);
+    assert!(code == "422" && said.contains("is not on node alpha"), "{code} {said}");
+}
+
 /// A signed write made at a follower reaches the leader as the admin signed it: the follower
 /// passes the request on as it came (its path, its body, its signature), and the leader checks
 /// that signature over it. The follower refuses the same signature again; the leader refuses a
