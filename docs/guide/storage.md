@@ -432,6 +432,10 @@ spec:
   Kith unpacks beside the old directory, then swaps the two and removes
   the displaced directory. Leave room for both copies. If unpacking
   or the swap fails, the original directory stays in place.
+- A file with holes (a VM's disk image) is archived as its data and a map of where it goes: the
+  holes are not read, kept or sent, and they are holes again after a restore. A kithd from before
+  this refuses to restore such an archive when the file has more than four runs of data, and says
+  so. An image's layers, a replica's copy and a download still have every byte.
 - An archive holds files, directories and links (never followed); pipes, sockets and devices are
   left out. A volume more than 128 directories deep, or with a file kithd cannot read, is not
   archived: the Backup's status says which.

@@ -164,15 +164,29 @@ pub(crate) fn archive(dir: &Path, blobs: &Path) -> Result<(String, u64), String>
     packed.map_err(failed)?.keep(None)
 }
 
+/// [`archive`], with the holes of its files left out: a Backup's own, which only a restore reads.
+fn archive_sparse(dir: &Path, blobs: &Path) -> Result<(String, u64), String> {
+    let failed = |e: std::io::Error| format!("archiving {}: {e}", dir.display());
+    let packed = Incoming::new(blobs).and_then(|blob| stream_as(dir, blob, true));
+    packed.map_err(failed)?.keep(None)
+}
+
 /// `dir` as a tar written to `out`, as [`archive`] says: what it was written to, once all
-/// of it is.
+/// of it is. Every file is in it at its full length: an image's layer, a download and a
+/// replica's copy are read by others, an older kithd among them.
 pub(crate) fn stream<W: std::io::Write>(dir: &Path, out: W) -> std::io::Result<W> {
+    stream_as(dir, out, false)
+}
+
+/// [`stream`], where `sparse` says that a file with holes goes in as a GNU sparse entry: its
+/// data, and a map of where it goes. The holes are not read, sent or kept.
+fn stream_as<W: std::io::Write>(dir: &Path, out: W, sparse: bool) -> std::io::Result<W> {
     let mut tar = tar::Builder::new(out);
     let root = std::fs::File::open(dir)?;
     let mut header = tar::Header::new_gnu();
     header.set_metadata(&root.metadata()?);
     tar.append_data(&mut header, ".", std::io::empty())?;
-    pack(&mut tar, &root, Path::new("."))?;
+    pack(&mut tar, &root, Path::new("."), sparse)?;
     tar.into_inner()
 }
 
@@ -199,7 +213,12 @@ pub(crate) fn open_in(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::R
 pub(crate) const DEEPEST: usize = 128;
 
 /// Every entry of the directory `dir` is open at into `tar`, under `at`.
-fn pack<W: std::io::Write>(tar: &mut tar::Builder<W>, dir: &std::fs::File, at: &Path) -> std::io::Result<()> {
+fn pack<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    dir: &std::fs::File,
+    at: &Path,
+    sparse: bool,
+) -> std::io::Result<()> {
     // (As an unpack counts: `.` is no directory down, so what a restore takes is packed again.)
     let down = at
         .components()
@@ -216,7 +235,7 @@ fn pack<W: std::io::Write>(tar: &mut tar::Builder<W>, dir: &std::fs::File, at: &
     for name in names {
         // (One that is gone since it was listed is no part of the archive.)
         if let Ok(seen) = std::fs::symlink_metadata(within(dir, &name)) {
-            put(tar, dir, &name, &at.join(&name), &seen)?;
+            put(tar, dir, &name, &at.join(&name), &seen, sparse)?;
         }
     }
     Ok(())
@@ -238,6 +257,7 @@ fn put<W: std::io::Write>(
     name: &std::ffi::OsStr,
     path: &Path,
     seen: &std::fs::Metadata,
+    sparse: bool,
 ) -> std::io::Result<()> {
     let mut header = tar::Header::new_gnu();
     if seen.file_type().is_symlink() {
@@ -257,7 +277,14 @@ fn put<W: std::io::Write>(
         header.set_metadata(&found);
         if found.is_dir() {
             tar.append_data(&mut header, path, std::io::empty())?;
-            pack(tar, &file, path)?;
+            pack(tar, &file, path, sparse)?;
+        } else if found.is_file()
+            && sparse
+            && let Some(runs) = data_runs(&file, &found)
+        {
+            let maps = sparse_header(&mut header, &runs, found.len())?;
+            let data = std::io::Read::chain(&maps[..], Runs::new(file, runs));
+            tar.append_data(&mut header, path, data)?;
         } else if found.is_file() {
             // (As long as it was a moment ago, whether it grows or is cut short meanwhile:
             // an entry of another length than its header says breaks every entry after it.)
@@ -267,6 +294,127 @@ fn put<W: std::io::Write>(
     }
     // (Pipes, sockets and devices are no part of an archive, and are never opened.)
     Ok(())
+}
+
+/// The most runs of data a sparse entry's map lists. The maps are part of the entry's headers,
+/// and [`Metered`] reads no more than [`HEADERS`] of those: 21 runs in 512 bytes.
+const RUNS: usize = 10_000;
+
+/// Where `file` has data, as (offset, length) in order; none when it has no hole. The holes
+/// between more than [`RUNS`] runs are read as data, the smallest first.
+fn data_runs(file: &std::fs::File, found: &std::fs::Metadata) -> Option<Vec<(u64, u64)>> {
+    use rustix::fs::{SeekFrom, seek};
+    use std::os::unix::fs::MetadataExt;
+    let len = found.len();
+    // (Nearly every file: all of it takes room on the disk.)
+    if found.blocks().saturating_mul(512) >= len {
+        return None;
+    }
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let start = match seek(file, SeekFrom::Data(at)) {
+            Ok(start) => start,
+            Err(rustix::io::Errno::NXIO) => break,
+            // (A filesystem that cannot say: read whole.)
+            Err(_) => return None,
+        };
+        let end = seek(file, SeekFrom::Hole(start)).ok()?;
+        if start < at || end <= start {
+            return None;
+        }
+        // (A tar is in blocks of 512 bytes, so each run is, but one that ends where the file does.)
+        let (from, to) = (start / 512 * 512, end.next_multiple_of(512).min(len));
+        match runs.last_mut() {
+            Some(last) if from <= last.0 + last.1 => last.1 = to.max(last.0 + last.1) - last.0,
+            _ if from < to => runs.push((from, to - from)),
+            _ => {}
+        }
+        at = end;
+    }
+    let mut small = BLOCK;
+    while runs.len() > RUNS {
+        small *= 2;
+        runs = runs.into_iter().fold(Vec::new(), |mut kept: Vec<(u64, u64)>, run| {
+            match kept.last_mut() {
+                Some(last) if run.0 - (last.0 + last.1) < small => last.1 = run.0 + run.1 - last.0,
+                _ => kept.push(run),
+            }
+            kept
+        });
+    }
+    (runs.iter().map(|run| run.1).sum::<u64>() < len).then_some(runs)
+}
+
+/// `header` made that of a GNU sparse entry `len` bytes long with data at `runs`: the maps that
+/// go after it, for the runs it has no room for.
+fn sparse_header(header: &mut tar::Header, runs: &[(u64, u64)], len: u64) -> std::io::Result<Vec<u8>> {
+    let mut listed = runs.to_vec();
+    // (A hole at the end is said by an empty run there, as GNU tar says it.)
+    if listed.last().is_none_or(|last| last.0 + last.1 < len) {
+        listed.push((len, 0));
+    }
+    let write = |slots: &mut [tar::GnuSparseHeader], runs: &[(u64, u64)]| {
+        for (slot, run) in slots.iter_mut().zip(runs) {
+            slot.set_offset(run.0);
+            slot.set_length(run.1);
+        }
+    };
+    header.set_entry_type(tar::EntryType::GNUSparse);
+    header.set_size(runs.iter().map(|run| run.1).sum());
+    let gnu = header
+        .as_gnu_mut()
+        .ok_or_else(|| std::io::Error::other("no GNU header"))?;
+    gnu.set_real_size(len);
+    let (first, rest) = listed.split_at(listed.len().min(gnu.sparse.len()));
+    write(&mut gnu.sparse, first);
+    gnu.set_is_extended(!rest.is_empty());
+    let (mut maps, last) = (Vec::new(), rest.len().div_ceil(21));
+    for (at, runs) in rest.chunks(21).enumerate() {
+        let mut map = tar::GnuExtSparseHeader::new();
+        write(map.sparse_mut(), runs);
+        map.set_is_extended(at + 1 < last);
+        maps.extend_from_slice(map.as_bytes());
+    }
+    Ok(maps)
+}
+
+/// The data of `file` at `runs`, one after the other. It is as long as the runs say, whatever
+/// becomes of the file meanwhile: what is not there any more reads as zeros.
+struct Runs {
+    file: std::fs::File,
+    runs: std::vec::IntoIter<(u64, u64)>,
+    /// What is left of the run being read.
+    now: (u64, u64),
+}
+
+impl Runs {
+    fn new(file: std::fs::File, runs: Vec<(u64, u64)>) -> Self {
+        Self {
+            file,
+            runs: runs.into_iter(),
+            now: (0, 0),
+        }
+    }
+}
+
+impl std::io::Read for Runs {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.now.1 == 0 {
+            match self.runs.next() {
+                Some(run) => self.now = run,
+                None => return Ok(0),
+            }
+        }
+        let want = usize::try_from(self.now.1).unwrap_or(usize::MAX).min(buf.len());
+        let mut got = std::os::unix::fs::FileExt::read_at(&self.file, &mut buf[..want], self.now.0)?;
+        if got == 0 {
+            buf[..want].fill(0);
+            got = want;
+        }
+        self.now = (self.now.0 + got as u64, self.now.1 - got as u64);
+        Ok(got)
+    }
 }
 
 /// What a Volume that says its size may be sent, as an archive: the size, doubled (a tar
@@ -439,7 +587,7 @@ const BLOCK: u64 = 4096;
 /// link and an empty file take a block), before it is unpacked, and the one that passes `cap`
 /// is the error. A GNU sparse entry says its whole length (the tar crate gives that as
 /// `size()`, and unpacks it as a hole that takes next to no disk): it counts whole, as
-/// the next archive of the Volume reads it whole.
+/// what runs in the Volume may fill it.
 pub(crate) fn unpack_beside(archive: &Path, dir: &Destination, mask: u32, cap: u64) -> Result<PathBuf, String> {
     let failed = |e: std::io::Error| format!("unpacking for {}: {e}", dir.path.display());
     let beside = beside(&dir.path).ok_or_else(|| failed(std::io::Error::other("a directory with no name")))?;
@@ -545,9 +693,16 @@ impl std::io::Read for Metered {
         // The tar crate adds each map block after a GNU sparse header to where the next entry
         // starts, unchecked, and reads them while it finds the entry (before kithd has the
         // entry): a header of 512 bytes, type `S`, with its is-extended byte (482) set is
-        // refused here. (Kith's own archives have no sparse entry. A long name's data block
-        // that looks so is refused too: a path of over 482 bytes, with an `S` at byte 156.)
-        if self.read.get().is_some() && got == 512 && buf[156] == b'S' && buf[482] != 0 {
+        // refused here when its data is longer than the archive, or that sum could wrap. (The
+        // maps count as headers, so there are no more than HEADERS of them. A long name's data
+        // block that looks so is refused too: a path of over 482 bytes, with an `S` at byte 156.)
+        let stated = |buf: &[u8]| tar::Header::from_byte_slice(buf).entry_size().unwrap_or(u64::MAX);
+        if self.read.get().is_some()
+            && got == 512
+            && buf[156] == b'S'
+            && buf[482] != 0
+            && stated(&buf[..512]) > self.len
+        {
             let name = buf[..100].split(|b| *b == 0).next().unwrap_or_default();
             return Err(std::io::Error::other(format!(
                 "{} is a sparse entry with an extended sparse map, which is not restored",
@@ -1072,7 +1227,7 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     let from = crate::root_part::volume(state, &job.dir)?;
     let blobs = crate::blobs::dir(shared);
     let into = blobs.clone();
-    let archived = tokio::task::spawn_blocking(move || archive(from.held(), &into)).await;
+    let archived = tokio::task::spawn_blocking(move || archive_sparse(from.held(), &into)).await;
     let (blob, size) = archived.map_err(|e| e.to_string())??;
     let Some(bucket) = bucket else {
         // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
@@ -1596,10 +1751,10 @@ mod tests {
         assert!(open_in(&held, "sub".as_ref()).is_err() && open_in(&held, "file".as_ref()).is_err());
 
         let mut tar = tar::Builder::new(Incoming::new(&blobs).unwrap());
-        put(&mut tar, &held, "sub".as_ref(), Path::new("./sub"), &was_dir).unwrap();
-        put(&mut tar, &held, "file".as_ref(), Path::new("./file"), &was_file).unwrap();
+        put(&mut tar, &held, "sub".as_ref(), Path::new("./sub"), &was_dir, false).unwrap();
+        put(&mut tar, &held, "file".as_ref(), Path::new("./file"), &was_file, false).unwrap();
         // The directory that was walked into is still the volume's, wherever its name points now.
-        pack(&mut tar, &sub, Path::new("./walked")).unwrap();
+        pack(&mut tar, &sub, Path::new("./walked"), false).unwrap();
         let (name, _) = tar.into_inner().unwrap().keep(None).unwrap();
         let mut packed = tar::Archive::new(std::fs::File::open(blobs.join(name)).unwrap());
         let mut found = Vec::new();
@@ -2658,6 +2813,75 @@ mod tests {
         let short = blobs.join(short.keep(None).unwrap().0);
         let said = unpack_to(&short, &to, 0, u64::MAX).unwrap_err();
         assert!(said.to_string().contains("ends inside an entry"), "{said}");
+    }
+
+    /// The file `name` in `dir`, `len` bytes long, with `data` at each of `at` and holes between:
+    /// whether this filesystem has holes.
+    fn holey(dir: &Path, name: &str, len: u64, at: &[u64], data: &[u8]) -> bool {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        std::fs::create_dir_all(dir).unwrap();
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        file.set_len(len).unwrap();
+        for at in at {
+            file.write_all_at(data, *at).unwrap();
+        }
+        file.metadata().unwrap().blocks() * 512 < len
+    }
+
+    /// A VM's disk is mostly holes. Its backup is as big as its data, and a restore gives the
+    /// same bytes back with the holes still holes.
+    #[test]
+    fn a_backup_of_a_sparse_file_takes_its_data_only_and_restores_the_same() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp("sparse-files");
+        let (from, blobs, into) = (root.join("from"), root.join("blobs"), root.join("into"));
+        std::fs::create_dir_all(&into).unwrap();
+        let mib = 1u64 << 20;
+        // (More runs than a header holds, and than one map after it: four and twenty-one.)
+        let many: Vec<u64> = (0..60).map(|run| run * mib).collect();
+        holey(&from, "many", 64 * mib, &many, &[7; 5000]);
+        holey(&from, "few", 64 * mib, &[mib], &[8; 4096]);
+        holey(&from, "ends-in-data", 16 * mib + 100, &[16 * mib], &[9; 100]);
+        let holes = holey(&from, "none", 64 * mib, &[], &[]);
+        std::fs::write(from.join("plain"), "plain").unwrap();
+        std::fs::write(from.join("z-after"), "after").unwrap();
+        if !holes {
+            return;
+        }
+        let (name, size) = archive_sparse(&from, &blobs).unwrap();
+        assert!(size < 2 * mib, "{size}");
+        unpack(&blobs.join(name), &into, u64::MAX).unwrap();
+        for file in ["many", "few", "none", "ends-in-data", "plain", "z-after"] {
+            let (was, is) = (std::fs::read(from.join(file)), std::fs::read(into.join(file)));
+            assert!(was.unwrap() == is.unwrap(), "{file}");
+        }
+        assert!(std::fs::metadata(into.join("many")).unwrap().blocks() * 512 < 2 * mib);
+        // What others read (a layer, a replica's copy, a download) has every byte.
+        let (_, whole) = archive(&from, &blobs).unwrap();
+        assert!(whole > 200 * mib, "{whole}");
+    }
+
+    /// A file with more holes than a map may list goes in too, its smallest holes as data, and
+    /// what was cut off a file while it is read is zeros, so that the entry is as long as said.
+    #[test]
+    fn a_sparse_entry_keeps_to_its_map_however_many_holes_there_are() {
+        let root = temp("sparse-many");
+        let (from, blobs, into) = (root.join("from"), root.join("blobs"), root.join("into"));
+        std::fs::create_dir_all(&into).unwrap();
+        let at: Vec<u64> = (0..RUNS as u64 + 500).map(|run| run * 16384).collect();
+        if !holey(&from, "disk", at.len() as u64 * 16384, &at, &[5; 4096]) {
+            return;
+        }
+        let file = std::fs::File::open(from.join("disk")).unwrap();
+        let runs = data_runs(&file, &file.metadata().unwrap());
+        assert!(runs.is_none_or(|runs| runs.len() <= RUNS));
+        let (name, _) = archive_sparse(&from, &blobs).unwrap();
+        unpack(&blobs.join(name), &into, u64::MAX).unwrap();
+        assert!(std::fs::read(from.join("disk")).unwrap() == std::fs::read(into.join("disk")).unwrap());
+        let mut read = Vec::new();
+        let mut cut = Runs::new(file, vec![(0, 4096), (1 << 40, 512)]);
+        std::io::Read::read_to_end(&mut cut, &mut read).unwrap();
+        assert_eq!((read.len(), read[0], read[4096]), (4608, 5, 0));
     }
 
     /// A GNU sparse entry that says it is near 2^64 bytes long, with sparse maps after it
