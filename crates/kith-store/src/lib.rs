@@ -36,16 +36,24 @@ use std::sync::{Arc, Mutex};
 /// This is the newest a build reads. What it writes is [`format_of`] its store: 1 until the
 /// cluster's one [`Command::Mark`], so a kithd started on a format 1 state leaves it one an
 /// older kithd reads, and going back is possible until every member has the newer. Format 3
-/// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], and 5 after [`Command::MarkTimed`].
-pub const FORMAT: u32 = 5;
+/// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], 5 after
+/// [`Command::MarkTimed`], and 6 after [`Command::MarkGuarded`].
+pub const FORMAT: u32 = 6;
 
-/// The format `store` is written in: 5 once it keeps leader proposal times,
+/// The format that brings the rules of format 6 into force ([`Command::MarkGuarded`]).
+pub const GUARDED: u32 = 6;
+
+/// The format `store` is written in: 6 once it runs the rules of format 6 ([`Command::MarkGuarded`]),
+/// 5 once it keeps leader proposal times,
 /// 4 once every node checks signed entries (a format 3
 /// build refuses every one, and would part from the others on the first: T-0783), 3 once it
 /// keeps the nonces of signed entries (an older build would drop them, and could not run one),
 /// 2 once it keeps when each resource was first made (an older build would drop that, and
 /// order by what is left), 1 before.
 pub fn format_of(store: &Store) -> u32 {
+    if store.guarded() {
+        return GUARDED;
+    }
     if store.entry_time().is_some() {
         return 5;
     }
@@ -205,6 +213,14 @@ pub enum Command {
     MarkChecked,
     /// From this entry, signed proposals carry a time checked by every replica.
     MarkTimed,
+    /// From here on the rules of format 6 run: [`Command::DeleteVolume`] and the rules kithd
+    /// keeps for a node's own signed writes. Once, after [`Command::MarkTimed`] (it brings that
+    /// in too, if the store lacks it), proposed by the leader when every member reads format 6.
+    MarkGuarded,
+    /// Delete a Volume, unless a Workload, a Job or a CronJob in its namespace mounts it: decided
+    /// here, in the log's order, so a mount and a removal racing from two clients end in one of
+    /// the two, never a mount without its Volume. Format 6 only; [`Command::Delete`] is unchanged.
+    DeleteVolume { key: String },
 }
 
 /// The format a node must read to read `command`: the one that brought its variant. A kithd
@@ -229,6 +245,7 @@ pub fn came_in(command: &Command) -> u32 {
         } => came_in(command).max(if proposed_at.is_some() { 5 } else { 3 }),
         Command::MarkTimed => 5,
         Command::MarkChecked => 4,
+        Command::MarkGuarded | Command::DeleteVolume { .. } => 6,
     }
 }
 
@@ -323,6 +340,20 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.check();
             Ok(Done::Nothing)
         }
+        Command::MarkGuarded => {
+            run(store, Command::MarkTimed)?;
+            store.guard();
+            Ok(Done::Nothing)
+        }
+        Command::DeleteVolume { key } => {
+            if format_of(store) < GUARDED {
+                return Err(Error::Invalid("a volume delete before the store is in format 6".into()));
+            }
+            if let Some(user) = mounted_by(store, &key)? {
+                return Err(Error::Conflict(format!("{key} is mounted by {user}")));
+            }
+            store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
+        }
         Command::Signed {
             header,
             command,
@@ -343,6 +374,35 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             }
             run(store, *command)
         }
+    }
+}
+
+/// The first Workload, Job or CronJob in the namespace of the Volume `key` that mounts it (a
+/// `volumeMounts` at any depth of its spec, as kith-docker reads them), if one does. `key` that
+/// is no Volume is refused; one that is not there is for [`Store::delete`] to say.
+fn mounted_by(store: &Store, key: &str) -> Result<Option<String>, Error> {
+    let Some(volume) = store.get(key) else {
+        return Ok(None);
+    };
+    if volume.kind != "Volume" {
+        return Err(Error::Invalid(format!("{key} is not a Volume")));
+    }
+    let name = volume.metadata.name.as_str();
+    let users = ["Workload", "Job", "CronJob"].into_iter().flat_map(|kind| store.list(Some(kind)));
+    let mut users = users.filter(|user| user.metadata.namespace == volume.metadata.namespace);
+    Ok(users.find(|user| mounts(&user.spec, name)).map(|user| user.key()))
+}
+
+/// Whether a `volumeMounts` at any depth of `spec` names `volume`.
+fn mounts(spec: &serde_json::Value, volume: &str) -> bool {
+    use serde_json::Value;
+    match spec {
+        Value::Object(fields) => fields.iter().any(|(field, value)| {
+            let named = |all: &Vec<Value>| all.iter().any(|mount| mount["volume"].as_str() == Some(volume));
+            (field == "volumeMounts" && value.as_array().is_some_and(named)) || mounts(value, volume)
+        }),
+        Value::Array(items) => items.iter().any(|item| mounts(item, volume)),
+        _ => false,
     }
 }
 
@@ -373,7 +433,9 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
         | Command::Mark
         | Command::MarkSigned
         | Command::MarkChecked
-        | Command::MarkTimed => Vec::new(),
+        | Command::MarkTimed
+        | Command::MarkGuarded
+        | Command::DeleteVolume { .. } => Vec::new(),
     })
 }
 

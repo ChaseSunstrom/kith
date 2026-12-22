@@ -15,6 +15,16 @@ use std::net::Ipv6Addr;
 
 /// Every kind kith knows, and whether a control node may write one of its own as itself. A kind
 /// marked no is refused whatever it names; one marked yes is still checked field by field.
+/// Whether a rule that a batch adds to what apply accepts runs on `store`: the store's own format
+/// is at least `format` (`kith_store::format_of`). This is the one place that says what such a
+/// rule is decided by. Only the log's marks raise the format, and each node reads it from its own
+/// store, so every node decides an entry the same way, replays included, with no clock, file or
+/// build version involved. A batch's rule is written as
+/// `if decided_at(store, kith_store::GUARDED) { the new rule } else { the rule older builds keep }`.
+pub fn decided_at(store: &Store, format: u32) -> bool {
+    kith_store::format_of(store) >= format
+}
+
 pub const CLASSES: &[(&str, bool)] = &[
     ("Cluster", false),
     ("Node", true),
@@ -296,13 +306,14 @@ fn rules(
         // an older follower's relayed write ends with, a no-op, and taken (this build's is an
         // empty Patch). A signed entry is the leader's to write from the request it checked:
         // never another node's own write.
-        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed => {
+        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded => {
             let made = kith_store::came_in(&command);
             match kith_store::format_of(store) >= made {
                 true => Ok(command),
                 false => Err(refused("the store's format", "only the leader changes it")),
             }
         }
+        Command::DeleteVolume { key } => Err(refused(key, "a control node does not delete a volume")),
         Command::Signed { .. } => Err(refused("a signed change", "only the leader writes them")),
     }
 }
@@ -420,6 +431,9 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
     }
     match command {
         Command::Apply { resources, .. } => {
+            if decided_at(store, kith_store::GUARDED) {
+                within_limit(store, resources)?;
+            }
             let decided: Vec<_> = resources.iter().map(|r| mine(store, prefix, by, r)).collect();
             // (A thing refused here is refused whatever the rest: not left to what a node holds.)
             decided.iter().flatten().cloned().collect::<Result<(), _>>()?;
@@ -435,6 +449,34 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
         _ => {}
     }
     rules(store, Some(prefix), &|_| false, by.0, command.clone()).map(drop)
+}
+
+/// What a node's Apply may take of one owner at format 6: no more resources than a render may make
+/// (`sources::RESOURCES_LIMIT`), counting those the store keeps for that owner which this Apply does
+/// not replace. Called only where [`decided_at`] says format 6.
+fn within_limit(store: &Store, resources: &[Resource]) -> Result<(), String> {
+    let mut sent: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for resource in resources {
+        if let Some(of) = crate::releases::owner(resource) {
+            *sent.entry(of).or_default() += 1;
+        }
+    }
+    for (of, count) in sent {
+        let replaced = |held: &Resource| resources.iter().any(|resource| resource.key() == held.key());
+        let kept = store
+            .list(None)
+            .filter(|held| crate::releases::owner(held) == Some(of) && !replaced(held))
+            .count();
+        let total = count + kept;
+        if total > crate::sources::RESOURCES_LIMIT {
+            let limit = crate::sources::RESOURCES_LIMIT;
+            return Err(not_made(
+                of,
+                format!("it would make {total} resources, and a render may make {limit} at most"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Is `resource` what the leader writes for what it is derived from, and may it? `None`: it is not
@@ -491,7 +533,14 @@ fn within(store: &Store, of: &str, resource: &Resource) -> Result<(), String> {
     let owner = store.get(of).ok_or_else(|| format!("{of} is not there"))?;
     let home = owner.metadata.namespace.as_deref();
     let of_source = is(&owner.kind, &["Source"]);
-    if of_source && home == Some("kith-system") {
+    // (At format 6 the exception is for a Source a person wrote: a node's write to a Source it wrote
+    // is held to the namespace rule below, as the older rule did not hold it.)
+    let person_wrote = owner
+        .metadata
+        .annotations
+        .get(crate::releases::WRITER)
+        .is_some_and(|who| !who.starts_with("node "));
+    if of_source && home == Some("kith-system") && (!decided_at(store, kith_store::GUARDED) || person_wrote) {
         return Ok(());
     }
     let kind = resource.kind.as_str();
@@ -2540,5 +2589,105 @@ mod tests {
                 "{may}: a Workload of a CronJob"
             );
         }
+    }
+}
+
+/// The rules a node's own signed writes meet at format 6 (T-1699): a kith-system Source's
+/// exception only where a person wrote the Source, and a count of what one owner takes. Each is
+/// held to what it decided before, at format 5, as an older build decides it.
+#[cfg(test)]
+mod guarded_rules {
+    use super::*;
+
+    /// A store at format 5, or at format 6 (`guarded`), with a kith-system Source `sys` that
+    /// `written_by` wrote (its WRITER annotation).
+    fn store_with_source(guarded: bool, written_by: &str) -> Store {
+        let mut store = Store::default();
+        kith_store::run(&mut store, Command::MarkTimed).unwrap();
+        if guarded {
+            kith_store::run(&mut store, Command::MarkGuarded).unwrap();
+        }
+        let source = serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "Source",
+            "metadata": { "name": "sys", "namespace": "kith-system",
+                "annotations": { crate::releases::WRITER: written_by } },
+            "spec": { "git": { "url": "https://example.org/a.git" }, "path": "x" },
+        });
+        store.apply(serde_json::from_value(source).unwrap()).unwrap();
+        store
+    }
+
+    /// A Node, which is in no namespace: only a kith-system Source may make one, and only where
+    /// the exception holds.
+    fn node_of(of: &str) -> Resource {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "Node",
+            "metadata": { "name": "made", "annotations": { crate::releases::OWNER: of } },
+            "spec": {},
+        }))
+        .unwrap()
+    }
+
+    const SOURCE: &str = "Source/kith-system/sys";
+
+    /// At format 5 the exception stands whoever wrote the Source: a node's write is kept.
+    #[test]
+    fn at_format_5_a_node_written_kith_system_source_still_makes_anything() {
+        for written_by in ["node a", "local socket"] {
+            let store = store_with_source(false, written_by);
+            assert_eq!(within(&store, SOURCE, &node_of(SOURCE)), Ok(()), "{written_by}");
+        }
+    }
+
+    /// At format 6 the exception holds only for a Source a person wrote: one a node wrote makes
+    /// nothing in no namespace, and the person's still makes what it likes.
+    #[test]
+    fn at_format_6_a_node_written_kith_system_source_makes_only_what_its_namespace_holds() {
+        let node_wrote = store_with_source(true, "node a");
+        let refused = within(&node_wrote, SOURCE, &node_of(SOURCE)).unwrap_err();
+        assert!(refused.contains("in no namespace"), "{refused}");
+        let person_wrote = store_with_source(true, "local socket");
+        assert_eq!(within(&person_wrote, SOURCE, &node_of(SOURCE)), Ok(()));
+    }
+
+    /// `n` ConfigMaps of the Source `sys` in kith-system, as a node's Apply would send them.
+    fn made_by_sys(n: usize) -> Vec<Resource> {
+        (0..n)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "apiVersion": "kith.dev/v1", "kind": "ConfigMap",
+                    "metadata": { "name": format!("c{i}"), "namespace": "kith-system",
+                        "annotations": { crate::releases::OWNER: SOURCE } },
+                    "spec": { "data": {} },
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// A node's Apply of more than a render may make, for one owner, is refused at format 6 and
+    /// is not counted at format 5, where it is decided as before.
+    #[test]
+    fn a_node_apply_past_the_render_limit_is_refused_at_format_6_only() {
+        let limit = crate::sources::RESOURCES_LIMIT;
+        let apply = Command::Apply {
+            resources: made_by_sys(limit + 1),
+            at: 1,
+        };
+        let prefix = Ipv6Addr::LOCALHOST;
+        let guarded = store_with_source(true, "local socket");
+        let why = signed(&guarded, prefix, ("a", true), &apply).unwrap_err();
+        assert!(why.contains("render may make"), "{why}");
+        let plain = store_with_source(false, "local socket");
+        let why = signed(&plain, prefix, ("a", true), &apply).err().unwrap_or_default();
+        assert!(!why.contains("render may make"), "format 5 counted the owner: {why}");
+        let at_limit = Command::Apply {
+            resources: made_by_sys(limit),
+            at: 1,
+        };
+        let why = signed(&guarded, prefix, ("a", true), &at_limit)
+            .err()
+            .unwrap_or_default();
+        assert!(!why.contains("render may make"), "at the limit: {why}");
     }
 }

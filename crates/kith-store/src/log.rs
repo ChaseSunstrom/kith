@@ -98,6 +98,9 @@ impl Log {
                     openraft::EntryPayload::Normal(crate::Command::MarkSigned) => 3,
                     openraft::EntryPayload::Normal(crate::Command::MarkChecked) => 4,
                     openraft::EntryPayload::Normal(crate::Command::MarkTimed) => 5,
+                    openraft::EntryPayload::Normal(crate::Command::MarkGuarded) => 6,
+                    // (A command of format 6 raises the file too: a file that holds it is read by no build below 6.)
+                    openraft::EntryPayload::Normal(crate::Command::DeleteVolume { .. }) => 6,
                     _ => 0,
                 };
                 if format > 1 {

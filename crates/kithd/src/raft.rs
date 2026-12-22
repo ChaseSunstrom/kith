@@ -762,6 +762,11 @@ async fn write(
                 Command::MarkSigned if format < 3 => Some("the store's format: only the leader changes it"),
                 Command::MarkChecked if format < 4 => Some("the store's format: only the leader changes it"),
                 Command::MarkTimed if format < 5 => Some("the store's format: only the leader changes it"),
+                Command::MarkGuarded if format < 5 => Some("the store's format: only the leader changes it"),
+                // (A volume delete is a format 6 entry: no member below 6 can read it.)
+                Command::DeleteVolume { .. } if format < kith_store::GUARDED => {
+                    Some("a volume delete needs every member on format 6")
+                }
                 // (A node's own write, signed by its key: every node checks it at apply.)
                 Command::Signed { ref header, .. }
                     if who.is_none()
@@ -1363,7 +1368,7 @@ pub(crate) fn changes_access(command: &Command) -> bool {
     let keyed = |key: &str| access(key.split('/').next().unwrap_or_default());
     match command {
         Command::Apply { resources, .. } => resources.iter().any(|resource| access(&resource.kind)),
-        Command::Delete { key } | Command::Rollback { key, .. } => keyed(key),
+        Command::Delete { key } | Command::DeleteVolume { key } | Command::Rollback { key, .. } => keyed(key),
         Command::Import { .. } => true,
         Command::Signed { command, .. } => changes_access(command),
         Command::Status { .. }
@@ -1372,7 +1377,8 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::Mark
         | Command::MarkSigned
         | Command::MarkChecked
-        | Command::MarkTimed => false,
+        | Command::MarkTimed
+        | Command::MarkGuarded => false,
     }
 }
 
@@ -1576,6 +1582,7 @@ fn mark_for(wanted: u32) -> Option<Command> {
         Command::MarkSigned,
         Command::MarkChecked,
         Command::MarkTimed,
+        Command::MarkGuarded,
     ]
     .into_iter()
     .find(|mark| kith_store::came_in(mark) == wanted)
@@ -1647,7 +1654,8 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             2 => "when each resource was first made",
             3 => "the nonces of signed entries",
             4 => "signed requests as signed entries, every node checking them",
-            _ => "leader proposal times on signed entries",
+            5 => "leader proposal times on signed entries",
+            _ => "the rules that guard a store's volumes and a node's own signed writes",
         };
         let marked = shared.submit(command).await;
         marked.map_err(|e| format!("moving the store to format {wanted}: {e}"))?;
@@ -3595,7 +3603,7 @@ mod tests {
         };
         let from_admin = [(access::FOR, "local socket")];
         // Below KEY_SENT_FORMAT the leader refuses to propose a certificate with a key: nothing is
-        // logged, and the Identity is not written. (Taken at format 7 is tested on `certified_at`.)
+        // logged, and the Identity is not written. (Taken at KEY_SENT_FORMAT is tested on `certified_at`.)
         let before = last_log(&shared);
         let said = send(entry("00112233445566778899aabbccddee01", &body), &from_admin).await;
         assert!(

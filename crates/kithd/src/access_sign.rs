@@ -481,8 +481,8 @@ fn certified(
 
 /// The store format from which a certificate entry may carry the key the admin sent. Until then a
 /// build before it refuses every such body, so the same entry would split the members. The rule
-/// that raises FORMAT to this (with its replicated mark) is the store-format batch's.
-pub const KEY_SENT_FORMAT: u32 = 7;
+/// that raises FORMAT to this is the MarkGuarded mark (T-1752, T-1699: K-22), kith_store::GUARDED.
+pub const KEY_SENT_FORMAT: u32 = kith_store::GUARDED;
 
 /// Why a certificate with a key the person made is refused at `format`: the cluster's format has to
 /// be raised first, and the command without a local key (its node's own) still works.
@@ -1068,7 +1068,7 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
                 after.insert(cluster.metadata.name.clone(), cluster.spec.clone());
             }
         }
-        Command::Delete { key } => match named(key) {
+        Command::Delete { key } | Command::DeleteVolume { key } => match named(key) {
             Some(name) => drop(after.remove(&name)),
             None => return Ok(None),
         },
@@ -1091,7 +1091,8 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::Mark
         | Command::MarkSigned
         | Command::MarkChecked
-        | Command::MarkTimed => return Ok(None),
+        | Command::MarkTimed
+        | Command::MarkGuarded => return Ok(None),
     }
     Ok(Some(after))
 }
