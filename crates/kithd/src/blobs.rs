@@ -505,15 +505,19 @@ struct Copies {
 }
 
 impl Copies {
-    /// Takes a round's list (and forgets which names ended in the last round), and starts what the
-    /// free slots allow.
+    /// Takes a round's list, and forgets which names ended in the last round. Starts nothing.
+    fn set_round(&mut self, list: Vec<(String, Vec<String>)>) {
+        self.list = list;
+        self.done.clear();
+    }
+
+    /// Takes a round's list, and starts what the free slots allow.
     fn round(
         &mut self,
         list: Vec<(String, Vec<String>)>,
         start: &mut impl FnMut(&mut tokio::task::JoinSet<CopyEnd>, String, Vec<String>) -> tokio::task::Id,
     ) {
-        self.list = list;
-        self.done.clear();
+        self.set_round(list);
         self.refill(start);
     }
 
@@ -578,6 +582,14 @@ async fn fetch_many(
     saying
 }
 
+/// Starts the copies that the free slots of `copies` allow, from this node's client; none in agent
+/// mode, which has no cluster to copy from.
+fn start_copies(copies: &mut Copies, shared: &Shared, dir: &Path, peers: &BTreeMap<String, Contact>) {
+    if let Some(cluster) = &shared.cluster {
+        copies.refill(&mut |tasks, name, from| start_copy(tasks, &cluster.client, dir, peers, name, from));
+    }
+}
+
 /// The fetches with the holders that are `silent` taken out; a fetch with none left is not made.
 fn without_silent(fetches: Vec<(String, Vec<String>)>, silent: &[&str]) -> Vec<(String, Vec<String>)> {
     fetches
@@ -627,9 +639,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 if let Some(why) = copies.ended(ended) {
                     pending = why;
                 }
-                if let Some(cluster) = &shared.cluster {
-                    copies.refill(&mut |tasks, name, from| start_copy(tasks, &cluster.client, &dir, &peers, name, from));
-                }
+                start_copies(&mut copies, &shared, &dir, &peers);
                 false
             }
             _ = stopping.changed() => return,
@@ -681,11 +691,10 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         // (What the copies that ended since the last round said. A copy still going says nothing yet,
         // and does not hold the round: what this node holds is said at each round meanwhile.)
         let mut saying = std::mem::take(&mut pending);
-        if let Some(cluster) = &shared.cluster {
+        if shared.cluster.is_some() {
             peers = addresses.clone();
-            copies.round(fetches, &mut |tasks, name, from| {
-                start_copy(tasks, &cluster.client, &dir, &peers, name, from)
-            });
+            copies.set_round(fetches);
+            start_copies(&mut copies, &shared, &dir, &peers);
         }
         // Read again, and nothing awaited from here to the removals: a Blob put while this
         // node was fetching is seen, and so is what the others said meanwhile.
