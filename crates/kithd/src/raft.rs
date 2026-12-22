@@ -1441,6 +1441,14 @@ fn not_reading(
     others.filter(|member| !reads(member)).copied().collect()
 }
 
+/// The mark that brings the store to format `wanted`: the one the store's own mapping says
+/// (`came_in`), so the test that holds that mapping to FORMAT holds this too.
+fn mark_for(wanted: u32) -> Option<Command> {
+    [Command::Mark, Command::MarkSigned, Command::MarkChecked]
+        .into_iter()
+        .find(|mark| kith_store::came_in(mark) == wanted)
+}
+
 /// On the leader, until the store is in this build's format: move it a format on once every
 /// member's kithd reads that (marked, then keeping signers' nonces). On every node that
 /// keeps the store, in a cluster or not: any may come to lead.
@@ -1495,10 +1503,9 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
     if waiting.is_empty() {
         // The mark that brings `wanted` is the one the store's own mapping says (`came_in`), so
         // the test that holds that mapping to FORMAT holds this too.
-        let command = [Command::Mark, Command::MarkSigned, Command::MarkChecked]
-            .into_iter()
-            .find(|mark| kith_store::came_in(mark) == wanted)
-            .unwrap_or(Command::MarkChecked);
+        // (A format with no mark is an error, not another format's mark: the store would stay
+        // where it is while the leader waits for it to move.)
+        let command = mark_for(wanted).ok_or_else(|| format!("no mark brings the store to format {wanted}"))?;
         let what = match wanted {
             2 => "when each resource was first made",
             3 => "the nonces of signed entries",
@@ -1897,6 +1904,18 @@ mod tests {
                 "io: no majority, the change may still happen",
             ]
         );
+    }
+
+    /// Each format from 2 to the newest has the mark that brings it in, and a format with none
+    /// has no mark at all: a silent fallback to another mark would move the store to a format
+    /// it does not name (T-1641).
+    #[test]
+    fn every_format_has_the_mark_that_brings_it_in() {
+        for wanted in 2..=kith_store::FORMAT {
+            let mark = mark_for(wanted).unwrap_or_else(|| panic!("format {wanted} has no mark"));
+            assert_eq!(kith_store::came_in(&mark), wanted, "{mark:?}");
+        }
+        assert!(mark_for(kith_store::FORMAT + 1).is_none(), "a format with no mark gets one");
     }
 
     /// A worker is held to one barrier a second, and the map keeps no name whose second is over
