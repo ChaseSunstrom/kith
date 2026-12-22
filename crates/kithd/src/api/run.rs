@@ -1183,7 +1183,7 @@ spec: {role: other-jobber, subjects: [carol]}
     async fn run_puts_a_program_that_forks_at_once_in_the_runs_cgroup() {
         let probe = format!("kith-run-probe-{}", std::process::id());
         if Leaf::make(&probe).is_none() {
-            eprintln!("skipped: no delegated cgroup to make one in (run in a systemd user session or scope)");
+            kith_runtime::skip_note("no delegated cgroup to make one in (run in a systemd user session or scope)");
             return;
         }
         let world = World::new("cgroup-fast").await;
@@ -1215,7 +1215,7 @@ spec: {role: other-jobber, subjects: [carol]}
     async fn run_ends_a_program_that_left_its_session_through_the_runs_cgroup() {
         let probe = format!("kith-run-probe-{}", std::process::id());
         if Leaf::make(&probe).is_none() {
-            eprintln!("skipped: no delegated cgroup to make one in (run in a systemd user session or scope)");
+            kith_runtime::skip_note("no delegated cgroup to make one in (run in a systemd user session or scope)");
             return;
         }
         let world = World::new("cgroup").await;

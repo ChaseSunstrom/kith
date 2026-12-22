@@ -316,12 +316,12 @@ mod container {
             // The units of the runtime at `runtime`, where it puts them: its own cgroup below the user's.
             std::fs::create_dir_all(root.join("runtime")).unwrap();
             let Some(units) = kith_runtime::units_cgroup_dir(&root.join("runtime")) else {
-                eprintln!("no delegated cgroup here: not run");
+                kith_runtime::skip_note("no delegated cgroup here: not run");
                 return;
             };
             let group = units.join(format!("kith-{id}"));
             if std::fs::create_dir_all(&group).is_err() {
-                eprintln!("cannot make a cgroup in {}: not run", group.display());
+                kith_runtime::skip_note(&format!("cannot make a cgroup in {}: not run", group.display()));
                 return;
             }
             // The unit the first kithd started: a process in its own cgroup, written down as it does.
