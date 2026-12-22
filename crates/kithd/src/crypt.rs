@@ -982,7 +982,16 @@ pub async fn encrypt(
         let line = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
         crate::init::options(&line).0.install.is_some()
     };
-    encrypt_by(&shared, &caller, &name, asked.cancel, &config, &installing).await
+    encrypt_by(
+        &shared,
+        &caller,
+        &name,
+        asked.cancel,
+        &config,
+        &installing,
+        crate::os::in_place_slots,
+    )
+    .await
 }
 
 /// [`encrypt`], with where this node's config partition is and whether it is in its installer
@@ -994,6 +1003,7 @@ async fn encrypt_by(
     cancel: bool,
     config: &(dyn Fn() -> Option<PathBuf> + Sync),
     installing: &(dyn Fn() -> bool + Sync),
+    slots: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Response {
     let kind = |_: &_| vec![("NodeKey".to_string(), None)];
     if let Err(refused) = crate::api::permit(shared, caller, kith_api::kinds::Verb::Apply, kind) {
@@ -1008,6 +1018,11 @@ async fn encrypt_by(
             return at_node(shared, caller, name, "encrypt", json!({ "cancel": cancel })).await;
         }
         let config = config().ok_or("no partition is labelled config")?;
+        // An update can hold the ESP for an entire download. Wait off the
+        // serving thread, then check the drain and config under the usual lock.
+        if !cancel {
+            tokio::task::spawn_blocking(slots).await.map_err(|e| format!("checking the boot slots: {e}"))??;
+        }
         let _one = ENCRYPTING.lock().unwrap_or_else(|e| e.into_inner());
         if cancel {
             cancel_encrypt(&config)?;
@@ -6785,8 +6800,16 @@ mod encrypt_verb {
                 state.store.set_status("Workload/default/w", Some(nodes)).unwrap();
             }
         }
+        let esp = config
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(|dir| dir.join("EFI/Linux"));
+        let slots = move || match esp {
+            Some(dir) if dir.exists() => crate::os::in_place_slots_at(&dir),
+            _ => Ok(()),
+        };
         let at_config = move || config.clone();
-        let answer = encrypt_by(&shared, &caller, "a", cancel, &at_config, &move || installing).await;
+        let answer = encrypt_by(&shared, &caller, "a", cancel, &at_config, &move || installing, slots).await;
         let status = answer.status();
         assert_eq!(answer.headers()["cache-control"], "no-store");
         let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
@@ -6800,6 +6823,28 @@ mod encrypt_verb {
 
     fn why(asked: &Asked) -> String {
         asked.body["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn in_place_slots_an_old_fallback_refuses_the_request_before_writing() {
+        let disks = crate::scratch::Scratch::new("kith-encrypt-fallback");
+        let path = config(&disks, "config", 1 << 20);
+        let esp = disks.join("EFI/Linux");
+        std::fs::create_dir_all(&esp).unwrap();
+        let image = crate::predict::tests::with_osrel;
+        std::fs::write(esp.join("kith-2-a.efi"), image("ID=kith\nKITH_IN_PLACE=1\n")).unwrap();
+        std::fs::write(esp.join("kith-1-b.efi"), image("ID=kith\n")).unwrap();
+        let asked = ask(
+            "enc-old",
+            Caller::Admin,
+            false,
+            (true, false, false),
+            Some(path.clone()),
+        )
+        .await;
+        assert_eq!(asked.status, StatusCode::CONFLICT);
+        assert!(why(&asked).contains("kith-1-b.efi"));
+        assert!(std::fs::read(path).unwrap().iter().all(|byte| *byte == 0));
     }
 
     #[tokio::test]
@@ -6867,7 +6912,7 @@ mod encrypt_verb {
         let dir = crate::scratch::Scratch::new("kithd-pinned-enc-nocluster");
         let alone = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let none = || None;
-        let answer = encrypt_by(&alone, &Caller::Admin, "a", false, &none, &|| false).await;
+        let answer = encrypt_by(&alone, &Caller::Admin, "a", false, &none, &|| false, || Ok(())).await;
         assert_eq!(answer.status(), StatusCode::CONFLICT);
         let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
         let said = String::from_utf8_lossy(&bytes).to_string();

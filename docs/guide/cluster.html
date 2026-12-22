@@ -224,6 +224,7 @@ spec:
 </code></pre>
 <p>The GPU is a <code>DeviceClaim</code> (<a href="hardware.html#hardware">Hardware</a>); the checkpoint format is the program's. <code>sh ci/vm.sh --test pods</code> runs this around a drain: the Job waits while its node is drained, then resumes from the step it left.</p>
 <h3 id="encrypting-a-node-that-was-installed-plain">Encrypting a node that was installed plain <a class="anchor" href="#encrypting-a-node-that-was-installed-plain" aria-label="Link to this section">#</a></h3>
+<p><strong>Check both boot slots.</strong> Every installed kith OS image, including the fallback, must declare that it can resume encryption after a power cut. A fresh install with one image only needs that image. If the command names an older image, update the node until both slots have a compatible release, then retry. The check runs before writing the key and again at the next boot before the first chunk. A conversion already under way resumes from its journal.</p>
 <pre><code class="language-sh">kith node drain n1                # nothing may be left running on n1
 kith node encrypt n1              # makes n1's key and recovery key, shows the recovery key once, restarts n1
 kith node encrypt n1 --cancel     # before that restart: takes the marker and the key away

@@ -718,6 +718,13 @@ drained, then resumes from the step it left.
 
 ### Encrypting a node that was installed plain
 
+**Check both boot slots.** Every installed kith OS image, including the fallback, must
+declare that it can resume encryption after a power cut. A fresh install with one image
+only needs that image. If the command names an older image, update the node until
+both slots have a compatible release, then retry. The check runs before writing the
+key and again at the next boot before the first chunk. A conversion already under
+way resumes from its journal.
+
 ```sh
 kith node drain n1                # nothing may be left running on n1
 kith node encrypt n1              # makes n1's key and recovery key, shows the recovery key once, restarts n1
