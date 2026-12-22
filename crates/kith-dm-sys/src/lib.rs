@@ -747,6 +747,20 @@ pub fn netns_cookie() -> Result<u64> {
     }
 }
 
+/// The entry `name` of the directory `dir` is open on, opened as a path (`O_PATH`), a link as the link
+/// it is: to look at what it is, and change its owner, as one and the same file whatever is put in its
+/// place meanwhile. Takes no right over the entry, and gives none to read or write it.
+pub fn open_entry(dir: std::os::fd::RawFd, name: &std::ffi::CStr) -> Result<OwnedFd> {
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: openat reads `name`, which lives through the call; the kernel checks `dir`.
+    let fd = unsafe { libc::openat(dir, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: opened just now, and nobody else's.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// `prctl(PR_CAPBSET_DROP, cap)`: takes capability number `cap` out of the bounding set of
 /// the calling thread (and so of what it starts afterwards). The set is per thread: a thread
 /// made before this keeps its own. Needs CAP_SETPCAP.

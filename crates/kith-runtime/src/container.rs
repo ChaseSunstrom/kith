@@ -2985,8 +2985,8 @@ impl Executor for Entry {
 /// workload changed its user).
 ///
 /// Each directory is opened as an entry of the one that holds it and never through a link, and
-/// each other entry is given by `fchownat` with no link followed, under the descriptor of the
-/// directory that holds it: a program writing the volume meanwhile cannot have something
+/// each other entry is opened as one, with no link followed, and given by that descriptor once it is
+/// seen what it is: a program writing the volume meanwhile cannot have something
 /// outside it given away. A volume that is held ([`Mount::held`]) starts from its descriptor,
 /// and its path is never named; one that is not, from its path.
 //
@@ -3294,9 +3294,41 @@ fn give_fd_with(
 ) -> io::Result<u32> {
     use nix::dir::Dir;
     use nix::fcntl::OFlag;
-    use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
+    use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
     use nix::unistd::{Gid, Uid, fchownat};
+    use std::ffi::CStr;
+    use std::os::fd::RawFd;
     use std::os::unix::fs::MetadataExt;
+    fn kind(seen: &FileStat) -> SFlag {
+        SFlag::from_bits_truncate(seen.st_mode) & SFlag::S_IFMT
+    }
+    /// Whether a file has no name but the one it was looked at by, or is a link (which is given as the
+    /// link it is, whatever other names it has).
+    fn alone(seen: &FileStat) -> bool {
+        kind(seen) == SFlag::S_IFLNK || seen.st_nlink <= 1
+    }
+    /// What the entry `name` of the directory `at` is, and, for one to change, itself: a descriptor of the
+    /// very file that is looked at, which is what is then given. It is opened, and its names are counted,
+    /// between two looks at the entry that found that same file there with no other name: a file with a
+    /// name outside the volume, which a program puts in the entry's place and takes away again, is not
+    /// taken for one of the volume's alone. `None`: another file was there at every look.
+    fn look(at: RawFd, name: &CStr, to: (u32, u32)) -> io::Result<Option<(FileStat, Option<OwnedFd>)>> {
+        const LOOKS: usize = 8;
+        let named = || fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW);
+        for _ in 0..LOOKS {
+            let seen = named()?;
+            if kind(&seen) == SFlag::S_IFDIR || (seen.st_uid, seen.st_gid) == to || !alone(&seen) {
+                return Ok(Some((seen, None)));
+            }
+            let file = kith_dm_sys::open_entry(at, name)?;
+            let (held, again) = (fstat(file.as_raw_fd())?, named()?);
+            let same = |other: &FileStat| (other.st_dev, other.st_ino) == (held.st_dev, held.st_ino);
+            if same(&seen) && same(&again) && alone(&held) && alone(&again) {
+                return Ok(Some((held, Some(file))));
+            }
+        }
+        Ok(None)
+    }
     /// One directory, streamed: each entry is given (or its directory entered) as it is read, with
     /// nothing of the listing kept, so a directory of any width costs a walk no memory of its own.
     /// The directory's descriptor is its listing too (`fdopendir`), so a walk holds one
@@ -3321,8 +3353,11 @@ fn give_fd_with(
             budget.visit()?;
             // (Its type now, from the directory that holds it: what a program swapped it for
             // since it was listed is what is seen.)
-            let seen = fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
-            let kind = SFlag::from_bits_truncate(seen.st_mode) & SFlag::S_IFMT;
+            let Some((seen, file)) = look(at, name, (uid, gid))? else {
+                *skipped += 1;
+                continue;
+            };
+            let kind = kind(&seen);
             if kind == SFlag::S_IFDIR {
                 if deeper == 0 {
                     return Err(io::Error::other(format!(
@@ -3334,18 +3369,25 @@ fn give_fd_with(
                 let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
                 let sub = Dir::openat(Some(at), name, flags, Mode::empty())?;
                 walk(sub, (uid, gid), deeper - 1, skipped, budget)?;
-            } else if kind == SFlag::S_IFLNK || seen.st_nlink <= 1 {
+            } else if alone(&seen) {
                 // (A link is given as the link it is, and no more. One owned as it is wanted already
                 // is only looked at.)
-                if (seen.st_uid, seen.st_gid) != (uid, gid) {
+                if let Some(file) = file {
                     budget.change()?;
-                    fchownat(
-                        Some(at),
-                        name,
-                        Some(Uid::from_raw(uid)),
-                        Some(Gid::from_raw(gid)),
-                        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-                    )?;
+                    let own = |uid, gid| {
+                        let (uid, gid) = (Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)));
+                        fchownat(Some(file.as_raw_fd()), "", uid, gid, nix::fcntl::AtFlags::AT_EMPTY_PATH)
+                    };
+                    own(uid, gid)?;
+                    // (A rename over a file takes a link off it before the entry is another's, so one with
+                    // a name outside can look alone for that moment. The change waited for such a rename
+                    // to end: what the entry is now says it, and the file is given back.)
+                    if !fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
+                        .is_ok_and(|now| alone(&now) && (now.st_dev, now.st_ino) == (seen.st_dev, seen.st_ino))
+                    {
+                        own(seen.st_uid, seen.st_gid)?;
+                        *skipped += 1;
+                    }
                 }
             } else {
                 // (A hard link is left as it is, and costs nothing.)
@@ -5689,6 +5731,64 @@ mod tests {
             assert!(crossing.visit().is_ok(), "entry {entry}");
         }
         assert!(crossing.visit().is_err(), "the 256th entry");
+    }
+
+    /// The file whose names are counted is the file that is given: one with a name outside the volume,
+    /// put in an entry's place between the look and the change, is not. In each round a program moves its
+    /// one name for such a file over the entry, and then another file over that, somewhere in a give. (The
+    /// name is made anew only between rounds: nothing in a volume can make one for a file outside it.)
+    #[test]
+    fn give_nofollow_a_linked_file_renamed_over_an_entry_is_not_given() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some((uid, gid, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (volume, outside) = (dir.join("volume"), dir.join("outside"));
+        let (linked, fresh, entry) = (dir.join("linked"), dir.join("fresh"), volume.join("entry"));
+        fs::create_dir_all(&volume).unwrap();
+        fs::write(&outside, "the node's").unwrap();
+        let (stop, turn) = (AtomicBool::new(false), std::sync::Barrier::new(2));
+        let (mut rounds, mut given) = (0, false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 0_u32.. {
+                    turn.wait();
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    for _ in 0..(round % 64) * 16 {
+                        std::hint::spin_loop();
+                    }
+                    fs::rename(&linked, &entry).unwrap();
+                    fs::rename(&fresh, &entry).unwrap();
+                    turn.wait();
+                }
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < until && !given {
+                fs::hard_link(&outside, &linked).unwrap();
+                for file in [&fresh, &entry] {
+                    let _ = fs::remove_file(file);
+                    fs::write(file, "x").unwrap();
+                }
+                nix::unistd::chown(&volume, None, Some(gid.into())).unwrap();
+                turn.wait();
+                let gave = give_path(&volume, "", uid, other);
+                turn.wait();
+                gave.unwrap();
+                rounds += 1;
+                given = fs::metadata(&outside).unwrap().gid() == other;
+            }
+            stop.store(true, Ordering::Relaxed);
+            turn.wait();
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !given,
+            "a file with a name outside the volume was given (round {rounds})"
+        );
     }
 
     /// A tree whose entries are right already still stops at the bound on the whole walk: a bound that
