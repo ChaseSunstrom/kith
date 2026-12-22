@@ -599,14 +599,16 @@ kith machine rm dev              # its Jobs and the Workload; the home Volume st
   It is root of the machine's own user namespace and nothing more: it is refused, with
   the reason, where uid 0 there would be the node's root or the user kithd runs as (a container
   with no user namespace of its own, or a rootless kithd's). `--root` needs a machine with a user
-  namespace of its own (`userNamespaces: true`), and `kith machine create` does not make one
-  (that setting lets the calls a container is refused back), so today `--root` is refused with
-  that reason on every machine; it is not `sudo`.
+  namespace of its own (`userNamespaces: true`). `kith machine create NAME --sudo` makes one, and
+  only when asked: that setting lets the calls a container is refused back, so the node's
+  `unconfined` must allow it, and where it does not the apply is refused with the reason. A machine
+  made without `--sudo` is refused by `--root` with that reason; `--root` is not `sudo` (it is
+  root of the namespace, and a setuid program still runs with `no_new_privs`).
 - **A command in a Job** is `kith machine run`, which runs a Job of its own with the machine's
   container and mount; read it with `kith logs job NAME-run-N -f`. The machine's own container
   only sleeps.
 - **Not yet.** `sudo` does not work, since a container has `no_new_privs` and a setuid program is
-  an ordinary program; `userNamespaces: true` is not set on a machine (so no `--root`). Your real home is not mounted: an absolute host path is a
+  an ordinary program; `userNamespaces: true` is set on a machine only by `create --sudo` (so `--root` needs it). Your real home is not mounted: an absolute host path is a
   `kith-system` Volume, which cannot be replicated, so the machine's home is its own. No images
   built from a spec, no dotfile sync, no ports opened, no snapshots.
 

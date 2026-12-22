@@ -27,6 +27,10 @@ pub enum Machine {
         /// Copies of its home in all; one takes over when the node is lost
         #[arg(long, default_value_t = 2)]
         replicas: u32,
+        /// Give it a user namespace of its own, so `shell --root` is root there (its container may
+        /// then make the calls it is refused by default: the node's `unconfined` must allow it)
+        #[arg(long)]
+        sudo: bool,
     },
     /// List the machines
     List,
@@ -105,6 +109,7 @@ fn resources(
     uid: u32,
     node: &str,
     replicas: u32,
+    sudo: bool,
 ) -> Result<Vec<Resource>, String> {
     if name.len() > 40 {
         return fail("a machine's name is 40 characters at most");
@@ -112,6 +117,17 @@ fn resources(
     let home = format!("/home/{user}");
     let volume = format!("{name}-home");
     let labels = json!({ LABEL: name });
+    let mut container = json!({
+        "name": "machine", "image": image,
+        "command": ["sleep", "1000000000"],
+        "runAsUser": uid, "workingDir": home,
+        "env": [{ "name": "HOME", "value": home }, { "name": "USER", "value": user }],
+        "volumeMounts": [{ "volume": volume, "path": home }],
+    });
+    // (Said only when asked, so a machine made without it keeps the spec it has: `shell --root` needs it.)
+    if sudo {
+        container["userNamespaces"] = json!(true);
+    }
     Ok(vec![
         make(json!({
             "apiVersion": "kith.dev/v1", "kind": "Volume",
@@ -121,13 +137,7 @@ fn resources(
         make(json!({
             "apiVersion": "kith.dev/v1", "kind": "Workload",
             "metadata": { "name": name, "labels": labels },
-            "spec": { "replicas": 1, "template": { "containers": [{
-                "name": "machine", "image": image,
-                "command": ["sleep", "1000000000"],
-                "runAsUser": uid, "workingDir": home,
-                "env": [{ "name": "HOME", "value": home }, { "name": "USER", "value": user }],
-                "volumeMounts": [{ "volume": volume, "path": home }],
-            }] } },
+            "spec": { "replicas": 1, "template": { "containers": [container] } },
         }))?,
     ])
 }
@@ -142,11 +152,22 @@ fn mine(r: &Resource, name: &str) -> bool {
         && r.metadata.labels.get(LABEL).map(String::as_str) == Some(name)
 }
 
-/// Does this Workload or Job mount the Volume `volume`?
+/// Does this Workload, Job, NodeWorkload or CronJob mount the Volume `volume` of the default
+/// namespace, in a container or an init container? A resource with no namespace is in the default
+/// one; one in another namespace names a Volume of its own.
 fn mounts(r: &Resource, volume: &str) -> bool {
+    let template = match r.kind.as_str() {
+        "Workload" | "Job" | "NodeWorkload" => &r.spec["template"],
+        "CronJob" => &r.spec["job"]["template"],
+        _ => return false,
+    };
+    if r.metadata.namespace.as_deref().unwrap_or(DEFAULT_NAMESPACE) != DEFAULT_NAMESPACE {
+        return false;
+    }
     let all = |v: &Value| v.as_array().into_iter().flatten().cloned().collect::<Vec<_>>();
-    all(&r.spec["template"]["containers"])
+    ["initContainers", "containers"]
         .iter()
+        .flat_map(|field| all(&template[*field]))
         .any(|c| all(&c["volumeMounts"]).iter().any(|m| m["volume"] == volume))
 }
 
@@ -176,6 +197,7 @@ pub fn run(command: Machine, backend: &dyn Fn() -> Result<Backend, String>) -> R
             distro,
             node,
             replicas,
+            sudo,
         } => {
             let (user, uid) = caller()?;
             let node = match node {
@@ -188,7 +210,7 @@ pub fn run(command: Machine, backend: &dyn Fn() -> Result<Backend, String>) -> R
             if replicas < 2 {
                 return fail("--replicas: 2 or more (a machine's home is copied to another node)");
             }
-            let new = resources(&name, &image(&distro)?, &user, uid, &node, replicas)?;
+            let new = resources(&name, &image(&distro)?, &user, uid, &node, replicas, sudo)?;
             // Never over another's resource, nor a changed machine: remove it, then create.
             for r in &new {
                 if let Some(old) = lookup(&backend, &r.key())? {
@@ -270,7 +292,13 @@ pub fn run(command: Machine, backend: &dyn Fn() -> Result<Backend, String>) -> R
             if ours.is_empty() && home.is_none() {
                 return fail(format!("no machine `{name}` (`kith machine list`)"));
             }
-            if purge && all.iter().any(|r| !mine(r, &name) && mounts(r, &volume)) {
+            // (A NodeWorkload or a CronJob's Job may mount the home too: a nightly backup, say.)
+            let mut others = Vec::new();
+            if purge {
+                others.extend(backend.list(Some("NodeWorkload"))?);
+                others.extend(backend.list(Some("CronJob"))?);
+            }
+            if purge && all.iter().chain(&others).any(|r| !mine(r, &name) && mounts(r, &volume)) {
                 return fail(format!("another Workload or Job mounts {volume}: it stays"));
             }
             // The Workload first (they come first), so nothing runs on the Volume as it goes.

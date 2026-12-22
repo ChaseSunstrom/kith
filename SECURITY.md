@@ -170,7 +170,8 @@ Only the newest version is fixed. There are no security releases of older ones.
   A container whose template says `userNamespaces: true` (off unless said: a sandbox
   inside it, as Steam's runtime and Flatpak start) may make namespaces and mount in them,
   and nothing in its `/proc` is covered; it is refused to a container that is the node's
-  root. One with `cgroupDelegation: true` (off unless said, the same ask) has its
+  root. A machine is one only when made with `kith machine create --sudo` (T-1571; a machine
+  made without the flag says nothing of it, and `shell --root` is refused there). One with `cgroupDelegation: true` (off unless said, the same ask) has its
   cgroup handed to its user and `/sys/fs/cgroup` read-write: it can make cgroups on the
   node below its own, at most 64 of them and 8 deep, and the limits stay the container's.
   On kith OS each container's cgroup has a device filter (a BPF program kithd loads; the
