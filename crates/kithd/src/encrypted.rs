@@ -1237,6 +1237,12 @@ impl Timers {
     }
 }
 
+/// Whether a key copy the timers say is due is erased now: only past the barrier, and only where
+/// the store, as it is now, says the copy is absent (see [`Found::absent`]). Pure, so the rules run it.
+fn erase_due(copy: &Found, store: &Store, barrier: bool, lost: impl Fn(&str) -> Option<Duration>) -> bool {
+    barrier && copy.absent(store, lost) == Some(true)
+}
+
 /// Erase a key kept in `path`: written over with zeros, then unlinked. One that is not there
 /// is erased.
 fn erase(path: &Path) -> std::io::Result<()> {
@@ -1377,6 +1383,9 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
         if !forgot.is_empty() && !timers.dirty {
             let at = state.clone();
             let current = shared.clone();
+            // (Erased only past the barrier: the store may be behind what is committed, and then
+            // a Volume that is there is not in it.)
+            let barrier = crate::cluster::committed_here(&shared).await.is_ok();
             let erased = tokio::task::spawn_blocking(move || {
                 forgot
                     .into_iter()
@@ -1384,13 +1393,13 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                         if !copy.unchanged() || current.raft.metrics().borrow().current_leader.is_none() {
                             return None;
                         }
-                        let absent = {
+                        let due = {
                             let held = current.store.lock().expect("a handler panicked holding the store");
-                            copy.absent(&held.store, |owner| {
+                            erase_due(&copy, &held.store, barrier, |owner| {
                                 current.members.lost_for(owner, std::time::Instant::now())
                             })
                         };
-                        (absent == Some(true)).then(|| (forget(&at, &copy.path), copy.path))
+                        due.then(|| (forget(&at, &copy.path), copy.path))
                     })
                     .collect::<Vec<_>>()
             });
@@ -3004,5 +3013,237 @@ spec: { node: a, path: /srv/data, size: 1Gi, encrypted: true }
             "{listed:?}"
         );
         let _ = std::fs::remove_dir_all(&state);
+    }
+}
+
+/// The rule of the key copies' retention (kith-rules): over every order of the things that change
+/// what this node may see, a key copy is erased only when its Volume is gone. The model keeps the
+/// truth of the cluster and what this node's store shows (which is the truth only past the
+/// barrier), and runs the retention round with the real `Timers::due`, `erase_due` and `Found::absent`.
+#[cfg(test)]
+mod rules {
+    use super::*;
+    use kith_api::{Metadata, Resource};
+    use kith_rules::explore;
+    use serde_json::{Value, json};
+
+    /// A day in seconds, as `GONE` counts it.
+    const DAY: u64 = 86_400;
+    const VOLUME: &str = "ns/vol";
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum Owner {
+        Gone,
+        Unlisted,
+        Lists,
+    }
+
+    /// What a store says: whether the Volume is there, and what the owner's Node says of its files.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct View {
+        volume: bool,
+        owner: Owner,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+    struct World {
+        /// The cluster's truth.
+        truth: View,
+        /// This node's store shows `local`: the truth while `settled`, else what it showed when it fell behind.
+        local: View,
+        settled: bool,
+        leader: bool,
+        /// Days the owner has been out of contact, `None` while it is in contact (capped at one).
+        lost: Option<u8>,
+        /// The day now (capped at two), the day the copy was first seen missing in memory and in the journal.
+        day: u8,
+        seen: Option<u8>,
+        saved: Option<u8>,
+        erased: bool,
+        /// Erased while the Volume was there: the violation.
+        wrong: bool,
+    }
+
+    fn resource(kind: &str, namespace: Option<&str>, name: &str, spec: Value, status: Option<Value>) -> Resource {
+        Resource {
+            api_version: kith_api::API_VERSION.into(),
+            kind: kind.into(),
+            metadata: Metadata {
+                name: name.into(),
+                namespace: namespace.map(str::to_string),
+                labels: Default::default(),
+                annotations: Default::default(),
+                revision: None,
+            },
+            spec,
+            status,
+        }
+    }
+
+    /// The store a view makes: the Volume, and the owner's Node with the files it lists.
+    fn store_of(view: View) -> Store {
+        let mut store = Store::default();
+        if view.volume {
+            let spec = json!({ "node": "n1", "path": "data", "size": "1Gi" });
+            store.apply(resource("Volume", Some("ns"), "vol", spec, None)).unwrap();
+        }
+        let files = match view.owner {
+            Owner::Gone => None,
+            Owner::Unlisted => Some(json!([])),
+            Owner::Lists => Some(json!([VOLUME])),
+        };
+        if let Some(files) = files {
+            store
+                .apply(resource("Node", None, "n1", json!({ "trust": "control" }), Some(json!({ "encrypted": files }))))
+                .unwrap();
+        }
+        store
+    }
+
+    /// The same copy as `copy`: a `Found` is not Clone, and the round takes one by value.
+    fn again(copy: &Found) -> Found {
+        Found {
+            file: copy.file,
+            namespace: copy.namespace.clone(),
+            name: copy.name.clone(),
+            path: copy.path.clone(),
+            owner: copy.owner.clone(),
+        }
+    }
+
+    fn set_truth(w: &World, change: impl Fn(&mut View)) -> World {
+        let mut next = w.clone();
+        change(&mut next.truth);
+        if next.settled {
+            next.local = next.truth;
+        }
+        next
+    }
+
+    /// One pass of the retention round, as `run` makes it: the timers decide on the store the node
+    /// has (`leader.then_some`), the journal is saved when it changed, and then the due copies are
+    /// erased (`erase_due`, with the barrier).
+    fn round(w: &World, copy: &Found) -> World {
+        let local = store_of(w.local);
+        let now = w.day as u64 * DAY;
+        let seen = |day: u8| Missing { file: copy.file, since: day as u64 * DAY };
+        let mut timers = Timers {
+            seen: w.seen.map(|day| (copy.path.clone(), seen(day))).into_iter().collect(),
+            dirty: false,
+        };
+        let lost = |_: &str| w.lost.map(|days| Duration::from_secs(days as u64 * DAY));
+        let due = timers.due(w.leader.then_some(&local), vec![again(copy)], now, lost);
+        let mut next = w.clone();
+        next.seen = timers.seen.get(&copy.path).map(|mark| (mark.since / DAY) as u8);
+        if timers.dirty {
+            next.saved = next.seen;
+            timers.dirty = false;
+        }
+        if !due.is_empty() {
+            // The barrier is what `committed_here` says: a leader's read has returned, so the store has what is committed.
+            let barrier = w.leader && w.settled;
+            for found in &due {
+                if found.unchanged() && w.leader && erase_due(found, &local, barrier, lost) {
+                    next.erased = true;
+                    next.wrong |= w.truth.volume;
+                }
+            }
+        }
+        next
+    }
+
+    fn successors(w: &World, copy: &Found) -> Vec<(&'static str, World)> {
+        let mut out = Vec::new();
+        if w.erased {
+            return out;
+        }
+        out.push(("a retention round runs", round(w, copy)));
+        if !w.truth.volume {
+            out.push(("the Volume is made", set_truth(w, |v| v.volume = true)));
+        } else {
+            out.push(("the Volume is deleted", set_truth(w, |v| v.volume = false)));
+        }
+        for (label, owner) in [
+            ("the owner's Node is removed", Owner::Gone),
+            ("the owner's Node stops listing the file", Owner::Unlisted),
+            ("the owner's Node lists the file", Owner::Lists),
+        ] {
+            if w.truth.owner != owner {
+                out.push((label, set_truth(w, |v| v.owner = owner)));
+            }
+        }
+        if w.lost.is_none() {
+            out.push(("the owner goes out of contact", World { lost: Some(0), ..w.clone() }));
+        } else {
+            out.push(("the owner is back in contact", World { lost: None, ..w.clone() }));
+        }
+        if w.day < 2 {
+            // (Out of contact, the days count for the owner's grace: capped at one.)
+            out.push(("a day passes", World { day: w.day + 1, lost: w.lost.map(|_| 1), ..w.clone() }));
+        }
+        out.push(("the leader is lost or back", World { leader: !w.leader, ..w.clone() }));
+        if w.settled {
+            for volume in [false, true] {
+                for owner in [Owner::Gone, Owner::Unlisted, Owner::Lists] {
+                    let local = View { volume, owner };
+                    if local != w.truth {
+                        out.push((
+                            "this node falls behind, and its store shows the Volume and the owner's files as they were",
+                            World { settled: false, local, ..w.clone() },
+                        ));
+                    }
+                }
+            }
+        } else {
+            out.push(("this node catches up with the cluster", World { settled: true, local: w.truth, ..w.clone() }));
+        }
+        out.push(("the kithd restarts, and the journal is what it saved", World { seen: w.saved, ..w.clone() }));
+        out
+    }
+
+    #[test]
+    fn a_key_copy_is_erased_only_when_its_volume_is_gone() {
+        // A key copy of a volume this node's owner holds, with a real file to be its path.
+        let dir = std::env::temp_dir().join(format!("kith-retention-rule-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key");
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let copy = Found {
+            file: (meta.dev(), meta.ino()),
+            namespace: "ns".into(),
+            name: "vol".into(),
+            path: path.clone(),
+            owner: Some("n1".into()),
+        };
+        let start = View {
+            volume: true,
+            owner: Owner::Lists,
+        };
+        let init = World {
+            truth: start,
+            local: start,
+            settled: true,
+            leader: true,
+            lost: None,
+            day: 0,
+            seen: None,
+            saved: None,
+            erased: false,
+            wrong: false,
+        };
+        let states = explore(
+            "a key copy is erased only when its Volume is gone",
+            init,
+            |w| successors(w, &copy),
+            |w| match w.wrong {
+                false => Ok(()),
+                true => Err("the copy was erased while its Volume was there".into()),
+            },
+            200_000,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("retention rule: {states} states");
+        assert!(states > 100, "the model reached only {states} states");
     }
 }
