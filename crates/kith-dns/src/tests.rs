@@ -1785,3 +1785,23 @@ async fn cache_is_not_asked_about_names_a_list_blocks_or_zones_hold() {
     }
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+/// The first upstream never answers (a host that is down, not one that refuses): the CNAME's
+/// target must still come from the second one within the chase's time.
+#[tokio::test]
+async fn a_cname_chase_reaches_the_second_upstream_when_the_first_is_silent() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let up = canned_upstream(0, 1, rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let (u, _t, _tx) = start(zones(), vec![silent_addr, up]).await;
+    let r = udp_ask(u, &query(0x56, "out.kith", A, None)).await;
+    assert_eq!(r.rcode(), 0);
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!(
+        address.as_deref(),
+        Some(&[9, 9, 9, 9][..]),
+        "the CNAME alone: {} records",
+        r.an.len()
+    );
+    drop(silent);
+}
