@@ -1954,11 +1954,16 @@ fn signed_hops_alone_stand_once_signing_is_required() {
     alpha.ok(&["apply", "-f", "cluster.yaml"]);
     let other = "ab".repeat(32);
     for (key, more) in [(key.as_str(), ", signing: required"), (other.as_str(), "")] {
-        std::fs::write(alpha.dir.join("cluster.yaml"), cluster(key, more)).unwrap();
-        let (code, _, err) = alpha.kith(&["apply", "-f", "cluster.yaml"]);
+        let signing = if more.is_empty() { "open" } else { "required" };
+        // (Of kithd itself: `kith apply` asks for the passphrase that signs it, and sends it signed.)
+        let body = serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" },
+            "spec": { "adminKey": key, "signing": signing } }]);
+        let mut curl = Command::new("curl");
+        curl.current_dir(&alpha.dir).args(["--unix-socket", "kithd.sock"]);
+        let (code, said) = ask(curl, "POST", "http://kithd/v1/apply", &[], Some(&body.to_string()));
         assert!(
-            code != 0 && err.contains("changed only by a write the admin signed"),
-            "{err}"
+            code != "200" && said.contains("changed only by a write the admin signed"),
+            "{code} {said}"
         );
     }
     // Signed at the local socket, it is; and that signature is good once.
