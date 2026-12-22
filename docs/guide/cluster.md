@@ -165,8 +165,10 @@ know:
 - A peer's standby for the new key lives 120 seconds from when the node first says it. A slow
   first phase (a peer that takes long to answer) can pass that and make the rotation revert; it
   fails safe, on the old key, and you rotate again under a new name.
-- `failed` and `rotated` live in memory: a kithd that restarts forgets that a rotation was given up
-  (a known limit).
+- The outcome is kept in `mesh.rotated`, beside `mesh.key`, so a node that starts again does not
+  repeat a rotation it finished or gave up. A crash between that record and the key switch leaves the
+  old key, which counts as given up. One exception: a rotation given up because no peer was reached
+  is not kept, so a restart tries it again.
 - Traffic between the node and its peers pauses from the switch until their next handshake, up to
   half a minute. Rotate a node when that is fine; the others are not touched.
 - A node that stops half way starts on the old key (the file is it), and rotates again at once if

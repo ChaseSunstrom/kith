@@ -412,7 +412,8 @@ fn recorded(key: &std::path::Path, public: &Key) -> (Option<String>, Option<Stri
     };
     match (id("done"), id("failed")) {
         (Some(id), _) if kept.as_ref().is_some_and(|k| k["key"] == hex(public)) => (None, Some(id)),
-        (Some(id), _) => (Some(id), None),
+        // (Not committed: the last done is the one it replaced, which the record names as `was`.)
+        (Some(uncommitted), _) => (Some(uncommitted), id("was")),
         // (A given-up one carries the last done: that one was committed.)
         (None, failed) => (failed, id("was")),
     }
@@ -762,9 +763,12 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                         Err(e) => Err(e),
                     },
                     // (Kept first: a crash between the two has the node on its old key, which `recorded` reads as given up.)
-                    Turn::Commit => record(&options.key, json!({ "done": active.id, "key": hex(&active.next) }))
-                        .and_then(|()| step(KeyStep::Commit))
-                        .map(|_| true),
+                    Turn::Commit => record(
+                        &options.key,
+                        json!({ "done": active.id, "key": hex(&active.next), "was": done }),
+                    )
+                    .and_then(|()| step(KeyStep::Commit))
+                    .map(|_| true),
                     Turn::Revert(why) => Err(why.to_string()),
                 };
                 match went {
@@ -1660,6 +1664,10 @@ mod tests {
         assert_eq!(read(&new), (None, Some("r1".to_string())));
         // (A crash after the record and before the commit: the old key is still the node's. Given up.)
         assert_eq!(read(&old), (Some("r1".to_string()), None));
+        // A done one that names the done it replaced (`was`): given up on the old key, and that one is the last done.
+        record(&key, json!({ "done": "r2", "key": hex(&new), "was": "r1" })).unwrap();
+        assert_eq!(read(&new), (None, Some("r2".to_string())));
+        assert_eq!(read(&old), (Some("r2".to_string()), Some("r1".to_string())));
         // Given up stays so, and a later end replaces the earlier one.
         record(&key, json!({ "failed": "r2" })).unwrap();
         assert_eq!(read(&old), (Some("r2".to_string()), None));
