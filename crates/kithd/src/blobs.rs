@@ -110,7 +110,10 @@ impl Incoming {
         // rotted is replaced, not kept (the scrub would find it and remove it). The rename is
         // atomic, and readers with the old file open keep it; a new mtime keeps the file from
         // being removed as one no Blob names yet.
-        let kept = self.file.sync_all().and_then(|()| std::fs::rename(&self.path, &to));
+        let kept = self.file.sync_all().and_then(|()| {
+            let _names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+            std::fs::rename(&self.path, &to)
+        });
         kept.map_err(|e| format!("{}: {e}", to.display()))?;
         Ok((name, self.size))
     }
@@ -296,9 +299,15 @@ fn spoiled(path: &Path, name: &str) -> std::io::Result<Option<BadCopy>> {
     Ok(bad.then_some(BadCopy { file, before }))
 }
 
+/// The names of the blobs: taken by [`Incoming::keep`]'s rename over a name and by [`remove_spoiled`]'s
+/// check and removal, so a copy kept over a rotted one is not the file that is removed (the check and
+/// the removal are two steps).
+static NAMES: Mutex<()> = Mutex::new(());
+
 /// Only the replication loop removes named files. If another copy took its place, leave it alone.
 fn remove_spoiled(path: &Path, bad: BadCopy) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
+    let _names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
     let current = std::fs::symlink_metadata(path)?;
     let checked = bad.file.metadata()?;
     if current.dev() != checked.dev()
