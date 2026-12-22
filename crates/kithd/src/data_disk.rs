@@ -353,7 +353,7 @@ fn forget(state: &Path, id: &Id) -> io::Result<()> {
         }
     }
     std::fs::remove_dir(&dir)?;
-    File::open(dir.parent().unwrap_or(state))?.sync_all()
+    kith_api::sync_parent(&dir)
 }
 
 /// The points of an add, each reached just before its step: a cut is a stop at one of them.
@@ -501,7 +501,7 @@ fn fresh<D: Dev>(
     hit(Point::Pending)?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     put_file(&dir, "entry", entry_text(serial, false).as_bytes())?;
-    File::open(dir.parent().unwrap_or(state))?.sync_all()?;
+    kith_api::sync_parent(&dir)?;
     hit(Point::Key)?;
     let key = match read_key(&dir) {
         Some(key) => key,

@@ -728,7 +728,7 @@ fn make(state: &Path, dir: &Dir, key: &[u8], size: u64) -> Result<(), String> {
         // (Its name on the disk too: what a workload then has written through it is under
         // a file that is still there after a power cut.)
         std::fs::rename(&new, &path).map_err(said)?;
-        File::open(parent).and_then(|parent| parent.sync_all()).map_err(said)
+        kith_api::sync_parent(&path).map_err(said)
     };
     written().inspect_err(|_| drop(std::fs::remove_file(&new)))
 }

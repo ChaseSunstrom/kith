@@ -17,6 +17,19 @@ fn one(src: &str) -> Resource {
     load(src).pop().unwrap()
 }
 
+/// The directory a file is in is the one synced by its path: a bare name is the current directory,
+/// and a parent that is not there is an error (a rename into it is not on disk).
+#[test]
+fn sync_parent_syncs_the_directory_a_file_is_in() {
+    let dir = std::env::temp_dir().join(format!("kith-sync-parent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("nested")).unwrap();
+    sync_parent(std::path::Path::new("kith-no-such-file-here")).unwrap();
+    sync_parent(&dir.join("nested/file")).unwrap();
+    assert!(sync_parent(&dir.join("missing/file")).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn key_enrol_timeouts_leave_room_for_a_reply_at_each_hop() {
     let seconds = [KEY_ENROL_WAIT, KEY_ENROL_TOTAL, KEY_ENROL_FORWARD, KEY_ENROL_CLIENT].map(|v| v.as_secs());

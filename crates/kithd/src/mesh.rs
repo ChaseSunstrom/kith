@@ -89,13 +89,9 @@ pub(crate) fn write_key(path: &std::path::Path, key: &Key) -> std::io::Result<()
     file.write_all(hex(key).as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&new, path)?;
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
     // The file is the key now, whatever the sync says: an error here must not read as "not written"
     // (the node would go back to the old key while the file holds the new). Tried twice, then said.
-    let synced = || std::fs::File::open(dir)?.sync_all();
+    let synced = || kith_api::sync_parent(path);
     if let Err(e) = synced().or_else(|_| synced()) {
         eprintln!(
             "kithd: mesh: {} is written, but its directory is not synced: {e}",
@@ -390,11 +386,8 @@ fn record(key: &std::path::Path, ended: Value) -> Result<(), String> {
         std::fs::rename(&new, &path)
     })();
     wrote.map_err(|e| format!("keeping {}: {e}", path.display()))?;
-    let dir = key
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let synced = || std::fs::File::open(dir)?.sync_all();
+    // (`path` is beside the key file, so it is in the same directory.)
+    let synced = || kith_api::sync_parent(&path);
     if let Err(e) = synced().or_else(|_| synced()) {
         eprintln!(
             "kithd: mesh: {} is written, but its directory is not synced: {e}",
