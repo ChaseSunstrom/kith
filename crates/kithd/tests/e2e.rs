@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+use common::unique;
+
 struct Daemon {
     child: Child,
     dir: PathBuf,
@@ -698,10 +701,11 @@ fn logs_are_capped_and_removed() {
     const CAP: u64 = 4096;
     let daemon = Daemon::start_with("logcap", &["--log-cap", "4096"]);
     // About 10 kB a second, for as long as it lives.
+    let noisy = unique("noisy");
     let line = "x".repeat(99);
     daemon.apply(&exec(
         "Workload",
-        "noisy",
+        &noisy,
         &format!("while true; do echo {line}; sleep 0.01; done"),
         "",
     ));
@@ -709,14 +713,14 @@ fn logs_are_capped_and_removed() {
     let size = |name: &str| std::fs::metadata(logs.join(name)).map_or(0, |meta| meta.len());
     // Nothing pokes the controller here: its own tick (10 s) has to notice.
     wait_for("the log to be moved aside", || {
-        size("w_default_noisy_0_main.out.1") > CAP
+        size(&format!("w_default_{noisy}_0_main.out.1")) > CAP
     });
     // From then on the live file starts over every tick: it shrinks again and again, and is
     // never more than a tick's output (10 s at 10 kB/s, with room for a slow machine) above the cap.
     let tick_of_output = 10 * 10_000 * 2;
-    let (mut before, mut shrank) = (size("w_default_noisy_0_main.out"), 0);
+    let (mut before, mut shrank) = (size(&format!("w_default_{noisy}_0_main.out")), 0);
     wait_for("the log to start over twice more", || {
-        let now = size("w_default_noisy_0_main.out");
+        let now = size(&format!("w_default_{noisy}_0_main.out"));
         assert!(now < CAP + tick_of_output, "the log grew to {now} bytes");
         shrank += u32::from(now < before);
         before = now;
@@ -724,12 +728,12 @@ fn logs_are_capped_and_removed() {
     });
     assert!(
         daemon
-            .ok(&["logs", "Workload/noisy", "--previous", "--tail", "1"])
+            .ok(&["logs", &format!("Workload/{noisy}"), "--previous", "--tail", "1"])
             .contains(&line)
     );
 
     // Deleting the Workload removes its logs, old copy included.
-    daemon.ok(&["delete", "Workload/noisy"]);
+    daemon.ok(&["delete", &format!("Workload/{noisy}")]);
     wait_for("the logs to be removed", || {
         let files = std::fs::read_dir(&logs).unwrap().flatten();
         files.count() == 0
@@ -825,17 +829,18 @@ fn node_policy_refuses_what_the_node_turned_off() {
         return;
     }
     let daemon = Daemon::start_with("policy", &["--node-policy", "no-exec-units"]);
-    daemon.apply(&exec("Workload", "tool", "echo ran", ""));
+    let tool = unique("tool");
+    daemon.apply(&exec("Workload", &tool, "echo ran", ""));
     wait_for("the Workload to say this node's policy refuses it", || {
-        let notes = daemon.status("workload/tool")["notes"].to_string();
+        let notes = daemon.status(&format!("workload/{tool}"))["notes"].to_string();
         notes.contains("execUnits is off") && notes.contains("--node-policy exec-units")
     });
-    let status = daemon.status("workload/tool");
+    let status = daemon.status(&format!("workload/{tool}"));
     assert!(
         status["containers"].as_array().is_none_or(|units| units.is_empty()),
         "{status}"
     );
-    assert_eq!(daemon.log("w_default_tool_0_main"), "", "nothing of it ran");
+    assert_eq!(daemon.log(&format!("w_default_{tool}_0_main")), "", "nothing of it ran");
 }
 
 #[test]
@@ -844,12 +849,13 @@ fn exec_units_run() {
         return;
     }
     let mut daemon = Daemon::start("exec");
+    let (tool, forker) = (unique("tool"), unique("forker"));
     daemon.apply(&format!(
         "{CONFIG}---
 apiVersion: kith.dev/v1
 kind: Workload
 metadata:
-  name: tool
+  name: {tool}
 spec:
   template:
     exec:
@@ -864,9 +870,9 @@ spec:
 "
     ));
     wait_for("the exec unit's output", || {
-        daemon.log("w_default_tool_0_run").lines().count() >= 2
+        daemon.log(&format!("w_default_{tool}_0_run")).lines().count() >= 2
     });
-    let out = daemon.log("w_default_tool_0_run");
+    let out = daemon.log(&format!("w_default_{tool}_0_run"));
     let mut lines = out.lines();
     // A process of this host: its pids are real ones here.
     let first: Vec<&str> = lines.next().unwrap().split(' ').collect();
@@ -876,7 +882,7 @@ spec:
     assert!(alive(pid) && alive(child));
     // In its own cgroup, with the limits asked for.
     let cgroup = lines.next().unwrap().strip_prefix("0::").unwrap();
-    assert!(cgroup.ends_with("/kith-w_default_tool_0_run"), "{cgroup}");
+    assert!(cgroup.ends_with(&format!("/kith-w_default_{tool}_0_run")), "{cgroup}");
     let cgroup = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
     let read = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap();
     assert_eq!(read("memory.max").trim(), (32 << 20).to_string());
@@ -891,33 +897,30 @@ spec:
 
     // A command that cannot start is an exit like any other: reported, retried.
     wait_for("the missing tool to be reported", || {
-        let status = daemon.status("Workload/tool");
+        let status = daemon.status(&format!("Workload/{tool}"));
         status["containers"][0]["exitCode"] == 127 && status["containers"][0]["restarts"].as_u64() >= Some(1)
     });
-    let err = std::fs::read_to_string(daemon.dir.join("state/logs/w_default_tool_0_missing.err")).unwrap();
+    let err = std::fs::read_to_string(daemon.dir.join(format!("state/logs/w_default_{tool}_0_missing.err"))).unwrap();
     assert!(err.contains("/no/such/tool"), "{err}");
 
     // It is supervised: killed, it comes back.
     Command::new("kill").args(["-9", pid]).status().unwrap();
     wait_for("the exec unit to be restarted", || {
-        daemon.status("Workload/tool")["containers"][1]["restarts"].as_u64() >= Some(1)
-            && daemon.status("Workload/tool")["containers"][1]["state"] == "running"
+        daemon.status(&format!("Workload/{tool}"))["containers"][1]["restarts"].as_u64() >= Some(1)
+            && daemon.status(&format!("Workload/{tool}"))["containers"][1]["state"] == "running"
     });
     // ...and what it had forked went with it, not on as an orphan.
     wait_for("the unit's child to be gone", || !alive(child));
 
     // Stopping kithd stops exec units too, children and cgroup included.
-    let out = daemon.log("w_default_tool_0_run");
+    let out = daemon.log(&format!("w_default_{tool}_0_run"));
     let second: Vec<&str> = out.lines().rev().nth(1).unwrap().split(' ').collect();
     assert!(alive(second[1]) && alive(second[2]));
     // Children that end while the unit lives on are collected too, not left as zombies of kithd.
-    daemon.apply(&exec(
-        "Workload",
-        "forker",
-        "(sleep 0.2 &) ; echo forked; sleep 300",
-        "",
-    ));
-    wait_for("forker to run", || daemon.log("w_default_forker_0_main") == "forked\n");
+    daemon.apply(&exec("Workload", &forker, "(sleep 0.2 &) ; echo forked; sleep 300", ""));
+    wait_for("forker to run", || {
+        daemon.log(&format!("w_default_{forker}_0_main")) == "forked\n"
+    });
     std::thread::sleep(Duration::from_millis(600));
     let ps = Command::new("ps")
         .args(["--ppid", &daemon.child.id().to_string(), "-o", "stat="])
@@ -1280,17 +1283,16 @@ fn probes_gate_ready_and_restart() {
     let port = free_port();
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let probes = format!("        liveness: {{ tcp: {{ port: {port} }}, intervalSeconds: 1, failureThreshold: 2 }}\n");
-    daemon.apply(&boxed("stuck", 1, "rolling", "echo up; sleep 300", &probes));
-    wait_for("stuck to run", || unit("stuck")["state"] == "running");
+    let stuck = unique("stuck");
+    daemon.apply(&boxed(&stuck, 1, "rolling", "echo up; sleep 300", &probes));
+    wait_for("stuck to run", || unit(&stuck)["state"] == "running");
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(unit("stuck")["restarts"], 0, "restarted though its probe passes");
+    assert_eq!(unit(&stuck)["restarts"], 0, "restarted though its probe passes");
     drop(listener);
-    wait_for("stuck to be restarted", || {
-        unit("stuck")["restarts"].as_u64() >= Some(1)
-    });
-    assert_eq!(unit("stuck")["exitCode"], 137);
+    wait_for("stuck to be restarted", || unit(&stuck)["restarts"].as_u64() >= Some(1));
+    assert_eq!(unit(&stuck)["exitCode"], 137);
     wait_for("stuck to be up again", || {
-        daemon.log("w_default_stuck_0_main").starts_with("up\nup\n")
+        daemon.log(&format!("w_default_{stuck}_0_main")).starts_with("up\nup\n")
     });
 
     // An exec probe is run in the container, and is no problem for the status to say.
@@ -1476,12 +1478,17 @@ fn rolling_updates_keep_replicas_ready() {
     let port = free_port();
     let listen = || std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     // A replica that was ready stays so through 100 failures; a new one needs one success first.
+    let roll = unique("roll");
     let probe =
         format!("        readiness: {{ tcp: {{ port: {port} }}, intervalSeconds: 1, failureThreshold: 100 }}\n");
-    let version = |v: &str, strategy: &str| boxed("roll", 3, strategy, &format!("echo {v}; sleep 300"), &probe);
-    let ready = || daemon.status("Workload/roll")["ready"].as_u64().unwrap_or(0);
+    let version = |v: &str, strategy: &str| boxed(&roll, 3, strategy, &format!("echo {v}; sleep 300"), &probe);
+    let ready = || {
+        daemon.status(&format!("Workload/{roll}"))["ready"]
+            .as_u64()
+            .unwrap_or(0)
+    };
     let on = |v: &str| {
-        let has = |replica: u32| daemon.log(&format!("w_default_roll_{replica}_main")).contains(v);
+        let has = |replica: u32| daemon.log(&format!("w_default_{roll}_{replica}_main")).contains(v);
         (0..3).filter(|replica| has(*replica)).count()
     };
 
@@ -1501,7 +1508,7 @@ fn rolling_updates_keep_replicas_ready() {
             "the update went on past a replica that is not ready"
         );
     }
-    let notes = daemon.status("Workload/roll")["notes"].to_string();
+    let notes = daemon.status(&format!("Workload/{roll}"))["notes"].to_string();
     assert!(notes.contains("rolling update: replica 1 is next"), "{notes}");
 
     // Answer again: it goes on, one replica at a time, never more than one down.
@@ -1528,11 +1535,16 @@ fn config_changes_restart() {
           - name: GREETING
             configMap: { name: settings, key: greeting }
 ";
+    let (greeter, bystander) = (unique("greeter"), unique("bystander"));
     daemon.apply(CONFIG);
-    daemon.apply(&boxed("greeter", 2, "rolling", "echo $GREETING; sleep 300", env));
-    daemon.apply(&boxed("bystander", 1, "rolling", "echo here; sleep 300", ""));
+    daemon.apply(&boxed(&greeter, 2, "rolling", "echo $GREETING; sleep 300", env));
+    daemon.apply(&boxed(&bystander, 1, "rolling", "echo here; sleep 300", ""));
     let greeted = |with: &str| {
-        let has = |replica: u32| daemon.log(&format!("w_default_greeter_{replica}_main")).contains(with);
+        let has = |replica: u32| {
+            daemon
+                .log(&format!("w_default_{greeter}_{replica}_main"))
+                .contains(with)
+        };
         (0..2).filter(|replica| has(*replica)).count()
     };
     wait_for("greeter to greet", || greeted("hello") == 2);
@@ -1541,17 +1553,17 @@ fn config_changes_restart() {
     daemon.apply(&CONFIG.replace("hello", "goodbye"));
     wait_for("greeter to say goodbye", || greeted("goodbye") == 2);
     wait_for("greeter to be ready again", || {
-        daemon.status("Workload/greeter")["ready"] == 2
+        daemon.status(&format!("Workload/{greeter}"))["ready"] == 2
     });
     // ...and nothing else is.
-    assert_eq!(daemon.log("w_default_bystander_0_main"), "here\n");
-    assert_eq!(daemon.log("w_default_greeter_0_main"), "hello\ngoodbye\n");
+    assert_eq!(daemon.log(&format!("w_default_{bystander}_0_main")), "here\n");
+    assert_eq!(daemon.log(&format!("w_default_{greeter}_0_main")), "hello\ngoodbye\n");
 
     // A value that is gone stops nothing: what runs keeps the value it was started with.
     daemon.ok(&["delete", "ConfigMap/settings"]);
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(daemon.status("Workload/greeter")["ready"], 2);
-    assert_eq!(daemon.log("w_default_greeter_1_main"), "hello\ngoodbye\n");
+    assert_eq!(daemon.status(&format!("Workload/{greeter}"))["ready"], 2);
+    assert_eq!(daemon.log(&format!("w_default_{greeter}_1_main")), "hello\ngoodbye\n");
 }
 
 /// Ask the DNS server on `port` for the A record of `name`, over UDP or TCP: the address,

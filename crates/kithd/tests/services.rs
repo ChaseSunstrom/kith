@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+use common::unique;
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(40);
     while !done() {
@@ -236,19 +239,23 @@ fn the_api_answers_as_fast_with_the_proxy_busy() {
     let a = Node::start("a", "10.1.0.1", &["--dns", "127.0.0.1:5353"]);
     wait_for("a to lead", || a.kith(&["get", "node"]).0);
     std::fs::write(a.dir.join("flood.py"), FLOOD).unwrap();
+    let name = unique("web");
     let web = format!(
-        "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: web, labels: {{ app: web }} }}\nspec:\n  \
+        "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: {name}, labels: {{ app: web }} }}\nspec:\n  \
          template:\n    exec: [{{ name: run, command: [python3, {}] }}]\n---\n\
-         apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: web }}\nspec:\n  selector: {{ app: web }}\n  \
+         apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: {name} }}\nspec:\n  selector: {{ app: web }}\n  \
          ports: [{{ port: 80, targetPort: 8080 }}]\n",
         a.dir.join("flood.py").display()
     );
     std::fs::write(a.dir.join("web.yaml"), web).unwrap();
     a.ok(&["apply", "-f", "web.yaml"]);
     wait_for("the replica behind the Service", || {
-        a.status("workload/web")["ready"] == 1 && a.status("service/web")["backends"] == 1
+        a.status(&format!("workload/{name}"))["ready"] == 1 && a.status(&format!("service/{name}"))["backends"] == 1
     });
-    let address = a.status("service/web")["address"].as_str().unwrap().to_string();
+    let address = a.status(&format!("service/{name}"))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
     wait_for("DNS on a thread of its own", || a.threads("kith-dns") == 1);
     let idle = a.answers_in();
     let named = a.names_in("a.node.kith");
@@ -324,24 +331,28 @@ fn a_service_spreads_connections() {
     assert_eq!((a.proxies(), b.proxies()), (0, 0));
     std::fs::write(a.dir.join("server.py"), SERVER).unwrap();
     let server = a.dir.join("server.py");
+    let name = unique("web");
     let web = format!(
-        "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: web, labels: {{ app: web }} }}\nspec:\n  \
+        "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: {name}, labels: {{ app: web }} }}\nspec:\n  \
          replicas: 2\n  template:\n    exec: [{{ name: run, command: [python3, {}] }}]\n---\n\
-         apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: web }}\nspec:\n  selector: {{ app: web }}\n  \
+         apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: {name} }}\nspec:\n  selector: {{ app: web }}\n  \
          ports: [{{ port: 80, targetPort: 8080 }}]\n  expose: {{ host: web.example.test, via: edge }}\n",
         server.display()
     );
     std::fs::write(a.dir.join("web.yaml"), web).unwrap();
     a.ok(&["apply", "-f", "web.yaml"]);
     wait_for("a replica on each node, both behind the Service", || {
-        a.status("workload/web")["ready"] == 2 && a.status("service/web")["backends"] == 2
+        a.status(&format!("workload/{name}"))["ready"] == 2 && a.status(&format!("service/{name}"))["backends"] == 2
     });
-    let nodes = a.status("workload/web")["nodes"].clone();
+    let nodes = a.status(&format!("workload/{name}"))["nodes"].clone();
     assert_ne!(nodes["0"], nodes["1"], "{nodes}");
 
     // From either node, the Service's address answers, now from one replica, now from
     // the other: the one on the same machine and the one across the mesh.
-    let address = a.status("service/web")["address"].as_str().unwrap().to_string();
+    let address = a.status(&format!("service/{name}"))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let ask = |from: &str| {
         let url = format!("http://[{address}]:80/");
         let curl = [
@@ -367,7 +378,9 @@ fn a_service_spreads_connections() {
 
     // From outside (b's plain address will do): HTTPS for the Service's host on node a,
     // with a certificate a got from the authority; and port 80 points there.
-    wait_for("a certificate", || a.status("service/web")["tls"]["state"] == "ready");
+    wait_for("a certificate", || {
+        a.status(&format!("service/{name}"))["tls"]["state"] == "ready"
+    });
     let outside = |args: &[&str]| {
         let curl = Command::new("nsenter")
             .args(["--net=/run/netns/b", "curl", "-s", "--max-time", "5"])
@@ -415,7 +428,7 @@ fn a_service_spreads_connections() {
         .replace("replicas: 2", "replicas: 1");
     std::fs::write(a.dir.join("web.yaml"), one).unwrap();
     a.ok(&["apply", "-f", "web.yaml"]);
-    wait_for("one backend", || a.status("service/web")["backends"] == 1);
+    wait_for("one backend", || a.status(&format!("service/{name}"))["backends"] == 1);
     let mut answers: Vec<String> = (0..4).map(|_| ask("b")).collect();
     answers.dedup();
     assert_eq!(answers.len(), 1, "{answers:?}");
@@ -428,7 +441,7 @@ fn a_service_spreads_connections() {
     std::fs::write(a.dir.join("policy.yaml"), policy).unwrap();
     a.ok(&["apply", "-f", "policy.yaml"]);
     wait_for("the policy to keep b out", || {
-        a.status("networkpolicy/web")["state"] == "enforced" && ask("b").is_empty()
+        a.status(&format!("networkpolicy/{name}"))["state"] == "enforced" && ask("b").is_empty()
     });
     assert!(ask("a").starts_with("kith0 lo to") && ask("b").is_empty());
 
