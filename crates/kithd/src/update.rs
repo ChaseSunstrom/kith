@@ -16,7 +16,7 @@ use crate::Shared;
 use kith_api::Resource;
 use kith_store::Command;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,11 +156,37 @@ fn within(window: &str, now: u32) -> Result<bool, String> {
     })
 }
 
+/// The voters that some plan has updating or draining, whatever its selector says now (a node
+/// that left its plan's selector is still going). A plan starts no voter while one is going, so
+/// two plans in one pass never restart two of them: `going_voters` is kept across the plans.
+fn voters_going<'a>(plans: impl Iterator<Item = &'a Resource>, nodes: &[Node]) -> BTreeSet<String> {
+    let going = |state: &Value| matches!(state.as_str(), Some("updating" | "draining"));
+    plans
+        .filter_map(|plan| plan.status.as_ref()?["nodes"].as_object())
+        .flat_map(|states| states.iter())
+        .filter(|(name, state)| going(state) && nodes.iter().any(|node| node.voter && &node.name == *name))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// [`step_among`] for a plan that shares its pass with no other.
+#[cfg(test)]
+pub fn step(plan: &Resource, release: Option<(&str, &str)>, nodes: &[Node], now: u64) -> Decided {
+    step_among(plan, release, nodes, now, &mut BTreeSet::new())
+}
+
 /// What the plan's status should now say, and which nodes to cordon. `release` is the
 /// OSRelease the plan names, if there is one: its version, and what tells it from every
 /// other release and from itself before it was changed (`NAME@REVISION`). `now` is
-/// seconds since 1970.
-pub fn step(plan: &Resource, release: Option<(&str, &str)>, nodes: &[Node], now: u64) -> Decided {
+/// seconds since 1970. `going_voters` holds the voters going in any plan: this plan adds
+/// the voter it starts to it, so the plans after it in the same pass see it.
+pub fn step_among(
+    plan: &Resource,
+    release: Option<(&str, &str)>,
+    nodes: &[Node],
+    now: u64,
+    going_voters: &mut BTreeSet<String>,
+) -> Decided {
     let spec = &plan.spec;
     let old = plan.status.as_ref();
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
@@ -409,8 +435,10 @@ pub fn step(plan: &Resource, release: Option<(&str, &str)>, nodes: &[Node], now:
     let mut seat_waits = Vec::new();
     for node in waiting {
         let now_going = going(&states);
-        let alone = now_going.is_empty();
-        let fits = now_going.len() < most && !now_going.iter().any(|other| other.voter);
+        // (No voter is going in any plan: the one that is, whichever plan picked it, goes alone.)
+        let elsewhere = going_voters.is_empty();
+        let alone = now_going.is_empty() && elsewhere;
+        let fits = now_going.len() < most && !now_going.iter().any(|other| other.voter) && elsewhere;
         let busy = node.seat.as_ref().filter(|_| idle_wait);
         // (The count runs while it waits for its turn too.)
         let began = idle_before.get(&node.name).copied().unwrap_or(now);
@@ -437,6 +465,9 @@ pub fn step(plan: &Resource, release: Option<(&str, &str)>, nodes: &[Node], now:
             held.gave.insert(node.name.clone(), why);
         }
         idle.remove(&node.name);
+        if node.voter {
+            going_voters.insert(node.name.clone());
+        }
         since.insert(node.name.clone(), now);
         if spec["drain"].as_bool() == Some(true) {
             // Cordoned and drained, then restarted once what moves is running elsewhere.
@@ -720,6 +751,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
             let seconds = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs());
+            let mut going_voters = voters_going(store.list(Some("UpdatePlan")), &nodes);
             for plan in store.list(Some("UpdatePlan")) {
                 let release = store.get(&format!(
                     "OSRelease/{}",
@@ -730,7 +762,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                     Some((release.spec["version"].as_str()?, of))
                 });
                 let release = release.as_ref().map(|(version, of)| (*version, of.as_str()));
-                let decided = step(plan, release, &nodes, seconds);
+                let decided = step_among(plan, release, &nodes, seconds, &mut going_voters);
                 if plan.status.as_ref().and_then(Value::as_object) != Some(&decided.status) {
                     let statuses = vec![(plan.key(), decided.status)];
                     commands.push(Command::Patch { statuses });
@@ -2924,6 +2956,35 @@ mod tests {
         some[1].up = false;
         let decided = step(&plan(json!({}), None), Some(("2", "next@1")), &some, 0);
         assert_eq!(states(&decided), [("a".to_string(), "done".to_string())]);
+    }
+
+    #[test]
+    fn two_plans_in_one_pass_never_restart_two_voters() {
+        let mut nodes = vec![node("v1", "1", true), node("v2", "1", true), node("v3", "1", true)];
+        nodes[0].labels.insert("ring".into(), "a".into());
+        nodes[1].labels.insert("ring".into(), "b".into());
+        let (first, second) = (
+            json!({ "selector": { "ring": "a" } }),
+            json!({ "selector": { "ring": "b" } }),
+        );
+        // The pass as `run` makes it: the plans share one snapshot and one set of voters going.
+        let (a_plan, b_plan) = (plan(first.clone(), None), plan(second.clone(), None));
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes);
+        let a = step_among(&a_plan, Some(("2", "next@1")), &nodes, 0, &mut going);
+        let b = step_among(&b_plan, Some(("2", "next@1")), &nodes, 0, &mut going);
+        assert_eq!(told(&a), ["v1"]);
+        assert!(told(&b).is_empty(), "two voters going at once: {:?}", told(&b));
+
+        // The next pass, with v1 still updating in the first plan: the second still waits.
+        let (a_plan, b_plan) = (plan(first, Some(&a)), plan(second, Some(&b)));
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes);
+        assert_eq!(going, BTreeSet::from(["v1".to_string()]));
+        let again_a = step_among(&a_plan, Some(("2", "next@1")), &nodes, 60, &mut going);
+        let again_b = step_among(&b_plan, Some(("2", "next@1")), &nodes, 60, &mut going);
+        assert_eq!(
+            (told(&again_a), told(&again_b)),
+            (vec!["v1".to_string()], Vec::<String>::new())
+        );
     }
 
     #[test]
