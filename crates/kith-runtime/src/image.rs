@@ -1389,6 +1389,9 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
     // Where kithd is root every file is its image's user's, as the image says: a container
     // that may write its root, as that user, writes where the image means it to.
     archive.set_preserve_ownerships(nix::unistd::getuid().is_root());
+    // What this layer has written so far. A whiteout applies to the layers below only (OCI),
+    // so it spares these, whatever order the tar put them in.
+    let mut written = std::collections::BTreeSet::new();
     for entry in archive.entries().ctx("reading a layer")? {
         let mut entry = entry.map_err(|e| because("reading a layer", e))?;
         if budget.entries == 0 {
@@ -1407,7 +1410,7 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
                 .flatten()
                 .flatten()
             {
-                remove(&child.path()).ctx("applying a whiteout")?;
+                hide(&child.path(), &written).ctx("applying a whiteout")?;
             }
             continue;
         }
@@ -1415,7 +1418,7 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
             if deleted.is_empty() || deleted == "." || deleted == ".." {
                 return err(format!("layer entry `{}` is a whiteout of nothing", path.display()));
             }
-            remove(&inside(rootfs, &path.with_file_name(deleted))?).ctx("applying a whiteout")?;
+            hide(&inside(rootfs, &path.with_file_name(deleted))?, &written).ctx("applying a whiteout")?;
             continue;
         }
 
@@ -1425,6 +1428,7 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
         }
         // A layer may turn a directory into a file or the other way round.
         let target = inside(rootfs, &path)?;
+        written.insert(target.clone());
         if target == rootfs && !kind.is_dir() {
             return err("a layer replaces the image root with something that is not a directory");
         }
@@ -1453,6 +1457,31 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
         if kind.is_dir() {
             let mode = fs::metadata(&target).ctx("unpacking")?.permissions().mode();
             fs::set_permissions(&target, fs::Permissions::from_mode(mode | 0o700)).ctx("unpacking")?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `written` has `path`, or something under it (a directory this layer makes a child of
+/// is one it wrote). The paths of a set are in order by their components, so whatever is under
+/// `path` comes straight after it: the first one at or past it is the one to ask.
+fn written_under(written: &std::collections::BTreeSet<PathBuf>, path: &Path) -> bool {
+    use std::ops::Bound::{Included, Unbounded};
+    written
+        .range::<Path, _>((Included(path), Unbounded))
+        .next()
+        .is_some_and(|first| first.starts_with(path))
+}
+
+/// A whiteout's removal of `path` from the layers below: what this layer wrote at or under
+/// `path` stays, and so do the directories that hold it; what the layers below put there goes.
+fn hide(path: &Path, written: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<()> {
+    let mut todo = vec![path.to_path_buf()];
+    while let Some(path) = todo.pop() {
+        if !written_under(written, &path) {
+            remove(&path)?;
+        } else if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            todo.extend(fs::read_dir(&path)?.flatten().map(|child| child.path()));
         }
     }
     Ok(())
@@ -1834,6 +1863,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("unsupported layer type"), "{e}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A whiteout deletes what the layers below hold, never what its own layer wrote, whatever
+    /// order the tar lists them in: a file before its directory's opaque marker, and a file
+    /// before the single-name marker of the same name.
+    #[test]
+    fn a_whiteout_spares_what_its_own_layer_wrote() {
+        let (dir, rootfs) = sandbox("whiteout-own-layer");
+        let base = [
+            E::Dir("dir", 0o755),
+            E::File("dir/old", "o"),
+            E::Dir("dir/sub", 0o755),
+            E::File("dir/sub/lower", "l"),
+            E::File("x", "from below"),
+        ];
+        unpack_layer(&layer(&dir, "1.tar", &base), TAR, &rootfs).unwrap();
+        let top = [
+            E::File("dir/new", "n"),
+            E::File("dir/sub/deep", "d"),
+            E::File("dir/.wh..wh..opq", ""),
+            E::File("x", "from this layer"),
+            E::File(".wh.x", ""),
+        ];
+        unpack_layer(&layer(&dir, "2.tar", &top), TAR, &rootfs).unwrap();
+        assert_eq!(fs::read_to_string(rootfs.join("dir/new")).unwrap(), "n", "written before the marker");
+        assert_eq!(fs::read_to_string(rootfs.join("dir/sub/deep")).unwrap(), "d", "under a directory it wrote");
+        assert_eq!(fs::read_to_string(rootfs.join("x")).unwrap(), "from this layer", "before its own whiteout");
+        assert!(!rootfs.join("dir/old").exists(), "what the layers below held is deleted");
+        assert!(!rootfs.join("dir/sub/lower").exists(), "under a directory the layers below held");
         fs::remove_dir_all(&dir).unwrap();
     }
 
