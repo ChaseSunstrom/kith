@@ -83,6 +83,33 @@ impl Log {
         txn.commit().map_err(writing)
     }
 
+    /// Raft retains entries at matching log IDs, including their payloads.
+    /// Compare the overlap before admission, stopping at the first ID Raft
+    /// will replace. A normal append reads only the first missing key.
+    pub(crate) fn check_overlap(&self, entries: &[Entry<TypeConfig>]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let read = |e: &dyn std::fmt::Display| format!("reading the retained log: {e}");
+        let txn = self.db.begin_read().map_err(|e| read(&e))?;
+        let table = txn.open_table(LOG).map_err(|e| read(&e))?;
+        for entry in entries {
+            let Some(value) = table.get(entry.log_id.index).map_err(|e| read(&e))? else {
+                break;
+            };
+            let held: Entry<TypeConfig> = serde_json::from_slice(value.value()).map_err(|e| read(&e))?;
+            if held.log_id != entry.log_id {
+                break;
+            }
+            // Normalize defaults on older records through the same reader.
+            let bytes = |e: &Entry<TypeConfig>| serde_json::to_vec(e).map_err(|e| read(&e));
+            if bytes(&held)? != bytes(entry)? {
+                return Err(format!("entry {} differs from its retained log ID", entry.log_id.index));
+            }
+        }
+        Ok(())
+    }
+
     /// Read a single consistent prefix. A different term or a short log means
     /// Raft must negotiate the preceding entry before we can judge this batch.
     pub(crate) fn prefix(
@@ -99,6 +126,11 @@ impl Log {
         };
         let end: Entry<TypeConfig> = serde_json::from_slice(end.value()).map_err(|e| read(&e))?;
         if end.log_id != last {
+            return Ok(false);
+        }
+        // Backpressure while apply drains a very long queue. Heartbeats
+        // still advance the commit point so the next attempt can proceed.
+        if last.index - first >= 65_536 {
             return Ok(false);
         }
         // Bound temporary space to one entry in addition to the final one.

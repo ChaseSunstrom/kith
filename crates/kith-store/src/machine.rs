@@ -78,12 +78,43 @@ impl State {
 
     /// Preview a contiguous batch starting at or before the next unapplied entry.
     pub fn check_append(&self, entries: &[Entry<TypeConfig>], check: &crate::Check) -> Result<(), String> {
-        self.preview(None, entries, check).map(drop)
+        self.preview_membership(None, entries, check).map(drop)
     }
 
     /// OpenRaft uses a configuration before apply. Include local entries between
     /// apply and the incoming batch. False asks Raft to negotiate a shorter prefix.
     pub fn preview(
+        &self,
+        log: &crate::Log,
+        prev: Option<LogId<u64>>,
+        entries: &[Entry<TypeConfig>],
+        check: &crate::Check,
+    ) -> Result<bool, String> {
+        let mut expected = prev.map_or(Some(0), |id| id.index.checked_add(1));
+        for entry in entries {
+            if expected != Some(entry.log_id.index) {
+                return Err("append entries must immediately follow their prefix".into());
+            }
+            expected = entry.log_id.index.checked_add(1);
+        }
+        let start = entries.partition_point(|entry| self.applied.is_some_and(|id| entry.log_id.index <= id.index));
+        let fresh = &entries[start..];
+        if fresh.is_empty() {
+            return Ok(true);
+        }
+        if let (Some(applied), Some(preceding)) = (
+            self.applied,
+            entries.get(..start).and_then(|s| s.last()).map(|e| e.log_id).or(prev),
+        ) && preceding.index == applied.index
+            && preceding != applied
+        {
+            return Ok(false);
+        }
+        log.check_overlap(fresh)?;
+        self.preview_membership(prev.map(|id| (log, id)), fresh, check)
+    }
+
+    fn preview_membership(
         &self,
         prefix: Option<(&crate::Log, LogId<u64>)>,
         entries: &[Entry<TypeConfig>],

@@ -1155,7 +1155,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     The admin must sign the complete voter list in `Cluster.spec.voters` before it
     changes. At format 7 with required signing, access changes need an admin
     signature and an Identity certificate request must include its public key.
-    A snapshot alone cannot prove that it includes every intervening revocation.
+    A returning machine cannot tell from a snapshot or the log alone whether
+    it missed a revocation or Node deletion. Until T-1819 is resolved, check
+    access rules and live Nodes against a separate trusted record before
+    letting users back in.
     The initial copy of the store and ordinary workload data in snapshots
     still depend on a trusted source. See docs/adr-taken-node.md for upgrade and
     catch-up limits. One Cluster that

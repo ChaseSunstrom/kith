@@ -349,6 +349,52 @@ through Raft's log matching. Under required signing at format 7, an access write
 needs an admin signature covering the change. To issue an Identity certificate,
 have the client generate the key and sign the request containing its public key.
 
+### What survives replication
+
+A receiver has to judge the same entries it will keep. The following checks
+apply to a replica that already requires signing.
+
+- **Append.** Entries must start immediately after the previous log ID and stay
+  consecutive. With no previous ID the first index is zero. Raft can keep an
+  existing entry with the same ID. Compare every such unapplied entry with the
+  incoming one until the first ID that would replace the suffix. Applied entries
+  already contributed to the local state. Preview a new configuration by replaying
+  the intervening local entries and the new batch through that configuration.
+  A missing prefix goes back to Raft for log matching without the new entries.
+  A preview waits for apply to catch up if the local prefix exceeds 65,536 entries.
+- **Ordering.** Serialize preview and append with installation of a complete
+  snapshot. Keep the turn until Raft replies even if the caller disconnects.
+  On the leader, the format mark, access changes and voter changes take the
+  same exclusive turn. A mark stays on the leader that checked the members.
+- **Snapshot.** Check the last applied log ID and stored membership against the
+  metadata before passing the snapshot to Raft and again before saving it.
+  Rebuild access revisions from locally trusted state and signed commands.
+  Compare every protected revision that can become live on rollback. A learner
+  or address update can move the membership log ID past the voter decision.
+
+The replica reconstructs the fields of `Authority` as follows.
+
+- `requests` holds each retained signed command once, by index. Start with the local
+  records. Recheck later commands in order with local signer keys and apply each
+  at its recorded position. A vote change cannot occupy that same position.
+- `latest` maps a live access object to the request that last changed it. Rebuild
+  the map at each successful apply, rollback and delete. One request can supply
+  several keys. Deleting one key leaves the others pinned.
+- `recent` is the last 100 recorded access requests in order. Rebuild this queue
+  from the replay. Expiry can discard a request only when no other field needs it.
+- `withdrawn` pins the signed Cluster deletion until the next Cluster decision.
+  Compare the reconstructed position with the one supplied. Otherwise a replica
+  could go back to following an older signed list after compaction.
+- `admission` pins the signed voter decision and the position where it took effect.
+  Check it there, before later admin changes. A joint change may finish on the
+  decision that admitted it. A later snapshot can span multiple changes, even
+  a return to the same voters. Check the final target against its own approval
+  and require evidence of the preceding set in a joint configuration.
+
+These checks establish the effects of the records the receiver can verify.
+They cannot establish that the sender included an unseen final revocation.
+See [What stays open](#what-stays-open).
+
 ## Rolling updates
 
 Update one member at a time. Format 3 (`MarkSigned`) introduced storage for signed
@@ -690,11 +736,16 @@ They were weighed and are not part of this:
 
 ## What stays open
 
-- **Continuity after compaction.** Individual signatures establish which requests
-  an admin signed. They cannot prove a snapshot includes every intervening change.
-  In particular, a follower that never saw a revocation cannot detect its omission
-  from the supplied history. Verifying continuity back to the last trusted position
-  would require an authenticated history shared by the signer and the replica.
+- **Continuity during catch-up.** A machine that missed a revocation cannot
+  establish from a snapshot or ordinary log replay alone that it has received
+  every change. Individual signatures establish which requests an admin signed.
+  A vote or an append acknowledgement does not attest what a voter applied.
+  Deleting a Node is how the owner shuts out that machine. Node is outside
+  `ACCESS_KINDS`, so the access history alone cannot establish which machines
+  still belong. Check the names, key prints and trust settings of live Nodes too.
+  In a three-voter cluster the returning voter cannot vouch for the history it
+  missed. Only the **other two** can supply independent answers. T-1819 tracks
+  checking with both of them before treating the returning machine as current.
 
 - **The CA node mints.** Whoever takes the node with the CA key
   (crates/kithd/src/pki.rs:261-266, crates/kithd/src/pki.rs:275) can issue any certificate

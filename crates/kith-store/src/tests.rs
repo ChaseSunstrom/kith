@@ -2962,6 +2962,7 @@ fn voter_policy_follows_log_order_across_cluster_names() {
             let delete = Command::Delete {
                 key: "Cluster/home".into(),
             };
+            let before_delete = machine.state.lock().unwrap().clone();
             let mut entry = apply(34, vec![]);
             entry.payload = EntryPayload::Normal(timed(signed("local socket", 1900, 34, delete), 1800));
             machine.apply([entry]).await.unwrap().remove(0).unwrap();
@@ -2969,6 +2970,27 @@ fn voter_policy_follows_log_order_across_cluster_names() {
                 machine.state.lock().unwrap().voter_policy(),
                 Some(Default::default()),
                 "deleting a decision must not revive an older one"
+            );
+            // Stop immediately before the delete, then resume from a snapshot
+            // once the delete has aged out of the recent request queue.
+            let role: kith_api::Resource = serde_json::from_value(serde_json::json!({
+                "apiVersion":kith_api::API_VERSION, "kind":"Role",
+                "metadata":{"name":"reader"}, "spec":{"rules":[]}
+            }))
+            .unwrap();
+            for reply in machine
+                .apply((35..=35 + kith_api::store::HISTORY_LIMIT as u64).map(|i| apply(i, vec![role.clone()])))
+                .await
+                .unwrap()
+            {
+                reply.unwrap();
+            }
+            let mut saved = machine.state.lock().unwrap().clone();
+            crate::authority::check_snapshot(&before_delete, &mut saved, &any()).unwrap();
+            assert_eq!(
+                saved.voter_policy(),
+                Some(Default::default()),
+                "withdrawal survives compaction"
             );
             *machine.state.lock().unwrap() = first;
             machine
@@ -3122,7 +3144,7 @@ fn membership_after_an_unapplied_decision_uses_the_local_log_prefix() {
         }
         let view = machine.state.lock().unwrap();
         let incoming = [next];
-        let preview = |prev| view.preview(Some((&log, prev)), &incoming, &any()).unwrap();
+        let preview = |prev| view.preview(&log, Some(prev), &incoming, &any()).unwrap();
         assert!(!preview(id(32)), "Raft needs to back up first");
         log.put([Entry {
             log_id: id(32),
@@ -3135,6 +3157,25 @@ fn membership_after_an_unapplied_decision_uses_the_local_log_prefix() {
         );
         assert!(preview(id(32)));
         assert_eq!(view.index(), 31, "the preview must not move apply");
+        // Retransmissions may overlap our durable, unapplied suffix. The
+        // preview must use the local payload or reject a different one.
+        let overlap = [
+            Entry {
+                log_id: id(32),
+                payload: EntryPayload::Blank,
+            },
+            incoming[0].clone(),
+        ];
+        assert!(view.preview(&log, Some(id(31)), &overlap, &any()).is_err());
+        assert!(view.preview(&log, None, &incoming, &any()).is_err());
+        let zero = Entry {
+            log_id: id(0),
+            payload: EntryPayload::Blank,
+        };
+        assert!(view.preview(&log, None, &[zero], &any()).unwrap());
+        let mut gap = incoming.clone();
+        gap[0].log_id = id(34);
+        assert!(view.preview(&log, Some(id(32)), &gap, &any()).is_err());
     });
 }
 
@@ -3178,6 +3219,12 @@ fn membership_converges_across_restarts_leader_changes_and_compaction() {
             result.unwrap();
         }
         let first = machines[0].state.lock().unwrap().clone();
+        let held = Log::open(&dirs[0].0.join("overlap.redb")).unwrap();
+        let previous = LogId::new(CommittedLeaderId::new(6, 7), 31);
+        let role: kith_api::Resource = serde_json::from_value(serde_json::json!({
+            "apiVersion":kith_api::API_VERSION,"kind":"Role","metadata":{"name":"reader"},"spec":{"rules":[]}
+        }))
+        .unwrap();
         for round in 0..2048 {
             let goal: BTreeSet<_> = [b, c].into();
             let mut payloads = vec![decision(8, &["second", "third"])];
@@ -3197,6 +3244,55 @@ fn membership_converges_across_restarts_leader_changes_and_compaction() {
             }
             // Learner or address update after the decision, with the same voters.
             payloads.push(membership(vec![goal.clone()]));
+            // A second change may be joint or complete at the snapshot cut.
+            let final_set: BTreeSet<_> = [c].into();
+            payloads.push(decision(11, &["third"]));
+            payloads.push(membership(vec![goal.clone(), final_set.clone()]));
+            let joint = round % 2 == 0;
+            if !joint {
+                payloads.push(membership(vec![final_set.clone()]));
+            }
+            let expected_sets = if joint {
+                vec![goal, final_set]
+            } else if round % 4 == 1 {
+                // Round-trip through a different set. A replica may already
+                // have the right voters but an older admission position.
+                payloads.push(decision(12, &["second", "third"]));
+                payloads.push(membership(vec![final_set, goal.clone()]));
+                payloads.push(membership(vec![goal.clone()]));
+                vec![goal]
+            } else {
+                vec![final_set]
+            };
+            let mut pruning = None;
+            if round % 64 == 0 {
+                let mut old = required_cluster();
+                old.metadata.name = "archive".into();
+                let change = |i, command| EntryPayload::Normal(timed(signed("local socket", 1900, i, command), 1800));
+                payloads.push(change(
+                    13,
+                    Command::Apply {
+                        resources: vec![old],
+                        at: 1800,
+                    },
+                ));
+                pruning = Some(payloads.len());
+                payloads.push(change(
+                    14,
+                    Command::Delete {
+                        key: "Cluster/archive".into(),
+                    },
+                ));
+                for i in 0..=kith_api::store::HISTORY_LIMIT {
+                    payloads.push(change(
+                        15 + i as u8,
+                        Command::Apply {
+                            resources: vec![role.clone()],
+                            at: 1800,
+                        },
+                    ));
+                }
+            }
             let mut term = 6;
             let mut leader = 7;
             let entries: Vec<_> = payloads
@@ -3213,11 +3309,27 @@ fn membership_converges_across_restarts_leader_changes_and_compaction() {
                     }
                 })
                 .collect();
+            if round % 64 == 0 {
+                // A redundant batch is accepted exactly as persisted. A gap,
+                // a missing predecessor or two different local representations
+                // of a single log ID cannot be taken for the same history.
+                held.put([entries[0].clone()]).unwrap();
+                assert!(first.preview(&held, Some(previous), &entries[..1], &any()).unwrap());
+                assert!(first.preview(&held, None, &entries[..1], &any()).is_err());
+                assert!(first.preview(&held, Some(previous), &entries[1..2], &any()).is_err());
+                let mut different = entries[0].clone();
+                different.payload = EntryPayload::Blank;
+                assert!(first.preview(&held, Some(previous), &[different], &any()).is_err());
+            }
             let mut full: Option<crate::State> = None;
             for (i, machine) in machines.iter_mut().enumerate() {
                 let mut at = 0;
                 *machine.state.lock().unwrap() = first.clone();
-                let end = if i == 2 { pick(entries.len()) } else { entries.len() };
+                let end = if i == 2 {
+                    pruning.unwrap_or_else(|| pick(entries.len()))
+                } else {
+                    entries.len()
+                };
                 while at < end {
                     let through = at + 1 + pick(end - at);
                     let from = pick(at + 1);
@@ -3238,10 +3350,7 @@ fn membership_converges_across_restarts_leader_changes_and_compaction() {
                 }
                 let state = machine.state.lock().unwrap();
                 let Some(expected) = &full else {
-                    assert_eq!(
-                        state.membership.membership().get_joint_config(),
-                        std::slice::from_ref(&goal)
-                    );
+                    assert_eq!(state.membership.membership().get_joint_config(), &expected_sets);
                     full = Some(state.clone());
                     continue;
                 };
@@ -3255,6 +3364,8 @@ fn membership_converges_across_restarts_leader_changes_and_compaction() {
                     &*state
                 };
                 assert_eq!(got.membership, expected.membership);
+                let proof = |s: &crate::State| serde_json::to_value(&s.authority).unwrap()["admission"].clone();
+                assert_eq!(proof(got), proof(expected), "round {round} at {end}");
                 assert_eq!(got.voter_policy(), expected.voter_policy());
                 assert_eq!(got.store, expected.store);
             }

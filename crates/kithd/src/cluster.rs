@@ -1005,6 +1005,17 @@ async fn certificate(
     axum::extract::Path(name): axum::extract::Path<String>,
     body: axum::body::Bytes,
 ) -> Result<Json<Joined>, Refusal> {
+    // Refuse the compatibility path before generating a key the caller
+    // cannot sign for. The proposal check also covers a concurrent upgrade.
+    if body.is_empty() {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        if state.store.witnessed() && kith_store::required(&state.store) {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                crate::access_sign::CERTIFICATE_KEY_REQUIRED,
+            ));
+        }
+    }
     let public = match body.is_empty() {
         true => None,
         false => Some(certificate_key(&body).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?),

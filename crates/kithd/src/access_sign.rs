@@ -652,6 +652,9 @@ fn targets(command: &Command) -> Vec<String> {
     }
 }
 
+pub(crate) const CERTIFICATE_KEY_REQUIRED: &str =
+    "sign the certificate request with the Identity's public key in its body so replicas can verify it";
+
 /// A signed change admitted now must still be verifiable after compaction.
 /// Check both a local proposal and the final entry, using the same format gate.
 pub(crate) fn verifiable(store: &Store, header: &str, path: &str, body: &str, command: &Command) -> Result<(), String> {
@@ -662,10 +665,7 @@ pub(crate) fn verifiable(store: &Store, header: &str, path: &str, body: &str, co
             );
         }
         if certificate_of(path).is_some() && body.is_empty() {
-            return Err(
-                "sign the certificate request with the Identity's public key in its body so replicas can verify it"
-                    .into(),
-            );
+            return Err(CERTIFICATE_KEY_REQUIRED.into());
         }
     }
     Ok(())

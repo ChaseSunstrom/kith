@@ -250,19 +250,14 @@ async fn append(
     State(shared): State<Arc<Shared>>,
     Json(mut rpc): Json<AppendEntriesRequest<TypeConfig>>,
 ) -> Result<Answer<AppendEntriesResponse<NodeId>>, (StatusCode, String)> {
-    use kith_store::openraft::EntryPayload;
+    let turn = shared.replication.clone().lock_owned().await;
     let mut missing = false;
-    if rpc
-        .entries
-        .iter()
-        .any(|entry| matches!(entry.payload, EntryPayload::Membership(_)))
-    {
-        let prefix = rpc.prev_log_id.map(|id| (&shared.local_log, id));
+    if !rpc.entries.is_empty() {
         missing = !shared
             .store
             .lock()
             .expect("nothing panics holding the store")
-            .preview(prefix, &rpc.entries, &shared.entry_check)
+            .preview(&shared.local_log, rpc.prev_log_id, &rpc.entries, &shared.entry_check)
             .map_err(|why| (StatusCode::FORBIDDEN, why))?;
         if missing {
             // Give Raft the leader's vote and prefix, but never a configuration
@@ -271,7 +266,19 @@ async fn append(
         }
     }
     let from = rpc.vote.leader_id().voted_for();
-    let mut answer = shared.raft.append_entries(rpc).await;
+    let mut answer = if rpc.entries.is_empty() {
+        shared.raft.append_entries(rpc).await
+    } else {
+        // The peer can disconnect after dispatch. Keep the turn in the
+        // operation until the log is stable enough for the next preview.
+        let raft = shared.raft.clone();
+        tokio::spawn(async move {
+            let _turn = turn;
+            raft.append_entries(rpc).await
+        })
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Raft append stopped".into()))?
+    };
     if missing
         && matches!(
             answer,
@@ -409,13 +416,20 @@ async fn snapshot(
             Err(e) => return Ok(Json(Err(e))),
             Ok(None) => {}
             Ok(Some(snapshot)) => {
+                let turn = shared.replication.clone().lock_owned().await;
                 shared
                     .store
                     .lock()
                     .expect("nothing panics holding the store")
                     .check_snapshot(&snapshot, &shared.entry_check)
                     .map_err(|why| (StatusCode::FORBIDDEN, why))?;
-                let installed = shared.raft.install_full_snapshot(from, snapshot).await;
+                let raft = shared.raft.clone();
+                let installed = tokio::spawn(async move {
+                    let _turn = turn;
+                    raft.install_full_snapshot(from, snapshot).await
+                })
+                .await
+                .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Raft snapshot install stopped".into()))?;
                 return Ok(Json(installed.map(Into::into).map_err(Into::into)));
             }
         }
@@ -1789,6 +1803,11 @@ pub async fn tend_format(shared: Arc<Shared>, mut stopping: watch::Receiver<bool
 /// the log when it changes) who is waited for. Not while this node's own slot is `on_trial`:
 /// it may fall back to a kithd that cannot read the new format (T-0222).
 async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result<(), String> {
+    // Membership must be decided entirely before or entirely after the mark.
+    // Re-read the leadership, members and format only once we have the turn.
+    let _turn = tokio::time::timeout(PATIENCE, shared.order.write())
+        .await
+        .map_err(|_| "a membership or access change is still being ordered")?;
     let metrics = shared.raft.metrics().borrow().clone();
     if metrics.current_leader != Some(metrics.id) {
         return Ok(());
@@ -1832,7 +1851,8 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             7 => "signed access history and, under required signing, only the admin's signed voter changes",
             _ => "the rules for this store version",
         };
-        let marked = shared.submit(command).await;
+        // Stay on this leader. Forwarding to a new one would lose its turn.
+        let marked = shared.write(command).await;
         marked.map_err(|e| format!("moving the store to format {wanted}: {e}"))?;
         eprintln!("kithd: the store keeps from now on {what} (format {wanted}: an older kithd does not read it)");
         return Ok(());
@@ -3133,6 +3153,33 @@ mod tests {
         assert_eq!(kith_store::format_of(&store), kith_store::FORMAT);
     }
 
+    #[tokio::test]
+    async fn concurrent_appends_wait_for_the_same_replication_turn() {
+        let (shared, _ca) = leading("append-turn", &[]).await;
+        let held = shared.replication.lock().await;
+        let request = || AppendEntriesRequest {
+            vote: Default::default(),
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        };
+        let both = async {
+            tokio::join!(
+                append(State(shared.clone()), Json(request())),
+                append(State(shared.clone()), Json(request()))
+            )
+        };
+        tokio::pin!(both);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut both)
+                .await
+                .is_err()
+        );
+        drop(held);
+        let (one, two) = tokio::time::timeout(Duration::from_secs(5), both).await.unwrap();
+        assert!(one.is_ok() && two.is_ok());
+    }
+
     /// A store in format 3 whose members do not all say they read 4 is not moved to 4 (and in 3
     /// the leader writes a signed request's change bare: `signed_wrap_at_format_4_and_bare_below`):
     /// a T-0779 kithd, which reads 3, refuses every signed entry at apply, and its store would part
@@ -3175,7 +3222,22 @@ mod tests {
             mark(&shared, &mut said, false).await.unwrap();
             assert_eq!(format(&shared), wanted - 1);
             HEARD.lock().unwrap().insert(id, (wanted, Instant::now()));
-            mark(&shared, &mut said, false).await.unwrap();
+            if wanted == 7 {
+                let held = shared.order.write().await;
+                let waiting = mark(&shared, &mut said, false);
+                tokio::pin!(waiting);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                        .await
+                        .is_err(),
+                    "the mark must wait for membership"
+                );
+                assert_eq!(format(&shared), wanted - 1);
+                drop(held);
+                waiting.await.unwrap();
+            } else {
+                mark(&shared, &mut said, false).await.unwrap();
+            }
             assert_eq!(format(&shared), wanted);
         }
         // A second look after the last mark must not wait for a nonexistent format.

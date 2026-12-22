@@ -1127,13 +1127,15 @@ fn signed_membership_changes_reach_every_replica() {
     wait_for("the learner to receive the initial cluster", || {
         late.kith(&["get", "cluster/home", "-o", "json"]).1.contains(&key)
     });
-    late.stop();
     let nodes = [&alpha, &beta, &gamma];
-    wait_for("all three logs to hold the format 7 mark", || {
-        nodes.iter().all(|node| {
+    // The mark waits for *every* member. Keep the learner online through
+    // that negotiation so a slow start cannot block the upgrade.
+    wait_for("all four logs to hold the format 7 mark", || {
+        nodes.iter().copied().chain([&late]).all(|node| {
             running_log_entries(node).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkWitnessed"}"#))
         })
     });
+    late.stop();
     let status = |node: &Node| node.kith(&["node", "status"]).1;
     let lead = status(&alpha);
     let leader = ["alpha", "beta", "gamma"]
@@ -1193,17 +1195,17 @@ fn signed_membership_changes_reach_every_replica() {
     );
 }
 
-/// At format 6 the CA can pass a signed request with a public key to the leader.
+/// Required signing at format 7 needs the public key in the signed body.
 /// Earlier formats are exercised on fixed stores in access_sign and raft.
 #[test]
 fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_member() {
     let (mut alpha, beta, gamma, id, key) = three_with_admin("cert_follower");
     let status = |node: &Node| node.kith(&["node", "status"]).1;
-    let guarded = r#""payload":{"Normal":"MarkGuarded"}"#;
-    wait_for("all three logs to hold the format 6 mark", || {
+    let witnessed = r#""payload":{"Normal":"MarkWitnessed"}"#;
+    wait_for("all three logs to hold the format 7 mark", || {
         [&alpha, &beta, &gamma]
             .iter()
-            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(guarded)))
+            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(witnessed)))
     });
     let required = serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" },
         "spec": { "adminKey": key, "signing": "required" } }])
@@ -1253,18 +1255,26 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_memb
             .all(|node| public(node, "dana").as_deref() == Some(&supplied))
     });
 
-    // With no supplied key the CA generates one. Use a second Identity so
-    // neither request can pass by observing the other one's committed state.
-    let reply = issue("erin", 3, "");
-    assert!(reply["key"].as_str().is_some_and(|s| !s.is_empty()));
-    wait_for("every member to hold erin's node-generated key", || {
-        let Some(key) = public(&alpha, "erin") else {
-            return false;
-        };
-        !key.is_empty()
-            && key != supplied
-            && public(&beta, "erin").as_ref() == Some(&key)
-            && public(&gamma, "erin").as_ref() == Some(&key)
+    // The compatibility route must refuse the unsigned key before
+    // generating it. The caller can supply its own key and try again.
+    let path = "/v1/identities/erin/certificate";
+    let (code, reason) = as_admin(&alpha, &id, path, 3, "");
+    assert_eq!(code, "409", "the client must supply a key");
+    assert!(reason.contains("public key"));
+    assert!(
+        [&alpha, &beta, &gamma]
+            .iter()
+            .all(|node| public(node, "erin").is_none())
+    );
+    let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .unwrap()
+        .public_key_pem();
+    let body = serde_json::json!({"publicKey":other}).to_string();
+    assert!(issue("erin", 4, &body).get("key").is_none());
+    wait_for("every member to hold erin's supplied key", || {
+        [&alpha, &beta, &gamma]
+            .iter()
+            .all(|node| public(node, "erin").as_deref() == Some(&other))
     });
 }
 

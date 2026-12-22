@@ -44,8 +44,11 @@ join token": update the joiner first.)
   Sign the full list immediately after the upgrade and check the applied list on
   each control node. Until the format 7 mark, voter selection is still automatic.
   The latest signed Cluster change decides, even if you have several Clusters.
-  Deleting the deciding Cluster or submitting conflicting lists together keeps the
-  present voters. An approved change already in progress can finish first.
+  While signing stays required, deleting the deciding Cluster or submitting conflicting
+  lists together keeps the present voters. An approved change already in progress can
+  finish first. **Deleting the only Cluster that requires signing ends that protection.**
+  Voter selection becomes automatic again. Keep a Cluster with required signing and
+  an admin key you control throughout the change.
 - Check the voters with `kith node status`. Join a replacement first and wait for it
   to catch up. Apply the new list while the old voters still have a majority.
   Wait until the new list appears on the other nodes before removing the old node.

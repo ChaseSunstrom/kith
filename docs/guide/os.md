@@ -409,11 +409,25 @@ files. So:
    After the mark, use a build that reads format 7 or recover from the backup
    made before the upgrade. A trial slot holds back each mark.
 
-For recovery, keep the current state intact until you have verified the backup.
-Stop the daemon before restoring the complete `raft/` directory of that same
-control node. Use a compatible build. Restore log and snapshot together and
-keep each node's own identity. Restoring one old copy cannot undo changes on a
-live majority. A backup of a Volume contains neither file.
+**Restoring a whole cluster** discards changes made since the backup. Never start
+one old copy beside a live majority. To repair a single member of a healthy
+cluster, let it catch up from that cluster.
+
+1. Verify that you have a consistent backup from a majority of the voters at the
+   time of the backup. Check the voter names and the format the backup requires.
+   A Volume backup does not include the Raft log or snapshot.
+2. Stop kithd on every node and keep it stopped. On each control node set aside
+   its entire current `raft/` directory. Preserve each machine's own identity.
+3. Restore a majority of the original voters, each from **its own** saved
+   `raft/` directory. Restore the log and snapshot together. Never copy one
+   voter's files to another. If you lack a majority, keep the originals and
+   recover the missing copies before proceeding.
+4. Start only those restored voters with a compatible build. Wait for a leader
+   and check the voters with `kith node status`. Verify access rules and repeat
+   any revocations made after the backup before reopening the cluster.
+5. Rejoin the remaining nodes one at a time with empty state. If an old name
+   is still registered, follow the [node replacement steps](cluster.md) while
+   keeping a majority available. Check each node has caught up before the next.
 
 What there was at the mark counts as made at the time of its oldest revision still kept: a
 Service edited more than a hundred times before may count as newer than one that names its host.

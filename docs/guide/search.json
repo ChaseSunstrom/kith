@@ -199,6 +199,7 @@
 {"u":"adr-taken-node.html#layer-2-what-a-control-node-may-write-for-itself","t":"A taken control node is not the cluster taken","h":"Layer 2: what a control node may write for itself"},
 {"u":"adr-taken-node.html#layer-3","t":"A taken control node is not the cluster taken","h":"Layer 3"},
 {"u":"adr-taken-node.html#snapshots-and-voters","t":"A taken control node is not the cluster taken","h":"Snapshots and voters"},
+{"u":"adr-taken-node.html#what-survives-replication","t":"A taken control node is not the cluster taken","h":"What survives replication"},
 {"u":"adr-taken-node.html#rolling-updates","t":"A taken control node is not the cluster taken","h":"Rolling updates"},
 {"u":"adr-taken-node.html#slices","t":"A taken control node is not the cluster taken","h":"Slices"},
 {"u":"adr-taken-node.html#layer-1a-as-built-t-0743-and-where-the-code-said-otherwise","t":"A taken control node is not the cluster taken","h":"Layer 1a as built (T-0743), and where the code said otherwise"},

@@ -40,7 +40,9 @@ impl Authority {
     }
 
     fn pinned(&self, index: u64) -> bool {
-        self.admission.is_some_and(|(_, request)| request == index) || self.latest.values().any(|i| *i == index)
+        self.withdrawn == Some(index)
+            || self.admission.is_some_and(|(_, request)| request == index)
+            || self.latest.values().any(|i| *i == index)
     }
 
     fn remember(&mut self, admission: Option<(u64, u64)>) {
@@ -69,6 +71,11 @@ impl Authority {
         for key in protected(&command) {
             let deleted = matches!(crate::inner(&command), Command::Delete { .. });
             if key.starts_with("Cluster/") {
+                if let Some(old) = self.withdrawn.take()
+                    && !self.recent.contains(&old)
+                {
+                    replaced.insert(old);
+                }
                 self.withdrawn = deleted.then_some(index);
             }
             let prior = if deleted {
@@ -139,7 +146,10 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
     }
     let before = local.membership.membership().get_joint_config();
     let after = next.membership.membership().get_joint_config();
-    let mut membership_at = if before != after {
+    // A second change may end back at our original set. Its newer
+    // admission must still be checked at its own position and retained.
+    let newer = next.authority.admission.filter(|(at, _)| *at > local.index());
+    let mut membership_at = if before != after || newer.is_some() {
         let index = next
             .membership
             .log_id()
@@ -149,18 +159,45 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
             .ok_or("snapshot changes voters outside its new log entries")?;
         // A learner/address update can be later than a second Cluster apply.
         // The claimed position only selects where to recheck the signed history.
-        let admitted = next
-            .authority
-            .admission
-            .map(|(at, _)| at)
-            .filter(|at| *at > local.index() && *at <= index)
-            .unwrap_or(index);
+        let admitted = newer.map_or(index, |(at, _)| at);
+        if admitted > index {
+            return Err("voter admission follows the snapshot membership".into());
+        }
         Some(admitted)
     } else {
         None
     };
     let mut verified = local.authority.clone();
     let mut expected = std::borrow::Cow::Borrowed(&local.store);
+    // A snapshot can cross several joint changes. The left side of a
+    // later joint must be known locally or have its own earlier decision.
+    let from = match after.as_slice() {
+        [from, _] if before != after && before.last() != Some(from) => Some(from),
+        _ => None,
+    };
+    let mut known_from = from.is_none() || verified.voters(&expected).as_ref() == from;
+    let admit = |verified: &mut Authority, store: &Store, at, known_from: bool| -> Result<(), String> {
+        if !known_from {
+            return Err("snapshot lacks the previous voter decision".into());
+        }
+        let approved = verified.voters(store).unwrap_or_default();
+        if let Some((_, request)) = newer {
+            // Rebuild the reference from the verified requests. A claimed
+            // later admission cannot borrow an old joint's right to finish.
+            if after.is_empty() {
+                return Err("snapshot admission lacks a voter decision".into());
+            }
+            transition(&[], after, &approved, true)?;
+            verified.admitted(at, &[], after);
+            if verified.admission != Some((at, request)) {
+                return Err("snapshot voter decision differs from the replay".into());
+            }
+        } else {
+            transition(before, after, &approved, true)?;
+            verified.admitted(at, before, after);
+        }
+        Ok(())
+    };
     for (&index, (leader, request)) in &next.authority.requests {
         if index <= local.index() {
             continue;
@@ -176,8 +213,7 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
             }
             // Replay up to the membership entry first. A later signature cannot
             // retroactively authorize it, even in a snapshot spanning both.
-            transition(before, after, &verified.voters(&expected).unwrap_or_default(), true)?;
-            verified.admitted(at, before, after);
+            admit(&mut verified, &expected, at, known_from)?;
             membership_at = None;
         }
         let Command::Signed {
@@ -205,12 +241,16 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
         crate::run(store, request.as_ref().clone()).map_err(|e| format!("snapshot access at {index}: {e}"))?;
         store.entry(0);
         verified.record(index, *leader, request.clone());
+        if !known_from && verified.voters(&expected).as_ref() == from {
+            known_from = true;
+        }
     }
     next.store.verify_access(&expected, &ACCESS_KINDS)?;
     if let Some(at) = membership_at {
-        let approved = verified.voters(&expected).unwrap_or_default();
-        transition(before, after, &approved, true)?;
-        verified.admitted(at, before, after);
+        admit(&mut verified, &expected, at, known_from)?;
+    }
+    if verified.withdrawn != next.authority.withdrawn {
+        return Err("snapshot withdrawal differs from the signed history".into());
     }
     next.authority = verified;
     Ok(())
@@ -326,10 +366,9 @@ fn transition(previous: &[Voters], next: &[Voters], approved: &Voters, snapshot:
         return Ok(());
     }
     let allowed = match (previous, next) {
+        (_, [to] | [_, to]) if snapshot => to == approved,
         ([old] | [_, old], [from, to]) => old == from && to == approved,
         ([old, _], [finish]) => old == finish && finish == approved,
-        // A snapshot may span both entries of a joint change.
-        ([_], [to]) => snapshot && to == approved,
         _ => false,
     };
     if allowed && !approved.is_empty() {
