@@ -193,6 +193,45 @@ fn node_ids_are_stable_and_distinct() {
     assert_eq!(ids.len(), 1000);
 }
 
+/// `reported`'s rule, pinned as literal outputs: what a node's report keeps of the scheduler's
+/// `nodes` and `unschedulable` and the leader's `asleep`, and what it takes from the node's own.
+/// The rule runs at every replica's apply, so a member on another build would store another
+/// status for the same entry. A change to it needs a format gate first (a mark, and `came_in`
+/// for the command it changes), so an older build keeps the rule it reads. Then, and only then,
+/// the literals move (T-1373).
+#[test]
+fn reported_keeps_the_scheduler_and_the_leaders_fields_pinned() {
+    use serde_json::json;
+    let unit = |node: &str, replica: u32, ready: bool| json!({ "node": node, "replica": replica, "ready": ready });
+    let old = json!({
+        "nodes": ["n1"], "unschedulable": true, "asleep": false,
+        "containers": [unit("n1", 0, true)], "ready": 1,
+    });
+    let said = json!({ "containers": [{ "replica": 1, "ready": false }], "nodes": ["n9"], "asleep": true });
+    assert_eq!(
+        reported(Some(old.clone()), "n2", Some(said)),
+        json!({
+            "containers": [unit("n1", 0, true), unit("n2", 1, false)],
+            "nodes": ["n1"], "unschedulable": true, "asleep": false, "ready": 1,
+        }),
+        "reported() changed: gate it behind a format first (T-1373)"
+    );
+    assert_eq!(
+        reported(Some(old.clone()), "n1", None),
+        json!({
+            "nodes": ["n1"], "unschedulable": true, "asleep": false,
+            "containers": [], "ready": 0,
+        }),
+        "reported() changed: gate it behind a format first (T-1373)"
+    );
+    // A status that has none of them keeps none, whatever the node says of them.
+    assert_eq!(
+        reported(Some(json!({})), "n1", Some(json!({ "state": "running", "asleep": true, "nodes": ["x"] }))),
+        json!({ "state": "running", "containers": [] }),
+        "reported() changed: gate it behind a format first (T-1373)"
+    );
+}
+
 #[test]
 fn nodes_report_on_one_status() {
     use serde_json::json;

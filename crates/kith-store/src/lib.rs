@@ -482,6 +482,10 @@ async fn scrub(raft: &Raft, index: u64, key: &str) {
 /// `unschedulable`) and the leader's `asleep` stay. Every other field is as the node says, so it must be one that
 /// every node says the same (it follows from the spec) or the resource must be run by one
 /// node (a Job: its status has a `state`). `None` takes the node's containers out.
+///
+/// This runs at every replica's apply ([`run`]), so its rule may change only behind a format mark,
+/// as [`came_in`] does for a command: a build that keeps the old rule would store another status
+/// for the same entry. `reported_keeps_the_scheduler_and_the_leaders_fields_pinned` pins it.
 pub fn reported(old: Option<serde_json::Value>, node: &str, said: Option<serde_json::Value>) -> serde_json::Value {
     use serde_json::{Map, Value};
     let object = |value: Option<Value>| match value {
