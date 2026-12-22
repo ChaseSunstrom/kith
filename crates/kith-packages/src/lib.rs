@@ -39,8 +39,9 @@ type Fallible<T> = Result<T, String>;
 const FUEL: u64 = 500_000;
 /// No template renders to more text than this, and no package has more files or more in them.
 const TEXT_LIMIT: usize = 1 << 20;
-/// The most resources one render gives, and the most text all its templates render to.
-const RESOURCES_LIMIT: usize = 2000;
+/// The maximum number of resources a package can render in one release.
+pub const RESOURCES_LIMIT: usize = 2000;
+/// The maximum total text size of the rendered templates.
 const RENDERED_LIMIT: usize = 4 << 20;
 const FILES_LIMIT: usize = 200;
 const PACKAGE_LIMIT: usize = 4 << 20;

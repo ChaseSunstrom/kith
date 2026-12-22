@@ -3013,6 +3013,14 @@ mod guarded_rules {
             .collect()
     }
 
+    // Keep the format's decision independent of either renderer. A limit change needs
+    // a rollout plan before nodes can agree on a larger Apply.
+    #[test]
+    fn package_limit_agrees_with_the_guarded_apply_limit() {
+        assert_eq!(GUARDED_LIMIT, kith_packages::RESOURCES_LIMIT);
+        assert_eq!(GUARDED_LIMIT, crate::sources::RESOURCES_LIMIT);
+    }
+
     /// A node's Apply of more than a render may make, for one owner, is refused at format 6 and
     /// is not counted at format 5, where it is decided as before.
     #[test]
