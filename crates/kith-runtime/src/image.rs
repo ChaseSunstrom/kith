@@ -576,13 +576,13 @@ impl ImageStore {
                     // read to its end and checked as well: a damaged one usually trips the tar reader
                     // before its digest is reached, and it is the digest that says it is damaged.
                     let rest = std::io::copy(&mut hashed, &mut std::io::sink());
+                    // A read that failed is said as that: only a whole layer that is not its digest is damaged.
+                    rest.ctx("reading a layer")?;
                     let got = format!("sha256:{}", crate::keyless::hex(hashed.1.finish().as_ref()));
                     if *digest != got {
                         return err(format!("{} (it is {got})", not_what_it_names(digest)));
                     }
-                    unpacked?;
-                    rest.ctx("reading a layer")?;
-                    Ok(())
+                    unpacked
                 })
             },
         )
@@ -964,12 +964,18 @@ impl ImageStore {
                 .iter()
                 .map(|blob| File::open(blob).ctx(format!("opening {}", blob.display())))
                 .collect::<Result<Vec<_>>>()?;
+            // What each file read is (device and inode), so a path that has since been replaced is not removed.
+            let read: Vec<Option<(u64, u64)>> = files
+                .iter()
+                .map(|file| file.metadata().ok().map(|meta| (meta.dev(), meta.ino())))
+                .collect();
             if let Err(why) = unpack(digest.clone(), manifest_text, files).await {
                 // A stored layer that is not the bytes its digest names is damaged, and every pull that
                 // finds it would be refused the same way: it is let go here, and the next pull fetches it.
                 let mut let_go = false;
-                for (layer, blob) in manifest.layers.iter().zip(&layers) {
-                    if why.contains(&not_what_it_names(&layer.digest)) {
+                for (i, (layer, blob)) in manifest.layers.iter().zip(&layers).enumerate() {
+                    let still = fs::symlink_metadata(blob).ok().map(|meta| (meta.dev(), meta.ino()));
+                    if why.contains(&not_what_it_names(&layer.digest)) && still.is_some() && still == read[i] {
                         let_go |= fs::remove_file(blob).is_ok();
                     }
                 }
