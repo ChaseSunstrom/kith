@@ -337,7 +337,9 @@ spec:
 - **A network of its own.** The replica's containers share one: any port is theirs (three replicas
   on one node each listen on port 80), and `localhost` is each other. The replica has an address
   of its own, on the cluster's mesh where there is one (`--mesh`), so every node reaches it and
-  Services send to it. Its DNS is this node's; outside names go to the node's resolvers, so the
+  Services send to it. Until the pod is made, a connection to it is refused, and never answered by
+  a port of the node's own (where kithd is not root, a pod shares the node's network, as before).
+  Its DNS is this node's; outside names go to the node's resolvers, so the
   node needs one in `/etc/resolv.conf` or `--dns-upstream`.
 - **Its address range** is `100.88.0.0/16` unless the node's kithd is given another (when its own
   network or tailnet is in it) with `--pod-range ADDRESS/BITS` or `KITH_POD_RANGE`; on kith OS
