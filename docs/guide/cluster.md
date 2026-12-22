@@ -433,7 +433,10 @@ port 80 redirects. The ports need CAP_NET_BIND_SERVICE.
   `cluster.local` or `kith`, a single label, a wildcard or an address is refused when applied
   (the domains are checked too once a Cluster names them) and again when signed, and a
   Namespace's `spec.hosts` still keeps the hosts it names. The workloads' `ca.crt` and the mesh
-  do not trust the LAN CA. There is no revocation: the short life is it.
+  do not trust the LAN CA. There is no revocation: the short life is it. Changing `issuer` from
+  `cluster` to `acme` orders the authority's certificate at once, since the LAN CA's is not the
+  authority's; the LAN CA's certificate stays in use until that order succeeds, and a failure is
+  said in the status as usual.
 - **Bytes as they are:** TLS ends at the ingress and nothing is added; NetworkPolicy sees the
   ingress node. `expose.proxyProtocol: true` sends a PROXY v1 line (`PROXY TCP4 <client>
   <ingress> <client port> <ingress port>`) first; clients inside the mesh send none, so the
@@ -514,14 +517,19 @@ Limit these with `--mdns-interface enp3s0,wlan0`. There are no unicast replies, 
 DNS-SD service listings. If multicast cannot reach a device, add the name to its hosts file.
 
 **Renewal.** The CA holder stores the public certificate in ConfigMap `kith-system/mdns-ca`
-and each 90-day leaf and key in Secret `tls-NAME.kith.local` beside the Service. It renews leaves
-in the last third of their lifetime. Removing a Service leaves its Secret behind. Remove that
-Secret when retiring a name. An existing copy of its key and certificate can still work until expiry.
+and each 30-day leaf and key in Secret `tls-NAME.kith.local` beside the Service. It renews leaves
+in the last third of their lifetime. When no exposed Service names a LAN name any more, the CA
+holder removes its leaf Secret, `tls-NAME.kith.local`, by itself. A Secret under such a name that
+the LAN root does not vouch for (one you applied yourself) is kept. A copy of a removed key can
+still work until that leaf expires, at most 30 days on.
 
-The root lasts five years. The CA holder logs a warning on startup during the last 180 days.
-It cannot issue a leaf that would outlive the root. For a planned rotation, stop the CA holder,
-move both `lan.key` and `lan.crt` to secure offline storage and restart it. The CA holder issues
-fresh leaves under the new root. Export it again and replace the old trust entry on each client.
+The root lasts five years. The CA holder logs a warning on startup, and once a day after that,
+during the last 180 days. When the root has less than 30 days left, it cannot issue a leaf that
+would outlive it, so the CA holder makes a new root on its next start (or as soon as it finds the
+root cannot cover a leaf). It then logs that every client must trust the new root: export it
+again and replace the old trust entry on each client. Every leaf is issued again under the new
+root. To rotate on purpose, stop the CA holder, move both `lan.key` and `lan.crt` to secure
+offline storage and restart it.
 
 ### One address for the house
 
