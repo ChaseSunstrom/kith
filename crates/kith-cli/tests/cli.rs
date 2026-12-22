@@ -2223,6 +2223,51 @@ fn launch_detached_makes_a_workload_of_one_replica() {
     );
 }
 
+/// `kith share` prints a link, and makes a Service of its own that only the link's key opens: the
+/// one that is shared stays as it was, and the store holds no key.
+#[test]
+fn share_prints_a_link_and_leaves_the_service_as_it_is() {
+    let sb = Sandbox::new("share");
+    sb.write(
+        "web.yaml",
+        "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web }\nspec: { selector: { app: web }, ports: [{ port: 80 }] }\n",
+    );
+    assert_eq!(sb.kith(&["apply", "-f", "web.yaml"]).0, 0);
+    let share = ["share", "web", "--host", "*.share.example.org", "--for", "2h"];
+    let (code, link, err) = sb.kith(&share);
+    assert_eq!(code, 0, "{err}");
+    let (host, key) = link
+        .trim()
+        .strip_prefix("https://")
+        .unwrap()
+        .split_once("/?kith-share=")
+        .unwrap();
+    assert!(host.ends_with(".share.example.org") && !host.starts_with('*'), "{link}");
+    assert!(key.len() == 32 && !err.contains(key), "{link}{err}");
+    let (_, all, _) = sb.kith(&["get", "service", "-o", "yaml"]);
+    assert!(all.contains(&format!("host: {host}")) && !all.contains(key), "{all}");
+    let (_, web, _) = sb.kith(&["get", "service/web", "-o", "yaml"]);
+    assert!(!web.contains("expose"), "{web}");
+    // Another is another link, and what is asked wrongly makes nothing.
+    assert_ne!(sb.kith(&share).1, link);
+    for (args, why) in [
+        (["share", "none", "--host", "x.example.org", "--for", "2h"], "not found"),
+        (
+            ["share", "web", "--host", "x.example.org", "--for", "60d"],
+            "from 1m to 30d",
+        ),
+        (
+            ["share", "web", "--host", "x_y.example.org", "--for", "2h"],
+            "not a domain name",
+        ),
+    ] {
+        let (code, _, err) = sb.kith(&args);
+        assert!(code != 0 && err.contains(why), "{why}: {err}");
+    }
+    let (_, out, _) = sb.kith(&["get", "service"]);
+    assert_eq!(out.matches("web-share-").count(), 2, "{out}");
+}
+
 /// Against a store file: a launch in front has no logs to follow, `-d` works and numbers its
 /// names, a taken `--name` is refused, and a bad `-e` is said before anything is made.
 #[test]

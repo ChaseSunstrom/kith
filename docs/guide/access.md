@@ -172,7 +172,7 @@ The admin's passphrase, which signs this change:
 
 - **What you typed is signed at once:** `apply -f`, `delete`, `rollback --to`, `launch`, `package push`,
   `machine create --node`.
-- **What is made of the node's answers is shown first.** `switch`, `renew-tls`, `rollback --base`, `source approve`,
+- **What is made of the node's answers is shown first.** `switch`, `share`, `renew-tls`, `rollback --base`, `source approve`,
   `controller set`, `admin key`, `machine run`, `machine rm` and `machine create` with no `--node` read
   from the node you call and write that back, and a taken node answers what it likes. `kith` prints all
   that would be signed and asks for a `yes`. With no terminal it sends nothing. More than 64 KiB is not

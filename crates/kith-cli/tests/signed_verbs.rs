@@ -73,6 +73,7 @@ const VERBS: &[(&str, Does)] = &[
     ("logs", Reads),
     ("launch", Signs(&["-d", "example/web"])),
     ("ps", Reads),
+    ("share", SignsRead(&["site", "--host", "x.example.org"])),
     ("run", Asks(&["--on", "n1", "--via", "VIA", "--", "true"], "/v1/run")),
     ("schema", Reads),
     ("seat activity", Asks(&["s", "active"], "/v1/seats/")),

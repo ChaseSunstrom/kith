@@ -896,6 +896,17 @@ spec! {
         /// once). The cluster CA then vouches for any name that says so: keep its key safe.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub issuer: Option<ExposeIssuer>,
+        /// Only who has the link opens it, and only until then (what `kith share` makes).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub link: Option<ExposeLink>,
+    }
+
+    /// What opens a shared host: `https://HOST/?kith-share=KEY`.
+    pub struct ExposeLink {
+        /// The SHA-256 of KEY, in hex: the store holds no key.
+        pub key: String,
+        /// When it ends, in seconds since 1970. A day later the host is served no more.
+        pub until: u64,
     }
 
     /// Where requests under one path go.
@@ -3053,6 +3064,17 @@ impl Spec for ServiceSpec {
                  X-Forwarded-For"
                     .into(),
             );
+        }
+        if let Some(link) = &expose.link {
+            let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+            if link.key.len() != 64 || !link.key.bytes().all(hex) {
+                return Err(
+                    "expose.link.key: the SHA-256 of the link's key, as 64 hex digits (`kith share` makes both)".into(),
+                );
+            }
+            if expose.proxy_protocol == Some(true) {
+                return Err("expose.link: not with proxyProtocol: a shared host's requests are read".into());
+            }
         }
         if expose.paths.len() > 100 || expose.headers.len() > 32 {
             return Err("expose: at most 100 paths and 32 headers".into());

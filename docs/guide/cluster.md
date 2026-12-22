@@ -562,6 +562,32 @@ and drops what a client claims about its origin (`Forwarded`, other `X-Forwarded
 `X-Real-IP`, headers with `_`). Ambiguous framing gets 400; a head is at most 100 headers, ~64
 KiB, 30 seconds. WebSocket is the only upgrade; no HTTP/2, and no `proxyProtocol`.
 
+### A link to one Service, for a while
+
+To show somebody what runs in the cluster, make a link that opens one Service, through a node of
+yours that serves ingress at a public address:
+
+```sh
+kith share web --host '*.share.example.org' --for 4h
+# https://3f0c9a51d2.share.example.org/?kith-share=…
+```
+
+- **Before the first one:** a DNS record `*.share.example.org` that names that node, its ports 80 and
+  443 open, and an ACME authority set up, as for any exposed host. `--host demo.example.org` takes one
+  name instead of a new one each time.
+- **The link is the key.** Whoever has it is first shown a page that says whose site this is and until
+  when, and goes on with a click; a cookie then opens the host in that browser. Without the link every
+  request is answered 403, whatever its path. The host's name is no secret (certificates are published),
+  the key is: it is printed once, and the store has its hash only. An app or a `curl` sends the cookie
+  itself: `Cookie: __Host-kith-share=KEY`.
+- **It ends** at its time (`--for`: 4 hours unless said, 30 days at most) for everyone, open
+  connections included, and says so for a day; then the host is served no more. `kith share` makes a
+  Service of its own beside the one it shares, `web-share-3f0c9a51d2`: `kith delete` it to end the
+  link sooner, or to clear it away after (the next `kith share` names those that ended).
+- The Service behind it sees HTTP/1.1 requests, with the visitor's address in `X-Forwarded-For`, and
+  asks for its own password if it has one: a link lets in whoever it is passed on to. A node of an older
+  version does not serve such a host at all.
+
 ### A name on the LAN with `NAME.kith.local`
 
 Give a Service a name that devices on your network can find with mDNS. Start the ingress
