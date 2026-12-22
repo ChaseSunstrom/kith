@@ -276,8 +276,8 @@ handler, its permit, the `keep` loop's arms and the CLI: unit tests do (`key_ver
 
 `KITHD_SIZE = 13.40` (`ci/budgets.py:51`; it was 13.20 when this record was written, and was raised
 for a train of features), in MiB: `MB = 1024 * 1024` (`ci/budgets.py:31`) and the
-limit is `int(KITHD_SIZE * MB)` (`ci/budgets.py:64`), so 14,050,918 bytes. `docs/numbers.json` rounds to 12 against 13 (`kithd.size`,
-`kithd.size.budget`) and cannot say more. The size on main when this was written is about
+limit is `int(KITHD_SIZE * MB)` (`ci/budgets.py:64`), so 14,050,918 bytes. `docs/numbers.json` rounded to 12 against 13 (`kithd.size`,
+`kithd.size.budget`) when it was measured on 2026-11-17, and could not say more; the limit has since moved, and the page marks that size as older. The size on main when this was written is about
 **13.17 MiB** (the figure the brief for this record gives; `ci/budgets.py` was not run here), so
 the **headroom is about 0.03 MiB, 30 kB**.
 

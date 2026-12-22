@@ -39,7 +39,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use kith_api::kinds::Verb;
 use kith_api::store::{Action, Error, Store, now, rfc3339};
-use kith_api::{Metadata, Resource};
+use kith_api::{MAX_DEPTH, Metadata, Resource, nesting};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -529,6 +529,31 @@ fn key(kind: &Kind, namespace: Option<&str>, name: &str) -> String {
         Held::As("Namespace") => format!("Namespace/{name}"),
         Held::As(holder) => format!("{holder}/{namespace}/{name}"),
         _ => format!("KubeObject/{namespace}/{}", kept_name(kind, name)),
+    }
+}
+
+/// What kith gives a resource, and serves as kubectl reads it (a Service's mesh address, a claim's volume),
+/// is left out of a write that sends it back unchanged: kith-kube refuses an address it gives, and a `None`
+/// it was not given would make a Service headless. A value the object holds itself is kept (a headless
+/// Service's own `None`), and so is one a JSON patch names (`named`: the paths of its operations).
+fn unserved_given(sent: &mut Value, live: Option<&Resource>, named: &[&str]) {
+    let as_served = live.and_then(served).map(|(_, object)| object);
+    let held = live.and_then(raw).map(|(_, object)| object);
+    for at in ["/spec/clusterIP", "/spec/clusterIPs", "/spec/volumeName"] {
+        let given =
+            sent.pointer(at).is_some() && sent.pointer(at) == as_served.as_ref().and_then(|served| served.pointer(at));
+        let kept = sent.pointer(at) == held.as_ref().and_then(|held| held.pointer(at));
+        let names = named
+            .iter()
+            .any(|path| at == *path || at.starts_with(&format!("{path}/")));
+        if given
+            && !kept
+            && !names
+            && let Some((parent, field)) = at.rsplit_once('/')
+            && let Some(map) = sent.pointer_mut(parent).and_then(Value::as_object_mut)
+        {
+            map.remove(field);
+        }
     }
 }
 
@@ -1581,7 +1606,8 @@ fn merge_key(list: &str, item: &Value) -> Option<&'static str> {
 
 /// `patch` laid over `live`: a JSON merge patch, or with `strategic` Kubernetes's own (the
 /// lists of [`MERGED`] item by item, and its `$` directives).
-fn patched(live: &mut Value, patch: Value, strategic: bool) {
+/// With `ssa` (server-side apply, which is strategic) a port's key has its protocol as well.
+fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
     let Value::Object(patch) = patch else {
         *live = patch;
         return;
@@ -1626,11 +1652,11 @@ fn patched(live: &mut Value, patch: Value, strategic: bool) {
         });
         match (value, by.filter(|_| strategic)) {
             (Value::Null, _) => drop(into.remove(&field)),
-            (Value::Array(items), Some(by)) => merged(into.entry(field).or_insert(Value::Null), items, by),
+            (Value::Array(items), Some(by)) => merged(into.entry(field).or_insert(Value::Null), items, by, ssa),
             (Value::Object(part), _) if strategic && part.get("$patch").is_some_and(|how| how == "delete") => {
                 into.remove(&field);
             }
-            (part @ Value::Object(_), _) => patched(into.entry(field).or_insert(Value::Null), part, strategic),
+            (part @ Value::Object(_), _) => patched(into.entry(field).or_insert(Value::Null), part, strategic, ssa),
             (value, _) => drop(into.insert(field, value)),
         }
     }
@@ -1647,23 +1673,31 @@ fn patched(live: &mut Value, patch: Value, strategic: bool) {
     }
 }
 
+/// Whether two items of a list have one key: their `by`, and for a port under server-side
+/// apply (`ssa`) their protocol too, so 53/UDP and 53/TCP are two ports.
+fn same_key(a: &Value, b: &Value, by: &str, ssa: bool) -> bool {
+    a[by] == b[by] && (!ssa || !is_port(by) || protocol(a) == protocol(b))
+}
+
 /// The list of a strategic patch merged into the list that is there: each item into the
 /// one that has its `by`, or added; `$patch: delete` takes one out, `replace` them all.
-fn merged(have: &mut Value, items: Vec<Value>, by: &str) {
+fn merged(have: &mut Value, items: Vec<Value>, by: &str, ssa: bool) {
     if !have.is_array() || items.iter().any(|item| item["$patch"] == "replace") {
         *have = json!([]);
     }
     let Some(have) = have.as_array_mut() else { return };
     for item in items {
-        let at = have.iter().position(|had| !item[by].is_null() && had[by] == item[by]);
+        let at = have
+            .iter()
+            .position(|had| !item[by].is_null() && same_key(had, &item, by, ssa));
         match (item["$patch"].as_str().map(|how| how == "delete"), at) {
             (Some(true), Some(at)) => drop(have.remove(at)),
             // (`replace` is of the list, and was done; what is to go and is not there is gone.)
             (Some(_), _) => {}
-            (None, Some(at)) => patched(&mut have[at], item, true),
+            (None, Some(at)) => patched(&mut have[at], item, true, ssa),
             (None, None) => {
                 let mut new = Value::Null;
-                patched(&mut new, item, true);
+                patched(&mut new, item, true, ssa);
                 have.push(new);
             }
         }
@@ -1675,6 +1709,16 @@ fn merged(have: &mut Value, items: Vec<Value>, by: &str) {
 // ponytail: one budget for the whole patch; per-copy limits if a real patch ever meets these.
 const PATCH_OPS: usize = 256;
 const PATCH_COPY_BYTES: usize = 16 << 20;
+/// Refuses `value` put at `pointer` if it would nest past [`MAX_DEPTH`] levels from the root,
+/// before it is built, copied or dropped (each of which recurses). The limit is the one a
+/// submitted resource has, so a document a patch builds is one that can be submitted.
+fn too_deep(pointer: &str, value: &Value) -> Result<(), String> {
+    let steps = pointer.matches('/').count();
+    if steps + nesting(value, MAX_DEPTH) > MAX_DEPTH {
+        return Err(format!("{pointer}: the value would nest past {MAX_DEPTH} levels"));
+    }
+    Ok(())
+}
 
 /// RFC 6902's operations applied in order to a copy of `live`, which is what comes back. One
 /// that fails (a `test` not so, a path not there, a pointer not written as one) refuses the
@@ -1705,9 +1749,14 @@ fn json_patch(live: &Value, ops: &Value) -> Result<Value, String> {
                 .ok_or_else(|| format!("{kind} {pointer}: needs a from"))
         };
         match kind {
-            "add" => insert(&mut doc, pointer, value()?)?,
+            "add" => {
+                let value = value()?;
+                too_deep(pointer, &value)?;
+                insert(&mut doc, pointer, value)?;
+            }
             "replace" => {
                 let value = value()?;
+                too_deep(pointer, &value)?;
                 *find(&mut doc, pointer)? = value;
             }
             "remove" => drop(take(&mut doc, pointer)?),
@@ -1719,6 +1768,7 @@ fn json_patch(live: &Value, ops: &Value) -> Result<Value, String> {
             }
             "copy" => {
                 let made = find(&mut doc, source()?)?;
+                too_deep(pointer, made)?;
                 copied += made.to_string().len();
                 if copied > PATCH_COPY_BYTES {
                     return Err(format!(
@@ -1735,6 +1785,7 @@ fn json_patch(live: &Value, ops: &Value) -> Result<Value, String> {
                     return Err(format!("move {pointer}: {from} is above it"));
                 }
                 let moved = take(&mut doc, from)?;
+                too_deep(pointer, &moved)?;
                 insert(&mut doc, pointer, moved)?;
             }
             other => return Err(format!("{other}: not one of add, remove, replace, move, copy, test")),
@@ -1868,12 +1919,74 @@ fn keyed(list: &str, items: &[Value]) -> Option<&'static str> {
     let mut seen = BTreeSet::new();
     let unique = items
         .iter()
-        .all(|item| !item[by].is_null() && seen.insert(item[by].to_string()));
+        .all(|item| !item[by].is_null() && seen.insert(item_key(by, item)));
     unique.then_some(by)
 }
 
+/// Whether `by` names a port, which server-side apply keys by its number and its protocol.
+fn is_port(by: &str) -> bool {
+    matches!(by, "port" | "containerPort")
+}
+
+/// A port's protocol, TCP when it says none.
+fn protocol(item: &Value) -> &str {
+    item["protocol"].as_str().unwrap_or("TCP")
+}
+
+/// The key of a keyed item as `fieldsV1` writes it: its merge key, and for a port its protocol.
 fn item_key(by: &str, item: &Value) -> String {
-    Value::Object([(by.to_string(), item[by].clone())].into_iter().collect()).to_string()
+    let mut key: serde_json::Map<String, Value> = [(by.to_string(), item[by].clone())].into_iter().collect();
+    if is_port(by) {
+        key.insert("protocol".into(), protocol(item).into());
+    }
+    Value::Object(key).to_string()
+}
+
+/// A field path as this build writes it. A port's key from before ports had protocols names it by
+/// its number alone (`k:{"port":53}`): it is given the protocol of the live port with that number
+/// (TCP when it has none), so an owner's paths and the paths a config sets compare exactly.
+fn renamed(object: &Value, at: &Path) -> Path {
+    let mut here = object;
+    let mut out = Path::with_capacity(at.len());
+    for step in at {
+        if let Some(field) = step.strip_prefix("f:") {
+            here = here.get(field).unwrap_or(&Value::Null);
+            out.push(step.clone());
+            continue;
+        }
+        let key = step
+            .strip_prefix("k:")
+            .and_then(|key| serde_json::from_str::<Value>(key).ok());
+        let Some(Value::Object(mut key)) = key else {
+            here = &Value::Null;
+            out.push(step.clone());
+            continue;
+        };
+        let items: &[Value] = here.as_array().map_or(&[][..], Vec::as_slice);
+        if !key.contains_key("protocol")
+            && let Some(by) = ["port", "containerPort"].into_iter().find(|by| key.contains_key(*by))
+        {
+            let protocol = items.iter().find(|item| item[by] == key[by]).map_or("TCP", protocol);
+            key.insert("protocol".into(), protocol.into());
+        }
+        let key = Value::Object(key);
+        here = items
+            .iter()
+            .find(|item| matches_key(item, &key))
+            .unwrap_or(&Value::Null);
+        out.push(format!("k:{key}"));
+    }
+    out
+}
+
+/// Whether an item has the fields of a key; an item with no protocol is TCP, as a port is.
+fn matches_key(item: &Value, key: &Value) -> bool {
+    key.as_object().is_some_and(|key| {
+        key.iter().all(|(field, want)| match item.get(field) {
+            Some(have) => have == want,
+            None => field.as_str() == "protocol" && want.as_str() == Some("TCP"),
+        })
+    })
 }
 
 /// The fields `value` sets, each by its path: a field with a value of its own (a scalar, an
@@ -1950,8 +2063,12 @@ fn managers(object: &Value) -> Vec<Manager> {
     let entries = object.pointer("/metadata/managedFields").and_then(Value::as_array);
     let entry = |entry: &Value| {
         let text = |field: &str| entry[field].as_str().unwrap_or_default().to_string();
-        let mut fields = BTreeSet::new();
-        owned(&entry["fieldsV1"], &mut Vec::new(), &mut fields);
+        let mut paths = BTreeSet::new();
+        owned(&entry["fieldsV1"], &mut Vec::new(), &mut paths);
+        let fields: BTreeSet<Path> = paths
+            .iter()
+            .flat_map(|at| expanded(object, renamed(object, at)))
+            .collect();
         let (name, version, time) = (entry["manager"].as_str()?.to_string(), text("apiVersion"), text("time"));
         Some(Manager {
             name,
@@ -2003,6 +2120,51 @@ fn shown(path: &Path) -> String {
 }
 
 /// Kubernetes's words for fields another manager has and the apply would change.
+/// The paths of `fields` that overlap `at`: one above it (a prefix of it), or one under it.
+fn overlapping(fields: &BTreeSet<Path>, at: &Path) -> Vec<Path> {
+    let above = (1..at.len())
+        .map(|end| at[..end].to_vec())
+        .filter(|prefix| fields.contains(prefix));
+    let under = fields
+        .range(at.clone()..)
+        .take_while(|path| path.starts_with(at))
+        .filter(|path| path.len() > at.len())
+        .cloned();
+    above.chain(under).collect()
+}
+
+/// The value at a path of an object, by its fields and the items its keys name.
+fn value_at<'a>(object: &'a Value, at: &Path) -> Option<&'a Value> {
+    at.iter().try_fold(object, |here, step| match step.strip_prefix("f:") {
+        Some(field) => here.get(field),
+        None => {
+            let key: Value = serde_json::from_str(step.strip_prefix("k:")?).ok()?;
+            here.as_array()?.iter().find(|item| matches_key(item, &key))
+        }
+    })
+}
+
+/// The paths a manager owns for a list it owned whole (from before its items were keyed) become
+/// the keyed leaves of the list's items as they are now: each item its manager owns, so one it
+/// leaves out goes, and another manager's change to one of them is a conflict.
+fn expanded(object: &Value, at: Path) -> Vec<Path> {
+    let name = at.last().and_then(|step| step.strip_prefix("f:")).map(str::to_string);
+    let items = value_at(object, &at).and_then(Value::as_array);
+    let (Some(name), Some(items)) = (name, items) else {
+        return vec![at];
+    };
+    let Some(by) = keyed(&name, items) else { return vec![at] };
+    let mut out = Vec::new();
+    for item in items {
+        let mut under = at.clone();
+        under.push(format!("k:{}", item_key(by, item)));
+        let mut leaf = BTreeMap::new();
+        leaves(&mut under, "", item, &mut leaf);
+        out.extend(leaf.into_keys());
+    }
+    out
+}
+
 fn conflicts(found: &[(String, String, Path)]) -> No {
     let mut by_manager: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for (name, version, path) in found {
@@ -2048,10 +2210,8 @@ fn unset(value: &mut Value, path: &[String]) -> bool {
         }
         (Value::Array(items), Some(("k", key))) => {
             let key: Value = serde_json::from_str(key).unwrap_or_default();
-            let named = |item: &Value| {
-                key.as_object()
-                    .is_some_and(|key| key.iter().all(|(by, is)| item.get(by) == Some(is)))
-            };
+            // (A port with no protocol is TCP, as its key says.)
+            let named = |item: &Value| matches_key(item, &key);
             if let Some(at) = items.iter().position(named)
                 && unset(&mut items[at], rest)
             {
@@ -2078,14 +2238,82 @@ fn shielded(at: &Path, others: &[&Manager]) -> bool {
             .any(|other| other.fields.iter().any(|theirs| theirs.starts_with(parent)))
 }
 
+/// The items of a list that go whole when `who` drops them: an item (its key is in the path) that
+/// `who` alone set, all of whose fields `who` now leaves out, and that the config does not keep.
+fn whole_items(
+    mine: &BTreeSet<Path>,
+    dropped: &[&Path],
+    sets: &BTreeMap<Path, Value>,
+    under: &BTreeSet<Path>,
+    others: &[&Manager],
+) -> Vec<Path> {
+    let dropped: BTreeSet<&Path> = dropped.iter().copied().collect();
+    let mut whole: Vec<Path> = Vec::new();
+    for at in &dropped {
+        for end in 1..=at.len() {
+            let item = &at[..end];
+            let keyed = item.last().is_some_and(|step| step.starts_with("k:"));
+            if !keyed || whole.iter().any(|known| known.as_slice() == item) {
+                continue;
+            }
+            // (The paths under an item are one run of the sorted set, so each is found from its start.)
+            let mut own = mine
+                .range(item.to_vec()..)
+                .take_while(|path| path.starts_with(item))
+                .peekable();
+            let alone = own.peek().is_some()
+                && own.all(|path| dropped.contains(path))
+                && !under.contains(item)
+                && !sets.contains_key(item)
+                && !others.iter().any(|other| {
+                    other
+                        .fields
+                        .range(item.to_vec()..)
+                        .next()
+                        .is_some_and(|path| path.starts_with(item))
+                });
+            if alone {
+                whole.push(item.to_vec());
+            }
+        }
+    }
+    whole
+}
+
 /// What `live` (none: not there) comes to when `who` applies `config` to it: the fields `who`
 /// sets, over what is there; the fields `who` set before and leaves out of it taken out, where
 /// no other manager has them. Another manager's field `who` would change is a conflict, but
 /// with `force`, when it is `who`'s.
+/// Refuses a keyed list the API server would: an item with no key, or two with one key (a port's
+/// key is its number and protocol). Under apply such a list cannot be merged item by item, and
+/// is not written whole either, so the refusal names the key.
+fn unique_keys(list: &str, value: &Value) -> Result<(), String> {
+    match value {
+        Value::Array(items) => {
+            if let Some(by) = items.first().and_then(|first| merge_key(list, first)) {
+                let mut seen = BTreeSet::new();
+                for item in items {
+                    if item[by].is_null() {
+                        return Err(format!("{list}: an item has no {by}, which names it"));
+                    }
+                    let key = item_key(by, item);
+                    if !seen.insert(key.clone()) {
+                        return Err(format!("{list}: two items have the key {key}"));
+                    }
+                }
+            }
+            items.iter().try_for_each(|item| unique_keys("", item))
+        }
+        Value::Object(map) => map.iter().try_for_each(|(field, child)| unique_keys(field, child)),
+        _ => Ok(()),
+    }
+}
+
 fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bool) -> Result<Value, No> {
     if let Some(why) = keyless_item(&config) {
         return Err(invalid(why));
     }
+    unique_keys("", &config).map_err(invalid)?;
     let mut live = live.unwrap_or_else(|| json!({}));
     let mut all = managers(&live);
     if let Some(meta) = live.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -2098,8 +2326,17 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
             if other.fields.contains(at) && held.get(at) != Some(value) {
                 found.push((other.name.clone(), other.version.clone(), at.clone()));
             }
+            // (A path that overlaps this one, above it or under it, is another manager's too: a
+            // list set empty over its items, or a leaf set over a mapping that has fields.)
+            found.extend(
+                overlapping(&other.fields, at)
+                    .into_iter()
+                    .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
+            );
         }
     }
+    found.sort();
+    found.dedup();
     if !found.is_empty() && !force {
         return Err(conflicts(&found));
     }
@@ -2111,16 +2348,31 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     let before = all.iter().position(|manager| manager.name == who);
     let mine = before.map(|at| all[at].fields.clone()).unwrap_or_default();
     let others: Vec<&Manager> = all.iter().filter(|other| other.name != who).collect();
+    // (A path that a set path lies under is not gone: a leaf that became a mapping, or a whole
+    // list owned as one field that is now set item by item, is still set.)
+    let under: BTreeSet<Path> = sets
+        .keys()
+        .flat_map(|set| (1..set.len()).map(move |end| set[..end].to_vec()))
+        .collect();
     let mut gone: Vec<&Path> = mine
         .iter()
-        .filter(|at| !sets.contains_key(*at) && !others.iter().any(|other| other.fields.contains(*at)))
+        .filter(|at| !sets.contains_key(*at) && !under.contains(*at))
+        .filter(|at| !others.iter().any(|other| other.fields.contains(*at)))
         .filter(|at| !shielded(at, &others))
         .collect();
     gone.sort_by_key(|at| std::cmp::Reverse(at.len()));
     let mut object = live.clone();
-    patched(&mut object, config, true);
+    patched(&mut object, config, true, true);
+    // (An item that goes whole goes first: its key is found while it is whole, and no field of it
+    // is then left to look for by a key that a removal has just taken out.)
+    let whole = whole_items(&mine, &gone, &sets, &under, &others);
+    for item in &whole {
+        unset(&mut object, item);
+    }
     for at in gone {
-        unset(&mut object, at);
+        if !whole.iter().any(|item| at.starts_with(item)) {
+            unset(&mut object, at);
+        }
     }
     let fields: BTreeSet<Path> = sets.into_keys().collect();
     // (Kubernetes dates a manager by its last change: a repeat of an apply is not one.)
@@ -2433,6 +2685,76 @@ fn scale_of(object: &Value) -> Value {
     })
 }
 
+/// The Services of `place` whose `expose` differs from what the Ingresses there say, but the one held at `but`
+/// (`""` for none), each as the live Service with only its `expose` changed: its labels, annotations and the note
+/// of its owner stay, as an Ingress says nothing of them.
+fn expose_changes(store: &Store, place: &str, but: &str) -> Vec<Resource> {
+    translated(store, exposed(store, place, but, true), None)
+        .resources
+        .into_iter()
+        .filter_map(|wanted| {
+            let mut live = store.get(&wanted.key())?.clone();
+            let (want, is) = (&wanted.spec["expose"], &live.spec["expose"]);
+            if want == is {
+                return None;
+            }
+            let spec = live.spec.as_object_mut()?;
+            if want.is_null() {
+                spec.remove("expose");
+            } else {
+                spec.insert("expose".into(), want.clone());
+            }
+            Some(live)
+        })
+        .collect()
+}
+
+/// How many times the Services of `place` are written again after an Ingress is deleted, before what still differs
+/// is refused.
+const SETTLE_WRITES: usize = 4;
+
+/// Writes the Services of `place` whose `expose` differs from what the Ingresses there say, but the one at `but`,
+/// until none does. Two Ingresses deleted at once can each write, from the other still there, a host the other's
+/// delete removes, and the last delete to land writes what is left. A write refused as stale (the Service changed
+/// since it was read: a Conflict) is read again. A refusal of the right to write is returned as it is. Bounded by
+/// [`SETTLE_WRITES`]: a Service that still differs then is refused by name.
+async fn write_exposes(call: &Call, place: &str, but: &str) -> Result<(), No> {
+    let differing = |call: &Call| -> Vec<Resource> {
+        let state = call.shared.store.lock().expect("a handler panicked holding the store");
+        expose_changes(&state.store, place, but)
+    };
+    for _ in 0..SETTLE_WRITES {
+        let changes = differing(call);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        // (A test holds a delete's write here, after the Services it is sent with were read, to change one.)
+        #[cfg(test)]
+        tests::pause_before_write(&call.shared, "Ingress").await;
+        match api::applied(&call.shared, &call.caller, changes).await {
+            Ok(_) => {}
+            Err(refused) => {
+                let no = refusal(refused);
+                if no.code != StatusCode::CONFLICT {
+                    return Err(no);
+                }
+            }
+        }
+    }
+    let left: Vec<String> = differing(call)
+        .into_iter()
+        .map(|resource| resource.metadata.name)
+        .collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    let why = format!(
+        "Service {}: still exposes a host of an Ingress that is deleted, after {SETTLE_WRITES} writes: apply it again to clear it",
+        left.join(", ")
+    );
+    Err(status(StatusCode::CONFLICT, "Conflict", why))
+}
+
 /// The Ingresses of a namespace as they were sent, and with `services` its Services, but
 /// for the one held at `but`: an Ingress is its hosts on the Services behind it, so a
 /// Service is read with the Ingresses, and an Ingress with them all.
@@ -2695,7 +3017,39 @@ impl IntoResponse for Written {
     }
 }
 
+/// How many times a write is read and applied when what it read changed before it was applied. Each
+/// try reads again, so the last one is made on what is there now; after that it is answered Conflict.
+const WRITE_TRIES: usize = 3;
+
+/// The reason a try gives when its apply lost a race: it is never answered, `write` tries again.
+const RACED: &str = "Raced";
+
+/// A write, made on what it reads under the store's lock and held to it, and read again while a
+/// change of what it read (its own object, or a Service an Ingress is sent with) got in first.
 async fn write(
+    call: &Call,
+    kind: &'static Kind,
+    namespace: Option<&str>,
+    name: Option<&str>,
+    how: How,
+    body: Value,
+) -> Result<Written, No> {
+    let mut tries = 1;
+    loop {
+        match write_once(call, kind, namespace, name, how, body.clone()).await {
+            Err(mut no) if no.reason == RACED => {
+                if tries == WRITE_TRIES {
+                    no.reason = "Conflict";
+                    return Err(no);
+                }
+                tries += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
+async fn write_once(
     call: &Call,
     kind: &'static Kind,
     namespace: Option<&str>,
@@ -2825,10 +3179,15 @@ async fn write(
         }
         let mut sent = match (how, before) {
             (How::Create, Some(_)) => return Err(exists()),
-            (How::Create | How::Apply, _) | (How::Replace, Some(_)) => body,
+            (How::Create | How::Apply, _) => body,
+            (How::Replace, Some(_)) => {
+                let mut body = body;
+                unserved_given(&mut body, live, &[]);
+                body
+            }
             (_, None) => return Err(not_found(kind, &name)),
             (How::Patch { strategic }, Some((_, mut before))) => {
-                patched(&mut before, body, strategic);
+                patched(&mut before, body, strategic, false);
                 before
             }
             // A refused operation refuses the whole patch: what is there is not written.
@@ -2846,6 +3205,14 @@ async fn write(
                         .as_object_mut()
                         .map(|meta| meta.remove("annotations"));
                 }
+                // The paths the patch names are the caller's own word, whatever they hold.
+                let named: Vec<&str> = body
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|op| ["path", "from"].into_iter().filter_map(|field| op[field].as_str()))
+                    .collect();
+                unserved_given(&mut patched, live, &named);
                 patched
             }
         };
@@ -2911,7 +3278,16 @@ async fn write(
         }
         match undo {
             Some(_) => Ok(((Vec::new(), Vec::new()), revision)),
-            None => held_as(&state.store, kind, place, &name, &sent).map(|held| (held, revision)),
+            None => held_as(&state.store, kind, place, &name, &sent).map(|(mut held, hints)| {
+                // The other resources this write sends (an Ingress's Services) are held to the revision each
+                // was read at, as the one written is: a change that lands before this is applied is a conflict,
+                // not written over. (A resource that is not there was read at none, which is revision 0.)
+                for sibling in held.iter_mut().filter(|sibling| sibling.key() != primary) {
+                    let read = state.store.get(&sibling.key()).and_then(|live| live.metadata.revision);
+                    sibling.metadata.revision = Some(read.unwrap_or(0));
+                }
+                ((held, hints), revision)
+            }),
         }
     };
     let ((mut resources, hints), revision) = read.map_err(|refused| invalid(refused.join("; ")))?;
@@ -2919,7 +3295,7 @@ async fn write(
         // Sent back to what was read: a write that lands after the lock was let go is not
         // written over, the store answers a conflict (kubectl shows a 409).
         #[cfg(test)]
-        tests::pause_before_undo(&call.shared).await;
+        tests::pause_before_write(&call.shared, kind.kind).await;
         let base = Some(revision.unwrap_or(0));
         let back = api::rolled_back(&call.shared, &call.caller, primary, to, base).await;
         let object = back.map_err(refusal)?.after;
@@ -2938,14 +3314,33 @@ async fn write(
             _ => revision,
         };
     }
+    // (A test holds a write here, after the resources it is sent with were read, to change one of them.)
+    #[cfg(test)]
+    tests::pause_before_write(&call.shared, kind.kind).await;
     let done = match call.asked.contains_key("dryRun") {
         true => api::plan(&call.shared, &call.caller, resources).await,
         false => api::applied(&call.shared, &call.caller, resources).await,
     };
-    let changes = done.map_err(|e| match e {
-        ApiError::Store(Error::Conflict(_)) if how == How::Create => exists(),
-        e => refusal(e),
-    })?;
+    let changes = match done {
+        Ok(changes) => changes,
+        // A create is AlreadyExists only when the object itself is there now; a conflict over a
+        // sibling (a Service an Ingress is sent with) is read again, as is one over the object.
+        Err(ApiError::Store(Error::Conflict(_))) => {
+            let there = {
+                let state = call.shared.store.lock().expect("a handler panicked holding the store");
+                state.store.get(&primary).is_some()
+            };
+            if how == How::Create && there {
+                return Err(exists());
+            }
+            return Err(status(
+                StatusCode::CONFLICT,
+                RACED,
+                format!("{primary} changed as it was read"),
+            ));
+        }
+        Err(e) => return Err(refusal(e)),
+    };
     let change = changes.into_iter().find(|change| change.after.key() == primary);
     let code = match change.as_ref().map(|change| change.action) {
         Some(Action::Created) => StatusCode::CREATED,
@@ -2979,6 +3374,7 @@ async fn delete(
     // A Pod that is a bare one is deleted as what it is held as, by that holder's own right; any
     // other Pod name is a replica's, and a delete restarts it.
     let mut kind = kind;
+    let dry = call.asked.contains_key("dryRun") || options["dryRun"].is_array();
     if kind.kind == "Pod" {
         // (Before the store is looked at, for a bare Pod's name or any other: who holds no right to
         // delete a Job or a Workload, or to restart a replica, is told that and nothing of which names exist.)
@@ -2996,12 +3392,11 @@ async fn delete(
             // (A caller who may not delete what holds it is told 404, as of a nothing, Apply or not.)
             Some(row) if call.allowed(row, place, Verb::Delete).is_ok() => kind = row,
             Some(_) => return Err(not_found(kind, name)),
-            None => return delete_pod(call, kind, namespace, name, hints).await,
+            None => return delete_pod(call, kind, namespace, name, hints, dry, options).await,
         }
     }
     // (Asked first: who may not delete here is not told what is there.)
     call.allowed(kind, namespace, Verb::Delete)?;
-    let dry = call.asked.contains_key("dryRun") || options["dryRun"].is_array();
     let primary = key(kind, namespace, name);
     let (keys, said, stay) = {
         let state = call.shared.store.lock().expect("a handler panicked holding the store");
@@ -3013,14 +3408,7 @@ async fn delete(
         let said = live.as_ref().map(|(_, object)| object["metadata"]["uid"].clone());
         // Asked to delete this one only as it was seen: another by its name, or it changed, stays.
         // (Looked at here and deleted below: a change in between is not seen.)
-        for field in ["uid", "resourceVersion"] {
-            let (wanted, live) = (&options["preconditions"][field], live.as_ref());
-            let is = live.map_or(&Value::Null, |(_, object)| &object["metadata"][field]);
-            if !wanted.is_null() && live.is_some() && wanted != is {
-                let why = format!("preconditions.{field}: {primary} is not {wanted} but {is}");
-                return Err(status(StatusCode::CONFLICT, "Conflict", why));
-            }
-        }
+        seen_as_asked(options, live.as_ref().map(|(_, object)| object), &primary)?;
         match (kind.kind, live.is_some()) {
             // A namespace goes with all that was made in it here; what kith's own files put there stays.
             ("Namespace", there) => {
@@ -3037,28 +3425,41 @@ async fn delete(
             (_, true) => (vec![primary.clone()], said, 0),
         }
     };
-    if !dry {
-        // (All of a namespace or none of it: who may not delete one kind in it deletes nothing.)
-        let places = |_: &Store| {
-            let place = |key: &String| {
-                let parts: Vec<&str> = key.split('/').collect();
-                let namespace = (parts.len() == 3).then(|| parts[1].to_string());
-                (parts[0].to_string(), namespace)
-            };
-            keys.iter().map(place).collect()
+    // (All of a namespace or none of it: who may not delete one kind in it deletes nothing. A dry run asks the same.)
+    let places = |_: &Store| {
+        let place = |key: &String| {
+            let parts: Vec<&str> = key.split('/').collect();
+            let namespace = (parts.len() == 3).then(|| parts[1].to_string());
+            (parts[0].to_string(), namespace)
         };
-        api::permit(&call.shared, &call.caller, Verb::Delete, places).map_err(refusal)?;
+        keys.iter().map(place).collect()
+    };
+    api::permit(&call.shared, &call.caller, Verb::Delete, places).map_err(refusal)?;
+    // An Ingress's Services are those whose `expose` its delete changes. They are written before it is deleted,
+    // so who may not apply one is refused with nothing deleted; then it is deleted, then they are written again.
+    let ingress = kind.kind == "Ingress";
+    let place = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
+    if dry {
+        // (A dry run asks the same rights for the Services, and writes nothing.)
+        let changes = match ingress {
+            true => {
+                let state = call.shared.store.lock().expect("a handler panicked holding the store");
+                expose_changes(&state.store, place, &primary)
+            }
+            false => Vec::new(),
+        };
+        if !changes.is_empty() {
+            api::may_apply(&call.shared, &call.caller, &changes).map_err(refusal)?;
+        }
+    } else {
+        if ingress {
+            write_exposes(call, place, &primary).await?;
+        }
         for key in keys {
             api::deleted(&call.shared, &call.caller, key).await.map_err(refusal)?;
         }
-        // The Services an Ingress exposed are read again without it.
-        if kind.kind == "Ingress" {
-            let place = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
-            let left = {
-                let state = call.shared.store.lock().expect("a handler panicked holding the store");
-                translated(&state.store, exposed(&state.store, place, "", true), None).resources
-            };
-            api::applied(&call.shared, &call.caller, left).await.map_err(refusal)?;
+        if ingress {
+            write_exposes(call, place, "").await?;
         }
     }
     let done = json!({
@@ -3100,6 +3501,8 @@ async fn delete_pod(
     namespace: Option<&str>,
     name: &str,
     hints: Vec<String>,
+    dry: bool,
+    options: &Value,
 ) -> Result<Response, No> {
     let namespace = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
     let owned = pod_owner(name);
@@ -3130,31 +3533,57 @@ async fn delete_pod(
     })
     .map_err(|_| not_found(kind, name))?;
     let key = format!("Workload/{namespace}/{owner}");
-    let running = {
+    // (The replica as a GET shows it, from the Workload it is a pod of: what a delete asked with a uid or
+    // resourceVersion is checked against, as a bare pod's is.)
+    let (running, seen) = {
         let state = call.shared.store.lock().expect("a handler panicked holding the store");
-        state
-            .store
-            .get(&key)
-            .filter(|held| raw(held).is_some())
-            .is_some_and(|held| {
-                held.status.as_ref().is_some_and(|status| {
+        match state.store.get(&key).filter(|held| raw(held).is_some()) {
+            Some(held) => {
+                let running = held.status.as_ref().is_some_and(|status| {
                     status["containers"]
                         .as_array()
                         .is_some_and(|units| units.iter().any(|u| u["replica"] == replica))
-                })
-            })
+                });
+                let seen = served(held).and_then(|(_, owner)| {
+                    pods(&owner, held)
+                        .into_iter()
+                        .find(|pod| pod["metadata"]["name"] == name)
+                });
+                (running, seen)
+            }
+            None => (false, None),
+        }
     };
     if !running {
         return Err(not_found(kind, name));
     }
-    let _ = api::restart_replica(&call.shared, &call.caller, &key, replica, false)
-        .await
-        .map_err(refusal)?;
+    seen_as_asked(options, seen.as_ref(), &format!("pod {namespace}/{name}"))?;
     let done = json!({
         "kind": "Status", "apiVersion": "v1", "status": "Success",
         "details": { "name": name, "group": kind.group, "kind": kind.plural },
     });
+    // (A dry run says what a delete would do, and does none of it: the replica is not restarted.)
+    if dry {
+        return Ok(Written(StatusCode::OK, Some(done), hints).into_response());
+    }
+    let _ = api::restart_replica(&call.shared, &call.caller, &key, replica, false)
+        .await
+        .map_err(refusal)?;
     Ok(Written(StatusCode::OK, Some(done), hints).into_response())
+}
+
+/// Refuses a delete of `what` asked with preconditions (its `uid` or `resourceVersion` as it was seen) once
+/// `live`, the object now there, is no longer as seen. Nothing is refused when nothing is there.
+fn seen_as_asked(options: &Value, live: Option<&Value>, what: &str) -> Result<(), No> {
+    for field in ["uid", "resourceVersion"] {
+        let wanted = &options["preconditions"][field];
+        let is = live.map_or(&Value::Null, |object| &object["metadata"][field]);
+        if !wanted.is_null() && live.is_some() && wanted != is {
+            let why = format!("preconditions.{field}: {what} is not {wanted} but {is}");
+            return Err(status(StatusCode::CONFLICT, "Conflict", why));
+        }
+    }
+    Ok(())
 }
 
 /// What a watch has told its client, and what is still to tell.
@@ -3373,6 +3802,14 @@ fn watch(call: Call, kind: &'static Kind, namespace: Option<String>) -> Result<R
                 () = tokio::time::sleep_until(watch.until) => watch.over = true,
             }
             if !watch.call.stands() {
+                // (As a followed log's end is: an Identity deleted or re-keyed is written down, not silent.)
+                let why = "this certificate does not stand for its Identity any more".to_string();
+                let what = format!("{} {}", watch.kind.plural, watch.namespace.as_deref().unwrap_or("all"));
+                watch
+                    .call
+                    .shared
+                    .audit
+                    .record(&watch.call.caller, "watch", vec![what], Err(why));
                 return None;
             }
             drop(watch.generation.borrow_and_update());
@@ -3450,7 +3887,7 @@ async fn log(call: &Call, namespace: &str, pod: &str) -> Result<Response, No> {
         }
         loop {
             // A followed log is long: an Identity deleted, or given another key, meanwhile is read to
-            // no more, as a watch is told no more; unlike a watch's, this end is written in the audit log.
+            // no more, as a watch is told no more; as a watch's end is, this one is written in the audit log.
             if follow && !own.0.stands() {
                 let why = "this certificate does not stand for its Identity any more".to_string();
                 own.0
@@ -3654,16 +4091,31 @@ async fn pod_decision(
 mod tests {
     use super::*;
 
-    /// Where a test holds an undo (by its `Shared`) between its read of the head and its apply:
-    /// it says it is there, then waits to be let go.
+    /// Where a test holds a write (by its `Shared` and its kind) between its read of what it changes and
+    /// its apply: it says it is there, then waits to be let go. Each hold is taken by one such write.
     type Hold = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
-    static HELD: std::sync::Mutex<Vec<(usize, Hold)>> = std::sync::Mutex::new(Vec::new());
+    static HELD: std::sync::Mutex<Vec<(usize, &'static str, Hold)>> = std::sync::Mutex::new(Vec::new());
 
-    pub(super) async fn pause_before_undo(shared: &Arc<crate::Shared>) {
+    /// Holds the next write of `kind` on `shared`: its receiver says the write has read, and its sender lets it go.
+    pub(super) fn hold(
+        shared: &Arc<crate::Shared>,
+        kind: &'static str,
+    ) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (there, reached) = tokio::sync::oneshot::channel();
+        let (go, wait) = tokio::sync::oneshot::channel();
+        HELD.lock()
+            .unwrap()
+            .push((Arc::as_ptr(shared) as usize, kind, (there, wait)));
+        (reached, go)
+    }
+
+    pub(super) async fn pause_before_write(shared: &Arc<crate::Shared>, kind: &str) {
         let me = Arc::as_ptr(shared) as usize;
         let hold = {
             let mut held = HELD.lock().unwrap();
-            held.iter().position(|(of, _)| *of == me).map(|at| held.remove(at).1)
+            held.iter()
+                .position(|(of, of_kind, _)| *of == me && *of_kind == kind)
+                .map(|at| held.remove(at).2)
         };
         if let Some((there, go)) = hold {
             let _ = there.send(());
@@ -3846,6 +4298,285 @@ spec: {role: rooter, subjects: [dana]}
         assert_eq!(headless.pointer("/spec/clusterIPs"), Some(&json!(["None"])));
     }
 
+    /// The API group of the resources at `rest`: the Deployments and ReplicaSets are apps, the Ingresses networking.
+    fn group_of(rest: &str) -> &'static str {
+        if ["deployments", "replicasets", "statefulsets"]
+            .iter()
+            .any(|plural| rest.contains(plural))
+        {
+            "apps"
+        } else if rest.contains("ingresses") {
+            "networking.k8s.io"
+        } else {
+            ""
+        }
+    }
+
+    const SERVICES: &str = "namespaces/default/services";
+    const CLAIMS: &str = "namespaces/default/persistentvolumeclaims";
+
+    /// Makes Service `name` (with `cluster_ip` as sent, if given), and has the mesh give it
+    /// `address` when one is given: its status, as the services controller writes it.
+    async fn served_service(shared: &Arc<crate::Shared>, name: &str, cluster_ip: Option<&str>, address: Option<&str>) {
+        let mut spec = json!({ "selector": { "app": name }, "ports": [{ "port": 80 }] });
+        if let Some(ip) = cluster_ip {
+            spec["clusterIP"] = json!(ip);
+        }
+        let body = json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": name }, "spec": spec });
+        let made = sent_as(shared, "POST", "application/json", SERVICES, &[], body).await;
+        assert_eq!(made.0, StatusCode::CREATED, "{}", made.1);
+        if let Some(address) = address {
+            set_status(
+                shared,
+                &format!("Service/default/{name}"),
+                json!({ "address": address }),
+            );
+        }
+    }
+
+    /// Gives the resource at `key` a status, as its controller would.
+    fn set_status(shared: &Arc<crate::Shared>, key: &str, status: Value) {
+        let mut state = shared.store.lock().unwrap();
+        let mut held = state.store.get(key).unwrap().clone();
+        held.status = Some(status);
+        state.store.put(held);
+    }
+
+    /// The `headless` the store holds for Service `name`: a headless Service is held so, and an address
+    /// kith gives is not held at all.
+    fn stored_headless(shared: &Arc<crate::Shared>, name: &str) -> Option<Value> {
+        let state = shared.store.lock().unwrap();
+        let held = state.store.get(&format!("Service/default/{name}")).unwrap();
+        held.spec.get("headless").cloned()
+    }
+
+    /// A Service the mesh gave an address, one with none yet, and a headless one: a JSON patch and a replace
+    /// (as kubectl sends one, `get` then `replace`) of each is answered with what is served and holds what it
+    /// held. The address is kith's to give, so it is not written back (kith-kube refuses it, a 422); a
+    /// pending Service is not made headless. A patch that names clusterIP sets it on purpose, so `None` there
+    /// is headless.
+    #[tokio::test]
+    async fn a_write_of_a_service_does_not_write_back_the_address_kith_gave_it() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-svc-write-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "mesh", None, Some("fd00::7")).await;
+        served_service(&shared, "pending", None, None).await;
+        served_service(&shared, "headless", Some("None"), None).await;
+        served_service(&shared, "named", None, None).await;
+        let port = json!([{ "op": "replace", "path": "/spec/ports/0/port", "value": 81 }]);
+        let named = json!([{ "op": "replace", "path": "/spec/clusterIP", "value": "None" }]);
+        // (name, the patch, the clusterIP served after it, the `headless` held after it)
+        for (name, ops, served, headless) in [
+            ("mesh", port.clone(), "fd00::7", None),
+            ("pending", port.clone(), "None", None),
+            ("headless", port.clone(), "None", Some(json!(true))),
+            ("named", named, "None", Some(json!(true))),
+        ] {
+            let rest = format!("{SERVICES}/{name}");
+            let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], ops).await;
+            assert_eq!(code, StatusCode::OK, "patch {name}: {done}");
+            assert_eq!(done["spec"]["clusterIP"], served, "patch {name}: {done}");
+            assert_eq!(stored_headless(&shared, name), headless, "patch {name}");
+        }
+        // Each is read, as kubectl does, and sent back unchanged by a replace.
+        for (name, served, headless) in [
+            ("mesh", "fd00::7", None),
+            ("pending", "None", None),
+            ("headless", "None", Some(json!(true))),
+            ("named", "None", Some(json!(true))),
+        ] {
+            let rest = format!("{SERVICES}/{name}");
+            let (code, got) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+            assert_eq!(code, StatusCode::OK, "get {name}: {got}");
+            let (code, done) = sent_as(&shared, "PUT", "application/json", &rest, &[], got).await;
+            assert_eq!(code, StatusCode::OK, "replace {name}: {done}");
+            assert_eq!(done["spec"]["clusterIP"], served, "replace {name}: {done}");
+            assert_eq!(stored_headless(&shared, name), headless, "replace {name}");
+        }
+    }
+
+    /// The same for a bound claim: the volume the claim is bound to is served as its `volumeName`,
+    /// and a patch of the claim does not write that name back.
+    #[tokio::test]
+    async fn a_json_patch_of_a_bound_claim_does_not_write_back_its_volume() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-pvc-patch-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let claim = json!({
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": { "name": "data" },
+            "spec": { "accessModes": ["ReadWriteOnce"], "resources": { "requests": { "storage": "1Gi" } } },
+        });
+        let made = sent_as(&shared, "POST", "application/json", CLAIMS, &[], claim).await;
+        assert_eq!(made.0, StatusCode::CREATED, "{}", made.1);
+        set_status(&shared, "VolumeClaim/default/data", json!({ "volume": "pvc-1" }));
+        let ops = json!([{ "op": "add", "path": "/metadata/labels", "value": { "tier": "front" } }]);
+        let rest = format!("{CLAIMS}/data");
+        let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], ops).await;
+        assert_eq!(code, StatusCode::OK, "{done}");
+        assert_eq!(done["spec"]["volumeName"], "pvc-1", "{done}");
+        let stored = shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .get("VolumeClaim/default/data")
+            .unwrap()
+            .spec
+            .clone();
+        assert!(stored.get("volumeName").is_none(), "what is held is {stored}");
+    }
+
+    /// `sent_as`, which says a refusal as the Status it is: its `reason` and its `message`.
+    async fn full_as(
+        shared: &Arc<crate::Shared>,
+        method: &str,
+        content_type: &str,
+        rest: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(())
+            .unwrap();
+        request.extensions_mut().insert(Caller::Admin);
+        let (parts, ()) = request.into_parts();
+        let asked: Asked = Asked::new();
+        match serve(
+            shared.clone(),
+            parts,
+            group_of(rest),
+            rest,
+            asked,
+            body.to_string().as_bytes(),
+        )
+        .await
+        {
+            Ok(answer) => {
+                let (code, body) = (answer.status(), answer.into_body());
+                let text = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                (code, serde_json::from_slice(&text).unwrap_or(Value::Null))
+            }
+            Err(no) => (no.code, json!({ "reason": no.reason, "message": no.why })),
+        }
+    }
+
+    const INGRESSES: &str = "namespaces/default/ingresses";
+
+    fn ingress_front() -> Value {
+        json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": { "name": "front" },
+            "spec": { "rules": [{ "host": "web.example.com", "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": "web", "port": { "number": 80 } } },
+            }] } }] },
+        })
+    }
+
+    /// A write of Ingress `front` (a POST of `ingress`, or a DELETE when it is None), held after it has
+    /// read the Services of the namespace. Each of `ports` is then set as Service `web`'s port by a change
+    /// that lands while the write is held: one per read the write makes. Returns the write's answer, and `web`.
+    async fn ingress_write_raced(
+        shared: &Arc<crate::Shared>,
+        ingress: Option<Value>,
+        ports: &[i64],
+    ) -> ((StatusCode, Value), Value) {
+        let (reached, go): (Vec<_>, Vec<_>) = ports.iter().map(|_| hold(shared, "Ingress")).unzip();
+        let writing = async {
+            match ingress {
+                Some(body) => full_as(shared, "POST", "application/json", INGRESSES, body).await,
+                None => {
+                    let rest = format!("{INGRESSES}/front");
+                    full_as(shared, "DELETE", "application/json", &rest, Value::Null).await
+                }
+            }
+        };
+        let changing = async {
+            for ((reached, go), port) in reached.into_iter().zip(go).zip(ports) {
+                tokio::time::timeout(Duration::from_secs(20), reached)
+                    .await
+                    .expect("the Ingress write to read the Services")
+                    .unwrap();
+                let ops = json!([{ "op": "replace", "path": "/spec/ports/0/port", "value": port }]);
+                let rest = format!("{SERVICES}/web");
+                let (code, done) = sent_as(shared, "PATCH", "application/json-patch+json", &rest, &[], ops).await;
+                assert_eq!(code, StatusCode::OK, "{done}");
+                go.send(()).unwrap();
+            }
+        };
+        let (answer, ()) = tokio::join!(writing, changing);
+        let rest = format!("{SERVICES}/web");
+        let (_, web) = sent_as(shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        (answer, web)
+    }
+
+    /// An Ingress is written with the Services of its namespace as it read them: a Service that changed
+    /// after that read is read again by the write, which is then made on what is there now. (It is not
+    /// written over, and the Ingress is not refused for it.)
+    #[tokio::test]
+    async fn an_ingress_create_read_again_after_a_service_changed_is_made() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-race-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "web", None, None).await;
+        let ((code, said), web) = ingress_write_raced(&shared, Some(ingress_front()), &[81]).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        assert_eq!(
+            web["spec"]["ports"][0]["port"], 81,
+            "the Ingress wrote over the change: {web}"
+        );
+        let rest = format!("{INGRESSES}/front");
+        let (code, _) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "the Ingress is not made");
+    }
+
+    /// A Service that changes on every try of the write leaves the write a Conflict once its tries are
+    /// spent. The reason is Conflict, not AlreadyExists: the Ingress is not there.
+    #[tokio::test]
+    async fn an_ingress_create_changed_on_every_try_is_a_conflict_not_already_exists() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-tries-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "web", None, None).await;
+        let ((code, said), web) = ingress_write_raced(&shared, Some(ingress_front()), &[81, 82, 83]).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{said}");
+        assert_eq!(said["reason"], "Conflict", "{said}");
+        assert_eq!(web["spec"]["ports"][0]["port"], 83, "{web}");
+        let rest = format!("{INGRESSES}/front");
+        let (code, _) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "the Ingress is made");
+    }
+
+    /// A create of an Ingress that is there is AlreadyExists, and says so as the reason.
+    #[tokio::test]
+    async fn a_create_of_an_ingress_that_is_there_is_already_exists() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-exists-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "web", None, None).await;
+        let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{said}");
+        assert_eq!(said["reason"], "AlreadyExists", "{said}");
+    }
+
+    /// A delete of an Ingress reads the Services again when one changed as it was read: the change stays,
+    /// and the Ingress is gone.
+    #[tokio::test]
+    async fn an_ingress_delete_read_again_after_a_service_changed_keeps_the_change() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-delete-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "web", None, None).await;
+        let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let ((code, said), web) = ingress_write_raced(&shared, None, &[81]).await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        assert_eq!(
+            web["spec"]["ports"][0]["port"], 81,
+            "the delete wrote over the change: {web}"
+        );
+        let rest = format!("{INGRESSES}/front");
+        let (code, _) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "the Ingress is still there");
+    }
+
     /// A Service as the Kubernetes API serves it: what was sent (`extra` merged into its
     /// spec), with the status address `fd00::7`.
     fn service_served(headless: &str, extra: serde_json::Value) -> serde_json::Value {
@@ -3973,7 +4704,7 @@ spec: {role: writer, subjects: [carol]}
             ],
         } } } });
         let mut strategic = live.clone();
-        patched(&mut strategic, patch.clone(), true);
+        patched(&mut strategic, patch.clone(), true, false);
         let want = json!({ "spec": { "template": { "spec": { "containers": [
             { "name": "side", "image": "busybox" },
             { "name": "web", "image": "nginx:2", "env": [{ "name": "B", "value": "2" }, { "name": "C", "value": "3" }] },
@@ -3983,6 +4714,7 @@ spec: {role: writer, subjects: [carol]}
         patched(
             &mut merge,
             json!({ "spec": { "template": { "spec": { "containers": [{ "name": "one" }] } } } }),
+            false,
             false,
         );
         assert_eq!(
@@ -3997,8 +4729,8 @@ spec: {role: writer, subjects: [carol]}
             json!({ "spec": [{ "$patch": "replace" }] }),
             json!({ "$retainKeys": 3 }),
         ] {
-            patched(&mut live.clone(), odd.clone(), true);
-            patched(&mut json!(7), odd, true);
+            patched(&mut live.clone(), odd.clone(), true, false);
+            patched(&mut json!(7), odd, true, false);
         }
     }
 
@@ -4128,6 +4860,24 @@ spec: {role: writer, subjects: [carol]}
             .map(|n| json!({ "op": "copy", "from": "/big", "path": format!("/c{n}") }))
             .collect();
         assert!(json_patch(&live, &Value::Array(copies)).is_err_and(|e| e.contains("copies")));
+    }
+
+    /// Each operation adds one small level under the last, so no value is near serde's parse
+    /// limit, but the document nests one level deeper each time: past [`MAX_DEPTH`] the patch is
+    /// refused, before anything deeper is built, copied or dropped (each of which recurses).
+    #[test]
+    fn json_patch_bounds_how_deep_its_values_nest() {
+        let mut ops = vec![json!({ "op": "add", "path": "/a", "value": {} })];
+        let mut pointer = "/a".to_string();
+        for _ in 0..200 {
+            ops.push(json!({ "op": "add", "path": pointer, "value": { "d": {} } }));
+            pointer.push_str("/d");
+        }
+        let got = json_patch(&json!({}), &Value::Array(ops.clone()));
+        assert!(got.as_ref().is_err_and(|e| e.contains("levels")), "{got:?}");
+        // The first operations, not yet past the bound, are fine.
+        let ok = json_patch(&json!({}), &Value::Array(ops[..50].to_vec()));
+        assert!(ok.is_ok(), "{ok:?}");
     }
 
     #[test]
@@ -4734,6 +5484,524 @@ spec: {role: writer, subjects: [carol]}
             .any(|e| e["verb"] == "logs" && e["who"] == "alice" && e["ok"] == false);
         assert!(said, "{entries:?}");
         drop(chunks);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A watch open as alice ends once her Identity is deleted and the store moves on, and that end is audited.
+    #[tokio::test]
+    async fn a_watch_ends_when_its_identity_no_longer_stands_and_is_audited() {
+        use rustls::pki_types::pem::PemObject;
+        let dir = std::env::temp_dir().join(format!("kithd-kube-watch-ends-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
+        let reader = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: watcher}\nspec:\n  rules:\n    - {kinds: ['*'], verbs: [get, list, watch]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-watcher}\nspec: {role: watcher, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
+        let reader = reader.replace("PUBLIC", &serde_json::to_string(&public).unwrap());
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(&reader).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let der = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes()).unwrap();
+        let call = Call {
+            shared: shared.clone(),
+            caller: Caller::Identity("alice".into()),
+            certificate: Some(Certificate(crate::pki::Subject::User(
+                "alice".into(),
+                der.as_ref().to_vec(),
+            ))),
+            asked: Asked::new(),
+            table: false,
+        };
+        let configmaps = KINDS.iter().find(|kind| kind.plural == "configmaps").unwrap();
+        let answer = watch(call, configmaps, None).unwrap_or_else(|no| panic!("{}", no.why));
+        let mut chunks: Chunks = Box::pin(answer.into_body().into_data_stream());
+        shared.store.lock().unwrap().store.delete("Identity/alice").unwrap();
+        shared.generation.send_modify(|g| *g += 1);
+        // (What is due before the end is read; the end is the stream's None, within 10 s of each chunk.)
+        while next_of(&mut chunks).await.is_some() {}
+        let entries = shared.audit.tail(10).unwrap();
+        let said = entries
+            .iter()
+            .any(|e| e["verb"] == "watch" && e["who"] == "alice" && e["ok"] == false);
+        assert!(said, "{entries:?}");
+        drop(chunks);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A StatefulSet whose replica names `NAME-N` pass 63 characters is refused by name, as a
+    /// Deployment's is, and one whose names fit is made (it is a Workload too, T-1543).
+    #[tokio::test]
+    async fn a_statefulset_with_a_replica_name_over_63_characters_is_refused_by_name() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-long-sts-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let named = |name: &str| {
+            json!({
+                "apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": { "name": name },
+                "spec": { "replicas": 1, "selector": { "matchLabels": { "app": "x" } }, "template": {
+                    "metadata": { "labels": { "app": "x" } },
+                    "spec": { "containers": [{ "name": "main", "image": "example.org/web" }] },
+                } },
+            })
+        };
+        let path = "namespaces/default/statefulsets";
+        let long = "a".repeat(63);
+        let (code, said) = sent_as(&shared, "POST", "application/json", path, &[], named(&long)).await;
+        assert_ne!(code, StatusCode::CREATED, "{said}");
+        assert!(
+            said.to_string().contains(&long) && said.to_string().contains("replica name"),
+            "{said}"
+        );
+        let (code, said) = sent_as(&shared, "POST", "application/json", path, &[], named(&"a".repeat(60))).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kubectl delete pod x-0 --dry-run=server` on a replica restarts nothing and answers 200; a delete
+    /// asked with a uid it was not seen with is a 409 and restarts nothing; the same delete as it was
+    /// seen restarts that replica.
+    #[tokio::test]
+    async fn a_dry_run_or_a_stale_delete_of_a_replica_restarts_nothing() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-dry-delete-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        two_replicas_of_x(&shared).await;
+        let marked = |shared: &Arc<crate::Shared>| shared.restarts.lock().unwrap().len();
+        let pod = "namespaces/default/pods/x-0";
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "",
+            pod,
+            json!({ "dryRun": ["All"] }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        assert_eq!(marked(&shared), 0, "a dry run restarted a replica");
+        let (code, seen) = answer_as(shared.clone(), Caller::Admin, "GET", "", pod, Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{seen}");
+        let uid = serde_json::from_str::<Value>(&seen).unwrap()["metadata"]["uid"].clone();
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "",
+            pod,
+            json!({ "preconditions": { "uid": "not-the-uid-it-saw" } }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT, "{said}");
+        assert_eq!(marked(&shared), 0, "a delete of a pod it did not see restarted it");
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "",
+            pod,
+            json!({ "preconditions": { "uid": uid } }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        assert_eq!(marked(&shared), 1, "the delete of the pod it saw did not restart it");
+        // A bare pod's dry run deletes nothing: it is still there after it.
+        let (code, said) = send_pod(&shared, Caller::Admin, a_pod("bare", None)).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let bare = "namespaces/default/pods/bare";
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "",
+            bare,
+            json!({ "dryRun": ["All"] }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        let (code, said) = pods_of(&shared, bare).await;
+        assert_eq!(code, StatusCode::OK, "a dry run deleted a bare pod: {said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A caller who may delete Ingresses but may not apply Services is refused, and the Ingress and its
+    /// Services' `expose` stay: the Services are written without the Ingress before it is deleted.
+    #[tokio::test]
+    async fn an_ingress_is_kept_when_its_services_cannot_be_written_without_it() {
+        use rustls::pki_types::pem::PemObject;
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
+        let deleter = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: deleter}\nspec:\n  rules:\n    - {kinds: [KubeObject], verbs: [get, list, delete]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-deleter}\nspec: {role: deleter, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
+        let deleter = deleter.replace("PUBLIC", &serde_json::to_string(&public).unwrap());
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(&deleter).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let service = json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": { "name": "web" },
+            "spec": { "selector": { "app": "web" }, "ports": [{ "port": 80 }] },
+        });
+        let (code, said) = sent_as(
+            &shared,
+            "POST",
+            "application/json",
+            "namespaces/default/services",
+            &[],
+            service,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let ingress = json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": { "name": "web" },
+            "spec": { "rules": [{ "host": "web.example.org", "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": "web", "port": { "number": 80 } } },
+            }] } }] },
+        });
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "POST",
+            "networking.k8s.io",
+            "namespaces/default/ingresses",
+            ingress,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let exposed = |shared: &Arc<crate::Shared>| {
+            let state = shared.store.lock().unwrap();
+            state
+                .store
+                .get("Service/default/web")
+                .is_some_and(|svc| !svc.spec["expose"].is_null())
+        };
+        let kept = |shared: &Arc<crate::Shared>| {
+            let state = shared.store.lock().unwrap();
+            state
+                .store
+                .list(Some("KubeObject"))
+                .any(|r| r.spec["object"]["kind"] == "Ingress")
+        };
+        assert!(
+            exposed(&shared),
+            "the Ingress exposes no Service: this would prove nothing"
+        );
+        assert!(kept(&shared), "the Ingress is not kept");
+        let mut request = axum::http::Request::builder().method("DELETE").body(()).unwrap();
+        request.extensions_mut().insert(Caller::Identity("alice".into()));
+        let der = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes()).unwrap();
+        request.extensions_mut().insert(Certificate(crate::pki::Subject::User(
+            "alice".into(),
+            der.as_ref().to_vec(),
+        )));
+        let (parts, ()) = request.into_parts();
+        let answer = serve(
+            shared.clone(),
+            parts,
+            "networking.k8s.io",
+            "namespaces/default/ingresses/web",
+            Asked::new(),
+            b"{}",
+        )
+        .await;
+        let code = match answer {
+            Ok(answer) => answer.status(),
+            Err(no) => no.code,
+        };
+        assert_ne!(
+            code,
+            StatusCode::OK,
+            "a delete without the right to write the Services went through"
+        );
+        assert!(
+            kept(&shared),
+            "the Ingress was deleted although its Services were not written"
+        );
+        assert!(exposed(&shared), "a Service lost its expose in a refused delete");
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Service `name` made through the Kubernetes API, and an Ingress `name` on it at `host`.
+    async fn service_behind_ingress(shared: &Arc<crate::Shared>, name: &str, host: &str) {
+        let service = json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": { "name": name },
+            "spec": { "selector": { "app": name }, "ports": [{ "port": 80 }] },
+        });
+        let (code, said) = sent_as(
+            shared,
+            "POST",
+            "application/json",
+            "namespaces/default/services",
+            &[],
+            service,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        ingress_on(shared, name, name, host).await;
+    }
+
+    /// Stores the Ingress `name` at `host` on the Service `service` as the KubeObject kith keeps it, without the API.
+    fn stored_ingress(shared: &Arc<crate::Shared>, name: &str, service: &str, host: &str) {
+        let ingress = json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": { "name": name },
+            "spec": { "rules": [{ "host": host, "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": service, "port": { "number": 80 } } },
+            }] } }] },
+        });
+        let kept = json!({
+            "apiVersion": "kith.dev/v1", "kind": "KubeObject",
+            "metadata": { "name": format!("ingresses.{name}"), "namespace": "default" },
+            "spec": { "object": ingress },
+        });
+        shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .apply(serde_json::from_value(kept).unwrap())
+            .unwrap();
+    }
+
+    /// An Ingress `ingress` at `host` whose backend is the Service `service`, made through the Kubernetes API.
+    async fn ingress_on(shared: &Arc<crate::Shared>, ingress: &str, service: &str, host: &str) {
+        let body = json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": { "name": ingress },
+            "spec": { "rules": [{ "host": host, "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": service, "port": { "number": 80 } } },
+            }] } }] },
+        });
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "POST",
+            "networking.k8s.io",
+            "namespaces/default/ingresses",
+            body,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+    }
+
+    /// The `expose` of the Service `name` of the default namespace (null when it has none).
+    fn expose_of(shared: &Arc<crate::Shared>, name: &str) -> Value {
+        let state = shared.store.lock().unwrap();
+        let found = state
+            .store
+            .get(&format!("Service/default/{name}"))
+            .map(|svc| svc.spec["expose"].clone());
+        found.unwrap_or(Value::Null)
+    }
+
+    /// The Service `name` of the default namespace as the store has it.
+    fn service_of(shared: &Arc<crate::Shared>, name: &str) -> Option<Resource> {
+        let state = shared.store.lock().unwrap();
+        state.store.get(&format!("Service/default/{name}")).cloned()
+    }
+
+    /// Whether the Ingress `name` is kept in the store (as the KubeObject that holds it).
+    fn ingress_kept(shared: &Arc<crate::Shared>, name: &str) -> bool {
+        let state = shared.store.lock().unwrap();
+        state
+            .store
+            .list(Some("KubeObject"))
+            .any(|held| held.spec["object"]["kind"] == "Ingress" && held.spec["object"]["metadata"]["name"] == name)
+    }
+
+    /// Deletes the Ingress `name` as Admin, through the Kubernetes API; `dry` asks for a server-side dry run.
+    async fn delete_ingress_as_admin(shared: &Arc<crate::Shared>, name: &str, dry: bool) -> (StatusCode, String) {
+        let body = if dry { json!({ "dryRun": ["All"] }) } else { Value::Null };
+        let rest = format!("namespaces/default/ingresses/{name}");
+        answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "DELETE",
+            "networking.k8s.io",
+            &rest,
+            body,
+        )
+        .await
+    }
+
+    /// A DELETE of `rest` with `body` as the Identity `alice`, whose certificate is `der`: the status it is answered.
+    async fn alice_delete(shared: &Arc<crate::Shared>, der: &[u8], rest: &str, body: &[u8]) -> StatusCode {
+        let mut request = axum::http::Request::builder().method("DELETE").body(()).unwrap();
+        request.extensions_mut().insert(Caller::Identity("alice".into()));
+        request
+            .extensions_mut()
+            .insert(Certificate(crate::pki::Subject::User("alice".into(), der.to_vec())));
+        let (parts, ()) = request.into_parts();
+        match serve(shared.clone(), parts, "networking.k8s.io", rest, Asked::new(), body).await {
+            Ok(answer) => answer.status(),
+            Err(no) => no.code,
+        }
+    }
+
+    /// The permitted Ingress delete (T-1543's sibling, audit finding 2): deleting an Ingress as a caller who may write
+    /// its Services clears the expose of its Service and removes the Ingress.
+    #[tokio::test]
+    async fn an_ingress_delete_clears_the_expose_of_its_service() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-clears-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        assert!(
+            !expose_of(&shared, "web").is_null(),
+            "the Ingress exposes nothing: this would prove nothing"
+        );
+        let (code, said) = delete_ingress_as_admin(&shared, "web", false).await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        assert!(!ingress_kept(&shared, "web"), "the Ingress is still there");
+        assert!(expose_of(&shared, "web").is_null(), "{}", expose_of(&shared, "web"));
+        assert!(service_of(&shared, "web").is_some(), "the Service is gone");
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An Ingress delete writes only the Services whose expose it changes: another Service, with its own Ingress,
+    /// keeps its expose and its revision.
+    #[tokio::test]
+    async fn an_ingress_delete_leaves_an_untouched_service_unwritten() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-untouched-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        service_behind_ingress(&shared, "api", "api.example.org").await;
+        let before = service_of(&shared, "api").unwrap();
+        assert!(
+            before.metadata.revision.is_some(),
+            "no revision to compare: this would prove nothing"
+        );
+        let (code, said) = delete_ingress_as_admin(&shared, "web", false).await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        let after = service_of(&shared, "api").unwrap();
+        assert_eq!(
+            after.spec["expose"], before.spec["expose"],
+            "the other Service's expose changed"
+        );
+        assert!(!after.spec["expose"].is_null(), "the other Service lost its expose");
+        assert_eq!(
+            after.metadata.revision, before.metadata.revision,
+            "the other Service was written"
+        );
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Service a Source made (its SENT note, no MADE note, an owner's annotation and a label) keeps all of them when
+    /// an Ingress delete clears its expose: only the expose is written.
+    #[tokio::test]
+    async fn an_ingress_delete_writes_only_the_expose_of_a_service_a_source_made() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-source-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        {
+            // (The owner a Service names must be there: a Release of the namespace shop, stored as it is.)
+            let release = json!({
+                "apiVersion": "kith.dev/v1", "kind": "Release",
+                "metadata": { "name": "rel", "namespace": "shop" }, "spec": { "package": { "name": "shop" } },
+            });
+            let mut state = shared.store.lock().unwrap();
+            state.store.apply(serde_json::from_value(release).unwrap()).unwrap();
+            let mut svc = state.store.get("Service/default/web").unwrap().clone();
+            svc.metadata.labels.insert("team".into(), "shop".into());
+            svc.metadata
+                .annotations
+                .insert("kith.dev/owned-by".into(), "Release/shop/rel".into());
+            svc.metadata.annotations.remove(MADE);
+            state.store.apply(svc).unwrap();
+        }
+        let (code, said) = delete_ingress_as_admin(&shared, "web", false).await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        let svc = service_of(&shared, "web").unwrap();
+        assert!(svc.spec["expose"].is_null(), "{}", svc.spec["expose"]);
+        assert_eq!(svc.metadata.labels.get("team").map(String::as_str), Some("shop"));
+        assert_eq!(
+            svc.metadata.annotations.get("kith.dev/owned-by").map(String::as_str),
+            Some("Release/shop/rel")
+        );
+        assert!(
+            svc.metadata.annotations.contains_key(SENT),
+            "the Service's sent note was dropped"
+        );
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two Ingresses on one Service, deleted at the same time, leave its expose null: whichever delete lands last
+    /// settles the Service from the Ingresses that are left (none).
+    #[tokio::test]
+    async fn two_ingresses_on_one_service_deleted_together_leave_no_expose() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-together-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        // (kith refuses a second host on a Service through the API, so the second Ingress is stored as kith keeps one.)
+        stored_ingress(&shared, "web-b", "web", "b.example.org");
+        assert!(
+            !expose_of(&shared, "web").is_null(),
+            "the Ingresses expose nothing: this would prove nothing"
+        );
+        let ingress = KINDS.iter().find(|kind| kind.kind == "Ingress").unwrap();
+        let call = Call {
+            shared: shared.clone(),
+            caller: Caller::Admin,
+            certificate: None,
+            asked: Asked::new(),
+            table: false,
+        };
+        let (first, second) = tokio::join!(
+            delete(&call, ingress, Some("default"), "web", &Value::Null),
+            delete(&call, ingress, Some("default"), "web-b", &Value::Null),
+        );
+        let said = |result: Result<Response, No>| result.err().map(|no| no.why);
+        assert!(
+            first.is_ok() && second.is_ok(),
+            "refused: {:?} and {:?}",
+            said(first),
+            said(second)
+        );
+        assert!(
+            !ingress_kept(&shared, "web") && !ingress_kept(&shared, "web-b"),
+            "an Ingress is still there"
+        );
+        assert!(expose_of(&shared, "web").is_null(), "{}", expose_of(&shared, "web"));
+        drop(call);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dry run of an Ingress delete asks the rights the delete asks: a caller who may not write the Services it
+    /// changes gets the same refusal from both, and the Ingress and its expose stay.
+    #[tokio::test]
+    async fn a_dry_run_of_an_ingress_delete_is_refused_as_the_delete_is() {
+        use rustls::pki_types::pem::PemObject;
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-dry-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let (_, _, public) = crate::pki::Ca::create().unwrap().issue_user("alice").unwrap();
+        let deleter = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: deleter}\nspec:\n  rules:\n    - {kinds: [KubeObject], verbs: [get, list, delete]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-deleter}\nspec: {role: deleter, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {publicKey: PUBLIC}\n";
+        let deleter = deleter.replace("PUBLIC", &serde_json::to_string(&public).unwrap());
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(&deleter).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        service_behind_ingress(&shared, "web", "web.example.org").await;
+        let der = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes()).unwrap();
+        let rest = "namespaces/default/ingresses/web";
+        let dry = alice_delete(&shared, der.as_ref(), rest, b"{\"dryRun\":[\"All\"]}").await;
+        let real = alice_delete(&shared, der.as_ref(), rest, b"{}").await;
+        assert_ne!(
+            dry,
+            StatusCode::OK,
+            "a dry run answered 200 where the delete is refused"
+        );
+        assert_eq!(dry, real, "the dry run and the delete are refused differently");
+        assert!(ingress_kept(&shared, "web"), "the Ingress was deleted");
+        assert!(!expose_of(&shared, "web").is_null(), "the Service lost its expose");
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5854,6 +7122,279 @@ spec: {role: writer, subjects: [carol]}
         assert_eq!(taken, MANAGERS, "one manager more than {MANAGERS} is refused");
     }
 
+    /// A manager that drops an item it alone set takes the whole item out, where the item's key
+    /// sorts before its other fields (a variable's name, a mount's path, a port's number): the
+    /// key is gone before those fields are, and the item could not be found by it again.
+    #[test]
+    fn applying_without_an_item_takes_the_whole_item_out() {
+        let deployment = |env: Value, mounts: Value| {
+            json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web" },
+                "spec": { "template": { "spec": { "containers": [
+                    { "name": "c", "image": "i", "env": env, "volumeMounts": mounts },
+                ] } } } })
+        };
+        let first = apply(
+            None,
+            deployment(
+                json!([{ "name": "A", "value": "1" }, { "name": "B", "value": "2" }]),
+                json!([{ "name": "x", "mountPath": "/x" }, { "name": "y", "mountPath": "/y" }]),
+            ),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let next = apply(
+            Some(first),
+            deployment(
+                json!([{ "name": "A", "value": "1" }]),
+                json!([{ "name": "x", "mountPath": "/x" }]),
+            ),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let c = &next["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(c["env"], json!([{ "name": "A", "value": "1" }]), "{next}");
+        assert_eq!(c["volumeMounts"], json!([{ "name": "x", "mountPath": "/x" }]), "{next}");
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "s" }, "spec": { "ports": ports } });
+        let both = apply(
+            None,
+            svc(json!([{ "name": "http", "port": 80, "targetPort": 8080 }, { "name": "metrics", "port": 9100, "targetPort": 9100 }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let one = apply(
+            Some(both),
+            svc(json!([{ "name": "http", "port": 80, "targetPort": 8080 }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            one["spec"]["ports"],
+            json!([{ "name": "http", "port": 80, "targetPort": 8080 }]),
+            "{one}"
+        );
+    }
+
+    /// A number on UDP and on TCP is two ports, as server-side apply keys them: a DNS Service on
+    /// 53/UDP and 53/TCP keeps both, and dropping one keeps the other (TCP when no protocol says).
+    #[test]
+    fn apply_keeps_a_number_on_udp_and_tcp_as_two_ports() {
+        let dns = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" }, "spec": { "ports": ports } });
+        let both = json!([{ "name": "dns", "port": 53, "protocol": "UDP" }, { "name": "dns-tcp", "port": 53 }]);
+        let first = apply(None, dns(both.clone()), "m", "v1", false).unwrap();
+        assert_eq!(first["spec"]["ports"], both, "{first}");
+        let again = apply(Some(first.clone()), dns(both.clone()), "m", "v1", false).unwrap();
+        assert_eq!(again["spec"]["ports"], both, "{again}");
+        let tcp = apply(
+            Some(first),
+            dns(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            tcp["spec"]["ports"],
+            json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]),
+            "{tcp}"
+        );
+    }
+
+    /// Managed fields stored before ports had protocols in their keys (`k:{"port":80}`) still
+    /// name their ports: an apply of the same Service keeps them, and takes nothing out.
+    #[test]
+    fn an_apply_from_before_ports_had_protocols_keeps_its_ports() {
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "s" }, "spec": { "ports": ports } });
+        let config = svc(
+            json!([{ "name": "http", "port": 80, "targetPort": 8080 }, { "name": "metrics", "port": 9100, "targetPort": 9100 }]),
+        );
+        let made = apply(None, config.clone(), "m", "v1", false).unwrap();
+        let text = made.to_string().replace(r#",\"protocol\":\"TCP\""#, "");
+        assert!(text.contains(r#"k:{\"port\":80}"#), "{text}");
+        let old: Value = serde_json::from_str(&text).unwrap();
+        let again = apply(Some(old), config.clone(), "m", "v1", false).unwrap();
+        assert_eq!(again["spec"]["ports"], config["spec"]["ports"], "{again}");
+    }
+
+    /// The object as an apply before ports had protocols left it: no port key says its protocol.
+    fn before_protocols(object: &Value) -> Value {
+        let text = object
+            .to_string()
+            .replace(r#",\"protocol\":\"TCP\""#, "")
+            .replace(r#",\"protocol\":\"UDP\""#, "");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Ownership of ports from before they had protocols, as the one kind of field it was: a
+    /// whole list owned as one field keeps both protocols, and a port keyed as it was stays
+    /// one manager's to drop (or to keep) when another manager owns it too.
+    #[test]
+    fn an_apply_from_before_ports_had_protocols_owns_them_as_it_did() {
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" }, "spec": { "ports": ports } });
+        let both = json!([{ "name": "dns", "port": 53, "protocol": "UDP" }, { "name": "dns-tcp", "port": 53, "protocol": "TCP" }]);
+        // Stored by an apply that owned the whole list as one field, with TCP alone in it.
+        let live = json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": { "name": "dns", "managedFields": [{ "manager": "m", "operation": "Apply", "apiVersion": "v1",
+                "time": "2001-01-01T00:00:00Z", "fieldsType": "FieldsV1", "fieldsV1": { "f:spec": { "f:ports": {} } } }] },
+            "spec": { "ports": [{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }] },
+        });
+        let next = apply(Some(live), svc(both.clone()), "m", "v1", false).unwrap();
+        let ports = next["spec"]["ports"].as_array().unwrap();
+        assert!(
+            ports.len() == 2 && both.as_array().unwrap().iter().all(|port| ports.contains(port)),
+            "{next}"
+        );
+
+        // Two managers, both of port 80 from before ports had protocols.
+        let http = |target: u16| {
+            svc(json!([{ "name": "http", "port": 80, "targetPort": target }, { "name": "other", "port": 81 }]))
+        };
+        let a = apply(None, http(8080), "a", "v1", false).unwrap();
+        let ab = apply(Some(a), http(8080), "b", "v1", false).unwrap();
+        let old = before_protocols(&ab);
+        // (a drops port 80 and keeps 81: b still owns it, so it stays)
+        let dropped = apply(
+            Some(old.clone()),
+            svc(json!([{ "name": "other", "port": 81 }])),
+            "a",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert!(
+            dropped["spec"]["ports"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "name": "http", "port": 80, "targetPort": 8080 })),
+            "{dropped}"
+        );
+        // (a changes port 80's target: b owns it at 8080, so that is a conflict)
+        let changed = apply(Some(old), http(9090), "a", "v1", false).unwrap_err();
+        assert!(changed.why.contains("conflict with \"b\""), "{}", changed.why);
+    }
+
+    /// A field that goes from a leaf to a mapping (an `emptyDir` that gains a medium) is the new
+    /// field's: the old leaf is not gone, because a path set lies under it.
+    #[test]
+    fn a_leaf_that_gains_fields_is_kept() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let first = apply(None, pod(json!({})), "m", "v1", false).unwrap();
+        let next = apply(Some(first), pod(json!({ "medium": "Memory" })), "m", "v1", false).unwrap();
+        assert_eq!(
+            next["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]),
+            "{next}"
+        );
+    }
+
+    /// A port from before protocols that was UDP alone, and is now TCP alone, is the UDP port
+    /// that goes: its old key names the item by number, and the live item says it is UDP.
+    #[test]
+    fn an_old_udp_port_changed_to_tcp_is_replaced() {
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" }, "spec": { "ports": ports } });
+        let udp = apply(
+            None,
+            svc(json!([{ "name": "dns", "port": 53, "protocol": "UDP" }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let old = before_protocols(&udp);
+        let tcp = apply(
+            Some(old),
+            svc(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            tcp["spec"]["ports"],
+            json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]),
+            "{tcp}"
+        );
+    }
+
+    /// Two items with one key in an applied list are refused with a 422 that names the key, as the
+    /// API server refuses them: a list is never written whole over another manager's items.
+    #[test]
+    fn an_apply_refuses_two_items_with_one_key_as_the_server_does() {
+        let web = |env: Value| {
+            json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web" },
+                "spec": { "template": { "spec": { "containers": [{ "name": "c", "image": "i", "env": env }] } } } })
+        };
+        let twice = json!([{ "name": "A", "value": "1" }, { "name": "A", "value": "2" }]);
+        let no = apply(None, web(twice.clone()), "m", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::UNPROCESSABLE_ENTITY, "{}", no.why);
+        assert!(no.why.contains("\"name\":\"A\""), "{}", no.why);
+        // With another manager's B in the object, the same refusal, and not a write over B.
+        let b = apply(None, web(json!([{ "name": "B", "value": "2" }])), "b", "v1", false).unwrap();
+        let no = apply(Some(b), web(twice), "a", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::UNPROCESSABLE_ENTITY, "{}", no.why);
+        // A port keyed by number and protocol is not a duplicate: 53/UDP and 53/TCP are two.
+        let dns = json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" },
+            "spec": { "ports": [{ "name": "u", "port": 53, "protocol": "UDP" }, { "name": "t", "port": 53, "protocol": "TCP" }] } });
+        assert!(apply(None, dns, "m", "v1", false).is_ok());
+    }
+
+    /// A list set empty over another manager's items is a conflict, as a leaf set over a mapping is:
+    /// the paths overlap, one above the other. With force the items are taken.
+    #[test]
+    fn an_apply_over_items_another_manager_has_is_a_conflict() {
+        let web = |env: Value| {
+            json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web" },
+                "spec": { "template": { "spec": { "containers": [{ "name": "c", "image": "i", "env": env }] } } } })
+        };
+        let b = apply(None, web(json!([{ "name": "B", "value": "2" }])), "b", "v1", false).unwrap();
+        let no = apply(Some(b.clone()), web(json!([])), "a", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
+        assert!(no.why.contains("with \"b\""), "{}", no.why);
+        assert!(apply(Some(b), web(json!([])), "a", "v1", true).is_ok());
+    }
+
+    /// Ownership of a whole list from before its items were keyed is its items' keyed leaves when
+    /// it is read: a port the owner leaves out goes, and another manager's change to one of its
+    /// ports is a conflict rather than an overwrite.
+    #[test]
+    fn old_whole_list_ownership_is_read_as_its_items() {
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" }, "spec": { "ports": ports } });
+        let owned = |manager: &str| {
+            json!({ "manager": manager, "operation": "Apply", "apiVersion": "v1", "time": "2001-01-01T00:00:00Z",
+                "fieldsType": "FieldsV1", "fieldsV1": { "f:spec": { "f:ports": {} } } })
+        };
+        let three = json!([
+            { "name": "dns", "port": 53, "protocol": "UDP" },
+            { "name": "dns-tcp", "port": 53, "protocol": "TCP" },
+            { "name": "metrics", "port": 9153, "protocol": "TCP" },
+        ]);
+        let stored = json!({ "apiVersion": "v1", "kind": "Service",
+            "metadata": { "name": "dns", "managedFields": [owned("m")] }, "spec": { "ports": three } });
+        let two = json!([{ "name": "dns", "port": 53, "protocol": "UDP" }, { "name": "dns-tcp", "port": 53, "protocol": "TCP" }]);
+        let next = apply(Some(stored), svc(two.clone()), "m", "v1", false).unwrap();
+        assert_eq!(next["spec"]["ports"], two, "{next}");
+
+        // Two managers: b owns port 53 whole from before, and a changes its target without force.
+        let stored = json!({ "apiVersion": "v1", "kind": "Service",
+            "metadata": { "name": "dns", "managedFields": [owned("b")] },
+            "spec": { "ports": [{ "name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": 53 }] } });
+        let changed = json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP", "targetPort": 5353 }]);
+        let no = apply(Some(stored), svc(changed), "a", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
+        assert!(no.why.contains("conflict with \"b\""), "{}", no.why);
+    }
+
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
     /// keyed list items are told apart by their key, not by their place.
     #[test]
@@ -5907,12 +7448,16 @@ spec: {role: writer, subjects: [carol]}
         request.extensions_mut().insert(Caller::Admin);
         let (parts, ()) = request.into_parts();
         let asked: Asked = asked.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let group = if rest.contains("deployments") || rest.contains("replicasets") {
-            "apps"
-        } else {
-            ""
-        };
-        match serve(shared.clone(), parts, group, rest, asked, body.to_string().as_bytes()).await {
+        match serve(
+            shared.clone(),
+            parts,
+            group_of(rest),
+            rest,
+            asked,
+            body.to_string().as_bytes(),
+        )
+        .await
+        {
             Ok(answer) => {
                 let (code, body) = (answer.status(), answer.into_body());
                 let text = axum::body::to_bytes(body, 1 << 20).await.unwrap();
@@ -6246,11 +7791,7 @@ spec: {role: writer, subjects: [carol]}
         revised(&shared, "v1", &["v2", "v3"]).await;
         let rest = format!("{DEPLOYMENTS}/x");
         let v1 = replica_sets(&shared).await.remove(0).3;
-        let (there, reached) = tokio::sync::oneshot::channel();
-        let (go, wait) = tokio::sync::oneshot::channel();
-        HELD.lock()
-            .unwrap()
-            .push((Arc::as_ptr(&shared) as usize, (there, wait)));
+        let (reached, go) = hold(&shared, "Deployment");
         let undo = tokio::spawn({
             let (shared, rest) = (shared.clone(), rest.clone());
             async move {

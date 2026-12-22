@@ -522,7 +522,7 @@ fn sweep(cgroups: Option<&Path>, tmps: &[&Path], owner: &str) {
 /// Names this kithd's runs after its `state` directory, and [`sweep`]s where runs go.
 pub(crate) fn sweep_stale(state: &Path) {
     let owner = OWNER.get_or_init(|| owner_of(state));
-    let cgroups = kith_runtime::units_cgroup_dir();
+    let cgroups = kith_runtime::delegated_cgroup_dir();
     let temp = std::env::temp_dir();
     // (`Dir::make` falls back to /tmp for a long temp dir.)
     sweep(cgroups.as_deref(), &[&temp, Path::new("/tmp")], owner);
@@ -656,10 +656,31 @@ pub(crate) mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    /// The interpreter the stand-in runs under: what the `python3` on PATH says it is, resolved. A
+    /// python3 on PATH may be a wrapper; one that answers with itself falls back to /usr/bin/python3.
+    pub(crate) fn real_python3() -> std::path::PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let first = std::env::split_paths(&path)
+            .map(|dir| dir.join("python3"))
+            .find(|python| python.is_file())
+            .and_then(|python| std::fs::canonicalize(python).ok());
+        let asked = std::process::Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|text| std::fs::canonicalize(text.trim()).ok());
+        let fallback = std::path::Path::new("/usr/bin/python3");
+        match asked {
+            Some(python) if Some(&python) != first.as_ref() => python,
+            _ if fallback.is_file() => fallback.into(),
+            _ => first.unwrap_or_else(|| "python3".into()),
+        }
+    }
+
     /// What waypipe would be: `--socket S server -- APP…` joins APP's input and output
     /// to the socket S, and tells APP where S is.
-    const STAND_IN: &str = r#"#!/usr/bin/env python3
-import os, socket, subprocess, sys
+    const STAND_IN: &str = r#"import os, socket, subprocess, sys
 args = sys.argv[1:]
 if args[0] != "--socket" or args[2:4] != ["server", "--"]:
     sys.exit(3)
@@ -682,6 +703,8 @@ sys.exit(subprocess.run(args[4:], stdin=s, stdout=s).returncode)
         pub(crate) a_port: u16,
         pub(crate) b_port: u16,
         ca: Ca,
+        /// Each user's key, as the PEM its certificate was made with (see [`World::key_of`]).
+        keys: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
         /// Removed with the world.
         dir: crate::scratch::Scratch,
     }
@@ -733,12 +756,12 @@ spec: {role: other-jobber, subjects: [carol]}
         }
 
         fn stand_in(&self) -> String {
-            self.installed("stand-in", STAND_IN)
+            self.installed("stand-in", &format!("#!{}\n{STAND_IN}", real_python3().display()))
         }
 
         pub(crate) async fn new(tag: &str) -> World {
             // Leave room for migration sockets under each node's replica directory.
-            let dir = crate::scratch::Scratch::new(&format!("run-{tag}"));
+            let dir = crate::scratch::Scratch::short(&format!("run-{tag}"));
             let ca = Ca::create().unwrap();
             let mut nodes = Vec::new();
             for name in ["a", "b"] {
@@ -770,6 +793,7 @@ spec: {role: other-jobber, subjects: [carol]}
                 a_port,
                 b_port,
                 ca,
+                keys: Default::default(),
                 dir,
             };
             world.node("a", "", Some(a_port));
@@ -808,6 +832,7 @@ spec: {role: other-jobber, subjects: [carol]}
         /// A client that shows the certificate of the Identity `name` (made now, on `a`).
         pub(crate) fn user(&self, name: &str) -> reqwest::Client {
             let (cert, key, public) = self.ca.issue_user(name).unwrap();
+            self.keys.lock().unwrap().insert(name.into(), key.clone());
             let identity = json!({
                 "apiVersion": kith_api::API_VERSION, "kind": "Identity",
                 "metadata": {"name": name}, "spec": {"publicKey": public},
@@ -823,6 +848,17 @@ spec: {role: other-jobber, subjects: [carol]}
                 key,
             };
             Self::client(pki::client_config(&me.ca, Some(pki::Live::new(&me).unwrap()), None).unwrap())
+        }
+
+        /// The key `user(name)` made, as the PEM its certificate was made with: for a test that signs a
+        /// request as that user, where `spec.signing: required` asks for it.
+        pub(crate) fn key_of(&self, name: &str) -> String {
+            self.keys
+                .lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .expect("the user is made first")
         }
 
         fn client(config: rustls::ClientConfig) -> reqwest::Client {
@@ -1168,7 +1204,7 @@ spec: {role: other-jobber, subjects: [carol]}
     async fn run_puts_a_program_that_forks_at_once_in_the_runs_cgroup() {
         let probe = format!("kith-run-probe-{}", std::process::id());
         if Leaf::make(&probe).is_none() {
-            eprintln!("skipped: no delegated cgroup to make one in (run in a systemd user session or scope)");
+            kith_runtime::skip_note("no delegated cgroup to make one in (run in a systemd user session or scope)");
             return;
         }
         let world = World::new("cgroup-fast").await;
@@ -1200,7 +1236,7 @@ spec: {role: other-jobber, subjects: [carol]}
     async fn run_ends_a_program_that_left_its_session_through_the_runs_cgroup() {
         let probe = format!("kith-run-probe-{}", std::process::id());
         if Leaf::make(&probe).is_none() {
-            eprintln!("skipped: no delegated cgroup to make one in (run in a systemd user session or scope)");
+            kith_runtime::skip_note("no delegated cgroup to make one in (run in a systemd user session or scope)");
             return;
         }
         let world = World::new("cgroup").await;

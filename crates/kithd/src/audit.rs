@@ -17,13 +17,15 @@ const CAP: u64 = 4 << 20;
 const KEPT: u32 = 4;
 /// The format of an entry, written as its `"format"` (an entry with none is 1). It goes up when
 /// a build writes what an earlier one would misread; a file with an entry of a newer one is
-/// refused by [`Audit::tail`] (T-0219).
+/// refused by [`Audit::open_tail`] (T-0219).
 pub const FORMAT: u32 = 1;
 /// Most lines one read gives.
 pub const MOST: u64 = 1000;
 
 /// Most of each thing named in an entry: a path is as long as its sender likes.
 const LONGEST: usize = 200;
+/// Most items of `what` one entry names: the rest are counted in `whatLeftOut`.
+pub const WHAT: usize = 100;
 /// Most refusals written in a minute. More are counted, and the count written with the
 /// next entry: whoever is refused in a loop does not push what others did out of the log.
 const REFUSALS: u32 = 60;
@@ -81,12 +83,16 @@ impl Audit {
             Some((cut, _)) => format!("{}…", &text[..cut]),
             None => text.clone(),
         };
-        let what: Vec<String> = what.iter().map(short).collect();
+        let left = what.len().saturating_sub(WHAT);
+        let what: Vec<String> = what.iter().take(WHAT).map(short).collect();
         let mut line = serde_json::json!({
             "format": FORMAT, "at": at, "who": who.to_string(), "verb": verb, "what": what, "ok": outcome.is_ok(),
         });
         if let Err(why) = outcome {
             line["error"] = short(&why).into();
+        }
+        if left > 0 {
+            line["whatLeftOut"] = left.into();
         }
         if log.unwritten > 0 {
             line["refusalsNotWritten"] = std::mem::take(&mut log.unwritten).into();
@@ -95,9 +101,7 @@ impl Audit {
         if std::fs::metadata(path).is_ok_and(|file| file.len() >= CAP) {
             rotate(path);
         }
-        let mut options = std::fs::OpenOptions::new();
-        let file = options.append(true).create(true).mode(0o600).open(path);
-        if let Err(e) = file.and_then(|mut file| file.write_all(format!("{line}\n").as_bytes())) {
+        if let Err(e) = append(path, &line) {
             eprintln!(
                 "kithd: writing the audit log {}: {e} (the entry: {line})",
                 path.display()
@@ -106,33 +110,123 @@ impl Audit {
     }
 
     /// The last `lines` entries (at most [`MOST`]), oldest first: from the file moved
-    /// aside too, when the one being written is short of them.
+    /// aside too, when the one being written is short of them. The daemon reads through
+    /// [`Audit::open_tail`] and [`TailFiles::read`]; this one-call form is for the tests.
+    #[cfg(test)]
     pub fn tail(&self, lines: u64) -> std::io::Result<Vec<serde_json::Value>> {
+        self.open_tail()?.read(lines)
+    }
+
+    /// The files a tail reads, opened now (see [`TailFiles`]): a tail opened, then read, shows the log as
+    /// it was when it was opened, whatever `record` has done since (a rename does not move an open file).
+    /// Opened under the lock, so no rotation falls between the opens.
+    pub fn open_tail(&self) -> std::io::Result<TailFiles> {
         let log = self.0.lock().expect("nothing panics holding the audit log");
+        let mut files = vec![open_if_there(&log.path)?];
+        for n in 1..=KEPT {
+            files.push(open_if_there(&numbered(&log.path, n))?);
+        }
+        Ok(TailFiles {
+            path: log.path.clone(),
+            files,
+        })
+    }
+}
+
+/// The files of the audit log that a tail reads: the one being written and the ones moved aside.
+pub struct TailFiles {
+    path: PathBuf,
+    files: Vec<Option<std::fs::File>>,
+}
+
+impl TailFiles {
+    /// The last `lines` entries (at most [`MOST`]), oldest first: from the files moved aside too, when
+    /// the one being written is short of them. Read off the lock: `record` is not kept waiting for it.
+    pub fn read(self, lines: u64) -> std::io::Result<Vec<serde_json::Value>> {
+        use std::io::Read;
+        let log = self.path.clone();
         let lines = lines.min(MOST);
-        let read = |path: &std::path::Path, lines: u64| -> std::io::Result<Vec<serde_json::Value>> {
-            let (text, _) = crate::api::log_chunk(path, None, Some(lines))?;
-            let entries: Vec<serde_json::Value> = text
-                .lines()
-                .filter_map(|line| serde_json::from_str(line).ok())
-                .collect();
+        let read = |path: &std::path::Path,
+                    file: Option<std::fs::File>,
+                    lines: u64|
+         -> std::io::Result<Vec<serde_json::Value>> {
+            // The whole file is read: an entry can be longer than any window of it. Lines back from the
+            // end are taken until `lines` entries are read, so a torn line is passed over, not counted.
+            let Some(mut file) = file else {
+                return Ok(Vec::new());
+            };
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let mut entries: Vec<serde_json::Value> = Vec::new();
+            let mut unread = 0;
+            for line in text.lines().rev() {
+                if entries.len() as u64 >= lines {
+                    break;
+                }
+                match serde_json::from_str(line) {
+                    Ok(entry) => entries.push(entry),
+                    // (A torn line, cut short by a failed write, is said of and not read.)
+                    Err(_) => unread += 1,
+                }
+            }
+            entries.reverse();
+            if unread > 0 {
+                eprintln!(
+                    "kithd: the audit log {}: {unread} line(s) could not be read",
+                    path.display()
+                );
+            }
             // (Refused, not skipped: an entry this kithd cannot read is not one it may drop.)
             for entry in &entries {
                 kith_store::refuse_newer_json(path, entry, FORMAT).map_err(std::io::Error::other)?;
             }
             Ok(entries)
         };
-        let mut entries = read(&log.path, lines)?;
+        let mut files = self.files.into_iter();
+        let mut entries = read(&log, files.next().flatten(), lines)?;
         for n in 1..=KEPT {
             let missing = lines.saturating_sub(entries.len() as u64);
             if missing == 0 {
                 break;
             }
-            let mut older = read(&numbered(&log.path, n), missing)?;
+            let mut older = read(&numbered(&log, n), files.next().flatten(), missing)?;
             older.append(&mut entries);
             entries = older;
         }
         Ok(entries)
+    }
+}
+
+/// Appends `line` as a line of its own. A line cut short by a failed write has no newline at its
+/// end: one is written first, so the entry is not joined to it (and lost with it).
+fn append(path: &std::path::Path, line: &serde_json::Value) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    let mut text = String::new();
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            text.push('\n');
+        }
+    }
+    text += &format!("{line}\n");
+    file.write_all(text.as_bytes())
+}
+
+/// `path` opened, or none when it is not there (nothing written yet, or nothing moved aside).
+fn open_if_there(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -237,6 +331,119 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A tail that is opened and read later shows the log as it was when opened: a rotation between the
+    /// two (the file renamed aside, a new one begun) does not repeat or drop an entry.
+    #[test]
+    fn audit_an_opened_tail_is_read_as_it_was_opened() {
+        let path = std::env::temp_dir().join(format!("kith-audit-opened-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("log.1"));
+        let audit = Audit::new(path.clone());
+        let entry = |verb: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"at": 1, "who": "x", "verb": verb, "what": [], "ok": true})
+            )
+        };
+        std::fs::write(&path, format!("{}{}", entry("a"), entry("b"))).unwrap();
+        let files = audit.open_tail().unwrap();
+        std::fs::rename(&path, path.with_extension("log.1")).unwrap();
+        std::fs::write(&path, entry("c")).unwrap();
+        let verbs: Vec<String> = files
+            .read(10)
+            .unwrap()
+            .iter()
+            .map(|e| e["verb"].as_str().unwrap().to_string())
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("log.1"));
+        assert_eq!(verbs, ["a", "b"]);
+    }
+
+    /// A torn line in the last lines is passed over, and the entries before it are still read: the
+    /// window is entries, not raw lines.
+    #[test]
+    fn audit_tail_passes_over_a_torn_line_in_its_window() {
+        let path = std::env::temp_dir().join(format!("kith-audit-window-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let audit = Audit::new(path.clone());
+        let entry = |verb: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"at": 1, "who": "x", "verb": verb, "what": [], "ok": true})
+            )
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{}{}{{\"at\":1,\"verb\":\"torn\"\n{}",
+                entry("a"),
+                entry("b"),
+                entry("c")
+            ),
+        )
+        .unwrap();
+        let verbs: Vec<String> = audit
+            .tail(3)
+            .unwrap()
+            .iter()
+            .map(|e| e["verb"].as_str().unwrap().to_string())
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(verbs, ["a", "b", "c"]);
+    }
+
+    /// An entry an older kithd wrote with thousands of names is longer than the reader's window
+    /// once it is the one before the newest: the newest must still be the last one read.
+    #[test]
+    fn audit_tail_after_a_long_entry_still_ends_with_the_newest() {
+        let path = std::env::temp_dir().join(format!("kith-audit-long-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let audit = Audit::new(path.clone());
+        let what: Vec<String> = (0..5000)
+            .map(|n| format!("ConfigMap/default/{n:05}-{}", "x".repeat(60)))
+            .collect();
+        let old = serde_json::json!({"format": FORMAT, "at": 1, "who": "x", "verb": "apply", "what": what, "ok": true});
+        std::fs::write(&path, format!("{old}\n")).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 256 << 10);
+        audit.record(&Caller::Admin, "apply", vec!["Workload/default/small".into()], Ok(()));
+        let entries = audit.tail(10).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["what"][0], "Workload/default/small");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// An entry names at most [`WHAT`] things; the rest are counted, not written.
+    #[test]
+    fn audit_record_caps_the_names_it_writes_and_counts_the_rest() {
+        let path = std::env::temp_dir().join(format!("kith-audit-cap-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let audit = Audit::new(path.clone());
+        let what: Vec<String> = (0..5000).map(|n| format!("Pod/default/p{n}")).collect();
+        audit.record(&Caller::Admin, "apply", what, Ok(()));
+        let entry = &audit.tail(1).unwrap()[0];
+        assert_eq!(entry["what"].as_array().unwrap().len(), WHAT);
+        assert_eq!(entry["whatLeftOut"], 5000 - WHAT as u64);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A write cut short leaves a line with no newline: the next entry must not be joined to it.
+    #[test]
+    fn audit_an_entry_after_a_torn_line_is_not_swallowed() {
+        let path = std::env::temp_dir().join(format!("kith-audit-torn-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let audit = Audit::new(path.clone());
+        std::fs::write(&path, "{\"format\":1,\"at\":1,\"who\":\"x\",\"ver").unwrap();
+        audit.record(&Caller::Admin, "apply", vec!["Workload/default/a".into()], Ok(()));
+        let entries = audit.tail(10).unwrap();
+        assert_eq!(
+            entries.last().map(|e| e["verb"].clone()),
+            Some("apply".into()),
+            "{entries:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn audit_files_are_numbered_and_read_back() {
         let path = std::env::temp_dir().join(format!("kith-audit-numbered-{}.log", std::process::id()));
@@ -285,7 +492,10 @@ mod tests {
             .iter()
             .map(|e| e["verb"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(verbs, ["old", "mid", "new", "now"]);
+        // The last ten lines of all the files: the seven entries there are, the oldest of them
+        // from the file moved aside furthest. (The reader used to stop at the last megabyte of
+        // each file, and so dropped `t2`, `a3` and `b3`, which are in the last ten.)
+        assert_eq!(verbs, ["t2", "a3", "b3", "old", "mid", "new", "now"]);
 
         std::fs::remove_file(&path).unwrap();
         for n in 1..=4 {

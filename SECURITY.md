@@ -170,7 +170,13 @@ Only the newest version is fixed. There are no security releases of older ones.
   A container whose template says `userNamespaces: true` (off unless said: a sandbox
   inside it, as Steam's runtime and Flatpak start) may make namespaces and mount in them,
   and nothing in its `/proc` is covered; it is refused to a container that is the node's
-  root.
+  root. A machine is one only when made with `kith machine create --sudo` (T-1571; a machine
+  made without the flag says nothing of it, and `shell --root` is refused there). One with `cgroupDelegation: true` (off unless said, the same ask) has its
+  cgroup handed to its user and `/sys/fs/cgroup` read-write: it can make cgroups on the
+  node below its own, at most 64 of them and 8 deep, and the limits stay the container's.
+  Where kithd is not root there is no user to hand the cgroup to, but the same 64 and 8 are
+  written, and the field is refused unless cgroup2 is mounted with `nsdelegate` (the kernel then
+  keeps the limit files out of the container's reach).
   On kith OS each container's cgroup has a device filter (a BPF program kithd loads; the
   kernel asks it at every open and `mknod` of a device node): the few nodes every
   container has, its own terminals, and the devices its claims gave it, to read and
@@ -280,9 +286,13 @@ Only the newest version is fixed. There are no security releases of older ones.
   away by hand on a running node is not seen. A published port (`publish: true`) is kithd listening on the node's IPv4
   addresses and passing what comes to the pod's own address (the app sees that address,
   not the client's; one listening on 127.0.0.1 alone is not reached): no rule of the
-  kernel's lets anything else in. No port below 1024 is published, nor kithd's own
+  kernel's lets anything else in. No port below 1024 is published unless the node's policy lists
+  it (`--node-policy low-ports=`), nor kithd's own
   (5000, 7443 and 51820 are refused at apply; the ports the node was started with, its
-  DNS and ingress among them, by the node, which says so in its log). A connection ends
+  DNS and ingress among them, by the node, which says so in its log). The Workload's
+  NetworkPolicy ingress rules hold each connection and each new UDP sender, as they hold a
+  Service's caller (a LAN client by its IPv4 address; a sender the rules refuse gets no answer,
+  and a live one they no longer admit is cut off when the policies change). A connection ends
   after 10 seconds if nothing has been sent either way yet, after 10 minutes with nothing
   sent once something has, or when its port is no longer published. Each port has 2
   connections or UDP senders of its own, and the node's ports share 64 more, taken after a
@@ -596,7 +606,7 @@ Only the newest version is fixed. There are no security releases of older ones.
 
 - **What works inside a container with the defaults.** kithd in agent mode starts and serves its socket; plain processes run. A user namespace, a second runtime's sandbox and a second kithd's containers do not.
 - **What needs which opening.** A user namespace of its own is refused by kith's seccomp filter (clone and unshare with namespace flags), not by the guest kernel (`max_user_namespaces` 1816, no sysctl that restricts it; with the filter off, `unshare` works). bubblewrap is also refused by the capability kept in the bounding set. `userNamespaces: true` on the container is the smallest opening, of the four tried, that let it run: the bounding set is empty and the filter lets those calls through, with the cost "What is not defended" gives for it (more of the kernel to get wrong). `seccomp: {unconfined: true}` alone lets `unshare` through but not bubblewrap.
-- **What is not recommended.** `runAsUser: 0` for nesting: the filter still refuses, and the container is more privileged for nothing. Unconfined seccomp to get a runtime inside a container: it takes off the whole filter for a few calls. A second kithd that is meant to run workloads inside a container: under the openings tried its containers did not run (under four of the five it stopped at the cgroup check, so what comes after is untested), because the cgroup2 mount inside a container is read-only and the container's cgroup is the root of its namespace ("no delegated cgroup"). That is kith's mount; a writable, delegated cgroup subtree would be a new opening, a way for a container to make cgroups on the node, and it is not offered.
+- **What is not recommended.** `runAsUser: 0` for nesting: the filter still refuses, and the container is more privileged for nothing. Unconfined seccomp to get a runtime inside a container: it takes off the whole filter for a few calls. A second kithd that is meant to run workloads inside a container: under the openings tried its containers did not run (under four of the five it stopped at the cgroup check, so what comes after is untested), because the cgroup2 mount inside a container is read-only and the container's cgroup is the root of its namespace ("no delegated cgroup"). That is kith's mount, and the opening that changes it is `cgroupDelegation: true` on the container (off unless said): its `/sys/fs/cgroup` is read-write, and its cgroup's directory and the files that make a child cgroup and move a process into it (`cgroup.procs`, `cgroup.subtree_control`, `cgroup.threads`) are its user's. A program in it can then make cgroups below its own and move itself into them; it cannot leave that subtree (the kernel keeps a user who is not root out of the cgroups above), and the limits (`memory.max`, `pids.max`…) stay root's, on the container, so what it makes shares what the container was given. The cost is a way for a container to make cgroups on the node: it takes the same right as `userNamespaces` (`unconfined`, so a node with `no-unconfined` refuses it, and the root part asks again), and it is refused for a container that is the node's root. Whether it is enough for a nested kithd's containers to run is the `--nested` VM row's to show; the unit tests only show the mount and the owners.
 
 The nested kithd shares the node's network, so its registry port meets the node's.
 
@@ -650,7 +660,9 @@ done as root.
 
 These are how kith is today. Each is a decision or a gap that is known; plan around it.
 
-- **Netboot (`PUT /v1/netboot`) is on for an hour at most, for a named machine's file.** The timer
+- **Netboot (`PUT /v1/netboot`) is on for half an hour at most, for a named machine's file** (a join
+  token lasts an hour, and the rest of it is the install's). With `--card`, only that card answers
+  TFTP, the HTTP file and proxy DHCP; without it, every card with an address does. The timer
   uses elapsed time as well as the wall clock. Moving the clock back cannot extend the elapsed
   time limit. A forward jump or a suspend can bring the wall clock to its deadline first.
   Each file is named with a random per-machine secret, so the MAC alone does not fetch it (HTTP and
@@ -661,8 +673,8 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   defended: the proxy-DHCP answer that carries the secret is broadcast, so
   any host on the segment that hears the machine's question reads it and can fetch the file and
   its join token; a host that opens pre-auth places from sixteen addresses can still push a
-  machine's pre-auth place out; and the HTTP and TFTP ports are on every card's address, not only
-  the PXE network's. Open: ANDON.md.
+  machine's pre-auth place out; and without `--card` the HTTP and TFTP ports are on every card's
+  address, not only the PXE network's (with `--card`, they are that card's alone). Open: ANDON.md.
 
 - **Whoever may apply a Workload, a NodeWorkload or a Job runs code on the cluster's
   nodes.** A container is kept small by default (see "A container" above), and its
@@ -700,7 +712,7 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   word: `exec` units (`no-exec-units`); containers that would be the node's root, which
   is root in one that keeps the node's users, not root in a pod's range of its own
   (`no-root-containers`); `seccomp` unconfined or with
-  refused calls allowed back, `nested` included (`no-unconfined`); containers that keep the
+  refused calls allowed back, `nested` and `cgroupDelegation` included (`no-unconfined`); containers that keep the
   node's own users with no range of ids of their own, as a NodeWorkload's do (`no-host-users`);
   containers on the node's own network
   (`no-node-network`); VMs (`no-vms`), a VM's kernel, firmware or disks as paths on the
@@ -714,7 +726,9 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   the store says otherwise, or one written by hand, is not handed out there (the store
   could call the node's disk a GPU). `hardened` is all of them off, with a GPU the only
   Device; it also stops NodeWorkloads (DaemonSets), whose containers keep the node's users:
-  turn `host-users` back on to run them. (`host-users` holds a container's `host_users`, a
+  turn `host-users` back on to run them. A node whose policy is exactly `hardened` sets neither
+  its system clock nor its hardware clock, and its status shows the offset it found; `hardened,vms`
+  does set them, because the check is for the whole of `hardened`. (`host-users` holds a container's `host_users`, a
   NodeWorkload's; a container given a device, or a mount on a file system that cannot be
   id-mapped, keeps the node's users too, without it.) What a node refuses is not run there and the Workload's status says which word
   refused it; the Node's status says its policy. Every word is on where nothing is said:
@@ -846,7 +860,8 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   address is checked apart, so a packet from another address on its link is dropped. Exec and VM
   Workloads are not held, and nothing is written when kithd is not root. A policy with a peer by
   `namespace` or `selector`, or whose rules are not yet written on a node, says `partial` in its
-  status; `enforced` once they are. kithd writes the rules again when a policy changes. A peer
+  status; `enforced` once they are, and it stays `partial` where kithd is not root or the policy
+  selects an exec or VM Workload or Job (their rules are never written). kithd writes the rules again when a policy changes. A peer
   `cidr` that cannot be read is refused when the policy is submitted; a stored one (a log an
   older version took) fails closed: a deny rule with a cidr that cannot be read denies every
   address in its direction, and an allow rule with one lets nothing through. Not tested: a policy
@@ -1016,7 +1031,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   the CA node and never leaving it, and a self-signed certificate with X.509 name constraints that
   permit only the cluster's LAN domains (`spec.lanDomains` of a Cluster: the admin's list, by the
   lowest key's if several name one; `home.arpa`, `lan`, `internal` and `local` where none does) and
-  exclude `kith` and `cluster.local`. `kith ca export` hands out that certificate alone, from the
+  exclude `kith` and `cluster.local`. A name a Cluster gives must be one its owner holds: a single
+  label outside those four, and a public suffix from kith's short list (`co.uk`, `com.au` and ten
+  more), are refused; a multi-label public suffix not on that list is not detected, so the owner must
+  not name one. `kith ca export` hands out that certificate alone, from the
   node that holds it, over the local socket. A device that trusts it is bound by those constraints
   whatever the CA signs; the workloads' `ca.crt` and the mesh never trust it, and a host certificate
   does not verify against the cluster's root. Within the domains, whoever may write a Service may

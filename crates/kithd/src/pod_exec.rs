@@ -63,8 +63,16 @@ const PROTOCOL: &str = "kith-pod-hop";
 const HOP: Duration = Duration::from_secs(15);
 /// How long a session may take to say how it ended and read the client's close back.
 const FAREWELL: Duration = Duration::from_secs(5);
-/// How long what a process wrote is carried on after it ended (a program it started may hold the pipe).
+/// Once the command has ended: how long a client may take none of what is sent to it before the rest is
+/// cut off, and the session with it. Each write that takes bytes counts as progress (see `write_frame`). While
+/// the command runs, a slow client is only waited for.
+const STALL: Duration = Duration::from_secs(10);
+/// Once the command has ended: the most time its pipes are waited for in all, not counting the time the
+/// client takes to read (a program it started that holds a pipe is not waited for longer than this).
 const DRAIN: Duration = Duration::from_secs(2);
+/// Once the command has ended: the most a pipe gives beyond what the command wrote, which is all in it
+/// already. A program it started may keep writing to the pipe, and this bounds that.
+const TAIL: usize = 4 << 20;
 /// How long a process on a terminal that went away has to end on its SIGHUP before it is killed.
 const HANGUP: Duration = Duration::from_secs(3);
 /// The size a terminal starts with, until the client's first resize says its own.
@@ -79,37 +87,47 @@ const COMMAND_MAX: usize = 32 << 10;
 const SESSIONS_MAX: usize = 64;
 const PER_CALLER: usize = SESSIONS_MAX / 2;
 
-/// The sessions open now, by the caller that asked. (ponytail: one per process, as a node has one kithd.)
-static OPEN: std::sync::Mutex<BTreeMap<String, usize>> = std::sync::Mutex::new(BTreeMap::new());
+/// The sessions open on one node, by the caller that asked. Each node has its own (`Shared::sessions`),
+/// so the caps are that node's and a test's node is its own.
+#[derive(Default)]
+pub struct Sessions(std::sync::Mutex<BTreeMap<String, usize>>);
 
 /// A place among the open sessions, given back when it is dropped.
-struct Slot(String);
+pub struct Slot {
+    sessions: Arc<Sessions>,
+    who: String,
+}
 
-/// A place for a session of `who`, or the refusal that says which cap it met.
-fn take(who: &str) -> Result<Slot, Failed> {
-    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-    let full = |why: String| Failed::new(429, "TooManyRequests", why);
-    if open.values().sum::<usize>() >= SESSIONS_MAX {
-        return Err(full(format!(
-            "this node has {SESSIONS_MAX} exec sessions open: try again when one ends"
-        )));
+impl Sessions {
+    /// A place for a session of `who`, or the refusal that says which cap it met.
+    pub(crate) fn take(self: &Arc<Self>, who: &str) -> Result<Slot, Failed> {
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let full = |why: String| Failed::new(429, "TooManyRequests", why);
+        if open.values().sum::<usize>() >= SESSIONS_MAX {
+            return Err(full(format!(
+                "this node has {SESSIONS_MAX} exec sessions open: try again when one ends"
+            )));
+        }
+        if open.get(who).is_some_and(|n| *n >= PER_CALLER) {
+            return Err(full(format!(
+                "{who} has {PER_CALLER} exec sessions open: end one first"
+            )));
+        }
+        *open.entry(who.to_string()).or_default() += 1;
+        Ok(Slot {
+            sessions: self.clone(),
+            who: who.to_string(),
+        })
     }
-    if open.get(who).is_some_and(|n| *n >= PER_CALLER) {
-        return Err(full(format!(
-            "{who} has {PER_CALLER} exec sessions open: end one first"
-        )));
-    }
-    *open.entry(who.to_string()).or_default() += 1;
-    Ok(Slot(who.to_string()))
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = open.get_mut(&self.0) {
+        let mut open = self.sessions.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = open.get_mut(&self.who) {
             *n -= 1;
             if *n == 0 {
-                open.remove(&self.0);
+                open.remove(&self.who);
             }
         }
     }
@@ -291,7 +309,7 @@ pub async fn session<IO>(
 {
     let stop = shared.stop.subscribe();
     // (The slot is held until the session ends, whichever way it goes.)
-    let (run, _slot) = match take(&who.to_string()) {
+    let (run, _slot) = match shared.sessions.take(&who.to_string()) {
         Ok(slot) => (
             prepare(&shared, &who, &verb, &namespace, &pod, &query).await,
             Some(slot),
@@ -302,12 +320,14 @@ pub async fn session<IO>(
         Ok(Run::There(far)) => return crate::api::run::join(stop, io, far).await,
         Ok(Run::Here(run, stdin)) => {
             let (from, to) = tokio::io::split(io);
-            return pump(from, &Mutex::new(to), run, stdin, stop).await;
+            return pump(from, to, run, stdin, stop).await;
         }
         Err(failed) => failed,
     };
     let (from, to) = tokio::io::split(io);
-    let to = Mutex::new(to);
+    let to = Mutex::new(Link { io: to, broken: false });
+    // (No command ran: its end is the one that counts, so the Status is given at once.)
+    let (_command_ended, mut ended_rx) = watch::channel(true);
     // (The close frame's reason is what kubectl prints of a refusal: it holds 123 bytes.)
     let why: String = failed
         .message
@@ -318,7 +338,13 @@ pub async fn session<IO>(
         })
         .collect();
     let said = status_frames(failed.status(), &websocket::close_body(1011, &why));
-    farewell(&to, said, listen(from, &to, None, None)).await;
+    farewell(
+        &to,
+        said,
+        listen(from, &to, None, None, ended_rx.clone()),
+        &mut ended_rx,
+    )
+    .await;
 }
 
 async fn prepare(
@@ -550,7 +576,10 @@ async fn exec_here(
         let why = format!("pod {namespace}/{pod} does not run on this node");
         return Err((StatusCode::CONFLICT, why));
     }
-    let slot = take(caller).map_err(|failed| no(failed, StatusCode::TOO_MANY_REQUESTS))?;
+    let slot = shared
+        .sessions
+        .take(caller)
+        .map_err(|failed| no(failed, StatusCode::TOO_MANY_REQUESTS))?;
     let run = enter(placed.id, &ask)
         .await
         .map_err(|failed| no(failed, StatusCode::UNPROCESSABLE_ENTITY))?;
@@ -560,7 +589,7 @@ async fn exec_here(
         match upgrade.await {
             Ok(upgraded) => {
                 let (from, to) = tokio::io::split(TokioIo::new(upgraded));
-                pump(from, &Mutex::new(to), run, stdin, stop).await;
+                pump(from, to, run, stdin, stop).await;
             }
             // The client never took the connection: nobody is left to end the process.
             Err(_) => run.kill(),
@@ -580,15 +609,102 @@ fn status_frames(status: Value, closing: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-/// Says `said`, then waits for `closed` (the client's close read back), then shuts the connection
-/// down: all of it in the [`FAREWELL`] a client that stopped answering is given.
-async fn farewell<W: AsyncWrite + Unpin>(to: &Mutex<W>, said: Vec<u8>, closed: impl Future<Output = ()>) {
-    let _ = tokio::time::timeout(FAREWELL, async {
-        if to.lock().await.write_all(&said).await.is_err() {
-            return;
+/// The client's end of a session, written by whichever task has a frame to send. `broken` is set while
+/// a frame is written and stays set when that write is not finished (a stall, a failure, or a task
+/// dropped in the middle of it): then no task writes to the client again.
+struct Link<W> {
+    io: W,
+    broken: bool,
+}
+
+/// The stream was cut short: nothing more goes to the client.
+#[derive(Debug)]
+struct Broken;
+
+/// Writes `frame` to the client under the one lock (taking the lock is not timed). Once the command has
+/// ended (`exited`), a client that takes none of it for `limit` cuts the stream short; each write that
+/// takes bytes counts as progress. While the command runs, a slow client is only waited for.
+async fn write_frame<W: AsyncWrite + Unpin>(
+    to: &Mutex<Link<W>>,
+    frame: &[u8],
+    exited: &mut watch::Receiver<bool>,
+    limit: Duration,
+) -> Result<(), Broken> {
+    // (Once the command has ended, the wait for the lock is bounded like the write: the one holding it may
+    // be a write to a client that has stopped, not yet cut short.)
+    // (The select only decides; the bounded wait is awaited after it, so no guard of `exited` is held over it.)
+    let won = tokio::select! {
+        biased;
+        link = to.lock() => Ok(link),
+        _ = exited.wait_for(|done| *done) => Err(()),
+    };
+    let mut link = match won {
+        Ok(link) => link,
+        Err(()) => tokio::time::timeout(limit, to.lock()).await.map_err(|_| Broken)?,
+    };
+    if link.broken {
+        return Err(Broken);
+    }
+    link.broken = true;
+    let mut sent = 0;
+    while sent < frame.len() {
+        let step = if *exited.borrow() {
+            tokio::select! {
+                wrote = link.io.write(&frame[sent..]) => Some(wrote),
+                _ = tokio::time::sleep(limit) => return Err(Broken),
+            }
+        } else {
+            tokio::select! {
+                wrote = link.io.write(&frame[sent..]) => Some(wrote),
+                _ = exited.wait_for(|done| *done) => None,
+            }
+        };
+        match step {
+            Some(Ok(n)) if n > 0 => sent += n,
+            Some(_) => return Err(Broken),
+            // (The command has ended meanwhile: the write goes on under its limit.)
+            None => {}
         }
-        closed.await;
-        let _ = to.lock().await.shutdown().await;
+    }
+    link.broken = false;
+    Ok(())
+}
+
+/// Says `said` (the Status), then waits for `closed` (the client's close read back), then shuts the
+/// connection down. The Status gets [`FAREWELL`] without progress; the close and the shutdown together
+/// [`FAREWELL`] too: a client that stopped answering is given up on, one that is slow is not.
+async fn farewell<W: AsyncWrite + Unpin>(
+    to: &Mutex<Link<W>>,
+    said: Vec<u8>,
+    closed: impl Future<Output = ()>,
+    exited: &mut watch::Receiver<bool>,
+) {
+    // (The client's side is read while the Status is written: the lock the Status waits for may be held by
+    // `listen`, writing a pong that waits on this client, and only a reading that goes on frees it.)
+    tokio::pin!(closed);
+    let mut closed_done = false;
+    let wrote = {
+        let write = write_frame(to, &said, exited, FAREWELL);
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                biased;
+                wrote = &mut write => break wrote,
+                _ = &mut closed, if !closed_done => closed_done = true,
+            }
+        }
+    };
+    if wrote.is_err() {
+        return;
+    }
+    let _ = tokio::time::timeout(FAREWELL, async {
+        if !closed_done {
+            closed.await;
+        }
+        let mut link = to.lock().await;
+        if !link.broken {
+            let _ = link.io.shutdown().await;
+        }
     })
     .await;
 }
@@ -603,9 +719,10 @@ type Output = Box<dyn AsyncRead + Unpin + Send>;
 /// message in parts keeps the channel its first part named.)
 async fn listen<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut from: R,
-    to: &Mutex<W>,
+    to: &Mutex<Link<W>>,
     mut stdin: Option<Stdin>,
     pty: Option<Pty>,
+    mut exited: watch::Receiver<bool>,
 ) {
     let (mut buf, mut channel) = (Vec::new(), None);
     loop {
@@ -616,7 +733,7 @@ async fn listen<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     Op::Close => return,
                     Op::Ping => {
                         let pong = websocket::encode(Op::Pong, &frame.payload, None);
-                        if to.lock().await.write_all(&pong).await.is_err() {
+                        if write_frame(to, &pong, &mut exited, STALL).await.is_err() {
                             return;
                         }
                         continue;
@@ -663,23 +780,58 @@ async fn listen<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
-/// What a process wrote (to a pipe, or its terminal), as frames of `channel`, until it ends; a client
-/// that did not ask for it (`kept`) has it read and dropped, so the process is not held up writing it.
-async fn carry<W: AsyncWrite + Unpin>(to: &Mutex<W>, channel: u8, pipe: Option<Output>, kept: bool) {
+/// What a process wrote (to a pipe, or its terminal), as frames of `channel`, until it ends. A client that
+/// did not ask for it (`kept`) has it read and dropped, so the process is not held up writing it. While
+/// the command runs, each read waits for what it writes. Once it has ended, the pipe's reads are waited
+/// for a total of [`DRAIN`] (the client's time to take what is sent is not counted), and at most [`TAIL`]
+/// bytes more are taken: what the command wrote is in the pipe already, and a program it started that
+/// keeps the pipe cannot hold the end back. A broken stream ends this with `Err`.
+async fn carry<W: AsyncWrite + Unpin>(
+    to: &Mutex<Link<W>>,
+    channel: u8,
+    pipe: Option<Output>,
+    kept: bool,
+    mut exited: watch::Receiver<bool>,
+) -> Result<(), Broken> {
     let Some(mut pipe) = pipe else {
-        return;
+        return Ok(());
     };
     let mut chunk = [channel; 1 + (16 << 10)];
+    let (mut waited, mut tail) = (Duration::ZERO, 0usize);
     loop {
-        match pipe.read(&mut chunk[1..]).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) if kept => {
-                let frame = websocket::encode(Op::Binary, &chunk[..=n], None);
-                if to.lock().await.write_all(&frame).await.is_err() {
-                    return;
-                }
+        let ended = *exited.borrow();
+        let read = if ended {
+            let left = DRAIN.saturating_sub(waited);
+            let since = tokio::time::Instant::now();
+            let read = tokio::select! {
+                read = pipe.read(&mut chunk[1..]) => Some(read),
+                _ = tokio::time::sleep(left) => None,
+            };
+            waited += since.elapsed();
+            read
+        } else {
+            tokio::select! {
+                read = pipe.read(&mut chunk[1..]) => Some(read),
+                _ = exited.wait_for(|done| *done) => None,
             }
-            Ok(_) => {}
+        };
+        let n = match read {
+            Some(Ok(n)) if n > 0 => n,
+            Some(_) => return Ok(()),
+            // (Its budget is spent: what the pipe holds beyond it is not waited for.)
+            None if ended => return Ok(()),
+            // (The command has ended meanwhile: the reads go on under the budget.)
+            None => continue,
+        };
+        if ended {
+            tail += n;
+        }
+        if kept {
+            let frame = websocket::encode(Op::Binary, &chunk[..=n], None);
+            write_frame(to, &frame, &mut exited, STALL).await?;
+        }
+        if ended && tail >= TAIL {
+            return Ok(());
         }
     }
 }
@@ -703,11 +855,12 @@ fn ended(code: Result<i32, String>) -> Value {
 /// (or kithd stopping) ends the process.
 async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     from: R,
-    to: &Mutex<W>,
+    to: W,
     mut run: Entered,
     stdin: bool,
     mut stop: watch::Receiver<bool>,
 ) {
+    let to = Mutex::new(Link { io: to, broken: false });
     // (On a terminal the process's output is one stream, and its input the same one: all on the master.)
     let pty = run.tty.take().and_then(|master| Pty::new(master).ok());
     let tty = pty.is_some();
@@ -733,19 +886,42 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let run = run.clone();
         tokio::task::spawn_blocking(move || run.wait().map_err(|e| e.to_string()))
     };
-    let listening = listen(from, to, stdin, pty);
+    // Sent once the command has ended: from then on a client's stall is counted (see `write_frame`).
+    let (exit, mut exited) = watch::channel(false);
+    let listening = listen(from, &to, stdin, pty, exited.clone());
     tokio::pin!(listening);
     let main = async {
-        let drain = async { tokio::join!(carry(to, 1, out, true), carry(to, 2, err, true)) };
+        let drain = async {
+            tokio::try_join!(
+                carry(&to, 1, out, true, exited.clone()),
+                carry(&to, 2, err, true, exited.clone())
+            )
+        };
         tokio::pin!(drain);
         let code = tokio::select! {
-            _ = &mut drain => (&mut wait).await,
+            done = &mut drain => {
+                // A stream cut short (or a client that went): the command goes with it, the rest is not sent.
+                if done.is_err() {
+                    if tty {
+                        run.hangup();
+                        let _ = tokio::time::timeout(HANGUP, &mut wait).await;
+                    }
+                    run.kill();
+                    return None;
+                }
+                (&mut wait).await
+            }
             code = &mut wait => {
-                let _ = tokio::time::timeout(DRAIN, &mut drain).await;
+                // The command has ended: what its pipes hold goes out as it is (see `carry`).
+                let _ = exit.send(true);
+                if (&mut drain).await.is_err() {
+                    return None;
+                }
                 code
             }
         };
-        code.unwrap_or_else(|e| Err(e.to_string()))
+        let _ = exit.send(true);
+        Some(code.unwrap_or_else(|e| Err(e.to_string())))
     };
     let code = tokio::select! {
         code = main => code,
@@ -764,8 +940,12 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return;
         }
     };
+    // A stream cut short gets nothing more, the Status included: the connection closes as it is.
+    let Some(code) = code else {
+        return;
+    };
     let said = status_frames(ended(code), &websocket::close_body(1000, ""));
-    farewell(to, said, &mut listening).await;
+    farewell(&to, said, &mut listening, &mut exited).await;
 }
 
 #[cfg(test)]
@@ -821,42 +1001,53 @@ mod tests {
     /// A failure, as `session` ends it: the Status and the close, the client's close read back, the shutdown.
     async fn fail<IO: AsyncRead + AsyncWrite + Unpin>(io: IO) {
         let (from, to) = tokio::io::split(io);
-        let to = Mutex::new(to);
+        let to = Mutex::new(Link { io: to, broken: false });
+        let (_command_ended, mut ended_rx) = watch::channel(true);
         let said = status_frames(
             Failed::new(501, "NotImplemented", "x").status(),
             &websocket::close_body(1011, "x"),
         );
-        farewell(&to, said, listen(from, &to, None, None)).await;
+        farewell(
+            &to,
+            said,
+            listen(from, &to, None, None, ended_rx.clone()),
+            &mut ended_rx,
+        )
+        .await;
     }
 
     /// A caller holds at most `PER_CALLER` sessions and the node `SESSIONS_MAX`: the next is a
     /// named 429, and a place given back is free for the next.
     #[test]
     fn sessions_are_capped_per_caller_and_per_node_and_given_back() {
+        // (This node's own: the caps are per node, and parallel tests each have a node of their own.)
+        let node = Arc::new(Sessions::default());
         // A test runner's sessions on three workers and a tree's stream in beside them (T-1602).
-        let runner: Vec<Slot> = (0..21).map(|_| take("cap-runner").unwrap()).collect();
+        let runner: Vec<Slot> = (0..21).map(|_| node.take("cap-runner").unwrap()).collect();
         drop(runner);
-        let mut held: Vec<Slot> = (0..PER_CALLER).map(|_| take("cap-alice").unwrap()).collect();
-        let refused = take("cap-alice").err().expect("a ninth session of one caller");
+        let mut held: Vec<Slot> = (0..PER_CALLER).map(|_| node.take("cap-alice").unwrap()).collect();
+        let refused = node.take("cap-alice").err().expect("a ninth session of one caller");
         assert_eq!((refused.code, refused.reason), (429, "TooManyRequests"));
         assert!(refused.message.contains("cap-alice"), "{}", refused.message);
-        assert!(take("cap-bob").is_ok(), "another caller is not held up by it");
+        assert!(node.take("cap-bob").is_ok(), "another caller is not held up by it");
         held.pop();
-        let again = take("cap-alice").expect("a place given back is free");
+        let again = node.take("cap-alice").expect("a place given back is free");
         drop((held, again));
         assert!(
-            !OPEN.lock().unwrap().contains_key("cap-alice"),
+            !node.0.lock().unwrap().contains_key("cap-alice"),
             "no entry is left once all are back"
         );
-        let many: Vec<Slot> = (0..SESSIONS_MAX).map(|n| take(&format!("cap-{n}")).unwrap()).collect();
-        let refused = take("cap-last").err().expect("a session over the node's cap");
+        let many: Vec<Slot> = (0..SESSIONS_MAX)
+            .map(|n| node.take(&format!("cap-{n}")).unwrap())
+            .collect();
+        let refused = node.take("cap-last").err().expect("a session over the node's cap");
         assert!(
             refused.message.contains(&SESSIONS_MAX.to_string()),
             "{}",
             refused.message
         );
         drop(many);
-        assert!(take("cap-last").is_ok());
+        assert!(node.take("cap-last").is_ok());
     }
 
     #[test]
@@ -983,6 +1174,68 @@ kind: RoleBinding
 metadata: {name: alice-execer}
 spec: {role: execer, subjects: [alice]}
 ";
+
+    /// Under `signing: required`: the Identity `erin` may exec the pod's Workload, and the cluster says so.
+    const SIGNED_STORE: &str = "
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: {name: erin-execer}
+spec: {role: execer, subjects: [erin]}
+---
+apiVersion: kith.dev/v1
+kind: Cluster
+metadata: {name: home}
+spec: {adminKey: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', signing: required}
+";
+
+    /// A hop to node b as `caller`, with the request signed by `key` (the caller's PEM) for the cluster
+    /// `cluster`, sent by node a the way a signed request is passed on (`x-kith-signed`).
+    async fn ask_signed(
+        client: &reqwest::Client,
+        port: u16,
+        cluster: &str,
+        key: &str,
+        caller: &str,
+        pod: &str,
+        spec: &Value,
+    ) -> (u16, String) {
+        use base64::Engine;
+        use rustls::pki_types::pem::PemObject;
+        let body =
+            serde_json::to_vec(&json!({"namespace": "default", "pod": pod, "caller": caller, "spec": spec})).unwrap();
+        static NONCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = format!("{:032x}", NONCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        let expires = kith_api::store::now() + 300;
+        let asked = crate::access_sign::Asked {
+            method: "POST",
+            path: POD_HOP,
+            body: &body,
+        };
+        let message = crate::access_sign::bytes(cluster, "b", &asked, caller, expires, &nonce);
+        let der = rustls::pki_types::PrivatePkcs8KeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pair = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            der.secret_pkcs8_der(),
+            &rng,
+        )
+        .unwrap();
+        let sig = base64::engine::general_purpose::STANDARD.encode(pair.sign(&rng, message.as_bytes()).unwrap());
+        let signed = format!("v1; who={caller}; target=b; expires={expires}; nonce={nonce}; sig={sig}");
+        let reply = client
+            .post(format!("https://127.0.0.1:{port}{POD_HOP}"))
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, PROTOCOL)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::access_sign::SIGNED, signed)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let status = reply.status().as_u16();
+        let said: Value = reply.json().await.unwrap_or_default();
+        (status, said["error"].as_str().unwrap_or_default().to_string())
+    }
 
     /// What the node the hop is sent to answers when it is asked as node a: the status and what it says.
     async fn ask_hop(client: &reqwest::Client, port: u16, caller: &str, pod: &str, spec: &Value) -> (u16, String) {
@@ -1217,5 +1470,385 @@ spec: {role: rooter, subjects: [dana]}
             .await
             .expect("it returned");
         assert!(started.elapsed() <= Duration::from_secs(6), "{:?}", started.elapsed());
+    }
+
+    /// The places of a signed hop are taken after its signature checks out (T-1523): a caller holding the
+    /// most it may is refused 429 with the open-sessions message for a signed hop, 403 for an unsigned one
+    /// (the cluster says `spec.signing: required`), and the same signed hop gets past the cap once its
+    /// places are given back (422: the container is not one this node made).
+    #[tokio::test]
+    async fn signed_exec_hop_is_capped_per_caller_after_its_signature_checks() {
+        let world = crate::api::run::tests::World::new("pod-hop-signed").await;
+        world.user("erin");
+        for shared in [&world.a, &world.b] {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(HOP_STORE).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            for resource in kith_api::Resource::from_source(SIGNED_STORE).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            let unit = json!({"replica": 0, "node": "b", "state": "running"});
+            state
+                .store
+                .set_status(
+                    "Workload/default/web",
+                    Some(json!({"nodes": {"0": "b"}, "containers": [unit]})),
+                )
+                .unwrap();
+        }
+        let a = world.a.cluster.as_ref().unwrap().client.clone();
+        let cluster = crate::pki::fingerprint(&world.b.cluster.as_ref().unwrap().me.ca).unwrap();
+        let key = world.key_of("erin");
+        let exec = json!({"exec": {"command": ["true"], "container": null, "stdin": false}});
+        let signed = || ask_signed(&a, world.b_port, &cluster, &key, "erin", "web-0", &exec);
+
+        let (status, why) = signed().await;
+        assert_eq!(status, 422, "a free place: the hop goes on to enter ({why})");
+        assert!(why.contains("not a unit made here"), "{why}");
+
+        let held: Vec<Slot> = (0..PER_CALLER)
+            .map(|_| world.b.sessions.take("erin").unwrap())
+            .collect();
+        let (status, why) = signed().await;
+        assert_eq!(status, 429, "{why}");
+        assert!(why.contains("erin has 32 exec sessions open"), "{why}");
+        assert_eq!(
+            ask_hop(&a, world.b_port, "erin", "web-0", &exec).await.0,
+            403,
+            "unsigned, while capped"
+        );
+        drop(held);
+
+        let (status, why) = signed().await;
+        assert_eq!(status, 422, "given back: the hop goes on again ({why})");
+    }
+
+    /// The last frame of a command that has ended waits on a client that does not read; a ping arrives
+    /// meanwhile, and its pong queues on the lock behind that frame. When the client reads on, the Status
+    /// and the close arrive and the session ends: the farewell must keep reading the client while it waits
+    /// for the lock (a `listen` that holds the lock, unpolled, would hold the Status back for ever).
+    #[tokio::test]
+    async fn exec_status_arrives_when_a_ping_queues_behind_the_last_frame() {
+        // One frame: the only one is the last, and the pong queues behind it on the lock.
+        const SIZE: usize = 16 << 10;
+        let argv = format!("head -c {SIZE} /dev/zero | tr '\\0' a");
+        let run = Entered::on_host(&["sh", "-c", &argv], None).expect("a process on the host");
+        let (from, mut client_in) = tokio::io::duplex(64);
+        let (server, mut client) = tokio::io::duplex(64);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        // The command has ended, and its first frame waits on the client.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        client_in
+            .write_all(&websocket::encode(Op::Ping, b"ping", Some([1, 2, 3, 4])))
+            .await
+            .unwrap();
+        // The pong queues on the lock behind that frame.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (mut buf, mut output, mut status) = (Vec::new(), Vec::new(), None);
+        let read = async {
+            let mut closed = false;
+            while !closed {
+                let f = frame(&mut client, &mut buf).await;
+                match (f.op, f.payload.split_first()) {
+                    (Op::Binary, Some((1, rest))) => output.extend_from_slice(rest),
+                    (Op::Binary, Some((3, rest))) => status = Some(rest.to_vec()),
+                    (Op::Close, _) => closed = true,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .expect("the Status and the close arrive");
+        tokio::time::timeout(Duration::from_secs(20), pumped)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        assert_eq!(output.len(), SIZE, "every byte the command wrote arrives");
+        let status: Value = serde_json::from_slice(&status.expect("a Status before the close")).unwrap();
+        assert_eq!(status["status"], "Success", "{status}");
+    }
+
+    /// The pong to a ping is blocked half-way on a client with almost no room, holding the lock, and the
+    /// command ends meanwhile: the Status waits on that lock. The session reads the client while it waits,
+    /// so when the client reads, the pong, the Status and the close all arrive and the session ends.
+    #[tokio::test]
+    async fn exec_status_arrives_when_the_pong_is_blocked_half_way_as_the_command_ends() {
+        let run = Entered::on_host(&["sh", "-c", "sleep 1"], None).expect("a process on the host");
+        let (from, mut client_in) = tokio::io::duplex(64);
+        let (server, mut client) = tokio::io::duplex(8);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let payload = [7u8; 64];
+        client_in
+            .write_all(&websocket::encode(Op::Ping, &payload, Some([1, 2, 3, 4])))
+            .await
+            .unwrap();
+        // The command ends while the pong waits; the client reads only after that.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (mut buf, mut pongs, mut status) = (Vec::new(), Vec::new(), None);
+        let read = async {
+            let mut closed = false;
+            while !closed {
+                let f = frame(&mut client, &mut buf).await;
+                match (f.op, f.payload.split_first()) {
+                    (Op::Pong, _) => pongs.push(f.payload.clone()),
+                    (Op::Binary, Some((3, rest))) => status = Some(rest.to_vec()),
+                    (Op::Close, _) => closed = true,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .expect("the pong, the Status and the close arrive");
+        tokio::time::timeout(Duration::from_secs(20), pumped)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        assert_eq!(pongs, vec![payload.to_vec()], "the pong arrives whole");
+        let status: Value = serde_json::from_slice(&status.expect("a Status before the close")).unwrap();
+        assert_eq!(status["status"], "Success", "{status}");
+    }
+
+    /// The client goes while the last frame of a command that has ended is waiting on it: the session ends
+    /// (its place is given back with its task), and the command is not left running.
+    #[tokio::test]
+    async fn exec_ends_and_gives_its_place_back_when_the_client_goes_mid_output() {
+        const SIZE: usize = 60 << 10;
+        let argv = format!("head -c {SIZE} /dev/zero | tr '\\0' a");
+        let run = Entered::on_host(&["sh", "-c", &argv], None).expect("a process on the host");
+        let (from, client_in) = tokio::io::duplex(64);
+        let (server, client) = tokio::io::duplex(64);
+        drop(client);
+        drop(client_in);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        tokio::time::timeout(Duration::from_secs(15), pumped)
+            .await
+            .expect("the session ends once the client is gone")
+            .unwrap();
+    }
+
+    /// A terminal whose client fails is hung up on, and given the grace of a hangup before it is killed: the
+    /// shell's HUP trap runs (it leaves a mark), where a kill would leave none (review: the write error
+    /// killed at once).
+    #[tokio::test]
+    async fn exec_tty_whose_client_fails_is_hung_up_on_before_it_is_killed() {
+        let mark = std::env::temp_dir().join(format!("kith-tty-hup-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let script = format!(
+            "trap 'echo hup > {}; exit 0' HUP; while true; do echo x; sleep 0.05; done",
+            mark.display()
+        );
+        let run = Entered::on_host(&["sh", "-c", &script], Some(WINDOW)).expect("a process on a pty");
+        let (from, _client_in) = tokio::io::duplex(64);
+        let (server, client) = tokio::io::duplex(64);
+        drop(client);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        tokio::time::timeout(Duration::from_secs(20), pumped)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        let said = std::fs::read_to_string(&mark).unwrap_or_default();
+        let _ = std::fs::remove_file(&mark);
+        assert_eq!(said.trim(), "hup", "the shell was hung up on before it was killed");
+    }
+
+    /// Once the command has ended, a client that takes none of a frame for `STALL` cuts the stream short, and
+    /// then no writer puts anything more into it: the frame's first part is all the client gets of it (the
+    /// other channel's frame may not follow it, nor the Status). Paused time: the client never reads.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_cut_short_refuses_every_later_writer() {
+        let (server, mut client) = tokio::io::duplex(16);
+        let to = Mutex::new(Link {
+            io: server,
+            broken: false,
+        });
+        let (_ended, mut exited) = watch::channel(true);
+        let first = write_frame(&to, &[7u8; 64], &mut exited, STALL).await;
+        assert!(first.is_err(), "a frame the client does not take is cut short");
+        let second = write_frame(&to, b"other channel", &mut exited, STALL).await;
+        assert!(second.is_err(), "a writer after a cut frame is refused");
+        drop(to);
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(
+            got,
+            vec![7u8; 16],
+            "only what fitting the buffer took of the first frame"
+        );
+    }
+
+    /// While the command runs, a client that takes nothing for longer than `STALL` is only waited for: the
+    /// frame goes out in full once it reads (paused time, as the stall is not counted while running).
+    #[tokio::test(start_paused = true)]
+    async fn while_the_command_runs_a_stalled_client_is_only_waited_for() {
+        let (server, mut client) = tokio::io::duplex(16);
+        let to = Mutex::new(Link {
+            io: server,
+            broken: false,
+        });
+        let (_running, mut exited) = watch::channel(false);
+        let writing = tokio::spawn(async move {
+            let sent = write_frame(&to, &[9u8; 64], &mut exited, STALL).await;
+            (sent, to)
+        });
+        tokio::time::sleep(STALL * 3).await;
+        let mut got = vec![0u8; 64];
+        client.read_exact(&mut got).await.unwrap();
+        let (sent, _to) = writing.await.unwrap();
+        assert!(sent.is_ok(), "no stall is counted while the command runs");
+        assert_eq!(got, vec![9u8; 64]);
+    }
+
+    /// Once the command has ended, what its pipes hold is waited for a total of `DRAIN`, not counting the
+    /// client's time: a program it started that keeps a pipe and writes a little every 100 ms cannot hold
+    /// the Status back (a read of its own each time would never end the session).
+    #[tokio::test]
+    async fn exec_ends_when_a_program_it_started_keeps_writing_after_the_command_ends() {
+        let argv = "(while true; do echo tick; sleep 0.1; done) & echo started";
+        let run = Entered::on_host(&["sh", "-c", argv], None).expect("a process on the host");
+        let (from, _client_input) = tokio::io::duplex(64);
+        let (server, mut client) = tokio::io::duplex(1 << 16);
+        let (_stop_tx, stop) = watch::channel(false);
+        let started = tokio::time::Instant::now();
+        let pumped = tokio::spawn(async move { pump(from, server, run, false, stop).await });
+        let (mut buf, mut output, mut status) = (Vec::new(), Vec::new(), None);
+        let read = async {
+            let mut closed = false;
+            while !closed {
+                let f = frame(&mut client, &mut buf).await;
+                match (f.op, f.payload.split_first()) {
+                    (Op::Binary, Some((1, rest))) => output.extend_from_slice(rest),
+                    (Op::Binary, Some((3, rest))) => status = Some(rest.to_vec()),
+                    (Op::Close, _) => closed = true,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .expect("the session ends although a grandchild keeps writing");
+        let took = started.elapsed();
+        let _ = tokio::time::timeout(Duration::from_secs(10), pumped).await;
+        assert!(output.starts_with(b"started"), "{:?}", String::from_utf8_lossy(&output));
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        let status: Value = serde_json::from_slice(&status.expect("a Status before the close")).unwrap();
+        assert_eq!(status["status"], "Success", "{status}");
+    }
+
+    /// A client that takes nothing after the command has ended, for longer than a stall, gets no more of
+    /// the output once a frame is cut short: the rest of it, the Status included, is not sent, so no byte
+    /// of the other channel is put inside a frame of this one (the two pipes share the one client).
+    #[tokio::test]
+    async fn exec_cut_short_mid_frame_sends_nothing_after_the_cut() {
+        const SIZE: usize = 60 << 10;
+        let argv = format!("head -c {SIZE} /dev/zero | tr '\\0' a; head -c {SIZE} /dev/zero | tr '\\0' b >&2");
+        let run = Entered::on_host(&["sh", "-c", &argv], None).expect("a process on the host");
+        let (from, _client_input) = tokio::io::duplex(64);
+        let (server, mut client) = tokio::io::duplex(1 << 12);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(async move { pump(from, server, run, false, stop).await });
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), client.read_to_end(&mut rest))
+            .await
+            .expect("the stream ends")
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), pumped).await;
+        let mut at = 0;
+        while let Ok(Some((frame, used))) = websocket::decode(&rest[at..], false, FRAME_MAX) {
+            at += used;
+            let (channel, data) = frame.payload.split_first().expect("a channel");
+            assert!(
+                *channel == 1 || *channel == 2,
+                "a frame of channel {channel} before the cut"
+            );
+            let letter = if *channel == 1 { b'a' } else { b'b' };
+            assert!(
+                data.iter().all(|b| *b == letter),
+                "a frame of channel {channel} holds other bytes"
+            );
+        }
+        let letters: std::collections::BTreeSet<u8> = rest[at..]
+            .iter()
+            .copied()
+            .filter(|b| *b == b'a' || *b == b'b')
+            .collect();
+        assert!(
+            letters.len() <= 1,
+            "the cut frame holds the bytes of both channels: {letters:?}"
+        );
+        assert!(!rest.is_empty(), "some of the output came before the stall");
+    }
+
+    /// While the command runs, a client that takes nothing for longer than a stall is only waited for: a
+    /// stall is counted from the command's end (`STALL`), so the client gets all the output, then the Status.
+    #[tokio::test]
+    async fn exec_waits_for_a_client_that_pauses_while_the_command_runs() {
+        const SIZE: usize = 60 << 10;
+        let argv = format!("head -c {SIZE} /dev/zero | tr '\\0' a; sleep 12");
+        let run = Entered::on_host(&["sh", "-c", &argv], None).expect("a process on the host");
+        let (from, _client_input) = tokio::io::duplex(64);
+        let (server, mut client) = tokio::io::duplex(1 << 12);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(async move { pump(from, server, run, false, stop).await });
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let (mut buf, mut output, mut status) = (Vec::new(), Vec::new(), None);
+        loop {
+            let f = frame(&mut client, &mut buf).await;
+            match (f.op, f.payload.split_first()) {
+                (Op::Binary, Some((1, rest))) => output.extend_from_slice(rest),
+                (Op::Binary, Some((3, rest))) => status = Some(rest.to_vec()),
+                (Op::Close, _) => break,
+                _ => {}
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), pumped).await;
+        assert_eq!(output.len(), SIZE, "every byte the command wrote arrives");
+        let status: Value = serde_json::from_slice(&status.expect("a Status before the close")).unwrap();
+        assert_eq!(status["status"], "Success", "{status}");
+    }
+
+    /// A process writes 60 KiB and ends with 0, and a client that reads only after 3 seconds (its
+    /// connection holds little) still gets all of it, then the Status and the close: the end of the
+    /// output is not dropped when the process ends before the client takes it (AF2, `pump`'s drain
+    /// gave the pipes 2 seconds in all, and a write cut short by that left the frames broken).
+    #[tokio::test]
+    async fn exec_sends_the_end_of_the_output_to_a_client_that_reads_late() {
+        const SIZE: usize = 60 << 10;
+        let argv = format!("head -c {SIZE} /dev/zero | tr '\\0' a");
+        let run = Entered::on_host(&["sh", "-c", &argv], None).expect("a process on the host");
+        // The client's input stays open and silent: the session is neither ended by it nor by its end.
+        let (from, _client_input) = tokio::io::duplex(64);
+        let (server, mut client) = tokio::io::duplex(1 << 12);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(async move {
+            pump(from, server, run, false, stop).await;
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut buf = Vec::new();
+        let mut output = Vec::new();
+        let mut status = None;
+        let mut closed = false;
+        while !closed {
+            let f = frame(&mut client, &mut buf).await;
+            match (f.op, f.payload.split_first()) {
+                (Op::Binary, Some((1, rest))) => output.extend_from_slice(rest),
+                (Op::Binary, Some((3, rest))) => status = Some(rest.to_vec()),
+                (Op::Close, _) => closed = true,
+                _ => {}
+            }
+        }
+        assert_eq!(output.len(), SIZE, "every byte the process wrote arrives");
+        assert!(output.iter().all(|&b| b == b'a'), "and they are the process's");
+        let status: Value = serde_json::from_slice(&status.expect("a Status before the close")).unwrap();
+        assert_eq!(status["status"], "Success", "{status}");
+        let _ = tokio::time::timeout(Duration::from_secs(10), pumped).await;
     }
 }

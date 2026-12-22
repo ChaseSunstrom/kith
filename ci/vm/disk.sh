@@ -12,8 +12,14 @@
 # next start from its header and the key in the state; removed, its header is zero and it is
 # listed as nobody's. Another disk file, never named, is byte for byte what it was at the end.
 # Every disk here is a file in this test's own directory, and the node is only a VM.
+# Then (T-1316, on the same node): an add and a remove asked while a 2 GiB add holds the disk verb's
+# turn are refused as busy, and the add finishes; a remove cut at a random moment ends with the disk
+# nobody's and its header zero, whichever side of the erase's rename the cut fell on; a 64 MiB disk
+# with old plaintext on it is refused without --wipe, and added with it overwritten: the plaintext is
+# gone, and every MiB after the header is noise (ADR section 2: the add overwrites the whole disk).
 [ "$time" -gt 1800 ] || time=1800
 known=kithknown0001 signed=kithsigned0001 unknown=kithother0001
+big=kithbig0001 small=kithsmall0001
 
 # (Sparse: 16 GiB of a file that holds what is written. The unknown disk has bytes in it that
 # are not zeros, at its start and its end; the signed one has the mark of a GPT at byte 512.)
@@ -23,12 +29,18 @@ dd if=/dev/urandom of="$work/other.raw" bs=1M count=4 conv=notrunc status=none
 dd if=/dev/urandom of="$work/other.raw" bs=1M count=4 seek=252 conv=notrunc status=none
 truncate -s 64M "$work/signed.raw"
 printf 'EFI PART' | dd of="$work/signed.raw" bs=1 seek=512 conv=notrunc status=none
+# (Zeros, 2 GiB sparse: added without --quick, so it is overwritten through its mapping.)
+# The disk with old data must fit the 64 MiB seed file system after the disk header.
+truncate -s 2G "$work/big.raw"
+yes 'KITH-OLD-PLAINTEXT: the old data a wipe must take away' | head -c $((128 << 20)) >"$work/small.raw"
 other_sum=$(sha256sum <"$work/other.raw")
 signed_sum=$(sha256sum <"$work/signed.raw")
 # (A serial is a property of the device, not of the drive: -device virtio-blk-pci.)
 drives="-drive file=$work/known.raw,format=raw,if=none,id=known,discard=unmap -device virtio-blk-pci,drive=known,serial=$known"
 drives="$drives -drive file=$work/signed.raw,format=raw,if=none,id=signed -device virtio-blk-pci,drive=signed,serial=$signed"
 drives="$drives -drive file=$work/other.raw,format=raw,if=none,id=other -device virtio-blk-pci,drive=other,serial=$unknown"
+drives="$drives -drive file=$work/big.raw,format=raw,if=none,id=big -device virtio-blk-pci,drive=big,serial=$big"
+drives="$drives -drive file=$work/small.raw,format=raw,if=none,id=small -device virtio-blk-pci,drive=small,serial=$small"
 
 field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]], end="")' "$1"; }
 forget() { # PID...: ended and waited for, taken out of $vms (the EXIT trap signals what is left)
@@ -77,6 +89,23 @@ stop_node() { # LOG
     grep -aqF 'reboot: Restarting system' "$work/$1.log" || fail "kithd did not restart the machine ($1) when told"
     ! grep -aqE 'Kernel panic|EXT4-fs error|panicked at' "$work/$1.log" || fail "$1 panicked, or its file system was found broken"
     ! grep -aq 'kithd: the data disk .* is not closed' "$work/$1.log" || fail "a data disk was not closed when $1 restarted"
+}
+
+# As call, for a verb run in the background: the answer in OUT and its status in OUT.code.
+answer_to() { # OUT METHOD PATH [FILE with JSON to send]
+    curl -s -o "$1" -w '%{http_code}' --max-time 900 --cacert "$work/ca.pem" --cert "$work/cert.pem" --key "$work/key.pem" \
+        --resolve "kith:$((port + 1)):127.0.0.1" -X "$2" ${4:+-H 'Content-Type: application/json' --data-binary "@$4"} \
+        "https://kith:$((port + 1))$3" >"$1.code"
+}
+# FILE FROM: every MiB of FILE from byte FROM (a whole MiB) compresses to no less than 99% of its size, so
+# none of it is a usage map, a zero region or a repeat (ADR section 3, item 3).
+entropy_ok() {
+    size=$(stat -c %s "$1") at=$2
+    while [ $((at + (1 << 20))) -le "$size" ]; do
+        packed=$(dd if="$1" bs=1M skip=$((at >> 20)) count=1 status=none | gzip -c | wc -c)
+        [ $((packed * 100)) -ge $((99 * (1 << 20))) ] || return 1
+        at=$((at + (1 << 20)))
+    done
 }
 
 # The installer, on a blank disk, with the state encrypted; and no data disk yet, so none to choose.
@@ -164,6 +193,32 @@ until call GET /v1/disks/n1 && [ "$code" = 200 ]; do
 done
 [ "$(of "$known")" = "known mounted $id" ] || fail "the disk is not listed as mounted after the restart: $(of "$known")"
 
+# A verb meanwhile: the 2 GiB add is overwritten through its mapping, which takes a while, and holds the one
+# turn all the while. Once its entry shows in the audit log, an add and a remove asked during it are refused
+# as busy, and the add finishes, mounted.
+printf '{"serial":"%s","quick":false}' "$big" >"$work/add-big.json"
+answer_to "$work/big.out" POST /v1/disks/n1 "$work/add-big.json" &
+bigpid=$!
+tries=0
+until call GET '/v1/audit?tail=100' && grep -aqF 'disk add started' "$work/answer"; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 120 ] || fail "the add of the 2 GiB disk never began: $(cat "$work/answer")"
+    sleep 0.5
+done
+call POST /v1/disks/n1 "$work/add-known.json" || fail "no answer to an add asked during another verb"
+[ "$code" = 409 ] || fail "an add asked while a disk verb runs was not refused ($code: $(cat "$work/answer"))"
+grep -aqF 'another disk verb is running' "$work/answer" || fail "the refusal of an add during a verb does not say so: $(cat "$work/answer")"
+call DELETE "/v1/disks/n1/$id" || fail "no answer to a remove asked during another verb"
+[ "$code" = 409 ] || fail "a remove asked while a disk verb runs was not refused ($code: $(cat "$work/answer"))"
+grep -aqF 'another disk verb is running' "$work/answer" || fail "the refusal of a remove during a verb does not say so: $(cat "$work/answer")"
+wait "$bigpid" || true
+[ "$(cat "$work/big.out.code")" = 200 ] || fail "the 2 GiB add did not finish ($(cat "$work/big.out.code"): $(cat "$work/big.out"))"
+grep -aqE '"mounted": *true' "$work/big.out" || fail "the 2 GiB disk was not mounted when added: $(cat "$work/big.out")"
+big_id=$(field id <"$work/big.out")
+[ "${#big_id}" = 32 ] || fail "the 2 GiB add gave no id: $(cat "$work/big.out")"
+[ "$(stat -c %s "$work/big.raw")" = $((2 << 30)) ] || fail "the 2 GiB disk file changed its size"
+echo "vm.sh: ok: an add and a remove asked while a 2 GiB add held the disk verb's turn were refused as busy, and the add finished mounted"
+
 # The remove: unmounted, its mapping gone, its header zero, its key forgotten; nobody's again.
 call DELETE "/v1/disks/n1/$id" || fail "no answer to removing the disk"
 [ "$code" = 200 ] || fail "the disk was not removed ($code: $(cat "$work/answer"))"
@@ -175,7 +230,54 @@ call DELETE "/v1/disks/n1/$id" || fail "no answer to removing the disk twice"
 call GET '/v1/audit?tail=100' || fail "the audit log could not be read"
 grep -aqF 'disk remove' "$work/answer" || fail "the remove left no entry in the audit log"
 grep -aqF "Serial/$known" "$work/answer" || fail "the remove's entry in the audit log does not name the disk's serial"
-stop_node n1b
+
+# A remove cut at a moment the test does not pick: the node is killed (a power cut) as the remove of the 2 GiB
+# disk starts. Started again, the disk is either still mounted (the cut came before its entry was renamed, so the
+# remove is asked again) or nobody's, its header zero: a cut after the rename is finished by the boot.
+answer_to "$work/rmbig.out" DELETE "/v1/disks/n1/$big_id" &
+rmpid=$!
+kill "$n1"
+wait "$n1" 2>/dev/null || true
+forget "$n1"
+wait "$rmpid" 2>/dev/null || true
+node n1x
+hears n1x 'kithd: init: state on /dev/dm-'
+end=$(($(date +%s) + time))
+until call GET /v1/disks/n1 && [ "$code" = 200 ]; do
+    [ "$(date +%s)" -lt "$end" ] || fail "n1 did not answer after the cut"
+    sleep 1
+done
+case $(of "$big") in
+    "known "*)
+        call DELETE "/v1/disks/n1/$big_id" || fail "no answer to removing the 2 GiB disk after the cut"
+        [ "$code" = 200 ] || fail "the 2 GiB disk was not removed after the cut ($code: $(cat "$work/answer"))"
+        # DELETE returned its own result. Read the disk list again before checking its state.
+        listed
+        ;;
+esac
+[ "$(of "$big")" = "unknown not ours " ] || fail "the 2 GiB disk is not nobody's after a cut remove: $(of "$big")"
+cmp -s -n 4096 "$work/big.raw" /dev/zero || fail "the 2 GiB disk's header is not zero after a cut remove"
+echo "vm.sh: ok: a remove of a 2 GiB disk cut by a power cut ended with the disk nobody's and its header zero, whichever side of the erase's rename the cut fell on"
+
+# A disk with old data on it: refused without --wipe, which the answer says; with --wipe it is added overwritten.
+# Its header is on it, the old plaintext is not in the file, and every MiB after the header is noise.
+printf '{"serial":"%s","quick":false}' "$small" >"$work/add-small.json"
+call POST /v1/disks/n1 "$work/add-small.json" || fail "no answer to adding a disk with data on it"
+[ "$code" = 409 ] || fail "a disk with data on it was added without --wipe ($code: $(cat "$work/answer"))"
+if grep -aqF 'not zero' "$work/answer" && grep -aqF -- '--wipe' "$work/answer"; then :; else fail "the refusal does not say the disk has data and how to go past it: $(cat "$work/answer")"; fi
+[ "$(grep -caF 'KITH-OLD-PLAINTEXT' "$work/small.raw")" -gt 0 ] || fail "the disk refused was written to"
+printf '{"serial":"%s","wipe":true,"quick":false}' "$small" >"$work/add-small-wipe.json"
+call POST /v1/disks/n1 "$work/add-small-wipe.json" || fail "no answer to adding the disk with --wipe"
+[ "$code" = 200 ] || fail "the disk with data on it was not added with --wipe ($code: $(cat "$work/answer"))"
+grep -aqE '"mounted": *true' "$work/answer" || fail "the wiped disk was not mounted: $(cat "$work/answer")"
+small_id=$(field id <"$work/answer")
+[ "$(head -c 12 "$work/small.raw")" = 'kith-disk v1' ] || fail "the wiped disk has no kith-disk header after the add"
+call DELETE "/v1/disks/n1/$small_id" || fail "no answer to removing the wiped disk"
+[ "$code" = 200 ] || fail "the wiped disk was not removed ($code: $(cat "$work/answer"))"
+stop_node n1x
+! grep -aqF 'KITH-OLD-PLAINTEXT' "$work/small.raw" || fail "the old plaintext is still in the disk file after the wipe"
+entropy_ok "$work/small.raw" $((1 << 20)) || fail "a MiB of the wiped disk after its header is not noise (a usage map, a zero or a repeat)"
+echo "vm.sh: ok: a disk with old data refused without --wipe, which says so; with --wipe, added overwritten: the old plaintext is gone from the disk file and every MiB after its header is noise"
 node n1c
 hears n1c 'kithd: data disks: known: none; unknown: '
 stop_node n1c

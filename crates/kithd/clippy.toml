@@ -1,0 +1,7 @@
+# kithd unpacks an image through its root part, so the pulls that unpack in this process are
+# not for it. Its own pull (controller.rs) goes through `pull_with`; a test that must pull
+# here says so with an allow, on its module.
+disallowed-methods = [
+    { path = "kith_runtime::ImageStore::pull", reason = "unpacks in this process; kithd pulls with pull_with, which unpacks through its root part" },
+    { path = "kith_runtime::ImageStore::pull_signed", reason = "unpacks in this process; kithd pulls with pull_with, which unpacks through its root part" },
+]

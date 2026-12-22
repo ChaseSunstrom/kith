@@ -999,7 +999,7 @@ fn workflows_kubectl_exec_and_cp_run_in_the_replica() {
         }
         let status = cluster.kith(&["get", &format!("workload/{web}"), "-o", "json"]);
         if status.contains("cgroup error") {
-            eprintln!("::warning title=SKIP::SKIP (not a pass): this host's cgroup takes no container");
+            kith_runtime::skip_note("this host's cgroup takes no container");
             return;
         }
         assert!(
@@ -1032,6 +1032,27 @@ fn workflows_kubectl_exec_and_cp_run_in_the_replica() {
         out.len(),
         big.len()
     );
+    // Twenty-four execs of one caller at once (T-1609): each is told its own two lines and exit status 3,
+    // and none is refused with a 429. The per-caller cap is what a lower value of PER_CALLER would hit.
+    let pod: &str = &web0;
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..24)
+            .map(|n| {
+                let cluster = &cluster;
+                scope.spawn(move || {
+                    let script = format!("echo start-{n}; sleep 5; echo end-{n}; exit 3");
+                    (n, cluster.kubectl(&["exec", pod, "--", "sh", "-c", &script]))
+                })
+            })
+            .collect();
+        for run in runs {
+            let (n, (ok, out, err)) = run.join().unwrap();
+            assert!(
+                !ok && out == format!("start-{n}\nend-{n}\n") && err.contains("exit code 3") && !err.contains("429"),
+                "exec {n}: ok {ok} out {out:?} err {err:?}"
+            );
+        }
+    });
     // cp up, then down.
     cluster.write("up.txt", "uploaded\n");
     cluster.ok(&["cp", "up.txt", &format!("{web0}:/tmp/up.txt")]);
@@ -1700,8 +1721,7 @@ fn access_is_kiths_own_and_the_kubernetes_api_is_no_way_past_it() {
 fn access_first_exec_attach_and_cp_are_refused_before_any_upgrade() {
     // Without a delegated cgroup kithd runs no workloads ("workloads will not run"), so the pods
     // of the Deployment and the Job never appear.
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return;
     }
     let cluster = Cluster::boot("kube-exec-access");
@@ -1965,8 +1985,7 @@ const FORWARD: [&str; 5] = [
 /// A cluster with a Deployment in `team` (its unique name returned), and bob who may get it and carol who may also run
 /// in it; `None`, said, without a delegated cgroup, where kithd runs no workloads (a kith Job's pod).
 fn with_team(test: &str) -> Option<(Cluster, String)> {
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return None;
     }
     Some(with_team_as(test, false))
@@ -2169,7 +2188,7 @@ fn with_running(test: &str, host: bool) -> Option<(Cluster, String)> {
     );
     cluster.write("tool.yaml", &tool);
     cluster.kith(&["apply", "-f", "tool.yaml"]);
-    // A host whose cgroup takes no container (CI's runner, delegated or not) never runs the tool: skip, as exec does.
+    // A host whose cgroup takes no container (CI's runner, outside the user's scope) never runs the tool: skip, as exec does.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let held = cluster.held(&format!("workload/team/{name}"));
@@ -2180,11 +2199,7 @@ fn with_running(test: &str, host: bool) -> Option<(Cluster, String)> {
         // A container's create says "cgroup error"; an exec unit's says it could not make its dir under /sys/fs/cgroup
         // (CI: "failed to create dir /sys/fs/cgroup/system.slice/kith-w_team_<tool>_0_main: Permission denied").
         if status.contains("cgroup error") || status.contains("failed to create dir /sys/fs/cgroup") {
-            // Straight to stderr: the harness captures eprintln! and drops a passing test's output.
-            let _ = writeln!(
-                std::io::stderr(),
-                "::warning title=SKIP::SKIP (not a pass): this host's cgroup takes no unit"
-            );
+            kith_runtime::skip_note("this host's cgroup takes no unit");
             return None;
         }
         assert!(Instant::now() < deadline, "{name}-0 to run: not within 60 s\n{status}");
@@ -2265,8 +2280,7 @@ fn workflows_kubectl_port_forward_carries_bytes_both_ways() {
         return;
     }
     // Without a delegated cgroup kithd runs no workloads, so the unique("tool") Workload's pod never runs (CI's runner).
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return;
     }
     let Some((cluster, tool)) = with_running("kube-forward-bytes", true) else {
@@ -2296,8 +2310,7 @@ fn workflows_kubectl_port_forward_ends_a_silent_stream_and_bounds_its_streams() 
         return;
     }
     // Without a delegated cgroup kithd runs no workloads, so the unique("tool") Workload's pod never runs (CI's runner).
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return;
     }
     let Some((cluster, tool)) = with_running("kube-forward-bound-streams", true) else {
@@ -2336,8 +2349,7 @@ fn workflows_kubectl_port_forward_does_not_reach_the_host_through_a_pod_that_is_
         return;
     }
     // Without a delegated cgroup kithd runs no workloads, so the unique("tool") Workload's pod never runs (CI's runner).
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return;
     }
     let Some((cluster, tool)) = with_running("kube-forward-not-made", false) else {
@@ -2418,8 +2430,7 @@ fn workflows_kubectl_port_forward_asks_the_right_again_for_each_connection() {
         return;
     }
     // Without a delegated cgroup kithd runs no workloads, so the unique("tool") Workload's pod never runs (CI's runner).
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return;
     }
     let Some((cluster, tool)) = with_running("kube-forward-recheck", true) else {

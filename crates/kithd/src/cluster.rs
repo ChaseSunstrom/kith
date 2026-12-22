@@ -6,9 +6,9 @@
 //! GET  /v1/ca/mdns                     -> the .kith.local root (PEM)   local socket only (`kith ca export --mdns`)
 //! GET  /v1/ca/lan                      -> the LAN CA certificate (PEM)   local socket only (`kith ca export`)
 //! POST /v1/join {token, name, port}    -> {ca, cert, key}              no certificate needed
-//! POST /v1/claim {token, name}         -> {ca, cert, key}              no certificate needed
+//! POST /v1/claim {token, name, publicKey?} -> {ca, cert, key?}        no certificate needed
 //! POST /v1/tokens                      -> {token}                      local socket, or an Identity that may apply Nodes, Roles and RoleBindings
-//! POST /v1/identities/<name>/certificate -> {ca, cert, key}            local socket only
+//! POST /v1/identities/<name>/certificate {publicKey?} -> {ca, cert, key?}   local socket only
 //! GET  /v1/cluster                    -> {node, leader, voters, learners, applied, mesh}   local socket only
 //! GET  /v1/clock                       -> this node's time, microseconds since 1970   members only (`clock`)
 //! ```
@@ -995,19 +995,44 @@ async fn lan_ca(State(shared): State<Arc<Shared>>) -> Result<String, Refusal> {
 pub(crate) const CA_ELSEWHERE: &str =
     "only the node that holds the cluster CA key can do this: the one the cluster was started on";
 
-/// A certificate and key for the Identity `name`, which is made if it is not there. Its
-/// `publicKey` becomes this key: a certificate it had before stops standing for it.
+/// A certificate for the Identity `name`, which is made if it is not there. Its `publicKey`
+/// becomes the key the admin sent in the body (`{"publicKey": PEM}`: a key the person made, which
+/// never leaves them, so the reply has no key), or else a key this node makes, which the reply
+/// carries (a request with no body, as older clients make). A certificate it had before stops
+/// standing for it.
 async fn certificate(
     State(shared): State<Arc<Shared>>,
     axum::extract::Path(name): axum::extract::Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Joined>, Refusal> {
-    issue(&shared, &name, Vec::new(), crate::access::Caller::Admin, "certificate").await
+    let public = match body.is_empty() {
+        true => None,
+        false => Some(certificate_key(&body).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?),
+    };
+    let caller = crate::access::Caller::Admin;
+    issue(&shared, &name, Vec::new(), caller, "certificate", public.as_deref()).await
+}
+
+/// The `publicKey` a certificate request's body names: the one field, a string.
+pub(crate) fn certificate_key(body: &[u8]) -> Result<String, String> {
+    let said: serde_json::Value = serde_json::from_slice(body).map_err(|e| format!("the body is not JSON: {e}"))?;
+    let fields: Vec<(&String, &serde_json::Value)> = said.as_object().map_or(Vec::new(), |o| o.iter().collect());
+    match fields.as_slice() {
+        [(name, key)] if name.as_str() == "publicKey" => match key.as_str() {
+            Some(key) => Ok(key.to_string()),
+            None => Err("publicKey is not a string".into()),
+        },
+        _ => Err("the body is {\"publicKey\": PEM}, or nothing".into()),
+    }
 }
 
 #[derive(Deserialize)]
 struct ClaimRequest {
     token: String,
     name: String,
+    /// The key the claimant made (PEM), if it made one: none makes a key here.
+    #[serde(default, rename = "publicKey")]
+    public_key: Option<String>,
 }
 
 /// The cluster's first admin, on a node nobody can log in to (kith OS): whoever sends the
@@ -1021,6 +1046,11 @@ async fn claim(State(shared): State<Arc<Shared>>, Json(request): Json<ClaimReque
         return Err(refuse(StatusCode::FORBIDDEN, refused));
     }
     pki::valid_name(&request.name).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    // A key the claimant sent is checked before the token is spent: a malformed one is refused with
+    // the token still good.
+    if let Some(public) = &request.public_key {
+        pki::Ca::check_user_key(public).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    }
     // Only a cluster nobody administers yet: a token printed before the socket's admin
     // made an Identity must not give that Identity's name, or a Role, to someone else.
     if claimed(&shared) {
@@ -1040,7 +1070,8 @@ async fn claim(State(shared): State<Arc<Shared>>, Json(request): Json<ClaimReque
     ]);
     let grant = serde_json::from_value(grant).expect("a Role and a RoleBinding with valid names");
     let caller = crate::access::Caller::Identity(request.name.clone());
-    let done = issue(&shared, &request.name, grant, caller, "claim").await;
+    let public = request.public_key.as_deref();
+    let done = issue(&shared, &request.name, grant, caller, "claim", public).await;
     // (The token is spent: where nothing came of it, the console gets another.)
     let done = done.inspect_err(|_| offer_claim(&shared))?;
     eprintln!("kithd: {} claimed this cluster: it may do everything", request.name);
@@ -1071,27 +1102,78 @@ pub fn offer_claim(shared: &Shared) {
     }
 }
 
-/// A certificate for Identity `name`, applied together with `more` (what it is granted).
+/// What a certificate request answers when its entry is refused for a nonce used already, after a
+/// retry: the first try may have been logged, so it is success where the Identity holds the key that
+/// was sent, and says so where it does not. Any other refusal is said as it is.
+pub(crate) fn settled_after_retry(
+    store: &kith_api::store::Store,
+    name: &str,
+    public: &str,
+    error: &str,
+) -> Result<(), String> {
+    if !error.contains("was seen already") {
+        return Err(error.to_string());
+    }
+    let held = store
+        .get(&format!("Identity/{name}"))
+        .and_then(|identity| identity.spec["publicKey"].as_str());
+    match held == Some(public) {
+        true => Ok(()),
+        false => Err(format!(
+            "{error}: the first try may have taken effect, and {name} does not hold the key sent yet here: \
+             run the command again to see"
+        )),
+    }
+}
+
+/// A certificate for Identity `name`, applied together with `more` (what it is granted). For the
+/// key `public` (PEM) a person made, it is signed and the reply has no key; else a key is made here.
 async fn issue(
     shared: &Arc<Shared>,
     name: &str,
     more: Vec<kith_api::Resource>,
     caller: crate::access::Caller,
     what: &str,
+    public: Option<&str>,
 ) -> Result<Json<Joined>, Refusal> {
     let cluster = cluster(shared)?;
     let Some(ca) = &cluster.ca else {
         return Err(refuse(StatusCode::CONFLICT, CA_ELSEWHERE));
     };
-    let issued = ca.issue_user(name);
-    let (cert, key, public) = issued.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    // A signed request's key is an entry the members take only from KEY_SENT_FORMAT: refused here,
+    // before anything is written, while this cluster is below it. (An unsigned request is a bare
+    // Apply, which every build decides alike: it is not refused.)
+    if public.is_some() && crate::access_sign::current().is_some() {
+        let format = kith_store::format_of(&shared.store.lock().expect("a handler panicked holding the store").store);
+        if format < crate::access_sign::KEY_SENT_FORMAT {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                crate::access_sign::key_sent_refusal(format),
+            ));
+        }
+    }
+    let (cert, key, public) = match public {
+        Some(public) => {
+            let cert = ca.issue_user_key(name, public);
+            (
+                cert.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?,
+                None,
+                public.to_string(),
+            )
+        }
+        None => {
+            let issued = ca.issue_user(name);
+            let (cert, key, public) = issued.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+            (cert, Some(key), public)
+        }
+    };
     let key_of = format!("Identity/{name}");
     let identity = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         state.store.get(&key_of).cloned()
     };
     let mut identity = identity.unwrap_or_else(|| crate::access_sign::new_identity(name));
-    identity.spec["publicKey"] = public.into();
+    identity.spec["publicKey"] = public.clone().into();
     let resources = std::iter::once(identity).chain(more).collect();
     // (As the admin's, not this node's own: a control node that is not the leader passes it on,
     // and the leader holds a node's own writes to what it holds. `claim` cannot be the Identity's
@@ -1109,12 +1191,21 @@ async fn issue(
         .await;
     let said = done.as_ref().map(drop).map_err(ToString::to_string);
     shared.audit.record(&caller, what, vec![key_of], said);
-    done.map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // A nonce used already is a retry whose first try may have been logged: settled by the key the
+    // Identity holds, else said as it may be.
+    let settled = match &done {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let state = shared.store.lock().expect("a handler panicked holding the store");
+            settled_after_retry(&state.store, name, &public, &e.to_string())
+        }
+    };
+    settled.map_err(|why| refuse(StatusCode::INTERNAL_SERVER_ERROR, why))?;
     let ca = cluster.me.ca.clone();
     Ok(Json(Joined {
         ca,
         cert,
-        key,
+        key: key.unwrap_or_default(),
         peers: Vec::new(),
         view: None,
     }))
@@ -1246,7 +1337,8 @@ async fn made(
 
 /// `/v1/netboot`: GET says whether this node answers machines that start from the
 /// network; PUT turns it on (the body is the network boot file; `?macs=` the cards'
-/// addresses, with commas, `minutes=` and `disk=`); DELETE turns it off. See netboot.rs.
+/// addresses, with commas, `minutes=`, `disk=` and `card=` the one card that answers); DELETE
+/// turns it off. See netboot.rs.
 /// It makes join tokens and has machines erase their disks: for who may make tokens.
 pub async fn netboot(
     State(shared): State<Arc<Shared>>,
@@ -1296,7 +1388,11 @@ pub async fn netboot(
             let encrypt = asked.get("encrypt").is_some_and(|encrypt| encrypt == "true");
             // (Only a node started with `--mesh`: a machine given the flag could not follow the Cluster's switch.)
             let mesh = shared.mesh_flag.load(std::sync::atomic::Ordering::Relaxed);
-            netboot::on(image.to_vec(), machines, minutes, disk, encrypt, mesh, || {
+            // (`card=` names the one card netboot answers on; without it, every card with an address does.
+            // An empty name is no card: netboot refuses it, rather than answering on all of them.)
+            let card = asked.get("card").map(String::as_str);
+            let install = netboot::Install { disk, encrypt, mesh };
+            netboot::on(image.to_vec(), machines, minutes, install, card, || {
                 cluster.tokens.mint(&ca.cert, Some(&cluster.me), pki::Lets::Control)
             })
             .await
@@ -1356,6 +1452,8 @@ pub struct OnMesh {
 pub struct Joined {
     pub ca: String,
     pub cert: String,
+    /// Empty where the key was the person's own (a certificate for the key they sent): not sent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
     /// For a node that roams: the nodes on the mesh (`name`, `key`, `endpoint`), to call
     /// before it has the store.
@@ -3120,6 +3218,50 @@ mod tests {
     use crate::access::Caller;
     use axum::body::{Body, Bytes};
     use futures_util::stream;
+
+    /// (T-1407) A certificate request's body names one key: `{"publicKey": PEM}`, and nothing else
+    /// is read as one (a body with another field is refused, not taken for the key alone).
+    /// (Retry) A nonce used already, after a retry, is success where the Identity holds the key that
+    /// was sent (the first try was logged), and says the first try may have taken effect where it
+    /// does not hold it yet. Another refusal is said as it is.
+    #[test]
+    fn a_used_nonce_after_a_retry_is_success_only_where_the_key_is_held() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem();
+        let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem();
+        let quoted = serde_json::to_string(&key).unwrap();
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {{name: alice}}\nspec: {{publicKey: {quoted}}}\n"
+        );
+        let mut store = kith_api::store::Store::default();
+        store
+            .apply(kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap())
+            .unwrap();
+        let used =
+            "refused: a signed entry: the nonce 00112233445566778899aabbccddee01 of local socket was seen already";
+        assert!(
+            settled_after_retry(&store, "alice", &key, used).is_ok(),
+            "held: success"
+        );
+        let unsettled = settled_after_retry(&store, "alice", &other, used).unwrap_err();
+        assert!(unsettled.contains("may have taken effect"), "{unsettled}");
+        assert_eq!(
+            settled_after_retry(&store, "alice", &key, "not a nonce").unwrap_err(),
+            "not a nonce"
+        );
+    }
+
+    #[test]
+    fn a_certificate_request_names_exactly_its_public_key() {
+        assert_eq!(certificate_key(br#"{"publicKey":"PEM"}"#).unwrap(), "PEM");
+        assert!(certificate_key(br#"{"publicKey":"PEM","name":"mallory"}"#).is_err());
+        assert!(certificate_key(br#"{"publicKey":7}"#).is_err());
+        assert!(certificate_key(b"PEM").is_err());
+        assert!(certificate_key(br#"{"key":"PEM"}"#).is_err());
+    }
     use std::collections::BTreeMap;
     use std::convert::Infallible;
     use std::sync::atomic::{AtomicBool, Ordering};

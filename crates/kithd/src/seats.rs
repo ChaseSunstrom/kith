@@ -237,6 +237,9 @@ pub struct Memory {
     inputs: BTreeMap<String, std::fs::File>,
     /// Input paths that were refused (and said so), so the reason is said once.
     refused: std::collections::BTreeSet<String>,
+    /// Input paths whose open failed for a reason other than there being none: said once, and
+    /// opened again at each look, as a refusal that may pass is not for good.
+    said: std::collections::BTreeSet<String>,
     /// Tests only: a regular file stands in for an input, so the device checks are skipped.
     #[cfg(test)]
     lax: bool,
@@ -295,12 +298,14 @@ impl Memory {
                 // (Not there yet: looked for again next round. Any other failure, once.)
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
                 Err(e) => {
-                    if self.refused.insert(path.to_string()) {
+                    // (Not refused for good: the open is tried again at the next look.)
+                    if self.said.insert(path.to_string()) {
                         eprintln!("kithd: seats: {path} cannot be opened: {e}");
                     }
                     return false;
                 }
             };
+            self.said.remove(path);
             // (Opened without a wait, so a node that is not an input could not hold this up; and
             // what was opened is looked at, not what the name said: nothing else is ever read.)
             let real = std::fs::canonicalize(path).ok();
@@ -423,6 +428,7 @@ fn round(plans: &[Plan], proc: &Path, memory: &mut Memory, now: u64) -> Vec<(Str
     let paths: Vec<&String> = plans.iter().flat_map(|plan| &plan.inputs).collect();
     memory.inputs.retain(|path, _| paths.contains(&path));
     memory.refused.retain(|path| paths.contains(&path));
+    memory.said.retain(|path| paths.contains(&path));
     let mut writes = Vec::new();
     for plan in plans {
         let name = plan.seat.metadata.name.clone();
@@ -861,14 +867,41 @@ spec:
     fn an_input_that_cannot_be_opened_is_said_once_and_a_missing_one_is_looked_for_again() {
         use std::os::unix::fs::PermissionsExt;
         let mut tv = Tv::new("denied");
-        tv.memory = Memory::default();
+        tv.memory = Memory::stand_in();
         let gone = tv.dir.join("input/event9").to_string_lossy().into_owned();
-        assert!(!tv.memory.touched(&gone) && tv.memory.refused.is_empty());
+        assert!(!tv.memory.touched(&gone) && tv.memory.refused.is_empty() && tv.memory.said.is_empty());
+        // (The mode refuses the open only for a user who is not root: as root the open succeeds. The
+        // symlink test below covers the retry without it.)
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
         let path = tv.dir.join("input/event0");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let path = path.to_string_lossy().into_owned();
         assert!(!tv.memory.touched(&path));
-        assert!(tv.memory.refused.contains(&path));
+        // Said once, and not refused for good: (as root the mode would not refuse it at all).
+        assert!(tv.memory.said.contains(&path) && !tv.memory.refused.contains(&path));
+        // Readable again: opened at the next look.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!tv.memory.touched(&path));
+        assert!(tv.memory.inputs.contains_key(&path) && !tv.memory.said.contains(&path));
+    }
+
+    /// An open that fails for a reason other than there being no file (a symlink, which the
+    /// O_NOFOLLOW open refuses) does not stop the input being read once it is there as a file.
+    #[test]
+    fn an_input_whose_open_failed_is_read_when_it_is_there_at_a_later_look() {
+        let mut tv = Tv::new("retry");
+        tv.memory = Memory::stand_in();
+        let target = tv.dir.join("input/target");
+        std::fs::write(&target, b"x").unwrap();
+        let path = tv.dir.join("input/event5");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        assert!(!tv.memory.touched(&path));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"x").unwrap();
+        assert!(tv.memory.touched(&path));
     }
 
     #[test]

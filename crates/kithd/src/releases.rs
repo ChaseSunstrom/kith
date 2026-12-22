@@ -1143,6 +1143,14 @@ pub fn writer_may(store: &Store, owner: &Resource, resources: &[Resource], gone:
     use crate::access::{Caller, Grants};
     use kith_api::kinds::Verb;
     let key = owner.key();
+    // (A node's key is no kind a Source or a Release makes, whoever applied it: a node writes its
+    // own, and the `kith node` verbs the rest, T-1339.)
+    if let Some(node_key) = resources.iter().find(|resource| resource.kind == "NodeKey") {
+        return Err(format!(
+            "{key} may not make {}: a node's key is written by the node and by the `kith node` verbs",
+            node_key.key()
+        ));
+    }
     let Some(writer) = owner.metadata.annotations.get(WRITER) else {
         return Err(format!(
             "nobody is written down as having applied {key} (it was applied before kithd wrote that down), \
@@ -1176,10 +1184,13 @@ pub fn writer_may(store: &Store, owner: &Resource, resources: &[Resource], gone:
     let taken = gone
         .iter()
         .map(|at| (at.clone(), crate::api::right_of(Verb::Delete, at)));
+    // The decision the API makes too (`api::unheld`): a stored pseudo-right is held by no one.
+    let stored = crate::api::stored_unconfined(store);
     let mut asked = made.chain(taken);
-    match asked
-        .find(|(_, (verb, kind, namespace, name))| !grants.may(verb, kind, namespace.as_deref(), name.as_deref()))
-    {
+    match asked.find(|(_, right)| {
+        crate::api::held_by_stored(right, stored)
+            || !grants.may(&right.0, &right.1, right.2.as_deref(), right.3.as_deref())
+    }) {
         Some(refused) => Err(short(refused)),
         None => Ok(()),
     }
@@ -1571,6 +1582,29 @@ mod tests {
 
     fn package(version: &str, templates: &[(&str, &str)]) -> Resource {
         package_asking(version, "", templates)
+    }
+
+    /// A Source (or a Release) makes no NodeKey, whoever applied it: a node's key is the node's
+    /// own to write, and the `kith node` verbs' (T-1339). Here the writer is the local socket,
+    /// which may apply every kind, so only the kind refuses it.
+    #[test]
+    fn writer_may_never_make_a_node_key() {
+        let owner = Resource::from_source(
+            "apiVersion: kith.dev/v1\nkind: Source\n\
+             metadata: {name: s, namespace: kith-system, annotations: {'kith.dev/written-by': 'local socket'}}\n\
+             spec: {git: {url: 'https://example.org/a.git'}}\n",
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        let key =
+            Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n9}\nspec: {id: QUFB}\n")
+                .unwrap()
+                .remove(0)
+                .unwrap();
+        let store = Store::default();
+        let why = writer_may(&store, &owner, std::slice::from_ref(&key), &[]).unwrap_err();
+        assert!(why.contains("NodeKey"), "{why}");
     }
 
     /// `package(..)` with `kith` as its package.yaml lines (a `kithVersion`, say).

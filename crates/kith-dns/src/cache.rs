@@ -53,6 +53,8 @@ struct Inner {
     seq: u64,
     hits: u64,
     misses: u64,
+    /// Counts up at each [`Cache::clear`]: an answer asked under an older one is not kept.
+    generation: u64,
 }
 
 fn cost(key: &Key, e: &Entry) -> usize {
@@ -136,9 +138,30 @@ impl Cache {
         reply
     }
 
+    /// Empties the cache, and makes a new generation: what it held was asked of resolvers that may
+    /// no longer be the ones to ask.
+    pub fn clear(&self) {
+        let mut g = self.lock();
+        g.map.clear();
+        g.bytes = 0;
+        g.generation += 1;
+    }
+
+    /// The generation the cache is in now (see [`Cache::clear`]). Read before an upstream is asked, and
+    /// passed to [`Cache::put_since`] with its reply.
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
     /// Keeps `reply` for `key`, if it is one worth keeping: a whole answer or a "no such name",
     /// with a record to say how long. An answer too big for the byte bound is not kept.
     pub fn put(&self, key: Key, reply: &[u8], now: Instant) {
+        self.put_since(key, reply, now, self.generation());
+    }
+
+    /// [`Cache::put`] for a reply asked under generation `asked`: not kept if the cache was cleared
+    /// since, for the resolvers it was asked of may have been replaced.
+    pub fn put_since(&self, key: Key, reply: &[u8], now: Instant, asked: u64) {
         let ok = reply.len() >= 12
             // A response, not truncated, of opcode 0, NOERROR or NXDOMAIN.
             && reply[2] & 0xFA == 0x80
@@ -161,6 +184,9 @@ impl Cache {
             return;
         }
         let mut g = self.lock();
+        if g.generation != asked {
+            return;
+        }
         g.remove(&key);
         // ponytail: finding the oldest scans every entry; fine at the default bounds, a queue
         // of keys if they are ever raised a lot.
