@@ -14,8 +14,9 @@ use kith_api::kinds::LAN_SUFFIX;
 use rcgen::SanType;
 use rcgen::{CidrSubnet, GeneralSubtree, NameConstraints};
 
-/// How long a leaf lasts: it is made again in its last third (`ingress::fresh`).
-const LEAF_LIFE: Duration = Duration::from_secs(90 * 86_400);
+/// How long a leaf lasts: it is made again in its last third (`ingress::fresh`). Short, so that a
+/// copy of its key outlives its name by at most this (T-1706).
+const LEAF_LIFE: Duration = Duration::from_secs(30 * 86_400);
 
 /// The root's parameters. Rebuilt for every signing, as the cluster CA's are: the certificate
 /// kept is the first one made, and what a leaf needs of its issuer is the name and the key.
@@ -90,6 +91,25 @@ impl Lan {
         Ok(lan)
     }
 
+    /// Whether the root ends within [`NEAR_END`] from now.
+    pub fn near_end(&self) -> bool {
+        self.until.saturating_sub(kith_api::store::now()) < NEAR_END.as_secs()
+    }
+
+    /// Whether the root can still cover a new leaf: one that would end at the latest when it does.
+    fn covers_leaf(&self) -> bool {
+        self.until >= kith_api::store::now() + LEAF_LIFE.as_secs()
+    }
+
+    /// Whether the key is the certificate's: a leaf it signs verifies under the certificate.
+    fn key_matches(&self) -> bool {
+        let probe = format!("probe{LAN_SUFFIX}");
+        match self.sign(vec![probe.clone()]) {
+            Ok((leaf, _)) => verified_under(&self.cert, &leaf, &probe),
+            Err(_) => false,
+        }
+    }
+
     pub(super) fn key_pem(&self) -> String {
         self.key.serialize_pem()
     }
@@ -141,25 +161,23 @@ impl Ca {
     /// the root every client trusts). Without a directory it lives as long as this `Ca` does.
     pub fn lan_root(&self) -> Fallible<Arc<Lan>> {
         let mut held = self.root.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(root) = held.as_ref() {
+        // (A root that can no longer cover a new leaf is made again, here as at a start: `covers_leaf`.)
+        if let Some(root) = held.as_ref().filter(|root| root.covers_leaf()) {
             return Ok(root.clone());
         }
         let read = |file: &str| read_optional(self.dir.as_deref(), file);
         let root = match (read("lan.key")?, read("lan.crt")?) {
-            (Some(key), Some(cert)) => Lan::read(&key, cert)?,
-            (None, None) => {
-                let made = Lan::create()?;
-                if let Some(dir) = &self.dir {
-                    // (The key first: a certificate with no key beside it is the one that is refused.
-                    // Each whole, so a crash mid-write leaves no half of either.)
-                    let put = |file: &str, text: &str| {
-                        write_whole(&dir.join(file), text.as_bytes()).map_err(|e| format!("writing {file}: {e}"))
-                    };
-                    put("lan.key", &made.key_pem())?;
-                    put("lan.crt", &made.cert)?;
+            (Some(key), Some(cert)) => match Lan::read(&key, cert)? {
+                lan if lan.covers_leaf() && lan.key_matches() => lan,
+                _ => {
+                    // (A key that is not its certificate's is what a crash between the two writes leaves.)
+                    eprintln!(
+                        "kithd: the mDNS CA's root cannot cover a new leaf, or its key is not its certificate's: a new root is made, and every client that trusts the old one must be given the new one"
+                    );
+                    self.made_root()?
                 }
-                made
-            }
+            },
+            (None, None) => self.made_root()?,
             _ => {
                 return Err(
                     "the LAN root's key and certificate are not both there: remove the one left to make a root".into(),
@@ -169,6 +187,20 @@ impl Ca {
         let root = Arc::new(root);
         *held = Some(root.clone());
         Ok(root)
+    }
+
+    /// A new root, kept in the directory (`lan.key` first, then `lan.crt`: each whole, so a crash
+    /// mid-write leaves no half of either, and a key with no certificate beside it is refused).
+    fn made_root(&self) -> Fallible<Lan> {
+        let made = Lan::create()?;
+        if let Some(dir) = &self.dir {
+            let put = |file: &str, text: &str| {
+                write_whole(&dir.join(file), text.as_bytes()).map_err(|e| format!("writing {file}: {e}"))
+            };
+            put("lan.key", &made.key_pem())?;
+            put("lan.crt", &made.cert)?;
+        }
+        Ok(made)
     }
 }
 
@@ -265,7 +297,8 @@ mod tests {
     /// No leaf is made that would outlive the root, however the root came by (made, or read back).
     #[test]
     fn a_root_near_its_end_makes_no_leaf_that_would_outlive_it() {
-        let soon = root_params_ending(SystemTime::now() + Duration::from_secs(30 * 86_400));
+        // (Less than a leaf's life is left: a leaf is 30 days, and a root that ends exactly then covers one.)
+        let soon = root_params_ending(SystemTime::now() + Duration::from_secs(20 * 86_400));
         let lan = Lan::made(soon).unwrap();
         let err = lan.issue("web").unwrap_err();
         assert!(err.contains("ends before"), "{err}");
@@ -283,6 +316,48 @@ mod tests {
         let secs = at.duration_since(UNIX_EPOCH).unwrap().as_secs();
         params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(secs);
         params
+    }
+
+    /// A leaf lasts 30 days: a copy of its key (the one a worker's disk may keep) outlives its name by
+    /// at most that (T-1706).
+    #[test]
+    fn a_leaf_lasts_thirty_days() {
+        let lan = Lan::create().unwrap();
+        let (leaf, _) = lan.issue("web").unwrap();
+        let (_, until) = crate::ingress::validity(&certs(&leaf).unwrap().remove(0)).unwrap();
+        let thirty = kith_api::store::now() + 30 * 86_400;
+        assert!(
+            until.abs_diff(thirty) < 120,
+            "a leaf ends {until}, not 30 days on ({thirty})"
+        );
+    }
+
+    /// A root that cannot cover a new leaf is made again on start, and a root whose key is not its
+    /// certificate's (a crash between the two writes) is too: the new root covers new leaves, and the next
+    /// start keeps it (T-1351).
+    #[test]
+    fn a_root_that_cannot_cover_a_new_leaf_is_made_again_on_start() {
+        let dir = crate::scratch::Scratch::new("kithd-lan-renew");
+        drop(Ca::create().unwrap().keep_in(&dir));
+        let soon = Lan::made(root_params_ending(SystemTime::now() + Duration::from_secs(20 * 86_400))).unwrap();
+        std::fs::write(dir.join("lan.key"), soon.key_pem()).unwrap();
+        std::fs::write(dir.join("lan.crt"), &soon.cert).unwrap();
+        let root = Ca::create().unwrap().keep_in(&dir).lan_root().unwrap();
+        assert_ne!(root.cert, soon.cert, "a root that cannot cover a leaf is made again");
+        let (leaf, _) = root.issue("web").expect("the new root covers a new leaf");
+        assert!(verified_under(&root.cert, &leaf, "web.kith.local"));
+        let again = Ca::create().unwrap().keep_in(&dir).lan_root().unwrap();
+        assert_eq!(again.cert, root.cert, "the next start keeps it");
+        // A key that is another root's, beside this certificate.
+        let other = Lan::create().unwrap();
+        std::fs::write(dir.join("lan.key"), other.key_pem()).unwrap();
+        std::fs::write(dir.join("lan.crt"), &root.cert).unwrap();
+        let mismatched = Ca::create().unwrap().keep_in(&dir).lan_root().unwrap();
+        let (leaf, _) = mismatched.issue("web").unwrap();
+        assert!(
+            verified_under(&mismatched.cert, &leaf, "web.kith.local"),
+            "a leaf verifies under the root kept"
+        );
     }
 
     #[test]
