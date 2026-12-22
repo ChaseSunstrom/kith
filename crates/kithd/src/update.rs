@@ -159,20 +159,41 @@ fn within(window: &str, now: u32) -> Result<bool, String> {
 /// The voters that some plan has updating or draining, whatever its selector says now (a node
 /// that left its plan's selector is still going). A plan starts no voter while one is going, so
 /// two plans in one pass never restart two of them: `going_voters` is kept across the plans.
-fn voters_going<'a>(plans: impl Iterator<Item = &'a Resource>, nodes: &[Node]) -> BTreeSet<String> {
-    let going = |state: &Value| matches!(state.as_str(), Some("updating" | "draining"));
-    plans
-        .filter_map(|plan| plan.status.as_ref()?["nodes"].as_object())
-        .flat_map(|states| states.iter())
-        .filter(|(name, state)| going(state) && nodes.iter().any(|node| node.voter && &node.name == *name))
-        .map(|(name, _)| name.clone())
-        .collect()
+fn voters_going<'a>(plans: impl Iterator<Item = &'a Resource>, nodes: &[Node], now: u64) -> BTreeSet<String> {
+    let mut going = BTreeSet::new();
+    for plan in plans {
+        let Some(status) = plan.status.as_ref() else {
+            continue;
+        };
+        let target = status["release"].as_str();
+        for (name, state) in status["nodes"].as_object().into_iter().flatten() {
+            let updating = state.as_str() == Some("updating");
+            if !updating && state.as_str() != Some("draining") {
+                continue;
+            }
+            let Some(node) = nodes.iter().find(|node| node.voter && &node.name == name) else {
+                continue;
+            };
+            // (A voter up on the release its plan wants has arrived, though its plan has not
+            // yet said so: it goes no more. An update past its patience on a node that is up is
+            // one its plan gave up on: `failed` in its own plan, it holds no other back. Down,
+            // a node still does.)
+            let arrived = node.up && node.version.as_deref() == target;
+            let since = status["since"][name].as_u64();
+            let late = updating && node.up && since.is_some_and(|at| now.saturating_sub(at) > PATIENCE);
+            if !arrived && !late {
+                going.insert(name.clone());
+            }
+        }
+    }
+    going
 }
 
 /// [`step_among`] for a plan that shares its pass with no other.
 #[cfg(test)]
 pub fn step(plan: &Resource, release: Option<(&str, &str)>, nodes: &[Node], now: u64) -> Decided {
-    step_among(plan, release, nodes, now, &mut BTreeSet::new())
+    let mut going = voters_going(std::iter::once(plan), nodes, now);
+    step_among(plan, release, nodes, now, &mut going)
 }
 
 /// What the plan's status should now say, and which nodes to cordon. `release` is the
@@ -751,7 +772,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
             let seconds = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs());
-            let mut going_voters = voters_going(store.list(Some("UpdatePlan")), &nodes);
+            let mut going_voters = voters_going(store.list(Some("UpdatePlan")), &nodes, seconds);
             for plan in store.list(Some("UpdatePlan")) {
                 let release = store.get(&format!(
                     "OSRelease/{}",
@@ -2969,7 +2990,7 @@ mod tests {
         );
         // The pass as `run` makes it: the plans share one snapshot and one set of voters going.
         let (a_plan, b_plan) = (plan(first.clone(), None), plan(second.clone(), None));
-        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes);
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes, 0);
         let a = step_among(&a_plan, Some(("2", "next@1")), &nodes, 0, &mut going);
         let b = step_among(&b_plan, Some(("2", "next@1")), &nodes, 0, &mut going);
         assert_eq!(told(&a), ["v1"]);
@@ -2977,13 +2998,67 @@ mod tests {
 
         // The next pass, with v1 still updating in the first plan: the second still waits.
         let (a_plan, b_plan) = (plan(first, Some(&a)), plan(second, Some(&b)));
-        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes);
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes, 60);
         assert_eq!(going, BTreeSet::from(["v1".to_string()]));
         let again_a = step_among(&a_plan, Some(("2", "next@1")), &nodes, 60, &mut going);
         let again_b = step_among(&b_plan, Some(("2", "next@1")), &nodes, 60, &mut going);
         assert_eq!(
             (told(&again_a), told(&again_b)),
             (vec!["v1".to_string()], Vec::<String>::new())
+        );
+    }
+
+    /// A voter one plan left `updating` never holds the other plans back for ever: once it is up
+    /// past the patience, it is a voter the plan gave up on, whether it still selects it or not.
+    #[test]
+    fn a_voter_left_updating_by_a_plan_that_no_longer_selects_it_does_not_stall_the_others() {
+        let mut nodes = vec![node("v1", "1", true), node("v2", "1", true), node("v3", "1", true)];
+        nodes[0].labels.insert("ring".into(), "a".into());
+        nodes[1].labels.insert("ring".into(), "b".into());
+        let (first, second) = (
+            json!({ "selector": { "ring": "a" } }),
+            json!({ "selector": { "ring": "b" } }),
+        );
+        let a = step(&plan(first.clone(), None), Some(("2", "next@1")), &nodes, 0);
+        assert_eq!(told(&a), ["v1"]);
+        // v1 is relabelled while it updates, and stays up on the old version past the patience.
+        nodes[0].labels.clear();
+        let later = PATIENCE + 1;
+        let (a_plan, b_plan) = (plan(first, Some(&a)), plan(second.clone(), None));
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes, later);
+        let b = step_among(&b_plan, Some(("2", "next@1")), &nodes, later, &mut going);
+        assert_eq!(
+            told(&b),
+            ["v2"],
+            "a plan that left a voter updating blocks every other plan"
+        );
+        // Down, it is still going: a voter that is restarting holds the others back.
+        nodes[0].up = false;
+        assert!(voters_going([&a_plan, &b_plan].into_iter(), &nodes, later).contains("v1"));
+    }
+
+    /// A plan whose OSRelease is gone says nothing is going, and holds no voter back either.
+    #[test]
+    fn a_voter_left_updating_by_a_plan_whose_release_is_gone_does_not_stall_the_others() {
+        let mut nodes = vec![node("v1", "1", true), node("v2", "1", true), node("v3", "1", true)];
+        nodes[0].labels.insert("ring".into(), "a".into());
+        nodes[1].labels.insert("ring".into(), "b".into());
+        let (first, second) = (
+            json!({ "selector": { "ring": "a" } }),
+            json!({ "selector": { "ring": "b" } }),
+        );
+        let a = step(&plan(first.clone(), None), Some(("2", "next@1")), &nodes, 0);
+        assert_eq!(told(&a), ["v1"]);
+        nodes[0].version = Some("2".into());
+        let later = PATIENCE + 1;
+        let a_gone = step_among(&plan(first, Some(&a)), None, &nodes, later, &mut BTreeSet::new());
+        let (a_plan, b_plan) = (plan(json!({}), Some(&a_gone)), plan(second, None));
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes, later);
+        let b = step_among(&b_plan, Some(("2", "next@1")), &nodes, later, &mut going);
+        assert_eq!(
+            told(&b),
+            ["v2"],
+            "a plan with no release left a voter updating and blocks the rest"
         );
     }
 
