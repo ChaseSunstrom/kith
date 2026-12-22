@@ -791,7 +791,7 @@ pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut sto
         let own: Vec<_> = own.iter().copied().chain(mesh).collect();
         let mut refused = refuse_own(&mut asked, &own);
         refused.extend(keep_for(&mut kept, current.then_some(&asking), &mut asked));
-        let held = open.iter().map(|(port, ((pod, _), _))| (*port, pod.clone())).collect();
+        let held = crate::resource_index(open.iter().map(|(port, ((pod, _), _))| (*port, pod.clone())));
         let wanted = chosen(asked, &held, &mut refused);
         for refused in refused {
             if said.insert(refused.clone()) {
@@ -866,7 +866,7 @@ fn kept_in(record: &Path) -> BTreeMap<(bool, u16), String> {
     let kept: Option<Vec<((bool, u16), String)>> = std::fs::read(record)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    kept.unwrap_or_default().into_iter().collect()
+    crate::resource_index(kept.unwrap_or_default().into_iter())
 }
 
 /// Write that record, whole or not at all.

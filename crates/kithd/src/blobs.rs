@@ -425,10 +425,10 @@ async fn request(
 }
 
 fn holder_addresses(store: &kith_api::store::Store) -> BTreeMap<String, Contact> {
-    store
+    let holders = store
         .list(Some("Node"))
-        .filter_map(|node| Some((node.metadata.name.clone(), Contact::of(node)?)))
-        .collect()
+        .filter_map(|node| Some((node.metadata.name.clone(), Contact::of(node)?)));
+    crate::resource_index(holders)
 }
 
 /// `name` from the node at `address`, into `dir` under its name if its bytes are its.
