@@ -224,7 +224,14 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
         let state = shared.store.lock().expect("a handler panicked holding the store");
         // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
         // raised to what this Image asks.)
-        let wanted = crate::blobs::wanted(&state.store, &job.namespace, blob, *size, crate::blobs::IMAGE, job.spec.copies)?;
+        let wanted = crate::blobs::wanted(
+            &state.store,
+            &job.namespace,
+            blob,
+            *size,
+            crate::blobs::IMAGE,
+            job.spec.copies,
+        )?;
         resources.extend(wanted);
     }
     if !resources.is_empty() {

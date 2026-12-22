@@ -194,15 +194,14 @@ pub(crate) fn wanted(
     copies: Option<u32>,
 ) -> Result<Option<kith_api::Resource>, String> {
     if let Some(there) = store.get(&format!("Blob/{namespace}/{name}")) {
+        // (An absent count asks for the default, as a Blob without one holds it.)
         let holds = there.spec["copies"].as_u64().unwrap_or(COPIES as u64);
-        return Ok(match copies {
-            Some(copies) if u64::from(copies) > holds => {
-                let mut raised = there.clone();
-                raised.spec["copies"] = copies.into();
-                Some(raised)
-            }
-            _ => None,
-        });
+        let asked = u64::from(copies.unwrap_or(COPIES as u32));
+        return Ok((asked > holds).then(|| {
+            let mut raised = there.clone();
+            raised.spec["copies"] = asked.into();
+            raised
+        }));
     }
     let mut spec = json!({ "size": size });
     if let Some(copies) = copies {
@@ -1169,7 +1168,14 @@ mod tests {
         let mut store = kith_api::store::Store::default();
         let apply = |store: &mut kith_api::store::Store, made: Option<kith_api::Resource>| {
             if let Some(resource) = made {
-                kith_store::run(store, Command::Apply { resources: vec![resource], at: 0 }).unwrap();
+                kith_store::run(
+                    store,
+                    Command::Apply {
+                        resources: vec![resource],
+                        at: 0,
+                    },
+                )
+                .unwrap();
             }
         };
         // An Image asking for one copy makes its Blob with one.
@@ -1180,12 +1186,40 @@ mod tests {
         let raised = wanted(&store, "default", &name, 2, BACKUP, Some(3)).unwrap();
         assert!(raised.is_some(), "a Blob of one copy is not raised to the three asked");
         apply(&mut store, raised);
-        assert!(made_by(store.get(&format!("Blob/default/{name}")).unwrap(), IMAGE), "the mark changed");
-        assert_eq!(wants(&store)[&name].copies, 3, "the replication plan still reads one copy");
+        assert!(
+            made_by(store.get(&format!("Blob/default/{name}")).unwrap(), IMAGE),
+            "the mark changed"
+        );
+        assert_eq!(
+            wants(&store)[&name].copies,
+            3,
+            "the replication plan still reads one copy"
+        );
         // Asking for fewer, or none, lowers nothing.
         assert!(wanted(&store, "default", &name, 2, IMAGE, Some(2)).unwrap().is_none());
         assert!(wanted(&store, "default", &name, 2, IMAGE, None).unwrap().is_none());
         assert_eq!(wants(&store)[&name].copies, 3);
+    }
+
+    /// A make that names no count asks for the default, so it raises a Blob that holds less.
+    #[test]
+    fn a_make_that_names_no_count_raises_a_blob_to_the_default() {
+        let name = "ef".repeat(31);
+        let mut store = kith_api::store::Store::default();
+        let made = wanted(&store, "default", &name, 2, IMAGE, Some(1)).unwrap().unwrap();
+        kith_store::run(
+            &mut store,
+            Command::Apply {
+                resources: vec![made],
+                at: 0,
+            },
+        )
+        .unwrap();
+        let raised = wanted(&store, "default", &name, 2, IMAGE, None).unwrap();
+        assert_eq!(
+            raised.map(|blob| blob.spec["copies"].clone()),
+            Some(json!(COPIES as u64))
+        );
     }
 
     const BYTES: &[u8] = b"the first half of a blob, and then the rest of it";

@@ -882,7 +882,14 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
         // raised to what this Backup asks.)
         let wanted = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
-            crate::blobs::wanted(&state.store, &job.namespace, &blob, size, crate::blobs::BACKUP, job.spec.copies)?
+            crate::blobs::wanted(
+                &state.store,
+                &job.namespace,
+                &blob,
+                size,
+                crate::blobs::BACKUP,
+                job.spec.copies,
+            )?
         };
         if let Some(resource) = wanted {
             let applied = crate::raft::as_node(shared.write(Command::Apply {
