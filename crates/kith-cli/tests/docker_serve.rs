@@ -356,12 +356,14 @@ fn key_of(doc: &Value) -> String {
     )
 }
 
-/// The Job `name` has ended with `code`, as kithd's status says it.
+/// The Job `name` has ended with `code`, as kithd's status says it: a finished Job's containers
+/// are cleared, and the code is in its message.
 fn finish(stand: &Shared, name: &str, code: i64) {
     if let Some(job) = stand.lock().unwrap().resources.get_mut(&format!("Job/docker/{name}")) {
         job["status"] = match code {
-            0 => json!({"state": "succeeded"}),
-            _ => json!({"state": "failed", "containers": [{"exitCode": code}]}),
+            0 => json!({"state": "succeeded", "containers": []}),
+            _ => json!({"state": "failed", "containers": [],
+                "message": format!("run 0, {name}: exited with code {code}")}),
         };
     }
 }
