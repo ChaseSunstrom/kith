@@ -1694,20 +1694,30 @@ fn ends(tty: Option<(u16, u16)>) -> io::Result<Ends> {
     })
 }
 
-/// Waits, for at most ten seconds, until the init at `pid` has exec'd its program. Until then its
-/// namespaces are not open to `enter` ("Permission denied", a run in three under load). libcontainer's
-/// init is a fork of this binary, so its exe is this binary's until it execs. It stops early when the
-/// init has exited, or when the pid is another process (its start time is read again each time).
-fn await_exec(pid: i32) {
-    let Ok(own) = fs::read_link("/proc/self/exe") else {
-        return;
-    };
-    let Some(started) = start_time(pid) else { return };
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::time::Instant::now() < until {
-        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
-        if exe.as_ref() != Some(&own) || start_time(pid) != Some(started) {
-            return;
+/// How long `enter` waits for an init to exec its program (see [`await_exec`]).
+const EXEC_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits, for at most `wait`, until the init at `pid` (which started at `started`, as [`start_time`]
+/// read it) has exec'd its program. Until then the init is not dumpable: its exe and namespace files
+/// are refused to this process (EACCES, and not for a root kithd), so a refusal is "not yet". Its exe
+/// is this binary's until it execs (libcontainer's init is a fork of it), and the program's file after.
+/// Gone, or another process now, is an error, as is a wait that runs out.
+fn await_exec(pid: i32, started: u64, wait: std::time::Duration) -> std::result::Result<(), String> {
+    let own = fs::metadata("/proc/self/exe").map_err(|e| format!("this binary cannot be read: {e}"))?;
+    let own = (own.dev(), own.ino());
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if start_time(pid) != Some(started) {
+            return Err("it is not running".into());
+        }
+        match fs::metadata(format!("/proc/{pid}/exe")) {
+            Ok(exe) if (exe.dev(), exe.ino()) != own => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(_) => return Err("it is not running".into()),
+        }
+        if std::time::Instant::now() >= until {
+            return Err(format!("its program has not started after {} seconds", wait.as_secs()));
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -1822,8 +1832,14 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
     let init = container
         .pid()
         .ok_or(crate::Error(format!("{what}: it is not running")))?;
-    await_exec(init.as_raw());
+    // (Read before the wait, so that it is the process the pid named then: the state keeps no start time.)
+    let started = start_time(init.as_raw()).ok_or(crate::Error(format!("{what}: it is not running")))?;
+    await_exec(init.as_raw(), started, EXEC_WAIT).map_err(|why| crate::Error(format!("{what}: {why}")))?;
     let pidns = File::open(format!("/proc/{init}/ns/pid")).ctx(&what)?;
+    // (Once the namespaces are open: a pid reused since its start time was read is another process.)
+    if start_time(init.as_raw()) != Some(started) {
+        return err(format!("{what}: it is not running"));
+    }
     // (Refused by name when the kernel will not say: entering without its user namespace is no fallback.)
     let owner = kith_dm_sys::owner_userns(&pidns).ctx(format!(
         "{what}: refused, the user namespace that owns its pid namespace is not found"
@@ -6435,51 +6451,118 @@ mod tests {
         assert!(init.len() >= 9, "{init:?}");
     }
 
-    /// `await_exec` holds until a process has exec'd: a child of this binary that waits for a byte before
-    /// it execs is still this binary's exe while it waits, and is `sleep`'s once it has exec'd.
-    #[test]
-    fn await_exec_holds_until_the_child_has_exec_d_its_program() {
-        // The child is this test binary, run as this test alone: it reads one byte from its stdin, then
-        // execs `sleep` (safe std API). Until the exec its exe is this binary's, as a fork of it would be.
-        const CHILD: &str = "KITH_TEST_AWAIT_EXEC_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let mut byte = [0u8; 1];
-            let _ = io::Read::read(&mut io::stdin(), &mut byte);
-            let err = std::os::unix::process::CommandExt::exec(Command::new("/bin/sleep").arg("30"));
-            panic!("exec of sleep failed: {err}");
-        }
-        let own = fs::read_link("/proc/self/exe").unwrap();
-        let name = concat!(
-            module_path!(),
-            "::await_exec_holds_until_the_child_has_exec_d_its_program"
-        )
-        .split_once("::")
-        .unwrap()
-        .1;
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
-            .env(CHILD, "1")
+    /// The environment variable that makes this test binary a child of an await test, and its mode.
+    const AWAIT_CHILD: &str = "KITH_TEST_AWAIT_CHILD";
+
+    /// The name of the test `name` as `--exact` takes it, in this module.
+    fn this_test(name: &str) -> String {
+        format!("{}::{name}", module_path!().split_once("::").unwrap().1)
+    }
+
+    /// The child of an await test: this test binary, run as the test `name` alone, its stdin the gate.
+    fn await_child(name: &str, mode: &str) -> std::process::Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &this_test(name)])
+            .env(AWAIT_CHILD, mode)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// What the child of an await test does, by its mode: `hold` makes itself not dumpable (as the init is
+    /// until its exec) and waits for its gate, then execs `sleep`; `stall` waits for its gate and exits; `exit`
+    /// exits at once.
+    fn await_child_body(mode: &str) -> ! {
+        let mut byte = [0u8; 1];
+        match mode {
+            "hold" => {
+                nix::sys::prctl::set_dumpable(false).unwrap();
+                let _ = io::Read::read(&mut io::stdin(), &mut byte);
+                let err = std::os::unix::process::CommandExt::exec(Command::new("/bin/sleep").arg("30"));
+                panic!("exec of sleep failed: {err}");
+            }
+            "stall" => {
+                let _ = io::Read::read(&mut io::stdin(), &mut byte);
+                std::process::exit(0)
+            }
+            _ => std::process::exit(0),
+        }
+    }
+
+    /// `await_exec` holds while the init is not dumpable (its exe and namespaces are refused to this
+    /// process, so the refusal is "not yet"), and returns once it has exec'd its program.
+    #[test]
+    fn await_exec_holds_until_the_child_has_exec_d_its_program() {
+        if let Ok(mode) = std::env::var(AWAIT_CHILD) {
+            await_child_body(&mode);
+        }
+        // (Not for a root kithd: root may read a non-dumpable process, so there is no refusal to wait for.)
+        if nix::unistd::Uid::effective().is_root() {
+            eprintln!("skipped: root reads a non-dumpable process's exe");
+            return;
+        }
+        let own = fs::metadata("/proc/self/exe").unwrap();
+        let mut child = await_child("await_exec_holds_until_the_child_has_exec_d_its_program", "hold");
         let pid = child.id() as i32;
+        let started = start_time(pid).unwrap();
         let mut gate = child.stdin.take().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(
-            fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
-            own,
-            "before its exec, the child is this binary"
+        assert!(
+            fs::metadata(format!("/proc/{pid}/exe")).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
+            "a non-dumpable child refuses its exe to this process"
         );
-        let waiter = std::thread::spawn(move || {
-            await_exec(pid);
-            fs::read_link(format!("/proc/{pid}/exe")).unwrap()
-        });
+        let waiter = std::thread::spawn(move || await_exec(pid, started, std::time::Duration::from_secs(10)));
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(!waiter.is_finished(), "it held on before the exec");
+        assert!(!waiter.is_finished(), "it held on while the child was not dumpable");
         io::Write::write_all(&mut gate, b"x").unwrap();
-        let exe = waiter.join().unwrap();
-        assert!(exe.ends_with("sleep"), "it held until the exec: {exe:?}");
+        let held = waiter.join().unwrap();
+        assert!(held.is_ok(), "{held:?}");
+        let exe = fs::metadata(format!("/proc/{pid}/exe")).unwrap();
+        assert_ne!((exe.dev(), exe.ino()), (own.dev(), own.ino()), "it held until the exec");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// `await_exec` says why it stops: a process that has exited, and a pid whose process is another one
+    /// (the start time differs), are "not running", at once.
+    #[test]
+    fn await_exec_says_when_the_init_has_exited_or_is_another_process() {
+        if let Ok(mode) = std::env::var(AWAIT_CHILD) {
+            await_child_body(&mode);
+        }
+        let mut child = await_child("await_exec_says_when_the_init_has_exited_or_is_another_process", "exit");
+        let pid = child.id() as i32;
+        let started = start_time(pid).unwrap();
+        let at = std::time::Instant::now();
+        let ended = await_exec(pid, started, std::time::Duration::from_secs(5));
+        assert_eq!(ended, Err("it is not running".to_string()));
+        let other = await_exec(pid, started.wrapping_add(1), std::time::Duration::from_secs(5));
+        assert_eq!(other, Err("it is not running".to_string()));
+        assert!(
+            at.elapsed() < std::time::Duration::from_secs(4),
+            "it gave up at once: {:?}",
+            at.elapsed()
+        );
+        let _ = child.wait();
+    }
+
+    /// A program that never starts is a plain error after the wait, not a silent carry on.
+    #[test]
+    fn await_exec_gives_up_with_its_reason_when_the_program_never_starts() {
+        if let Ok(mode) = std::env::var(AWAIT_CHILD) {
+            await_child_body(&mode);
+        }
+        let mut child = await_child(
+            "await_exec_gives_up_with_its_reason_when_the_program_never_starts",
+            "stall",
+        );
+        let pid = child.id() as i32;
+        let started = start_time(pid).unwrap();
+        let at = std::time::Instant::now();
+        let gave_up = await_exec(pid, started, std::time::Duration::from_secs(1));
+        assert_eq!(gave_up, Err("its program has not started after 1 seconds".to_string()));
+        assert!(at.elapsed() >= std::time::Duration::from_secs(1), "{:?}", at.elapsed());
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -6513,14 +6596,7 @@ mod tests {
             made => made.unwrap(),
         };
         handle.start().unwrap();
-        // (Until the init has exec'd its program, its namespaces are not open to `enter`: "Permission
-        // denied", a run in three under load. The init's exe is the event that says it has.)
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !std::fs::read_link(format!("/proc/{}/exe", handle.pid())).is_ok_and(|exe| exe.ends_with("sleep"))
-            && std::time::Instant::now() < until
-        {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        // (No wait here: `enter` waits for the init's exec itself, which is the thing this test is about.)
         // A tenant that ended, with no one to take its status: a zombie of the init's pid namespace.
         let tenant = enter(&root.join("runtime"), "enterdel1", &["/bin/true".into()]).unwrap();
         let pid = tenant.pid();
