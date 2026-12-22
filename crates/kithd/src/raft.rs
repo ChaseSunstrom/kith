@@ -832,7 +832,7 @@ async fn write(
 async fn passed(shared: &Shared, name: &str, command: Command) -> Option<(Reply, u64)> {
     // (Its name goes with it, so the leader holds it to this worker's list, not to ours.)
     let worker = Caller::Node(name.to_string());
-    match shared.write_as(command, Some(&worker)).await {
+    match shared.write_as(command, Some(&worker)).await.0 {
         Ok((done, index)) => Some((Ok(done), index)),
         Err(Error::Io(_)) => None,
         Err(refused) => Some((Err(refused), 0)),
@@ -872,12 +872,22 @@ impl Shared {
     /// [`Shared::submit`] for this node's own write of what only it makes (a Volume it
     /// provisions, a cron Job, an ACME secret, its own Node): signed by its key, where callers sign.
     pub async fn submit_node(&self, command: Command) -> Result<Done, Error> {
-        as_node(self.submit(command)).await
+        self.submit_node_logged(command).await.0
+    }
+
+    /// [`Shared::submit_node`], and whether the change reached the log (`write_as`).
+    pub async fn submit_node_logged(&self, command: Command) -> (Result<Done, Error>, bool) {
+        as_node(self.submit_as_logged(command, None)).await
     }
 
     /// [`Shared::submit`] for `who`: an Identity's write is decided again where it is put in
     /// the log ([`Shared::turn`]).
     pub async fn submit_as(&self, command: Command, who: Option<&Caller>) -> Result<Done, Error> {
+        self.submit_as_logged(command, who).await.0
+    }
+
+    /// [`Shared::submit_as`], and whether the change reached the log (`write_as`).
+    pub async fn submit_as_logged(&self, command: Command, who: Option<&Caller>) -> (Result<Done, Error>, bool) {
         // What every writer is asked, a Release's, a Source's and a controller's too: these
         // are not rules of the API alone. (Asked of this node's store: of two writes at once
         // both can pass, and then each node's own rule decides, `pods::chosen`.)
@@ -893,9 +903,12 @@ impl Shared {
                         crate::services::unclaimed(&state.store, crate::mesh::prefix(&cluster.me.ca), resources)
                     })
                 });
-            asked.map_err(Error::Invalid)?;
+            if let Err(why) = asked {
+                return (Err(Error::Invalid(why)), false);
+            }
         }
-        self.write_as(command, who).await.map(|(done, _)| done)
+        let (done, logged) = self.write_as(command, who).await;
+        (done.map(|(done, _)| done), logged)
     }
 
     /// Put `command` in the log here and nowhere else: whether it was (`false`: this node leads no
@@ -918,7 +931,7 @@ impl Shared {
 
     /// [`Shared::write`], and the index of the log the change is at: this node has applied it.
     pub async fn write_at(&self, command: Command) -> Result<(Done, u64), Error> {
-        self.write_as(command, None).await
+        self.write_as(command, None).await.0
     }
 
     /// Leave to put `command` in the log here, to be held until it is in: decided again for
@@ -975,8 +988,21 @@ impl Shared {
         }
     }
 
-    /// [`Shared::submit_as`] after the blobs: [`Shared::write_at`] for `who`.
-    async fn write_as(&self, command: Command, who: Option<&Caller>) -> Result<(Done, u64), Error> {
+    /// [`Shared::submit_as`] after the blobs: [`Shared::write_at`] for `who`, and whether the change
+    /// reached the log. It did when the leader put it there, refused or not (the store's refusal is
+    /// its answer, and the entry is in the log); it did not when it was turned away before that.
+    async fn write_as(&self, command: Command, who: Option<&Caller>) -> (Result<(Done, u64), Error>, bool) {
+        let mut logged = false;
+        let done = self.write_logged(command, who, &mut logged).await;
+        (done, logged)
+    }
+
+    async fn write_logged(
+        &self,
+        command: Command,
+        who: Option<&Caller>,
+        logged: &mut bool,
+    ) -> Result<(Done, u64), Error> {
         // Whoever applies, here is where a kind's admission module is asked.
         let command = match command {
             Command::Apply { resources, at } => {
@@ -1037,7 +1063,10 @@ impl Shared {
             // (Let go before the leader is asked: it holds its own.)
             drop(turn);
             let leader = match written {
-                Ok(Ok(written)) => return written.data.map(|done| (done, written.log_id.index)),
+                Ok(Ok(written)) => {
+                    *logged = true;
+                    return written.data.map(|done| (done, written.log_id.index));
+                }
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => to.leader_id.zip(to.leader_node),
                 Ok(Err(e)) => return Err(unavailable(e)),
                 Err(_) => return Err(no_majority(refused)),
@@ -1047,7 +1076,10 @@ impl Shared {
                     .forward(id, &leader, if own_signed { &entry } else { &command }, who)
                     .await
                 {
-                    Forward::Done(reply, index) => return reply.map(|done| (done, index)),
+                    Forward::Done(reply, index) => {
+                        *logged = true;
+                        return reply.map(|done| (done, index));
+                    }
                     Forward::Failed(e) => return Err(e),
                     Forward::Again(why) => refused = why.or(refused),
                     Forward::Wait(wait, why) if Instant::now() + wait > deadline => return Err(rate_wait(&why)),
@@ -1199,7 +1231,7 @@ impl Shared {
                 };
                 // (An empty Patch: a write that changes nothing, which any node may send on.)
                 let barrier = Command::Patch { statuses: vec![] };
-                let index = match Box::pin(self.write_as(barrier, None)).await {
+                let index = match Box::pin(self.write_as(barrier, None)).await.0 {
                     Ok((_, index)) => index,
                     Err(e) => return Forward::Failed(e),
                 };
