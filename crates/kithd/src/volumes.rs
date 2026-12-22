@@ -1,6 +1,6 @@
 //! What a container's `volumeMounts` come to: which `Volume` each names, the one node they are
 //! on, where on that node the data lives, and which `Volume` each `VolumeClaim` is bound to. Pure
-//! (but for `host_dir`, which makes the directory): it reads a store and answers, so the
+//! (but for `host_dir_under`, which makes the directory): it reads a store and answers, so the
 //! scheduler (to place a replica and to write each status) and the node's controller (to mount
 //! what the replica names) get the same answer from the same store.
 //
@@ -827,6 +827,11 @@ pub fn images(state: &Path, dir: &Dir) -> Result<PathBuf, String> {
     Ok(state.join("vm-images").join(&dir.namespace).join(&dir.name))
 }
 
+#[cfg(test)]
+pub fn host_dir(state: &Path, dir: &Dir) -> Result<VolumeDir, String> {
+    host_dir_under(state, dir, &crate::policy::get())
+}
+
 /// Make the directory a volume is on this node, and hold it. In `kith-system` it is the path as
 /// written; anywhere else it is `<state>/volumes/<namespace>/<name>/<path>`.
 ///
@@ -836,12 +841,6 @@ pub fn images(state: &Path, dir: &Dir) -> Result<PathBuf, String> {
 // ponytail: a `kith-system` Volume's path is the path as written and is walked by name, so a
 // container with it mounted can still swap a part of it for a link; `beneath` from `/` would
 // refuse the operator's own links too. Add when a node's hostPaths Volumes need the same.
-pub fn host_dir(state: &Path, dir: &Dir) -> Result<VolumeDir, String> {
-    host_dir_under(state, dir, &crate::policy::get())
-}
-
-/// [`host_dir`], under a node's policy: one that has `hostPaths` off makes and mounts no
-/// directory of the node's own that the store names.
 pub(crate) fn host_dir_under(state: &Path, dir: &Dir, policy: &crate::policy::Policy) -> Result<VolumeDir, String> {
     check_path(&dir.namespace, &dir.path)?;
     let made = |path: &Path, e: std::io::Error| format!("cannot make {}: {e}", path.display());
@@ -1372,6 +1371,41 @@ spec: { node: a, path: tiny, size: 1Gi }
         format!(
             "---\napiVersion: kith.dev/v1\nkind: Volume\nmetadata: {{ name: {name}, annotations: {{ kith.dev/made-for-claim: \"true\"{keep} }} }}\nspec: {{ node: {node}, path: data, size: 1Gi }}\n"
         )
+    }
+
+    /// A Volume's directory is made by the root part (`root_part::volume`), so no code of kithd
+    /// outside this file and the root part calls `host_dir` itself (T-1493): the share, the VM and
+    /// the encrypted volumes all ask through it. Only the code above each file's test module counts.
+    #[test]
+    fn no_code_outside_the_root_part_makes_a_volume_directory_itself() {
+        fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 20, "the source of kithd was not found: {files:?}");
+        let mut calls = Vec::new();
+        for file in files {
+            if file.ends_with("volumes.rs") || file.ends_with("root_part.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let code = text.split("\nmod tests").next().unwrap_or_default();
+            for (at, line) in code.lines().enumerate() {
+                let code_line = !line.trim_start().starts_with("//");
+                if code_line && line.contains("host_dir(") && !line.contains("host_dir_under(") {
+                    calls.push(format!("{}:{}", file.display(), at + 1));
+                }
+            }
+        }
+        assert!(calls.is_empty(), "host_dir is called outside the root part: {calls:?}");
     }
 
     #[test]

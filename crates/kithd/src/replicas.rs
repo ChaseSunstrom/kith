@@ -217,12 +217,7 @@ pub fn writes(
             .filter(|field| !replicas.iter().any(|node| format!("{SYNCED}{node}") == **field))
             .collect();
         let promoted = status["primary"].as_str() != Some(&primary);
-        if promoted
-            || was != replicas
-            || synced.len() != before
-            || !stale.is_empty()
-            || status[SHORTFALL] != short
-        {
+        if promoted || was != replicas || synced.len() != before || !stale.is_empty() || status[SHORTFALL] != short {
             let fields = json!({ "primary": primary, "replicas": replicas, "synced": synced, (SHORTFALL): short });
             let mut fields = fields.as_object().expect("an object").clone();
             // (A new primary is a new epoch: what was synced under the old one is not a copy of this now.)
@@ -1540,7 +1535,7 @@ mod tests {
         std::fs::write(new.join("file"), b"new").unwrap();
         // This node, "b", is a replica of the Volume that "a" has: the copy it has is replaced.
         let mut state = kith_store::State::default();
-        state.store = store(json!({ "replicas": ["b"] }));
+        state.store = store(json!({ "replicas": ["b"], (EPOCH): "a-1" }));
         let state = std::sync::Mutex::new(state);
         let dir = Dir {
             namespace: "default".into(),
@@ -1562,6 +1557,7 @@ mod tests {
                     &Destination::open(into).unwrap(),
                     marker,
                     None,
+                    "a-1",
                     |old| {
                         running.send(()).unwrap();
                         released.recv().unwrap();

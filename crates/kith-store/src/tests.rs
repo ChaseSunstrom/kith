@@ -1436,7 +1436,14 @@ fn a_lagging_follower_serves_what_it_had_until_the_delete_reaches_it() {
             .await
             .unwrap();
         let key = "ConfigMap/default/a";
-        let at = write(&net, Command::Apply { resources: vec![config("a", "1")], at: 1 }).await;
+        let at = write(
+            &net,
+            Command::Apply {
+                resources: vec![config("a", "1")],
+                at: 1,
+            },
+        )
+        .await;
         for replica in &replicas {
             caught_up(&replica.raft, at, 0).await;
         }
@@ -1448,11 +1455,18 @@ fn a_lagging_follower_serves_what_it_had_until_the_delete_reaches_it() {
         let gone = write(&net, Command::Delete { key: key.into() }).await;
         for replica in replicas.iter().filter(|replica| replica.id != lagging) {
             caught_up(&replica.raft, gone, 0).await;
-            assert!(replica.state.lock().unwrap().store.get(key).is_none(), "{} still serves it", replica.id);
+            assert!(
+                replica.state.lock().unwrap().store.get(key).is_none(),
+                "{} still serves it",
+                replica.id
+            );
         }
         let behind = replicas.iter().find(|replica| replica.id == lagging).unwrap();
         let applied = behind.raft.metrics().borrow().last_applied.map(|at| at.index);
-        assert!(applied.is_some_and(|at| at < gone), "the lagging follower applied the delete: {applied:?}");
+        assert!(
+            applied.is_some_and(|at| at < gone),
+            "the lagging follower applied the delete: {applied:?}"
+        );
         assert!(
             behind.state.lock().unwrap().store.get(key).is_some(),
             "the lagging follower lost the object before the delete reached it"
@@ -1461,7 +1475,10 @@ fn a_lagging_follower_serves_what_it_had_until_the_delete_reaches_it() {
         // Let through, it applies the delete, and no replica serves the object.
         net.1.lock().unwrap().remove(&lagging);
         caught_up(&behind.raft, gone, 0).await;
-        assert!(behind.state.lock().unwrap().store.get(key).is_none(), "the delete did not reach it");
+        assert!(
+            behind.state.lock().unwrap().store.get(key).is_none(),
+            "the delete did not reach it"
+        );
         for replica in replicas {
             replica.raft.shutdown().await.unwrap();
         }
