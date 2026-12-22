@@ -250,8 +250,14 @@ fn the_api_answers_as_fast_with_the_proxy_busy() {
     });
     let address = a.status("service/web")["address"].as_str().unwrap().to_string();
     wait_for("DNS on a thread of its own", || a.threads("kith-dns") == 1);
-    let idle = a.answers_in();
-    let named = a.names_in("a.node.kith");
+    // Each call measures a median over 200 replies. Use the best of three for
+    // both conditions so a single scheduling delay has less influence.
+    let sample = || {
+        let api = (0..3).map(|_| a.answers_in()).min().unwrap();
+        let dns = (0..3).map(|_| a.names_in("a.node.kith")).min().unwrap();
+        (api, dns)
+    };
+    let (idle, named) = sample();
 
     let load = Command::new("nsenter")
         .args(["--net=/run/netns/a", "python3", "-c", LOAD, &address])
@@ -266,8 +272,7 @@ fn the_api_answers_as_fast_with_the_proxy_busy() {
     )
     .unwrap();
     assert_eq!(flowing, "flowing\n", "the clients could not reach the Service");
-    let busy = a.answers_in();
-    let named_busy = a.names_in("a.node.kith");
+    let (busy, named_busy) = sample();
     eprintln!("the API answers in {idle:?} with the proxy idle, {busy:?} with it busy");
     eprintln!("DNS answers in {named:?} with the proxy idle, {named_busy:?} with it busy");
     // (Below three cores the proxy's threads and kithd's own share them: nothing to compare.)

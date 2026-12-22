@@ -2329,6 +2329,24 @@ pub fn started(pid: Pid) -> Option<u64> {
     stat.rsplit_once(") ")?.1.split(' ').nth(19)?.parse().ok()
 }
 
+/// A test helper: the handle of the process `pid` (started at `start`, as [`started`] tells), as a kithd
+/// that ran before left it running, so that a test can ask what [`Handle::try_wait`] says of it. Not a
+/// handle to use: its bundle and cgroup are empty.
+#[doc(hidden)]
+pub fn adopted_for_test(pid: i32, start: u64) -> Handle {
+    Handle {
+        container: None,
+        go: None,
+        pid: Pid::from_raw(pid),
+        reaped: false,
+        bundle: PathBuf::new(),
+        cgroup: PathBuf::new(),
+        range: None,
+        adopted: Some(start),
+        note: None,
+    }
+}
+
 /// How the process `pid` ended, as process 1 wrote it down ([`crate::EXITS`]): its code and
 /// its start time, which tells it from another process given the same pid after it.
 fn ended(pid: Pid) -> Option<(i32, u64)> {
@@ -2979,10 +2997,12 @@ impl Executor for Entry {
 // its volumes are id-mapped, see `stage`.) A mount that maps the volume's owner to the
 // container's user, when a volume is big enough for that to hurt.
 fn give_volume(volume: &Mount, namespace: &str, uid: u32, gid: u32) -> io::Result<u32> {
-    match &volume.held {
+    let given = match &volume.held {
         Some(held) => give_fd(held.reopen()?, namespace, uid, gid),
         None => give_path(&volume.host, namespace, uid, gid),
-    }
+    };
+    // (Named, so a start that failed on it says which volume.)
+    given.map_err(|e| io::Error::new(e.kind(), format!("giving the volume {}: {e}", volume.host.display())))
 }
 
 /// Refuses a held volume whose path is no longer the directory held: where kithd is not root
@@ -3027,6 +3047,24 @@ const GIVE_COST: usize = GIVE_DEEP as usize + 2;
 /// How long a give waits for descriptors another start's give holds before only it fails.
 const GIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What one give's walk may spend. `time` is for its changes, and starts with the first one; `crossing`
+/// is the bound on the whole walk, which the entries already right cross too (so a walk of a tree that
+/// is right already, or of one that holds its namespace's slots, cannot run without limit); `entries` is
+/// how many entries it may change. Past any of them the give fails, and the walk (idempotent) is done
+/// again by the next start, which goes on from where the last got to: each try makes its first change.
+#[derive(Clone, Copy)]
+struct GiveLimit {
+    time: std::time::Duration,
+    crossing: std::time::Duration,
+    entries: u64,
+}
+
+const GIVE_LIMIT: GiveLimit = GiveLimit {
+    time: std::time::Duration::from_secs(300),
+    crossing: std::time::Duration::from_secs(900),
+    entries: 1 << 24,
+};
+
 /// A count of descriptors the gives of this process may hold together: a walk takes its
 /// [`GIVE_COST`] before it opens one and returns it when it is done, so no number of starts, deep
 /// trees or slow ones, can run the root part out of descriptors. A give that finds it short
@@ -3040,13 +3078,23 @@ const GIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// holds its namespace's share as long as it is walked, and starts of that namespace past it wait
 /// (30 s, then fail, and the volume is walked again by the next start: the walk is idempotent).
 /// If that ever bites, give the slots back between directories and take them again. The 30 s wait
-/// is a sync Condvar wait run inside the controller's async start: when T-0811/T-0812 add
-/// concurrent gives, run create under `spawn_blocking` (T-1126).
+/// is a sync Condvar wait, and it runs on the blocking pool (kithd's `blocking_create`, T-1274),
+/// not inside the controller's async start.
 struct GiveSlots {
     total: usize,
-    /// The descriptors held, all together and for each namespace.
-    held: std::sync::Mutex<(usize, std::collections::HashMap<String, usize>)>,
+    /// The descriptors held, all together and for each namespace; and the line of the gives waiting
+    /// for them, per namespace, first come first (each a number of its own, from `tickets`).
+    held: std::sync::Mutex<GiveCounts>,
     freed: std::sync::Condvar,
+    tickets: std::sync::atomic::AtomicU64,
+}
+
+/// What [`GiveSlots`] holds, under its lock.
+#[derive(Default)]
+struct GiveCounts {
+    all: usize,
+    each: std::collections::HashMap<String, usize>,
+    line: std::collections::HashMap<String, std::collections::VecDeque<u64>>,
 }
 
 /// The descriptors a take holds, given back on drop (a walk that fails or panics included).
@@ -3062,6 +3110,7 @@ impl GiveSlots {
             total: total.max(GIVE_COST),
             held: std::sync::Mutex::new(Default::default()),
             freed: std::sync::Condvar::new(),
+            tickets: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -3070,24 +3119,44 @@ impl GiveSlots {
         (self.total / 2).max(GIVE_COST)
     }
 
+    /// Whether a give of `namespace` must wait: the pool is out of room, or the namespace is at its share.
+    fn blocked(&self, held: &GiveCounts, namespace: &str) -> bool {
+        held.all + GIVE_COST > self.total || held.each.get(namespace).copied().unwrap_or(0) + GIVE_COST > self.share()
+    }
+
+    /// `GIVE_COST` for a give of `namespace`, waiting `wait` at most. The gives of one namespace are
+    /// served first come first: a give takes its slots when it is first in the namespace's line and
+    /// room is there, and one that gives up leaves the line.
     fn take(&self, namespace: &str, wait: std::time::Duration) -> io::Result<GiveHeld<'_>> {
+        use std::sync::atomic::Ordering;
+        let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
         // (A walk that panicked left the counts whole, so a poisoned lock is still a good one.)
-        let held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // (Waits while the pool is out of room, or this namespace is at its share.)
-        let blocked = |(all, each): &mut (usize, std::collections::HashMap<String, usize>)| {
-            *all + GIVE_COST > self.total || each.get(namespace).copied().unwrap_or(0) + GIVE_COST > self.share()
+        let mut held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.line.entry(namespace.into()).or_default().push_back(ticket);
+        let turn = |held: &GiveCounts| {
+            held.line.get(namespace).and_then(|line| line.front()) == Some(&ticket) && !self.blocked(held, namespace)
         };
-        let (mut held, timeout) = self
+        let (mut held, _) = self
             .freed
-            .wait_timeout_while(held, wait, blocked)
+            .wait_timeout_while(held, wait, |held| !turn(held))
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if timeout.timed_out() && blocked(&mut held) {
+        let served = turn(&held);
+        if let Some(line) = held.line.get_mut(namespace) {
+            line.retain(|waiting| *waiting != ticket);
+            if line.is_empty() {
+                held.line.remove(namespace);
+            }
+        }
+        if !served {
+            // (Left the line: the next of it may be first now.)
+            self.freed.notify_all();
             return Err(io::Error::other(format!(
                 "no descriptors to give the volume with after {wait:?}: the starts giving volumes hold them"
             )));
         }
-        held.0 += GIVE_COST;
-        *held.1.entry(namespace.into()).or_insert(0) += GIVE_COST;
+        held.all += GIVE_COST;
+        *held.each.entry(namespace.into()).or_insert(0) += GIVE_COST;
+        self.freed.notify_all();
         Ok(GiveHeld {
             slots: self,
             namespace: namespace.into(),
@@ -3098,11 +3167,11 @@ impl GiveSlots {
 impl Drop for GiveHeld<'_> {
     fn drop(&mut self) {
         let mut held = self.slots.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        held.0 -= GIVE_COST;
-        if let Some(mine) = held.1.get_mut(&self.namespace) {
+        held.all -= GIVE_COST;
+        if let Some(mine) = held.each.get_mut(&self.namespace) {
             *mine -= GIVE_COST;
             if *mine == 0 {
-                held.1.remove(&self.namespace);
+                held.each.remove(&self.namespace);
             }
         }
         drop(held);
@@ -3206,16 +3275,38 @@ fn give_fd_in(
     uid: u32,
     gid: u32,
 ) -> io::Result<u32> {
+    give_fd_with(slots, wait, GIVE_LIMIT, namespace, top, uid, gid)
+}
+
+/// The rest of the walk of [`give_fd_in`], with its `limit` named: what it may spend before it fails.
+fn give_fd_with(
+    slots: &GiveSlots,
+    wait: std::time::Duration,
+    limit: GiveLimit,
+    namespace: &str,
+    top: File,
+    uid: u32,
+    gid: u32,
+) -> io::Result<u32> {
     use nix::dir::Dir;
     use nix::fcntl::OFlag;
-    use nix::sys::stat::{Mode, SFlag, fstatat};
+    use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
     use nix::unistd::{Gid, Uid, fchownat};
     use std::os::unix::fs::MetadataExt;
     /// One directory, streamed: each entry is given (or its directory entered) as it is read, with
     /// nothing of the listing kept, so a directory of any width costs a walk no memory of its own.
     /// The directory's descriptor is its listing too (`fdopendir`), so a walk holds one
     /// descriptor for each directory it is inside and never a second.
-    fn walk(mut dir: Dir, (uid, gid): (u32, u32), deeper: u32, skipped: &mut u32) -> io::Result<()> {
+    ///
+    /// What is charged: an entry already owned as it is wanted is only looked at (a stat), and a
+    /// hard link is left as it is; a change (a chown of a file, a link or a directory) is charged.
+    fn walk(
+        mut dir: Dir,
+        (uid, gid): (u32, u32),
+        deeper: u32,
+        skipped: &mut u32,
+        budget: &mut Budget,
+    ) -> io::Result<()> {
         let at = dir.as_raw_fd();
         for entry in dir.iter() {
             let entry = entry?;
@@ -3223,6 +3314,7 @@ fn give_fd_in(
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
+            budget.visit()?;
             // (Its type now, from the directory that holds it: what a program swapped it for
             // since it was listed is what is seen.)
             let seen = fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
@@ -3234,22 +3326,32 @@ fn give_fd_in(
                 // (Opened as an entry of this directory and never through a link.)
                 let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
                 let sub = Dir::openat(Some(at), name, flags, Mode::empty())?;
-                walk(sub, (uid, gid), deeper - 1, skipped)?;
+                walk(sub, (uid, gid), deeper - 1, skipped, budget)?;
             } else if kind == SFlag::S_IFLNK || seen.st_nlink <= 1 {
-                // (A link is given as the link it is, and no more.)
-                fchownat(
-                    Some(at),
-                    name,
-                    Some(Uid::from_raw(uid)),
-                    Some(Gid::from_raw(gid)),
-                    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-                )?;
+                // (A link is given as the link it is, and no more. One owned as it is wanted already
+                // is only looked at.)
+                if (seen.st_uid, seen.st_gid) != (uid, gid) {
+                    budget.change()?;
+                    fchownat(
+                        Some(at),
+                        name,
+                        Some(Uid::from_raw(uid)),
+                        Some(Gid::from_raw(gid)),
+                        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+                    )?;
+                }
             } else {
+                // (A hard link is left as it is, and costs nothing.)
                 *skipped += 1;
             }
         }
-        // (Last, the top of all included: a walk that was cut short is done again.)
-        nix::unistd::fchown(at, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
+        // (Last, the top of all included: a walk that was cut short is done again. One owned as it is
+        // wanted already is not changed, and costs nothing.)
+        let own = fstat(at)?;
+        if (own.st_uid, own.st_gid) != (uid, gid) {
+            budget.change()?;
+            nix::unistd::fchown(at, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
+        }
         Ok(())
     }
     let has = top.metadata()?;
@@ -3259,8 +3361,69 @@ fn give_fd_in(
     // (Taken before the walk opens a directory of its own, given back when it is done.)
     let _held = slots.take(namespace, wait)?;
     let mut skipped = 0;
-    walk(Dir::from(top)?, (uid, gid), GIVE_DEEP, &mut skipped)?;
+    let mut budget = Budget {
+        until: None,
+        time: limit.time,
+        crossing: std::time::Instant::now() + limit.crossing,
+        entries: limit.entries,
+        visits: 0,
+    };
+    budget.crossed()?;
+    walk(Dir::from(top)?, (uid, gid), GIVE_DEEP, &mut skipped, &mut budget)?;
     Ok(skipped)
+}
+
+/// What one walk may still spend (see [`GiveLimit`]). The time of its changes starts with the first one
+/// (which is always made), and the bound on the whole walk is checked at the start, at each change, and
+/// every 256 entries looked at, so a tree of entries already right stops at it too.
+struct Budget {
+    until: Option<std::time::Instant>,
+    time: std::time::Duration,
+    crossing: std::time::Instant,
+    entries: u64,
+    visits: u64,
+}
+
+fn past_its_budget(what: &str) -> io::Error {
+    io::Error::other(format!(
+        "the walk is past its budget ({what}): the next start walks it again"
+    ))
+}
+
+impl Budget {
+    /// An entry looked at, which is no change: the bound on the walk is checked every 256 of them.
+    fn visit(&mut self) -> io::Result<()> {
+        self.visits += 1;
+        match self.visits % 256 {
+            0 => self.crossed(),
+            _ => Ok(()),
+        }
+    }
+
+    /// The bound on the whole walk: what crossing the entries already right is held to.
+    fn crossed(&self) -> io::Result<()> {
+        match std::time::Instant::now() >= self.crossing {
+            true => Err(past_its_budget("its time, crossing the entries already right")),
+            false => Ok(()),
+        }
+    }
+
+    /// A change: the time of the changes (from the first one, which is always made), then one of the
+    /// entries the walk may change.
+    fn change(&mut self) -> io::Result<()> {
+        self.crossed()?;
+        let now = std::time::Instant::now();
+        match self.until {
+            None => self.until = Some(now + self.time),
+            Some(until) if now >= until => return Err(past_its_budget("its time for changes")),
+            Some(_) => {}
+        }
+        if self.entries == 0 {
+            return Err(past_its_budget("its entries"));
+        }
+        self.entries -= 1;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -5312,6 +5475,229 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A walk past its entry budget, or past its time, fails naming the budget, and gives its slots
+    /// back: the same tree is given at once with room (the next start walks it again).
+    #[test]
+    fn give_nofollow_a_walk_past_its_budget_fails_and_returns_its_slots() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, _, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["a", "b", "c"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let slots = GiveSlots::new(GIVE_COST);
+        let short = std::time::Duration::from_millis(100);
+        let open = || fs::OpenOptions::new().read(true).open(&dir).unwrap();
+        // Three entries, two allowed.
+        let few = GiveLimit {
+            time: std::time::Duration::from_secs(60),
+            crossing: std::time::Duration::from_secs(900),
+            entries: 2,
+        };
+        let said = give_fd_with(&slots, short, few, "", open(), uid, other)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("past its budget"), "{said}");
+        assert_eq!(
+            slots.held.lock().unwrap().all,
+            0,
+            "a walk past its budget kept its slots"
+        );
+        // (What the walk got to before it ran out is given: the next start goes on from there.)
+        // Out of time at the second change: the first is made, as each try makes its first change.
+        let late = GiveLimit {
+            time: std::time::Duration::ZERO,
+            crossing: std::time::Duration::from_secs(900),
+            entries: u64::MAX,
+        };
+        let said = give_fd_with(&slots, short, late, "", open(), uid, other)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("past its budget"), "{said}");
+        assert_eq!(slots.held.lock().unwrap().all, 0);
+        // With the limit it has, the same tree is given.
+        assert_eq!(
+            give_fd_with(&slots, short, GIVE_LIMIT, "", open(), uid, other).unwrap(),
+            0
+        );
+        assert_eq!(fs::metadata(dir.join("a")).unwrap().gid(), other);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Entries already owned as they are wanted cost no budget, so a walk that ran out is done again
+    /// and gets further: with room for one entry to change, a tree whose other entries are given
+    /// already is given. (The directory's own `.` and `..` are no entries of the budget.)
+    #[test]
+    fn give_nofollow_entries_already_owned_as_wanted_cost_no_budget() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, _, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-owned-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for sub in ["a", "b", "c"] {
+            fs::write(dir.join(sub), "x").unwrap();
+        }
+        for sub in ["a", "b"] {
+            nix::unistd::chown(&dir.join(sub), None, Some(other.into())).unwrap();
+        }
+        let slots = GiveSlots::new(GIVE_COST);
+        let short = std::time::Duration::from_millis(100);
+        let open = || fs::OpenOptions::new().read(true).open(&dir).unwrap();
+        // (`c` and the top directory are the changes: the two already right cost nothing.)
+        let two = GiveLimit {
+            time: std::time::Duration::from_secs(60),
+            crossing: std::time::Duration::from_secs(900),
+            entries: 2,
+        };
+        assert_eq!(give_fd_with(&slots, short, two, "", open(), uid, other).unwrap(), 0);
+        assert_eq!(
+            fs::metadata(dir.join("c")).unwrap().gid(),
+            other,
+            "the entry to change is not given"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The gives of one namespace that wait for the pool are served in the order they came: each
+    /// takes the slots the one before it gave back.
+    #[test]
+    fn give_waiters_of_one_namespace_are_served_in_order() {
+        use std::sync::{Arc, Mutex};
+        let slots = Arc::new(GiveSlots::new(GIVE_COST));
+        let long = std::time::Duration::from_secs(60);
+        let holder = slots.take("ns", long).unwrap();
+        let served = Arc::new(Mutex::new(Vec::new()));
+        let mut waiting = Vec::new();
+        for n in 0..3 {
+            let (slots, served) = (slots.clone(), served.clone());
+            waiting.push(std::thread::spawn(move || {
+                let held = slots.take("ns", long).unwrap();
+                served.lock().unwrap().push(n);
+                drop(held);
+            }));
+            // (Each one is in line before the next comes.)
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        drop(holder);
+        for thread in waiting {
+            thread.join().unwrap();
+        }
+        assert_eq!(*served.lock().unwrap(), vec![0, 1, 2]);
+        assert_eq!(slots.held.lock().unwrap().all, 0);
+    }
+
+    /// A tree whose entries are right already still stops at the bound on the whole walk: a bound that
+    /// has passed stops it at once (its top is wrong, so the walk is made), and with the bound it has the
+    /// same tree is given.
+    #[test]
+    fn give_nofollow_a_tree_all_right_stops_at_the_crossing_bound() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, _, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-crossing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for sub in ["a", "b"] {
+            fs::write(dir.join(sub), "x").unwrap();
+            nix::unistd::chown(&dir.join(sub), None, Some(other.into())).unwrap();
+        }
+        let slots = GiveSlots::new(GIVE_COST);
+        let short = std::time::Duration::from_millis(100);
+        let open = || fs::OpenOptions::new().read(true).open(&dir).unwrap();
+        let passed = GiveLimit {
+            time: std::time::Duration::from_secs(60),
+            crossing: std::time::Duration::ZERO,
+            entries: u64::MAX,
+        };
+        let said = give_fd_with(&slots, short, passed, "", open(), uid, other)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("past its budget"), "{said}");
+        assert_eq!(
+            slots.held.lock().unwrap().all,
+            0,
+            "a walk past its bound kept its slots"
+        );
+        assert_eq!(
+            give_fd_with(&slots, short, GIVE_LIMIT, "", open(), uid, other).unwrap(),
+            0
+        );
+        assert_eq!(fs::metadata(&dir).unwrap().gid(), other);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A give repeated under a very short limit finishes in a bounded number of tries: each try makes
+    /// its first change, so a tree with five changes to make (four files and the top) is given in five.
+    #[test]
+    fn give_nofollow_repeated_under_a_very_short_limit_finishes_in_bounded_tries() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, _, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-short-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for sub in ["a", "b", "c", "d"] {
+            fs::write(dir.join(sub), "x").unwrap();
+        }
+        let slots = GiveSlots::new(GIVE_COST);
+        let short = std::time::Duration::from_millis(100);
+        let shortest = GiveLimit {
+            time: std::time::Duration::ZERO,
+            crossing: std::time::Duration::from_secs(900),
+            entries: u64::MAX,
+        };
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let open = fs::OpenOptions::new().read(true).open(&dir).unwrap();
+            match give_fd_with(&slots, short, shortest, "", open, uid, other) {
+                Ok(_) => break,
+                Err(e) if tries < 16 => assert!(e.to_string().contains("past its budget"), "{e}"),
+                Err(e) => panic!("still not given after {tries} tries: {e}"),
+            }
+        }
+        assert!(tries <= 5, "{tries} tries for five changes");
+        for sub in ["a", "b", "c", "d"] {
+            assert_eq!(fs::metadata(dir.join(sub)).unwrap().gid(), other, "{sub}");
+        }
+        assert_eq!(fs::metadata(&dir).unwrap().gid(), other);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A hard link is left as it is and costs no budget: with room for one change (the top directory),
+    /// a tree whose two names of a hard link are not given is given, and the link is counted as left.
+    #[test]
+    fn give_nofollow_hard_links_cost_no_budget() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, _, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), "x").unwrap();
+        fs::hard_link(dir.join("a"), dir.join("b")).unwrap();
+        let slots = GiveSlots::new(GIVE_COST);
+        let short = std::time::Duration::from_millis(100);
+        let one = GiveLimit {
+            time: std::time::Duration::from_secs(60),
+            crossing: std::time::Duration::from_secs(900),
+            entries: 1,
+        };
+        let open = fs::OpenOptions::new().read(true).open(&dir).unwrap();
+        assert_eq!(give_fd_with(&slots, short, one, "", open, uid, other).unwrap(), 2);
+        assert_eq!(fs::metadata(&dir).unwrap().gid(), other);
+        assert_ne!(fs::metadata(dir.join("a")).unwrap().gid(), other, "a link was given");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// One namespace holding its whole share (half the pool) cannot stop another's give: its own
     /// next give waits and times out, and the other namespace's gives finish, here with real walks
     /// while the first namespace's slots are held. Counts are whole again after.
@@ -5349,8 +5735,8 @@ mod tests {
         drop(first);
         drop(slots.take("big", short).unwrap());
         drop(second);
-        assert_eq!(slots.held.lock().unwrap().0, 0);
-        assert!(slots.held.lock().unwrap().1.is_empty());
+        assert_eq!(slots.held.lock().unwrap().all, 0);
+        assert!(slots.held.lock().unwrap().each.is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

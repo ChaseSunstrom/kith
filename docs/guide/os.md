@@ -743,8 +743,9 @@ almost nothing: a large image's first pull fails with `No space left`.
 
 Before growing a plain `state` partition on the verified root disk, kithd checks its first
 4 KiB. If blank, it checks the rest. Only a partition containing **all zeros** and large
-enough for the 32 MiB filesystem gets initialized. The new filesystem includes project
-quotas and grows as usual. A large blank partition can take time to check on its first boot.
+enough for the 32 MiB filesystem gets initialized. A first boot whose copy of the image was cut
+short by a power cut (a blank first 4 KiB, and the rest the image's own) is copied again. The
+new filesystem includes project quotas and grows as usual. A large blank partition can take time to check on its first boot.
 
 If the filesystem cannot mount and any data remains, startup stops without formatting
 the partition. This also applies if the blank check fails or the partition is too small.

@@ -171,7 +171,8 @@ spec:
   `status.holders`. It must run as the session's user: the directory is that user's alone.
 - At startup a container with input devices gets a read-only `/run/udev` listing just its
   input events and identifying keyboards and mice, unless it mounts its own database.
-  Restart the container to refresh this list.
+  The list follows the input devices as they are plugged in and taken out, with no restart;
+  a container that mounts its own database keeps it as it is.
 - **Input hot-plug.** An input device plugged in or pulled while a container holds its seat
   appears in or leaves its `/dev/input` at the next scan, with no restart (on kith OS, for a
   container that had an input device at start); elsewhere, or when a changed claim or seat takes
