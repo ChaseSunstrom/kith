@@ -1067,7 +1067,10 @@ pub(crate) mod tests {
     #[test]
     fn the_kernel_takes_the_table_whole_and_a_second_build_replaces_it() {
         if std::env::var_os("KITH_E2E").is_none() {
-            return eprintln!("skipped: KITH_E2E=1 unshare -Urn cargo test -p kith-mesh people");
+            return crate::netns::skip(
+                "the_kernel_takes_the_table_whole_and_a_second_build_replaces_it",
+                "KITH_E2E=1 unshare -Urn cargo test -p kith-mesh people",
+            );
         }
         own_namespace();
 
@@ -1119,7 +1122,10 @@ pub(crate) mod tests {
     #[test]
     fn a_table_of_200_peers_goes_in_one_batch() {
         if std::env::var_os("KITH_E2E").is_none() {
-            return eprintln!("skipped: KITH_E2E=1 unshare -Urn cargo test -p kith-mesh people");
+            return crate::netns::skip(
+                "a_table_of_200_peers_goes_in_one_batch",
+                "KITH_E2E=1 unshare -Urn cargo test -p kith-mesh people",
+            );
         }
         own_namespace();
         let people: Vec<Person> = (1..=200u16)

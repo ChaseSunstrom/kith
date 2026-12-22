@@ -462,6 +462,7 @@ fn targets(command: &Command) -> Vec<String> {
 /// no clock (its time is its `expires`, as the book reads it).
 pub fn admit(store: &Store, cluster: &str, command: &Command, leader: kith_store::NodeId) -> Result<(), String> {
     let Command::Signed {
+        proposed_at,
         header,
         method,
         path,
@@ -477,6 +478,9 @@ pub fn admit(store: &Store, cluster: &str, command: &Command, leader: kith_store
         return Err("the store is not in format 4, where every member checks signed entries".into());
     }
     let said = kith_store::header(header)?;
+    store
+        .check_entry_time(*proposed_at, said.expires)
+        .map_err(|e| e.to_string())?;
     let target = said.target;
     if target != "*" && kith_store::node_id(target) != leader {
         return Err(format!("signed for {target}, not for the node that wrote it"));
@@ -878,7 +882,8 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::Report { .. }
         | Command::Mark
         | Command::MarkSigned
-        | Command::MarkChecked => return Ok(None),
+        | Command::MarkChecked
+        | Command::MarkTimed => return Ok(None),
     }
     Ok(Some(after))
 }
@@ -1396,6 +1401,7 @@ mod tests {
         let message = bytes(CLUSTER, target, &asked, who, expires, nonce);
         let sig = base64::engine::general_purpose::STANDARD.encode(sign(message.as_bytes()));
         Command::Signed {
+            proposed_at: None,
             header: format!("v1; who={who}; target={target}; expires={expires}; nonce={nonce}; sig={sig}"),
             method: "POST".into(),
             path: "/v1/apply".into(),
@@ -1424,6 +1430,33 @@ mod tests {
             admit(store, CLUSTER, command, leader).is_ok() && kith_store::run(store, command.clone()).is_ok()
         };
         log.iter().map(|command| taken(store, command)).collect()
+    }
+
+    #[test]
+    fn held_admin_request_expires_at_apply_on_every_replica() {
+        let body = maps(&["held"]);
+        let entry = by_admin_entry("*", 1000, &nonce(1), &body, &body, applies(vec![map("held")]));
+        let at = |time| {
+            let mut value = entry.clone();
+            let Command::Signed { proposed_at, .. } = &mut value else {
+                unreachable!()
+            };
+            *proposed_at = Some(time);
+            value
+        };
+        let mut a = signing_store();
+        let mut b = signing_store();
+        let leader = kith_store::node_id(LEADER);
+        // Before the mark, entries without a time still replay as before.
+        admit(&a, CLUSTER, &entry, leader).unwrap();
+        for store in [&mut a, &mut b] {
+            kith_store::run(store, Command::MarkTimed).unwrap();
+            assert!(admit(store, CLUSTER, &entry, leader).is_err());
+            let why = admit(store, CLUSTER, &at(1301), leader).unwrap_err();
+            assert!(why.contains("1000") && why.contains("1301"), "{why}");
+            assert_eq!(feed(store, &[at(1301), at(1300), at(1300)]), [false, true, false]);
+        }
+        assert_eq!(serde_json::to_value(&a).unwrap(), serde_json::to_value(&b).unwrap());
     }
 
     /// Two nodes fed one log, a forgery of each sort in it, take the same entries and end the
@@ -1778,6 +1811,7 @@ mod tests {
         let message = bytes(CLUSTER, LEADER, &asked, "local socket", NOW, &nonce(n));
         let sig = base64::engine::general_purpose::STANDARD.encode(admin().sign(message.as_bytes()));
         Command::Signed {
+            proposed_at: None,
             header: format!(
                 "v1; who=local socket; target={LEADER}; expires={NOW}; nonce={}; sig={sig}",
                 nonce(n)
@@ -1878,6 +1912,7 @@ mod tests {
         };
         let bob_path = "/v1/identities/bob/certificate".to_string();
         let moved = Command::Signed {
+            proposed_at: None,
             header: header.clone(),
             method: method.clone(),
             path: bob_path,
@@ -1885,6 +1920,7 @@ mod tests {
             command: command.clone(),
         };
         let forged_sig = Command::Signed {
+            proposed_at: None,
             header: header.replace("sig=", "sig=AA"),
             method,
             path: "/v1/identities/alice/certificate".into(),
@@ -2144,6 +2180,13 @@ mod tests {
         shared.write(Command::MarkChecked).await.unwrap();
         apply(2, &["b"], "b").await.unwrap();
         assert!(!book(2), "at format 4 the entry is signed, and its nonce taken");
+        assert_eq!(shared.store.lock().unwrap().store.entry_time(), None);
+        shared.write(Command::MarkTimed).await.unwrap();
+        let before = now();
+        apply(5, &["e"], "e").await.unwrap();
+        let time = shared.store.lock().unwrap().store.entry_time().unwrap();
+        assert!((before..=now()).contains(&time));
+        assert!(!book(5));
         // Its command is not what its body says: refused on every node, and written down.
         assert!(apply(3, &["c"], "x").await.is_err());
         let state = shared.store.lock().unwrap();

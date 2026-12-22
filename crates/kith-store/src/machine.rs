@@ -167,7 +167,7 @@ impl Machine {
             file.sync_all()?;
             std::fs::rename(&partial, &self.file)?;
             // The rename too has to be on disk before Raft drops the log entries the snapshot covers.
-            std::fs::File::open(self.file.parent().unwrap_or(Path::new(".")))?.sync_all()
+            kith_api::sync_parent(&self.file)
         })();
         written.map_err(|e| failed(&e))?;
         *on_disk = saved.meta.last_log_id;

@@ -245,18 +245,18 @@ pub fn step_among(
     let spec = &plan.spec;
     let old = plan.status.as_ref();
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
-    let mut states: BTreeMap<String, String> = old
-        .and_then(|status| status["nodes"].as_object())
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, state)| Some((name.clone(), state.as_str()?.to_string())))
-        .collect();
-    let mut since: BTreeMap<String, u64> = old
-        .and_then(|status| status["since"].as_object())
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, at)| Some((name.clone(), at.as_u64()?)))
-        .collect();
+    let mut states: BTreeMap<String, String> = crate::resource_index(
+        old.and_then(|status| status["nodes"].as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, state)| Some((name.clone(), state.as_str()?.to_string()))),
+    );
+    let mut since: BTreeMap<String, u64> = crate::resource_index(
+        old.and_then(|status| status["since"].as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, at)| Some((name.clone(), at.as_u64()?))),
+    );
     let mut cordoned: Vec<String> = old
         .and_then(|status| status["cordoned"].as_array())
         .into_iter()
@@ -273,20 +273,20 @@ pub fn step_among(
             .filter_map(|name| text(Some(name)))
             .collect()
     };
-    let gave = old
-        .and_then(|status| status["gaveUp"].as_object())
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, why)| Some((name.clone(), why.as_str()?.to_string())))
-        .collect();
+    let gave = crate::resource_index(
+        old.and_then(|status| status["gaveUp"].as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, why)| Some((name.clone(), why.as_str()?.to_string()))),
+    );
     // The wait for a seat counts continuous picking: it is kept only by the pass that picks, so any
     // other (paused, a closed window, no release) writes none and the clock starts again.
-    let mut idle_before: BTreeMap<String, u64> = old
-        .and_then(|status| status["idleSince"].as_object())
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, at)| Some((name.clone(), at.as_u64()?)))
-        .collect();
+    let mut idle_before: BTreeMap<String, u64> = crate::resource_index(
+        old.and_then(|status| status["idleSince"].as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, at)| Some((name.clone(), at.as_u64()?))),
+    );
     let mut held = Held {
         drained: names("drained"),
         gave,

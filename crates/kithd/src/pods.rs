@@ -678,9 +678,9 @@ pub async fn keep_held(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>)
             let state = shared.store.lock().expect("nothing panics holding the store");
             // (One no longer in the store keeps its rules until its pods go: not let loose.)
             let present = owners.iter().filter(|owner| state.store.get(owner).is_some());
-            present
-                .map(|owner| (owner.clone(), crate::services::egress_of(&state.store, owner, prefix)))
-                .collect::<BTreeMap<String, Option<Vec<kith_mesh::pod::Egress>>>>()
+            crate::resource_index(
+                present.map(|owner| (owner.clone(), crate::services::egress_of(&state.store, owner, prefix))),
+            )
         };
         hold_again(&shared, &held);
         tokio::select! {
