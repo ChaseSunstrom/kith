@@ -474,11 +474,14 @@ fn taken(query: &[u8], said: Said, up: SocketAddr) -> (Vec<u8>, Option<SocketAdd
 /// a head start after the one before, or at once when that one fails, so a silent one does not hold back the
 /// next. Records are taken as they come; an empty answer waits for the earlier upstreams still in their time;
 /// SERVFAIL and REFUSED are passed over, and kept as the last resort. Each ask has its own random id.
-async fn ask_together(
+/// `silent` is given each upstream that had its head start and no answer yet when the chase was settled, and
+/// how long it had: a later one's answer does not hide that it says nothing.
+pub(crate) async fn ask_together(
     query: &[u8],
     upstreams: &[SocketAddr],
     tcp: bool,
     deadline: tokio::time::Instant,
+    silent: &mut impl FnMut(SocketAddr, Duration),
 ) -> (Vec<u8>, Option<SocketAddr>) {
     let mut asks = tokio::task::JoinSet::new();
     let mut said: Vec<Said> = upstreams.iter().map(|_| Said::Pending).collect();
@@ -532,21 +535,26 @@ async fn ask_together(
             _ = tokio::time::sleep_until(wake) => {}
         }
         match pick(&said, false) {
-            Pick::Take(i) => return taken(query, said.swap_remove(i), upstreams[i]),
+            Pick::Take(i) => {
+                // (Those before it only: one asked after it lost by the order, not by its silence.)
+                let now = tokio::time::Instant::now();
+                for (before, s) in said.iter().enumerate().take(i) {
+                    let had = asked_at[before].map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+                    if matches!(s, Said::Pending) && had >= HEAD_START {
+                        silent(upstreams[before], had);
+                    }
+                }
+                return taken(query, said.swap_remove(i), upstreams[i]);
+            }
             Pick::Wait => {}
             Pick::Done => break,
         }
     }
-    // The deadline: the upstreams that never answered are said so (through the same throttle), and the
-    // answers so far are taken, the pending ones out of their time.
+    // The deadline: the upstreams that never answered are said so, and the answers so far are taken, the
+    // pending ones out of their time.
     for (i, s) in said.iter().enumerate() {
-        if let (Said::Pending, Some(at)) = (s, asked_at[i])
-            && SILENT.ready(Instant::now())
-        {
-            eprintln!(
-                "{}",
-                unanswered(upstreams[i], deadline.saturating_duration_since(at), None)
-            );
+        if let (Said::Pending, Some(at)) = (s, asked_at[i]) {
+            silent(upstreams[i], deadline.saturating_duration_since(at));
         }
     }
     if let Pick::Take(i) = pick(&said, true) {
@@ -566,7 +574,13 @@ async fn chase(c: &Chase, upstreams: &[SocketAddr], tcp: bool) -> Vec<u8> {
     // (One deadline for the whole chase: the answer and a TCP retry share it. The CNAME is ours to give:
     // it does not wait on every upstream's full patience.)
     let deadline = tokio::time::Instant::now() + CHASE_TIMEOUT;
-    let (reply, answered) = ask_together(&ask, upstreams, tcp, deadline).await;
+    // (Through the one throttle: a dead resolver costs every chase its head start, and is said once a minute.)
+    let mut silent = |up, had| {
+        if SILENT.ready(Instant::now()) {
+            eprintln!("{}", unanswered(up, had, None));
+        }
+    };
+    let (reply, answered) = ask_together(&ask, upstreams, tcp, deadline, &mut silent).await;
     let Some(up) = answered else {
         return c.plain();
     };

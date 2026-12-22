@@ -2027,12 +2027,13 @@ async fn delayed_upstream(delay: Duration, records: Vec<u8>) -> SocketAddr {
     addr
 }
 
-/// A chase whose first upstream is silent and whose second answers in 600 ms: the second fits in the
-/// chase's one second, and its answer is the address (the silent one does not take the time).
+/// A chase whose first upstream is silent and whose second answers in 550 ms: asked after the first's head
+/// start of 250 ms, the second fits in the chase's one second, and its answer is the address (the silent one
+/// does not take the time). (Over half a second: an even split between the two would cut it off.)
 #[tokio::test]
 async fn a_chase_asks_the_upstreams_together_so_a_slow_second_one_still_answers() {
     let silent = silent_upstream().await;
-    let slow = delayed_upstream(Duration::from_millis(600), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let slow = delayed_upstream(Duration::from_millis(550), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
     let (u, _t, _tx) = start(zones(), vec![silent, slow]).await;
     let r = udp_ask(u, &query(0x59, "out.kith", A, None)).await;
     let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
@@ -2071,13 +2072,51 @@ async fn a_fast_nxdomain_from_a_later_upstream_does_not_beat_a_good_answer_from_
 #[tokio::test]
 async fn a_servfail_from_the_first_upstream_is_passed_over_for_the_second_at_once() {
     let servfail = canned_upstream(2, 0, vec![]).await;
-    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let good = canned_upstream(0, 1, rr("example.com", A, 300, &[9, 9, 9, 9])).await;
     let (u, _t, _tx) = start(zones(), vec![servfail, good]).await;
     let started = std::time::Instant::now();
     let r = udp_ask(u, &query(0x5d, "out.kith", A, None)).await;
-    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    // (Sooner than a head start: the second was asked when the first said SERVFAIL, not 250 ms in.)
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        started.elapsed()
+    );
     let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
     assert_eq!((r.rcode(), address.as_deref()), (0, Some(&[9, 9, 9, 9][..])));
+}
+
+/// A question put to `upstreams` as a chase puts it: the reply's code, and who is said to be silent.
+async fn chased(upstreams: &[SocketAddr]) -> (u8, Vec<(SocketAddr, Duration)>) {
+    let mut silent = Vec::new();
+    let ask = query(0x60, "example.com", A, None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut said = |up, had| silent.push((up, had));
+    let (reply, _) = crate::server::ask_together(&ask, upstreams, false, deadline, &mut said).await;
+    (reply[3] & 0xF, silent)
+}
+
+/// A silent first upstream is named although a later one answers, with the time it really had: that every
+/// chase waits its head start is otherwise said by nothing. One that answered, or was not needed, is not named.
+#[tokio::test]
+async fn a_silent_upstream_is_named_though_a_later_one_answered() {
+    let (silent, other) = (silent_upstream().await, silent_upstream().await);
+    let good = canned_upstream(0, 1, rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let (code, named) = chased(&[silent, good]).await;
+    assert_eq!((code, named.len()), (0, 1), "{named:?}");
+    assert_eq!(named[0].0, silent);
+    assert!((250..900).contains(&named[0].1.as_millis()), "{named:?}");
+    // Two silent ones in front of it: both, and the second had less time.
+    let (code, named) = chased(&[silent, other, good]).await;
+    assert_eq!((code, named.len()), (0, 2), "{named:?}");
+    assert_eq!((named[0].0, named[1].0), (silent, other));
+    assert!(named[0].1 > named[1].1, "{named:?}");
+    // A refusal is an answer, and the upstream after the good one was not needed.
+    let refused = canned_upstream(5, 0, vec![]).await;
+    assert_eq!(chased(&[refused, good, silent]).await, (0, vec![]));
+    // Nobody answers: named at the deadline, once.
+    let (code, named) = chased(&[silent]).await;
+    assert_eq!((code, named.len()), (2, 1), "{named:?}");
 }
 
 /// When the only upstream refuses, the refusal is the last resort, and the client gets the chase's CNAME
