@@ -913,6 +913,19 @@ impl Held {
         })
     }
 
+    /// What the cards other than `index` give the node: what a lease of `index` may set, and the
+    /// card's own way out is not a reason to refuse its renewal.
+    fn all_but(&self, index: u32) -> Has {
+        self.0
+            .iter()
+            .filter(|(card, _)| *card != index)
+            .fold(Has::default(), |all, (_, has)| Has {
+                way: all.way || has.way,
+                dns: all.dns || has.dns,
+                ntp: all.ntp || has.ntp,
+            })
+    }
+
     /// The card `index` gave `more` as well.
     fn add(&mut self, index: u32, more: Has) {
         match self.0.iter_mut().find(|(card, _)| *card == index) {
@@ -937,12 +950,12 @@ impl Held {
     }
 
     /// Whether the card `index` may set the node's way out (its router, leased): a late card
-    /// only where no card holds it; a boot card where no other card holds it, a late card's
-    /// excepted (a boot card's lease takes it from there). A gateway on the command line is held
-    /// from the start, so it wins.
+    /// only where no other card holds it (its own, if it holds it, is renewed); a boot card where no
+    /// other card holds it, a late card's excepted (a boot card's lease takes it from there). A
+    /// gateway on the command line is held from the start, so it wins.
     fn way_for(&self, index: u32, late: bool) -> bool {
         if late {
-            return !self.all().way;
+            return !self.0.iter().any(|(card, has)| *card != index && has.way);
         }
         !self
             .0
@@ -1032,16 +1045,14 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
             None => lease.dns.iter().copied().map(IpAddr::from).collect(),
         };
         let mut held = held();
-        let has = held.all();
-        let may = may(late, has);
-        // (A boot card's router is the node's way out only where no other card holds it, and a
-        // late card's way out gives way to it: the one the kernel was given is the one kept, and
-        // what this card did not set is not held.)
-        let gave = Has {
-            way: way_from_lease(&mut held, index, late, lease.router.is_some()),
-            dns: !servers.is_empty(),
-            ntp: !lease.ntp.is_empty() || lease.router.is_some(),
-        };
+        let (may, gave) = take_lease(
+            &mut held,
+            index,
+            late,
+            lease.router.is_some(),
+            !servers.is_empty(),
+            !lease.ntp.is_empty(),
+        );
         if may.ntp {
             crate::clock::learn(&lease.ntp, lease.router.filter(|_| may.way && gave.way));
         }
@@ -1049,12 +1060,28 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
             eprintln!("kithd: init: name servers from the lease: {servers:?}");
             resolvers(&servers);
         }
-        held.add(index, took(Has::default(), may, gave));
         drop(held);
         if refused {
             *PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((index, lease.address));
         }
     }
+}
+
+/// What a lease of card `index` may set, what it gives (`router`, `dns` and `ntp`: what the lease
+/// names), and what the held table records for the card. [`got`] takes each lease this way, and so do
+/// the tests of the order the answers come in.
+fn take_lease(held: &mut Held, index: u32, late: bool, router: bool, dns: bool, ntp: bool) -> (Has, Has) {
+    let may = may(late, held.all_but(index));
+    // (A boot card's router is the node's way out only where no other card holds it, and a late
+    // card's way out gives way to it: the one the kernel was given is the one kept, and what this
+    // card did not set is not held.)
+    let gave = Has {
+        way: way_from_lease(held, index, late, router),
+        dns,
+        ntp: ntp || router,
+    };
+    held.add(index, took(Has::default(), may, gave));
+    (may, gave)
 }
 
 /// A card of the boot that asks by DHCP and has no lease yet (or is gone): its link index,
@@ -2296,6 +2323,64 @@ mod tests {
         assert!(!held.way_for(6, true), "a late card does not take it from a holder");
     }
 
+    /// A late card that holds the way out keeps it when its own lease is renewed: it is the holder,
+    /// so only another card is refused it.
+    #[test]
+    fn init_a_late_card_that_holds_the_way_out_may_renew_it() {
+        let mut held = Held::default();
+        held.note_late(5);
+        held.add(
+            5,
+            Has {
+                way: true,
+                ..Has::default()
+            },
+        );
+        assert!(
+            held.way_for(5, true),
+            "the late holder keeps the way out when it renews"
+        );
+        assert!(!held.way_for(6, true), "another late card is refused");
+        assert!(held.way_for(6, false), "a boot card takes it from a late holder");
+    }
+
+    /// A late card's lease, taken as `got` takes it, sets the way out it holds again when the lease
+    /// is renewed with a router: the renewal is the holder's own, not another card's.
+    #[test]
+    fn init_a_late_holders_renewed_lease_sets_the_way_out_again() {
+        let mut held = Held::default();
+        let (_, first) = take_lease(&mut held, 5, true, true, false, false);
+        assert!(first.way, "a late card with no other holder takes the way out");
+        let (may, again) = take_lease(&mut held, 5, true, true, false, false);
+        assert!(may.way && again.way, "{may:?} {again:?}");
+        assert!(held.holds_way(5));
+        // Another late card is refused it while the holder keeps it.
+        let (_, other) = take_lease(&mut held, 6, true, true, false, false);
+        assert!(!other.way && held.holds_way(5) && !held.holds_way(6));
+    }
+
+    /// The way-out rule each card is given, as `keep` and `rescan` are given it: a boot card and a
+    /// late card, each refused where another card holds the route, and the holder itself allowed.
+    /// (It is the shared table: these cards are forgotten at the end.)
+    #[test]
+    fn init_the_way_out_rule_each_card_is_given_is_the_held_tables() {
+        held().add(
+            90,
+            Has {
+                way: true,
+                ..Has::default()
+            },
+        );
+        assert!(
+            !way_of(91, false)(),
+            "a boot card is refused where another boot card holds it"
+        );
+        assert!(!way_of(92, true)(), "a late card is refused where a card holds it");
+        assert!(way_of(90, false)(), "the holder itself keeps it");
+        assert!(way_of(90, true)(), "a late holder keeps it when it renews");
+        held().forget(90);
+    }
+
     #[test]
     fn init_a_gateway_the_kernel_refused_is_not_the_way_out() {
         let gateway = Some(Ipv4Addr::new(10, 0, 0, 1));
@@ -2342,8 +2427,7 @@ mod tests {
         let told = crate::dhcp::answer_tells(had.as_ref(), lease, way, holds);
         *had = Some(lease.clone());
         if told {
-            let way = way_from_lease(held, index, late, lease.router.is_some());
-            held.add(index, Has { way, ..Has::default() });
+            take_lease(held, index, late, lease.router.is_some(), false, false);
         }
         told
     }

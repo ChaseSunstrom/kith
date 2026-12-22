@@ -23,9 +23,10 @@ As process 1, kithd:
   The default route has one owner: a gateway on `kith.ip` keeps it, else the first card of the
   boot that leased a router does, and another card's lease sets its address but not that route
   (its router is not used). The owner lets it go when it is unplugged, loses its cable for two
-  scans in a row, or its lease runs out unrenewed; then the others ask again at once. The card
-  that `kith.ip` gives its address keeps its gateway without a cable: it is not let go of it. A
-  card that came after the boot holds the way out only until a boot card leases a router.
+  scans in a row (a scan every five seconds, so ten seconds without carrier), or its lease runs
+  out unrenewed; then the others ask again at once. The card that `kith.ip` gives its address
+  keeps its gateway when it has no cable: that card never gives the route up for a lost cable.
+  A card that came after the boot holds the way out only until a boot card leases a router.
   Its network must be one of a private block (10/8, 172.16/12, 192.168/16, 100.64/10,
   169.254/16) that overlaps no route the node has; a lease of another is refused and said so.
   The card that had `kith.ip`, plugged in again, gets that address, not a lease. A card that
