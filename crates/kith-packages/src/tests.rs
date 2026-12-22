@@ -198,6 +198,22 @@ fn values_merge_and_toyaml() {
     assert_eq!(rendered.notes, None);
 }
 
+/// A values schema kith cannot check is linted, as a KindDefinition's is refused: a tuple `items`, a
+/// `false` property, and a type name kith does not know.
+#[test]
+fn a_values_schema_kith_cannot_check_is_linted() {
+    for schema in [
+        json!({ "items": [{ "type": "string" }] }),
+        json!({ "properties": { "a": false } }),
+        json!({ "type": "int" }),
+    ] {
+        let mut package = example();
+        package.schema = Some(schema.clone());
+        let lint = package.lint().join("\n");
+        assert!(lint.contains("values.schema.json"), "{schema} lints clean: {lint}");
+    }
+}
+
 #[test]
 fn the_schema_check_by_keyword() {
     let said = |schema: Value, value: Value| {
