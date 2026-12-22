@@ -460,13 +460,14 @@ impl Resource {
 
     /// The fields of its spec that are set and that nothing acts on: kept, and no rule in
     /// force for them. Whoever reads a file says them, so that nobody takes one for a rule.
-    /// (Today a Cluster's, of which kithd reads `images`, `home` and `ntp`.)
+    /// (Today a Cluster's, of which kithd reads `images`, `home`, `ntp`, `mesh.enabled` and
+    /// `mesh.port`; `mesh.cidr` and `mesh.ipv4` are kept and nothing reads them.)
     pub fn not_acted_on(&self) -> Vec<&'static str> {
-        let cluster = ["domain", "voters", "updatePolicy", "mesh", "values"];
+        let cluster = ["domain", "voters", "updatePolicy", "mesh.cidr", "mesh.ipv4", "values"];
         match self.kind.as_str() {
             "Cluster" => cluster
                 .into_iter()
-                .filter(|field| self.spec.get(field).is_some())
+                .filter(|field| self.spec.pointer(&format!("/{}", field.replace('.', "/"))).is_some())
                 .collect(),
             _ => Vec::new(),
         }

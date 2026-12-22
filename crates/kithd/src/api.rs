@@ -268,7 +268,7 @@ fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
     let loose = resources
         .iter()
         .filter(|resource| unconfined(resource))
-        .map(|_| (Verb::Apply, "Unconfined".to_string(), None, None));
+        .map(|_| (Verb::Apply, kith_api::kinds::UNCONFINED.to_string(), None, None));
     // A Repository that names a Secret for a registry login has it read by kithd as its writer:
     // whoever writes one must be allowed to get that Secret (credentials() asks again when it reads).
     let logins = resources
@@ -1143,7 +1143,9 @@ async fn audit(
     Extension(caller): Extension<Caller>,
     Query(options): Query<AuditOptions>,
 ) -> Reply<Vec<serde_json::Value>> {
-    permit(&shared, &caller, Verb::Get, |_| vec![("Audit".into(), None)])?;
+    permit(&shared, &caller, Verb::Get, |_| {
+        vec![(kith_api::kinds::AUDIT.into(), None)]
+    })?;
     let entries = shared.audit.tail(options.tail.unwrap_or(100));
     entries
         .map(Json)
@@ -1627,7 +1629,7 @@ spec: {}
                  spec: {{template: {{containers: [{{name: a, image: x{seccomp}}}]}}}}\n"
             )
         };
-        let unconfined = (Verb::Apply, "Unconfined".to_string(), None, None);
+        let unconfined = (Verb::Apply, kith_api::kinds::UNCONFINED.to_string(), None, None);
         let state = shared.store.lock().unwrap();
         let takes_of = |text: &str| takes(&state.store, &one(text));
         for kind in ["Workload", "Job", "NodeWorkload"] {

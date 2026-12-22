@@ -1998,6 +1998,7 @@
         "audio",
         "usb",
         "camera",
+        "pci",
         "other"
       ]
     },
@@ -2872,13 +2873,14 @@
             "boolean",
             "null"
           ],
-          "description": "The switch: `true` and every node of the cluster that was not started with `--mesh`\nbrings the WireGuard mesh up (on `port`, 51820 without); off or left out, it does not.\nA kith OS node takes it with no reinstall. The rest of this kind is kept and not\nacted on."
+          "description": "The switch: `true` and every node of the cluster that was not started with `--mesh`\nbrings the WireGuard mesh up (on `port`, 51820 without); off or left out, it does not.\nA kith OS node takes it with no reinstall. `cidr` and `ipv4` are kept and not acted on."
         },
         "ipv4": {
           "type": [
             "boolean",
             "null"
-          ]
+          ],
+          "description": "Kept and not acted on, like `cidr`."
         },
         "port": {
           "type": [
