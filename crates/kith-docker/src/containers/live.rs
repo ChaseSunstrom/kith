@@ -215,8 +215,8 @@ impl Containers {
         if waits {
             // `docker start -a` attaches before it starts, as a created container is attached to.
             let started = starts(&doc);
-            // ponytail: a client that left while it waits shows only by this ceiling (nothing is
-            // written to it); a probe frame would end it sooner.
+            // ponytail: `broken` sees a client that closed its connection, so that ends the wait at once;
+            // a client that is alive and silent is bounded only by this ceiling (nothing is written to it).
             let until = Instant::now() + START_WAIT;
             loop {
                 if broken(reader) || Instant::now() > until {
