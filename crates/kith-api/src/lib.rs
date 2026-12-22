@@ -403,6 +403,11 @@ impl Resource {
     /// and custom controllers. Keep replay compatible with older logs containing dotted
     /// names by leaving this check outside `validated`.
     pub fn submitted(&self) -> Result<(), String> {
+        if self.kind == "DNSZone"
+            && let Ok(zone) = serde_json::from_value::<kinds::DnsZoneSpec>(self.spec.clone())
+        {
+            zone.submitted()?;
+        }
         let one_label = |what: &str, name: &str| match name.contains('.') {
             true => Err(format!("{what} names are one DNS label: no `.` in `{name}`")),
             false => Ok(()),

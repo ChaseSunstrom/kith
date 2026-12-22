@@ -539,6 +539,15 @@ spec! {
         /// is the node's root.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub user_namespaces: Option<bool>,
+        /// The container's `/sys/fs/cgroup` is read-write, and its cgroup's directory and the
+        /// files that make a child cgroup and move a process into it are its user's, so a
+        /// program in it (a runtime for containers of its own) can make cgroups below its
+        /// own and move itself into them. It cannot leave its subtree, and the limits stay
+        /// the node's, on the container. It makes cgroups on the node: off unless said,
+        /// refused where the node has no `unconfined`, and for a container that is the
+        /// node's root.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub cgroup_delegation: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub resources: Option<Resources>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3082,6 +3091,23 @@ fn dns_name(name: &str) -> bool {
     let label =
         |l: &str| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     name.len() <= 253 && name.split('.').all(label)
+}
+
+impl DnsZoneSpec {
+    /// What a new zone must meet beyond `check` (`Resource::submitted`, not `check`: replay takes a
+    /// zone an older binary logged, and refusing it there would undo its whole batch): a domain
+    /// under one of the cluster's own zones (`cluster.local` among them) is refused. A zone stored
+    /// that way is not served (kithd's `zones_serving`).
+    pub fn submitted(&self) -> Result<(), String> {
+        let domain = self.domain.to_ascii_lowercase();
+        match RESERVED_ZONES.iter().find(|zone| under_zone(&domain, zone)) {
+            Some(zone) => Err(format!(
+                "domain: `{}` is under `{zone}`, a zone of the cluster's own",
+                self.domain
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Spec for DnsZoneSpec {

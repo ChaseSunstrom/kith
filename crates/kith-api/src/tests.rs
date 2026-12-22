@@ -2976,3 +2976,52 @@ fn namespace_blob_quota_checked_in_order_credits_existing_content_and_releases_o
     }
     assert!(store.apply(blob("team", "d", 1)).is_err());
 }
+
+/// `cgroupDelegation` is a container's own opening: parsed, written back as it was, and off
+/// (None, never written) when not said.
+#[test]
+fn cgroup_delegation_round_trips() {
+    let container = |extra: serde_json::Value| -> Result<kinds::Container, serde_json::Error> {
+        let mut c = json!({ "name": "a", "image": "x" });
+        c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(c)
+    };
+    let on = container(json!({ "cgroupDelegation": true })).unwrap();
+    assert_eq!(on.cgroup_delegation, Some(true));
+    assert_eq!(serde_json::to_value(&on).unwrap()["cgroupDelegation"], json!(true));
+    let off = container(json!({})).unwrap();
+    assert_eq!(off.cgroup_delegation, None);
+    assert!(serde_json::to_value(&off).unwrap().get("cgroupDelegation").is_none());
+    // The schema the CLI checks a file against knows it.
+    assert!(
+        kind("Workload")
+            .unwrap()
+            .schema()
+            .to_string()
+            .contains("\"cgroupDelegation\""),
+        "v1.schema.json has no cgroupDelegation"
+    );
+}
+
+/// A DNSZone under the cluster's own zones is refused where it is submitted, and the check that
+/// replay runs still passes it: a zone an older binary logged stays readable (and kithd does not
+/// serve it, `zones_serving`).
+#[test]
+fn dns_zone_under_a_reserved_zone_is_refused_at_submission_not_at_check() {
+    let zone = |domain: &str| {
+        one(&format!(
+            "apiVersion: kith.dev/v1\nkind: DNSZone\nmetadata: {{ name: z }}\nspec: {{ domain: '{domain}' }}\n"
+        ))
+    };
+    for domain in ["cluster.local", "svc.cluster.local", "Cluster.Local"] {
+        let made = zone(domain);
+        assert!(made.submitted().is_err(), "{domain} is submitted");
+        let spec: kinds::DnsZoneSpec = serde_json::from_value(made.spec.clone()).unwrap();
+        assert!(kinds::Spec::check(&spec).is_ok(), "{domain} replays");
+    }
+    assert!(zone("home.example").submitted().is_ok());
+    assert!(
+        zone("notcluster.local").submitted().is_ok(),
+        "a name that only ends in it is not under it"
+    );
+}

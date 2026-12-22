@@ -1082,6 +1082,17 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     if std::fs::symlink_metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()) {
         let _ = std::fs::remove_file(&socket);
     }
+    // Nested in a container with `cgroupDelegation`, it leaves the namespace's root cgroup first, so
+    // the controllers can be enabled below it (T-1352). Nothing else is done where it is not that root.
+    match std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| e.to_string())
+        .and_then(|own| {
+            kith_runtime::leave_delegated_root(std::path::Path::new("/sys/fs/cgroup"), &own).map_err(|e| e.to_string())
+        }) {
+        Ok(true) => eprintln!("kithd: moved into a child of its delegated cgroup, and enabled its controllers"),
+        Ok(false) => {}
+        Err(e) => eprintln!("kithd: leaving the delegated cgroup root: {e}"),
+    }
     let mut runtime = kith_runtime::Runtime::new(state.join("runtime"));
     let dmem = runtime.as_ref().is_ok_and(|runtime| runtime.gives_dmem());
     if let Some(said) = runtime.as_ref().ok().and_then(|runtime| runtime.cgroup_problem()) {

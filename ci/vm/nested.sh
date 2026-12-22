@@ -9,6 +9,7 @@
             # row, from the probe's last line, goes to $KITH_NESTED_OUT (ci/stress.sh --nested keeps it).
             rows=${KITH_NESTED_OUT:-/dev/null}
             : >"$work/nested.rows"
+            probed=0
             # NAME and the container's further fields: one Job, run to its end; its log in $work/NAME.out.
             variant() {
                 cat >"$work/apply.json" <<EOF
@@ -29,6 +30,7 @@ EOF
                 echo "vm.sh: nested $1: the Job says: $line" >&2
                 sed 's/^/vm.sh: nested '"$1"': /' "$work/$1.out" "$work/$1.err" >&2
                 if grep -q '^row: ' "$work/$1.out"; then
+                    probed=$((probed + 1))
                     printf 'nested %s | %s\n' "$1" "$(grep '^row: ' "$work/$1.out" | tail -n 1 | cut -c6-)" >>"$work/nested.rows"
                 else
                     # (The probe itself did not run to its end: the Job's own words are the row.)
@@ -42,9 +44,13 @@ EOF
             variant unconfined ',"seccomp":{"unconfined":true}'
             variant userns ',"userNamespaces":true'
             variant userns-unconfined ',"userNamespaces":true,"seccomp":{"unconfined":true}'
+            # (A writable cgroup subtree for the nested kithd's own containers: the one the cgroup check stopped.)
+            variant delegate ',"userNamespaces":true,"cgroupDelegation":true'
             variant root ',"runAsUser":0'
             # The smallest opening: the first variant whose container (kithd's) ran.
             first=$(grep -m1 'its container: ran' "$work/nested.rows" | cut -d ' ' -f 2 || true)
+            # (A probe that printed no row in any variant did not run at all: that is a broken probe, not a survey.)
+            [ "$probed" -gt 0 ] || fail "no variant's probe printed a row: the probe did not run (its logs are above)"
             printf 'nested smallest opening: %s\n' "${first:-none of those tried}" | tee -a "$rows" >&2
-            echo "vm.sh: ok: kithd in agent mode and bubblewrap started inside a container, with kith's defaults and with each opening in turn: what refused each is in the rows above (a Job that did not finish is a row too)" >&2
+            echo "vm.sh: ok: $probed of 6 variants printed a row (kithd in agent mode and bubblewrap inside a container, where a row says so); smallest opening: ${first:-none}; what refused each is in the rows above (a Job that did not finish is a row too)" >&2
             exit 0
