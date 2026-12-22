@@ -90,6 +90,10 @@
             done
             ahead=$(skew 1) || fail "n1 did not answer"
             [ "$ahead" -gt 28000 ] || fail "n1, the leader, was moved to $ahead s from this machine's time"
+            # The leader checked its clock against the two voters too: they agree with this machine, eight
+            # hours from it, and a set clock is held to the budget, so their word alone did not move it.
+            grep -aq "the cluster's voters say the clock is" "$work/n1.log" \
+                || fail "n1 did not check its clock against the voters: $(grep -a 'kithd: clock' "$work/n1.log" | tail -n 3)"
             said=$(grep -ah 'no time server set its clock' "$work/n2.log" | tail -n 1)
             echo "vm.sh: ok: three nodes with no time server; all lost power, n1 started again $ahead s ahead and was elected (start $tries); n2 and n3 kept this machine's time within 5 s, and said why: ${said#*kithd: }" >&2
             exit 0
