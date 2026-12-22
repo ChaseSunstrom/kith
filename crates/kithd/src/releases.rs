@@ -1216,6 +1216,34 @@ fn failed(why: &str, revision: Option<u64>) -> Value {
     json!({ "state": "error", "message": why, "observedRevision": revision })
 }
 
+/// A step the store refused: what it was made of, what it said, and when.
+pub struct Refusal {
+    digest: u64,
+    status: Map<String, Value>,
+    at: std::time::Instant,
+}
+
+/// How long a refused step waits before it is proposed again, when nothing it is made of changed
+/// (a refusal that only an admission module gives can change with no change to the store).
+const RETRY_AFTER: Duration = Duration::from_secs(300);
+
+/// What a step proposes, and the KindDefinitions it is checked against: one digest, one refusal.
+fn inputs_digest(store: &Store, step: &Step) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&step.apply).unwrap_or_default().hash(&mut hasher);
+    step.delete.hash(&mut hasher);
+    let kinds: Vec<&Value> = store.list(Some("KindDefinition")).map(|kind| &kind.spec).collect();
+    serde_json::to_string(&kinds).unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether the live status of `key` already says each of `status`.
+fn said(store: &Store, key: &str, status: &Map<String, Value>) -> bool {
+    let live = store.get(key).and_then(|release| release.status.as_ref());
+    live.is_some_and(|live| status.iter().all(|(field, value)| &live[field] == value))
+}
+
 /// Plan from the store as it is now, and carry the plan out.
 async fn carry_out_plan(shared: &Shared, renders: &Renders, upgrades: &Renders) {
     let plan = {
@@ -1308,10 +1336,8 @@ fn refuse_access(store: &Store, step: &mut Step) -> bool {
         .into_iter()
         .filter(|(field, _)| field != "observedRevision")
         .collect();
-    let live = store.get(&step.release).and_then(|release| release.status.as_ref());
-    let said = live.is_some_and(|live| status.iter().all(|(field, value)| &live[field] == value));
     (step.apply, step.delete) = (Vec::new(), Vec::new());
-    step.status = (!said).then_some(status);
+    step.status = (!said(store, &step.release, &status)).then_some(status);
     true
 }
 
@@ -1320,18 +1346,37 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
     use kith_api::store::Error;
     use kith_store::Command;
     // (Decided once, from the store as it stands; every node decides alike again at apply.)
-    let (steps, orphans) = {
+    let (steps, orphans, digests) = {
         let state = shared.store.lock().expect("nothing panics holding the store");
+        let mut refused = shared.refused.lock().expect("nothing panics holding the refusals");
+        refused.retain(|key, _| state.store.get(key).is_some());
         let mut steps = steps;
+        let mut digests = BTreeMap::new();
         for step in &mut steps {
             refuse_access(&state.store, step);
+            if step.apply.is_empty() {
+                continue;
+            }
+            // (A step the store refused with the same inputs, and not yet due again, is answered as it
+            // was: each proposal is a log entry, and each entry wakes this loop to make the next.)
+            let digest = inputs_digest(&state.store, step);
+            match refused.get(&step.release) {
+                Some(refusal) if refusal.digest == digest && refusal.at.elapsed() < RETRY_AFTER => {
+                    (step.apply, step.delete) = (Vec::new(), Vec::new());
+                    let status = refusal.status.clone();
+                    step.status = (!said(&state.store, &step.release, &status)).then_some(status);
+                }
+                _ => {
+                    digests.insert(step.release.clone(), digest);
+                }
+            }
         }
         let blocked = state.store.checking() && crate::access_sign::required(&state.store);
         let orphans: Vec<String> = orphans
             .into_iter()
             .filter(|key| !(blocked && crate::own_writes::never_signed(&Command::Delete { key: key.clone() })))
             .collect();
-        (steps, orphans)
+        (steps, orphans, digests)
     };
     // (Signed by this node under `spec.signing: required`: every node holds each to what its owner's
     // writer may, `own_writes`.)
@@ -1358,14 +1403,33 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
                     unreachable!("an object")
                 };
                 // (`observedRevision` stays: that revision is the one that fails.)
-                step.status = Some(
-                    status
-                        .into_iter()
-                        .filter(|(field, _)| field != "observedRevision")
-                        .collect(),
-                );
+                let status: Map<String, Value> = status
+                    .into_iter()
+                    .filter(|(field, _)| field != "observedRevision")
+                    .collect();
+                let digest = digests.get(&step.release).copied().unwrap_or_default();
+                let refusal = Refusal {
+                    digest,
+                    status: status.clone(),
+                    at: std::time::Instant::now(),
+                };
+                shared
+                    .refused
+                    .lock()
+                    .expect("nothing panics holding the refusals")
+                    .insert(step.release.clone(), refusal);
+                // (Written only if the live status does not say it already.)
+                let state = shared.store.lock().expect("nothing panics holding the store");
+                step.status = (!said(&state.store, &step.release, &status)).then_some(status);
                 step.delete.clear();
             } else {
+                if applied.is_ok() {
+                    shared
+                        .refused
+                        .lock()
+                        .expect("nothing panics holding the refusals")
+                        .remove(&step.release);
+                }
                 done = applied.map(|_| ());
             }
         }
@@ -3386,5 +3450,50 @@ mod tests {
             None,
             "made again"
         );
+    }
+
+    /// A Source whose resource no KindDefinition makes is refused by the store. Each proposal of
+    /// that Apply is a log entry that wakes the loop, so the same refused step is not proposed again.
+    #[tokio::test]
+    async fn a_refused_source_step_is_not_proposed_again_with_the_same_inputs() {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        use kith_store::{Command, openraft::BasicNode};
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("refused-again", node(&ca, "refused-again-c"), &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .initialize(BTreeMap::from([(id, BasicNode::new(""))]))
+            .await
+            .unwrap();
+        shared
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: {name: s, namespace: kith-system}\nspec: {git: {url: 'https://example.org/a.git'}}\n";
+        let source = Resource::from_source(source).unwrap().remove(0).unwrap();
+        shared
+            .submit_node(Command::Apply {
+                resources: vec![source],
+                at: 0,
+            })
+            .await
+            .unwrap();
+        let thing = "apiVersion: x.example/v1\nkind: Thing\nmetadata: {name: t, namespace: kith-system}\nspec: {}\n";
+        let thing = Resource::from_source(thing).unwrap().remove(0).unwrap();
+        let step = || Step {
+            release: "Source/kith-system/s".into(),
+            apply: vec![thing.clone()],
+            delete: Vec::new(),
+            status: None,
+        };
+        let index = || shared.raft.metrics().borrow().last_log_index;
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        let once = index();
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        carry_out(&shared, vec![step()], Vec::new()).await;
+        assert_eq!(index(), once, "a refused step was proposed again with the same inputs");
     }
 }
