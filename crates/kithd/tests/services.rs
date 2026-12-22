@@ -436,9 +436,10 @@ fn a_service_spreads_connections() {
 
     // A NetworkPolicy that lets only node a in: b gets no answer any more, wherever the
     // replica is; a still does.
-    let policy = "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: web }\nspec:\n  \
-                  selector: { app: web }\n  ingress: [{ action: allow, peers: [{ node: a }] }]\n";
-    std::fs::write(a.dir.join("policy.yaml"), policy).unwrap();
+    let policy = "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: {name} }\nspec:\n  \
+                  selector: { app: web }\n  ingress: [{ action: allow, peers: [{ node: a }] }]\n"
+        .replace("{name}", &name);
+    std::fs::write(a.dir.join("policy.yaml"), &policy).unwrap();
     a.ok(&["apply", "-f", "policy.yaml"]);
     wait_for("the policy to keep b out", || {
         a.status(&format!("networkpolicy/{name}"))["state"] == "enforced" && ask("b").is_empty()

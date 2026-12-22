@@ -3524,8 +3524,12 @@ fn a_drain_moves_what_can_move_and_undrain_lets_a_replica_back() {
     // The dry run says what would happen, and changes nothing.
     let (code, said, _) = alpha.kith(&["node", "drain", home.as_str(), "--dry-run"]);
     assert_eq!(code, 0, "{said}");
-    assert!(said.contains(&format!("web#0 moves to {away}")), "{said}");
-    assert!(said.contains(&format!("db#0 stays on {home}: pinned here")), "{said}");
+    assert!(said.contains(&format!("{name}#0 moves to {away}")), "{said}");
+    assert!(said.contains(&format!("db#0 stays on {home}: Volume ")), "{said}");
+    assert!(
+        said.contains("waits for the node: pinned by its Volume or Device"),
+        "{said}"
+    );
     assert_eq!(status(&format!("workload/{name}"))["nodes"]["0"], home.as_str());
     assert!(!drained(&home).contains("kith.dev/drain"));
 
