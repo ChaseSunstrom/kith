@@ -97,7 +97,7 @@ mod tests {
         let (stop, _) = watch::channel(false);
         let serving = tokio::spawn(async move {
             let (from, to) = tokio::io::split(server);
-            pump(from, &Mutex::new(to), run, true, stop.subscribe()).await;
+            pump(from, to, run, true, stop.subscribe()).await;
         });
         let client = Client {
             io,
