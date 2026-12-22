@@ -647,6 +647,16 @@ pub struct Handle {
     pub note: Option<&'static str>,
 }
 
+impl Drop for Runtime {
+    /// A non-root runtime's own cgroup goes with it once no unit is left in it (`rmdir` refuses a cgroup
+    /// that still has one, and a unit's own cgroup goes when the unit does). A root's `/kith` stays.
+    fn drop(&mut self) {
+        if self.legacy_parent.is_some() {
+            let _ = fs::remove_dir(Path::new("/sys/fs/cgroup").join(self.cgroup_parent.trim_start_matches('/')));
+        }
+    }
+}
+
 impl Runtime {
     /// A runtime keeping images, bundles and container state under `root`.
     ///
@@ -828,28 +838,57 @@ impl Runtime {
         }
     }
 
-    /// [`Runtime::cleanup`], with the cgroups asked about under `sys`. What is left is each id
-    /// with state, and each bundle with none: a container being made when kithd stopped, whose
-    /// config.json may be empty after a power cut (and so give no range: see `take_range`).
-    /// The cgroup of the unit `id` (a container or an exec unit) as a path from the cgroup mount `sys`:
-    /// `kith-ID` below this runtime's `cgroup_parent`. A unit an older kithd started directly under the
-    /// delegated parent (before each runtime had a cgroup of its own, T-1337) is still the one there,
-    /// while this runtime records it (its state is there) and its cgroup is there and this one is not:
-    /// so it is adopted, swept and deleted like any other, and no other runtime's unit is reached.
-    fn unit_cgroup(&self, sys: &Path, id: &str) -> String {
-        let own = format!("{}/kith-{id}", self.cgroup_parent);
-        let Some(legacy) = &self.legacy_parent else {
-            return own;
-        };
-        let old = format!("{legacy}/kith-{id}");
-        let there = |cgroup: &str| sys.join(cgroup.trim_start_matches('/')).is_dir();
-        if !there(&own) && there(&old) && self.root.join("state").join(id).exists() {
-            old
-        } else {
-            own
+    /// Makes this runtime's own cgroup, if it is not there: the one its units go in (see [`runtime_cgroup`]).
+    fn ensure_cgroup(&self) {
+        if self.legacy_parent.is_some() {
+            make_runtime_cgroup(&self.cgroup_parent);
         }
     }
 
+    /// Clears the last run of the id `id` before its unit is made (see [`clear_kept`]): with its state and
+    /// bundle, the cgroups it may be in are looked at and removed, its own and the one an older kithd left.
+    /// Says the cgroup the unit goes in: its own, never the older one again.
+    fn clear_last_run(&self, id: &str, state: &Path, bundle: &Path) -> Result<String> {
+        let sys = Path::new("/sys/fs/cgroup");
+        let own = format!("{}/kith-{id}", self.cgroup_parent);
+        let cgroups: Vec<String> = std::iter::once(own.clone()).chain(self.legacy_unit(sys, id)).collect();
+        let dirs: Vec<PathBuf> = cgroups.iter().map(|c| sys.join(c.trim_start_matches('/'))).collect();
+        clear_kept(state, bundle, &dirs, || {
+            for cgroup in &cgroups {
+                let _ = manager(cgroup).remove();
+            }
+        })?;
+        Ok(own)
+    }
+
+    /// The cgroup of the unit `id` (a container or an exec unit) as a path from the cgroup mount `sys`:
+    /// the one an older kithd left it in ([`Runtime::legacy_unit`]), or else `kith-ID` below this
+    /// runtime's `cgroup_parent`.
+    fn unit_cgroup(&self, sys: &Path, id: &str) -> String {
+        self.legacy_unit(sys, id)
+            .unwrap_or_else(|| format!("{}/kith-{id}", self.cgroup_parent))
+    }
+
+    /// The cgroup an older kithd started for the unit `id` directly under the delegated parent (before each
+    /// runtime had a cgroup of its own, T-1337), where this runtime still has it: it is recorded here (its
+    /// state is there), its bundle names that cgroup as its `cgroupsPath`, the cgroup is there, and this
+    /// runtime's own is not. Then it is adopted, swept and deleted as any other unit, and no other
+    /// runtime's unit is reached.
+    fn legacy_unit(&self, sys: &Path, id: &str) -> Option<String> {
+        let old = format!("{}/kith-{id}", self.legacy_parent.as_ref()?);
+        let own = format!("{}/kith-{id}", self.cgroup_parent);
+        let there = |cgroup: &str| sys.join(cgroup.trim_start_matches('/')).is_dir();
+        let bundle = self.root.join("containers").join(id).join("config.json");
+        let named = Spec::load(bundle)
+            .ok()
+            .and_then(|spec| spec.linux().as_ref()?.cgroups_path().clone());
+        let recorded = self.root.join("state").join(id).exists() && named.as_deref() == Some(Path::new(&old));
+        (recorded && there(&old) && !there(&own)).then_some(old)
+    }
+
+    /// [`Runtime::cleanup`], with the cgroups asked about under `sys`. What is left is each id
+    /// with state, and each bundle with none: a container being made when kithd stopped, whose
+    /// config.json may be empty after a power cut (and so give no range: see `take_range`).
     fn sweep_left(&self, sys: &Path, kept: &BTreeSet<String>) -> Result<(usize, Vec<Left>)> {
         let (states, bundles) = (self.root.join("state"), self.root.join("containers"));
         let mut left = BTreeSet::new();
@@ -967,18 +1006,14 @@ impl Runtime {
         crate::timeline::mark("create");
         let what = format!("creating container `{id}`");
         let bundle = self.root.join("containers").join(id);
-        let cgroup = self.unit_cgroup(Path::new("/sys/fs/cgroup"), id);
 
         // Validate the id before it is used as a directory name.
         ContainerBuilder::new(id.into(), SyscallType::Linux)
             .validate_id()
             .ctx(&what)?;
         let state = self.root.join("state").join(id);
-        let cgroup_dir = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
-        clear_kept(&state, &bundle, &cgroup_dir, || {
-            let _ = manager(&cgroup).remove();
-        })
-        .ctx(&what)?;
+        self.ensure_cgroup();
+        let cgroup = self.clear_last_run(id, &state, &bundle).ctx(&what)?;
         let (uid, gid) = (nix::unistd::getuid(), nix::unistd::getgid());
         let range = match uid.is_root().then(|| shifts(image, unit)) {
             Some(Ok(true)) => Some(take_range(&self.root.join("containers"), id).ctx(&what)?),
@@ -1062,8 +1097,6 @@ impl Runtime {
             }
             // (From here the bundle names its range: no other container takes it. Written beside
             // it, on the disk, and renamed, so `take_range` never reads half of one.)
-            // (From here the bundle names its range: no other container takes it. Written beside
-            // it, on the disk, and renamed, so `take_range` never reads half of one.)
             save_spec(&bundle, &spec).ctx(&what)?;
             crate::timeline::mark("spec");
             if let Some(base) = shift {
@@ -1134,6 +1167,7 @@ impl Runtime {
                 None => err(format!("{what}: no process was created")),
             }
         };
+        let cgroup_dir = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
         let built = match shift {
             None if !staged_held => build(),
             // (In a thread of its own, whose mount namespace `stage` makes its own: the
@@ -1193,19 +1227,11 @@ impl Runtime {
             return err(format!("{what}: no command was given"));
         };
         let limits = resources(unit).ctx(&what)?;
-        let cgroup = self.unit_cgroup(Path::new("/sys/fs/cgroup"), id);
         // Marks the id as taken, and tells `cleanup` about the cgroup after a crash. Its marker is
         // its state and its bundle: a kept id (see `discard_leftovers`) is taken only once it is gone.
         let marker = self.root.join("state").join(id);
-        clear_kept(
-            &marker,
-            &marker,
-            &Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/')),
-            || {
-                let _ = manager(&cgroup).remove();
-            },
-        )
-        .ctx(&what)?;
+        self.ensure_cgroup();
+        let cgroup = self.clear_last_run(id, &marker, &marker).ctx(&what)?;
         fs::create_dir(&marker).ctx(&what)?;
         let child = Command::new(&self.shim)
             .arg(SHIM)
@@ -1369,20 +1395,21 @@ fn init_process(spec: &oci_spec::runtime::Spec) -> std::result::Result<&oci_spec
 /// [`Runtime::new`]: a kithd killed in an enter leaves one).
 const SCRATCH: &str = "enter-scratch-";
 
-/// The pid that made the scratch directory `name` (`enter-scratch-PID-N`, see [`Scratch::new`]), or None
-/// for a name it cannot have.
-fn scratch_pid(name: &str) -> Option<u32> {
+/// The pid and start time (see [`started`]) of the process that made the scratch directory `name`
+/// (`enter-scratch-PID-START-N`, see [`Scratch::new`]), or None for a name it cannot have.
+fn scratch_owner(name: &str) -> Option<(u32, u64)> {
     let mut parts = name.strip_prefix(SCRATCH)?.split('-');
     let pid = parts.next()?.parse::<u32>().ok()?;
+    let start = parts.next()?.parse::<u64>().ok()?;
     parts.next()?.parse::<u64>().ok()?;
-    parts.next().is_none().then_some(pid)
+    parts.next().is_none().then_some((pid, start))
 }
 
 /// Removes the scratch directories under `root` that no enter in progress can be using. One is kept
-/// when its pid is this process, or a live process running this same program (the enter of a kithd
-/// still running beside this one, which is not dead). Its pid being free, or a program that is not
-/// this one's, its directory is left by a kithd that ended, and removed (T-1395: before, every one was,
-/// a live enter's included). A name no [`Scratch::new`] made is removed too.
+/// when the process that made it is still running, as the same process (its start time, not only its
+/// pid, so a pid reused by a later kithd does not keep it) and runs this same program: the enter of a
+/// kithd beside this one, or this one's own. Any other, a name no [`Scratch::new`] made included, is
+/// left by a kithd that ended, and is removed (T-1395: before, every one was, a live enter's included).
 fn sweep_scratch(root: &Path) -> io::Result<()> {
     let ours = fs::read_link("/proc/self/exe").ok();
     for entry in fs::read_dir(root)?.flatten() {
@@ -1390,8 +1417,10 @@ fn sweep_scratch(root: &Path) -> io::Result<()> {
         if !name.starts_with(SCRATCH) {
             continue;
         }
-        let in_use = scratch_pid(&name).is_some_and(|pid| {
-            pid == std::process::id() || (ours.is_some() && fs::read_link(format!("/proc/{pid}/exe")).ok() == ours)
+        let in_use = scratch_owner(&name).is_some_and(|(pid, start)| {
+            started(Pid::from_raw(pid as i32)) == Some(start)
+                && ours.is_some()
+                && fs::read_link(format!("/proc/{pid}/exe")).ok() == ours
         });
         if !in_use {
             let _ = fs::remove_dir_all(entry.path());
@@ -1495,10 +1524,12 @@ impl Scratch {
     fn new(runtime: &Path, id: &str, state: &libcontainer::container::State, spec: &Spec) -> io::Result<Scratch> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let pid = std::process::id();
+        // (The start time tells this process from a later one given the same pid: see `sweep_scratch`.)
+        let start = started(Pid::from_raw(pid as i32)).unwrap_or(0);
         let mut last = None;
         for _ in 0..16 {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            match Scratch::at(runtime.join(format!("{SCRATCH}{pid}-{n}")), id, state, spec) {
+            match Scratch::at(runtime.join(format!("{SCRATCH}{pid}-{start}-{n}")), id, state, spec) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
                 made => return made,
             }
@@ -2225,17 +2256,17 @@ fn discard_leftovers(state: &Path, deleted: std::result::Result<(), Undeleted>) 
 /// Clears the kept id `state` (see [`discard_leftovers`]) before a unit takes it: once its cgroup
 /// has no processes, the empty cgroup, state and bundle go. While processes remain nothing is removed
 /// and the id is refused. The check comes first: removing a cgroup kills what is in it.
-fn clear_kept(state: &Path, bundle: &Path, cgroup: &Path, remove_cgroup: impl FnOnce()) -> Result<()> {
+fn clear_kept(state: &Path, bundle: &Path, cgroups: &[PathBuf], remove_cgroups: impl FnOnce()) -> Result<()> {
     if !state.exists() {
         return Ok(());
     }
-    if has_processes(cgroup) {
+    if cgroups.iter().any(|cgroup| has_processes(cgroup)) {
         return err(format!(
             "the last run of this id still has processes: it can be run again once they are gone ({})",
             state.display()
         ));
     }
-    remove_cgroup();
+    remove_cgroups();
     let _ = fs::remove_dir_all(state);
     let _ = remove_bundle(bundle);
     Ok(())
@@ -2302,12 +2333,21 @@ fn cgroup_parent() -> Result<String> {
 }
 
 /// The cgroup a rootless runtime at `root` puts its units in: a child of the delegated `parent`, named
-/// from a hash of `root`'s canonical path (the same for the same runtime on every start), made now
-/// with the controllers of `parent` handed down to it. So two runtimes of one user never share a unit's
-/// `kith-ID` cgroup, and one of them cleaning up never ends the other's unit of the same id (T-1337).
-/// Best effort: where it cannot be made, the units' own creation says so.
+/// from a hash of `root`'s canonical path (the same for the same runtime on every start), made now (see
+/// [`make_runtime_cgroup`]). So two runtimes of one user never share a unit's `kith-ID` cgroup, and one
+/// of them cleaning up never ends the other's unit of the same id (T-1337).
+///
+/// `cpu.idle` ranks a unit among the units of its own runtime, as root's units rank among those of
+/// `/kith`: this cgroup is one group beside the user's own processes, at its normal weight.
 fn runtime_cgroup(parent: &str, root: &Path) -> String {
     let child = runtime_child(parent, root);
+    make_runtime_cgroup(&child);
+    child
+}
+
+/// Makes the runtime's cgroup `child` if it is not there, with the controllers of its parent handed down
+/// to it. Best effort: where it cannot be made, the units' own creation says so.
+fn make_runtime_cgroup(child: &str) {
     let dir = Path::new("/sys/fs/cgroup").join(child.trim_start_matches('/'));
     match fs::create_dir(&dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
@@ -2315,7 +2355,6 @@ fn runtime_cgroup(parent: &str, root: &Path) -> String {
         }
         _ => hand_down_controllers(&dir),
     }
-    child
 }
 
 /// The path of the cgroup [`runtime_cgroup`] makes for the runtime at `root` (not made here).
@@ -4935,12 +4974,22 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A temporary directory, removed when it is dropped (the end of the test that holds it).
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A bundle with a config.json for `allow` to change, and the handle that changes it, under a
-    /// directory of its own named for `name` (kithd is not root in these tests).
-    fn allow_fixture(name: &str) -> (PathBuf, Handle) {
-        let root = std::env::temp_dir().join(format!("kith-allow-{name}-{}", std::process::id()));
-        let (bundle, cgroup) = (root.join("bundle"), root.join("cgroup"));
-        let _ = fs::remove_dir_all(&root);
+    /// temporary directory of its own named for `name` (kithd is not root in these tests). The directory
+    /// is held by the caller, and removed with it.
+    fn allow_fixture(name: &str) -> (TempDir, PathBuf, Handle) {
+        let root = TempDir(std::env::temp_dir().join(format!("kith-allow-{name}-{}", std::process::id())));
+        let (bundle, cgroup) = (root.0.join("bundle"), root.0.join("cgroup"));
+        let _ = fs::remove_dir_all(&root.0);
         fs::create_dir_all(&bundle).unwrap();
         fs::create_dir_all(&cgroup).unwrap();
         let image = Image {
@@ -4960,7 +5009,7 @@ mod tests {
             adopted: None,
             note: None,
         };
-        (bundle, handle)
+        (root, bundle, handle)
     }
 
     /// A grant whose config.json cannot be written is an error, and the config.json there was stays
@@ -4971,7 +5020,7 @@ mod tests {
         if nix::unistd::getuid().is_root() {
             return;
         }
-        let (bundle, handle) = allow_fixture("cannot-write");
+        let (_root, bundle, handle) = allow_fixture("cannot-write");
         let before = Spec::load(bundle.join("config.json")).unwrap();
         fs::create_dir(bundle.join("config.json.new")).unwrap();
         let null = nix::sys::stat::makedev(1, 3);
@@ -4992,7 +5041,7 @@ mod tests {
         if nix::unistd::getuid().is_root() {
             return;
         }
-        let (bundle, handle) = allow_fixture("whole");
+        let (_root, bundle, handle) = allow_fixture("whole");
         let config = bundle.join("config.json");
         let done = AtomicBool::new(false);
         let null = nix::sys::stat::makedev(1, 3);
@@ -5093,13 +5142,13 @@ mod tests {
             fs::write(cgroup.join("cgroup.procs"), procs).unwrap();
         };
         fresh("4242\n");
-        let refused = clear_kept(&state, &bundle, &cgroup, || {
+        let refused = clear_kept(&state, &bundle, std::slice::from_ref(&cgroup), || {
             panic!("a cgroup with processes is not removed")
         });
         assert!(refused.is_err(), "the processes are still there");
         assert!(state.exists() && bundle.exists(), "nothing of a live run is removed");
         fresh("");
-        assert!(clear_kept(&state, &bundle, &cgroup, || {}).is_ok());
+        assert!(clear_kept(&state, &bundle, std::slice::from_ref(&cgroup), || {}).is_ok());
         assert!(
             !state.exists() && !bundle.exists(),
             "its last run is gone: the id is free"
@@ -5675,6 +5724,15 @@ mod tests {
             made => made.unwrap(),
         };
         handle.start().unwrap();
+        // The init's program runs before any enter (until then the init is not dumpable, and an enter
+        // cannot open its pid namespace: EACCES, the failure seen once under load).
+        let init = handle.pid();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while fs::read_to_string(format!("/proc/{init}/comm")).is_ok_and(|comm| comm.trim() != "sleep")
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         // A tenant that ended, with no one to take its status: a zombie of the init's pid namespace.
         let tenant = enter(&root.join("runtime"), "enterdel1", &["/bin/true".into()]).unwrap();
         let pid = tenant.pid();
@@ -5860,35 +5918,41 @@ mod tests {
     }
 
     /// The sweep of the runtime's directory keeps the scratch directory of an enter in progress (this
-    /// process's own) and removes one a pid that is gone left, one with a name no scratch has, and
-    /// leaves what is not a scratch directory alone (T-1395: it removed every one).
+    /// process's own, by its start time too) and removes one a pid that is gone left, one a later process
+    /// given this pid left (the same pid, another start time: a kithd that ended), one with a name no
+    /// scratch has, and leaves what is not a scratch directory alone (T-1395: it removed every one).
     #[test]
     fn scratch_sweep_keeps_a_live_enter_and_removes_the_rest() {
-        let root = std::env::temp_dir().join(format!("kith-sweep-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let root = TempDir(std::env::temp_dir().join(format!("kith-sweep-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&root.0);
+        fs::create_dir_all(&root.0).unwrap();
         let state = libcontainer::container::State {
             id: "c".into(),
             bundle: "/old/bundle".into(),
             ..Default::default()
         };
         let init = init_spec_with_groups();
-        let live = Scratch::new(&root, "c", &state, &init).unwrap();
+        let live = Scratch::new(&root.0, "c", &state, &init).unwrap();
         let live_dir = live.root().to_path_buf();
-        let dead = root.join("enter-scratch-4000000000-0");
+        let dead = root.0.join("enter-scratch-4000000000-1-0");
         fs::create_dir_all(dead.join("c")).unwrap();
-        let stale = root.join("enter-scratch-not-a-name");
+        let reused = root.0.join(format!("enter-scratch-{}-1-0", std::process::id()));
+        fs::create_dir_all(&reused).unwrap();
+        let stale = root.0.join("enter-scratch-not-a-name");
         fs::create_dir_all(&stale).unwrap();
-        let other = root.join("not-a-scratch");
+        let other = root.0.join("not-a-scratch");
         fs::create_dir_all(&other).unwrap();
-        sweep_scratch(&root).unwrap();
+        sweep_scratch(&root.0).unwrap();
         assert!(live_dir.exists(), "a live enter's directory is kept");
         assert!(!dead.exists(), "a dead pid's directory is removed");
+        assert!(
+            !reused.exists(),
+            "a pid reused by a process that started later does not keep it"
+        );
         assert!(!stale.exists(), "a name no scratch has is removed");
         assert!(other.exists(), "what is not a scratch directory is left alone");
         drop(live);
         assert!(!live_dir.exists(), "its own directory goes when it is dropped");
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// Two enters at once get two scratch directories, each removed when its enter is done (T-1395).
@@ -6681,7 +6745,13 @@ mod tests {
         });
         freed("clear", &|| {
             fs::create_dir_all(state.join("clear")).unwrap();
-            clear_kept(&state.join("clear"), &bundles.join("clear"), &cgroup, || {}).unwrap();
+            clear_kept(
+                &state.join("clear"),
+                &bundles.join("clear"),
+                std::slice::from_ref(&cgroup),
+                || {},
+            )
+            .unwrap();
         });
         freed("clean", &|| {
             assert_eq!(runtime.sweep_left(&root.join("sys"), &BTreeSet::new()).unwrap().0, 1)
@@ -6835,38 +6905,58 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// A unit an older kithd started directly under the delegated parent is found there, and swept or
-    /// kept where it is, while this runtime records it; a unit it does not record, or with no such cgroup,
-    /// is its own (T-1337: upgrading a kithd must not orphan the containers it started).
+    /// A unit an older kithd started directly under the delegated parent is found there, and swept or kept
+    /// where it is, while this runtime records it and its bundle names that cgroup; a unit whose bundle
+    /// names another cgroup, or which is not recorded here, is its own (T-1337: upgrading a kithd must not
+    /// orphan the containers it started, and must not reach another runtime's unit of the same id).
     #[test]
     fn a_unit_an_older_kithd_started_is_found_where_it_is_while_recorded() {
-        let root = std::env::temp_dir().join(format!("kith-legacy-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = TempDir(std::env::temp_dir().join(format!("kith-legacy-{}", std::process::id())));
         let parent = format!("/kith-test-legacy-{}", std::process::id());
         let runtime = Runtime {
-            root: root.clone(),
+            root: root.0.clone(),
             cgroup_parent: format!("{parent}/runtime-0123456789abcdef"),
             legacy_parent: Some(parent.clone()),
-            images: ImageStore::new(root.join("images")).unwrap(),
+            images: ImageStore::new(root.0.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
             overlay_refused: AtomicBool::new(false),
         };
-        fs::create_dir_all(root.join("state")).unwrap();
-        let sys = root.join("sys");
+        fs::create_dir_all(root.0.join("state")).unwrap();
+        let sys = root.0.join("sys");
         let old = sys.join(parent.trim_start_matches('/')).join("kith-old");
         fs::create_dir_all(&old).unwrap();
+        let image = Image {
+            entrypoint: vec!["/bin/true".into()],
+            ..Image::default()
+        };
+        let bundle = root.0.join("containers/old");
+        fs::create_dir_all(&bundle).unwrap();
+        let made = spec("old", &image, &Unit::default(), &format!("{parent}/kith-old"), &bundle).unwrap();
+        made.save(bundle.join("config.json")).unwrap();
         let own = |id: &str| format!("{parent}/runtime-0123456789abcdef/kith-{id}");
         assert_eq!(
             runtime.unit_cgroup(&sys, "old"),
             own("old"),
             "not recorded here: its own"
         );
-        fs::create_dir_all(root.join("state/old")).unwrap();
+        fs::create_dir_all(root.0.join("state/old")).unwrap();
         assert_eq!(
             runtime.unit_cgroup(&sys, "old"),
             format!("{parent}/kith-old"),
-            "recorded and there"
+            "recorded, named, and there"
+        );
+        // Another unit: its bundle names its own cgroup, so the old one there is not its.
+        let other = root.0.join("containers/other");
+        fs::create_dir_all(&other).unwrap();
+        let made = spec("other", &image, &Unit::default(), &own("other"), &other).unwrap();
+        made.save(other.join("config.json")).unwrap();
+        fs::create_dir_all(sys.join(parent.trim_start_matches('/')).join("kith-other")).unwrap();
+        fs::create_dir_all(root.0.join("state/other")).unwrap();
+        assert_eq!(
+            runtime.unit_cgroup(&sys, "other"),
+            own("other"),
+            "its bundle names its own cgroup"
         );
         assert_eq!(
             runtime.unit_cgroup(&sys, "new"),
@@ -6875,18 +6965,19 @@ mod tests {
         );
         // Kept while its processes run, with the cgroup it is in.
         fs::write(old.join("cgroup.events"), "populated 1\n").unwrap();
-        fs::create_dir_all(root.join("containers/old")).unwrap();
-        fs::write(root.join("containers/old/config.json"), "").unwrap();
         let (removed, left) = runtime.sweep_left(&sys, &BTreeSet::new()).unwrap();
-        assert_eq!(removed, 0);
-        let [kept] = &left[..] else {
-            panic!("one unit kept, got {}", left.len())
+        assert_eq!(
+            removed, 1,
+            "the other unit has no cgroup: removed; the old one has processes: kept"
+        );
+        let kept: Vec<_> = left.iter().filter(|unit| unit.id == "old").collect();
+        let [kept] = &kept[..] else {
+            panic!("the old unit is kept, got {}", left.len())
         };
         assert_eq!(
             kept.handle.cgroup,
             sys.join(parent.trim_start_matches('/')).join("kith-old")
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// A unit left behind whose cgroup still has processes is given back, with the device nodes
