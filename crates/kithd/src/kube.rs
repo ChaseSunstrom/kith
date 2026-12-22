@@ -2021,6 +2021,30 @@ const UNMANAGED: [&[&str]; 6] = [
 ];
 
 /// Every field of `object` that can be managed, by its path, with its value.
+/// The paths of the nulls in an object that a manager sets: a null is the wish to remove that field, so over a
+/// field another manager owns it is a change, as a set is. A list is not walked (its items are merged by key).
+fn nulls_of(object: &Value) -> Vec<Path> {
+    fn walk(at: &mut Path, value: &Value, out: &mut Vec<Path>) {
+        match value {
+            Value::Null => out.push(at.clone()),
+            Value::Object(map) => {
+                for (field, value) in map {
+                    at.push(format!("f:{field}"));
+                    walk(at, value, out);
+                    at.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&mut Vec::new(), object, &mut out);
+    let under =
+        |at: &Path, skip: &[&str]| at.len() >= skip.len() && at.iter().zip(skip.iter().copied()).all(|(a, b)| a == b);
+    out.retain(|at| !UNMANAGED.iter().any(|skip| under(at, skip)));
+    out
+}
+
 fn fields_of(object: &Value) -> BTreeMap<Path, Value> {
     let mut out = BTreeMap::new();
     leaves(&mut Vec::new(), "", object, &mut out);
@@ -2330,6 +2354,23 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
             // list set empty over its items, or a leaf set over a mapping that has fields.)
             found.extend(
                 overlapping(&other.fields, at)
+                    .into_iter()
+                    .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
+            );
+        }
+    }
+    // A null is the wish to remove the field: over a field that holds something, and that another manager owns
+    // (or owns a part of), it is a conflict as a set is; with force it takes the field away, and the owner's.
+    for at in nulls_of(&config) {
+        if !held.keys().any(|path| path.starts_with(&at)) {
+            continue;
+        }
+        for other in all.iter().filter(|other| other.name != who) {
+            if other.fields.contains(&at) {
+                found.push((other.name.clone(), other.version.clone(), at.clone()));
+            }
+            found.extend(
+                overlapping(&other.fields, &at)
                     .into_iter()
                     .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
             );
@@ -8218,25 +8259,17 @@ mod rules {
             .filter(|manager| manager.name == "rule")
             .flat_map(|manager| manager.fields)
             .collect();
-        // (A null is a field the second manifest names, to remove it: `leaves` leaves it out of the fields, so it is
-        // counted here. What a null over another manager's field does is open, see the report, not decided by this rule.)
-        let mut touched: Vec<Path> = fields_of(second).into_keys().collect();
-        fn nulls(at: &mut Path, value: &Value, out: &mut Vec<Path>) {
-            match value {
-                Value::Null => out.push(at.clone()),
-                Value::Object(map) => {
-                    for (field, value) in map {
-                        at.push(format!("f:{field}"));
-                        nulls(at, value, out);
-                        at.pop();
-                    }
-                }
-                _ => {}
-            }
-        }
-        nulls(&mut Vec::new(), second, &mut touched);
+        // A null over a field the first manager owns is a conflict, so it is refused above: one taken is a bug.
+        let nulled = nulls_of(second);
+        let touched: Vec<Path> = fields_of(second).into_keys().collect();
         let (before, after) = (fields_of(once), fields_of(&taken));
         for at in owned {
+            if nulled.iter().any(|null| at.starts_with(null)) {
+                return Err(format!(
+                    "a null over the first manager's {} was taken without a conflict",
+                    shown(&at)
+                ));
+            }
             let shared = touched.iter().any(|t| t.starts_with(&at) || at.starts_with(t));
             if !shared && before.get(&at) != after.get(&at) {
                 return Err(format!(
@@ -8300,12 +8333,18 @@ mod directives {
             &mut object,
             json!({ "containers": [{ "$patch": "replace" }, { "name": "web", "image": "nginx" }] }),
             true,
+            false,
         );
         assert_eq!(object, json!({ "containers": [{ "name": "web", "image": "nginx" }] }));
 
         // A replace alone empties the list.
         let mut object = live();
-        patched(&mut object, json!({ "containers": [{ "$patch": "replace" }] }), true);
+        patched(
+            &mut object,
+            json!({ "containers": [{ "$patch": "replace" }] }),
+            true,
+            false,
+        );
         assert_eq!(object, json!({ "containers": [] }));
 
         // A delete with its key takes that one item out.
@@ -8314,6 +8353,7 @@ mod directives {
             &mut object,
             json!({ "containers": [{ "$patch": "delete", "name": "a" }] }),
             true,
+            false,
         );
         assert_eq!(object, json!({ "containers": [{ "name": "b", "image": "y" }] }));
     }
@@ -8341,5 +8381,50 @@ mod directives {
     fn apply_refuses_a_keyless_item_in_a_merge_keyed_list() {
         let config = json!({ "containers": [{ "image": "x" }] });
         assert!(apply(None, config, "a", "v1", false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod nulls {
+    use super::*;
+
+    fn object(data: Value) -> Value {
+        json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": "x", "namespace": "default" }, "data": data })
+    }
+
+    /// A null in an apply is the wish to remove the field. Over a field another manager owns it is a conflict
+    /// (409 naming the manager) unless forced, and forced it takes the field away and the other manager's
+    /// ownership of it.
+    #[test]
+    fn a_null_over_another_managers_field_is_a_conflict_unless_forced() {
+        let first = apply(None, object(json!({ "k": "v" })), "a", "v1", false).unwrap();
+        let refused = apply(Some(first.clone()), object(json!({ "k": null })), "b", "v1", false).unwrap_err();
+        assert_eq!(
+            refused.code,
+            StatusCode::CONFLICT,
+            "a null over another manager's field: {}",
+            refused.why
+        );
+        assert!(refused.why.contains('a'), "it names the manager: {}", refused.why);
+
+        let forced = apply(Some(first), object(json!({ "k": null })), "b", "v1", true).unwrap();
+        assert!(
+            forced.pointer("/data/k").is_none(),
+            "forced, the null takes the field away"
+        );
+        let owned = vec!["f:data".to_string(), "f:k".to_string()];
+        assert!(
+            !managers(&forced)
+                .iter()
+                .any(|m| m.name == "a" && m.fields.contains(&owned)),
+            "and the first manager no longer owns it"
+        );
+    }
+
+    /// A null over a field nobody manages removes nothing and is no conflict.
+    #[test]
+    fn a_null_over_an_unowned_field_is_no_conflict() {
+        let first = apply(None, object(json!({ "k": "v" })), "a", "v1", false).unwrap();
+        assert!(apply(Some(first), object(json!({ "other": null })), "b", "v1", false).is_ok());
     }
 }
