@@ -30,7 +30,15 @@
 //! other within two seconds and differ from it by over two, it steps to their median, held to the
 //! budget once the clock was set, and is not marked (`agreed_by_voters`). A worker follows the control
 //! node it uses as before (it asks no one else). The mark and the budget spent start again at
-//! each boot. The status says why a step was not taken. While the clock is
+//! each boot. The status says why a step was not taken.
+//!
+//! What is decided, and not corrected: a clock that counts as set (after `FLOOR_US`, e.g. a hardware
+//! clock eight hours ahead) is held to the budget, so a set clock hours off is reported (the status
+//! names the voters' word and why it was not taken), not stepped. Voters alone do not move a set clock
+//! by hours: that would take a server the operator named, `kith.ntp` or `spec.ntp`, which sets it at
+//! once and marks it. The operator's fix for such a node: name a server in `spec.ntp` (the node follows
+//! it by any step within a minute), or set the clock by hand. A node that booted in 1970 is corrected by
+//! the voters as above. While the clock is
 //! unset, `/v1/clock` answers 503: a node that reads 1970 is no one's time. What it found is
 //! in this Node's status as `clock`: `{server, offsetMs, delayMs, stepped, checked}`, or
 //! `{error, checked}` where no one answered. A step is written to the hardware clock too
