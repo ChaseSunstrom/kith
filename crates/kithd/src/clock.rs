@@ -414,21 +414,37 @@ fn agreed_by_voters(others: &[i64], voters: usize) -> Option<i64> {
     if voters < 3 {
         return None;
     }
-    let far: Vec<i64> = others.iter().copied().filter(|o| o.abs() > STEP_OVER_US).collect();
-    far.iter().find_map(|&anchor| {
-        let mut group: Vec<i64> = far
-            .iter()
-            .copied()
-            .filter(|o| (o - anchor).abs() <= STEP_OVER_US)
-            .collect();
-        group.sort_unstable();
-        let mid = group.len() / 2;
-        let median = match group.len() % 2 {
-            0 => (group[mid - 1] + group[mid]) / 2,
-            _ => group[mid],
-        };
-        let agree = group.iter().all(|o| (o - median).abs() <= STEP_OVER_US);
-        (group.len() * 2 > voters && agree && median.abs() > STEP_OVER_US).then_some(median)
+    let tolerance = STEP_OVER_US.unsigned_abs();
+    let mut far: Vec<i64> = others
+        .iter()
+        .copied()
+        .filter(|o| o.unsigned_abs() > tolerance)
+        .collect();
+    if far.len() <= voters / 2 {
+        return None;
+    }
+    // Every pair must agree. Two voters on opposite sides of a median
+    // can each be within the tolerance of it yet twice that far apart.
+    far.sort_unstable();
+    let mut start = 0;
+    let mut best = &far[..0];
+    for (end, &offset) in far.iter().enumerate() {
+        while offset.abs_diff(far[start]) > tolerance {
+            start += 1;
+        }
+        let group = &far[start..=end];
+        if group.len() > best.len() {
+            best = group;
+        }
+    }
+    if best.len() <= voters / 2 {
+        return None;
+    }
+    let mid = best.len() / 2;
+    Some(if best.len().is_multiple_of(2) {
+        best[mid - 1].midpoint(best[mid])
+    } else {
+        best[mid]
     })
 }
 
@@ -1547,6 +1563,22 @@ mod tests {
         )
         .await;
         (set_to.get().map(|to| to - before), said, mark)
+    }
+
+    #[test]
+    fn clock_agreement_requires_the_whole_majority_to_fit_in_two_seconds() {
+        // All three voters are within two seconds of the median, but the outer
+        // two are four seconds apart. Two agreeing votes out of five cannot step the clock.
+        for sign in [1, -1] {
+            let votes = |offsets: [i64; 3]| offsets.map(|n| sign * n);
+            assert_eq!(agreed_by_voters(&votes([7_000_000, 5_000_000, 9_000_000]), 5), None);
+            assert_eq!(agreed_by_voters(&votes([5_000_000, 7_000_001, 6_000_000]), 5), None);
+            let mut group = [7_000_000, 5_000_000, 6_000_000, 8_500_000].map(|n| sign * n);
+            for _ in 0..group.len() {
+                assert_eq!(agreed_by_voters(&group, 5), Some(sign * 6_000_000));
+                group.rotate_left(1);
+            }
+        }
     }
 
     #[test]

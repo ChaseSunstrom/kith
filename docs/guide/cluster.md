@@ -649,14 +649,17 @@ the other voters too, and when itself and those within two seconds of it are ove
 those that answered (the leader counted, three at least), the leader's step is not taken and
 the status says why ("no time server set its clock: 2 of 3 voters that answered agree with this
 node's"). Otherwise the leader is followed, so a cluster with no server still keeps one time.
-A leader that no server set and no server answered for (one that booted hours off) checks its own
-clock against the other voters too: when a strict majority of all voters (three at least, itself
-included) agree with each other within two seconds and differ from it by more than two, it steps
-to their median. That step is never marked as a server's, and once the clock was set it is held to
-the ten-second budget, so voters alone never move a set clock by hours (the status says so). That
-is a decision, not a gap: a set clock that is hours off is reported, not corrected. The operator's
-fix is `spec.ntp` (the node follows the server it names by any step within a minute), or setting the
-clock by hand; a node that booted in 1970 is corrected by its voters as above.
+
+If no time server answers and none has vouched for the leader's clock, the leader checks
+the other voters. In a cluster of at least three voters, a strict majority of **all** voters
+must agree within a single two-second window. Each must differ from the leader by more
+than two seconds. The leader uses the median of the largest such group.
+
+This can correct a clock that booted in 1970. Once the clock has been set, the ten-second
+budget applies. If the clock is hours off, the leader reports the difference and leaves the
+clock alone. Set `spec.ntp` to a reachable time server or correct the clock by hand.
+A correction from voters never counts as a time server's endorsement.
+
 With two voters, or three with one down, a follower has no majority without the leader: it
 follows a leader no server set unless the operator's server set its own clock, so name one in
 `spec.ntp`. A worker follows the control node it uses, as before (it asks no one else).
