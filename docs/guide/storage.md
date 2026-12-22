@@ -153,7 +153,10 @@ spec:
   fetches the directory from the node that has the volume (`status.primary`) over the cluster's
   mutual TLS and replaces its own copy; `status.synced-NODE` says when (each replica writes its
   own, so two syncing at once never put the other's time back; `status.synced` is what an older
-  kithd wrote, still read).
+  kithd wrote, still read). A sync downloads nothing while the copy is unchanged. A replica with no
+  record of its last sync (its first, the first after a crash in the middle of one, or the first
+  after an upgrade) takes the whole Volume again and keeps the copy it had as `.PATH.was-TIME`, a
+  hidden name (yours to delete).
 - When the primary is not heard from for `--lost-after`, the replica that synced last becomes
   primary and workloads that mount the volume are placed there. A node that comes back is not
   given the volume back; what it had is kept beside it as `.PATH.was-TIME`, a hidden name (yours to

@@ -356,11 +356,15 @@ pub fn asked(store: &Store, me: &str) -> Vec<(String, Dir, u64)> {
     crate::volumes::replicated(store).into_iter().filter_map(mine).collect()
 }
 
+/// Where a sync keeps its own state under the state directory: outside `replicas/`, which
+/// [`files::sweep`](crate::files::sweep) clears of everything but the replicas it keeps, each pass.
+const COPIES: &str = "volume-copies";
+
 /// Where this node keeps what it last synced of each volume it is a replica of: a file per
 /// volume with the archive's hash in it. None: what is in the volume's directory here is not
 /// a copy the primary sent (it was the primary's own, once), and is set aside, not replaced.
 fn marker(state: &Path, dir: &Dir) -> PathBuf {
-    state.join("replicas").join(&dir.namespace).join(&dir.name)
+    state.join(COPIES).join(&dir.namespace).join(&dir.name)
 }
 
 /// Puts the directory at `new` in the place of `dir`. What was in `dir` goes, unless it is
@@ -454,7 +458,7 @@ pub async fn copy(
     let _one = SENDING.lock().await;
     let archived = tokio::task::spawn_blocking(move || {
         let from = crate::root_part::volume(&state, &dir)?;
-        let temp = state.join("replicas/.sending");
+        let temp = state.join(COPIES).join(".sending");
         let (hash, _) = crate::backups::archive(from.held(), &temp)?;
         // (Read through the open file, which has no name any more: nothing is left behind.)
         let file = std::fs::File::open(temp.join(&hash)).map_err(|e| e.to_string())?;
@@ -560,7 +564,7 @@ async fn sync(
     if let (StatusCode::NOT_MODIFIED, Some(have)) = (answer.status(), have) {
         return Ok(have.to_string());
     }
-    let temp = state.join("replicas/.receiving");
+    let temp = state.join(COPIES).join(".receiving");
     // (No more than the Volume may hold, where it says: what is sent is another node's say.)
     let cap = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -590,14 +594,29 @@ async fn sync(
 
 /// Removes what a stop in the middle of a sync left: a volume's files, which a container wrote.
 fn clear_unfinished(state: &Path) {
-    for left in [".sending", ".receiving"] {
-        // (Levels a failed removal leaves are `scratch.*` in `replicas/`: `files::sweep` removes them.)
-        let path = state.join("replicas").join(left);
-        if let Err(e) = crate::controller::storage::remove_tree(&path, &|| false)
+    fn remove(path: &Path) {
+        if let Err(e) = crate::controller::storage::remove_tree(path, &|| false)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             eprintln!("kithd: removing {}: {e}", path.display());
         }
+    }
+    let copies = state.join(COPIES);
+    // (What an older kithd left in `replicas/`: `files::sweep` clears that as it always did.)
+    let older = state.join(crate::files::REPLICAS);
+    for path in [copies.join(".sending"), copies.join(".receiving"), older.join(".sending"), older.join(".receiving")] {
+        remove(&path);
+    }
+    // (A removal that fails leaves its levels beside it: `scratch.*` in the copies directory.)
+    let levels: Vec<PathBuf> = std::fs::read_dir(&copies)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("scratch.")))
+        .collect();
+    for level in levels {
+        remove(&level);
     }
 }
 
@@ -744,6 +763,33 @@ mod tests {
                 assert!(left.is_empty(), "{left:?}");
             },
         );
+    }
+
+    /// A sweep of the replica directories (each pass of the controller) removes the copies of
+    /// replicas that are gone, and keeps what a sync keeps: the marker of the last sync of a
+    /// Volume, and the archive a sync is receiving. Without them each sync sends the whole
+    /// Volume again and sets its copy aside.
+    #[test]
+    fn a_sweep_of_the_replica_directories_keeps_what_a_sync_keeps() {
+        let state = std::env::temp_dir().join(format!("kith-replica-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let dir = Dir {
+            namespace: "default".into(),
+            name: "data".into(),
+            path: "d".into(),
+            node: "a".into(),
+            encrypted: false,
+        };
+        let marker = marker(&state, &dir);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "hash").unwrap();
+        let receiving = state.join(COPIES).join(".receiving");
+        std::fs::create_dir_all(&receiving).unwrap();
+        std::fs::write(receiving.join("archive"), "part").unwrap();
+        crate::files::sweep(&[state.as_path()], &BTreeSet::new());
+        let kept = (marker.is_file(), receiving.join("archive").is_file());
+        let _ = std::fs::remove_dir_all(&state);
+        assert_eq!(kept, (true, true));
     }
 
     fn store(status: Value) -> Store {
