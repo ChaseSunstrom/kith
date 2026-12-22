@@ -368,7 +368,10 @@ mod depth_tests {
             assert_eq!(machine.file.exists(), saved, "{levels} levels: the file");
             if saved {
                 let bytes = std::fs::read(&machine.file).unwrap();
-                assert!(read(&bytes, &machine.file).is_ok(), "{levels} levels: the saved snapshot reads back");
+                assert!(
+                    read(&bytes, &machine.file).is_ok(),
+                    "{levels} levels: the saved snapshot reads back"
+                );
             }
             let _ = std::fs::remove_dir_all(&dir);
         }

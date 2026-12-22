@@ -1854,7 +1854,9 @@ mod rules {
         }
         for (name, entry, key) in &snap.entries {
             if snap.header.as_deref() == Some(name.as_str()) && *entry == "ready" && *key != "whole" {
-                return Err(format!("{name} is ready and its header is on the disk, but its key is {key}"));
+                return Err(format!(
+                    "{name} is ready and its header is on the disk, but its key is {key}"
+                ));
             }
             if *key == "zero" && *entry != "erasing" {
                 return Err(format!("{name}: its key is zeroed while its entry is {entry}"));
@@ -1867,7 +1869,12 @@ mod rules {
     }
 
     fn successors(node: &Node) -> Vec<(Step, Node)> {
-        let mut steps = vec![Step::Add(None), Step::Remove { in_use: false }, Step::Remove { in_use: true }, Step::Boot];
+        let mut steps = vec![
+            Step::Add(None),
+            Step::Remove { in_use: false },
+            Step::Remove { in_use: true },
+            Step::Boot,
+        ];
         steps.extend(ALL.iter().map(|&at| Step::Add(Some(at))));
         steps
             .into_iter()

@@ -6509,7 +6509,12 @@ mod rules {
         if t.cgroup {
             fs::create_dir_all(&cgroup).unwrap();
             let pids = |place: Place| -> String {
-                let mine: Vec<String> = t.procs.iter().filter(|p| p.1 == place).map(|p| p.0.to_string()).collect();
+                let mine: Vec<String> = t
+                    .procs
+                    .iter()
+                    .filter(|p| p.1 == place)
+                    .map(|p| p.0.to_string())
+                    .collect();
                 mine.iter().map(|pid| format!("{pid}\n")).collect()
             };
             fs::write(cgroup.join("cgroup.procs"), pids(Place::Root)).unwrap();
@@ -6520,7 +6525,11 @@ mod rules {
                 let kid = cgroup.join("kid");
                 fs::create_dir_all(&kid).unwrap();
                 fs::write(kid.join("cgroup.procs"), pids(Place::Child)).unwrap();
-                fs::write(kid.join("cgroup.events"), format!("populated {}\n", u8::from(t.procs.iter().any(|p| p.1 == Place::Child)))).unwrap();
+                fs::write(
+                    kid.join("cgroup.events"),
+                    format!("populated {}\n", u8::from(t.procs.iter().any(|p| p.1 == Place::Child))),
+                )
+                .unwrap();
             }
         }
         (state, bundle, cgroup)
@@ -6528,7 +6537,12 @@ mod rules {
 
     /// The tree after a product call that ran with `procs` (as its kill left them) and `cgroup_gone` (the
     /// kernel's removal took the cgroup): the state and bundle are read from the disk, as the call left them.
-    fn after(before: &Tree, procs: Vec<(u8, Place, Life)>, cgroup_gone: bool, paths: &(PathBuf, PathBuf, PathBuf)) -> Tree {
+    fn after(
+        before: &Tree,
+        procs: Vec<(u8, Place, Life)>,
+        cgroup_gone: bool,
+        paths: &(PathBuf, PathBuf, PathBuf),
+    ) -> Tree {
         let mut next = Tree {
             cgroup: before.cgroup && !cgroup_gone,
             child: before.child && !cgroup_gone,
@@ -6539,7 +6553,8 @@ mod rules {
         };
         // Removing a state, a bundle or a cgroup while a process is in it is the violation.
         let left = !next.procs.is_empty();
-        next.freed |= left && (before.state && !next.state || before.bundle && !next.bundle || before.cgroup && !next.cgroup);
+        next.freed |=
+            left && (before.state && !next.state || before.bundle && !next.bundle || before.cgroup && !next.cgroup);
         next
     }
 
@@ -6555,11 +6570,21 @@ mod rules {
             out.push(("a process forks", next));
         }
         if t.cgroup && !t.child && alive_in(Place::Root) {
-            out.push(("a process makes a child cgroup", Tree { child: true, ..t.clone() }));
+            out.push((
+                "a process makes a child cgroup",
+                Tree {
+                    child: true,
+                    ..t.clone()
+                },
+            ));
         }
         if t.child && alive_in(Place::Root) {
             let mut next = t.clone();
-            let at = next.procs.iter().position(|p| p.1 == Place::Root && p.2 == Life::Alive).unwrap();
+            let at = next
+                .procs
+                .iter()
+                .position(|p| p.1 == Place::Root && p.2 == Life::Alive)
+                .unwrap();
             next.procs[at].1 = Place::Child;
             out.push(("a process moves into the child cgroup", next));
         }
@@ -6584,7 +6609,14 @@ mod rules {
         });
         let procs = killed.borrow().clone();
         let sweep_next = after(t, procs.clone(), removed.get(), &paths);
-        out.push((if swept { "sweep removes the id" } else { "sweep keeps the id" }, sweep_next));
+        out.push((
+            if swept {
+                "sweep removes the id"
+            } else {
+                "sweep keeps the id"
+            },
+            sweep_next,
+        ));
 
         let paths = materialize(t, base);
         let removed = Cell::new(false);
@@ -6596,7 +6628,14 @@ mod rules {
             }
         });
         let clear_next = after(t, t.procs.clone(), removed.get(), &paths);
-        out.push((if cleared.is_ok() { "clear frees the id" } else { "clear refuses" }, clear_next));
+        out.push((
+            if cleared.is_ok() {
+                "clear frees the id"
+            } else {
+                "clear refuses"
+            },
+            clear_next,
+        ));
         out.into_iter().map(|(step, next)| (step, canonical(next))).collect()
     }
 

@@ -142,7 +142,10 @@ where
         }
         for (action, after) in next(&state) {
             if !parent.contains_key(&after) {
-                assert!(parent.len() < max_states, "{name}: more than {max_states} states; the model is too big");
+                assert!(
+                    parent.len() < max_states,
+                    "{name}: more than {max_states} states; the model is too big"
+                );
                 parent.insert(after.clone(), Some((state.clone(), action)));
                 queue.push_back(after);
             }
@@ -165,7 +168,13 @@ mod tests {
                 1,
                 |rng| rng.below(1000),
                 |n| if *n > 0 { vec![n / 2, n - 1] } else { vec![] },
-                |n| if *n >= 10 { Err(format!("{n} is 10 or more")) } else { Ok(true) },
+                |n| {
+                    if *n >= 10 {
+                        Err(format!("{n} is 10 or more"))
+                    } else {
+                        Ok(true)
+                    }
+                },
             )
         });
         let text = format!("{:?}", caught.unwrap_err().downcast_ref::<String>());
@@ -190,7 +199,8 @@ mod tests {
 
     #[test]
     fn a_rule_that_applies_to_nothing_fails() {
-        let caught = std::panic::catch_unwind(|| check("empty", 1, 10, 1, |rng| rng.below(2), |_| vec![], |_| Ok(false)));
+        let caught =
+            std::panic::catch_unwind(|| check("empty", 1, 10, 1, |rng| rng.below(2), |_| vec![], |_| Ok(false)));
         assert!(caught.is_err());
     }
 }

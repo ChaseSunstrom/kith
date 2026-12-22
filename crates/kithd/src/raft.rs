@@ -1755,7 +1755,9 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
         // write, which it refuses for another node's Node (own_writes.rs). Not if leadership has
         // moved: the next tick says it, as the leader then.
         let patch = Command::Patch { statuses };
-        patch.check_depth().map_err(|why| format!("writing down which nodes are there: {why}"))?;
+        patch
+            .check_depth()
+            .map_err(|why| format!("writing down which nodes are there: {why}"))?;
         let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(patch)).await;
         match written {
             Ok(Ok(written)) => written
