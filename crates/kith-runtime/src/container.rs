@@ -166,6 +166,13 @@ pub struct Unit {
     /// of [`NESTED`] go through, and its `/proc` hides nothing, without which no `/proc`
     /// can be mounted inside. Refused where it would be the node's root.
     pub nested: bool,
+    /// Its `/sys/fs/cgroup` is read-write, and its cgroup's directory and the files that
+    /// make a child of it and move a process into one are its user's ([`delegate`]), so a
+    /// program in it (a runtime for containers of its own) can make cgroups below its own.
+    /// Not the cgroup's limits: they stay the node's, on the parent. A unit an older kithd wrote
+    /// has none: it is not delegated.
+    #[serde(default)]
+    pub delegated_cgroup: bool,
     /// As any container runtime runs an image with nothing said: it is the user its image
     /// names (root where it names none), and root has what such a runtime gives root
     /// ([`ROOTS`]). Without it, only `user` makes a container root.
@@ -808,6 +815,7 @@ impl Runtime {
             let cgroup = format!("{}/kith-{}", self.cgroup_parent, name.to_string_lossy());
             let path = sys.join(cgroup.trim_start_matches('/'));
             let swept = sweep(&state, &bundles.join(&name), &path, || {
+                end_subtree(&path); // (ends it first, then prunes the tenant's cgroups that block its removal)
                 // State we cannot load (or none) is removed along with the bundle.
                 if let Ok(mut container) = Container::load(state.clone())
                     && let Err(e) = container.delete(true)
@@ -920,6 +928,7 @@ impl Runtime {
         let state = self.root.join("state").join(id);
         let cgroup_dir = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
         clear_kept(&state, &bundle, &cgroup_dir, || {
+            end_cgroup(&cgroup);
             let _ = manager(&cgroup).remove();
         })
         .ctx(&what)?;
@@ -1094,6 +1103,7 @@ impl Runtime {
             // outlives its cgroup's kill: then, as with a delete, its state and bundle (its range)
             // stay until it is gone.
             sweep(&state, &bundle, &cgroup_dir, || {
+                end_cgroup(&cgroup);
                 let _ = manager(&cgroup).remove();
             });
         }
@@ -1116,6 +1126,15 @@ impl Runtime {
         {
             handle.discard(&state);
             return Err(e).ctx(&what);
+        }
+        // (Where kithd is not root there is no owner to hand the cgroup to: the container's user is
+        // inside the namespace it made. The caps are written all the same.)
+        if unit.delegated_cgroup {
+            let owner = delegation(unit, uid.is_root(), user.map(|u| (u.uid(), u.gid())), shift);
+            if let Err(e) = delegate(&handle.cgroup, owner) {
+                handle.discard(&state);
+                return Err(e).ctx(format!("{what}: delegating its cgroup"));
+            }
         }
         match handle.no_swap(unit, &what) {
             Ok(()) => {
@@ -1222,6 +1241,8 @@ pub struct Entered {
     /// Its status was taken by `wait`: its pid is free for another process, and is not signalled.
     reaped: AtomicBool,
     _awaited: Awaited,
+    /// The child of the container's cgroup it joined, where that cgroup had controllers enabled.
+    _entry: Option<EntryCgroup>,
 }
 
 /// A process nobody holds any more is ended: one whose handler was cancelled before it took the
@@ -1256,6 +1277,7 @@ impl Entered {
             pid,
             reaped: AtomicBool::new(false),
             _awaited: awaited,
+            _entry: None,
         })
     }
 
@@ -1571,6 +1593,19 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
     // (In the scratch directory, which is this process's alone, and removed with it.)
     let tenant = scratch.root().join("process.json");
     fs::write(&tenant, serde_json::to_vec(&process).ctx(&what)?).ctx(&what)?;
+    // Where the container's cgroup has controllers enabled for its children, the entry joins a child of
+    // it that is made here (T-1352); elsewhere it joins the container's cgroup, as before.
+    let entry = match made.linux().as_ref().and_then(|linux| linux.cgroups_path().clone()) {
+        Some(path) => {
+            let dir = Path::new("/sys/fs/cgroup").join(path.strip_prefix("/").unwrap_or(&path));
+            entry_cgroup(&dir).ctx(&what)?
+        }
+        None => None,
+    };
+    let sub = entry
+        .as_ref()
+        .and_then(|entry| entry.path().file_name())
+        .map(|name| name.to_string_lossy().into_owned());
     let builder = ContainerBuilder::new(id.into(), SyscallType::Linux)
         .with_root_path(scratch.root())
         .ctx(&what)?
@@ -1580,6 +1615,7 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         // (The same entry as its init's: the filter and the user its image says.)
         .with_executor(Entry)
         .as_tenant()
+        .with_sub_cgroup(sub)
         .with_process(Some(tenant));
     // libcontainer's tenant joins every namespace of its init but the user one, so a process
     // without the rights over the container's other namespaces (a rootless kithd) is refused
@@ -1639,6 +1675,7 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         pid,
         reaped: AtomicBool::new(false),
         _awaited: Awaited(pid.as_raw()),
+        _entry: entry,
     })
 }
 
@@ -2015,6 +2052,7 @@ impl Handle {
     pub fn delete(mut self) -> std::result::Result<(), Undeleted> {
         // A helper still waiting for the word to go ends when its input does.
         drop(self.go.take());
+        end_subtree(&self.cgroup); // (ends the cgroup and its tenants first; then prunes what blocks its removal)
         let deleted = match &mut self.container {
             Some(container) => container.delete(true).ctx("deleting the container"),
             None => {
@@ -2130,6 +2168,38 @@ fn sweep(state: &Path, bundle: &Path, cgroup: &Path, kill: impl FnOnce()) -> boo
     true
 }
 
+/// Kills and removes the cgroups below `dir`, deepest first: what a tenant of a delegated cgroup
+/// (`cgroupDelegation`) made, which blocks the removal of `dir` (libcgroups' remove is one `rmdir`:
+/// EBUSY while a child is). Best effort: what cannot be removed stays, and `dir`'s removal says so.
+/// A link is not followed; `cgroup.kill` is written where it is, never made.
+// ponytail: a rmdir of a cgroup whose processes are still dying is retried for half a second at most.
+fn prune_children(dir: &Path) {
+    use std::io::Write;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(mut kill) = fs::OpenOptions::new().write(true).open(path.join("cgroup.kill")) {
+            let _ = kill.write_all(b"1");
+        }
+        prune_children(&path);
+        for _ in 0..50 {
+            match fs::remove_dir(&path) {
+                Err(e) if e.raw_os_error() == Some(nix::libc::EBUSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+/// [`end_subtree`] of the cgroup `cgroup` (as `/kith/kith-ID`, below the cgroup mount).
+fn end_cgroup(cgroup: &str) -> bool {
+    end_subtree(&Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/')))
+}
+
 /// Whether a cgroup still has processes, its child cgroups' included (`populated` in `cgroup.events`,
 /// which a unit's `nested` cgroups set too). A cgroup that is gone has none; one whose events cannot be
 /// read may have some. Without `cgroup.events` its own `cgroup.procs` says.
@@ -2151,7 +2221,9 @@ fn cgroup_parent() -> Result<String> {
         return Ok("/kith".into());
     }
     let own = fs::read_to_string("/proc/self/cgroup").ctx("reading /proc/self/cgroup")?;
-    let parent = parent_of_own(&own)?;
+    // (Writable by us, not just mounted rw: a root cgroup of a namespace that was delegated to our user.)
+    let writable = nix::unistd::access("/sys/fs/cgroup/cgroup.subtree_control", nix::unistd::AccessFlags::W_OK).is_ok();
+    let parent = parent_of_own(&own, writable)?;
     #[cfg(test)]
     let parent = test_parent(Path::new("/sys/fs/cgroup"), &parent);
     Ok(parent)
@@ -2191,6 +2263,139 @@ pub fn has_delegated_cgroup() -> bool {
     cgroup_parent().is_ok()
 }
 
+/// A kithd in a container with `cgroupDelegation` starts in the namespace's root cgroup, which holds
+/// its own processes; the kernel lets a cgroup with processes enable no controllers for its
+/// children. So it first moves its processes into a child cgroup of its own, then enables every
+/// controller the root has (T-1352). Nothing is done unless its own cgroup (`own`, its
+/// `/proc/self/cgroup`) is the namespace root (`0::/`), `root`'s `cgroup.subtree_control` is one it
+/// may write, and `root` holds processes. Returns whether it moved them.
+pub fn leave_delegated_root(root: &Path, own: &str) -> io::Result<bool> {
+    leave_with(root, own, |procs, pid| fs::write(procs, pid))
+}
+
+/// The child of a namespace's root that a kithd leaves it for (`/kithd` from the root's point of view).
+const LEFT_ROOT: &str = "kithd";
+
+/// [`leave_delegated_root`] with the write that moves one pid as `move_pid` (the child's `cgroup.procs`
+/// and the pid), for the tests. The real root cgroup of a machine has no `cgroup.events` (a namespace's
+/// root does), and is never left: nothing is made or moved there. A pid that exits as it is moved
+/// (ESRCH) is passed over; a pid that shows up in the root again is moved too, up to 8 rounds.
+fn leave_with(root: &Path, own: &str, mut move_pid: impl FnMut(&Path, &str) -> io::Result<()>) -> io::Result<bool> {
+    if !own.lines().any(|line| line == "0::/") || !root.join("cgroup.events").exists() {
+        return Ok(false);
+    }
+    let control = root.join("cgroup.subtree_control");
+    if nix::unistd::access(&control, nix::unistd::AccessFlags::W_OK).is_err() {
+        return Ok(false);
+    }
+    if fs::read_to_string(root.join("cgroup.procs"))?.trim().is_empty() {
+        return Ok(false);
+    }
+    let child = root.join(LEFT_ROOT);
+    match fs::create_dir(&child) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let mut tried = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        let procs = fs::read_to_string(root.join("cgroup.procs"))?;
+        let fresh: Vec<String> = procs
+            .split_whitespace()
+            .filter(|pid| !tried.contains(*pid))
+            .map(String::from)
+            .collect();
+        if fresh.is_empty() {
+            let controllers = fs::read_to_string(root.join("cgroup.controllers"))?;
+            for controller in controllers.split_whitespace() {
+                fs::write(&control, format!("+{controller}"))?;
+            }
+            return Ok(true);
+        }
+        for pid in fresh {
+            match move_pid(&child.join("cgroup.procs"), &pid) {
+                Err(e) if e.raw_os_error() == Some(nix::libc::ESRCH) => {}
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
+            tried.insert(pid);
+        }
+    }
+    Err(io::Error::other(
+        "processes keep appearing in the root: its controllers are not enabled",
+    ))
+}
+
+/// A child cgroup that an entry joins (see [`entry_cgroup`]). Removed when the entry that holds it
+/// ends; while a process is still in it the removal is refused, and the container's delete prunes it.
+struct EntryCgroup(PathBuf);
+
+impl EntryCgroup {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for EntryCgroup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+/// The child of the container's cgroup `dir` that an entry joins, where that cgroup has controllers
+/// enabled for its children. A process cannot be in such a cgroup (EBUSY), and a nested kithd leaves its
+/// container's cgroup like that (T-1352); the entry joins a child of its own, counted in the cgroup's cap.
+/// `None` where nothing is enabled: the entry joins the container's cgroup, as it always did.
+fn entry_cgroup(dir: &Path) -> io::Result<Option<EntryCgroup>> {
+    let enabled = fs::read_to_string(dir.join("cgroup.subtree_control")).is_ok_and(|text| !text.trim().is_empty());
+    if !enabled {
+        return Ok(None);
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("entry-{}-{n}", std::process::id()));
+    fs::create_dir(&path)?;
+    Ok(Some(EntryCgroup(path)))
+}
+
+/// Ends the cgroup `dir` and every cgroup below it, then removes the ones below it that tenants made
+/// (they block `dir`'s own removal: libcgroups' remove is one rmdir, EBUSY while a child is there). In
+/// that order, so nothing is pruned while a tenant can still make one: `cgroup.kill` covers the
+/// descendants, and the wait is for `dir` to have no process (up to 2 s). If processes remain nothing
+/// below `dir` is removed, and `false` says so; the caller's own removal says what is left.
+fn end_subtree(dir: &Path) -> bool {
+    let _ = fs::write(dir.join("cgroup.kill"), "1");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while has_processes(dir) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if has_processes(dir) {
+        return false;
+    }
+    prune_children(dir);
+    true
+}
+
+/// Whether the cgroup2 mount in `mountinfo` (the text of `/proc/self/mountinfo`) has `nsdelegate`: the
+/// kernel then keeps a delegated cgroup's limit files out of its user's reach, which a rootless kithd's
+/// containers rely on. Another filesystem's options do not count.
+fn mounts_nsdelegate(mountinfo: &str) -> bool {
+    mountinfo.lines().any(|line| {
+        let Some((_, after)) = line.split_once(" - ") else {
+            return false;
+        };
+        let mut fields = after.split(' ');
+        let fstype = fields.next();
+        let _source = fields.next();
+        let options = fields.next().unwrap_or_default();
+        fstype == Some("cgroup2") && options.split(',').any(|option| option == "nsdelegate")
+    })
+}
+
+/// Whether this kithd's cgroup2 mount says `nsdelegate` (unknown counts as no).
+fn nsdelegate_here() -> bool {
+    fs::read_to_string("/proc/self/mountinfo").is_ok_and(|text| mounts_nsdelegate(&text))
+}
+
 /// The directory (under the cgroup mount) that holds the cgroups of the units this runtime
 /// starts (`kith-ID` each), where [`Runtime::new`] puts them; for what reads their usage.
 /// None where there is no delegated cgroup.
@@ -2200,10 +2405,17 @@ pub fn units_cgroup_dir() -> Option<PathBuf> {
 }
 
 /// The delegated parent of the cgroup `/proc/self/cgroup` (`proc`) names: its parent, unless that is
-/// the root, which no user was given.
-fn parent_of_own(proc: &str) -> Result<String> {
+/// the root, which no user was given. In a cgroup namespace (a container with `cgroupDelegation`) the
+/// own cgroup reads `/`: that is the delegated one itself, if the mount is writable there
+/// (`root_writable`), and the parent is then `""` (so `{parent}/kith-ID` is `/kith-ID`).
+fn parent_of_own(proc: &str, root_writable: bool) -> Result<String> {
     let own = proc.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("/");
+    // (After `leave_with` moved it out of the root, the own cgroup is the root's child `/kithd`: the
+    // same root, so the parent is it too.)
+    let left = format!("/{LEFT_ROOT}");
     match Path::new(own).parent() {
+        None if root_writable && proc.lines().any(|l| l == "0::/") => Ok(String::new()),
+        Some(_) if root_writable && own == left => Ok(String::new()),
         Some(parent) if parent != Path::new("/") => Ok(parent.display().to_string()),
         _ => err("no delegated cgroup: run kith inside a systemd user session or scope"),
     }
@@ -2263,7 +2475,7 @@ fn listed(image: &Image, file: &str) -> Vec<Vec<String>> {
 /// The user and group a container's process is: the template's, else the image's own
 /// (a number, or a name of its `/etc/passwd`), else nobody. User 0 only when the
 /// template says so: an image that asks for it gets nobody.
-fn who(image: &Image, unit: &Unit) -> std::result::Result<(u32, u32), String> {
+fn who(image: &Image, unit: &Unit, shifted: bool) -> std::result::Result<(u32, u32), String> {
     let number = |text: &str| text.parse::<u32>().ok().filter(|id| *id != u32::MAX);
     if let Some(user) = unit.user {
         let user = number(&user.to_string()).ok_or(format!("{user} is not a user"))?;
@@ -2285,6 +2497,10 @@ fn who(image: &Image, unit: &Unit) -> std::result::Result<(u32, u32), String> {
         "the image's user `{user}` is not in its /etc/passwd: say runAsUser"
     ))?;
     let gid = match group {
+        // (A pod's numeric user that the passwd does not name is in group 0, as a container runtime
+        // puts it, but only where the pod has a user namespace: there group 0 is an unprivileged id
+        // of the node's. Without one, group 0 is the node's root group, so the user keeps its own.)
+        None if entry.is_none() && unit.as_image && shifted => 0,
         None => entry.and_then(|line| number(&line[3])).unwrap_or(uid),
         Some(group) => {
             let groups = listed(image, "group");
@@ -2597,6 +2813,47 @@ fn give_slots() -> &'static GiveSlots {
     })
 }
 
+/// Who a `cgroupDelegation` unit's cgroup is handed to, as the node's ids (the container's user, shifted
+/// by its range): `None` where it is not asked for, where kithd is not root (the cgroup is its own
+/// user's already, the container's user being inside the namespace it made), or the unit has no user.
+fn delegation(unit: &Unit, root: bool, user: Option<(u32, u32)>, shift: Option<u32>) -> Option<(u32, u32)> {
+    let (uid, gid) = user.filter(|_| unit.delegated_cgroup && root)?;
+    Some((shift.unwrap_or(0) + uid, shift.unwrap_or(0) + gid))
+}
+
+/// What a tenant of a delegated cgroup may make below it: this many cgroups in all, this deep. The
+/// limits are the cgroup's own (`cgroup.max.descendants`, `cgroup.max.depth`) and stay root's.
+const DELEGATED_DESCENDANTS: u32 = 64;
+const DELEGATED_DEPTH: u32 = 8;
+
+/// Hands a container's cgroup directory, and the three files a user of it writes to make a child
+/// cgroup and move into it (`cgroup.procs`, `cgroup.subtree_control`, `cgroup.threads`), to the
+/// node's `uid` and `gid` of its user: the kernel lets a user who owns these move its own
+/// processes into a cgroup below, and never above. The limits (`memory.max`…) stay root's, and
+/// so do the caps on how many cgroups it may make and how deep ([`DELEGATED_DESCENDANTS`],
+/// [`DELEGATED_DEPTH`]), set first. A file that is not there is an error: the cgroup was not made
+/// as a cgroup 2 makes one.
+fn delegate(dir: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
+    for (name, cap) in [
+        ("cgroup.max.descendants", DELEGATED_DESCENDANTS),
+        ("cgroup.max.depth", DELEGATED_DEPTH),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, cap.to_string()).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    }
+    // (A rootless kithd has no owner to give to: its ids are its own, and the container's user is
+    // inside the namespace it made.)
+    let Some((uid, gid)) = owner else {
+        return Ok(());
+    };
+    for name in ["", "cgroup.procs", "cgroup.subtree_control", "cgroup.threads"] {
+        let path = dir.join(name);
+        std::os::unix::fs::lchown(&path, Some(uid), Some(gid))
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
 /// [`give_volume`] for a directory named by path (a volume that is not held, one file of a map).
 fn give_path(dir: &Path, namespace: &str, uid: u32, gid: u32) -> io::Result<u32> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -2845,11 +3102,11 @@ fn spec_shifted(
     // ids (its root is not the node's), or, where it keeps the node's users, that user of the
     // node with nothing root has. Where kithd is not root, the container is a user namespace
     // whose one user is kithd's own, and the program is given a second one inside (`Entry`).
-    let (user, group) = who(image, unit)?;
+    let shift = shift.filter(|_| uid.is_root());
+    let (user, group) = who(image, unit, shift.is_some())?;
     if unit.non_root && user == 0 {
         return Err("runAsNonRoot: this container would be root (its image names no other user, or names root): say who with runAsUser".into());
     }
-    let shift = shift.filter(|_| uid.is_root());
     if unit.no_node_root && (user == 0 || group == 0) && uid.is_root() && shift.is_none() {
         let which = if user == 0 { "user" } else { "group" };
         return Err(format!("this container {NODE_ROOT}: its {which} is root's and it keeps the node's users (it has a device, the node's network, `hostUsers`, or its image or a volume is on a file system that takes no id-mapped mount): say who with runAsUser").into());
@@ -2880,6 +3137,17 @@ fn spec_shifted(
     // (`/proc/sys` asks who you are, not what you may): only another user is given that.
     if unit.nested && uid.is_root() && shift.is_none() && user == 0 {
         let why = "userNamespaces: this container is the node's root (runAsUser 0, or its image's user), who is not given a /proc that hides nothing: name another user";
+        return Err(why.into());
+    }
+    // The node's root owns every cgroup of the node already: a read-write cgroup mount would be its own.
+    if unit.delegated_cgroup && uid.is_root() && shift.is_none() && user == 0 {
+        let why = "cgroupDelegation: this container is the node's root (runAsUser 0, or its image's user), who is given no cgroup of its own to write: name another user";
+        return Err(why.into());
+    }
+    // A rootless kithd hands no owner over: its containers' limits stay out of their reach only by the
+    // mount's `nsdelegate`, which is refused here where the cgroup2 mount does not say it (T-1050 review).
+    if unit.delegated_cgroup && !uid.is_root() && !nsdelegate_here() {
+        let why = "cgroupDelegation: this kithd is not root, and cgroup2 is not mounted with nsdelegate: the limits of a delegated cgroup would be its container's to raise";
         return Err(why.into());
     }
     let calls = if unit.unconfined {
@@ -3103,6 +3371,18 @@ fn spec_shifted(
         };
         mounts.push(bind.source(source).options(options).build()?);
     }
+    if unit.delegated_cgroup {
+        // (Read-only by default; the user it is delegated to may then write what `delegate` gave.)
+        for mount in mounts
+            .iter_mut()
+            .filter(|m| m.destination() == Path::new("/sys/fs/cgroup"))
+        {
+            let mut options = mount.options().clone().unwrap_or_default();
+            options.retain(|option| option != "ro");
+            options.push("rw".into());
+            mount.set_options(Some(options));
+        }
+    }
     spec.set_mounts(Some(mounts));
 
     let mut linux = spec.linux().clone().unwrap_or_default();
@@ -3292,18 +3572,57 @@ mod tests {
     #[test]
     fn cgroup_parent_is_none_without_a_delegated_one() {
         assert_eq!(
-            parent_of_own("0::/user.slice/user-1000.slice/session-1.scope\n").unwrap(),
+            parent_of_own("0::/user.slice/user-1000.slice/session-1.scope\n", false).unwrap(),
             "/user.slice/user-1000.slice"
         );
         // (A hybrid host: v1 lines first, then the v2 one.)
         assert_eq!(
-            parent_of_own("1:name=x:/a/b\n0::/user.slice/a.slice/b.scope\n").unwrap(),
+            parent_of_own("1:name=x:/a/b\n0::/user.slice/a.slice/b.scope\n", false).unwrap(),
             "/user.slice/a.slice"
         );
         for no in ["0::/\n", "0::/kith-job\n", "", "1:name=x:/a/b\n"] {
-            let said = parent_of_own(no).unwrap_err().to_string();
+            let said = parent_of_own(no, false).unwrap_err().to_string();
             assert!(said.contains("no delegated cgroup"), "{no:?}: {said}");
         }
+    }
+
+    /// In a cgroup namespace of a container with `cgroupDelegation` the own cgroup is `0::/`: the
+    /// delegated one itself, its parent is it (`""`), provided the mount is writable there (T-1050).
+    #[test]
+    fn cgroup_parent_in_a_delegated_namespace_is_its_root() {
+        assert_eq!(parent_of_own("0::/\n", true).unwrap(), "");
+        assert_eq!(format!("{}/kith-x", parent_of_own("0::/\n", true).unwrap()), "/kith-x");
+        // (Not by what it reads alone: a read-only mount, a missing line or a cgroup below it is as before.)
+        assert!(parent_of_own("0::/\n", false).is_err());
+        assert!(parent_of_own("", true).is_err());
+        assert!(parent_of_own("1:name=x:/\n", true).is_err());
+        assert!(parent_of_own("0::/kith-job\n", true).is_err());
+    }
+
+    /// A cgroup under a delegated one that its tenant made does not block the removal: its children
+    /// go deepest first, and a file that is not a cgroup's (`cgroup.kill` is written only where
+    /// it is) is not made. A link is not followed.
+    #[test]
+    fn prune_children_removes_the_tenants_cgroups() {
+        let top = std::env::temp_dir().join(format!("kith-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(top.join("a/b/c")).unwrap();
+        fs::create_dir_all(top.join("d")).unwrap();
+        let outside = std::env::temp_dir().join(format!("kith-prune-out-{}", std::process::id()));
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, top.join("link")).unwrap();
+        prune_children(&top);
+        for gone in ["a", "d"] {
+            assert!(!top.join(gone).exists(), "{gone}");
+        }
+        assert!(
+            top.exists() && outside.exists(),
+            "the cgroup itself, and what a link names, stay"
+        );
+        assert!(!top.join("cgroup.kill").exists(), "kill is written, never created");
+        prune_children(&top.join("none")); // (a cgroup that is gone has no children)
+        let _ = fs::remove_dir_all(&top);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -3449,6 +3768,343 @@ mod tests {
             "ptrace unshare setns clone clone3 mount umount2 pivot_root open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr"
         );
         assert_eq!(nested.process().as_ref().unwrap().no_new_privileges(), Some(true));
+    }
+
+    /// A container the cgroup of which is delegated has `/sys/fs/cgroup` read-write; any other keeps it
+    /// read-only, whatever else it asks (`nested` does not open it).
+    #[test]
+    fn delegated_cgroup_mounts_cgroup_rw() {
+        use nix::unistd::{Gid, Uid};
+
+        let image = Image {
+            entrypoint: vec!["/bin/true".into()],
+            user: Some("1000".into()),
+            ..Image::default()
+        };
+        // Construct the node-root case even on a rootless test runner. The container
+        // still runs as uid 1000. A rootless daemon has a separate mount requirement.
+        let make = |unit: &Unit, id| {
+            spec_of(
+                "a",
+                &image,
+                unit,
+                "/kith/a",
+                Path::new("/b"),
+                Uid::from_raw(id),
+                Gid::from_raw(id),
+            )
+        };
+        let options = |unit: &Unit| {
+            let made = make(unit, 0).unwrap();
+            let all = made.mounts().clone().unwrap();
+            let found = all.iter().filter(|m| m.destination() == Path::new("/sys/fs/cgroup"));
+            let found = found.collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "one cgroup mount");
+            assert_eq!(found[0].typ().as_deref(), Some("cgroup"));
+            found[0].options().clone().unwrap()
+        };
+        let plain = options(&Unit::default());
+        assert!(plain.iter().any(|o| o == "ro"), "{plain:?}");
+        let nested = options(&Unit {
+            nested: true,
+            ..Unit::default()
+        });
+        assert!(nested.iter().any(|o| o == "ro"), "{nested:?}");
+        let asks = Unit {
+            delegated_cgroup: true,
+            ..Unit::default()
+        };
+        let delegated = options(&asks);
+        assert!(!delegated.iter().any(|o| o == "ro"), "{delegated:?}");
+        assert!(delegated.iter().any(|o| o == "rw"), "{delegated:?}");
+        // The rest of its options stay as they were.
+        assert!(delegated.iter().any(|o| o == "nosuid") && delegated.iter().any(|o| o == "nodev"));
+        if nsdelegate_here() {
+            make(&asks, 1000).unwrap();
+        } else {
+            let why = make(&asks, 1000).unwrap_err();
+            assert!(why.to_string().contains("nsdelegate"), "{why}");
+        }
+    }
+
+    /// What `create` hands the cgroup to: the container's user shifted by its range, only for a
+    /// unit that asks, only where kithd is root (and so, with a range, never as a root of the node's).
+    #[test]
+    fn delegation_names_the_owners_create_hands_to() {
+        let asks = Unit {
+            delegated_cgroup: true,
+            ..Unit::default()
+        };
+        assert_eq!(
+            delegation(&asks, true, Some((1000, 100)), Some(65536)),
+            Some((66536, 65636))
+        );
+        assert_eq!(delegation(&asks, true, Some((1000, 100)), None), Some((1000, 100)));
+        assert_eq!(delegation(&asks, false, Some((1000, 100)), None), None);
+        assert_eq!(delegation(&asks, true, None, None), None);
+        assert_eq!(delegation(&Unit::default(), true, Some((1000, 100)), None), None);
+    }
+
+    /// The directory of the container's cgroup and the three files that move a process into it,
+    /// make a child of it and move threads, are the container's user's; nothing else of it is.
+    #[test]
+    fn delegate_hands_the_files() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, gid, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-delegate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let files = ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads", "memory.max"];
+        for file in files.into_iter().chain(["cgroup.max.descendants", "cgroup.max.depth"]) {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        delegate(&dir, Some((uid, other))).unwrap();
+        let group = |name: &str| fs::metadata(dir.join(name)).unwrap().gid();
+        assert_eq!(fs::metadata(&dir).unwrap().gid(), other);
+        for file in ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads"] {
+            assert_eq!(group(file), other, "{file}");
+        }
+        // Its limits stay the node's: the user may not raise them, nor the caps on its cgroups.
+        for file in ["memory.max", "cgroup.max.descendants", "cgroup.max.depth"] {
+            assert_eq!(group(file), gid, "{file}");
+        }
+        assert_eq!(fs::read_to_string(dir.join("cgroup.max.descendants")).unwrap(), "64");
+        assert_eq!(fs::read_to_string(dir.join("cgroup.max.depth")).unwrap(), "8");
+        // A cgroup that has no such file is not delegated, and says which.
+        fs::remove_file(dir.join("cgroup.threads")).unwrap();
+        let said = delegate(&dir, Some((uid, other))).unwrap_err().to_string();
+        assert!(said.contains("cgroup.threads"), "{said}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A kithd at the root of its delegated namespace moves its processes into a child cgroup and
+    /// enables the root's controllers; where it is not that root, the root has no processes, or the
+    /// root is not writable to it, nothing is made (T-1352). A plain directory stands for the
+    /// cgroup, so the last write of each file shows: the order is the code's (the VM row shows the kernel's).
+    #[test]
+    fn delegated_root_moves_its_processes_then_enables_controllers() {
+        let root = std::env::temp_dir().join(format!("kith-leave-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // (A namespace's root is a cgroup of its own: it has `cgroup.events`, which the real root lacks.)
+        let fresh = |procs: &str| {
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("cgroup.procs"), procs).unwrap();
+            fs::write(root.join("cgroup.events"), "populated 1\n").unwrap();
+            fs::write(root.join("cgroup.controllers"), "cpu memory io").unwrap();
+            fs::write(root.join("cgroup.subtree_control"), "").unwrap();
+        };
+        let namespace_root = "0::/\n";
+        fresh("100\n200\n");
+        assert!(leave_delegated_root(&root, namespace_root).unwrap());
+        assert_eq!(fs::read_to_string(root.join("kithd/cgroup.procs")).unwrap(), "200");
+        assert_eq!(fs::read_to_string(root.join("cgroup.subtree_control")).unwrap(), "+io");
+        // Not the namespace's root: its own cgroup is a child of it, so nothing is moved.
+        fresh("100\n");
+        assert!(!leave_delegated_root(&root, "0::/kith/a\n").unwrap());
+        assert!(!root.join("kithd").exists());
+        // Nothing to move: no processes in the root.
+        fresh("");
+        assert!(!leave_delegated_root(&root, namespace_root).unwrap());
+        assert!(!root.join("kithd").exists());
+        assert_eq!(fs::read_to_string(root.join("cgroup.subtree_control")).unwrap(), "");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The two steps of T-1352 in their order: the move, and then `/kithd` is the cgroup the process is
+    /// in, which `cgroup_parent` must take as the namespace's root (not refuse) where its root is writable.
+    #[test]
+    fn cgroup_parent_after_the_move_is_the_namespace_root() {
+        let root = std::env::temp_dir().join(format!("kith-after-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("cgroup.procs"), "100\n").unwrap();
+        fs::write(root.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(root.join("cgroup.controllers"), "cpu memory").unwrap();
+        fs::write(root.join("cgroup.subtree_control"), "").unwrap();
+        assert!(leave_delegated_root(&root, "0::/\n").unwrap());
+        let after = "0::/kithd\n";
+        assert_eq!(parent_of_own(after, true).unwrap(), "");
+        assert!(
+            parent_of_own(after, false).is_err(),
+            "without a writable root it is still refused"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The real root cgroup of a machine has no `cgroup.events`, and a kithd there (no systemd, or
+    /// process 1 itself) moves nothing and makes nothing: it is not a namespace's root (T-1352 review).
+    #[test]
+    fn leave_does_nothing_in_the_real_root_cgroup() {
+        let root = std::env::temp_dir().join(format!("kith-real-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("cgroup.procs"), "1\n2\n100\n").unwrap();
+        fs::write(root.join("cgroup.controllers"), "cpu memory").unwrap();
+        fs::write(root.join("cgroup.subtree_control"), "").unwrap();
+        assert!(!leave_delegated_root(&root, "0::/\n").unwrap());
+        assert!(!root.join("kithd").exists(), "nothing is made");
+        assert_eq!(
+            fs::read_to_string(root.join("cgroup.procs")).unwrap(),
+            "1\n2\n100\n",
+            "nothing is moved"
+        );
+        assert_eq!(fs::read_to_string(root.join("cgroup.subtree_control")).unwrap(), "");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A process that exits as it is moved (ESRCH) is passed over; the others still move, and the
+    /// controllers are enabled all the same (T-1352 review).
+    #[test]
+    fn leave_passes_over_a_process_that_exits_as_it_is_moved() {
+        let root = std::env::temp_dir().join(format!("kith-esrch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("cgroup.procs"), "100\n200\n").unwrap();
+        fs::write(root.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(root.join("cgroup.controllers"), "cpu memory").unwrap();
+        fs::write(root.join("cgroup.subtree_control"), "").unwrap();
+        let mut moved = Vec::new();
+        let done = leave_with(&root, "0::/\n", |child, pid| {
+            if pid == "100" {
+                return Err(io::Error::from_raw_os_error(nix::libc::ESRCH));
+            }
+            moved.push(pid.to_string());
+            fs::write(child, pid)
+        })
+        .unwrap();
+        assert!(done);
+        assert_eq!(moved, ["200"]);
+        assert_eq!(
+            fs::read_to_string(root.join("cgroup.subtree_control")).unwrap(),
+            "+memory"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A tenant cannot join a cgroup that has controllers enabled for its children (EBUSY): it then
+    /// joins a child kithd makes, which goes when the entry ends. Without them it joins the container's
+    /// cgroup as before (T-1050 review).
+    #[test]
+    fn entry_joins_a_child_only_where_controllers_are_enabled() {
+        let dir = std::env::temp_dir().join(format!("kith-entry-cg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(
+            entry_cgroup(&dir).unwrap().is_none(),
+            "no subtree_control: nothing to join below"
+        );
+        fs::write(dir.join("cgroup.subtree_control"), "").unwrap();
+        assert!(entry_cgroup(&dir).unwrap().is_none());
+        fs::write(dir.join("cgroup.subtree_control"), "+memory\n").unwrap();
+        let entry = entry_cgroup(&dir).unwrap().expect("a child is made");
+        let child = entry.path().to_path_buf();
+        assert!(child.is_dir() && child.starts_with(&dir));
+        drop(entry);
+        assert!(!child.exists(), "the child goes when the entry ends");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Entering a container whose cgroup has controllers enabled for its children works: as a nested
+    /// kithd leaves it (T-1352), its init is in a child, and the entry joins a child of its own (the
+    /// kernel refuses a process in the container's cgroup then, EBUSY).
+    #[test]
+    fn enter_works_after_the_containers_cgroup_enables_controllers() {
+        if !delegated_or_skip() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("kith-enter-ctl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let runtime = Runtime::new(root.join("runtime")).unwrap();
+        host_rootfs(&root.join("rootfs"), &["sleep", "true"]);
+        let image = Image {
+            rootfs: root.join("rootfs"),
+            entrypoint: vec!["/bin/sleep".into(), "300".into()],
+            ..Image::default()
+        };
+        let (out, err) = (
+            File::create(root.join("out")).unwrap(),
+            File::create(root.join("err")).unwrap(),
+        );
+        let mut handle = match runtime.create("enter2", &image, &Unit::default(), out, err) {
+            Err(e) if cgroup_skip(&e.to_string()).is_some() => {
+                let _ = fs::remove_dir_all(&root);
+                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
+            }
+            made => made.unwrap(),
+        };
+        handle.start().unwrap();
+        let cgroup = handle.cgroup.clone();
+        let controllers = fs::read_to_string(cgroup.join("cgroup.controllers")).unwrap_or_default();
+        if controllers.trim().is_empty() {
+            report_skip("skipped: the container's cgroup has no controllers to enable");
+        } else {
+            fs::create_dir(cgroup.join("inner")).unwrap();
+            fs::write(cgroup.join("inner/cgroup.procs"), handle.pid().to_string()).unwrap();
+            for controller in controllers.split_whitespace() {
+                fs::write(cgroup.join("cgroup.subtree_control"), format!("+{controller}")).unwrap();
+            }
+            let entered = enter(&root.join("runtime"), "enter2", &["/bin/true".into()])
+                .expect("an entry once the cgroup enables controllers");
+            assert_eq!(entered.wait().unwrap(), 0);
+        }
+        let _ = handle.kill();
+        let _ = handle.delete();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A delegated cgroup is ended before its children are pruned: its `cgroup.kill` covers them, and
+    /// a cgroup that stays populated keeps its children, which are pruned only once it is empty.
+    #[test]
+    fn end_subtree_kills_then_prunes_only_an_empty_cgroup() {
+        let dir = std::env::temp_dir().join(format!("kith-end-subtree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tenant")).unwrap();
+        fs::write(dir.join("cgroup.events"), "populated 0\n").unwrap();
+        fs::write(dir.join("cgroup.kill"), "").unwrap();
+        assert!(end_subtree(&dir));
+        assert_eq!(
+            fs::read_to_string(dir.join("cgroup.kill")).unwrap(),
+            "1",
+            "the kill is written first"
+        );
+        assert!(!dir.join("tenant").exists(), "pruned once empty");
+        fs::create_dir_all(dir.join("kept")).unwrap();
+        fs::write(dir.join("cgroup.events"), "populated 1\n").unwrap();
+        assert!(!end_subtree(&dir), "still populated: not pruned");
+        assert!(dir.join("kept").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rootless kithd has no owner to give a container's cgroup to, but writes the caps on its
+    /// descendants and depth all the same.
+    #[test]
+    fn delegate_without_an_owner_writes_the_caps() {
+        let dir = std::env::temp_dir().join(format!("kith-caps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cgroup.max.descendants"), "").unwrap();
+        fs::write(dir.join("cgroup.max.depth"), "").unwrap();
+        delegate(&dir, None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("cgroup.max.descendants")).unwrap(), "64");
+        assert_eq!(fs::read_to_string(dir.join("cgroup.max.depth")).unwrap(), "8");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Only the cgroup2 mount's own options say `nsdelegate` (the kernel then keeps the limits from a
+    /// delegated container's own files); another filesystem with that word does not.
+    #[test]
+    fn nsdelegate_is_read_from_the_cgroup2_mount() {
+        let with =
+            "36 25 0:31 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n";
+        let without = "36 25 0:31 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,memory_recursiveprot\n";
+        let v1 = "37 25 0:32 / /sys/fs/cgroup/memory rw shared:5 - cgroup cgroup rw,nsdelegate\n";
+        assert!(mounts_nsdelegate(with));
+        assert!(!mounts_nsdelegate(without));
+        assert!(!mounts_nsdelegate(v1));
+        assert!(!mounts_nsdelegate(""));
     }
 
     #[test]
@@ -3874,7 +4530,7 @@ mod tests {
             .map(|g| g.as_raw())
             .find(|g| *g != gid);
         if other.is_none() {
-            eprintln!("skipped: this user has one group, so nothing can be given");
+            report_skip("skipped: this user has one group, so nothing can be given");
         }
         other.map(|other| (uid, gid, other))
     }
@@ -4457,7 +5113,7 @@ mod tests {
             user: user.map(String::from),
             ..Image::default()
         };
-        let of = |user: Option<&str>| who(&image(user), &Unit::default());
+        let of = |user: Option<&str>| who(&image(user), &Unit::default(), false);
         assert_eq!(of(None), Ok((NOBODY, NOBODY)));
         assert_eq!(of(Some("")), Ok((NOBODY, NOBODY)));
         assert_eq!(of(Some("app")), Ok((1000, 1001)));
@@ -4482,17 +5138,30 @@ mod tests {
             user: Some(7),
             ..Unit::default()
         };
-        assert_eq!(who(&image(Some("app")), &said), Ok((7, 7)));
+        assert_eq!(who(&image(Some("app")), &said, false), Ok((7, 7)));
         assert_eq!(
             who(
                 &image(Some("app")),
                 &Unit {
                     user: Some(0),
                     ..Unit::default()
-                }
+                },
+                false
             ),
             Ok((0, 0))
         );
+        // A pod (as_image) whose numeric user the passwd does not name: group 0 where it has a user
+        // namespace, its own id where it has none, and a container that is not a pod keeps its id.
+        let pod = Unit {
+            as_image: true,
+            ..Unit::default()
+        };
+        let unlisted = image(Some("2000"));
+        assert_eq!(who(&unlisted, &pod, true), Ok((2000, 0)));
+        assert_eq!(who(&unlisted, &pod, false), Ok((2000, 2000)));
+        assert_eq!(who(&unlisted, &Unit::default(), true), Ok((2000, 2000)));
+        // Where the passwd names it, its own group is still the one it lists.
+        assert_eq!(who(&image(Some("app")), &pod, true), Ok((1000, 1001)));
         // A passwd that is a link (to the host's, say) is not read.
         fs::remove_file(dir.join("etc/passwd")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", dir.join("etc/passwd")).unwrap();
@@ -5981,6 +6650,26 @@ mod tests {
         };
         assert!(spec_shifted("a", &image, &nested, "/kith/a", Path::new("/b"), (uid, gid), Some(base)).is_ok());
         assert!(spec_shifted("a", &image, &nested, "/kith/a", Path::new("/b"), (uid, gid), None).is_err());
+        // So does a delegated cgroup: of root's own range, not the node's.
+        let delegated = Unit {
+            delegated_cgroup: true,
+            user: Some(0),
+            ..Unit::default()
+        };
+        assert!(
+            spec_shifted(
+                "a",
+                &image,
+                &delegated,
+                "/kith/a",
+                Path::new("/b"),
+                (uid, gid),
+                Some(base)
+            )
+            .is_ok()
+        );
+        let said = spec_shifted("a", &image, &delegated, "/kith/a", Path::new("/b"), (uid, gid), None);
+        assert!(said.unwrap_err().to_string().contains("cgroupDelegation"));
         // A user past the range has no id in it: refused, never the node's.
         let far = Unit {
             user: Some(RANGE + 4),
