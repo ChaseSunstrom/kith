@@ -1711,7 +1711,8 @@ spec: {role: rooter, subjects: [dana]}
     /// the Status back (a read of its own each time would never end the session).
     #[tokio::test]
     async fn exec_ends_when_a_program_it_started_keeps_writing_after_the_command_ends() {
-        let argv = "(while true; do echo tick; sleep 0.1; done) & echo started";
+        // The assertion below needs the marker first, even when the child runs immediately.
+        let argv = "echo started; (while true; do echo tick; sleep 0.1; done) &";
         let run = Entered::on_host(&["sh", "-c", argv], None).expect("a process on the host");
         let (from, _client_input) = tokio::io::duplex(64);
         let (server, mut client) = tokio::io::duplex(1 << 16);
