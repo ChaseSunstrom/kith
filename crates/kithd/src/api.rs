@@ -3120,6 +3120,63 @@ mod stored_pseudo_right_tests {
         assert!(!held_by_stored(&right("Workload"), true));
     }
 
+    /// The request's edge holds back the pseudo-right while a KindDefinition named `Unconfined` is stored, and
+    /// the same entry is admitted at apply: `refused` is what every member runs at apply, so it stays as main has
+    /// it, and only the request's own decision (`allowed`, through `unheld`) holds the right back (K-43 review).
+    #[tokio::test]
+    async fn at_apply_an_entry_the_request_edge_holds_back_is_admitted() {
+        let dir = std::env::temp_dir().join(format!("kithd-unconfined-apply-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let setup = "
+apiVersion: kith.dev/v1
+kind: KindDefinition
+metadata: { name: unconfined }
+spec: { group: games.example.com, version: v1, kind: Unconfined, schema: { type: object } }
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: {name: unconfined}
+spec: {rules: [{kinds: [Workload, Unconfined], verbs: [apply]}]}
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: {name: carol-unconfined}
+spec: {role: unconfined, subjects: [carol]}
+---
+apiVersion: kith.dev/v1
+kind: Identity
+metadata: {name: carol}
+spec: {}
+";
+        let loose = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {name: w}\nspec: {template: {containers: [{name: a, image: x, seccomp: {unconfined: true}}]}}\n";
+        let resources: Vec<Resource> = Resource::from_source(loose)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let command = kith_store::Command::Apply {
+            resources: resources.clone(),
+            at: kith_api::store::now(),
+        };
+        let carol = Caller::Identity("carol".into());
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in Resource::from_source(setup).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            // The request's edge: the pseudo-right is held back while the definition is stored.
+            let asks = takes(&state.store, &resources);
+            let grants = Grants::of(&carol, &state.store);
+            let held = unheld(asks, &state.store, |(verb, kind, namespace, name)| {
+                grants.may(verb, kind, namespace.as_deref(), name.as_deref())
+            });
+            assert!(held.is_some(), "the request edge holds the entry back");
+            // At apply, every member decides it so: admitted, as main admits it.
+            assert_eq!(refused(&state.store, &carol, &command), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The first of `rights` not held: a grant `may` does not give, or the pseudo-right while one is
     /// stored. Here nothing is granted but Workloads, so the Job is the one not held.
     #[test]
