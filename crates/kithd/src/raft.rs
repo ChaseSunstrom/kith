@@ -901,24 +901,47 @@ impl Shared {
         // What every writer is asked, a Release's, a Source's and a controller's too: these
         // are not rules of the API alone. (Asked of this node's store: of two writes at once
         // both can pass, and then each node's own rule decides, `pods::chosen`.)
-        if let Command::Apply { resources, .. } = &command {
-            let state = self.store.lock().expect("a handler panicked holding the store");
-            let asked = crate::blobs::put_first(&state.store, resources)
-                .and_then(|()| crate::exits::admitted(&state.store, resources))
-                .and_then(|()| crate::ingress::lan_admitted(&state.store, resources))
-                .and_then(|()| crate::pods::unshared(&state.store, resources))
-                .and_then(|()| crate::access::runs_as(&state.store, resources))
-                .and_then(|()| {
-                    self.cluster.as_ref().map_or(Ok(()), |cluster| {
-                        crate::services::unclaimed(&state.store, crate::mesh::prefix(&cluster.me.ca), resources)
-                    })
-                });
-            if let Err(why) = asked {
-                return (Err(Error::Invalid(why)), false);
+        // A Rollback is asked of the revision it goes back to: what applying that revision takes, as a
+        // plain rollback of a native kind did not ask before.
+        let asked = match &command {
+            Command::Apply { resources, .. } => {
+                let state = self.store.lock().expect("a handler panicked holding the store");
+                self.asked_of(&state.store, resources)
             }
+            Command::Rollback { key, to, .. } => {
+                let state = self.store.lock().expect("a handler panicked holding the store");
+                let was = state.store.history(key).ok().and_then(|history| {
+                    history
+                        .iter()
+                        .find(|was| was.resource.metadata.revision == Some(*to))
+                        .map(|was| was.resource.clone())
+                });
+                was.map_or(Ok(()), |was| self.asked_of(&state.store, std::slice::from_ref(&was)))
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = asked {
+            return (Err(Error::Invalid(why)), false);
         }
         let (done, logged) = self.write_as(command, who).await;
         (done.map(|(done, _)| done), logged)
+    }
+
+    /// What a write that puts `resources` in place is asked of the store, before it is put in the log
+    /// (`submit_as_logged`): the same for an Apply and for a Rollback of the revision it restores.
+    fn asked_of(&self, store: &kith_api::store::Store, resources: &[kith_api::Resource]) -> Result<(), String> {
+        crate::blobs::put_first(store, resources)
+            .and_then(|()| crate::exits::admitted(store, resources))
+            .and_then(|()| crate::ingress::lan_admitted(store, resources))
+            .and_then(|()| crate::pods::unshared(store, resources))
+            .and_then(|()| crate::access::runs_as(store, resources))
+            .and_then(|()| {
+                self.cluster.as_ref().map_or(Ok(()), |cluster| {
+                    crate::services::unclaimed(store, crate::mesh::prefix(&cluster.me.ca), resources)
+                })
+            })
+            .and_then(|()| crate::releases::claims(store, resources))
+            .and_then(|()| crate::kube::hijacks(store, resources))
     }
 
     /// Put `command` in the log here and nowhere else: whether it was (`false`: this node leads no
@@ -2901,6 +2924,37 @@ mod tests {
         assert_eq!(other.submit_node_here(apply(map("not-kept-here"))).await.ok(), Some(false));
         assert!(started.elapsed() < Duration::from_secs(5), "left after {:?}", started.elapsed());
         assert!(!holds(&other, "ConfigMap/default/not-kept-here"));
+    }
+
+    /// A rollback of a native kind is asked what applying the revision it goes back to is asked: a
+    /// Service that claimed a LAN name at revision 1 is not put back once another Service holds it.
+    #[tokio::test]
+    async fn a_rollback_is_refused_where_applying_its_revision_would_be() {
+        let (leader, _ca) = leading("rollback-lan", &[]).await;
+        let service = |namespace: &str, name: &str, lan: &str| {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{name: {name}, namespace: {namespace}}}\n\
+                 spec: {{selector: {{app: x}}, ports: [{{port: 80}}]{lan}}}\n"
+            );
+            kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap()
+        };
+        let apply = |resource| Command::Apply {
+            resources: vec![resource],
+            at: kith_api::store::now(),
+        };
+        let lan = ", lan: {name: shared}";
+        assert!(leader.submit(apply(service("a", "x", lan))).await.is_ok());
+        assert!(leader.submit(apply(service("a", "x", ""))).await.is_ok());
+        assert!(leader.submit(apply(service("b", "y", lan))).await.is_ok());
+        let key = service("a", "x", "").key();
+        let back = leader
+            .submit(Command::Rollback {
+                key,
+                to: 1,
+                at: kith_api::store::now(),
+            })
+            .await;
+        assert!(back.is_err(), "rolled back to a LAN name another Service holds");
     }
 
     fn map(name: &str) -> kith_api::Resource {
