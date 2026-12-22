@@ -575,7 +575,6 @@ fn lookup_by_hand_finds_nothing_and_does_not_stop_a_render() {
 }
 
 #[test]
-#[cfg(feature = "live")]
 fn lookup_finds_a_live_resource_and_is_empty_when_absent() {
     let mut files = BTreeMap::new();
     files.insert("package.yaml".to_string(), "name: peek\nversion: 0.1.0\n".to_string());

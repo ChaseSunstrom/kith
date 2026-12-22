@@ -32,7 +32,8 @@ kith package render packages/web --name shop | kith apply -f -
   default({})).password`): only in the release's own namespace, and only of kinds whoever applied
   the Release may `get` and, for a package pushed here rather than fetched from the Release's
   Repository, its pusher may `get` too (the template is the pusher's: it reads no more than they
-  may, as its output makes no more); with `kith package render` nothing is live. The Release is
+  may, as its output makes no more). `kith package render` finds nothing unless `--live` is given: it
+  then sees what is in the namespace (`-n`) now, as far as you may read it. The Release is
   rendered again when a resource it looked up, a Role or binding, or the Identity of its writer
   or pusher changes; a namespace over 1 MB of specs fails the lookup. A missing value, a template that never ends or writes over 1 MB is an error. A template reads only its package; `namespace()` is not there.
 - Output is checked like any resource (an error shows the rendered line), put in the release's
@@ -62,7 +63,6 @@ spec:
   values: { replicas: 3 }
 ```
 
-| | |
 A pushed package's file of 64 KiB or more is kept as a blob, beside the image layers and not in the
 store: the Package then has `blob:NAME` where the text was, and `kith get package/web-0.1.0 -o yaml`
 shows that. A render reads the text back, from another node if need be; if no node that is there has
@@ -73,6 +73,7 @@ before: one applied with a signature (every node checks what was signed), one a 
 one whose very file somebody put in `kith-system` with `kith blob put`. A backup of the store alone
 has the names and not the blobs.
 
+| | |
 |---|---|
 | Rendering | The node that leads the store renders and applies again on a change to the Release, the package or shared values, and deletes what is no longer rendered (all of it, with the Release). `kith rollback release/shop --to N` (with `--base R`, only while the Release is still at revision R) goes back to an earlier Release, with the package version it had then (see `status.pinned`). An edit of an `autoUpgrade: true` Release back to an earlier spec (a rollback by hand, or `autoUpgrade` off and on again, or `replicas` 2, 3, 2) pins it the same way; to follow the newest again, change any field. |
 | Values | Later over earlier: the package's defaults, the key `values` (YAML) of the ConfigMap `kith-system/kith-values`, the same in the Release's namespace, the Release's `spec.values`. |

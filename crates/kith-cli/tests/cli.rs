@@ -936,6 +936,61 @@ fn kith_build_uses_a_pod_only_on_request() {
     assert_eq!(parsed(&render(&["--set", "pod=true"])), expected);
 }
 
+/// A definition the admin applied makes its controller the admin: `kith apply` says so, and not of one
+/// with no controller or one an Identity applied (T-1120).
+#[test]
+fn apply_warns_of_a_controller_that_acts_as_the_admin() {
+    let sandbox = Sandbox::new("admin-controller");
+    let said = |who: &str, more: &str| {
+        let kind = format!(
+            "apiVersion: kith.dev/v1\nkind: KindDefinition\n\
+             metadata: {{ name: game, annotations: {{ kith.dev/written-by: {who} }} }}\n\
+             spec: {{ group: games.example.com, version: v1, kind: Game, schema: {{ type: object }}{more} }}\n"
+        );
+        sandbox.write("kind.yaml", &kind);
+        let (code, out, err) = sandbox.kith(&["apply", "-f", "kind.yaml"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("KindDefinition/game"), "{out}");
+        err
+    };
+    let controller = ", controller: { wasm: AAEC }";
+    assert!(said("local socket", controller).contains("acts as the admin"));
+    assert_eq!(said("local socket", ""), "");
+    assert_eq!(said("ann", controller), "");
+}
+
+/// `kith package render --live` gives `lookup` what is in the release's namespace, as an install
+/// does; without it nothing is there, as before (T-1439).
+#[test]
+fn package_render_live_looks_up_what_is_there() {
+    let sandbox = Sandbox::new("render-live");
+    std::fs::create_dir_all(sandbox.path().join("p/templates")).unwrap();
+    sandbox.write("p/package.yaml", "name: p\nversion: 0.1.0\n");
+    let template = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: m }\n\
+                    spec: { data: { was: \"{{ (lookup('ConfigMap', release.namespace, 'there').data | default({})).a | default('none') }}\" } }\n";
+    sandbox.write("p/templates/m.yaml", template);
+    let there = |namespace: &str, a: &str| {
+        format!(
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: there, namespace: {namespace} }}\nspec: {{ data: {{ a: {a} }} }}\n"
+        )
+    };
+    sandbox.write(
+        "there.yaml",
+        &format!("{}---\n{}", there("shop", "ours"), there("bank", "theirs")),
+    );
+    let (code, _, err) = sandbox.kith(&["apply", "-f", "there.yaml"]);
+    assert_eq!(code, 0, "{err}");
+    let render = |more: &[&str]| {
+        let (code, out, err) = sandbox.kith(&[&["package", "render", "p"], more].concat());
+        assert_eq!(code, 0, "{err}");
+        let was = out.lines().find_map(|line| line.trim().strip_prefix("was: "));
+        was.unwrap_or_else(|| panic!("{out}")).to_string()
+    };
+    assert_eq!(render(&["-n", "shop"]), "none");
+    assert_eq!(render(&["-n", "shop", "--live"]), "ours");
+    assert_eq!(render(&["--live"]), "none", "another namespace's is not seen");
+}
+
 /// `kith package render` of kith-dev as release `name`, with a node and an image, and then each
 /// of `sets` as a `--set` (a later one overrides an earlier).
 fn render_dev(sb: &Sandbox, package: &str, name: &str, sets: &[&str]) -> (i32, String, String) {

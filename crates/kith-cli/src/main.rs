@@ -563,6 +563,10 @@ enum PackageCommand {
         /// so quote text that looks like a number: `'tag="1.10"'`
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
+        /// Let `lookup` see the resources that are in the namespace now, as kithd (or --store)
+        /// gives them to you [default: it finds nothing]
+        #[arg(long)]
+        live: bool,
     },
     /// Check a package: its files, its schema, and what it renders to with its default values
     Lint {
@@ -1033,10 +1037,6 @@ fn load_package(dir: &Path) -> Result<kith_packages::Package, String> {
     Ok(package)
 }
 
-/// Where the resources live: kithd behind its socket, or a store file used directly.
-enum Backend {
-    Daemon(Kithd),
-    Local(PathBuf),
 /// Say what a KindDefinition's controller may do where that is everything: it acts as whoever applied
 /// the definition, and that was the admin.
 fn warn_of_admin_controller(change: &Change) {
@@ -1055,6 +1055,10 @@ fn warn_of_admin_controller(change: &Change) {
     }
 }
 
+/// Where the resources live: kithd behind its socket, or a store file used directly.
+enum Backend {
+    Daemon(Kithd),
+    Local(PathBuf),
 }
 
 impl Backend {
@@ -2368,11 +2372,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 let revision = change.after.metadata.revision.unwrap_or(0);
                 let dry = if dry_run { " (dry run)" } else { "" };
                 println!("{} {what} (revision {revision}){dry}", change.after.key());
+                warn_of_admin_controller(&change);
             }
         }
         Command::RenewTls {
             service,
-                warn_of_admin_controller(&change);
             namespace,
             revision,
             certificate,
@@ -3337,11 +3341,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             definition.status = None;
             let changes = backend.apply(vec![definition], false)?;
             println!("{}", said.join("\n"));
+            changes.iter().for_each(warn_of_admin_controller);
         }
         Command::Ui { port } => {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("the web UI is kithd's: leave out --store");
-            changes.iter().for_each(warn_of_admin_controller);
             };
             ui::serve(&kithd.route, port)?;
         }
@@ -3441,6 +3445,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     namespace,
                     values,
                     set,
+                    live,
                 },
         } => {
             let package = load_package(&dir)?;
@@ -3457,7 +3462,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 name: name.as_deref().unwrap_or(&package.meta.name),
                 namespace: &namespace,
             };
-            let rendered = package.render(release, &layers).or_else(fail)?;
+            let rendered = match live {
+                false => package.render(release, &layers),
+                true => {
+                    let mut there = backend()?.list(None)?;
+                    there.retain(|resource| resource.metadata.namespace.as_deref() == Some(namespace.as_str()));
+                    let seen = kith_packages::Live {
+                        specs: there.into_iter().map(|there| (there.key(), there.spec)).collect(),
+                        refused: None,
+                    };
+                    package.render_live(release, &layers, &seen)
+                }
+            };
+            let rendered = rendered.or_else(fail)?;
             let documents: Vec<String> = rendered.resources.iter().map(kith_api::Resource::to_yaml).collect();
             print!("{}", documents.join("---\n"));
             if let Some(notes) = rendered.notes {
