@@ -11,7 +11,9 @@ spec:
     containers:
       - name: session
         image: {{ values.image | tojson }}
-        resources: {{ values.reserve | tojson }}
+        {%- if values.reserve.memory %}
+        resources: {{ {"memory": values.reserve.memory} | tojson }}
+        {%- endif %}
         env:
           - { name: KITH_SEAT, value: {{ values.seat | tojson }} }
           # Where its Wayland and PipeWire sockets go, for the seat's apps to find: the

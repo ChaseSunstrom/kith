@@ -132,7 +132,8 @@ kith package render packages/hyprland --name office -n desktop \
   the claim is refused and its `status.message` says so: an unlabelled seat is `kith-system`'s
   alone ([Who may claim what](hardware.md#claiming-hardware)).
 - A session package renders an exclusive `DeviceClaim` for the seat and a one-replica `Workload`
-  that holds it ([Hardware](hardware.md#hardware)); `reserve` is its CPUs and memory. It sets
+  that holds it ([Hardware](hardware.md#hardware)); `reserve` is what it is promised on its node:
+  its CPUs come off the node for it but do not cap it, and its memory is its limit. It sets
   `XDG_RUNTIME_DIR=/run/seat`, where the apps find the compositor's and PipeWire's sockets.
 - kith ships no desktop images: `image` names one you built or trust. It is told `KITH_SEAT`,
   `KITH_USER` and (Hyprland, GNOME) `KITH_APPS` and `KITH_DOTFILES`; the kiosk runs `command`. It

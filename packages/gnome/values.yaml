@@ -5,7 +5,8 @@ seat: seat0
 image: registry.example/desktop/gnome:1
 # Who the session runs as inside the image.
 user: user
-# What the session is promised on its node while it runs (CPUs, memory).
+# What the session is promised on its node while it runs. Its CPUs come off the node for it but do
+# not cap the session (a container's cpu is a hard cpu.max); its memory is the session's limit.
 reserve:
   cpu: "2"
   memory: 4Gi
