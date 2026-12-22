@@ -1177,43 +1177,53 @@ async fn connections(
 
 /// Pass bytes both ways between `a` and `b`, and each one's end to the other, until both
 /// have ended, one fails, or nothing has passed for `first` (before any byte has), then `idle`.
-async fn pass(mut a: TcpStream, mut b: TcpStream, first: std::time::Duration, idle: std::time::Duration) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut a_read, mut a_write) = a.split();
-    let (mut b_read, mut b_write) = b.split();
-    let (mut a_open, mut b_open) = (true, true);
-    let (mut of_a, mut of_b) = (vec![0; 16 << 10], vec![0; 16 << 10]);
-    let mut quiet = first;
-    while a_open || b_open {
-        let read = tokio::time::timeout(quiet, async {
-            tokio::select! {
-                read = a_read.read(&mut of_a), if a_open => (true, read),
-                read = b_read.read(&mut of_b), if b_open => (false, read),
+/// Each way runs on its own, so a way whose receiver is slow (or waits on the other way) does not
+/// hold the other back; the idle time is counted from the last byte that moved either way.
+async fn pass(a: TcpStream, b: TcpStream, first: std::time::Duration, idle: std::time::Duration) {
+    let begun = tokio::time::Instant::now();
+    let (a_read, a_write) = a.into_split();
+    let (b_read, b_write) = b.into_split();
+    // (When a byte last moved, either way; `None` until one has.)
+    let moved = std::sync::Mutex::new(None::<tokio::time::Instant>);
+    let both = async { tokio::try_join!(way(a_read, b_write, &moved, idle), way(b_read, a_write, &moved, idle),) };
+    let quiet = async {
+        loop {
+            let until = match *moved.lock().expect("nothing panics holding it") {
+                Some(at) => at + idle,
+                None => begun + first,
+            };
+            if tokio::time::Instant::now() >= until {
+                return;
             }
-        });
-        let Ok((from_a, read)) = read.await else {
-            return;
-        };
-        let (buffer, write, open) = match from_a {
-            true => (&of_a, &mut b_write, &mut a_open),
-            false => (&of_b, &mut a_write, &mut b_open),
-        };
-        let passed = match read {
-            Ok(0) => {
-                *open = false;
-                write.shutdown().await
-            }
-            Ok(length) => {
-                quiet = idle;
-                tokio::time::timeout(idle, write.write_all(&buffer[..length]))
-                    .await
-                    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-            }
-            Err(e) => Err(e),
-        };
-        if passed.is_err() {
-            return;
+            tokio::time::sleep_until(until).await;
         }
+    };
+    tokio::select! {
+        _ = both => {}
+        _ = quiet => {}
+    }
+}
+
+/// One way of [`pass`]: what `from` reads goes to `to`, until `from` ends (then `to` is shut for
+/// writing), noting in `moved` each time a byte moves.
+async fn way(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    moved: &std::sync::Mutex<Option<tokio::time::Instant>>,
+    idle: std::time::Duration,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buffer = vec![0; 16 << 10];
+    loop {
+        let length = from.read(&mut buffer).await?;
+        if length == 0 {
+            return to.shutdown().await;
+        }
+        *moved.lock().expect("nothing panics holding it") = Some(tokio::time::Instant::now());
+        tokio::time::timeout(idle, to.write_all(&buffer[..length]))
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))?;
+        *moved.lock().expect("nothing panics holding it") = Some(tokio::time::Instant::now());
     }
 }
 
@@ -1785,6 +1795,79 @@ mod tests {
         echoed(other).await;
         full_relay.abort();
         other_relay.abort();
+    }
+
+    /// A pod that answers each buffer it reads with two copies, and blocks on writing them, while the
+    /// client keeps sending: the replies pile up on the pod's side until the pod stops reading, so a
+    /// relay that waits on its write to the pod before it reads the pod's side never gets to read
+    /// it. Both ways must go at once, so all of it comes back.
+    #[tokio::test]
+    async fn a_busy_connection_passes_both_ways_at_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const TOTAL: usize = 64 << 20;
+        let pod = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let pod_at = pod.local_addr().unwrap();
+        let answering = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = pod.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 16 << 10];
+                    while let Ok(length) = stream.read(&mut buffer).await {
+                        if length == 0 || stream.write_all(&buffer[..length]).await.is_err() {
+                            break;
+                        }
+                        if stream.write_all(&buffer[..length]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let at = listener.local_addr().unwrap();
+        drop(listener);
+        let relay = tokio::spawn(connections(at, pod_at, (FIRST, IDLE), node(1), TcpSocket::new_v4));
+        let (mut read, mut write) = connected(at).await.into_split();
+        let sending = tokio::spawn(async move {
+            let chunk = vec![7; 64 << 10];
+            for _ in 0..TOTAL / chunk.len() {
+                write.write_all(&chunk).await.unwrap();
+            }
+            write
+        });
+        let reading = async {
+            let mut got = 0;
+            let mut buffer = vec![0; 64 << 10];
+            while got < 2 * TOTAL {
+                match read.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(length) => got += length,
+                }
+            }
+            got
+        };
+        let got = tokio::time::timeout(std::time::Duration::from_secs(20), reading).await;
+        relay.abort();
+        answering.abort();
+        sending.abort();
+        assert_eq!(
+            got.expect("the relay stalled: the pod's replies and the client's send wait on each other"),
+            2 * TOTAL
+        );
+    }
+
+    /// A client that has finished sending is ended for writing only: what the pod answers still comes back.
+    #[tokio::test]
+    async fn a_half_closed_connection_still_gets_its_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (at, relay) = tcp_relay(FIRST, IDLE, node(1)).await;
+        let mut stream = connected(at).await;
+        stream.write_all(b"last words").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
+        relay.abort();
+        read.expect("the half-closed connection hung").unwrap();
+        assert_eq!(answer, b"last words");
     }
 
     /// A root part that, while it makes sockets in the pod's namespace, has the pod let go
