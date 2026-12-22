@@ -274,7 +274,7 @@ fn number<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 type Found = (&'static str, String, Option<String>, Vec<(&'static str, String)>);
 
 /// Whether a name is a PCI address as the kernel writes it: `0000:01:00.0`.
-pub fn is_pci_address(name: &str) -> bool {
+fn is_pci_address(name: &str) -> bool {
     name.len() == 12
         && name.char_indices().all(|(i, c)| match i {
             4 | 7 => c == ':',
@@ -283,10 +283,18 @@ pub fn is_pci_address(name: &str) -> bool {
         })
 }
 
+/// Whether `name` is one step to a card on the PCI bus, as `/sys` names it: [`is_pci_address`], or one whose
+/// domain has more digits (`10000:01:00.0`, behind a controller of its own).
+pub fn is_pci_place(name: &str) -> bool {
+    let (domain, rest) = name.split_once(':').unwrap_or_default();
+    (4..=8).contains(&domain.len())
+        && domain.bytes().all(|b| b.is_ascii_hexdigit())
+        && is_pci_address(&format!("0000:{rest}"))
+}
+
 /// The minor NVIDIA's driver gives its card at `address` on the PCI bus, as it says in `proc`.
 pub fn minor(proc: &Path, address: &str) -> Option<u32> {
-    let said =
-        read(&proc.join("driver/nvidia/gpus").join(address).join("information")).filter(|_| is_pci_address(address))?;
+    let said = read(&proc.join("driver/nvidia/gpus").join(address).join("information"))?;
     let minor = |line: &str| line.strip_prefix("Device Minor:")?.trim().parse::<u32>().ok();
     said.lines().find_map(minor)
 }
@@ -1255,6 +1263,24 @@ mod tests {
             std::os::unix::fs::symlink("../../drivers/nvidia", sys.join(&dir).join("driver")).unwrap();
             let said = format!("Model: \t\t NVIDIA GeForce\nIRQ:   \t\t 130\nDevice Minor: \t {minor}\n");
             put(&proc, &format!("driver/nvidia/gpus/{address}/information"), &said);
+        }
+        // (A card behind a volume management device is in a domain of five digits.)
+        put(
+            &proc,
+            "driver/nvidia/gpus/10000:01:00.0/information",
+            "Device Minor: 5\n",
+        );
+        assert_eq!(minor(&proc, "10000:01:00.0"), Some(5));
+        assert!(is_pci_place("10000:01:00.0") && is_pci_place("0000:01:00.0"));
+        for no in [
+            "..",
+            "",
+            "10000:01:00.0/..",
+            "000:01:00.0",
+            "123456789:01:00.0",
+            "0000:01:00",
+        ] {
+            assert!(!is_pci_place(no), "{no}");
         }
         // The first draws (nvidia-drm made it a card); the others do not.
         std::fs::create_dir_all(sys.join("class/drm/card1")).unwrap();

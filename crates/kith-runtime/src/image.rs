@@ -407,13 +407,20 @@ impl ImageStore {
         // kithd does not look after, the CLI's, has no look. A start never needs the name free,
         // as an unpack empties its own first.) What a removal cut short left, `.removing-`, is
         // the next look's, `tidy`: it may be a whole image, and a start does not wait for it.
-        for (dir, marker) in [
-            ("blobs/sha256", ".partial-"),
-            ("images", ".unpacking-"),
-            ("refs", ".ref-"),
-            (SHARED, ".shared-"),
+        let store = Self::at(&root);
+        let theirs = [store.opened(c"blobs/sha256").ok(), store.opened(c"refs").ok()];
+        // (The two another user may write in by the open directory: a link there is not followed.)
+        let [blobs, refs] = theirs
+            .each_ref()
+            .map(|open| open.as_ref().map(|(_, path)| path.clone()));
+        for (dir, at, marker) in [
+            ("blobs/sha256", blobs, ".partial-"),
+            ("images", Some(root.join("images")), ".unpacking-"),
+            ("refs", refs, ".ref-"),
+            (SHARED, Some(root.join(SHARED)), ".shared-"),
         ] {
-            for entry in fs::read_dir(root.join(dir)).into_iter().flatten().flatten() {
+            let entries = at.and_then(|at| fs::read_dir(at).ok());
+            for entry in entries.into_iter().flatten().flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 // Blob and image names are hex; a ref name never starts with a dot.
@@ -458,9 +465,22 @@ impl ImageStore {
     /// process of another user (kithd's serving part), and what removes from them is root.
     fn opened(&self, name: &std::ffi::CStr) -> std::io::Result<(File, PathBuf)> {
         use std::os::fd::{AsFd, AsRawFd};
+        static SAID: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
         let root = File::open(&self.root)?;
         let flags = nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW;
-        let dir = File::from(kith_dm_sys::opened_beneath(root.as_fd(), name, flags, 0)?);
+        let dir = kith_dm_sys::opened_beneath(root.as_fd(), name, flags, 0).inspect_err(|e| {
+            let at = self.root.join(name.to_string_lossy().as_ref());
+            let mut said = SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // (Said once: it is asked at every look at the images.)
+            if e.kind() != std::io::ErrorKind::NotFound && !said.contains(&at) {
+                eprintln!(
+                    "kith: {}: {e}: what no image needs any more is not removed there (a link is not followed: mount the directory there instead, a bind mount)",
+                    at.display()
+                );
+                said.push(at);
+            }
+        })?;
+        let dir = File::from(dir);
         let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         Ok((dir, path))
     }

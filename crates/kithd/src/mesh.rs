@@ -71,6 +71,15 @@ pub fn prefix(ca: &str) -> Ipv6Addr {
     kith_mesh::prefix(print.as_deref().unwrap_or(ca).as_bytes())
 }
 
+/// The names of the cluster registered with the system's resolver, or taken back. (Off the thread that
+/// serves: it runs a program, and may wait to start it for one that is entering a container.)
+async fn resolver(interface: &str, on: bool) -> Result<(), String> {
+    let interface = interface.to_string();
+    let asked = move || crate::root_part::mesh_resolver(&crate::root_part::Direct::new(), &interface, on);
+    let done = tokio::task::spawn_blocking(asked).await;
+    done.unwrap_or_else(|e| Err(e.to_string()))
+}
+
 /// The key in `path`.
 pub(crate) fn read_key(path: &std::path::Path) -> std::io::Result<Key> {
     // (With `--split` the serving part may put files in this directory, and not take root's away: one
@@ -912,7 +921,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
             Err(e) => eprintln!("kithd: mesh: setting {}: {e}", options.interface),
         }
         if options.resolver && resolver_at.is_none_or(|at| at.elapsed() >= RESOLVER_EVERY) {
-            match crate::root_part::mesh_resolver(&root, &options.interface, true) {
+            match resolver(&options.interface, true).await {
                 Ok(()) => (resolver_at, resolver_on, resolver_said) = (Some(Instant::now()), true, false),
                 // (Said once: asked again on every pass until it works, in case resolved comes up, and
                 // then every half minute.)
@@ -945,7 +954,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
     // (What this node said of itself stays: it is back with the same key when kithd
     // starts again, and the others need not forget it for a restart. See `left`.)
     // (The entry goes before the link does: resolved is not left sending .kith to a server that is going.)
-    if resolver_on && let Err(e) = crate::root_part::mesh_resolver(&root, &options.interface, false) {
+    if resolver_on && let Err(e) = resolver(&options.interface, false).await {
         eprintln!("kithd: mesh: --resolver off {}: {e}", options.interface);
     }
     if let Err(e) = crate::root_part::mesh_down(&root, &options.interface) {

@@ -239,7 +239,7 @@ pub fn check(more: &More, own: &BTreeSet<u16>) -> Result<(), String> {
             })
         }
         More::Unused { keep, .. } => few("references", keep.len()),
-        More::Nvidia { address } => match crate::devices::is_pci_address(address) {
+        More::Nvidia { address } => match crate::devices::is_pci_place(address) {
             true => Ok(()),
             false => Err("no place on the PCI bus".into()),
         },
