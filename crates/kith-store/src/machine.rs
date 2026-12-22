@@ -86,6 +86,13 @@ fn first() -> u32 {
     1
 }
 
+/// Why a snapshot that a sender sent cannot be taken by a build that reads formats up to `reads`:
+/// the store it holds is in a newer format, which opening a snapshot file refuses too (`refuse_newer`,
+/// with the same message). None: it may be taken.
+pub(crate) fn newer_than(state: &State, file: &Path, reads: u32) -> Option<String> {
+    crate::refuse_newer(file, crate::format_of(&state.store), reads).err()
+}
+
 /// The snapshot in `bytes`, if this build knows its format. The number is read on its own
 /// first: the rest of a newer file may not read at all, or worse, may.
 fn read(bytes: &[u8], file: &Path) -> Result<Saved, String> {
@@ -311,6 +318,15 @@ impl RaftStateMachine<TypeConfig> for Machine {
             StorageIOError::read_snapshot(Some(meta.signature()), AnyError::error(e)).into()
         };
         let mut state: State = serde_json::from_slice(snapshot.get_ref()).map_err(failed)?;
+        // A snapshot in a format this build does not read is refused, as opening a file is (the stamp
+        // it would be saved with is derived from the store, so it is the one the store is in).
+        if let Some(why) = newer_than(&state, &self.file, crate::FORMAT) {
+            return Err(StorageIOError::read_snapshot(
+                Some(meta.signature()),
+                AnyError::error(std::io::Error::other(why)),
+            )
+            .into());
+        }
         // (From a node on a build from before a NodeKey kept one revision.)
         state.store.cut_node_key_histories();
         // The description is what Raft agreed on; the state has to say the same.

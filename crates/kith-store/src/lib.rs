@@ -383,9 +383,11 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
 /// CronJob or NodeWorkload whose spec names it, the way kithd resolves a name a container uses
 /// (`kithd::volumes`). A name is the Volume of that name, or a VolumeClaim of that name that is bound
 /// to it. A claim with no recorded binding may bind this Volume, so it counts (refusing is the safe
-/// answer, and the claim's binding is written by the scheduler). A per-replica mount (`data`) uses
-/// `data-0`, `data-1`, ..., so a name with a replica's number after it counts too. `key` that is no
-/// Volume is refused; one that is not there is for [`Store::delete`] to say.
+/// answer, and the claim's binding is written by the scheduler). A per-replica mount (`perReplica:
+/// true`) uses `data-0`, `data-1`, ..., so a name with a replica's number after it counts too; a plain
+/// mount does not. A Job that is over holds nothing and counts for nothing. The answer names the user,
+/// and the claim it goes through. `key` that is no Volume is refused; one not there is for
+/// [`Store::delete`] to say.
 fn mounted_by(store: &Store, key: &str) -> Result<Option<String>, Error> {
     let Some(volume) = store.get(key) else {
         return Ok(None);
@@ -398,16 +400,21 @@ fn mounted_by(store: &Store, key: &str) -> Result<Option<String>, Error> {
     let users = ["Workload", "Job", "CronJob", "NodeWorkload"]
         .into_iter()
         .flat_map(|kind| store.list(Some(kind)))
-        .filter(|user| &user.metadata.namespace == namespace);
+        .filter(|user| &user.metadata.namespace == namespace && !is_over(user));
     for user in users {
         for used in uses(&user.spec) {
-            if is_or_replica(name, &used) {
+            if reaches(name, &used) {
                 return Ok(Some(user.key()));
             }
             for claim in store.list(Some("VolumeClaim")).filter(|c| &c.metadata.namespace == namespace) {
                 let bound = claim.status.as_ref().and_then(|status| status["volume"].as_str());
-                if is_or_replica(&claim.metadata.name, &used) && bound.is_none_or(|bound| bound == name) {
-                    return Ok(Some(user.key()));
+                if reaches(&claim.metadata.name, &used) && bound.is_none_or(|bound| bound == name) {
+                    // (The answer names the claim the match goes through, and says when it is not bound.)
+                    let unbound = match bound {
+                        Some(_) => "",
+                        None => ", which is not bound yet",
+                    };
+                    return Ok(Some(format!("{} through {}{unbound}", user.key(), claim.key())));
                 }
             }
         }
@@ -415,33 +422,65 @@ fn mounted_by(store: &Store, key: &str) -> Result<Option<String>, Error> {
     Ok(None)
 }
 
+/// Whether a Job is over, as `sched::wants` says it is: its status says so for its current revision.
+/// It holds nothing, so it uses no Volume either.
+fn is_over(resource: &Resource) -> bool {
+    resource.kind == "Job"
+        && resource.status.as_ref().is_some_and(|status| {
+            status["observedRevision"].as_u64() == resource.metadata.revision
+                && status["state"] != "running"
+                && !status["state"].is_null()
+        })
+}
+
+/// A volume name a spec uses: the one a mount or a VM disk names, and whether it is a per-replica
+/// mount (`perReplica: true`), whose volumes and claims are numbered (`name-0`, `name-1`...). Only a
+/// mount can be per replica: a VM disk is one volume.
+struct Used {
+    name: String,
+    each: bool,
+}
+
 /// The volume names a spec uses: each `volumeMounts` entry's, and each VM disk's, at any depth of it.
-fn uses(spec: &serde_json::Value) -> Vec<String> {
+fn uses(spec: &serde_json::Value) -> Vec<Used> {
     use serde_json::Value;
-    fn walk(value: &Value, names: &mut Vec<String>) {
+    fn walk(value: &Value, found: &mut Vec<Used>) {
         match value {
             Value::Object(fields) => {
                 for (field, value) in fields {
-                    if matches!(field.as_str(), "volumeMounts" | "disks") {
-                        let items = value.as_array().into_iter().flatten();
-                        names.extend(items.filter_map(|item| item["volume"].as_str()).map(str::to_string));
+                    let each = match field.as_str() {
+                        "volumeMounts" => Some(true),
+                        "disks" => Some(false),
+                        _ => None,
+                    };
+                    if let Some(each) = each {
+                        for item in value.as_array().into_iter().flatten() {
+                            if let Some(name) = item["volume"].as_str() {
+                                let each = each && item["perReplica"] == true;
+                                found.push(Used { name: name.to_string(), each });
+                            }
+                        }
                     }
-                    walk(value, names);
+                    walk(value, found);
                 }
             }
-            Value::Array(items) => items.iter().for_each(|item| walk(item, names)),
+            Value::Array(items) => items.iter().for_each(|item| walk(item, found)),
             _ => {}
         }
     }
-    let mut names = Vec::new();
-    walk(spec, &mut names);
-    names
+    let mut found = Vec::new();
+    walk(spec, &mut found);
+    found
 }
 
-/// Whether `name` is `base`, or `base` with a replica's number after it (`data-0` for `data`).
-fn is_or_replica(name: &str, base: &str) -> bool {
-    let number = name.strip_prefix(base).and_then(|rest| rest.strip_prefix('-'));
-    name == base || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+/// Whether a Volume or claim `name` is what `used` reaches: the name itself, or for a per-replica
+/// mount, a numbered one (`data-0` for `data`).
+fn reaches(name: &str, used: &Used) -> bool {
+    if name == used.name {
+        return true;
+    }
+    let number = name.strip_prefix(used.name.as_str()).and_then(|rest| rest.strip_prefix('-'));
+    used.each && number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What `command` asks, under the signature it may be wrapped in.

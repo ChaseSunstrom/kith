@@ -754,13 +754,35 @@ fn delete_volume_refuses_every_way_a_name_resolves_to_it() {
         json!({"template": {"containers": [{"name": "run", "image": "img",
             "volumeMounts": [{"volume": volume, "path": "/d"}]}]}})
     };
+    let each = |volume: &str| {
+        json!({"template": {"containers": [{"name": "run", "image": "img",
+            "volumeMounts": [{"volume": volume, "path": "/d", "perReplica": true}]}]}})
+    };
     let vms = |volume: &str| {
         json!({"template": {"vms": [{"name": "vm", "disks": [{"volume": volume, "size": "1Gi"}]}]}})
     };
     // (what it is, the Volume deleted, the resources beside it, whether that is refused)
     let cases: Vec<(&str, &str, Vec<kith_api::Resource>, bool)> = vec![
         ("its own name", "fast", vec![raw("Workload", "default", "web", mount("fast"), None)], true),
-        ("a per-replica mount", "data-1", vec![raw("Workload", "default", "web", mount("data"), None)], true),
+        ("a per-replica mount", "data-1", vec![raw("Workload", "default", "web", each("data"), None)], true),
+        (
+            "a plain mount does not reach a numbered name",
+            "data-1",
+            vec![raw("Workload", "default", "web", mount("data"), None)],
+            false,
+        ),
+        (
+            "a Job that is over holds nothing",
+            "fast",
+            vec![raw("Job", "default", "once", mount("fast"), Some(json!({"state": "succeeded"})))],
+            false,
+        ),
+        (
+            "a Job that runs holds its Volume",
+            "fast",
+            vec![raw("Job", "default", "once", mount("fast"), Some(json!({"state": "running"})))],
+            true,
+        ),
         (
             "a claim bound to it",
             "fast",
@@ -826,6 +848,47 @@ fn delete_volume_refuses_every_way_a_name_resolves_to_it() {
         assert_eq!(answer.is_err(), refused, "{what}: {answer:?}");
         assert_eq!(store.get(&key).is_some(), refused, "{what}: the Volume is still there, or not");
     }
+}
+
+/// The refusal names the user, and the claim the match goes through, and says when the claim is not
+/// bound yet (so an operator can see what to do).
+#[test]
+fn the_refusal_names_the_claim_a_mount_goes_through() {
+    use serde_json::json;
+    let mount = json!({"template": {"containers": [{"name": "run", "image": "img",
+        "volumeMounts": [{"volume": "db", "path": "/d"}]}]}});
+    let mut store = Store::default();
+    run(&mut store, Command::MarkTimed).unwrap();
+    run(&mut store, Command::MarkGuarded).unwrap();
+    store.put(raw("Volume", "default", "fast", json!({"node": "n1", "path": "/v"}), None));
+    store.put(raw("Workload", "default", "web", mount.clone(), None));
+    store.put(raw("VolumeClaim", "default", "db", json!({}), None));
+    let refused = run(&mut store, Command::DeleteVolume { key: "Volume/default/fast".into() }).unwrap_err();
+    let said = refused.to_string();
+    assert!(said.contains("Workload/default/web through VolumeClaim/default/db"), "{said}");
+    assert!(said.contains("not bound yet"), "{said}");
+    store.put(raw("VolumeClaim", "default", "db", json!({}), Some(json!({"volume": "fast"}))));
+    let refused = run(&mut store, Command::DeleteVolume { key: "Volume/default/fast".into() }).unwrap_err();
+    let said = refused.to_string();
+    assert!(said.contains("VolumeClaim/default/db") && !said.contains("not bound"), "{said}");
+}
+
+/// A build that knows only format 5 is given a snapshot stamped 6 by a sender: it refuses the snapshot,
+/// as it refuses the file, with the same message (`newer_than`, which install_snapshot makes with its
+/// own format); a build that knows 6 takes it, and a format-5 state is taken by both.
+#[test]
+fn a_build_that_knows_five_refuses_a_snapshot_stamped_six() {
+    let file = std::path::Path::new("snapshot.json");
+    let mut six = crate::State::default();
+    run(&mut six.store, Command::MarkTimed).unwrap();
+    run(&mut six.store, Command::MarkGuarded).unwrap();
+    let refused = crate::machine::newer_than(&six, file, 5).expect("a build that knows 5 refuses 6");
+    assert!(refused.contains("format 6") && refused.contains("up to format 5"), "{refused}");
+    assert!(crate::machine::newer_than(&six, file, 6).is_none());
+    let mut five = crate::State::default();
+    run(&mut five.store, Command::MarkTimed).unwrap();
+    assert!(crate::machine::newer_than(&five, file, 5).is_none());
+    assert!(crate::machine::newer_than(&five, file, 6).is_none());
 }
 
 /// A build that knows only format 5 refuses a file or snapshot stamped 6: the same call every older

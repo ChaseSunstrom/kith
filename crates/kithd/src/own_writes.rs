@@ -455,7 +455,7 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
 /// The most resources one owner may take in one node's Apply at format 6: a render's limit as it stood
 /// when format 6 was raised. Its own constant, not `sources::RESOURCES_LIMIT`: the decision of an
 /// entry in the log must not move when that tuning limit does. It changes only behind a new format.
-const GUARDED_LIMIT: usize = 2000;
+pub(crate) const GUARDED_LIMIT: usize = 2000;
 
 /// What a node's Apply may give one owner at format 6 (called only where [`decided_at`] says so):
 /// at most `GUARDED_LIMIT` resources sent, and at most twice that with the ones the store keeps for
@@ -467,6 +467,10 @@ fn within_limit(store: &Store, resources: &[Resource]) -> Result<(), String> {
         if let Some(of) = crate::releases::owner(resource) {
             sent.entry(of).or_default().insert(resource.key());
         }
+    }
+    // (Nothing sent has an owner: nothing to count, and the store is not read.)
+    if sent.is_empty() {
+        return Ok(());
     }
     let mut kept: BTreeMap<&str, usize> = BTreeMap::new();
     for held in store.list(None) {
@@ -489,7 +493,7 @@ fn within_limit(store: &Store, resources: &[Resource]) -> Result<(), String> {
             return Err(not_made(
                 of,
                 format!(
-                    "it sends {count} and the store keeps {others} more for it, {} in all: delete the old ones first, or send the new ones in parts (at most {} together)",
+                    "it sends {count} and the store keeps {others} more for it, {} in all (at most {} together): delete the old ones first",
                     count + others,
                     2 * GUARDED_LIMIT
                 ),

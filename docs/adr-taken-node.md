@@ -586,11 +586,15 @@ nodes too, and a replay decides alike.
     for an owner that is itself in none), whatever the wasm controller answered: no answer is
     checked, none need exist. The node policy keys (`exec-units`, host network, VMs,
     passthrough) still gate what runs on each node, whoever signed it.
-  - **What `within` leaves open, on purpose.** A Source in `kith-system` returns early, so it
-    (and a taken leader that names one) may make any new kind that is in no namespace (a Node,
-    a DNS record, a Repository, an OSRelease, an UpdatePlan), as `sources` itself lets it, and
-    the caps the render has (`ANSWERED` 64 resources an answer, `RESOURCES_LIMIT` for a Source)
-    are not here, so an unbounded number may be signed in the owner's namespace. A Share or a
+  - **What `within` leaves open, and from which format it does not.** Up to format 5, a Source in
+    `kith-system` returns early, so it (and a taken leader that names one) may make any new kind
+    that is in no namespace (a Node, a DNS record, a Repository, an OSRelease, an UpdatePlan), as
+    `sources` itself lets it, and no cap is applied, so an unbounded number may be signed in the
+    owner's namespace. From format 6 both hold no longer: the exception holds only for a Source a
+    person wrote (a node's write to a Source it wrote is held to the namespace rule), and a node's
+    Apply may give one owner at most 2000 resources, and at most 4000 with what the store keeps
+    for it that this Apply does not replace (`own_writes::GUARDED_LIMIT`). A render over 2000
+    resources is refused when it is rendered, with its reason (`releases::render`). A Share or a
     public Service stays one that an owner's writer may write. A kind is read however cased.
   - **What a refusal under `required` costs.** A Source that brings a KindDefinition
     (`sources`) and the prune that takes one away, the reaper's delete of an orphaned access
