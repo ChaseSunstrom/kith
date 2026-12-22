@@ -364,3 +364,89 @@ async fn the_loop_gives_the_cluster_the_key_takes_changes_and_ends_kithd_at_a_lo
     running.await.unwrap();
     assert_eq!(on_disk(&path).pass, None);
 }
+
+/// Played as a serving part that was taken: a peer with a line's end in it would write lines of the lock
+/// record, a recovery key of its own among them.
+#[test]
+fn a_peer_that_is_no_address_writes_nothing_into_the_record() {
+    let (mut keeper, path, _dir) = kept(record(false), By::Cluster, "");
+    let before = on_disk(&path);
+    let mine = hex(&wrap(&[9; 16], &KEY));
+    let long = "a".repeat(129);
+    for peer in [
+        format!("x\nrecovery: {mine}\n"),
+        format!("x\r\nsecret: {mine}"),
+        "two words".into(),
+        "a\0b".into(),
+        String::new(),
+        long,
+    ] {
+        let ask = Lock::Look(Look {
+            key: Some(node_key(&keeper, json!({}))),
+            peers: vec![PEER.into(), peer.clone()],
+            answers: Some(Vec::new()),
+        });
+        let why = changed_to(keeper.act(ask)).unwrap_err();
+        assert!(why.contains("no peer's address"), "{why}");
+        assert!(!why.contains('\n'));
+        assert_eq!(on_disk(&path), before, "{peer:?}");
+        // And written by whatever way, it is no line of the record.
+        let with = Record {
+            peers: vec![PEER.into(), peer.clone()],
+            ..before.clone()
+        };
+        let read = Record::parse_said(with.text().as_bytes(), &mut |_: &str| {}).unwrap();
+        assert_eq!(
+            (read.recovery, read.peers),
+            (before.recovery.clone(), vec![PEER.to_string()])
+        );
+    }
+}
+
+/// Played as a cluster that was taken, on a node that takes no wipe from it: a new recovery key and then a
+/// lock would leave the one it was shown as the only way in.
+#[test]
+fn a_new_recovery_key_takes_the_owners_away_only_at_the_console_where_no_wipe_is_taken() {
+    let seen = Record {
+        seen: true,
+        ..record(false)
+    };
+    let owners = shown(&RECOVERY);
+    let opens = |record: &Record, key: &str| match judged(record, key, None) {
+        Typed::Opens(_, by) => Some(by),
+        _ => None,
+    };
+    let renew = |keeper: &mut Keeper| changed_to(keeper.act(Lock::Recovery)).unwrap().unwrap();
+
+    let (mut keeper, path, _dir) = kept(seen.clone(), By::Cluster, "no-wipe");
+    let first = renew(&mut keeper);
+    let second = renew(&mut keeper);
+    let locked = node_key(&keeper, json!({ "locked": true }));
+    let _ = keeper.act(look(Some(locked), Some(&[])));
+    let after = on_disk(&path);
+    assert_eq!(opens(&after, &owners), Some(By::Recovery), "the owner's opens no more");
+    assert_eq!(opens(&after, &second), Some(By::NewRecovery));
+    assert_eq!(opens(&after, &first), None, "one that was replaced");
+    // One that nobody was shown is taken back, and what was there stays.
+    let third = renew(&mut keeper);
+    assert!(matches!(keeper.act(Lock::PutBack), Locked::Done));
+    assert_eq!((opens(&on_disk(&path), &third), &on_disk(&path)), (None, &after));
+
+    // Typed at the console, it is the only one.
+    let keys = crate::update::keys(Vec::new(), &_dir);
+    let _ = Keeper::new(after, path.clone(), (KEY.to_vec(), By::NewRecovery), keys);
+    let confirmed = on_disk(&path);
+    assert_eq!(opens(&confirmed, &second), Some(By::Recovery));
+    assert_eq!((opens(&confirmed, &owners), confirmed.recovery_next), (None, None));
+
+    // With wipe on, and where nobody was shown the one there is, the new one takes its place at once.
+    for (record, words) in [(seen, ""), (record(false), "no-wipe")] {
+        let (mut keeper, path, _dir) = kept(record, By::Cluster, words);
+        let new = renew(&mut keeper);
+        let after = on_disk(&path);
+        assert_eq!(
+            (opens(&after, &new), opens(&after, &owners)),
+            (Some(By::Recovery), None)
+        );
+    }
+}

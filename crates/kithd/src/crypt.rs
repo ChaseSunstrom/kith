@@ -8,6 +8,8 @@
 //! kith-lock v1
 //! secret: …      32 bytes only this disk has: what the key is wrapped with for the cluster
 //! recovery: …    the key wrapped with the recovery key the installer showed, once
+//! recovery-next: …  the same with a newer one, on a node whose policy has `wipe` off: both open it
+//!                until the newer is typed at the console, and is then the only one
 //! key: …         the key itself, only until another node holds it
 //! tpm: …         the key as this machine's TPM sealed it, if the cluster lets it
 //! tpm-next: …    the same, sealed ahead for the system an update will start (tried after
@@ -124,6 +126,8 @@ const SUM_LINE: usize = "sum: \n".len() + 64;
 pub struct Record {
     secret: Vec<u8>,
     recovery: Vec<u8>,
+    /// The key wrapped with a newer recovery key that nobody has typed at the console yet.
+    recovery_next: Option<Vec<u8>>,
     key: Option<Vec<u8>>,
     /// The key as this machine's TPM sealed it (tpm.rs).
     tpm: Option<Vec<u8>>,
@@ -277,6 +281,8 @@ fn chosen(passphrase: &str) -> bool {
 pub enum By {
     Owner,
     Recovery,
+    /// The recovery key made last, typed for the first time while the one before it opens too.
+    NewRecovery,
     Cluster,
     Tpm,
     Pin,
@@ -543,6 +549,10 @@ impl Record {
             match name {
                 "secret" => record.secret = unhex(value)?,
                 "recovery" => record.recovery = unhex(value)?,
+                "recovery-next" => {
+                    record.recovery_next = unhex(value);
+                    unread(record.recovery_next.is_some(), "recovery-next", said);
+                }
                 "key" => record.key = Some(unhex(value)?),
                 "tpm" => record.tpm = Some(unhex(value)?),
                 "tpm-parent" => {
@@ -608,6 +618,9 @@ impl Record {
             hex(&self.secret),
             hex(&self.recovery)
         );
+        if let Some(next) = &self.recovery_next {
+            text += &format!("recovery-next: {}\n", hex(next));
+        }
         if let Some(key) = &self.key {
             text += &format!("key: {}\n", hex(key));
         }
@@ -645,9 +658,10 @@ impl Record {
             text += "\n";
         }
         // (Last, with as many whole peers as fit the room and its ending zero: the rest are
-        // left out, as a node finds its peers again.)
+        // left out, as a node finds its peers again. What is no address is left out too: with a line's
+        // end in it, it would be a line of this record.)
         let mut line = "peers:".to_string();
-        for peer in &self.peers {
+        for peer in self.peers.iter().filter(|peer| peer_shaped(peer)) {
             if SUM_LINE + text.len() + line.len() + peer.len() + 2 >= ROOM {
                 break;
             }
@@ -900,6 +914,7 @@ fn sealed_record(key: &[u8; 64], secret: &[u8; 32], recovery: &[u8; 16]) -> Reco
     Record {
         secret: secret.to_vec(),
         recovery: wrap(recovery, key),
+        recovery_next: None,
         key: Some(key.to_vec()),
         tpm: None,
         parent: None,
@@ -1263,6 +1278,14 @@ fn judged(record: &Record, line: &str, pin: Option<&Pin>) -> Typed {
     if let Some(key) = code.as_ref().and_then(|recovery| unwrap(recovery, &record.recovery)) {
         return Typed::Opens(zeroize::Zeroizing::new(key), By::Recovery);
     }
+    let next = record.recovery_next.as_ref();
+    if let Some(key) = code
+        .as_ref()
+        .zip(next)
+        .and_then(|(recovery, next)| unwrap(recovery, next))
+    {
+        return Typed::Opens(zeroize::Zeroizing::new(key), By::NewRecovery);
+    }
     if let Some(pair) = code.map(|code| duress_key(&code)) {
         use ring::signature::KeyPair;
         let public = pair.public_key().as_ref();
@@ -1601,6 +1624,7 @@ async fn console(
                     erased = erase();
                     // (And from memory: what was typed before no longer opens either.)
                     (record.recovery, record.pass, pin) = (Vec::new(), None, None);
+                    record.recovery_next = None;
                     // (And no security key opens it either: its lines go, and none is looked for.)
                     (record.fido2, touch) = (Vec::new(), None);
                     forget.send_replace(Some(Arc::new(pair)));
@@ -1933,6 +1957,7 @@ fn renewed(record: &Record, opened: &[u8]) -> (Record, String) {
     let recovery: [u8; 16] = random();
     let with = Record {
         recovery: wrap(&recovery, opened),
+        recovery_next: None,
         seen: true,
         ..record.clone()
     };
@@ -2688,6 +2713,12 @@ impl SealProgress {
     }
 }
 
+/// What a peer is written as in the lock record: a word of an address, and no more of it than one is.
+/// (The line it is in ends at a line's end, and is read by its words.)
+fn peer_shaped(peer: &str) -> bool {
+    (1..=128).contains(&peer.len()) && peer.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 /// Before the state is open there may be no working mesh or new view of
 /// the cluster. Remember the leader's LAN contact behind each moved peer.
 fn boot_peers<'a>(nodes: impl Iterator<Item = &'a kith_api::Resource>, me: &str) -> Vec<String> {
@@ -2703,6 +2734,8 @@ fn boot_peers<'a>(nodes: impl Iterator<Item = &'a kith_api::Resource>, me: &str)
             }
         }
     }
+    // (A node says its own address: one that is none is not asked, and holds up no other's.)
+    peers.retain(|peer| peer_shaped(peer));
     peers
 }
 
@@ -4909,6 +4942,7 @@ mod tests {
         let record = Record {
             secret: vec![7; 32],
             recovery: vec![1, 2, 3],
+            recovery_next: Some(vec![4, 5]),
             key: Some(vec![9; 64]),
             tpm: Some(vec![5; 300]),
             parent: Some(vec![6; 34]),
@@ -5749,6 +5783,7 @@ mod fido2_fixture {
         Record {
             secret: vec![7; 32],
             recovery: wrap(&[1; 16], &KEY),
+            recovery_next: None,
             key: Some(KEY.to_vec()),
             // (The PIN's way and its next seal are the longest; a plain seal is beside no PIN.)
             tpm: None,

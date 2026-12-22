@@ -138,7 +138,7 @@ impl Keeper {
             by,
             keys,
             policy: crate::policy::get(),
-            was_locked: (!matches!(by, By::Owner | By::Recovery | By::Key)).then_some(false),
+            was_locked: (!matches!(by, By::Owner | By::Recovery | By::NewRecovery | By::Key)).then_some(false),
             progress: SealProgress {
                 fits: matches!(by, By::Tpm | By::Pin),
                 refused: None,
@@ -148,11 +148,24 @@ impl Keeper {
             before: None,
         };
         // (Typed at the console: somebody has this disk's recovery key.)
-        if by == By::Recovery && !keeper.record.seen {
+        if matches!(by, By::Recovery | By::NewRecovery) && !keeper.record.seen {
             keeper.keep(Record {
                 seen: true,
                 ..keeper.record.clone()
             });
+        }
+        // (And whoever is at this machine has the one made last: the one before it opens no more.)
+        if by == By::NewRecovery
+            && let Some(recovery) = keeper.record.recovery_next.clone()
+            && keeper.keep(Record {
+                recovery,
+                recovery_next: None,
+                ..keeper.record.clone()
+            })
+        {
+            eprintln!(
+                "kithd: the new recovery key was typed at the console: the one before it opens this node no more"
+            );
         }
         keeper
     }
@@ -218,6 +231,13 @@ impl Keeper {
             };
         };
         let peers = look.peers;
+        // (Refused whole, by whoever sent it: written, such a one would be a line of the record.)
+        if let Some(odd) = peers.iter().find(|peer| !peer_shaped(peer)) {
+            return Locked::Changed(Err(format!(
+                "`{}` is no peer's address: the lock record stays as it is",
+                odd.chars().take(64).collect::<String>().escape_debug()
+            )));
+        }
         // (Each opened here: what does not open under this disk's secret is no answer.)
         let answers = look.answers.map(|answers| {
             let open =
@@ -388,8 +408,17 @@ impl Keeper {
         self.before = None;
         match change {
             Change::Recovery => {
-                let (with, recovery) = renewed(&self.record, &self.opened);
+                let (mut with, recovery) = renewed(&self.record, &self.opened);
                 let had = self.record.clone();
+                // (A node that takes no wipe from the cluster takes this no way around it: with a new key
+                // and then a lock, only whoever asked for both would open it. The key somebody has opens
+                // it still, until the new one is typed at its console.)
+                if had.seen && !self.policy.allows("wipe") {
+                    with.recovery_next = Some(std::mem::replace(&mut with.recovery, had.recovery.clone()));
+                    eprintln!(
+                        "kithd: a new recovery key was made: it opens this node's state, and so does the one before it until the new one is typed at this console once (this node's policy has wipe off)"
+                    );
+                }
                 if !self.keep(with) {
                     return Err(UNWRITTEN.into());
                 }
@@ -605,6 +634,7 @@ pub async fn keep(shared: Arc<Shared>, side: Side, id: String, mut stopping: tok
                     shared.stop.send_replace(true);
                     return;
                 }
+                Ok(Locked::Changed(Err(why))) => eprintln!("kithd: keeping this node's lock record: {why}"),
                 Ok(other) => eprintln!("kithd: keeping this node's lock record: an odd answer ({other:?})"),
                 Err(why) => eprintln!("kithd: keeping this node's lock record: {why}"),
             }

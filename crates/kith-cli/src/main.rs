@@ -2485,7 +2485,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 format!("{e}\nNo recovery key was shown. If {name} made one before this failed, the key it had opens it no more: run this again while {name} runs.")
             })?;
             println!(
-                "{name}'s recovery key, shown this once and kept nowhere: write it down. Typed at {name}'s console when it starts and no node hands its key out, it opens its state; the key {name} had before opens it no more.\n\n    {}\n",
+                "{name}'s recovery key, shown this once and kept nowhere: write it down. Typed at {name}'s console when it starts and no node hands its key out, it opens its state; the key {name} had before opens it no more (where {name}'s policy has `wipe` off, it does until this one is typed there once).\n\n    {}\n",
                 made["recovery"].as_str().unwrap_or_default()
             );
         }
