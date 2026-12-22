@@ -655,6 +655,15 @@ pub fn config_image(image: &File, yaml: &str) -> Result<String, String> {
     Ok(config)
 }
 
+/// Tell `said` the percent `now` if it has moved since `told` was last told: the caller redraws
+/// the screen on each call, so a call per block (a step of a few MiB on a big disk) is too many.
+fn tell_moved(told: &mut Option<u64>, now: u64, said: &mut impl FnMut(u64)) {
+    if *told != Some(now) {
+        *told = Some(now);
+        said(now);
+    }
+}
+
 /// The most a reused disk clears in one step (`zero_after`): a second or so on most disks.
 const CLEAR_STEP: u64 = 1 << 30;
 
@@ -674,6 +683,8 @@ fn zero_after(disk: &mut File, from: u64, block: &mut [u8], step: u64, mut said:
     let modes = [F::FALLOC_FL_PUNCH_HOLE | F::FALLOC_FL_KEEP_SIZE, F::FALLOC_FL_ZERO_RANGE];
     // (The first step tells how this disk clears a range; each step after is cleared that way.)
     let mut how = None;
+    // (`said` is told each change of the percent and no other: the caller redraws on each call.)
+    let mut told = None;
     let mut at = from;
     while at < end {
         let some = step.min(end - at);
@@ -695,12 +706,12 @@ fn zero_after(disk: &mut File, from: u64, block: &mut [u8], step: u64, mut said:
                 let part = (block.len() as u64).min(end - written) as usize;
                 disk.write_all_at(&block[..part], written)?;
                 written += part as u64;
-                said(percent(written));
+                tell_moved(&mut told, percent(written), &mut said);
             }
             break;
         }
         at += some;
-        said(percent(at));
+        tell_moved(&mut told, percent(at), &mut said);
     }
     disk.sync_all()
 }
@@ -1955,6 +1966,18 @@ mod tests {
         assert_eq!(wrote.len(), (3 << 20) + 777);
         assert!(wrote[64 * 512..].iter().all(|byte| *byte == 0));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The caller is told each change of the percent, and no other call: a block that moves the
+    /// percent not at all is silent (a slow disk's clearing made about 4 million redraws otherwise).
+    #[test]
+    fn tell_moved_calls_said_only_when_the_percent_changes() {
+        let mut told = None;
+        let mut heard = Vec::new();
+        for now in [0, 0, 0, 1, 1, 2, 2, 2, 100, 100] {
+            tell_moved(&mut told, now, &mut |percent| heard.push(percent));
+        }
+        assert_eq!(heard, [0, 1, 2, 100]);
     }
 
     /// Clearing goes in steps of `step` bytes, each reported as it is done: on a disk with 3 MiB
