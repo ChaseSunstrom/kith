@@ -2179,12 +2179,24 @@ fn install_with(
             // be emptied, as the Has path keeps it: IPv6 keeps its program either way.)
             let mut v4 = V4::Works;
             if let Err(e) = attached.v4 {
-                // (From Off no IPv4 program is in the kernel, and a refused one puts none: there is nothing to
-                // empty, and kithd passes the connections to a Service's IPv4 address itself.)
-                say(format!(
-                    "kithd: services: the kernel's IPv4 program: {e}: kithd passes the connections to a Service's IPv4 address itself"
-                ));
-                v4 = V4::Refused;
+                // (An error from the root part is the same whether or not the program went in: a lost or late
+                // answer leaves one in, with entries nobody would empty. So the empty program is asked for:
+                // accepted, nothing is in and IPv4 is Refused; not accepted, IPv4 is Stale and emptied each round.)
+                v4 = match put(true, &[]) {
+                    Ok(()) => {
+                        say(format!(
+                            "kithd: services: the kernel's IPv4 program: {e}: kithd passes the connections to a Service's IPv4 address itself"
+                        ));
+                        V4::Refused
+                    }
+                    Err(left) => {
+                        say(format!(
+                            "kithd: services: the kernel's IPv4 program: {e}; nor could it be emptied ({left}): kithd passes \
+                             the connections to a Service's IPv4 address itself, and keeps trying to empty the program"
+                        ));
+                        V4::Stale
+                    }
+                };
                 entries.retain(|entry| entry.service.0.is_ipv6());
             }
             say("kithd: services: the kernel's program passes connections again".into());
@@ -6027,9 +6039,9 @@ fn a_retry_whose_ipv4_program_went_in_and_cannot_be_emptied_is_stuck() {
     assert_eq!(said.len(), 1, "{said:?}");
 }
 
-/// IPv4 alone refused on a retry (its emptying refused too): IPv6 keeps its program with its own
-/// entries, and the IPv4 one is kept Refused, as the Has path keeps a refused one. The kernel is not
-/// Stuck, and no IPv4 program is in it.
+/// IPv4 alone refused on a retry, and its emptying refused too: IPv6 keeps its program with its own
+/// entries, and the IPv4 one is kept Stale, to be emptied at each round, as the Has path keeps one it
+/// cannot empty. The kernel is not Stuck: IPv6 works.
 #[test]
 fn ipv4_alone_refused_on_a_retry_keeps_the_ipv6_program() {
     let v6 = one_entry("fd00::1", 8080);
@@ -6051,7 +6063,7 @@ fn ipv4_alone_refused_on_a_retry_keeps_the_ipv6_program() {
     let Kernel::Has(last, v4_state) = &kernel else {
         panic!("IPv6 keeps its program")
     };
-    assert!(*v4_state == V4::Refused, "{v4_state:?}");
+    assert!(*v4_state == V4::Stale, "{v4_state:?}");
     assert_eq!(*last, vec![v6], "only the IPv6 entries are kept");
 }
 
