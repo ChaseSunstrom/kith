@@ -292,14 +292,22 @@ pub fn run(command: Machine, backend: &dyn Fn() -> Result<Backend, String>) -> R
             if ours.is_empty() && home.is_none() {
                 return fail(format!("no machine `{name}` (`kith machine list`)"));
             }
-            // (A NodeWorkload or a CronJob's Job may mount the home too: a nightly backup, say.)
+            // (A NodeWorkload or a CronJob may mount the home too, a nightly backup say, even one labelled
+            // with this machine: `ours` is only the Workloads and Jobs that `rm` deletes, so these are never exempt.)
             let mut others = Vec::new();
             if purge {
                 others.extend(backend.list(Some("NodeWorkload"))?);
                 others.extend(backend.list(Some("CronJob"))?);
             }
-            if purge && all.iter().chain(&others).any(|r| !mine(r, &name) && mounts(r, &volume)) {
-                return fail(format!("another Workload or Job mounts {volume}: it stays"));
+            if purge {
+                let user = all
+                    .iter()
+                    .filter(|r| !mine(r, &name))
+                    .chain(&others)
+                    .find(|r| mounts(r, &volume));
+                if let Some(user) = user {
+                    return fail(format!("{} mounts {volume}: it stays", user.key()));
+                }
             }
             // The Workload first (they come first), so nothing runs on the Volume as it goes.
             for r in ours {

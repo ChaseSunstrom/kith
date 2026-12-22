@@ -584,7 +584,8 @@ kith machine rm dev              # its Jobs and the Workload; the home Volume st
   copy takes over and the Workload follows it, as above.
 - **Yours stays yours.** `create` refuses a Workload or Volume of that name that is not a machine's,
   and a machine that exists with other settings (`rm` it first); the same settings are `unchanged`.
-  `rm --purge` leaves the home when another Workload or Job mounts it. `rm` can be run again
+  `rm --purge` leaves the home when any Workload, Job, NodeWorkload or CronJob in its namespace mounts it (a
+  container or an init container), and says which one (`kind/namespace/name`). `rm` can be run again
   to finish what stopped midway.
 - **A shell** is `kith machine shell NAME`: a process in the running machine (bash where the image
   has it, else `sh`; or the command after `--`) on a terminal of its own when kith's input and

@@ -294,6 +294,18 @@ fn machine_purge_refuses_every_kind_that_mounts_the_home() {
         assert_eq!(sb.kith(&["get", "volume/dev-home"]).0, 0, "{what}: the home stays");
         assert_eq!(sb.kith(&["delete", key]).0, 0, "{what}");
     }
+    // A CronJob labelled with the machine's name is still a user of its home: the refusal names it.
+    sb.apply(&format!(
+        "apiVersion: kith.dev/v1\nkind: CronJob\nmetadata:\n  name: nightly\n  labels:\n    kith.dev/machine: dev\nspec:\n  schedule: '0 3 * * *'\n  job:\n    template:\n      {container}"
+    ));
+    let (code, _, err) = sb.kith(&["machine", "rm", "dev", "--purge"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("CronJob/default/nightly") && err.contains("dev-home"),
+        "{err}"
+    );
+    assert_eq!(sb.kith(&["get", "volume/dev-home"]).0, 0, "the home stays");
+    assert_eq!(sb.kith(&["delete", "cronjob/nightly"]).0, 0);
     // A Volume of the same name in another namespace is not this one: its user does not stop the purge.
     sb.apply("apiVersion: kith.dev/v1\nkind: Workload\nmetadata:\n  name: other\n  namespace: team\nspec:\n  replicas: 1\n  template:\n    containers:\n      - name: c\n        image: docker.io/library/alpine:3\n        volumeMounts:\n          - volume: dev-home\n            path: /data\n");
     let (code, _, err) = sb.kith(&["machine", "rm", "dev", "--purge"]);
