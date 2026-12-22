@@ -47,6 +47,19 @@ fn refuse_newer_json(file: &Path, note: Option<&serde_json::Value>) -> Result<()
     Ok(())
 }
 
+// The steps an unpack made durable, in order (see `durable`); the tests read them.
+#[cfg(test)]
+thread_local! {
+    static DURABLE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes a step that makes an unpacked image durable, in order (the tests read the notes).
+#[cfg_attr(not(test), allow(unused_variables))]
+fn durable(step: &str) {
+    #[cfg(test)]
+    DURABLE.with(|log| log.borrow_mut().push(step.to_string()));
+}
+
 #[derive(Clone)]
 pub struct ImageStore {
     root: PathBuf,
@@ -1123,15 +1136,32 @@ fn unpack_with(
         if let Some(index) = index {
             share(&staging.join("rootfs"), index, |from, to| fs::hard_link(from, to));
         }
+        // Durable before the marker says the image is whole: after a power cut the marker must
+        // not sit over a tree the disk never got. (One call for the filesystem, not one per file.)
+        let tree = std::fs::File::open(staging.join("rootfs")).ctx("unpacking")?;
+        rustix::fs::syncfs(&tree).ctx("unpacking")?;
+        durable("tree");
         // The marker that the image is complete, so it is written last. It says the layers
         // it was made of: a removal takes the ones no other image was.
-        let marker = serde_json::json!({ "layers": names });
-        fs::write(staging.join("config.json"), marker.to_string()).ctx("unpacking")?;
+        let marker = staging.join("config.json");
+        let text = serde_json::json!({ "layers": names });
+        fs::write(&marker, text.to_string()).ctx("unpacking")?;
+        File::open(&marker).and_then(|file| file.sync_all()).ctx("unpacking")?;
+        durable("config");
+        File::open(staging).and_then(|dir| dir.sync_all()).ctx("unpacking")?;
+        durable("dir");
         match fs::rename(staging, target) {
             // Another pull of the same image finished first; theirs is as good as ours.
-            Err(_) if target.join("config.json").exists() => Ok(()),
-            other => other.ctx("unpacking"),
+            Err(_) if target.join("config.json").exists() => return Ok(()),
+            other => other.ctx("unpacking")?,
         }
+        durable("renamed");
+        // The rename is on disk too, or a reboot can undo it while the marker stays.
+        if let Some(parent) = target.parent() {
+            File::open(parent).and_then(|dir| dir.sync_all()).ctx("unpacking")?;
+        }
+        durable("images");
+        Ok(())
     })();
     let _ = fs::remove_dir_all(staging); // already renamed away when all went well
     unpacked
@@ -1893,6 +1923,27 @@ mod tests {
         assert_eq!(fs::read_to_string(rootfs.join("x")).unwrap(), "from this layer", "before its own whiteout");
         assert!(!rootfs.join("dir/old").exists(), "what the layers below held is deleted");
         assert!(!rootfs.join("dir/sub/lower").exists(), "under a directory the layers below held");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An unpacked image is made durable before its marker says it is whole, and renamed into
+    /// place after: the tree, then the marker, then its directory, then the rename, then the
+    /// directory it lands in.
+    #[test]
+    fn an_unpacked_image_is_made_durable_before_it_takes_its_name() {
+        let (dir, _) = sandbox("durable-order");
+        let blob = layer(&dir, "1.tar", &[E::File("bin/hello", "hello")]);
+        DURABLE.with(|log| log.take());
+        unpack_image(
+            &[(blob, TAR.to_string())],
+            &dir.join("staging"),
+            &dir.join("image"),
+            None,
+            Budget::IMAGE,
+        )
+        .unwrap();
+        let steps = DURABLE.with(|log| log.take());
+        assert_eq!(steps, ["tree", "config", "dir", "renamed", "images"], "the order it was made durable in");
         fs::remove_dir_all(&dir).unwrap();
     }
 
