@@ -2165,8 +2165,8 @@ fn one_step(at: &OwnedFd, name: &std::ffi::CStr, xdev: bool, dir_only: bool) -> 
     }
 }
 
-/// The directory `name` under `at`, which a step made a moment ago, open again: it takes the owner
-/// and group of `parent`, the directory it was made in. Only a directory is adopted: a file found
+/// The directory `name` under `at`, which a step made a moment ago, open again: it takes the owner,
+/// group and mode of `parent`, the directory it was made in. Only a directory is adopted: a file found
 /// there (planted in the gap) is refused before anything is changed.
 fn adopt_made(at: &OwnedFd, name: &std::ffi::CStr, parent: &libc::stat, xdev: bool) -> Result<OwnedFd> {
     let new = one_step(at, name, xdev, true)?;
@@ -2180,10 +2180,16 @@ fn adopt_made(at: &OwnedFd, name: &std::ffi::CStr, parent: &libc::stat, xdev: bo
             libc::AT_EMPTY_PATH,
         )
     };
-    match owned < 0 {
-        true => Err(Error::last_os_error()),
-        false => Ok(new),
+    if owned < 0 {
+        return Err(Error::last_os_error());
     }
+    // mkdirat gave it the parent's mode less the umask, which is not the parent's mode: it is set
+    // outright, through the descriptor (an O_PATH one takes no fchmod), after the owner, which may
+    // clear a set-id bit.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::Permissions::from_mode(parent.st_mode & 0o7777);
+    std::fs::set_permissions(format!("/proc/self/fd/{}", new.as_raw_fd()), mode)?;
+    Ok(new)
 }
 
 const PT_LOAD: u32 = 1;
@@ -3247,6 +3253,33 @@ mod tests {
         }
         // (Nothing was made through a link: no `x` under the host's /etc, none under `a`.)
         assert!(!Path::new("/etc/x").exists() && !dir.join("a/x").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A directory a step makes is its parent's mode (the walk's doc), not the mode less the umask: a
+    /// container that is not root writes its subPath only if the parent it is under lets it.
+    #[test]
+    fn a_made_part_takes_its_parents_mode_whatever_the_umask() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        struct Umask(libc::mode_t);
+        impl Drop for Umask {
+            fn drop(&mut self) {
+                // SAFETY: umask sets the process's mask, and has no pointers.
+                unsafe { libc::umask(self.0) };
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kith-subpath-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        // SAFETY: umask sets the process's mask, and has no pointers; `Umask` puts the old one back.
+        let _umask = Umask(unsafe { libc::umask(0o022) });
+        let made = beneath(&dir, "a/b").unwrap();
+        let mode = |part: &str| std::fs::metadata(dir.join(part)).unwrap().mode() & 0o7777;
+        assert_eq!((mode("a"), mode("a/b")), (0o1777, 0o1777));
+        drop(made);
+        drop(_umask);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

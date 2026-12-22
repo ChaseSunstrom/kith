@@ -16,6 +16,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const HISTORY_LIMIT: usize = 100;
 pub const PACKAGE_HISTORY_LIMIT: usize = 3;
 
+// The resources `Store::list` has walked on this thread: what a test of a list's cost reads.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Error {
     Invalid(String),
@@ -579,7 +585,14 @@ impl Store {
 
     /// Live resources, optionally of one kind, sorted by key.
     pub fn list<'a>(&'a self, kind: Option<&'a str>) -> impl Iterator<Item = &'a Resource> {
-        let live = self.resources.values().filter_map(|h| h.last()).map(|r| &r.resource);
+        // Keys are `Kind/ns/name`, so one kind's are a run of the map from `Kind/` on, and the run ends
+        // at its first key that is not of it. (No kind: the prefix is empty, and every key is in the run.)
+        let prefix = kind.map(|kind| format!("{kind}/")).unwrap_or_default();
+        let run = self.resources.range(prefix.clone()..);
+        let run = run.take_while(move |(key, _)| key.starts_with(&prefix));
+        #[cfg(test)]
+        let run = run.inspect(|_| VISITS.with(|n| n.set(n.get() + 1)));
+        let live = run.filter_map(|(_, history)| history.last()).map(|r| &r.resource);
         live.filter(move |r| kind.is_none_or(|k| r.kind == k))
     }
 
@@ -848,12 +861,7 @@ impl FileStore {
         file.sync_all().map_err(io)?;
         std::fs::rename(&tmp, &self.path).map_err(io)?;
         // The rename is in the directory, not the file: synced so a power cut keeps the new one.
-        let dir = self
-            .path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(dir).and_then(|d| d.sync_all()).map_err(io)
+        crate::sync_parent(&self.path).map_err(io)
     }
 }
 

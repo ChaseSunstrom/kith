@@ -223,6 +223,16 @@ kinds! {
     KubeObject: KubeObjectSpec, namespaced, "A Kubernetes object kept as it was sent, which nothing in kith reads";
 }
 
+/// Sync the directory a file at `path` is in, so a rename of that file into it is on disk once this
+/// returns. A bare name, or one with an empty parent, is in the current directory.
+pub fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => std::path::Path::new("."),
+    };
+    std::fs::File::open(dir)?.sync_all()
+}
+
 /// Where kithd listens and `kith` connects: `$KITH_SOCKET`, else `/run/kith/kithd.sock` for root, else
 /// `$XDG_RUNTIME_DIR/kith/kithd.sock`. `root` is whether the process runs as uid 0: the caller says so
 /// (this crate has no uid of its own), and it is the same test kithd's `memory_dir` makes.

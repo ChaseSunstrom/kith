@@ -598,7 +598,7 @@ where
                 file.write_all(id.to_string().as_bytes())?;
                 file.sync_all()?;
                 std::fs::rename(&new, &id_file)?;
-                std::fs::File::open(dir)?.sync_all()
+                kith_api::sync_parent(&id_file)
             })();
             written.map_err(|e: std::io::Error| format!("writing {}: {e}", id_file.display()))?;
             id

@@ -405,7 +405,7 @@ fn forget(state: &Path, id: &Id) -> io::Result<()> {
         std::fs::remove_file(&path)?;
     }
     std::fs::remove_dir(&dir)?;
-    File::open(dir.parent().unwrap_or(state))?.sync_all()
+    kith_api::sync_parent(&dir)
 }
 
 /// Finish the erasures a cut left: a disk directory with [`ERASING`] is forgotten again. Run by `add`
@@ -588,7 +588,7 @@ fn fresh<D: Dev>(
     hit(Point::Pending)?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     put_file(&dir, "entry", entry_text(serial, false).as_bytes())?;
-    File::open(dir.parent().unwrap_or(state))?.sync_all()?;
+    kith_api::sync_parent(&dir)?;
     hit(Point::Key)?;
     let key = match read_key(&dir) {
         Some(key) => key,
