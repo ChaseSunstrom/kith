@@ -7,6 +7,7 @@
 {%- set under = mp ~ "/" %}
 {%- if (sc ~ "/")[:(under | length)] == under %}{{ required(none, "scratch is off the Volume: set it to a path that is not mountPath or under it (the build output would be on the Volume, and each sync would resend it)") }}{%- endif %}
 {%- if values.encrypted and values.replicas > 1 %}{{ required(none, "an encrypted Volume cannot have replicas: set encrypted=false to keep copies on other nodes (each copy is then plain on its disk), or replicas=1") }}{%- endif %}
+{%- if values.resume and values.command != ["sleep", "infinity"] %}{{ required(none, "resume is run by the pod's own command: leave command as it is, or start it from yours") }}{%- endif %}
 # The checkout and the home{% if values.encrypted %}, encrypted on the node's disk (the key is held by the other nodes){% endif %}{% if values.replicas > 1 %}, kept on {{ values.replicas }} nodes: when its
 # node is lost the Volume, and the pod with it, move to the copy that synced last{% endif %}.
 apiVersion: kith.dev/v1
@@ -32,6 +33,9 @@ metadata:
     app: {{ name }}
 spec:
   replicas: 1
+  {%- if values.identity %}
+  identity: {{ values.identity | tojson }}
+  {%- endif %}
   template:
     pod: true
     {%- set claims = values.deviceClaims if values.deviceClaims is defined else ["ci-kvm-" ~ values.node] %}
@@ -41,7 +45,10 @@ spec:
     containers:
       - name: dev
         image: {{ values.image | tojson }}
-        {%- if values.command %}
+        {%- if values.resume %}
+        # (The session is the tmux server's: the pod outlives it, so that a shell can still be had.)
+        command: {{ ["sh", "-c", "tmux new-session -d -s resume -c \"$2\" \"$1\" || echo 'resume: tmux did not start' >&2; exec sleep infinity", "sh", values.resume, values.mountPath] | tojson }}
+        {%- elif values.command %}
         command: {{ values.command | tojson }}
         {%- endif %}
         runAsUser: {{ values.user | int }}
@@ -54,5 +61,8 @@ spec:
           - { name: CARGO_HOME, value: {{ (sc ~ "/cargo") | tojson }} }
           - { name: RUSTUP_HOME, value: {{ (sc ~ "/rustup") | tojson }} }
           - { name: CARGO_TARGET_DIR, value: {{ (sc ~ "/target") | tojson }} }
+          {%- if values.identity %}
+          - { name: KITH_IDENTITY, value: /run/kith/identity }
+          {%- endif %}
         volumeMounts:
           - { volume: {{ name }}-work, path: {{ values.mountPath | tojson }} }

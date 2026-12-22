@@ -1077,6 +1077,29 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert_ne!(code, 0, "rendered a Volume without a node");
     assert!(out.is_empty(), "{out}");
     assert!(err.contains("values.node: is required"), "{err}");
+    // What is to run in the session is started anew each time the pod is, in a tmux of its own,
+    // and the pod calls the cluster as the Identity it is given (T-1624).
+    let sets = ["resume=\"claude --continue 'a b'\"", "identity=roller"];
+    let (code, out, notes) = render_dev(&sandbox, package, "dev", &sets);
+    assert_eq!(code, 0, "{notes}");
+    let workload = out.rsplit("\n---\n").next().unwrap();
+    let workload: serde_json::Value = kith_yaml::from_str(workload).unwrap();
+    let container = &workload["spec"]["template"]["containers"][0];
+    let command = container["command"].as_array().unwrap();
+    assert_eq!((&command[0], &command[1]), (&"sh".into(), &"-c".into()), "{out}");
+    assert_eq!(command[4], "claude --continue 'a b'", "{out}");
+    assert_eq!(command[5], "/work", "{out}");
+    assert_eq!(workload["spec"]["identity"], "roller");
+    let env = container["env"].as_array().unwrap();
+    let says = serde_json::json!({ "name": "KITH_IDENTITY", "value": "/run/kith/identity" });
+    assert!(env.contains(&says), "{out}");
+    assert!(
+        notes.contains("kith exec dev-kith-dev-0 -n default -- tmux attach -t resume"),
+        "{notes}"
+    );
+    // A command of one's own and one to resume are two answers to one question.
+    let (code, _, err) = render_dev(&sandbox, package, "dev", &["resume=x", "command=[sh]"]);
+    assert!(code != 0 && err.contains("resume"), "{err}");
     // By default the Volume is one plain copy (no token is spread to other disks) and the pod
     // asks for the node's /dev/kvm claim, ci-kvm-NODE, as ci/remote.sh names it.
     let (code, out, err) = render_dev(&sandbox, package, "dev", &[]);
