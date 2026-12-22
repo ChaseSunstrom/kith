@@ -24,6 +24,8 @@ pub const MOST: u64 = 1000;
 
 /// Most of each thing named in an entry: a path is as long as its sender likes.
 const LONGEST: usize = 200;
+/// Most items of `what` one entry names: the rest are counted in `whatLeftOut`.
+pub const WHAT: usize = 100;
 /// Most refusals written in a minute. More are counted, and the count written with the
 /// next entry: whoever is refused in a loop does not push what others did out of the log.
 const REFUSALS: u32 = 60;
@@ -81,12 +83,16 @@ impl Audit {
             Some((cut, _)) => format!("{}…", &text[..cut]),
             None => text.clone(),
         };
-        let what: Vec<String> = what.iter().map(short).collect();
+        let left = what.len().saturating_sub(WHAT);
+        let what: Vec<String> = what.iter().take(WHAT).map(short).collect();
         let mut line = serde_json::json!({
             "format": FORMAT, "at": at, "who": who.to_string(), "verb": verb, "what": what, "ok": outcome.is_ok(),
         });
         if let Err(why) = outcome {
             line["error"] = short(&why).into();
+        }
+        if left > 0 {
+            line["whatLeftOut"] = left.into();
         }
         if log.unwritten > 0 {
             line["refusalsNotWritten"] = std::mem::take(&mut log.unwritten).into();
@@ -95,9 +101,7 @@ impl Audit {
         if std::fs::metadata(path).is_ok_and(|file| file.len() >= CAP) {
             rotate(path);
         }
-        let mut options = std::fs::OpenOptions::new();
-        let file = options.append(true).create(true).mode(0o600).open(path);
-        if let Err(e) = file.and_then(|mut file| file.write_all(format!("{line}\n").as_bytes())) {
+        if let Err(e) = append(path, &line) {
             eprintln!(
                 "kithd: writing the audit log {}: {e} (the entry: {line})",
                 path.display()
@@ -111,11 +115,28 @@ impl Audit {
         let log = self.0.lock().expect("nothing panics holding the audit log");
         let lines = lines.min(MOST);
         let read = |path: &std::path::Path, lines: u64| -> std::io::Result<Vec<serde_json::Value>> {
-            let (text, _) = crate::api::log_chunk(path, None, Some(lines))?;
-            let entries: Vec<serde_json::Value> = text
-                .lines()
-                .filter_map(|line| serde_json::from_str(line).ok())
-                .collect();
+            // The last lines of the whole file: an entry can be longer than any window of it.
+            let text = match std::fs::read(path) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            let all: Vec<&str> = text.lines().collect();
+            let mut entries: Vec<serde_json::Value> = Vec::new();
+            let mut unread = 0;
+            for line in &all[all.len().saturating_sub(lines as usize)..] {
+                match serde_json::from_str(line) {
+                    Ok(entry) => entries.push(entry),
+                    // (A torn line, cut short by a failed write, is said of and not read.)
+                    Err(_) => unread += 1,
+                }
+            }
+            if unread > 0 {
+                eprintln!(
+                    "kithd: the audit log {}: {unread} line(s) could not be read",
+                    path.display()
+                );
+            }
             // (Refused, not skipped: an entry this kithd cannot read is not one it may drop.)
             for entry in &entries {
                 kith_store::refuse_newer_json(path, entry, FORMAT).map_err(std::io::Error::other)?;
@@ -134,6 +155,29 @@ impl Audit {
         }
         Ok(entries)
     }
+}
+
+/// Appends `line` as a line of its own. A line cut short by a failed write has no newline at its
+/// end: one is written first, so the entry is not joined to it (and lost with it).
+fn append(path: &std::path::Path, line: &serde_json::Value) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    let mut text = String::new();
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            text.push('\n');
+        }
+    }
+    text += &format!("{line}\n");
+    file.write_all(text.as_bytes())
 }
 
 /// The moved-aside file `n` back from `path`: `audit.log.1`, `audit.log.2`…
@@ -237,6 +281,57 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// An entry an older kithd wrote with thousands of names is longer than the reader's window
+    /// once it is the one before the newest: the newest must still be the last one read.
+    #[test]
+    fn audit_tail_after_a_long_entry_still_ends_with_the_newest() {
+        let path = std::env::temp_dir().join(format!("kith-audit-long-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let audit = Audit::new(path.clone());
+        let what: Vec<String> = (0..5000)
+            .map(|n| format!("ConfigMap/default/{n:05}-{}", "x".repeat(60)))
+            .collect();
+        let old = serde_json::json!({"format": FORMAT, "at": 1, "who": "x", "verb": "apply", "what": what, "ok": true});
+        std::fs::write(&path, format!("{old}\n")).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 256 << 10);
+        audit.record(&Caller::Admin, "apply", vec!["Workload/default/small".into()], Ok(()));
+        let entries = audit.tail(10).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["what"][0], "Workload/default/small");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// An entry names at most [`WHAT`] things; the rest are counted, not written.
+    #[test]
+    fn audit_record_caps_the_names_it_writes_and_counts_the_rest() {
+        let path = std::env::temp_dir().join(format!("kith-audit-cap-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let audit = Audit::new(path.clone());
+        let what: Vec<String> = (0..5000).map(|n| format!("Pod/default/p{n}")).collect();
+        audit.record(&Caller::Admin, "apply", what, Ok(()));
+        let entry = &audit.tail(1).unwrap()[0];
+        assert_eq!(entry["what"].as_array().unwrap().len(), WHAT);
+        assert_eq!(entry["whatLeftOut"], 5000 - WHAT as u64);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A write cut short leaves a line with no newline: the next entry must not be joined to it.
+    #[test]
+    fn audit_an_entry_after_a_torn_line_is_not_swallowed() {
+        let path = std::env::temp_dir().join(format!("kith-audit-torn-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let audit = Audit::new(path.clone());
+        std::fs::write(&path, "{\"format\":1,\"at\":1,\"who\":\"x\",\"ver").unwrap();
+        audit.record(&Caller::Admin, "apply", vec!["Workload/default/a".into()], Ok(()));
+        let entries = audit.tail(10).unwrap();
+        assert_eq!(
+            entries.last().map(|e| e["verb"].clone()),
+            Some("apply".into()),
+            "{entries:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn audit_files_are_numbered_and_read_back() {
         let path = std::env::temp_dir().join(format!("kith-audit-numbered-{}.log", std::process::id()));
@@ -285,7 +380,10 @@ mod tests {
             .iter()
             .map(|e| e["verb"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(verbs, ["old", "mid", "new", "now"]);
+        // The last ten lines of all the files: the seven entries there are, the oldest of them
+        // from the file moved aside furthest. (The reader used to stop at the last megabyte of
+        // each file, and so dropped `t2`, `a3` and `b3`, which are in the last ten.)
+        assert_eq!(verbs, ["t2", "a3", "b3", "old", "mid", "new", "now"]);
 
         std::fs::remove_file(&path).unwrap();
         for n in 1..=4 {
