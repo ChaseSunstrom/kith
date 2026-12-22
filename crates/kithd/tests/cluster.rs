@@ -1315,6 +1315,47 @@ fn relays_reach_the_node_they_name() {
 }
 
 #[test]
+fn replicas_move_round_trip_syncs_the_latest_files() {
+    if std::env::var_os("KITH_E2E").is_none() {
+        eprintln!("skipped: set KITH_E2E=1");
+        return;
+    }
+    let test = "volume-move";
+    let alpha = Node::start(test, "alpha", &[]);
+    wait_for("one voter", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let token = alpha.ok(&["node", "token"]);
+    let beta = Node::start(test, "beta", &["--join", &alpha.address(), "--token", token.trim()]);
+    wait_for("two nodes with addresses", || {
+        alpha.nodes().iter().filter(|(_, at)| !at.is_empty()).count() == 2
+    });
+
+    let data = |node: &Node| node.dir.join("state/volumes/default/data/d");
+    let has = |node: &Node, text: &str| std::fs::read_to_string(data(node).join("file")).is_ok_and(|file| file == text);
+    std::fs::create_dir_all(data(&alpha)).unwrap();
+    let old = data(&alpha).with_file_name(".d.was-1");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(data(&alpha).join("file"), "before").unwrap();
+    let yaml = "apiVersion: kith.dev/v1\nkind: Volume\nmetadata: { name: data }\nspec: { node: alpha, path: d, replicas: 2, sync: 1h, keepPrevious: 30d }\n";
+    std::fs::write(alpha.dir.join("volume.yaml"), yaml).unwrap();
+    alpha.ok(&["apply", "-f", "volume.yaml"]);
+    wait_for("the first copy", || has(&beta, "before"));
+    assert!(old.is_dir());
+    std::fs::write(data(&alpha).join("file"), "out").unwrap();
+    let hand = |node: &Node, to: &str| {
+        let said = node.ok(&["volume", "move", "data", "--to", to, "--timeout", "60"]);
+        assert!(said.contains(&format!("{to} is now primary")), "{said}");
+    };
+    hand(&alpha, "beta");
+    assert!(has(&beta, "out"));
+    wait_for("alpha to sync and expire only old copies", || !old.exists());
+    std::fs::write(data(&beta).join("file"), "back").unwrap();
+    hand(&beta, "alpha");
+    assert!(has(&alpha, "back"));
+}
+
+#[test]
 fn a_volumes_replica_has_its_files_and_takes_over_when_its_node_is_lost() {
     if std::env::var_os("KITH_E2E").is_none() {
         eprintln!("skipped: set KITH_E2E=1");
