@@ -163,7 +163,6 @@ fn forward(mut browser: TcpStream, route: &Route, secret: &str) -> io::Result<()
     // The body and no more: a second request behind the first would reach kithd unasked about.
     let have = &read[end + 4..];
     let have = &have[..have.len().min(usize::try_from(length).unwrap_or(usize::MAX))];
-    kithd.write_all(have)?;
     browser.set_read_timeout(None)?;
     // A WebSocket's browser sends nothing more until kithd says 101: when kithd refuses the
     // upgrade, what the browser sends after the head never reaches kithd, so only then is it copied.
@@ -183,6 +182,9 @@ fn forward(mut browser: TcpStream, route: &Route, secret: &str) -> io::Result<()
             return browser.shutdown(Shutdown::Both);
         }
     }
+    // A read can include terminal data along with the upgrade headers.
+    // Release those bytes in order only once the switch has succeeded.
+    kithd.write_all(have)?;
     // The rest of the body goes on while the answer comes back.
     let rest = length - have.len() as u64;
     let (sending, mut taking) = (browser.try_clone()?, kithd.dup()?);
@@ -263,48 +265,59 @@ mod tests {
 
     #[test]
     fn ui_an_upgrade_kithd_refuses_gets_no_browser_bytes_after_its_head() {
-        let dir = std::env::temp_dir().join(format!("kith-ui-refused-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("kithd.sock");
-        let kithd = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        // A kithd that refuses the upgrade: it takes what comes for a second, then answers 403 and closes.
-        let got = std::thread::spawn(move || {
-            let (mut asked, _) = kithd.accept().unwrap();
-            asked.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-            let mut all = Vec::new();
-            let mut some = [0u8; 1024];
-            while let Ok(more) = asked.read(&mut some) {
-                if more == 0 {
-                    break;
+        for accepted in [false, true] {
+            let dir = std::env::temp_dir().join(format!("kith-ui-refused-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = dir.join("kithd.sock");
+            let kithd = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            // Only the head may arrive before kithd decides on the upgrade.
+            let got = std::thread::spawn(move || {
+                let (mut asked, _) = kithd.accept().unwrap();
+                asked.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let mut all = Vec::new();
+                let mut some = [0u8; 1024];
+                while let Ok(more) = asked.read(&mut some) {
+                    if more == 0 {
+                        break;
+                    }
+                    all.extend_from_slice(&some[..more]);
                 }
-                all.extend_from_slice(&some[..more]);
-            }
-            asked
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            String::from_utf8_lossy(&all).into_owned()
-        });
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (taken, _) = listener.accept().unwrap();
-        let route = Route::Socket(socket);
-        let forwarding = std::thread::spawn(move || {
-            drop(forward(taken, &route, "s3cret"));
-        });
-        // A terminal's WebSocket: its head, then bytes a moment later, which kithd must never be sent.
-        let head = "GET /s3cret/v1/exec/default/web-0 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
-        browser.write_all(head.as_bytes()).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        drop(browser.write_all(b"LATER"));
-        let mut answer = String::new();
-        drop(browser.read_to_string(&mut answer));
-        forwarding.join().unwrap();
-        let got = got.join().unwrap();
-        assert!(got.starts_with("GET /v1/exec/default/web-0 HTTP/1.1\r\n"), "{got}");
-        assert!(!got.contains("LATER"), "{got}");
-        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
-        let _ = std::fs::remove_dir_all(&dir);
+                if accepted {
+                    asked.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap();
+                    asked.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                    let mut buffered = [0; 5];
+                    asked.read_exact(&mut buffered).unwrap();
+                    assert_eq!(&buffered, b"LATER");
+                } else {
+                    asked
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                }
+                String::from_utf8_lossy(&all).into_owned()
+            });
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (taken, _) = listener.accept().unwrap();
+            let route = Route::Socket(socket);
+            let forwarding = std::thread::spawn(move || {
+                drop(forward(taken, &route, "s3cret"));
+            });
+            // Queue the head and terminal data together, including on a fast host.
+            let head = "GET /s3cret/v1/exec/default/web-0 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+            browser.write_all(format!("{head}LATER").as_bytes()).unwrap();
+            let mut answer = String::new();
+            drop(browser.read_to_string(&mut answer));
+            forwarding.join().unwrap();
+            let got = got.join().unwrap();
+            assert!(got.starts_with("GET /v1/exec/default/web-0 HTTP/1.1\r\n"), "{got}");
+            assert!(!got.contains("LATER"), "{got}");
+            assert!(
+                answer.starts_with(if accepted { "HTTP/1.1 101" } else { "HTTP/1.1 403" }),
+                "{answer}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
