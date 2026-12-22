@@ -1988,31 +1988,18 @@ fn a_delete_of_a_release_without_delete_hooks_removes_it() {
     assert!(store.get("Release/shop/mine").is_none());
 }
 
-/// A Release with delete hooks is kept on a Delete and marked `deleting`; a Delete again changes
-/// nothing; it goes once the leader says its hooks finished.
+/// Below the guarded format a Release with delete hooks is removed by its Delete, as it was before
+/// the hooks: an older node removes it, so none may keep it. Its hooks run once every node is
+/// updated. (The same log at the guarded format is tested with K-22's mark.)
 #[test]
-fn a_delete_of_a_release_with_delete_hooks_marks_it_until_they_finish() {
+fn a_delete_of_a_release_with_delete_hooks_below_the_guarded_format_removes_it() {
     let mut store = Store::default();
     release_with(&mut store, serde_json::json!({ "deleteHooks": true }));
     let key = "Release/shop/mine";
-    let Done::Deleted(marked) = run(&mut store, Command::Delete { key: key.into() }).unwrap() else {
+    assert!(!crate::guarded(&store), "the store is below the guarded format");
+    let Done::Deleted(gone) = run(&mut store, Command::Delete { key: key.into() }).unwrap() else {
         panic!("a Delete answers as one");
     };
-    assert_eq!(marked.status.as_ref().unwrap()["deleting"], true);
-    assert_eq!(store.get(key).unwrap().status.as_ref().unwrap()["deleting"], true);
-    run(&mut store, Command::Delete { key: key.into() }).unwrap();
-    assert!(store.get(key).is_some(), "a Delete again changes nothing");
-    let fields = serde_json::json!({ "hooksFinished": true })
-        .as_object()
-        .unwrap()
-        .clone();
-    run(
-        &mut store,
-        Command::Patch {
-            statuses: vec![(key.into(), fields)],
-        },
-    )
-    .unwrap();
-    run(&mut store, Command::Delete { key: key.into() }).unwrap();
-    assert!(store.get(key).is_none(), "the Delete goes once the hooks finished");
+    assert_eq!(gone.status.as_ref().unwrap()["deleteHooks"], true);
+    assert!(store.get(key).is_none(), "removed, as it was before the hooks");
 }

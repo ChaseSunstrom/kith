@@ -251,12 +251,25 @@ openraft::declare_raft_types!(
 pub type Raft = openraft::Raft<TypeConfig>;
 pub type NodeId = u64;
 
-/// Run `command` against `store`. Deterministic: the same store and command give the
-/// same store and reply on every node.
+/// The format of the rules that decide at apply what an older build decides otherwise (K-38): a Release's
+/// delete hooks, and the signed removal of a spilled blob. Below it every such rule decides as it did
+/// before; the mark that raises the store to it is K-22's (notes/K-22.md).
+pub const HOOKS_FORMAT: u32 = 8;
+
+/// Does `store` reach [`HOOKS_FORMAT`]? The one question each new rule that changes what apply decides or
+/// stores asks, so that a half-updated cluster decides alike until the mark.
+pub fn guarded(store: &Store) -> bool {
+    format_of(store) >= HOOKS_FORMAT
+}
+
 /// What a Delete does where the log applies it. A Release whose install says it has delete hooks
 /// (`deleteHooks`) is kept and marked `deleting`, and a Delete of it again changes nothing: it goes
-/// when the leader has set `hooksFinished`. Anything else is removed, as it always was.
+/// when the leader has set `hooksFinished`. Anything else is removed, as it always was. Below
+/// [`HOOKS_FORMAT`] every Delete removes, as it did before the hooks.
 fn delete_or_mark(store: &mut Store, key: &str) -> Result<Resource, Error> {
+    if !guarded(store) {
+        return store.delete(key);
+    }
     let release = store.get(key).filter(|resource| resource.kind == "Release").cloned();
     let Some(release) = release else {
         return store.delete(key);
@@ -278,6 +291,8 @@ fn delete_or_mark(store: &mut Store, key: &str) -> Result<Resource, Error> {
     store.get(key).cloned().ok_or_else(|| Error::NotFound(key.into()))
 }
 
+/// Run `command` against `store`. Deterministic: the same store and command give the
+/// same store and reply on every node.
 pub fn run(store: &mut Store, command: Command) -> Reply {
     match command {
         Command::Apply { resources, at } => {

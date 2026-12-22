@@ -570,7 +570,8 @@ fn takes_away(store: &Store, leads: bool, key: &str) -> Option<Result<(), String
     let for_claim = held.kind == "Volume" && held.metadata.annotations.contains_key(crate::volumes::MADE_FOR_CLAIM);
     let decided: Result<(), String> = match of {
         // (The last step of a Release's deletion: its hooks finished and nothing it made is left.)
-        _ if held.kind == "Release" && crate::releases::finishing(store, held) => Ok(()),
+        // (Accepted only from the format that decides it: below it a Release is removed by its Delete.)
+        _ if held.kind == "Release" && kith_store::guarded(store) && crate::releases::finishing(store, held) => Ok(()),
         _ if for_claim => match store.get(&key.replacen("Volume", "VolumeClaim", 1)) {
             None => Ok(()),
             Some(_) => Err("its claim is there".into()),
@@ -2078,7 +2079,9 @@ mod tests {
             "finished, but what it made is still there: refused"
         );
         store.delete("ConfigMap/shop/c").unwrap();
-        assert_eq!(delete(&store), Ok(()), "finished and nothing left: the leader's");
+        // (Below the format that decides it, the leader's Delete is refused as it always was: the signed
+        // accept of a finished Release is tested at HOOKS_FORMAT, once the store can reach it.)
+        assert!(delete(&store).is_err(), "below the format that accepts it");
     }
 
     /// A try again of a write whose answer was lost (`raft.rs` `write_as` signs at each try) is
