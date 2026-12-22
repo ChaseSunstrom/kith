@@ -20,6 +20,9 @@ As process 1, kithd:
   default route, the name servers and the time servers it names are used only if no card that
   is there gave the node one (a card unplugged takes its part with it, so the same card
   plugged in again may give it anew), so a card put on another wire cannot take them over.
+  The default route has one owner: a gateway on `kith.ip` keeps it, else the first card of the
+  boot that leased a router does, and another card's lease sets its address but not that route
+  (its router is not used) until the owner is unplugged, when the others ask again at once.
   Its network must be one of a private block (10/8, 172.16/12, 192.168/16, 100.64/10,
   169.254/16) that overlaps no route the node has; a lease of another is refused and said so.
   The card that had `kith.ip`, plugged in again, gets that address, not a lease. A card that
