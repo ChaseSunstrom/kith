@@ -6457,3 +6457,181 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// The rule of a kept cgroup's removal (kith-rules): over every order of processes forking, moving
+/// into a child cgroup, exiting, and of kithd's sweep and clear, the kept id's state and bundle are
+/// removed only when no process of its cgroup, child cgroups included, is left. The model is a tree
+/// on disk (what `has_processes` reads); the kernel's rule for a removal (refused while processes or
+/// child cgroups are there) is in the closures the product calls are given.
+#[cfg(test)]
+mod rules {
+    use super::*;
+    use kith_rules::explore;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum Place {
+        Root,
+        Child,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum Life {
+        Alive,
+        /// Sent SIGKILL, not yet exited: still in its cgroup.
+        Dying,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+    struct Tree {
+        /// The container's cgroup, and whether it has a child cgroup (made by a process in it).
+        cgroup: bool,
+        child: bool,
+        /// The live processes: pid, where it is, and whether it was killed. An exited one is gone.
+        procs: Vec<(u8, Place, Life)>,
+        /// The kept id's state and bundle directories.
+        state: bool,
+        bundle: bool,
+        /// Set when a step removed the state, the bundle or the cgroup while a process was left in it.
+        freed: bool,
+    }
+
+    /// Lays `t` out as the files `has_processes` and the removals look at.
+    fn materialize(t: &Tree, base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let _ = fs::remove_dir_all(base);
+        let (state, bundle, cgroup) = (base.join("state"), base.join("bundle"), base.join("cgroup"));
+        if t.state {
+            fs::create_dir_all(&state).unwrap();
+        }
+        if t.bundle {
+            fs::create_dir_all(&bundle).unwrap();
+        }
+        if t.cgroup {
+            fs::create_dir_all(&cgroup).unwrap();
+            let pids = |place: Place| -> String {
+                let mine: Vec<String> = t.procs.iter().filter(|p| p.1 == place).map(|p| p.0.to_string()).collect();
+                mine.iter().map(|pid| format!("{pid}\n")).collect()
+            };
+            fs::write(cgroup.join("cgroup.procs"), pids(Place::Root)).unwrap();
+            // (The kernel's `populated` counts the processes of the child cgroups too.)
+            let populated = u8::from(!t.procs.is_empty());
+            fs::write(cgroup.join("cgroup.events"), format!("populated {populated}\n")).unwrap();
+            if t.child {
+                let kid = cgroup.join("kid");
+                fs::create_dir_all(&kid).unwrap();
+                fs::write(kid.join("cgroup.procs"), pids(Place::Child)).unwrap();
+                fs::write(kid.join("cgroup.events"), format!("populated {}\n", u8::from(t.procs.iter().any(|p| p.1 == Place::Child)))).unwrap();
+            }
+        }
+        (state, bundle, cgroup)
+    }
+
+    /// The tree after a product call that ran with `procs` (as its kill left them) and `cgroup_gone` (the
+    /// kernel's removal took the cgroup): the state and bundle are read from the disk, as the call left them.
+    fn after(before: &Tree, procs: Vec<(u8, Place, Life)>, cgroup_gone: bool, paths: &(PathBuf, PathBuf, PathBuf)) -> Tree {
+        let mut next = Tree {
+            cgroup: before.cgroup && !cgroup_gone,
+            child: before.child && !cgroup_gone,
+            procs,
+            state: paths.0.exists(),
+            bundle: paths.1.exists(),
+            freed: before.freed,
+        };
+        // Removing a state, a bundle or a cgroup while a process is in it is the violation.
+        let left = !next.procs.is_empty();
+        next.freed |= left && (before.state && !next.state || before.bundle && !next.bundle || before.cgroup && !next.cgroup);
+        next
+    }
+
+    fn successors(t: &Tree, base: &Path) -> Vec<(&'static str, Tree)> {
+        let mut out = Vec::new();
+        let alive_in = |place: Place| t.procs.iter().any(|p| p.1 == place && p.2 == Life::Alive);
+        // A process forks into its own cgroup, a child cgroup is made by one in the root, and one moves into it.
+        if t.procs.len() < 3 && t.procs.iter().any(|p| p.2 == Life::Alive) {
+            let place = t.procs.iter().find(|p| p.2 == Life::Alive).map_or(Place::Root, |p| p.1);
+            let mut next = t.clone();
+            let pid = t.procs.iter().map(|p| p.0).max().unwrap_or(0) + 1;
+            next.procs.push((pid, place, Life::Alive));
+            out.push(("a process forks", next));
+        }
+        if t.cgroup && !t.child && alive_in(Place::Root) {
+            out.push(("a process makes a child cgroup", Tree { child: true, ..t.clone() }));
+        }
+        if t.child && alive_in(Place::Root) {
+            let mut next = t.clone();
+            let at = next.procs.iter().position(|p| p.1 == Place::Root && p.2 == Life::Alive).unwrap();
+            next.procs[at].1 = Place::Child;
+            out.push(("a process moves into the child cgroup", next));
+        }
+        for at in 0..t.procs.len() {
+            let mut next = t.clone();
+            next.procs.remove(at);
+            out.push(("a process exits", next));
+        }
+        // kithd's sweep of this id, and its clear before a unit takes the id: each as the product calls it.
+        let paths = materialize(t, base);
+        let killed = RefCell::new(t.procs.clone());
+        let removed = Cell::new(false);
+        let swept = sweep(&paths.0, &paths.1, &paths.2, || {
+            // SIGKILL to what is in the cgroup, then the kernel's removal (refused while anything is left).
+            for p in killed.borrow_mut().iter_mut() {
+                p.2 = Life::Dying;
+            }
+            if killed.borrow().is_empty() && !t.child {
+                removed.set(true);
+                let _ = fs::remove_dir_all(&paths.2);
+            }
+        });
+        let procs = killed.borrow().clone();
+        let sweep_next = after(t, procs.clone(), removed.get(), &paths);
+        out.push((if swept { "sweep removes the id" } else { "sweep keeps the id" }, sweep_next));
+
+        let paths = materialize(t, base);
+        let removed = Cell::new(false);
+        let cleared = clear_kept(&paths.0, &paths.1, &paths.2, || {
+            // The kernel's removal of an empty cgroup: refused while a process or a child is there.
+            if t.procs.is_empty() && !t.child {
+                removed.set(true);
+                let _ = fs::remove_dir_all(&paths.2);
+            }
+        });
+        let clear_next = after(t, t.procs.clone(), removed.get(), &paths);
+        out.push((if cleared.is_ok() { "clear frees the id" } else { "clear refuses" }, clear_next));
+        out.into_iter().map(|(step, next)| (step, canonical(next))).collect()
+    }
+
+    /// The same tree whatever the order its processes were started in: sorted, and numbered from one.
+    fn canonical(mut t: Tree) -> Tree {
+        t.procs.sort_by_key(|p| (p.1 == Place::Child, p.2 == Life::Dying, p.0));
+        for (at, proc) in t.procs.iter_mut().enumerate() {
+            proc.0 = at as u8 + 1;
+        }
+        t
+    }
+
+    #[test]
+    fn a_kept_cgroup_is_removed_only_after_its_last_process_exits() {
+        let base = std::env::temp_dir().join(format!("kith-cgroup-rule-{}", std::process::id()));
+        let init = Tree {
+            cgroup: true,
+            child: false,
+            procs: vec![(1, Place::Root, Life::Alive)],
+            state: true,
+            bundle: true,
+            freed: false,
+        };
+        let states = explore(
+            "a kept cgroup is removed only after its last process exits",
+            init,
+            |t| successors(t, &base),
+            |t| match t.freed {
+                false => Ok(()),
+                true => Err("the id's state, bundle or cgroup was removed while a process was in it".into()),
+            },
+            50_000,
+        );
+        let _ = fs::remove_dir_all(&base);
+        eprintln!("cgroup rule: {states} states");
+        assert!(states > 20, "the model reached only {states} states");
+    }
+}
