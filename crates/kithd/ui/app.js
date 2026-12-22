@@ -6,7 +6,7 @@
 // text nodes only, and the page's policy allows no script or style but its own files.
 import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, removed, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
 import { installPart } from './install.js';
-import { packagesView, versionsView, rolloutView } from './views.js';
+import { overviewParts, packagesView, panelsView, versionsView, rolloutView } from './views.js';
 import { dashPart } from './dash.js';
 import { PROTOCOL, shellPart, socketUrl } from './shell.js';
 
@@ -194,6 +194,27 @@ function drawPackages() {
   if (state.view !== 'packages') return;
   const of = (kind) => state.resources.filter((r) => r.kind === kind);
   $('package-list').replaceChildren(packagesView({ h, packages: of('Package'), releases: of('Release') }));
+}
+
+/** The Overview's parts, by the name a layout gives each: the ids of what it is. */
+const PARTS = { tiles: 'tiles', pulse: 'pulse-part', charts: 'charts', activity: 'activity', panels: 'panels' };
+
+/** What packages and people add to the Overview, and its parts as the ConfigMap `kith-ui` of
+ *  `kith-system` lays them out: for everybody who may read it, and for the rest as they come. */
+function drawPanels() {
+  if (state.view !== 'dash') return;
+  const views = panelsView({ h, resources: state.resources });
+  $('panels').replaceChildren(...views);
+  const layout = state.resources.find((r) => keyOf(r) === 'ConfigMap/kith-system/kith-ui')?.spec?.data?.overview;
+  const shown = overviewParts(layout, Object.keys(PARTS));
+  for (const [part, id] of Object.entries(PARTS)) {
+    $(id).hidden = !shown.includes(part) || (part === 'panels' && !views.length);
+  }
+  // (Moved only when the order is another: a part that is moved starts its animation again.)
+  const order = shown.join(' ');
+  if (order === drawPanels.order) return;
+  drawPanels.order = order;
+  $('dash').append(...shown.map((part) => $(PARTS[part])));
 }
 
 // ── Panel 02: pulse ─────────────────────────────────────────────────────────────────
@@ -847,6 +868,7 @@ async function route() {
   $('events').hidden = view !== 'events';
   $('packages').hidden = view !== 'packages';
   drawPackages();
+  drawPanels();
   document.querySelector('.board').hidden = view !== 'board';
   dash.show(view === 'dash' || view === 'events' ? view : false);
   if (view !== 'board') return drawKinds();
@@ -917,6 +939,7 @@ async function watch() {
       $('warning').hidden = !warning;
       drawPulse();
       dash.redraw();
+      drawPanels();
       install.draw();
       if (!drawn) {
         await route();

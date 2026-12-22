@@ -57,6 +57,40 @@ browser), `ca.crt` trusted, and the name `kith` pointing at a node (a line in `/
   the namespaces you may list or get Workloads in. The Overview plots those measurements.
 - Login without a certificate (OIDC) is still to come.
 
+## What the Overview shows
+
+A ConfigMap with the label `kith.dev/panel: "true"` adds a table to the Overview: a package brings
+one with what it installs, or you apply one.
+
+```yaml
+apiVersion: kith.dev/v1
+kind: ConfigMap
+metadata: { name: servers, namespace: games, labels: { kith.dev/panel: "true" } }
+spec:
+  data:
+    title: Game servers
+    kind: GameServer             # any kind; not Secret
+    columns: |                   # up to 8, each `Heading = path.in.the.resource`
+      Map = spec.map
+      State = status.controller.state
+```
+
+It lists the first 50 resources of that kind in the ConfigMap's own namespace (and those of a kind
+in none), each a link, with what you may see and nothing more. It is text: a panel brings no code
+and no markup to the page.
+
+The ConfigMap `kith-ui` in `kith-system` lays the Overview out for everybody who may read it. Its
+`overview` names the parts to show, in order: `tiles`, `pulse`, `charts`, `activity` (the busiest
+Workloads and the recent events) and `panels`. A part it leaves out is not shown; with no such
+ConfigMap, all are.
+
+```yaml
+apiVersion: kith.dev/v1
+kind: ConfigMap
+metadata: { name: kith-ui, namespace: kith-system }
+spec: { data: { overview: panels tiles charts } }
+```
+
 ## Opening a Secret
 
 The Form tab lists the keys in a Secret and masks their values, including for readers

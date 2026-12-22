@@ -13,7 +13,7 @@ import { STEPS, fixture } from './fixture.mjs';
 // The Terminal and Files tabs have a file of their own: it runs as it is loaded.
 import './shell.test.mjs';
 
-import { packagesView, versionsView, rolloutView } from './views.js';
+import { overviewParts, packagesView, panelsView, versionsView, rolloutView } from './views.js';
 
 const element = (tag, props, ...children) => ({
   tag, props, children: children.flat(3).filter((child) => child != null && child !== false),
@@ -22,6 +22,37 @@ const content = (node) => node?.children ? node.children.map(content).join(' ') 
 const findTags = (node, tag) => [
   ...(node?.tag === tag ? [node] : []), ...(node?.children ?? []).flatMap((child) => findTags(child, tag)),
 ];
+
+// What a package adds to the Overview is a table of its own namespace's resources (T-0069).
+{
+  const map = (name, namespace, data, labels = { 'kith.dev/panel': 'true' }) =>
+    ({ kind: 'ConfigMap', metadata: { name, namespace, labels }, spec: { data } });
+  const game = (name, namespace, players) =>
+    ({ kind: 'GameServer', metadata: { name, namespace }, spec: { players, maps: ['ice'] }, status: { state: 'ready' } });
+  const panel = { title: 'Servers', kind: 'GameServer', columns: 'State = status.state\nMaps = spec.maps\nNone = spec.a.b\nbad' };
+  const many = Array.from({ length: 60 }, (_, i) => game('many' + i, 'crowd', 1));
+  const resources = [
+    map('games', 'play', panel), game('one', 'play', 4), game('other', 'lab', 9), map('plain', 'play', panel, {}),
+    { kind: 'Secret', metadata: { name: 's', namespace: 'play' }, spec: { data: { password: 'hunter2' } } },
+    map('leak', 'play', { kind: 'Secret', columns: 'It = spec.data' }), map('crowd', 'crowd', { kind: 'GameServer' }),
+    map('empty', 'play', { title: '<b>x</b>', kind: 'Nothing' }), ...many,
+  ];
+  const [crowd, empty, games, leak, ...rest] = panelsView({ h: element, resources });
+  assert.equal(rest.length, 0, 'a ConfigMap without the label is no panel');
+  const rows = findTags(games, 'tr').map(content);
+  assert.deepEqual(findTags(games, 'th').map(content), ['Name', 'State', 'Maps', 'None']);
+  assert.equal(rows.length, 2, 'its own namespace alone');
+  assert.ok(rows[1].includes('one ready ["ice"] —'), rows[1]);
+  assert.ok(findTags(games, 'a').some((link) => link.props.href === '#/GameServer/play/one'));
+  assert.ok(!content(leak).includes('hunter2') && content(leak).includes('does not show Secrets'));
+  assert.ok(content(empty).includes('No Nothing here yet.'));
+  assert.equal(findTags(crowd, 'tr').length, 51);
+  assert.ok(content(crowd).includes('and 10 more'));
+
+  const parts = ['tiles', 'pulse', 'panels'];
+  assert.deepEqual(overviewParts('panels, tiles\npanels nonsense', parts), ['panels', 'tiles']);
+  for (const none of [undefined, '', 'nonsense']) assert.deepEqual(overviewParts(none, parts), parts);
+}
 
 function packages_view_lists_versions_and_release_status() {
   const packages = ['2.1.0', '2.0.0'].map((version) => ({

@@ -1,5 +1,5 @@
 // Read-only views of the resources the caller can already see. Values go through h as text.
-import { keyOf } from './forms.js';
+import { at, keyOf } from './forms.js';
 
 const empty = (h) => h('p', { class: 'dim' }, 'Nothing reported yet.');
 const table = (h, title, headings, rows) => h('table', { class: 'records', 'aria-label': title },
@@ -57,4 +57,44 @@ export function rolloutView({ h, plan }) {
   const rows = Object.entries(status?.nodes ?? {}).sort(([a], [b]) => a.localeCompare(b));
   return h('div', {}, status?.phase && h('p', {}, 'Phase ', h('strong', {}, status.phase)),
     rows.length ? table(h, 'Rollout by node', ['Node', 'State'], rows) : empty(h));
+}
+
+// The panels a ConfigMap labelled so adds to the Overview: a package brings one with what it
+// installs, and anybody else applies one. Its `data` is text: `title`, `kind`, and `columns`, a line
+// for each, `Heading = path.in.the.resource`.
+const PANEL = 'kith.dev/panel';
+const PANEL_COLUMNS = 8;
+const PANEL_ROWS = 50;
+
+/** The panels of what the caller sees, by name. Each shows the resources of its own namespace (and
+ *  those of a kind in none). A Secret's are not put on a screen that nobody opened one on. */
+export function panelsView({ h, resources }) {
+  const panels = resources.filter((r) => r.kind === 'ConfigMap' && r.metadata.labels?.[PANEL] === 'true');
+  return panels.sort((a, b) => keyOf(a).localeCompare(keyOf(b))).map((panel) => {
+    const { title, kind = '', columns = '' } = panel.spec?.data ?? {};
+    const { name, namespace } = panel.metadata;
+    const heading = title || name;
+    const lines = columns.split('\n').map((line) => line.split('=').map((part) => part.trim()));
+    const wanted = lines.filter(([, path]) => path).slice(0, PANEL_COLUMNS);
+    const here = (r) => r.kind === kind && (!r.metadata.namespace || r.metadata.namespace === namespace);
+    const found = kind === 'Secret' ? [] : resources.filter(here);
+    const text = (value) => value == null ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+    const rows = found.slice(0, PANEL_ROWS).map((r) => [
+      h('a', { href: '#/' + keyOf(r).split('/').map(encodeURIComponent).join('/') }, r.metadata.name),
+      ...wanted.map(([, path]) => text(at(r, path)))]);
+    const left = found.length - rows.length;
+    return h('section', { class: 'panel', 'aria-label': heading },
+      h('h2', {}, heading, ' ', h('span', { class: 'dim' }, namespace)),
+      kind === 'Secret' ? h('p', { class: 'dim' }, 'A panel does not show Secrets.')
+        : rows.length ? table(h, heading, ['Name', ...wanted.map(([label]) => label)], rows)
+          : h('p', { class: 'dim' }, kind ? `No ${kind} here yet.` : 'It names no kind.'),
+      left > 0 && h('p', { class: 'dim' }, `and ${left} more`));
+  });
+}
+
+/** The parts of the Overview to show, in order: those `layout` (words of text) names of `parts`, and
+ *  all of them as they come where it names none. */
+export function overviewParts(layout, parts) {
+  const named = [...new Set((layout ?? '').split(/[\s,]+/))].filter((part) => parts.includes(part));
+  return named.length ? named : parts;
 }
