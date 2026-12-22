@@ -1010,8 +1010,10 @@ What is and is not protected:
   stolen machine that is not locked, started on the cluster's own network, is handed its key.
 - Until another node holds the key it stays on the node's disk: a cluster's first node is not
   protected until a second has joined.
-- Whoever may apply NodeKeys can lock and wipe, have a node make a new recovery key (and is
-  shown it), and make duress codes.
+- Whoever may apply NodeKeys (the Role that allows it) can lock and wipe, have a node make a new
+  recovery key (and is shown it), and make duress codes, through the `kith node` verbs. A NodeKey
+  applied by hand (`kith apply`) is refused for everyone, the admin included: the node writes its
+  own key, and only those verbs change the rest.
 - The config partition (name, address, the spent join token) and the system are not encrypted.
 
 Not yet: a passphrase and the TPM both asked for, the cluster's key and the TPM both asked for,
