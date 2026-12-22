@@ -1937,6 +1937,57 @@ async fn a_chase_asks_the_upstreams_together_so_a_slow_second_one_still_answers(
     assert_eq!(address.as_deref(), Some(&[9, 9, 9, 9][..]), "{} records", r.an.len());
 }
 
+/// A fast refusal from a later upstream is passed over while the earlier one is still inside its time:
+/// the client gets the first upstream's answer, within the chase's second.
+#[tokio::test]
+async fn a_fast_refusal_from_a_later_upstream_does_not_beat_a_good_answer_from_an_earlier_one() {
+    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let refused = canned_upstream(5, 0, vec![]).await;
+    let (u, _t, _tx) = start(zones(), vec![good, refused]).await;
+    let started = std::time::Instant::now();
+    let r = udp_ask(u, &query(0x5b, "out.kith", A, None)).await;
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!((r.rcode(), address.as_deref()), (0, Some(&[9, 9, 9, 9][..])));
+}
+
+/// The same for a fast NXDOMAIN from a later upstream: an empty answer does not beat one still in time.
+#[tokio::test]
+async fn a_fast_nxdomain_from_a_later_upstream_does_not_beat_a_good_answer_from_an_earlier_one() {
+    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let nxdomain = canned_upstream(3, 0, vec![]).await;
+    let (u, _t, _tx) = start(zones(), vec![good, nxdomain]).await;
+    let started = std::time::Instant::now();
+    let r = udp_ask(u, &query(0x5c, "out.kith", A, None)).await;
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!((r.rcode(), address.as_deref()), (0, Some(&[9, 9, 9, 9][..])));
+}
+
+/// A SERVFAIL from the first upstream is passed over at once: the second is asked then, and its answer
+/// is the client's.
+#[tokio::test]
+async fn a_servfail_from_the_first_upstream_is_passed_over_for_the_second_at_once() {
+    let servfail = canned_upstream(2, 0, vec![]).await;
+    let good = delayed_upstream(Duration::from_millis(100), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let (u, _t, _tx) = start(zones(), vec![servfail, good]).await;
+    let started = std::time::Instant::now();
+    let r = udp_ask(u, &query(0x5d, "out.kith", A, None)).await;
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!((r.rcode(), address.as_deref()), (0, Some(&[9, 9, 9, 9][..])));
+}
+
+/// When the only upstream refuses, the refusal is the last resort, and the client gets the chase's CNAME
+/// alone (NOERROR), as it does when no upstream answers at all.
+#[tokio::test]
+async fn a_refusal_nothing_else_answers_leaves_the_cname_alone() {
+    let refused = canned_upstream(5, 0, vec![]).await;
+    let (u, _t, _tx) = start(zones(), vec![refused]).await;
+    let r = udp_ask(u, &query(0x5e, "out.kith", A, None)).await;
+    assert_eq!((r.rcode(), r.an.len(), r.an[0].ty), (0, 1, CNAME));
+}
+
 /// The line names the wait that was used: a chase gives each upstream a share of its second.
 #[test]
 fn a_silent_upstream_is_named_with_the_wait_that_was_used() {
