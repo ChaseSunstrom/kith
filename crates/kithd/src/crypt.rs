@@ -2632,6 +2632,51 @@ fn seal_ready(trial: bool, refused: Option<Duration>) -> bool {
     !trial && refused.is_none_or(|age| age >= UNSEALED_RETRY)
 }
 
+/// What the keeper remembers from the last seal attempt, across wakes and status writes.
+#[derive(Default)]
+struct SealProgress {
+    fits: bool,
+    refused: Option<(Instant, String)>,
+}
+
+impl SealProgress {
+    /// One wake of the keeper. Publish the reason for a refusal until the retry succeeds.
+    async fn step(
+        &mut self,
+        record: &mut Record,
+        seal: bool,
+        on_trial: impl FnOnce() -> bool,
+        now: impl Fn() -> Instant,
+        attempt: impl AsyncFnOnce(&Record) -> Result<Record, String>,
+    ) -> Value {
+        // Beside a key still on disk a seal keeps nothing. Replace a seal that does
+        // not fit this system or lacks its storage key's name.
+        let due = seal
+            && record.key.is_none()
+            && !(self.fits && record.parent.is_some() && (record.tpm.is_some() || record.pin.is_some()));
+        if due
+            && seal_ready(
+                on_trial(),
+                self.refused.as_ref().map(|(at, _)| now().duration_since(*at)),
+            )
+        {
+            match attempt(record).await {
+                Ok(with) => {
+                    eprintln!("kithd: this machine's TPM holds the key of its state, for this system");
+                    *record = with;
+                    self.fits = true;
+                    self.refused = None;
+                }
+                Err(why) => {
+                    eprintln!("kithd: the key of this node's state is not sealed: {why}");
+                    self.refused = Some((now(), why));
+                }
+            }
+        }
+        sealed_status(record, self.fits, self.refused.as_ref(), seal)
+    }
+}
+
 /// Before the state is open there may be no working mesh or new view of
 /// the cluster. Remember the leader's LAN contact behind each moved peer.
 fn boot_peers<'a>(nodes: impl Iterator<Item = &'a kith_api::Resource>, me: &str) -> Vec<String> {
@@ -2685,7 +2730,10 @@ pub async fn keep(
     // and stays open.)
     let mut was_locked = (!matches!(by, By::Owner | By::Recovery | By::Key)).then_some(false);
     // Whether the record's seal is one this system opens, and why none could be made.
-    let (mut fits, mut unsealed) = (matches!(by, By::Tpm | By::Pin), None::<(Instant, String)>);
+    let mut progress = SealProgress {
+        fits: matches!(by, By::Tpm | By::Pin),
+        refused: None,
+    };
     let (chosen, mut chosen_here) = tokio::sync::mpsc::channel::<Chosen>(1);
     let _ = CHOSEN.set(chosen);
     let mut shut = false;
@@ -2848,55 +2896,40 @@ pub async fn keep(
                             eprintln!(
                                 "kithd: this machine's TPM seal for this system is the one made ahead: the old seal is dropped"
                             );
-                            (record, fits) = (with, true);
+                            record = with;
+                            progress.fits = true;
                         }
                         Ok(None) => {}
                         Err(why) => eprintln!("kithd: the seal made ahead is not promoted: {why}"),
                     }
                 }
-                // (Once the key is off the disk: beside it, a seal keeps nothing. A seal that
-                // does not fit this system, or has no storage key's name, is made again: a
-                // plain seal, or a PIN node's k1 alone. Refused ones wait [`UNSEALED_RETRY`].)
-                let due = seal
-                    && record.key.is_none()
-                    && !(fits && record.parent.is_some() && (record.tpm.is_some() || record.pin.is_some()));
-                if due && seal_ready(crate::os::on_trial(), unsealed.as_ref().map(|(at, _)| at.elapsed())) {
-                    // (A cluster handed the key out this start: it opened by one, or a peer
-                    // answers with it. Only then is the system checked, off the runtime.)
-                    let mut handed = by == By::Cluster;
-                    for peer in &peers {
-                        if handed {
-                            break;
+                let status = progress
+                    .step(&mut record, seal, crate::os::on_trial, Instant::now, async |record| {
+                        // (A cluster handed the key out this start: it opened by one, or a peer
+                        // answers with it. Only then is the system checked, off the runtime.)
+                        let mut handed = by == By::Cluster;
+                        for peer in &peers {
+                            if handed {
+                                break;
+                            }
+                            handed = asked(&client, peer, record).await.as_ref() == Ok(&opened);
                         }
-                        handed = asked(&client, peer, &record).await.as_ref() == Ok(&opened);
-                    }
-                    let system = if handed {
-                        let keys = keys.clone();
-                        let checked = tokio::task::spawn_blocking(move || system_vouched(&keys));
-                        checked
-                            .await
-                            .unwrap_or_else(|_| Err("checking the running system failed".into()))
-                    } else {
-                        Ok(())
-                    };
-                    let kept = again(seal, handed, || system).and_then(|()| {
-                        let mut tpm = crate::tpm::open()?;
-                        sealed_anew(&mut tpm, &record, &opened, &config)
-                    });
-                    match kept {
-                        Ok(with) => {
-                            eprintln!("kithd: this machine's TPM holds the key of its state, for this system");
-                            (record, fits) = (with, true);
-                            unsealed = None;
-                        }
-                        Err(why) => {
-                            eprintln!("kithd: the key of this node's state is not sealed: {why}");
-                            unsealed = Some((Instant::now(), why));
-                        }
-                    }
-                }
-                let status = sealed_status(&record, fits, unsealed.as_ref(), seal);
-                if said.flatten() != Some(status.clone()) {
+                        let system = if handed {
+                            let keys = keys.clone();
+                            let checked = tokio::task::spawn_blocking(move || system_vouched(&keys));
+                            checked
+                                .await
+                                .unwrap_or_else(|_| Err("checking the running system failed".into()))
+                        } else {
+                            Ok(())
+                        };
+                        again(seal, handed, || system).and_then(|()| {
+                            let mut tpm = crate::tpm::open()?;
+                            sealed_anew(&mut tpm, record, &opened, &config)
+                        })
+                    })
+                    .await;
+                if said.flatten().as_ref() != Some(&status) {
                     let statuses = vec![(me.clone(), Some(status))];
                     if let Err(e) = shared.submit(Command::Status { statuses }).await {
                         eprintln!("kithd: saying whether this node's key is sealed: {e}");
@@ -4331,6 +4364,55 @@ mod tests {
         );
         let refused = || Err("the image that runs is not the piece the release names for slot b".to_string());
         assert_eq!(vouched(&events, &read, refused), refused());
+    }
+
+    #[tokio::test]
+    async fn keep_retries_a_refused_seal_and_updates_status() {
+        let mut progress = SealProgress::default();
+        let mut record = Record::default();
+        let start = Instant::now();
+        let refused = progress
+            .step(&mut record, true, || false, || start, async |_| Err("not ready".into()))
+            .await;
+        assert_eq!(refused["sealed"], false);
+        assert_eq!(refused["message"], "not ready");
+
+        let retry = start + UNSEALED_RETRY;
+        for (trial, now) in [(false, retry - Duration::from_millis(1)), (true, retry)] {
+            let waiting = progress
+                .step(&mut record, true, || trial, || now, async |_| panic!("early attempt"))
+                .await;
+            assert_eq!(waiting, refused);
+        }
+        let sealed = progress
+            .step(
+                &mut record,
+                true,
+                || false,
+                || retry,
+                async |_| {
+                    Ok(Record {
+                        parent: Some(vec![2; 34]),
+                        tpm: Some(vec![1]),
+                        ..Record::default()
+                    })
+                },
+            )
+            .await;
+        assert_eq!(sealed["sealed"], true);
+        assert!(sealed.get("message").is_none());
+        assert!(progress.refused.is_none());
+        assert!(record.tpm.is_some());
+        let quiet = progress
+            .step(
+                &mut record,
+                true,
+                || panic!("already sealed"),
+                || retry,
+                async |_| panic!("duplicate attempt"),
+            )
+            .await;
+        assert_eq!(quiet, sealed);
     }
 
     /// The status shows why a seal is refused, when one is wanted and does not fit (even with
