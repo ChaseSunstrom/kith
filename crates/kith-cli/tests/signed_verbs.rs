@@ -301,6 +301,10 @@ fn resources(lie: bool, note: &str) -> BTreeMap<String, Value> {
         all.push(more);
         for resource in &mut all {
             resource["metadata"]["annotations"] = json!({ "note": note });
+            // (`share` takes no more of a Service than what it sends to, and its port.)
+            if resource["kind"] == "Service" {
+                resource["spec"]["selector"]["note"] = note.into();
+            }
         }
         all[1]["metadata"]["name"] = LIE.into();
     }
