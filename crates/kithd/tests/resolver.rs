@@ -111,7 +111,20 @@ fn resolver_gives_this_machine_the_kith_names_through_systemd_resolved_and_takes
         let (done, said) = run("ip", args);
         assert!(done, "ip {args:?}: {said}");
     }
-    let others = || ["lo", "kt9"].map(|link| run("resolvectl", &["status", link]).1);
+    // The veth can gain its link-local IPv6 address during the test. Keep its
+    // multicast discovery scopes fixed so we can compare the entire link status.
+    for protocol in ["llmnr", "mdns"] {
+        wait_for("kt9 discovery settings", || {
+            run("resolvectl", &[protocol, "kt9", "no"]).0
+        });
+    }
+    let others = || {
+        ["lo", "kt9"].map(|link| {
+            let (ok, status) = run("resolvectl", &["status", link]);
+            assert!(ok, "resolvectl status {link}: {status}");
+            status
+        })
+    };
     let before = others();
 
     // kithd: the leader of a one-node cluster, on the mesh, with `--resolver`.
