@@ -501,7 +501,9 @@ text above, the safe way was taken, and each is said here:
     it wants signed. So the CLI holds each answer to the kind, namespace and name it asked
     for, shows the whole change and signs it after a `yes` at a terminal; without one it
     sends nothing. Nothing the node said is shortened: only a value out of the user's own
-    file is shown as its size and print, and a change of more than 64 KiB is refused. A verb is of this sort unless its code says its words are the user's own
+    file is shown as its size and print, and a change of more than 64 KiB is refused. A Secret's
+    values alone are not put on a terminal unasked: they are said to be the node's, by length
+    and print, and `show` prints them before the `yes`. A verb is of this sort unless its code says its words are the user's own
     (`Backend::typed`). `kith docker serve --server` has nobody to show it to: it serves reads.
   - The key of the certificate itself signs nothing yet.
 - **"node:<name>" as a signer** (slice 5): taken only through `own_writes::admit`, with the
@@ -516,7 +518,10 @@ text above, the safe way was taken, and each is said here:
   node may hold 96 MiB of it, so no one node fills it for the others; the admin's socket has
   a room of its own that no peer shares. Identities (people and pods) have a third, of 64 MiB,
   of which one may hold 16 MiB, the most of one body they may send: they take no room from
-  the nodes, and one that stalls takes none but its own. A body that stops arriving for 15 s is let go (408),
+  the nodes, and one that stalls takes none but its own. Four that stall together fill it, for
+  up to 79 s at a time, so a body that says it is of one MiB at most has a room apart, of
+  16 MiB, 2 for each. The header is asked first: a pod's, one that is not the admin's, is for
+  another node or is out of time is refused with no body read and no room held. A body that stops arriving for 15 s is let go (408),
   and a request that waits 15 s for room is answered 503 (sent again).
 - The first `adminKey` is written unsigned, while the cluster is `open`; after that the
   key and `spec.signing` change only by a write the admin signed.

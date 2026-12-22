@@ -148,6 +148,14 @@ fn apply_new(backend: &Backend, kind: &str, l: &Launch) -> Result<Resource, Stri
                     l.namespace
                 ));
             }
+            // (Each try is signed, and a node that lies about the name would have a pile of them to use.)
+            None if backend.has_signed_over_tls() => {
+                return fail(format!(
+                    "the node says {kind}/{}/{name} was taken meanwhile. One create was signed and no more is: look with \
+                     kith ps -n {}, then run this again, with a --name of your own",
+                    l.namespace, l.namespace
+                ));
+            }
             None => lost.push(name),
         }
     }

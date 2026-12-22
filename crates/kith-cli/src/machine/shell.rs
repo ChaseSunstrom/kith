@@ -113,7 +113,8 @@ fn why(body: &[u8]) -> String {
     let said = said
         .as_ref()
         .and_then(|v| v["message"].as_str().or(v["error"].as_str()));
-    said.map_or_else(|| String::from_utf8_lossy(body).trim().to_string(), String::from)
+    let said = said.map_or_else(|| String::from_utf8_lossy(body).trim().to_string(), String::from);
+    crate::shown(&said)
 }
 
 /// The request line and headers, then the reply's head (and the bytes that came after it, the

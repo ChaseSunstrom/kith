@@ -176,7 +176,9 @@ The admin's passphrase, which signs this change:
   `controller set`, `admin key`, `machine run`, `machine rm` and `machine create` with no `--node` read
   from the node you call and write that back, and a taken node answers what it likes. `kith` prints all
   that would be signed and asks for a `yes`. With no terminal it sends nothing. More than 64 KiB is not
-  asked about: save the resource with `kith get`, read it, and `apply -f` that file.
+  asked about: save the resource with `kith get`, read it, and `apply -f` that file. The values of a
+  Secret are not printed unasked: each is said by its name, length and SHA-256, and that it came from the
+  node. Answer `show` to print them, or `yes` to sign them as they are.
 - **The Roles still decide the rest**, with no passphrase: `get`, `diff`, `apply --dry-run`, `run`, a
   volume's files. So does `backup restore`: it writes no spec, so whoever may apply the Backup and
   the Volume may restore. `kith` asks for the passphrase only where kithd says the Roles are not enough,

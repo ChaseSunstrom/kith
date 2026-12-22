@@ -817,7 +817,10 @@ enum DiskCommand {
 fn is_format(c: char) -> bool {
     matches!(c,
         '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'
+        // (Not of that category, and seen no better: fillers, a blank of Braille, and what picks a variant.)
+        | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{2800}'
+        | '\u{180b}'..='\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// `text` as a terminal shows it: a control or format character (a newline, an escape, a bidi
@@ -1034,6 +1037,11 @@ impl Backend {
         self
     }
 
+    /// Was anything signed yet, in this run, and sent to a node over TLS?
+    fn has_signed_over_tls(&self) -> bool {
+        matches!(self, Backend::Daemon(kithd) if matches!(kithd.route, Route::Node { .. })) && KEY.get().is_some()
+    }
+
     /// For changes that go one by one, to be signed over `--server`: shows them all (`what`) and asks once,
     /// and then each is signed with no more asked. Where the node says now that nothing is signed they
     /// are left as they are: one that says otherwise a moment later has each of them shown.
@@ -1043,7 +1051,11 @@ impl Backend {
         {
             let status = signing_status(kithd)?;
             if status["signing"] == "required" || (status["unsure"] == true && at_a_terminal()) {
-                agree(server, &what())?;
+                let what = Shown {
+                    text: what(),
+                    secrets: 0,
+                };
+                agree(server, &what, || fail("there is no Secret in it"))?;
                 return Ok(self.typed());
             }
         }
@@ -1388,8 +1400,15 @@ fn older_socket_hint() -> String {
 }
 
 /// What a reply that is not a yes says: API errors are `{"error": "..."}`; anything else
-/// (a malformed request) is plain text.
+/// (a malformed request) is plain text. It is a node's text, and goes to a terminal: as [`shown`], and a
+/// line of it after the first is set in, so that none passes for one of kith's own.
 fn refusal(body: &[u8]) -> String {
+    let said = said_in(body);
+    let lines: Vec<String> = said.trim_end().lines().map(shown).collect();
+    lines.join("\n  ")
+}
+
+fn said_in(body: &[u8]) -> String {
     let message = serde_json::from_slice::<serde_json::Value>(body).ok();
     let message = message.as_ref().and_then(|m| m["error"].as_str()).map(String::from);
     message.unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
@@ -1765,8 +1784,9 @@ fn at_a_terminal() -> bool {
 }
 
 /// Shows `what`, a change made of what the node `server` answered, whole, and has the user say yes at the
-/// terminal before it is signed as the admin's. With no terminal nobody has seen it: refused.
-fn agree(server: &str, what: &str) -> Result<(), String> {
+/// terminal before it is signed as the admin's. A Secret's values are not in it, and it says so: `show`
+/// has them printed (`whole`), and asks again. With no terminal nobody has seen it: refused.
+fn agree(server: &str, what: &Shown, whole: impl Fn() -> Result<Shown, String>) -> Result<(), String> {
     use std::io::Write;
     #[cfg(feature = "docker")]
     if NO_PROMPT.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1780,74 +1800,140 @@ fn agree(server: &str, what: &str) -> Result<(), String> {
              node; in a script, write the change to a file and `kith apply -f` it"
         ));
     };
-    let asked = format!(
-        "This is what will be signed as the admin's. It is made of what {server} answered: read it.\n\n{what}\n\
-         Sign it, all {} lines above? (yes or no) ",
-        what.lines().count()
-    );
-    tty.write_all(asked.as_bytes())
-        .or_else(|e| fail(format!("/dev/tty: {e}")))?;
-    match one_line(&mut std::io::BufReader::new(&tty)).as_deref() {
+    let mut say = |text: &str| {
+        let said = tty.write_all(text.as_bytes());
+        said.or_else(|e| fail(format!("/dev/tty: {e}")))
+    };
+    let ask = |what: &Shown| match what.secrets {
+        0 => format!(
+            "\n{}\nSign it, all {} lines above? (yes or no) ",
+            what.text,
+            what.text.lines().count()
+        ),
+        n => format!(
+            "\n{}\n{n} values of this Secret came from node {server} and are not shown. Type show to print them, or yes \
+             to sign them as they are. ",
+            what.text
+        ),
+    };
+    say(&format!(
+        "This is what will be signed as the admin's. It is made of what {server} answered: read it.\n"
+    ))?;
+    say(&ask(what))?;
+    let answers = std::fs::File::open("/dev/tty").or_else(|e| fail(format!("/dev/tty: {e}")))?;
+    let mut answers = std::io::BufReader::new(answers);
+    let mut answer = one_line(&mut answers);
+    if what.secrets > 0 && answer.as_deref() == Ok("show") {
+        say(&ask(&whole()?))?;
+        answer = one_line(&mut answers);
+    }
+    match answer.as_deref() {
         Ok("yes") => Ok(()),
         _ => fail("not signed: nothing was sent"),
     }
 }
 
-/// The values of this command that are out of the user's own files (a module's bytes), each with its
-/// file's name: the only ones [`change_text`] shortens, for no node had a word in them.
-static OWN_FILES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// The values of this command that no node had a word in, each with where it is from: `your FILE` (a
+/// module's bytes), or that kith made it. [`change_text`] says so of them, and shortens no others.
+static OWN_VALUES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Says that `value`, about to be sent, is from `whence` (as [`OWN_VALUES`] has it) and not from a node.
+fn own_value(value: &str, whence: String) {
+    let mut own = OWN_VALUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    own.push((value.to_string(), whence));
+}
 
 /// The most text a person is asked to read before a yes: past it a node could hide what it likes in the
 /// middle of it.
 const READABLE: usize = 64 << 10;
 
+/// A change as [`agree`] shows it.
+struct Shown {
+    text: String,
+    /// How many values of a Secret in it came from the node, and are said by their length and SHA-256.
+    secrets: usize,
+}
+
 /// `method path` with `body` as [`agree`] shows it: each resource whole, as it is sent, and nothing of
 /// the node's left out. A string over 4 KiB is where it stands only as its length, and whole after the
-/// rest, by its path. More than [`READABLE`] of it all is not shown to be agreed to, but refused.
-fn change_text(method: &str, path: &str, body: &[u8]) -> Result<String, String> {
+/// rest, by its path. The values of a Secret alone are not put on a terminal unasked: each is said by its
+/// name, length and SHA-256, and that it came from the node, unless `bare`. `was` is the Secret as the
+/// node's history has it last. More than [`READABLE`] of it all is not shown to be agreed to, but refused.
+fn change_text(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    bare: bool,
+    was: impl Fn(&str) -> Option<Resource>,
+) -> Result<Shown, String> {
     use serde_json::Value;
+    let print = |text: &str| format!("{} bytes, SHA-256 {}", text.len(), signing::sha256(text.as_bytes()));
     /// Takes the long strings out of `value`, which is at `at`, into `long`.
-    fn part(value: &mut Value, at: &str, own: &[(String, String)], long: &mut Vec<(String, String)>) {
+    fn part(value: &mut Value, at: &str, short: &dyn Fn(&str) -> Option<String>, long: &mut Vec<(String, String)>) {
         match value {
-            Value::String(text) if text.len() > 4096 => {
-                let bytes = text.len();
-                match own.iter().find(|(own, _)| own == text) {
-                    Some((_, file)) => {
-                        let print = signing::sha256(text.as_bytes());
-                        *text = format!("({bytes} bytes, of your {file}, SHA-256 {print})");
-                    }
-                    None => {
-                        let whole = std::mem::replace(text, format!("({bytes} bytes: whole below, as {at})"));
-                        long.push((at.to_string(), whole));
-                    }
+            Value::String(text) if text.len() > 4096 => match short(text) {
+                Some(said) => *text = said,
+                None => {
+                    let said = format!("({} bytes: whole below, as {at})", text.len());
+                    long.push((at.to_string(), std::mem::replace(text, said)));
                 }
-            }
+            },
             Value::Array(all) => {
                 for (n, value) in all.iter_mut().enumerate() {
-                    part(value, &format!("{at}[{n}]"), own, long);
+                    part(value, &format!("{at}[{n}]"), short, long);
                 }
             }
             Value::Object(all) => {
                 for (name, value) in all {
-                    part(value, &format!("{at}.{name}"), own, long);
+                    part(value, &format!("{at}.{name}"), short, long);
                 }
             }
             _ => {}
         }
     }
-    let own = OWN_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut long = Vec::new();
+    let own = OWN_VALUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let short = |text: &str| {
+        let (_, whence) = own.iter().find(|(own, _)| own == text)?;
+        Some(format!("({}, from {whence})", print(text)))
+    };
+    let (mut long, mut keys, mut secrets) = (Vec::new(), Vec::new(), 0);
     let mut texts = vec![format!("{method} {path}")];
     // (A body that is not read is not shown, and so not agreed to.)
     let resources: Vec<Resource> = match body {
         b"" => Vec::new(),
         body => serde_json::from_slice(body).or_else(fail)?,
     };
-    let mut keys = Vec::new();
     for resource in resources {
         let key = resource.key();
         let mut value = serde_json::to_value(&resource).or_else(fail)?;
-        part(&mut value, &key, &own, &mut long);
+        if resource.kind == "Secret" && !bare {
+            let was = was(&key);
+            for part in ["data", "stringData"] {
+                let Some(entries) = value["spec"][part].as_object_mut() else {
+                    continue;
+                };
+                for (name, entry) in entries {
+                    let text = entry.as_str().map_or_else(|| entry.to_string(), String::from);
+                    if let Some(said) = short(&text) {
+                        *entry = said.into();
+                        continue;
+                    }
+                    secrets += 1;
+                    let known = was.as_ref().and_then(|was| {
+                        let then = &was.spec[part][name];
+                        let revision = was.metadata.revision?;
+                        let how = match then {
+                            Value::Null => "is not in",
+                            then if then == &*entry => "is the same in",
+                            _ => "differs from",
+                        };
+                        Some(format!("; it {how} revision {revision}, as the node tells it"))
+                    });
+                    *entry = format!("({}, from the node{})", print(&text), known.unwrap_or_default()).into();
+                }
+            }
+        }
+        part(&mut value, &key, &short, &mut long);
         texts.push(serde_json::to_string_pretty(&value).or_else(fail)?);
         keys.push(key);
     }
@@ -1867,7 +1953,7 @@ fn change_text(method: &str, path: &str, body: &[u8]) -> Result<String, String> 
             text.len().div_ceil(1024)
         ));
     }
-    Ok(text)
+    Ok(Shown { text, secrets })
 }
 
 /// `text` for a terminal with nothing left out: a character that would move or hide text (see [`shown`])
@@ -1945,7 +2031,15 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
         if unsure && !at_a_terminal() {
             return Ok(None);
         }
-        agree(server, &change_text(method, path, body)?)?;
+        // (What the Secret was is the same node's word, and is said to be.)
+        let was = |key: &str| {
+            let all: Vec<Revision> =
+                request(kithd, "GET", &format!("/v1/history/{}", escape(key)), b"").unwrap_or_default();
+            let last = all.into_iter().max_by_key(|was| was.resource.metadata.revision);
+            last.map(|was| was.resource).filter(|was| was.key() == key)
+        };
+        let show = |bare| change_text(method, path, body, bare, was);
+        agree(server, &show(false)?, || show(true))?;
     }
     // (The key is derived once per run: PBKDF2 at 600000 rounds is the slow part, and a follow polls.)
     let key = match KEY.get() {
@@ -3169,10 +3263,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 let Some(file) = file else { continue };
                 let module = std::fs::read(&file).map_err(|e| format!("error: reading {}: {e}", file.display()))?;
                 let module_text = base64(&module);
-                OWN_FILES
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((module_text.clone(), file.display().to_string()));
+                own_value(&module_text, format!("your {}", file.display()));
                 definition.spec[role] = serde_json::json!({ "wasm": module_text });
                 said.push(format!(
                     "{}: {role} is {} ({} bytes)",

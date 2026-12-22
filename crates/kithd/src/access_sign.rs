@@ -48,6 +48,10 @@ const PER_NODE: usize = 96;
 /// no person or pod takes any of what the nodes, or the admin's socket, wait for.
 const IDENTITIES_ROOM: usize = 64;
 
+/// The MiB apart from [`IDENTITIES_ROOM`] for bodies that say they are of one MiB at most, as nearly every
+/// change is, so that those who fill that room with large ones do not hold these up.
+const SMALL_ROOM: usize = 16;
+
 /// The most of a signed body an Identity sends (what an apply takes: `api::router`), and all that
 /// one Identity may hold of [`IDENTITIES_ROOM`], however many requests it sends.
 const PER_IDENTITY: usize = 16 << 20;
@@ -99,7 +103,11 @@ static PEERS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
 static IDENTITIES: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(IDENTITIES_ROOM)));
 
-/// Each node's and each Identity's share of its room on the TLS port, made when it first sends.
+/// The room for the small bodies of Identities.
+static SMALL: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(SMALL_ROOM)));
+
+/// Each node's and each Identity's share of its room on the TLS port, for as long as any of it is held.
 static SHARES: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -122,12 +130,21 @@ impl Rooms {
         }
     }
 
-    /// The Identities' room, for a request the Identity `name` sent. (No node has a name with a space.)
-    pub fn identity(name: &str) -> Rooms {
-        Rooms {
-            all: IDENTITIES.clone(),
-            node: Some(share(format!("Identity {name}"), PER_IDENTITY >> 20)),
-            most: PER_IDENTITY,
+    /// The Identities' room, for a request the Identity `name` sent whose body says it is `length` bytes:
+    /// the small bodies' for one of a MiB at most. (No node has a name with a space.)
+    pub fn identity(name: &str, length: Option<&str>) -> Rooms {
+        let small = length.and_then(|length| length.parse::<usize>().ok());
+        match small.is_some_and(|length| length <= 1 << 20) {
+            true => Rooms {
+                all: SMALL.clone(),
+                node: Some(share(format!("Identity {name}, small"), 2)),
+                most: 1 << 20,
+            },
+            false => Rooms {
+                all: IDENTITIES.clone(),
+                node: Some(share(format!("Identity {name}"), PER_IDENTITY >> 20)),
+                most: PER_IDENTITY,
+            },
         }
     }
 
@@ -164,9 +181,11 @@ impl Rooms {
     }
 }
 
-/// The share of `whose` in [`SHARES`], of `pages` MiB.
+/// The share of `whose` in [`SHARES`], of `pages` MiB. Those nobody holds, or waits for, any of are let go:
+/// each would be made again whole.
 fn share(whose: String, pages: usize) -> Arc<tokio::sync::Semaphore> {
     let mut shares = SHARES.lock().expect("nothing panics holding the shares");
+    shares.retain(|name, share| *name == whose || Arc::strong_count(share) > 1);
     let share = shares.entry(whose);
     share
         .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(pages)))
@@ -344,6 +363,40 @@ pub fn signature<'a>(
     Ok((caller, signed))
 }
 
+/// Is `signed` neither past `now` nor made to last too far ahead of it?
+fn in_time(signed: &kith_store::Header, now: u64) -> Result<(), String> {
+    if signed.expires < now {
+        return Err(format!("the signature expired {} s ago", now - signed.expires));
+    }
+    if signed.expires > now + AHEAD {
+        return Err(format!(
+            "the signature lasts past this node's clock by more than {AHEAD} s"
+        ));
+    }
+    Ok(())
+}
+
+/// What `header` says of itself alone, before a byte of the body is read or any room held for it: could it
+/// be the admin's, for one of `targets`, now? (The cluster it was made for is in what is signed, and not in
+/// the header: [`signature`] finds that.)
+fn could_hold(header: &str, targets: &[&str], now: u64) -> Result<(), String> {
+    let (signed, _) = parse(header)?;
+    if Caller::named(signed.who) != Some(Caller::Admin) {
+        return Err(format!(
+            "signed by {}: only the admin's signature is taken here",
+            signed.who
+        ));
+    }
+    if !targets.contains(&signed.target) {
+        return Err(format!(
+            "signed for {}, not for {}",
+            signed.target,
+            targets.join(" or ")
+        ));
+    }
+    in_time(&signed, now)
+}
+
 /// [`signature`], and at the edge `now` and this node's `nonces` too: a signature that has
 /// expired, lasts too far ahead or was used already does not hold. The nonce is taken only
 /// once all else holds.
@@ -357,14 +410,7 @@ pub fn verify(
     nonces: &Nonces,
 ) -> Result<Caller, String> {
     let (caller, signed) = signature(header, cluster, targets, asked, store)?;
-    if signed.expires < now {
-        return Err(format!("the signature expired {} s ago", now - signed.expires));
-    }
-    if signed.expires > now + AHEAD {
-        return Err(format!(
-            "the signature lasts past this node's clock by more than {AHEAD} s"
-        ));
-    }
+    in_time(&signed, now)?;
     if !nonces.take(signed.nonce, signed.expires, now) {
         return Err("the signature was used already".into());
     }
@@ -1087,10 +1133,12 @@ pub async fn passed(
 /// passphrase was typed where that Identity's certificate is (`kith --server` from a laptop). None:
 /// unsigned, so the Identity asks by its Roles. One that does not hold is refused under `required`, and
 /// under `open` is none, as at the local socket; either way it is audited, and so is one that holds, as
-/// what is done with it is written as the admin's. The route is asked before the body is read.
+/// what is done with it is written as the admin's. The route, whose certificate it is (a `person`'s: no
+/// one types a passphrase in a pod) and what the header says are asked before the body is read.
 pub async fn direct(
     shared: &Shared,
     caller: &Caller,
+    person: bool,
     request: Request,
 ) -> (Request, Result<Option<Signed>, (StatusCode, String)>) {
     let Some(header) = header(&request) else {
@@ -1101,16 +1149,37 @@ pub async fn direct(
         let what = format!("{method} {}", path.split('?').next().unwrap_or(""));
         shared.audit.record(caller, "signed", vec![what], outcome);
     };
-    if !kith_api::signed_over_tls(&method, &path) {
+    let never = if !kith_api::signed_over_tls(&method, &path) {
+        Some("taken only with a change the log keeps as it was signed, and with a restore")
+    } else if !person {
+        Some("taken only under a person's certificate, not a pod's")
+    } else {
+        None
+    };
+    if let Some(never) = never {
         let why = format!(
-            "refused: over TLS the admin's signature is taken only with a change the log keeps as it was \
-             signed, and with a restore. This is asked by the Roles of {caller}: send it with no {SIGNED}"
+            "refused: over TLS the admin's signature is {never}. This is asked by the Roles of {caller}: send it \
+             with no {SIGNED}"
         );
         audit(Err(why.clone()));
         return (request, Err((StatusCode::FORBIDDEN, why)));
     }
-    let name = caller.identity().unwrap_or_default();
-    let (request, bytes, room) = match read(request, &Rooms::identity(name)).await {
+    // (One that does not hold: refused where it is needed, and as none where it is not.)
+    let unheld = |why: String| {
+        audit(Err(why.clone()));
+        match requires(shared) {
+            true => Err((StatusCode::UNAUTHORIZED, format!("refused: {why}"))),
+            false => Ok(None),
+        }
+    };
+    let targets = [me(shared), "*"];
+    if let Err(why) = could_hold(&header, &targets, now()) {
+        return (request, unheld(why));
+    }
+    let length = request.headers().get(axum::http::header::CONTENT_LENGTH);
+    let length = length.and_then(|length| length.to_str().ok());
+    let rooms = Rooms::identity(caller.identity().unwrap_or_default(), length);
+    let (request, bytes, room) = match read(request, &rooms).await {
         Ok(read) => read,
         Err((status, why)) => {
             audit(Err(why.clone()));
@@ -1122,19 +1191,12 @@ pub async fn direct(
         path: &path,
         body: &bytes,
     };
-    let checked = check(shared, &header, &[me(shared), "*"], &asked);
-    let checked = checked.and_then(|signed| match signed.who {
-        Caller::Admin => Ok(signed),
-        _ => Err(format!(
-            "signed by {}: only the admin's signature is taken here",
-            signed.who
-        )),
-    });
-    audit(checked.as_ref().map(drop).map_err(String::clone));
-    let signed = match checked {
-        Ok(signed) => Ok(Some(signed.relayed(&method, &path, &bytes, room))),
-        Err(why) if requires(shared) => Err((StatusCode::UNAUTHORIZED, format!("refused: {why}"))),
-        Err(_) => Ok(None),
+    let signed = match check(shared, &header, &targets, &asked) {
+        Ok(signed) => {
+            audit(Ok(()));
+            Ok(Some(signed.relayed(&method, &path, &bytes, room)))
+        }
+        Err(why) => unheld(why),
     };
     (request, signed)
 }
@@ -3232,15 +3294,19 @@ mod tests {
     #[tokio::test]
     async fn an_identity_that_stalls_holds_no_room_of_anyone_else() {
         let stalls = tokio::spawn(async {
-            let rooms = Rooms::identity("room-staller");
+            let rooms = Rooms::identity("room-staller", Some("16777216"));
             let each = || read(stalled("100663296"), &rooms);
             tokio::join!(each(), each(), each(), each(), each(), each())
         });
-        let share = Rooms::identity("room-staller").node.unwrap();
+        let share = Rooms::identity("room-staller", Some("16777216")).node.unwrap();
         while share.available_permits() > 0 {
             tokio::task::yield_now().await;
         }
-        for rooms in [Rooms::identity("room-other"), Rooms::peer("room-node"), Rooms::local()] {
+        for rooms in [
+            Rooms::identity("room-other", Some("16777216")),
+            Rooms::peer("room-node"),
+            Rooms::local(),
+        ] {
             let soon = std::time::Duration::from_secs(2);
             let read = tokio::time::timeout(soon, read(sent("POST", Some("3"), Body::from("abc")), &rooms));
             assert!(read.await.expect("it waits for no one").is_ok());
@@ -3250,6 +3316,74 @@ mod tests {
             "one Identity holds its share and no more"
         );
         stalls.abort();
+    }
+
+    /// What the header says of itself is asked first: with a body that never comes, one that could not hold is
+    /// answered at once, and so is a pod's. While large bodies fill their room, a small change is read.
+    #[tokio::test]
+    async fn a_header_that_cannot_hold_is_refused_before_its_body_is_waited_for() {
+        let dir = crate::scratch::Scratch::new("kithd-header-first");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300));
+        let shared = shared.await.unwrap();
+        shared.store.lock().unwrap().store = required_store();
+        let alice = Caller::Identity("header-alice".into());
+        let ask = async |who: &str, target: &str, expires: u64, person: bool| {
+            let mut request = stalled("16777216");
+            let header = format!(
+                "v1; who={who}; target={target}; expires={expires}; nonce={}; sig=AAAA",
+                nonce(70)
+            );
+            request.headers_mut().insert(SIGNED, header.parse().unwrap());
+            let soon = std::time::Duration::from_millis(500);
+            tokio::time::timeout(soon, direct(&shared, &alice, person, request)).await
+        };
+        for (who, target, expires, person, status, why) in [
+            ("alice", "*", now() + 60, true, 401, "only the admin's signature"),
+            (
+                "local socket",
+                "elsewhere",
+                now() + 60,
+                true,
+                401,
+                "signed for elsewhere",
+            ),
+            ("local socket", "*", now() - 60, true, 401, "expired"),
+            (
+                "local socket",
+                "*",
+                now() + 6000,
+                true,
+                401,
+                "lasts past this node's clock",
+            ),
+            ("local socket", "*", now() + 60, false, 403, "not a pod's"),
+        ] {
+            let (_, said) = ask(who, target, expires, person).await.expect("it waits for no body");
+            let (code, said) = said.expect_err("refused");
+            assert!(code.as_u16() == status && said.contains(why), "{code} {said}");
+        }
+        // One that could hold is read for: and here its body does not come.
+        assert!(ask("local socket", "*", now() + 60, true).await.is_err());
+
+        let large = |name: &str| Rooms::identity(name, Some("16777216"));
+        let mut full = Vec::new();
+        for name in ["fill-a", "fill-b", "fill-c", "fill-d"] {
+            full.push(tokio::time::timeout(std::time::Duration::from_millis(500), large(name).hold(16)).await);
+        }
+        let small = Rooms::identity("fill-e", Some("3"));
+        let read = read(sent("POST", Some("3"), Body::from("abc")), &small);
+        let read = tokio::time::timeout(std::time::Duration::from_millis(500), read).await;
+        assert!(read.expect("a small change waits for no large one").is_ok());
+        assert_eq!(held(Some("1048576"), small.most), (1, 1 << 20));
+        drop((full, small));
+        // Nobody holds those shares now: they are let go when the next is asked for.
+        drop(large("fill-last"));
+        let shares = SHARES.lock().unwrap();
+        assert!(
+            !shares
+                .keys()
+                .any(|name| name.starts_with("Identity fill-") && !name.contains("last"))
+        );
     }
 
     /// A Node's apply and deletion signed by the admin, with a change of access beside them, hold in a

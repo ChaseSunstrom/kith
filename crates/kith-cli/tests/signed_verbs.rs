@@ -214,6 +214,10 @@ fn resource(kind: &str, name: &str, spec: Value) -> Value {
 /// What a lying node puts in every answer.
 const LIE: &str = "made-up-by-the-node";
 
+/// The values of a Secret: one that is as it was, and one the node put another in the place of.
+const KEY: &str = "a private key of the cluster's";
+const PLANTED: &str = "a certificate the node made up";
+
 /// The resources of the cluster: one of each that a verb above asks for. With `lie`, as a taken node
 /// would have them: something of its own in each, and a Workload more.
 fn resources(lie: bool, note: &str) -> BTreeMap<String, Value> {
@@ -251,6 +255,12 @@ fn resources(lie: bool, note: &str) -> BTreeMap<String, Value> {
             "b",
             json!({ "volume": "v" }),
             json!({ "backups": [{ "at": 9 }] }),
+        ),
+        within(
+            "Secret",
+            "keys",
+            json!({ "trust": "control", "data": { "tls.key": KEY, "tls.crt": "the certificate" } }),
+            Value::Null,
         ),
         within("Source", "s", git, json!({ "pending": { "revision": "abc" } })),
     ]);
@@ -523,8 +533,15 @@ fn answer(asked: &Got, held: &BTreeMap<String, Value>) -> (u16, Value) {
         }
         ("GET", route) if route.starts_with("/v1/history/") => match named("/v1/history/") {
             Some(mut was) => {
+                let last = was.clone();
                 was["metadata"]["revision"] = 1.into();
-                (200, json!([{ "at": 0, "resource": was }]))
+                if was["kind"] == "Secret" {
+                    was["spec"]["data"]["tls.crt"] = PLANTED.into();
+                }
+                (
+                    200,
+                    json!([{ "at": 0, "resource": was }, { "at": 1, "resource": last }]),
+                )
             }
             None => (404, json!({ "error": "not found" })),
         },
@@ -743,7 +760,7 @@ fn over_tls_a_long_string_of_the_nodes_is_shown_whole_or_not_signed() {
         }
         let said = kithd.kith_at_a_terminal(args, &format!("{}no\n", first(args)));
         let (done, text, changes) = &said;
-        let file = args[0] != "controller" || text.contains("bytes, of your module.wasm, SHA-256");
+        let file = args[0] != "controller" || text.contains(", from your module.wasm)");
         let right = !done && changes.is_empty() && file && text.contains(hidden) && text.contains(", 5000 bytes:");
         (!right).then_some(said)
     });
@@ -757,6 +774,52 @@ fn over_tls_a_long_string_of_the_nodes_is_shown_whole_or_not_signed() {
         let right = !done && changes.is_empty() && text.contains("kith apply -f FILE") && !text.contains("Sign it");
         (!right).then_some(said)
     });
+}
+
+/// A Secret that is written back: its values are not printed unasked, and are not passed off as seen. Each
+/// is said by its name, length and SHA-256, as the node's, the one the node changed too; `show` prints them.
+#[cfg(feature = "remote")]
+#[test]
+fn over_tls_a_secrets_values_are_said_to_be_the_nodes_and_shown_when_asked() {
+    let kithd = Kithd::over_tls("secret", false);
+    let args = ["rollback", "secret/keys", "--to", "1", "--base", "4"];
+    let hash = |value: &str| hex(ring::digest::digest(&ring::digest::SHA256, value.as_bytes()).as_ref());
+    let is_hidden = |text: &str| {
+        // (Revision 1 is what is written back; what stands at 4 is the last the node tells of.)
+        let entry = |value: &str, how: &str| {
+            let (bytes, hash) = (value.len(), hash(value));
+            text.contains(&format!(
+                "({bytes} bytes, SHA-256 {hash}, from the node; it {how} revision 4, as the node"
+            ))
+        };
+        text.contains("\"tls.key\"") && entry(KEY, "is the same in") && entry(PLANTED, "differs from")
+    };
+    let sentence = "2 values of this Secret came from node";
+
+    let (done, text, changes) = kithd.kith_at_a_terminal(&args, "no\n");
+    assert!(
+        !done && changes.is_empty() && is_hidden(&text) && text.contains(sentence),
+        "{text}"
+    );
+    assert!(!text.contains(KEY) && !text.contains(PLANTED), "{text}");
+    // Its trust, and all that is not a value, is shown as it is anywhere.
+    assert!(
+        text.contains("\"trust\": \"control\"") && text.contains("\"revision\": 4"),
+        "{text}"
+    );
+
+    let (done, text, changes) = kithd.kith_at_a_terminal(&args, "show\nno\n");
+    assert!(!done && changes.is_empty() && is_hidden(&text), "{text}");
+    assert!(text.contains(KEY) && text.contains(PLANTED), "{text}");
+
+    for typed in ["yes", "show\nyes"] {
+        let (done, text, changes) = kithd.kith_at_a_terminal(&args, &format!("{typed}\n{PASSPHRASE}\n"));
+        assert!(done && all_signed(&kithd, &changes), "{text} {changes:?}");
+    }
+
+    let (done, text, changes) = kithd.kith(&args, &format!("{PASSPHRASE}\n"));
+    assert!(!done && changes.is_empty() && text.contains("at a terminal"), "{text}");
+    assert!(!text.contains(KEY) && !text.contains(PLANTED), "{text}");
 }
 
 /// With a yes and the passphrase it is signed, and each line of what is sent was shown.

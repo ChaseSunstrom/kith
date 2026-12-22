@@ -515,7 +515,8 @@ pub async fn caller(
     } else if caller.identity().is_some() {
         // An Identity's request with the admin's signature on it is the admin's, whoever's certificate
         // it came under.
-        let (direct, checked) = crate::access_sign::direct(&shared, &caller, request).await;
+        let person = matches!(peer.subject, Some(pki::Subject::User(..)));
+        let (direct, checked) = crate::access_sign::direct(&shared, &caller, person, request).await;
         request = direct;
         signed = match checked {
             Ok(scope) => scope,

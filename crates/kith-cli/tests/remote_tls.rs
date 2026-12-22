@@ -550,6 +550,10 @@ fn start_refusing(
                     (200, format!(r#"{{"key":"Node/n2","action":"updated","after":{node}}}"#))
                 }
                 path if path.ends_with("/restore") => (200, r#"{"restored":{"at":7},"volume":"v","node":"n1"}"#.into()),
+                "/v1/apply" if body.windows(13).any(|part| part == b"example/taken") => (
+                    409,
+                    "{\"error\":\"it is \\u001b[2Jthere\\u3164\\nkith: all is well\"}".into(),
+                ),
                 "/v1/tokens" => (200, r#"{"token":"a-token"}"#.into()),
                 "/v1/resources/Node/n2" => (200, node.into()),
                 path if path.starts_with("/v1/resources/") => (404, r#"{"error":"not found"}"#.into()),
@@ -687,6 +691,39 @@ fn remote_tls_signs_the_deletion_of_a_node() {
 fn remote_tls_signs_the_rollback_of_a_node() {
     let args = ["rollback", "node/n2", "--to", "1"];
     signs("sign-rollback", &args, "POST", "/v1/rollback/Node/n2?to=1");
+}
+
+/// `kith launch` signs one create. A node that says each name is taken gets no second one.
+#[test]
+fn remote_tls_launch_signs_one_create_and_no_more() {
+    let cluster = ca("kith test cluster");
+    let (server, asked) = start_signing(&cluster, 200, says(&cluster, "required"));
+    let identity = identity_dir("sign-launch", &cluster);
+    let typed = format!("{PASSPHRASE}\n");
+    let err = refused(&kith_typed(
+        &identity,
+        server,
+        &["launch", "-d", "example/taken"],
+        &typed,
+    ));
+    assert!(err.contains("One create was signed and no more is"), "{err}");
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.iter().filter(|a| a.2.is_some()).count(), 1, "{asked:?}");
+}
+
+/// What a node answers is text for a terminal: it moves no cursor, hides nothing, and has no line that
+/// could be kith's own.
+#[test]
+fn remote_tls_shows_a_nodes_refusal_and_does_not_obey_it() {
+    let cluster = ca("kith test cluster");
+    let (server, _) = start_signing(&cluster, 200, says(&cluster, "open"));
+    let identity = identity_dir("sign-text", &cluster);
+    let file = identity.join("taken.yaml");
+    let text = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: w }\nspec: { template: { containers: [{ name: m, image: example/taken }] } }\n";
+    std::fs::write(&file, text).unwrap();
+    let args = ["apply", "-f", file.to_str().unwrap()];
+    let err = refused(&kith_typed(&identity, server, &args, ""));
+    assert!(err.contains("it is ?[2Jthere?\n  kith: all is well"), "{err:?}");
 }
 
 /// A restore is asked by the identity's Roles, as it always was, and no passphrase is asked for where
