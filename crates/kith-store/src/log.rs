@@ -6,6 +6,7 @@ use openraft::{AnyError, Entry, LogId, OptionalSend, RaftLogReader, StorageError
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::ops::RangeBounds;
 use std::path::Path;
@@ -57,10 +58,19 @@ pub struct Log {
     db: Arc<Database>,
 }
 
-/// Two entries at one committed place: the one a message names, and the one this log has there.
+/// Two entries that are not in one log: the one a message names, and one that is committed in this.
 pub struct Contradiction {
     pub theirs: LogId<u64>,
     pub ours: LogId<u64>,
+}
+
+/// Can no log hold both? (See [`Log::contradicts`].)
+fn apart(a: &LogId<u64>, b: &LogId<u64>) -> bool {
+    let leaders = a.leader_id.cmp(&b.leader_id);
+    match a.index.cmp(&b.index) {
+        Ordering::Equal => leaders != Ordering::Equal,
+        places => leaders == places.reverse(),
+    }
 }
 
 impl Log {
@@ -152,33 +162,44 @@ impl Log {
         Ok(())
     }
 
-    /// The first of `ids` that is at or below `committed` and is not what this log has there: what is committed is
-    /// the same in every log, so whoever names it tells another story. None where this log cannot tell: an entry
-    /// purged into the snapshot, but the last of them, is not known by its id any more.
+    /// One of `ids` that no log with `committed` in it has: there is one entry at each place, and none is of an
+    /// earlier leader than the one before it. So one ahead of `committed` can be told too, and one purged into the
+    /// snapshot where its leader is later than the last purged one's. None where this log cannot tell: a purged
+    /// entry is not known by its id any more. (`committed` itself is in memory: a quiet heartbeat reads nothing.)
     pub fn contradicts(
         &self,
-        committed: u64,
+        committed: LogId<u64>,
         ids: impl IntoIterator<Item = LogId<u64>>,
     ) -> Result<Option<Contradiction>, String> {
         let read = |e: &dyn std::fmt::Display| format!("reading the committed log: {e}");
-        let ids: Vec<_> = ids.into_iter().filter(|id| id.index <= committed).collect();
-        if ids.is_empty() {
+        let mut behind = Vec::new();
+        for id in ids {
+            if apart(&id, &committed) {
+                return Ok(Some(Contradiction {
+                    theirs: id,
+                    ours: committed,
+                }));
+            }
+            if id.index < committed.index {
+                behind.push(id);
+            }
+        }
+        if behind.is_empty() {
             return Ok(None);
         }
-        let purged = self.meta::<LogId<u64>>("purged").map_err(|e| read(&e))?;
+        // (In one transaction: a purge between the two would hide a place.)
         let txn = self.db.begin_read().map_err(|e| read(&e))?;
-        let table = txn.open_table(LOG).map_err(|e| read(&e))?;
-        for id in ids {
-            let held = match table.get(id.index).map_err(|e| read(&e))? {
-                Some(entry) => Some(
-                    serde_json::from_slice::<Entry<TypeConfig>>(entry.value())
-                        .map_err(|e| read(&e))?
-                        .log_id,
-                ),
-                None => purged.filter(|purged| purged.index == id.index),
-            };
-            if let Some(held) = held.filter(|held| *held != id) {
-                return Ok(Some(Contradiction { theirs: id, ours: held }));
+        let (log, meta) = (txn.open_table(LOG), txn.open_table(META));
+        let (log, meta) = (log.map_err(|e| read(&e))?, meta.map_err(|e| read(&e))?);
+        let purged = meta.get("purged").map_err(|e| read(&e))?;
+        let purged = purged.map(|id| serde_json::from_slice::<LogId<u64>>(id.value()));
+        let purged = purged.transpose().map_err(|e| read(&e))?;
+        for id in behind {
+            let entry = log.get(id.index).map_err(|e| read(&e))?;
+            let entry = entry.map(|entry| serde_json::from_slice::<Entry<TypeConfig>>(entry.value()));
+            let held = entry.transpose().map_err(|e| read(&e))?.map(|entry| entry.log_id);
+            if let Some(ours) = held.or(purged).filter(|ours| apart(&id, ours)) {
+                return Ok(Some(Contradiction { theirs: id, ours }));
             }
         }
         Ok(None)

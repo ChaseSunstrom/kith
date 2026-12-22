@@ -455,12 +455,17 @@ commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
   different entries are committed at the same place, or leaves one behind and gives it a later entry of its
   own. The two then hold different logs that both count, and neither can follow the other: no write in 60 s,
   3 of 3, for each. No bound on a number stops this. Raft trusts who leads and has no defence against it.
-  What a node does (T-1837) is to refuse a message that names another entry than it has committed at that
-  place, a heartbeat's too, before openraft answers: that takes such a place for held without comparing. So no
+  What a node does (T-1837) is to refuse a message that names an entry which is in no log with what it has
+  committed, a heartbeat's too, before openraft answers: that takes such a place for held without comparing, and
+  a snapshot of a later leader for newer wherever it ends. Entries are in one order, by place and by leader, so
+  one ahead of what is committed, or purged, is told as well where it is out of that order. So no
   leader commits a write on the word of a voter that does not hold it, no voter goes back behind what it
   applied, which stopped it, and the log says why nothing goes on. It cannot take back what the taken leader
-  itself told both was committed. Where the entry is purged into the snapshot already, but for the last one
-  purged, a node cannot compare, and takes the place for held; the next one it still has tells.
+  itself told both was committed. Where the entry is purged into the snapshot already, is not the last one
+  purged and its leader is no later than that one's, a node cannot compare, and takes the place for held; the
+  next one it still has tells. A snapshot that ends past everything this node has committed, of a leader no
+  earlier, cannot be compared either and is taken: the node then has the leader's store, and what it had
+  committed otherwise is gone.
 - A taken voter that is still connected can call one election after the other, and so keep the others from
   going on. That was so before. It ends when the machine is shut out or switched off.
 - The ceiling is read from each node's clock. A voter whose clock is far ahead during the attack can be pushed

@@ -35,7 +35,9 @@ use kith_store::{Command, Done, NodeId, Reply, TypeConfig};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -293,10 +295,11 @@ fn fits(
     Err((StatusCode::FORBIDDEN, why))
 }
 
-/// Refuses a message that names, at or below what this node has committed, another entry than it has there.
-/// openraft takes such a position for held without comparing: the leader would count this node's word for what it
-/// does not hold, and this node go back behind what it applied, and stop. (Of an older vote: as in [`fits`]. A
-/// replaced leader's log may end with what was never committed.)
+/// Refuses a message that names an entry which is in no log with what this node has committed. openraft takes a
+/// position at or below that for held without comparing, and a snapshot of a later leader for newer, wherever it
+/// ends: the leader would count this node's word for what it does not hold, and this node go back behind what it
+/// applied, and stop. (Of an older vote: as in [`fits`]. A replaced leader's log may end with what was never
+/// committed.) Asked with the turn held, which no commit from a leader passes, until openraft has the message.
 async fn agrees(
     shared: &Shared,
     vote: &Vote<NodeId>,
@@ -312,15 +315,12 @@ async fn agrees(
         return Ok(());
     };
     let positions = positions.into_iter().flatten();
-    let told = shared
-        .local_log
-        .contradicts(committed.index, positions)
-        .map_err(failed)?;
+    let told = shared.local_log.contradicts(committed, positions).map_err(failed)?;
     let Some(told) = told else { return Ok(()) };
     let why = format!(
-        "it names {} where {} is committed here: a machine that led told the voters different things, and they cannot \
-         go on together. A restart does not help: see `When the voters cannot go on together` in the guide \
-         (docs/guide/cluster.md)",
+        "it names {}, and {} is committed here: a machine that led told the voters different things, or an old copy \
+         of the store was put back beside a newer one. They cannot go on together, and a restart does not help: see \
+         `When the voters cannot go on together` in the guide (docs/guide/cluster.md)",
         told.theirs, told.ours
     );
     crate::terms::say(&why);
@@ -335,12 +335,6 @@ async fn append(
     // A prefix negotiation can clear the commit sent to Raft below.
     // The signing read still needs the leader's original position.
     let commit = rpc.leader_commit.map(|id| id.index);
-    let positions = || {
-        let entries = rpc.entries.iter().map(|entry| Some(entry.log_id));
-        [rpc.prev_log_id].into_iter().chain(entries)
-    };
-    fits(&shared, &rpc.vote, rpc.leader_commit, positions())?;
-    agrees(&shared, &rpc.vote, positions().chain([rpc.leader_commit])).await?;
     let payload = !rpc.entries.is_empty();
     let batch = if payload {
         Some(shared.replication.clone().lock_owned().await)
@@ -348,6 +342,12 @@ async fn append(
         None
     };
     let turn = (batch, shared.append_turn.clone().lock_owned().await);
+    let positions = || {
+        let entries = rpc.entries.iter().map(|entry| Some(entry.log_id));
+        [rpc.prev_log_id].into_iter().chain(entries)
+    };
+    fits(&shared, &rpc.vote, rpc.leader_commit, positions())?;
+    agrees(&shared, &rpc.vote, positions().chain([rpc.leader_commit])).await?;
     let mut missing = false;
     let mut repair = None;
     if payload {
@@ -541,9 +541,10 @@ async fn snapshot(
     Json(rpc): Json<InstallSnapshotRequest<TypeConfig>>,
 ) -> Result<Answer<InstallSnapshotResponse<NodeId>, InstallSnapshotError>, (StatusCode, String)> {
     use kith_store::openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
-    let membership = *rpc.meta.last_membership.log_id();
-    fits(&shared, &rpc.vote, None, [rpc.meta.last_log_id, membership])?;
-    agrees(&shared, &rpc.vote, [rpc.meta.last_log_id]).await?;
+    let ends = [rpc.meta.last_log_id, *rpc.meta.last_membership.log_id()];
+    // (Asked again once it is whole. This spares what is refused anyway from being received.)
+    fits(&shared, &rpc.vote, None, ends)?;
+    agrees(&shared, &rpc.vote, [ends[0]]).await?;
     let vote = match shared.raft.with_raft_state(|state| *state.vote_ref()).await {
         Ok(vote) => vote,
         Err(fatal) => return Ok(Json(Err(fatal.into()))),
@@ -567,9 +568,21 @@ async fn snapshot(
                     .expect("nothing panics holding the store")
                     .check_snapshot(&snapshot, &shared.entry_check)
                     .map_err(|why| (StatusCode::FORBIDDEN, why))?;
+                // No append commits anything between this and the install.
+                let appends = shared.append_turn.clone().lock_owned().await;
+                fits(&shared, &from, None, ends)?;
+                agrees(&shared, &from, [ends[0]]).await?;
                 let installed = tokio::spawn(async move {
                     let _turn = turn;
-                    let result = shared.raft.install_full_snapshot(from, snapshot).await;
+                    let mut install = pin!(shared.raft.install_full_snapshot(from, snapshot));
+                    // The first poll hands it to openraft. What comes then is behind it, and heartbeats need not wait
+                    // until it is installed.
+                    let first = std::future::poll_fn(|cx| Poll::Ready(install.as_mut().poll(cx))).await;
+                    drop(appends);
+                    let result = match first {
+                        Poll::Ready(result) => result,
+                        Poll::Pending => install.await,
+                    };
                     if result.is_ok() {
                         shared.recovery.installed();
                     }
