@@ -6,9 +6,9 @@
 //! GET  /v1/ca/mdns                     -> the .kith.local root (PEM)   local socket only (`kith ca export --mdns`)
 //! GET  /v1/ca/lan                      -> the LAN CA certificate (PEM)   local socket only (`kith ca export`)
 //! POST /v1/join {token, name, port}    -> {ca, cert, key}              no certificate needed
-//! POST /v1/claim {token, name}         -> {ca, cert, key}              no certificate needed
+//! POST /v1/claim {token, name, publicKey?} -> {ca, cert, key?}        no certificate needed
 //! POST /v1/tokens                      -> {token}                      local socket, or an Identity that may apply Nodes, Roles and RoleBindings
-//! POST /v1/identities/<name>/certificate -> {ca, cert, key}            local socket only
+//! POST /v1/identities/<name>/certificate {publicKey?} -> {ca, cert, key?}   local socket only
 //! GET  /v1/cluster                    -> {node, leader, voters, learners, applied, mesh}   local socket only
 //! GET  /v1/clock                       -> this node's time, microseconds since 1970   members only (`clock`)
 //! ```
@@ -995,19 +995,44 @@ async fn lan_ca(State(shared): State<Arc<Shared>>) -> Result<String, Refusal> {
 pub(crate) const CA_ELSEWHERE: &str =
     "only the node that holds the cluster CA key can do this: the one the cluster was started on";
 
-/// A certificate and key for the Identity `name`, which is made if it is not there. Its
-/// `publicKey` becomes this key: a certificate it had before stops standing for it.
+/// A certificate for the Identity `name`, which is made if it is not there. Its `publicKey`
+/// becomes the key the admin sent in the body (`{"publicKey": PEM}`: a key the person made, which
+/// never leaves them, so the reply has no key), or else a key this node makes, which the reply
+/// carries (a request with no body, as older clients make). A certificate it had before stops
+/// standing for it.
 async fn certificate(
     State(shared): State<Arc<Shared>>,
     axum::extract::Path(name): axum::extract::Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Joined>, Refusal> {
-    issue(&shared, &name, Vec::new(), crate::access::Caller::Admin, "certificate").await
+    let public = match body.is_empty() {
+        true => None,
+        false => Some(certificate_key(&body).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?),
+    };
+    let caller = crate::access::Caller::Admin;
+    issue(&shared, &name, Vec::new(), caller, "certificate", public.as_deref()).await
+}
+
+/// The `publicKey` a certificate request's body names: the one field, a string.
+pub(crate) fn certificate_key(body: &[u8]) -> Result<String, String> {
+    let said: serde_json::Value = serde_json::from_slice(body).map_err(|e| format!("the body is not JSON: {e}"))?;
+    let fields: Vec<(&String, &serde_json::Value)> = said.as_object().map_or(Vec::new(), |o| o.iter().collect());
+    match fields.as_slice() {
+        [(name, key)] if name.as_str() == "publicKey" => match key.as_str() {
+            Some(key) => Ok(key.to_string()),
+            None => Err("publicKey is not a string".into()),
+        },
+        _ => Err("the body is {\"publicKey\": PEM}, or nothing".into()),
+    }
 }
 
 #[derive(Deserialize)]
 struct ClaimRequest {
     token: String,
     name: String,
+    /// The key the claimant made (PEM), if it made one: none makes a key here.
+    #[serde(default, rename = "publicKey")]
+    public_key: Option<String>,
 }
 
 /// The cluster's first admin, on a node nobody can log in to (kith OS): whoever sends the
@@ -1040,7 +1065,8 @@ async fn claim(State(shared): State<Arc<Shared>>, Json(request): Json<ClaimReque
     ]);
     let grant = serde_json::from_value(grant).expect("a Role and a RoleBinding with valid names");
     let caller = crate::access::Caller::Identity(request.name.clone());
-    let done = issue(&shared, &request.name, grant, caller, "claim").await;
+    let public = request.public_key.as_deref();
+    let done = issue(&shared, &request.name, grant, caller, "claim", public).await;
     // (The token is spent: where nothing came of it, the console gets another.)
     let done = done.inspect_err(|_| offer_claim(&shared))?;
     eprintln!("kithd: {} claimed this cluster: it may do everything", request.name);
@@ -1071,20 +1097,35 @@ pub fn offer_claim(shared: &Shared) {
     }
 }
 
-/// A certificate for Identity `name`, applied together with `more` (what it is granted).
+/// A certificate for Identity `name`, applied together with `more` (what it is granted). For the
+/// key `public` (PEM) a person made, it is signed and the reply has no key; else a key is made here.
 async fn issue(
     shared: &Arc<Shared>,
     name: &str,
     more: Vec<kith_api::Resource>,
     caller: crate::access::Caller,
     what: &str,
+    public: Option<&str>,
 ) -> Result<Json<Joined>, Refusal> {
     let cluster = cluster(shared)?;
     let Some(ca) = &cluster.ca else {
         return Err(refuse(StatusCode::CONFLICT, CA_ELSEWHERE));
     };
-    let issued = ca.issue_user(name);
-    let (cert, key, public) = issued.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let (cert, key, public) = match public {
+        Some(public) => {
+            let cert = ca.issue_user_key(name, public);
+            (
+                cert.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?,
+                None,
+                public.to_string(),
+            )
+        }
+        None => {
+            let issued = ca.issue_user(name);
+            let (cert, key, public) = issued.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+            (cert, Some(key), public)
+        }
+    };
     let key_of = format!("Identity/{name}");
     let identity = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -1114,7 +1155,7 @@ async fn issue(
     Ok(Json(Joined {
         ca,
         cert,
-        key,
+        key: key.unwrap_or_default(),
         peers: Vec::new(),
         view: None,
     }))
@@ -1356,6 +1397,8 @@ pub struct OnMesh {
 pub struct Joined {
     pub ca: String,
     pub cert: String,
+    /// Empty where the key was the person's own (a certificate for the key they sent): not sent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
     /// For a node that roams: the nodes on the mesh (`name`, `key`, `endpoint`), to call
     /// before it has the store.
@@ -2917,6 +2960,17 @@ mod tests {
     use crate::access::Caller;
     use axum::body::{Body, Bytes};
     use futures_util::stream;
+
+    /// (T-1407) A certificate request's body names one key: `{"publicKey": PEM}`, and nothing else
+    /// is read as one (a body with another field is refused, not taken for the key alone).
+    #[test]
+    fn a_certificate_request_names_exactly_its_public_key() {
+        assert_eq!(certificate_key(br#"{"publicKey":"PEM"}"#).unwrap(), "PEM");
+        assert!(certificate_key(br#"{"publicKey":"PEM","name":"mallory"}"#).is_err());
+        assert!(certificate_key(br#"{"publicKey":7}"#).is_err());
+        assert!(certificate_key(b"PEM").is_err());
+        assert!(certificate_key(br#"{"key":"PEM"}"#).is_err());
+    }
     use std::collections::BTreeMap;
     use std::convert::Infallible;
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -12,6 +12,9 @@ kith identity cert alice --out ~/alice    # on the node the cluster was started 
 ```
 
 writes `alice.crt`, `alice.key` and `ca.crt`, and makes `Identity/alice` if it is not there.
+The key is made on the machine that runs the command: only its public half is sent to the
+node, which signs it, so the node never has `alice.key`. (A kithd older than this makes the
+key itself, and the command writes that one.)
 Then say what she may do:
 
 ```yaml

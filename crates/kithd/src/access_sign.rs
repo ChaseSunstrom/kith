@@ -38,9 +38,120 @@ const LIMIT: usize = 96 << 20;
 /// The MiB of signed bodies held at once before their signatures are checked: callers whose
 /// signatures do not hold (a taken node sending many large ones) wait for each other here,
 /// instead of each holding [`LIMIT`].
-static HOLDING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+const ROOM: usize = 128;
 
-/// The MiB a body takes from [`HOLDING`] while it is read: what its `Content-Length` says, or
+/// The MiB the TLS port's signed bodies may hold for one node that sends them, so that no one
+/// node fills [`ROOM`] for the others.
+const PER_NODE: usize = 96;
+
+/// How long a signed body may go without a byte of it arriving (a peer that stops sending holds
+/// its room no longer than this): the patience every other body is given (`raft.rs`).
+const BODY_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
+
+/// How long a signed body waits for its room before it is answered 503, the same as its patience.
+const ROOM_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
+
+/// The rooms a signed body is read into: the room of the kind of request (the admin's socket's,
+/// or the TLS port's), and, on the TLS port, the share of that room its sender's node may hold.
+#[derive(Clone)]
+pub struct Rooms {
+    all: Arc<tokio::sync::Semaphore>,
+    node: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+/// The rooms of the admin's socket: a peer node holds none of them.
+static LOCAL: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(ROOM)));
+
+/// The room of the TLS port, which every peer node shares.
+static PEERS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(ROOM)));
+
+/// Each node's share of the TLS port's room, made when the node first sends.
+static SHARES: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+impl Rooms {
+    /// The admin's socket's room.
+    pub fn local() -> Rooms {
+        Rooms {
+            all: LOCAL.clone(),
+            node: None,
+        }
+    }
+
+    /// The TLS port's room, for a request `node` sent.
+    pub fn peer(node: &str) -> Rooms {
+        let mut shares = SHARES.lock().expect("nothing panics holding the shares");
+        let share = shares
+            .entry(node.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PER_NODE)));
+        Rooms {
+            all: PEERS.clone(),
+            node: Some(share.clone()),
+        }
+    }
+
+    /// `pages` MiB of this room, and of the sender's share: the share first, so that a node
+    /// waiting for its own share holds none of the room the others need. Waits [`ROOM_PATIENCE`],
+    /// then answers 503 (the request is sent again).
+    async fn hold(&self, pages: u32) -> Result<Room, (StatusCode, String)> {
+        let wait = async {
+            let node = match &self.node {
+                Some(node) => Some(
+                    node.clone()
+                        .acquire_many_owned(pages)
+                        .await
+                        .expect("the rooms are never closed"),
+                ),
+                None => None,
+            };
+            let all = self
+                .all
+                .clone()
+                .acquire_many_owned(pages)
+                .await
+                .expect("the rooms are never closed");
+            Room { all, node, pages }
+        };
+        let busy = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "this node's room for signed requests is full: send it again (none came in {} s)",
+                ROOM_PATIENCE.as_secs()
+            ),
+        );
+        tokio::time::timeout(ROOM_PATIENCE, wait).await.map_err(|_| busy)
+    }
+}
+
+/// The MiB of a room a signed body holds: taken from its kind's room, and from its sender's
+/// share, until its signature has been checked and, relayed, until the relay has answered.
+#[derive(Debug)]
+pub struct Room {
+    all: tokio::sync::OwnedSemaphorePermit,
+    node: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The MiB held.
+    pub pages: u32,
+}
+
+impl Room {
+    /// Gives back what is held past `pages` (a body that turned out smaller than the room it was
+    /// held in for), and keeps the rest.
+    fn shrink(mut self, pages: u32) -> Room {
+        if pages < self.pages {
+            let surplus = (self.pages - pages) as usize;
+            drop(self.all.split(surplus));
+            if let Some(node) = &mut self.node {
+                drop(node.split(surplus));
+            }
+            self.pages = pages;
+        }
+        self
+    }
+}
+
+/// The MiB a body takes from its room while it is read: what its `Content-Length` says, or
 /// [`LIMIT`] where it says none; and the most of it read.
 fn held(length: Option<&str>) -> (u32, usize) {
     let bytes = length
@@ -342,11 +453,12 @@ pub fn certificate_of(path: &str) -> Option<&str> {
     crate::pki::valid_name(name).ok().map(|()| name)
 }
 
-/// Is `carried` what the certificate route makes for `name` (the admin's `POST` of no body)? The
-/// key is made by the node that holds the CA, after the admin has signed, so it cannot be derived:
-/// the entry is one Apply of the Identity `name` as `store` has it (or a new one), its `publicKey`
-/// a P-256 key, and no more changed. (A taken leader can still put another key there: the admin
-/// signed no key. It cannot change another Identity or another field.)
+/// Is `carried` what the certificate route makes for `name` (the admin's `POST`, with no body, or
+/// with the `publicKey` the person made in it)? The key a node makes is made by the node that holds
+/// the CA, after the admin has signed, so it cannot be derived: the entry is one Apply of the
+/// Identity `name` as `store` has it (or a new one), its `publicKey` a P-256 key, and no more
+/// changed. Where the admin sent a key, the Identity carries that key and no other. (With no body,
+/// a taken leader can still put another key there: the admin signed no key.)
 fn certified(
     store: &Store,
     signer: &Caller,
@@ -356,8 +468,16 @@ fn certified(
     carried: &Command,
 ) -> Result<(), String> {
     let differs = || format!("the command it carries is not what a certificate for {name} makes");
-    if method != "POST" || !body.is_empty() || *signer != Caller::Admin {
-        return Err(format!("a certificate for {name} is the admin's POST with no body"));
+    // The admin's POST, with no body (the key is the node's own, which it carries) or with the key
+    // the person made (T-1407): the Identity must then carry that key and no other.
+    let sent = match body.is_empty() {
+        true => None,
+        false => Some(crate::cluster::certificate_key(body).map_err(|e| format!("a certificate for {name}: {e}"))?),
+    };
+    if method != "POST" || *signer != Caller::Admin {
+        return Err(format!(
+            "a certificate for {name} is the admin's POST, with no body or with its publicKey"
+        ));
     }
     let Command::Apply { resources, .. } = carried else {
         return Err(differs());
@@ -368,6 +488,11 @@ fn certified(
     let key = made.spec["publicKey"].as_str();
     if key.and_then(p256_point).is_none() {
         return Err(format!("the publicKey of Identity {name} is not a P-256 public key"));
+    }
+    if sent.as_deref().is_some_and(|sent| Some(sent) != key) {
+        return Err(format!(
+            "the publicKey of Identity {name} is not the one the admin sent"
+        ));
     }
     // Everything else is as it stands (the revision is the store's).
     let mut was = store
@@ -561,10 +686,10 @@ pub struct Relay {
     pub body: axum::body::Bytes,
     /// Who signed it, as the FOR header names them.
     pub who: Caller,
-    /// The room this request holds in [`HOLDING`], kept while the relay is held: its body is
-    /// held with it until the leader has answered.
+    /// The room this request holds ([`Room`]), kept while the relay is held: its body is held
+    /// with it until the leader has answered.
     #[allow(dead_code, reason = "held for its drop: the room is given back when the relay is")]
-    pub room: Arc<tokio::sync::SemaphorePermit<'static>>,
+    pub room: Arc<Room>,
 }
 
 impl Relay {
@@ -599,13 +724,7 @@ impl Relay {
 
 impl Signed {
     /// This request as it came (`method`, `path`, `body`), to be passed on as it is.
-    fn relayed(
-        mut self,
-        method: &str,
-        path: &str,
-        body: &axum::body::Bytes,
-        room: tokio::sync::SemaphorePermit<'static>,
-    ) -> Signed {
+    fn relayed(mut self, method: &str, path: &str, body: &axum::body::Bytes, room: Room) -> Signed {
         self.relay = Some(Relay {
             method: method.into(),
             path: path.into(),
@@ -663,15 +782,44 @@ pub fn pass_on(call: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     }
 }
 
-/// The request back, its body read whole, and what it holds; and its room in [`HOLDING`],
-/// held until the signature has been checked.
-async fn read(request: Request) -> Result<(Request, axum::body::Bytes, tokio::sync::SemaphorePermit<'static>), String> {
+/// The request back, its body read whole, and what it holds: its room in `rooms`, held until
+/// the signature has been checked. A body with nothing in it holds one MiB; one that says its
+/// length holds that; one that says none holds [`LIMIT`] while it is read, and gives back the rest
+/// once it is. A refusal says why, by its status: 503 for a full room, 408 for a body that stopped
+/// arriving, 413 for one too large.
+async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::Bytes, Room), (StatusCode, String)> {
+    use futures_util::StreamExt;
+    use hyper::body::Body as _;
     let (parts, body) = request.into_parts();
     let length = parts.headers.get(axum::http::header::CONTENT_LENGTH);
-    let (room, most) = held(length.and_then(|length| length.to_str().ok()));
-    let room = HOLDING.acquire_many(room).await.expect("HOLDING is never closed");
-    let bytes = axum::body::to_bytes(body, most).await;
-    let bytes = bytes.map_err(|e| format!("a signed request's body is at most {} MiB: {e}", LIMIT >> 20))?;
+    let (pages, most) = match body.is_end_stream() {
+        true => (1, 0),
+        false => held(length.and_then(|length| length.to_str().ok())),
+    };
+    let room = rooms.hold(pages).await?;
+    let mut chunks = std::pin::pin!(body.into_data_stream());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(BODY_PATIENCE, chunks.next()).await.map_err(|_| {
+        let why = format!(
+            "a signed request's body did not arrive for {} s, and is let go",
+            BODY_PATIENCE.as_secs()
+        );
+        (StatusCode::REQUEST_TIMEOUT, why)
+    })? {
+        let chunk = chunk.map_err(|e| {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("a signed request's body is not read: {e}"),
+            )
+        })?;
+        if bytes.len() + chunk.len() > most {
+            let why = format!("a signed request's body is at most {} MiB", LIMIT >> 20);
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, why));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let bytes = axum::body::Bytes::from(bytes);
+    let room = room.shrink(bytes.len().div_ceil(1 << 20).max(1) as u32);
     Ok((Request::from_parts(parts, Body::from(bytes.clone())), bytes, room))
 }
 
@@ -732,29 +880,34 @@ pub async fn passed(
     node: &str,
     named: &Caller,
     request: Request,
-) -> (Request, Result<Option<Signed>, String>) {
+) -> (Request, Result<Option<Signed>, (StatusCode, String)>) {
     let (method, path) = (request.method().to_string(), path(&request));
     // (A write to the log may be signed for `*`: a control node passes it on to the leader.)
     let log = method != "GET";
+    // (A signature that does not hold is a refusal of the caller: 403. A body that could not be
+    // read is refused by its own status, see [`read`].)
+    let checked = |header: Option<&str>, asked: &Asked| {
+        hop(shared, node, header, asked, Some(named), log).map_err(|why| (StatusCode::FORBIDDEN, why))
+    };
     let Some(header) = header(&request) else {
         let asked = Asked {
             method: &method,
             path: &path,
             body: &[],
         };
-        return (request, hop(shared, node, None, &asked, Some(named), log));
+        return (request, checked(None, &asked));
     };
-    let (request, bytes, room) = match read(request).await {
+    let (request, bytes, room) = match read(request, &Rooms::peer(node)).await {
         Ok(read) => read,
         // (The body is gone: refused, whatever the setting.)
-        Err(why) => return (Request::new(Body::empty()), Err(why)),
+        Err(refused) => return (Request::new(Body::empty()), Err(refused)),
     };
     let asked = Asked {
         method: &method,
         path: &path,
         body: &bytes,
     };
-    let signed = hop(shared, node, Some(&header), &asked, Some(named), log);
+    let signed = checked(Some(&header), &asked);
     (
         request,
         signed.map(|signed| signed.map(|signed| signed.relayed(&method, &path, &bytes, room))),
@@ -800,9 +953,9 @@ pub async fn local(State(shared): State<Arc<Shared>>, request: Request, next: Ne
         request.extensions_mut().insert(caller);
         return next.run(request).await;
     };
-    let (mut request, bytes, room) = match read(request).await {
+    let (mut request, bytes, room) = match read(request, &Rooms::local()).await {
         Ok(read) => read,
-        Err(why) => return refused(StatusCode::PAYLOAD_TOO_LARGE, why),
+        Err((status, why)) => return refused(status, why),
     };
     let asked = Asked {
         method: &method,
@@ -946,6 +1099,102 @@ mod tests {
             path: "/v1/logs/Workload/default/web?follow=true",
             body: b"abc",
         }
+    }
+
+    /// A room of one MiB, held: what a relayed request keeps in [`Relay`].
+    fn test_room() -> Room {
+        let all = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap();
+        Room {
+            all,
+            node: None,
+            pages: 1,
+        }
+    }
+
+    /// A request that declares `length` bytes of body and never sends them.
+    fn stalled(length: &str) -> Request {
+        let body = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+        Request::builder()
+            .method("POST")
+            .uri("/v1/apply")
+            .header(axum::http::header::CONTENT_LENGTH, length)
+            .body(Body::from_stream(body))
+            .unwrap()
+    }
+
+    /// A signed body that says it is `length` bytes and is `body`.
+    fn sent(method: &str, length: Option<&str>, body: Body) -> Request {
+        let mut request = Request::builder().method(method).uri("/v1/apply");
+        if let Some(length) = length {
+            request = request.header(axum::http::header::CONTENT_LENGTH, length);
+        }
+        request.body(body).unwrap()
+    }
+
+    /// A stalled body holds its room only until its deadline, and then it is refused as one
+    /// that was not sent: the read gives its room back and returns.
+    #[tokio::test]
+    async fn a_stalled_signed_body_is_let_go_and_its_room_given_back() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), read(stalled("100663296"), &rooms));
+        let refused = read.await.expect("a stalled body is never let go");
+        assert!(refused.is_err(), "a body that never arrives is refused");
+        assert_eq!(rooms.all.available_permits(), ROOM, "its room is given back");
+    }
+
+    /// A signed GET has no body: it holds one MiB of the room, not the [`LIMIT`] it would hold
+    /// where no length is said, so two of them do not wait for each other.
+    #[tokio::test]
+    async fn a_signed_get_with_no_body_holds_one_mib_not_the_limit() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let (_, _, room) = read(sent("GET", None, Body::empty()), &rooms).await.unwrap();
+        assert_eq!((room.pages, rooms.all.available_permits()), (1, ROOM - 1));
+    }
+
+    /// A chunked body that says no length holds the one MiB it turns out to be once it is read.
+    #[tokio::test]
+    async fn a_small_chunked_body_gives_back_the_room_it_does_not_use() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let (_, bytes, room) = read(sent("POST", None, Body::from("abc")), &rooms).await.unwrap();
+        assert_eq!(&bytes[..], b"abc");
+        assert_eq!((room.pages, rooms.all.available_permits()), (1, ROOM - 1));
+    }
+
+    /// A peer node that stalls its large bodies fills only its own share of the TLS port's room:
+    /// the admin's socket and the other nodes still have theirs, and a stalled one is let go.
+    #[tokio::test]
+    async fn a_stalled_peer_holds_only_its_share_and_the_admin_keeps_the_room() {
+        let tls = Arc::new(tokio::sync::Semaphore::new(ROOM));
+        let share = Arc::new(tokio::sync::Semaphore::new(PER_NODE));
+        let peer = Rooms {
+            all: tls.clone(),
+            node: Some(share.clone()),
+        };
+        let _stalled = tokio::spawn(async move {
+            let _held = read(stalled("100663296"), &peer).await;
+        });
+        let small = sent("POST", Some("2"), Body::from("ab"));
+        let local = Rooms::local();
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(1), read(small, &local)).await;
+        let answered = answered.expect("the admin's socket is not held by a peer's stalled body");
+        assert!(answered.is_ok());
+        let other = Rooms {
+            all: tls.clone(),
+            node: Some(Arc::new(tokio::sync::Semaphore::new(PER_NODE))),
+        };
+        let small = sent("POST", Some("2"), Body::from("ab"));
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(1), read(small, &other)).await;
+        let answered = answered.expect("another node is not held by a peer's stalled body");
+        assert!(answered.is_ok());
     }
 
     /// The header, signed by `sign` over `message` (as [`bytes`] makes it, or changed).
@@ -1796,6 +2045,43 @@ mod tests {
         applies(vec![identity])
     }
 
+    /// (T-1407) A certificate for a key the person made: the admin signs the public key as the
+    /// body, and the Identity taken must carry that key and no other. A body that is not a
+    /// P-256 key, or an Identity with another key than the body's, is refused.
+    #[test]
+    fn access_certificate_route_takes_the_key_the_body_sent_and_no_other() {
+        let theirs = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let theirs = theirs.public_key_pem();
+        let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let other = other.public_key_pem();
+        let body = serde_json::json!({ "publicKey": theirs }).to_string();
+        let good = certificate_entry(
+            "alice",
+            1,
+            body.as_bytes(),
+            body.as_bytes(),
+            certified_identity("alice", &theirs),
+        );
+        let mut one = required_store();
+        assert_eq!(feed(&mut one, std::slice::from_ref(&good)), [true]);
+        assert_eq!(one.get("Identity/alice").unwrap().spec["publicKey"], theirs.as_str());
+        // Another key in the Identity than the body's: refused.
+        let swapped = certificate_entry(
+            "alice",
+            2,
+            body.as_bytes(),
+            body.as_bytes(),
+            certified_identity("alice", &other),
+        );
+        let mut two = required_store();
+        assert_eq!(feed(&mut two, &[swapped]), [false]);
+        // A body that is not a P-256 key: refused, whatever the Identity says.
+        let junk = b"{\"publicKey\":\"not a key\"}";
+        let junk = certificate_entry("alice", 3, junk, junk, certified_identity("alice", "not a key"));
+        let mut three = required_store();
+        assert_eq!(feed(&mut three, &[junk]), [false]);
+    }
+
     /// The certificate route's entry, signed by the admin, is taken on every node alike and
     /// the Identity has its key; a forged or changed one, or another sort of entry on its path, is not.
     #[test]
@@ -1937,7 +2223,7 @@ mod tests {
             path: path.into(),
             body: axum::body::Bytes::new(),
             who: Caller::Admin,
-            room: Arc::new(HOLDING.try_acquire_many(1).unwrap()),
+            room: Arc::new(test_room()),
         };
         let cert = relay("POST", "/v1/identities/alice/certificate");
         let identity = certified_identity("alice", "k");
@@ -1991,7 +2277,7 @@ mod tests {
                     path: path.into(),
                     body: axum::body::Bytes::copy_from_slice(body),
                     who: Caller::Admin,
-                    room: Arc::new(HOLDING.try_acquire_many(1).unwrap()),
+                    room: Arc::new(test_room()),
                 }),
             }
         };
@@ -2119,7 +2405,7 @@ mod tests {
                     path: "/v1/apply".into(),
                     body: axum::body::Bytes::copy_from_slice(body),
                     who: Caller::Admin,
-                    room: Arc::new(HOLDING.try_acquire_many(1).unwrap()),
+                    room: Arc::new(test_room()),
                 }),
             }
         };

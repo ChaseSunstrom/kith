@@ -389,7 +389,7 @@ const WORKER_BURST: f64 = 50.0;
 
 /// How long a worker's write may take to send (its buffer is held meanwhile); a moment in
 /// tests, which send one that never ends.
-const BODY_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+pub(crate) const BODY_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
 /// What a worker's write of `bytes` counts for against [`WORKER_RATE`].
 fn cost(bytes: usize) -> f64 {
@@ -541,6 +541,49 @@ pub(crate) fn wait_of(reply: &reqwest::Response) -> Duration {
 /// The header by which a control node that passes a worker's write on says whose it is: the
 /// leader holds it to that worker's list, not to the control node's (`held`).
 pub(crate) const WORKER: &str = "x-kith-worker";
+
+/// The header a node sends with its own signed entry: the index it had applied. The leader
+/// admits the entry (`admitted`) on a store that has that index, so a write it would refuse is
+/// refused before it is logged (T-1537).
+pub(crate) const APPLIED: &str = "x-kith-applied";
+
+/// Whether the leader admits the signed entry `command` before it is logged, as every node admits
+/// it at its apply ([`access_sign::admit`], on this cluster's id). The store is first waited for,
+/// bounded by [`PATIENCE`], to have the index the sender had applied ([`APPLIED`]). Then: the
+/// certificate route's entry (`certificate`) is taken only on this check, so it is always made;
+/// a node's own write is checked only where the store has that index. Any other is proposed as
+/// before, and the apply decides, as a store that is behind would refuse a valid write.
+async fn admit_before_logging(
+    shared: &Shared,
+    headers: &axum::http::HeaderMap,
+    command: &Command,
+    certificate: bool,
+) -> Result<(), String> {
+    let applied = headers
+        .get(APPLIED)
+        .and_then(|index| index.to_str().ok()?.parse::<u64>().ok());
+    let caught_up = match applied {
+        Some(index) => {
+            let caught_up = shared.raft.wait(Some(PATIENCE));
+            caught_up
+                .applied_index_at_least(Some(index), "the sender's applied index")
+                .await
+                .is_ok()
+        }
+        None => false,
+    };
+    if !caught_up && !certificate {
+        return Ok(());
+    }
+    let cluster = shared
+        .cluster
+        .as_ref()
+        .ok_or("this kithd is not part of a cluster: nothing is signed for it")?;
+    let id = pki::fingerprint(&cluster.me.ca)?;
+    let leader = shared.raft.metrics().borrow().id;
+    let state = shared.store.lock().expect("a handler panicked holding the store");
+    access_sign::admit(&state.store, &id, command, leader)
+}
 
 fn from_worker(shared: &Shared, name: &str, command: Command) -> Result<Option<Command>, String> {
     if matches!(&command, Command::Patch { statuses } if statuses.is_empty()) {
@@ -717,6 +760,13 @@ async fn write(
                 {
                     None
                 }
+                // (T-1438) The admin's certificate for a person's key, which a control node that does
+                // not lead passed on: admitted below, before it is logged.
+                Command::Signed { ref path, .. }
+                    if who == Some(Caller::Admin) && access_sign::certificate_of(path).is_some() =>
+                {
+                    None
+                }
                 Command::Signed { .. } => {
                     Some("a signed entry: only the leader writes them, from the request it checked")
                 }
@@ -737,15 +787,35 @@ async fn write(
                 Err(why) => return Json(Some((Err::<Done, _>(Error::Invalid(why)), 0u64))).into_response(),
             },
         };
-        let signed = match signer(&shared, &peer, &headers, &uri, &bytes, who.as_ref()) {
-            Ok(signed) => signed,
-            Err(why) => {
-                let caller = who.clone().unwrap_or_else(|| Caller::Node(sent_by(&peer)));
-                shared
-                    .audit
-                    .record(&caller, "write", vec![uri.path().into()], Err(why.clone()));
-                return Json(Some((Err::<Done, _>(Error::Invalid(why)), 0u64))).into_response();
-            }
+        // A signed entry is admitted here before it is logged, as every node admits it at its apply
+        // (`admit_before_logging`). The certificate route's entry carries the admin's signature, which
+        // that checks, so it is not checked again as a request here.
+        let certificate =
+            matches!(&command, Command::Signed { path, .. } if access_sign::certificate_of(path).is_some());
+        let admitted = match &command {
+            Command::Signed { .. } => admit_before_logging(&shared, &headers, &command, certificate).await,
+            _ => Ok(()),
+        };
+        if let Err(why) = admitted {
+            let caller = who.clone().unwrap_or_else(|| Caller::Node(sent_by(&peer)));
+            let why = format!("refused: a signed entry: {why}");
+            shared
+                .audit
+                .record(&caller, "write", vec![uri.path().into()], Err(why.clone()));
+            return Json(Some((Err::<Done, _>(Error::Invalid(why)), 0u64))).into_response();
+        }
+        let signed = match certificate {
+            true => None,
+            false => match signer(&shared, &peer, &headers, &uri, &bytes, who.as_ref()) {
+                Ok(signed) => signed,
+                Err(why) => {
+                    let caller = who.clone().unwrap_or_else(|| Caller::Node(sent_by(&peer)));
+                    shared
+                        .audit
+                        .record(&caller, "write", vec![uri.path().into()], Err(why.clone()));
+                    return Json(Some((Err::<Done, _>(Error::Invalid(why)), 0u64))).into_response();
+                }
+            },
         };
         // On a task of its own: a sender that hangs up neither lets go of the turn while the
         // write is on its way nor stops it.
@@ -1043,8 +1113,12 @@ impl Shared {
                 Err(_) => return Err(no_majority(refused)),
             };
             if let Some((id, leader)) = leader {
+                // (The certificate route's entry is passed on as signed, as a node's own write is: the
+                // leader checks its signature. Any other route's is passed on as it came, below.)
+                let as_signed = own_signed
+                    || matches!(&entry, Command::Signed { path, .. } if access_sign::certificate_of(path).is_some());
                 match self
-                    .forward(id, &leader, if own_signed { &entry } else { &command }, who)
+                    .forward(id, &leader, if as_signed { &entry } else { &command }, who)
                     .await
                 {
                     Forward::Done(reply, index) => return reply.map(|done| (done, index)),
@@ -1108,25 +1182,24 @@ impl Shared {
         // leader would take it as none, with no signature checked there. (The barrier, an empty
         // Patch, is this node's own: `relayed`.)
         let barrier = matches!(command, Command::Patch { statuses } if statuses.is_empty());
-        if access_sign::current().is_some() && !barrier {
-            // (The certificate route is signed but never passed on: the CA node writes the Identity
-            // with the key it made, and answers only while it leads.)
-            let certificate = access_sign::current()
-                .and_then(|signed| signed.relay)
-                .is_some_and(|relay| access_sign::certificate_of(&relay.path).is_some());
-            let why = match certificate {
-                true => {
-                    "refused: the certificate route answers only on the CA node while it leads, and is \
-                         not passed on to the leader; ask the CA node once it leads"
-                }
-                false => {
-                    "refused: a signed request's change that is not passed on as it came (the route is \
-                          not one the leader checks the signature of); send it to the leader directly"
-                }
-            };
+        // (The certificate route's entry is the admin's signed entry, which the leader admits itself
+        // (`admit_before_logging`): it is sent to the leader as an entry, not as the request.)
+        let certificate =
+            matches!(command, Command::Signed { path, .. } if access_sign::certificate_of(path).is_some());
+        if access_sign::current().is_some() && !barrier && !certificate {
+            let why = "refused: a signed request's change that is not passed on as it came (the route is \
+                       not one the leader checks the signature of); send it to the leader directly";
             return Forward::Failed(Error::Invalid(why.into()));
         }
         let mut call = access_sign::pass_on(client.post(format!("https://{at}/v1/raft/write")));
+        // The index this node had applied, with its own or the certificate's signed entry: the leader
+        // admits it on a store that has that index (`admit_before_logging`, T-1537).
+        if matches!(command, Command::Signed { .. }) {
+            let applied = self.raft.metrics().borrow().last_applied.map(|id| id.index);
+            if let Some(index) = applied {
+                call = call.header(APPLIED, index.to_string());
+            }
+        }
         // Whose write it is, for the leader to decide again in the log's order (`write`): an
         // Identity's, the local socket's (an admin's), or a worker's that this node passed on.
         match who {
@@ -3172,6 +3245,174 @@ mod tests {
             }
             assert_eq!(format(&shared), now, "the format moved only by the leader");
         }
+    }
+
+    /// The store at format 4, with the admin's Cluster (the key of the seed 7 Ed25519 pair the
+    /// tests sign with).
+    async fn admin_cluster(shared: &Shared) {
+        for mark in [Command::Mark, Command::MarkSigned, Command::MarkChecked] {
+            shared.write(mark).await.unwrap();
+        }
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{name: home}}\nspec: {{adminKey: {}}}\n",
+            pki::hex(ring::signature::KeyPair::public_key(&key).as_ref())
+        );
+        let resources = kith_api::Resource::from_source(&text)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        shared
+            .write(Command::Apply {
+                resources,
+                at: kith_api::store::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The log's last index, as the leader has it.
+    fn last_log(shared: &Shared) -> Option<u64> {
+        shared.raft.metrics().borrow().last_log_index
+    }
+
+    /// (T-1438) A certificate the admin signed for a person's key, that a control node which does
+    /// not lead passes on, is taken by the leader: the Identity has the key. A signature over other
+    /// bytes, and a nonce used before, are refused before anything is logged.
+    #[tokio::test]
+    async fn a_certificate_the_admin_signed_is_taken_when_a_control_node_passes_it_on() {
+        use crate::cluster::pinned_peer::{at, node};
+        use crate::cluster::{Cluster, listen, node_router};
+        let (shared, ca) = leading("cert-relay", &["cert-relay-f"]).await;
+        admin_cluster(&shared).await;
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = listen(tcp, pki::server_config(&node(&ca, "cert-relay-c")).unwrap()).unwrap();
+        let app = node_router(shared.clone()).into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let client = Cluster::new(node(&ca, "cert-relay-f"), None).unwrap();
+        let client = client.to(&at("cert-relay-c", &address, None)).unwrap();
+        let url = format!("https://{address}/v1/raft/write");
+        let send = |command: Command, headers: &[(&str, &str)]| {
+            let mut call = client.post(&url).json(&command);
+            for (name, value) in headers {
+                call = call.header(*name, *value);
+            }
+            async move {
+                let said = call.send().await.unwrap().text().await.unwrap();
+                serde_json::from_str::<Option<(Reply, u64)>>(&said).unwrap_or_else(|e| panic!("{e}: {said}"))
+            }
+        };
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem();
+        let path = "/v1/identities/alice/certificate";
+        let body = serde_json::json!({ "publicKey": key }).to_string();
+        let cluster = pki::fingerprint(&shared.cluster.as_ref().unwrap().me.ca).unwrap();
+        let admin = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let entry = |nonce: &str, signed_body: &str| {
+            let asked = access_sign::Asked {
+                method: "POST",
+                path,
+                body: signed_body.as_bytes(),
+            };
+            let message = access_sign::bytes(&cluster, "*", &asked, "local socket", 4_000_000_000, nonce);
+            let sig = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                admin.sign(message.as_bytes()).as_ref(),
+            );
+            let header = format!("v1; who=local socket; target=*; expires=4000000000; nonce={nonce}; sig={sig}");
+            let mut alice = shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get("Identity/alice")
+                .unwrap()
+                .clone();
+            alice.spec["publicKey"] = key.clone().into();
+            Command::Signed {
+                header,
+                method: "POST".into(),
+                path: path.into(),
+                body: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body.as_bytes()),
+                command: Box::new(Command::Apply {
+                    resources: vec![alice],
+                    at: 0,
+                }),
+            }
+        };
+        let from_admin = [(access::FOR, "local socket")];
+        let said = send(entry("00112233445566778899aabbccddee01", &body), &from_admin).await;
+        assert!(matches!(said, Some((Ok(_), index)) if index > 0), "{said:?}");
+        let held = shared.store.lock().unwrap().store.get("Identity/alice").unwrap().spec["publicKey"].clone();
+        assert_eq!(held, key.as_str(), "the Identity has the key the person made");
+
+        let before = last_log(&shared);
+        let forged = entry("00112233445566778899aabbccddee02", r#"{"publicKey":"someone else"}"#);
+        let said = send(forged, &from_admin).await;
+        assert!(
+            matches!(said, Some((Err(_), 0))),
+            "a forged certificate is refused: {said:?}"
+        );
+        assert_eq!(last_log(&shared), before, "and nothing of it is logged");
+        let replayed = entry("00112233445566778899aabbccddee01", &body);
+        let said = send(replayed, &from_admin).await;
+        assert!(
+            matches!(said, Some((Err(_), 0))),
+            "a nonce used before is refused: {said:?}"
+        );
+        assert_eq!(last_log(&shared), before, "and nothing of it is logged");
+    }
+
+    /// (T-1537) A control node's own signed write that the leader would refuse is refused before
+    /// it is logged, when the node says how far it has applied (`x-kith-applied`): the log does not
+    /// grow for it.
+    #[tokio::test]
+    async fn a_nodes_own_signed_write_is_checked_before_it_is_logged() {
+        use crate::cluster::pinned_peer::{at, node};
+        use crate::cluster::{Cluster, listen, node_router};
+        let (shared, ca) = leading("own-check", &["own-check-f"]).await;
+        admin_cluster(&shared).await;
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = listen(tcp, pki::server_config(&node(&ca, "own-check-c")).unwrap()).unwrap();
+        let app = node_router(shared.clone()).into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let client = Cluster::new(node(&ca, "own-check-f"), None).unwrap();
+        let client = client.to(&at("own-check-c", &address, None)).unwrap();
+        let url = format!("https://{address}/v1/raft/write");
+        let applied = shared.raft.metrics().borrow().last_applied.map_or(0, |id| id.index);
+        let bad = Command::Signed {
+            header: "v1; who=node:own-check-f; target=*; expires=4000000000; nonce=00112233445566778899aabbccddee03; sig=AAAA"
+                .into(),
+            method: "POST".into(),
+            path: "/v1/apply".into(),
+            body: String::new(),
+            command: Box::new(Command::Patch { statuses: vec![] }),
+        };
+        let before = last_log(&shared);
+        let said: Option<(Reply, u64)> = client
+            .post(&url)
+            .json(&bad)
+            .header("x-kith-applied", applied.to_string())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(said, Some((Err(_), 0))), "{said:?}");
+        assert_eq!(
+            last_log(&shared),
+            before,
+            "a write the leader would refuse is not logged"
+        );
+        // Without the header the leader cannot check it on a store the node has applied, so it is
+        // proposed as before, and the apply refuses it (the log grows): nothing is refused that was not.
+        let said: Option<(Reply, u64)> = client.post(&url).json(&bad).send().await.unwrap().json().await.unwrap();
+        assert!(matches!(said, Some((Err(_), index)) if index > 0), "{said:?}");
     }
 
     /// A write passed on to a node that does not lead (any more) is not decided there, on a
