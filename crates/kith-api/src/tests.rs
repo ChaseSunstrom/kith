@@ -850,6 +850,68 @@ fn replay_takes_a_dotted_service_an_older_binary_logged() {
     assert!(store.get("Service/db.prod/db-0").is_some());
 }
 
+/// A DNS zone under the cluster's own names, and a Backup that runs more often than an hour, are
+/// refused when submitted (`submitted_by_node`), not in `validated`: replay takes one an older
+/// binary logged, as the zone's records are refused where they are served (dns.rs).
+#[test]
+fn a_zone_under_the_clusters_names_and_a_fast_backup_are_refused_when_submitted() {
+    let read = |kind: &str, spec: &str| {
+        let text = format!("apiVersion: kith.dev/v1\nkind: {kind}\nmetadata: {{ name: n }}\nspec: {spec}\n");
+        let docs = Resource::from_source(&text).and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>());
+        docs.map_err(|e| e.msg)
+    };
+    let submit = |kind: &str, spec: &str| -> Result<(), String> {
+        read(kind, spec)?.iter().try_for_each(|resource| resource.submitted_by_node())
+    };
+    submit("DNSZone", "{ domain: home.example }").unwrap();
+    for domain in ["cluster.local", "svc.cluster.local", "Cluster.Local"] {
+        let said = submit("DNSZone", &format!("{{ domain: {domain} }}")).unwrap_err();
+        assert!(said.contains("cluster.local"), "{domain}: {said}");
+    }
+    // (`local` itself is a LAN's default domain, not the cluster's.)
+    submit("DNSZone", "{ domain: local }").unwrap();
+    submit("Backup", "{ volume: data, every: 1h }").unwrap();
+    submit("Backup", "{ volume: data, every: 24h }").unwrap();
+    for every in ["1s", "59m"] {
+        let said = submit("Backup", &format!("{{ volume: data, every: {every} }}")).unwrap_err();
+        assert!(said.contains("every:") && said.contains("hour"), "{every}: {said}");
+    }
+    // Replay takes what an older binary logged: the zone and the fast backup are stored as they were.
+    let logged = |kind: &str, spec: &str| read(kind, spec).unwrap().remove(0);
+    let mut store = Store::default();
+    store
+        .apply_all(vec![logged("DNSZone", "{ domain: cluster.local }"), logged("Backup", "{ volume: data, every: 1s }")])
+        .unwrap();
+    assert!(store.list(Some("DNSZone")).count() == 1 && store.list(Some("Backup")).count() == 1);
+}
+
+/// Ingress from an IPv4 cidr is allowed (a LAN client of a published port comes from IPv4); a
+/// cidr that cannot be read is still refused when submitted.
+#[test]
+fn a_network_policy_takes_an_ipv4_ingress_cidr_and_refuses_one_it_cannot_read() {
+    let policy = |ingress: &str| Resource {
+        api_version: API_VERSION.into(),
+        kind: "NetworkPolicy".into(),
+        metadata: serde_json::from_value(json!({ "name": "p" })).unwrap(),
+        spec: serde_json::from_str(&format!("{{ \"ingress\": [{ingress}] }}")).unwrap(),
+        status: None,
+    };
+    for ok in [
+        r#"{ "action": "deny", "peers": [{ "cidr": "203.0.113.0/24" }] }"#,
+        r#"{ "action": "allow", "peers": [{ "cidr": "10.0.0.0/8" }], "ports": [8080] }"#,
+        r#"{ "action": "allow", "peers": [{ "cidr": "fd00::/8" }] }"#,
+    ] {
+        policy(ok).submitted_by_node().unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for bad in [
+        r#"{ "action": "deny", "peers": [{ "cidr": "nonsense" }] }"#,
+        r#"{ "action": "allow", "peers": [{ "cidr": "::ffff:10.0.0.0/104" }] }"#,
+        r#"{ "action": "allow", "peers": [{ "cidr": "10.0.0.0/33" }] }"#,
+    ] {
+        assert!(policy(bad).submitted_by_node().is_err(), "{bad}");
+    }
+}
+
 /// Replay takes a NetworkPolicy an older binary logged with a cidr that cannot be read: refused
 /// when submitted (`submitted`), not in `validated`, or the policy would vanish on replay and
 /// the pods it holds would be open. (The enforcer keeps everybody out for it.)
@@ -2405,7 +2467,7 @@ fn storage_limit_is_bytes_a_container_may_write() {
 }
 
 /// An Exit names its node, its Secret and the namespaces that may use it; a pod leaves by
-/// one only as a Workload's pod of containers, and only a pod publishes a port, from 1024.
+/// one only as a Workload's pod of containers, and only a pod publishes a port.
 /// A build that knows no `exit` refuses a template that names one (unknown fields are
 /// errors), so no older node runs such a pod with the node's own way out.
 #[test]
@@ -2456,6 +2518,9 @@ fn an_exit_and_a_published_port_are_checked() {
     let both = "{ port: 6881, publish: true }, { port: 6881, protocol: udp, publish: true }";
     read("Workload", &template("pod: true,", both)).unwrap();
     read("NodeWorkload", &template("pod: true,", "{ port: 8080, publish: true }")).unwrap();
+    // (Ports below 1024 are asked for at apply too: whether this node publishes one is its own policy's, at start.)
+    read("Workload", &template("pod: true,", "{ port: 80, publish: true }")).unwrap();
+    read("Workload", &template("pod: true,", "{ port: 53, protocol: udp, publish: true }")).unwrap();
     for (kind, bad, why) in [
         ("Workload", template("exit: vpn,", ""), "exit: only a `pod`"),
         ("Workload", template("pod: true, exit: Vpn,", ""), "exit: invalid name"),
@@ -2481,8 +2546,8 @@ fn an_exit_and_a_published_port_are_checked() {
         ),
         (
             "Workload",
-            template("pod: true,", "{ port: 80, publish: true }"),
-            "only ports from 1024",
+            template("pod: true,", "{ port: 0, publish: true }"),
+            "publish: port 0 is no port",
         ),
         (
             "Workload",
