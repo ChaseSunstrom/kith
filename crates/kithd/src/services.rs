@@ -353,7 +353,13 @@ pub fn admits(store: &Store, workload: &str, node: Option<&str>, from: IpAddr, p
                 if !allow && unreadable(peer, Some(from)) {
                     return true;
                 }
-                let here = peer.node.as_deref().is_none_or(|name| Some(name) == node);
+                let here = match peer.node.as_deref() {
+                    None => true,
+                    // (A LAN client of a published port is named by no node: a deny by one keeps it out,
+                    // and an allow admits it by none.)
+                    Some(_) if node.is_none() && from.is_ipv4() => !allow,
+                    Some(name) => Some(name) == node,
+                };
                 let there = peer.cidr.as_deref().is_none_or(|cidr| within_cidr(cidr, from));
                 here && there && (told_apart(peer) || !allow)
             };
@@ -463,26 +469,40 @@ fn stray_served(proxy: &Proxy, from: IpAddr) -> bool {
     proxy.takes(from, true)
 }
 
-/// What this node holds of a policy's egress rules, beyond the policy: `root` (kithd is root, the
-/// only one that writes them), and `selects_unheld` (the policy selects a Workload or Job with an
-/// exec or VM template, whose pods are not held: [`selects_unheld`]).
+/// What this node holds of a policy, beyond the policy: `root` (kithd is root, the only one that
+/// writes its egress rules), `selects_unheld` (the policy selects a Workload or Job with an exec or
+/// VM template, whose pods are not held: [`selects_unheld`]), and `publishes` (it selects one that
+/// publishes a port: [`selects_publishing`]).
 #[derive(Clone, Copy)]
 struct Held {
     root: bool,
     selects_unheld: bool,
+    publishes: bool,
 }
 
-/// Whether `policy` selects a Workload or Job of its namespace with an exec or VM template: the
-/// egress rules are not written for those pods, so the policy's egress is not enforced for them.
-fn selects_unheld(store: &Store, policy: &Resource) -> bool {
+/// Whether `policy` selects a Workload or Job of its namespace whose template `holds` is true of.
+fn selects_template(store: &Store, policy: &Resource, holds: impl Fn(&kith_api::kinds::Template) -> bool) -> bool {
     let Ok(spec) = serde_json::from_value::<NetworkPolicySpec>(policy.spec.clone()) else {
         return false;
     };
     ["Workload", "Job"].into_iter().flat_map(|kind| store.list(Some(kind))).any(|target| {
         let has = |(label, value): (&String, &String)| target.metadata.labels.get(label) == Some(value);
-        let unheld = crate::controller::template_of(target)
-            .is_ok_and(|(template, _)| !template.exec.is_empty() || !template.vms.is_empty());
-        namespace(policy) == namespace(target) && spec.selector.iter().all(has) && unheld
+        let holds = crate::controller::template_of(target).is_ok_and(|(template, _)| holds(&template));
+        namespace(policy) == namespace(target) && spec.selector.iter().all(has) && holds
+    })
+}
+
+/// Whether `policy` selects a Workload or Job with an exec or VM template: the egress rules are not
+/// written for those pods, so the policy's egress is not enforced for them.
+fn selects_unheld(store: &Store, policy: &Resource) -> bool {
+    selects_template(store, policy, |t| !t.exec.is_empty() || !t.vms.is_empty())
+}
+
+/// Whether `policy` selects a Workload or Job that publishes a port (`publish: true`), whose LAN
+/// clients its ingress rules are matched against ([`admits`]).
+fn selects_publishing(store: &Store, policy: &Resource) -> bool {
+    selects_template(store, policy, |t| {
+        t.containers().any(|c| c.ports.iter().any(|p| p.publish == Some(true)))
     })
 }
 
@@ -521,6 +541,13 @@ fn policy_report(policy: &Resource, unsent: bool, held: Held) -> Value {
     }
     if !spec.egress.is_empty() && held.selects_unheld {
         gaps.push("egress not enforced for an exec or VM Workload or Job: its pods are not held");
+    }
+    // (A LAN client of a published port names no node: a deny by one keeps every such client out.)
+    let denies_node = spec.ingress.iter().any(|rule| {
+        rule.action != PolicyAction::Allow && rule.peers.iter().any(|peer| peer.node.is_some())
+    });
+    if held.publishes && denies_node {
+        gaps.push("a deny by node keeps every LAN client of a published port out: no node is named for one");
     }
     // (Egress is enforced for a Workload's pods, by `egress_of`'s rules: a pod it holds
     // reaches only what they allow, its DNS included.)
@@ -793,12 +820,10 @@ impl Proxy {
             if !link.is_down() && e.kind() == std::io::ErrorKind::ConnectionReset {
                 return Err(e);
             }
-            if e.kind() == std::io::ErrorKind::TimedOut {
-                // (A link that heard from its node since the asking is moving: its other streams'
-                // bytes are not held up by this one's late answer, so only this stream fails.)
-                if link.heard() != heard && !link.is_down() {
-                    return Err(e);
-                }
+            // (A link that heard from its node since the asking is moving: its other streams'
+            // bytes are not held up by this one's late answer, so it stays up. The asking is
+            // still `unanswered`: a client that spoke is Lost, one that did not goes on.)
+            if e.kind() == std::io::ErrorKind::TimedOut && link.heard() == heard {
                 link.close();
             }
             match unanswered(e, link.is_down() && attempt == 0, !early.is_empty()) {
@@ -1764,6 +1789,7 @@ pub async fn run(
                 let held = Held {
                     root,
                     selects_unheld: selects_unheld(&state.store, policy),
+                    publishes: selects_publishing(&state.store, policy),
                 };
                 reports.extend(policy_unsaid(policy, unsent, held).map(|fields| (policy.key(), fields)));
             }
@@ -2343,6 +2369,7 @@ mod tests {
     const ROOT_HELD: Held = Held {
         root: true,
         selects_unheld: false,
+        publishes: false,
     };
 
     /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
@@ -2770,7 +2797,7 @@ spec:
         let ingress = "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: p }\nspec:\n  selector: { app: web }\n  ingress: [{ action: allow, peers: [{ cidr: 'fd00::/8' }] }]\n";
         let state = |store: &Store, root: bool| {
             let policy = store.get("NetworkPolicy/default/p").unwrap();
-            let held = Held { root, selects_unheld: selects_unheld(store, policy) };
+            let held = Held { root, selects_unheld: selects_unheld(store, policy), publishes: selects_publishing(store, policy) };
             policy_report(policy, false, held)["state"].clone()
         };
         let on_pods = stored(pod, egress);
@@ -2801,6 +2828,38 @@ spec:
         assert!(!admits(&store, web, None, ip("203.0.113.9"), 8080), "the LAN client it denies");
         assert!(admits(&store, web, None, ip("192.0.2.7"), 8080), "a LAN client it does not");
         assert!(!admits(&store, web, None, ip("fd12:3456:789a:1::5"), 8080), "a mesh caller stays denied");
+    }
+
+    /// A deny by node names no node a LAN client of a published port comes from, so it keeps every
+    /// such client out, and the status says `partial` for a Workload that publishes. A mesh caller
+    /// is still told by its node, and a policy with no published port is enforced as before.
+    #[test]
+    fn a_deny_by_node_fails_closed_for_a_published_port_and_says_so() {
+        let mut store = Store::default();
+        for source in [
+            "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web, labels: { app: web } }\nspec:\n  template:\n    pod: true\n    containers: [{ name: main, image: example.org/web, ports: [{ port: 8080, publish: true }] }]\n",
+            "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: p }\nspec:\n  selector: { app: web }\n  ingress: [{ action: deny, peers: [{ node: b }] }, { action: allow }]\n",
+        ] {
+            for resource in Resource::from_source(source).unwrap() {
+                store.put(resource.unwrap());
+            }
+        }
+        let web = "Workload/default/web";
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        assert!(!admits(&store, web, None, ip("192.0.2.7"), 8080), "a LAN client of the port is kept out");
+        assert!(!admits(&store, web, Some("b"), ip("fd12:3456:789a:1::5"), 8080), "the mesh's node b is denied");
+        assert!(admits(&store, web, Some("c"), ip("fd12:3456:789a:1::6"), 8080), "a mesh node that is not denied");
+        let policy = store.get("NetworkPolicy/default/p").unwrap();
+        let held = Held {
+            root: true,
+            selects_unheld: false,
+            publishes: selects_publishing(&store, policy),
+        };
+        let report = policy_report(policy, false, held);
+        assert_eq!(report["state"], "partial", "{report}");
+        assert!(report["message"].as_str().unwrap_or_default().contains("by node"), "{report}");
+        let no_publish = Held { publishes: false, ..held };
+        assert_eq!(policy_report(policy, false, no_publish)["state"], "enforced");
     }
 
     /// A stray (the ingress passed on what is not a node's own address) is served for a mesh
@@ -4740,6 +4799,88 @@ spec:
         assert_eq!(say_on(stream, " and two").await, "a:spoken and two");
         assert_eq!(connections.load(Ordering::Relaxed), 2);
         assert!(!link_of(&proxy).is_down());
+    }
+
+    /// A node that takes a link (`link\n`, answered `+`), and answers its streams by what they ask
+    /// for: `tick` is answered and sent a tick every tenth of a second; `hang` is held open and never
+    /// answered, so the asking times out at [`CONNECT`] (a node that resets it at [`FOUND`] would not
+    /// reach that).
+    async fn holding_node() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut from, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut link_line = [0; 5];
+                    from.read_exact(&mut link_line).await.unwrap();
+                    from.write_all(b"+").await.unwrap();
+                    let (link, mut incoming) = link::link(from, false);
+                    let mut held = Vec::new();
+                    while let Some(mut stream) = incoming.accept().await {
+                        let asked = stream.rx.read().await.ok().flatten().unwrap_or_default();
+                        let asked = String::from_utf8_lossy(&asked).into_owned();
+                        if asked.contains("hang") {
+                            held.push(stream);
+                        } else {
+                            tokio::spawn(async move {
+                                if stream.tx.write(b"+").await.is_err() {
+                                    return;
+                                }
+                                while stream.tx.write(b"t").await.is_ok() {
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                            });
+                        }
+                    }
+                    drop((link, held));
+                });
+            }
+        });
+        at
+    }
+
+    /// Whether the stream has a frame of the other end's within two seconds.
+    async fn ticked(stream: &mut link::Stream) -> bool {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.rx.read()).await,
+            Ok(Ok(Some(_)))
+        )
+    }
+
+    /// One stream of a link keeps receiving data while a second asking is never answered. The
+    /// link is not closed for that one late answer, so the first stream survives. The second fails
+    /// alone: [`Reached::Lost`] when the client spoke (its bytes go to no other replica), and an
+    /// error, so that the next backend is tried, when it did not.
+    #[tokio::test]
+    async fn a_late_answer_fails_only_its_own_stream_while_the_link_carries_on() {
+        let node = holding_node().await;
+        let proxy = proxy_to_b("link-late", json!({ "port": 1, "kept": true, "link": true }), node).await;
+        let Ok(Reached::Linked(mut ticks)) = proxy.reach(&on_b("tick"), b"").await else {
+            panic!("not a stream of a link");
+        };
+        assert!(ticked(&mut ticks).await, "the first stream receives");
+        let ticking = async {
+            let mut count = 0;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && ticked(&mut ticks).await {
+                count += 1;
+            }
+            count
+        };
+        let silent_asking = on_b("hang");
+        let (silent, count) = tokio::join!(proxy.reach(&silent_asking, b""), ticking);
+        assert!(silent.is_err(), "a client that said nothing goes to the next backend");
+        assert!(count > 10, "the first stream kept receiving while the second waited: {count}");
+        assert!(!link_of(&proxy).is_down(), "one late answer does not close the link");
+        assert!(ticked(&mut ticks).await, "the first stream survives the late answer");
+        let spoken = proxy.reach(&on_b("hang"), b"spoken").await;
+        assert!(
+            matches!(spoken, Ok(Reached::Lost)),
+            "spoken: ok={} err={:?}",
+            spoken.is_ok(),
+            spoken.as_ref().err().map(|e| e.to_string())
+        );
+        assert!(!link_of(&proxy).is_down() && ticked(&mut ticks).await);
     }
 
     /// A link that goes down with a client's bytes on it ends that client's connection as a

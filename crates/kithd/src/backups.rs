@@ -90,11 +90,16 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
                 } else if let Some(wait) = wait {
                     now.saturating_sub(since) >= wait
                 } else {
-                    now.saturating_sub(since) >= BACKUP_MIN_EVERY
+                    // (Whole minutes, so that an hourly schedule stays hourly. An instant the minimum
+                    // holds back is not lost: rounds before it has passed do not move `checked` past
+                    // it, so it is scanned from the last copy once the minimum has passed.)
+                    let minutes = (now / 60).saturating_sub(since / 60);
+                    let from = if checked >= since + BACKUP_MIN_EVERY { checked } else { since };
+                    minutes >= BACKUP_MIN_EVERY / 60
                         && spec
                             .schedule
                             .as_deref()
-                            .is_some_and(|text| scheduled(text, since.max(checked), now))
+                            .is_some_and(|text| scheduled(text, from, now))
                 }
             });
         if !ready {
@@ -1559,6 +1564,40 @@ mod tests {
         let minutely = stored(json!({"volume":"data","schedule":"* * * * *"}));
         assert!(due(&minutely, "a", 100 + 60).is_empty(), "a schedule runs once an hour at most");
         assert_eq!(due(&minutely, "a", 100 + BACKUP_MIN_EVERY).len(), 1);
+    }
+
+    /// A schedule's instant that falls inside the minimum since the last copy is delayed until the
+    /// minimum has passed, not lost. Rounds are ten seconds apart, `checked` moving as `run` moves
+    /// it, and each copy made becomes the last one. An hourly schedule stays hourly; a daily one
+    /// still runs after a copy made by hand.
+    #[test]
+    fn a_schedule_held_back_by_the_minimum_is_delayed_not_lost() {
+        let rounds = |mut store: Store, from: u64, to: u64| -> Vec<u64> {
+            let (mut checked, mut made) = (0, Vec::new());
+            for now in (from..to).step_by(10) {
+                let jobs = due_after(&store, "a", checked, now);
+                checked = now;
+                if !jobs.is_empty() {
+                    made.push(now);
+                    let status = json!({ "backups": [{ "at": now }] });
+                    store.set_status("Backup/default/nightly", Some(status)).unwrap();
+                }
+            }
+            made
+        };
+        let scheduled_as = |status: Value, schedule: &str| {
+            let mut store = store(status);
+            let mut backup = store.get("Backup/default/nightly").unwrap().clone();
+            backup.spec = json!({"volume":"data","schedule":schedule});
+            store.apply(backup).unwrap();
+            store
+        };
+        // The last copy at 11:00:07; rounds on the 3 s grid, so 12:00:03 is 3596 s after it.
+        let hourly = scheduled_as(json!({"backups":[{"at":39607}]}), "0 * * * *");
+        assert_eq!(rounds(hourly, 39613, 46820), vec![43203, 46803]);
+        // A manual copy at 02:30; the 03:00 copy is held back until 03:30, then made.
+        let daily = scheduled_as(json!({"backups":[{"at":9000}]}), "0 3 * * *");
+        assert_eq!(rounds(daily, 9003, 12700), vec![12603]);
     }
 
     #[test]

@@ -424,7 +424,7 @@ spec:
   app must listen on `0.0.0.0`, not 127.0.0.1 alone, and sees each client as the pod's own address.
   - A port belongs to the first pod of a namespace that has it; another of the same namespace
     waits, one of another namespace is refused. At most 8 ports a pod and 64 a node, none below
-    1024 unless the node's policy lists it (`--node-policy low-ports=25+53`), nor one kithd serves on
+    1024 unless the node's policy lists it (`--node-policy low-ports=25+123`), nor one kithd serves on
     (5000, 7443 and 51820).
   - A NetworkPolicy's ingress rules apply to a published port: a LAN client, which is IPv4, is
     matched by an IPv4 `cidr`, and a connection the rules refuse is closed at once.

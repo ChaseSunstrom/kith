@@ -872,6 +872,14 @@ fn a_zone_under_the_clusters_names_and_a_fast_backup_are_refused_when_submitted(
     submit("DNSZone", "{ domain: local }").unwrap();
     submit("Backup", "{ volume: data, every: 1h }").unwrap();
     submit("Backup", "{ volume: data, every: 24h }").unwrap();
+    // A schedule that fires more often than hourly is refused as a short `every` is: its extra
+    // copies would never be made.
+    for schedule in ["*/15 * * * *", "0,30 * * * *", "* * * * *"] {
+        let said = submit("Backup", &format!("{{ volume: data, schedule: '{schedule}' }}")).unwrap_err();
+        assert!(said.contains("schedule:") && said.contains("hour"), "{schedule}: {said}");
+    }
+    submit("Backup", "{ volume: data, schedule: '0 * * * *' }").unwrap();
+    submit("Backup", "{ volume: data, schedule: '0 3 * * *' }").unwrap();
     for every in ["1s", "59m"] {
         let said = submit("Backup", &format!("{{ volume: data, every: {every} }}")).unwrap_err();
         assert!(said.contains("every:") && said.contains("hour"), "{every}: {said}");

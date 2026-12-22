@@ -320,7 +320,10 @@ spec:
   Choose exactly one. A new Backup takes its first copy right away. Later
   copies follow the interval or the [CronJob](workloads.md#cronjobs) schedule in UTC.
   After a gap the node makes at most one catch-up copy for scheduled times
-  in the last eight days.
+  in the last eight days. A copy is made an hour apart at least: an `every`
+  under `1h`, and a schedule that fires more often than hourly, are refused.
+  A scheduled time that falls within an hour of the last copy is made once
+  that hour has passed.
 - Run `kith backup now nightly` to request a copy at the next controller check
   (normally within ten seconds). The command waits for the new archive or a
   failed attempt. Requests that overlap can share one copy. Use

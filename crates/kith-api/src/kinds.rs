@@ -2099,12 +2099,31 @@ impl BackupSpec {
     /// older binary logged, and `kithd` still runs it no more often than [`BACKUP_MIN_EVERY`]).
     pub fn submitted(&self) -> Result<(), String> {
         match self.every.as_deref().and_then(every) {
-            Some(seconds) if seconds < BACKUP_MIN_EVERY => Err(format!(
-                "every: `{}` is under an hour: a backup that often keeps its node archiving the volume (use `1h` or more)",
-                self.every.as_deref().unwrap_or_default()
-            )),
-            _ => Ok(()),
+            Some(seconds) if seconds < BACKUP_MIN_EVERY => {
+                return Err(format!(
+                    "every: `{}` is under an hour: a backup that often keeps its node archiving the volume (use `1h` or more)",
+                    self.every.as_deref().unwrap_or_default()
+                ));
+            }
+            _ => {}
         }
+        // (Two days of minutes from the epoch: two copies of a schedule less than an hour apart would
+        // not both be made, so it is refused, as a short `every` is.)
+        if let Some(schedule) = self.schedule.as_deref().and_then(|text| crate::cron::Schedule::parse(text).ok()) {
+            let mut last: Option<u64> = None;
+            for minute in 0..2 * 1440 {
+                if schedule.due(minute * 60) {
+                    if last.is_some_and(|last| minute - last < 60) {
+                        return Err(format!(
+                            "schedule: `{}` fires more often than once an hour: a backup is made once an hour at most",
+                            self.schedule.as_deref().unwrap_or_default()
+                        ));
+                    }
+                    last = Some(minute);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

@@ -322,7 +322,8 @@ Existing resources remain readable after an upgrade.
 
 A `NetworkPolicy` decides who may connect to the Workloads it selects through a Service: the
 first ingress rule that fits wins, none means refused. A published port (`publish`) is held to
-them too, for its LAN clients, whose addresses are IPv4. A `cidr` must be an address and a length
+them too, for its LAN clients, whose addresses are IPv4. A LAN client names no node, so a deny
+by `node` keeps every such client out (the status says `partial` for it). A `cidr` must be an address and a length
 within its family (`10.0.0.0/8`, `fd00::/8`; not IPv4 written as IPv6), or the policy is refused
 when it is submitted. On ingress a Service's caller comes from a mesh (IPv6) address, which no
 IPv4 `cidr` matches: a deny of one keeps those callers out, and the status says `partial` for it.

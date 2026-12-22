@@ -247,12 +247,7 @@ impl Policy {
         }
     }
 
-    /// Whether a pod may publish `port` here: it is 1024 or more, or this policy lists it.
-    pub fn low_port(&self, port: u16) -> bool {
-        self.low_ports.contains(&port)
-    }
-
-    /// The ports below 1024 this policy lists (`low-ports=`).
+    /// The ports below 1024 this policy lists (`low-ports=`): the ones a pod may publish there.
     pub fn low_ports(&self) -> &BTreeSet<u16> {
         &self.low_ports
     }
@@ -440,13 +435,13 @@ mod tests {
 
     #[test]
     fn low_ports_are_listed_by_the_policy_and_none_by_default_or_hardened() {
-        assert!(!Policy::default().low_port(53) && !Policy::hardened().low_port(53));
+        assert!(!Policy::default().low_ports().contains(&53) && !Policy::hardened().low_ports().contains(&53));
         let listed: Policy = "low-ports=25+53".parse().unwrap();
-        assert!(listed.low_port(25) && listed.low_port(53) && !listed.low_port(80));
-        assert!(!listed.low_port(1023) && !"".parse::<Policy>().unwrap().low_port(53));
+        assert!(listed.low_ports().contains(&25) && listed.low_ports().contains(&53) && !listed.low_ports().contains(&80));
+        assert!(!listed.low_ports().contains(&1023) && !"".parse::<Policy>().unwrap().low_ports().contains(&53));
         // (`hardened` turns everything off, the listing too, as it does the devices.)
-        assert!(!"low-ports=53,hardened".parse::<Policy>().unwrap().low_port(53));
-        assert!(!"low-ports=".parse::<Policy>().unwrap().low_port(53));
+        assert!(!"low-ports=53,hardened".parse::<Policy>().unwrap().low_ports().contains(&53));
+        assert!(!"low-ports=".parse::<Policy>().unwrap().low_ports().contains(&53));
         for wrong in ["low-ports=0", "low-ports=53+x", "low-ports=65536", "low-ports"] {
             assert!(wrong.parse::<Policy>().is_err(), "{wrong}");
         }

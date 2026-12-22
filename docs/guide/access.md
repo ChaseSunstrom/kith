@@ -306,7 +306,7 @@ NodeWorkload's: the node's own users; off, no NodeWorkload runs); `node-network`
 firmware or disks as node paths, or a hypervisor other than qemu; `vms` alone runs none of use); `passthrough`; `host-paths` (a Volume in `kith-system` at any path on the node);
 `run` (`kith run`); `wipe` (the cluster erasing this node's key or setting duress codes);
 `devices=gpu+input` (the Device classes a DeviceClaim hands out: `all`, or none after the `=`;
-with classes named, only Devices the node listed itself); `low-ports=25+53` (the ports below 1024 a
+with classes named, only Devices the node listed itself); `low-ports=25+123` (the ports below 1024 a
 pod may publish: none unless listed, none under `hardened`). `no-` before a word turns it off; they
 are read left to right. On kith OS they go at the end of what the config partition says (` --
 --node-policy hardened`); elsewhere `KITH_NODE_POLICY` does too.
