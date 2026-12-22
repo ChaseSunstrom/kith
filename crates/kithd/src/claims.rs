@@ -223,37 +223,35 @@ fn claimants(store: &Store) -> Vec<(String, String, Vec<String>)> {
 pub fn resolve(store: &Store) -> Claims {
     #[cfg(test)]
     RESOLUTIONS.set(RESOLUTIONS.get() + 1);
-    let known: BTreeMap<String, Known> = store
-        .list(Some("DeviceClaim"))
-        .map(|claim| {
-            let spec: Result<DeviceClaimSpec, _> = serde_json::from_value(claim.spec.clone());
-            let shared = spec.as_ref().is_ok_and(|spec| spec.access == Some(Access::Shared));
-            let share = spec
-                .as_ref()
-                .ok()
-                .filter(|_| shared)
-                .and_then(|spec| spec.share.as_ref()?.vram.bytes());
-            let key = claim.key();
-            let namespace = key.split('/').nth(1).unwrap_or_default().to_string();
-            let holder = spec
-                .as_ref()
-                .ok()
-                .filter(|spec| !matches!(spec.access, Some(Access::Shared | Access::Client)))
-                .and_then(|spec| holder_key(&key, spec.holder.as_deref()?));
-            let found = spec
-                .map_err(|e| e.to_string())
-                .and_then(|spec| resolve_one(store, &namespace, &spec));
-            (
-                key,
-                Known {
-                    shared,
-                    share,
-                    holder,
-                    found,
-                },
-            )
-        })
-        .collect();
+    let claims = store.list(Some("DeviceClaim")).map(|claim| {
+        let spec: Result<DeviceClaimSpec, _> = serde_json::from_value(claim.spec.clone());
+        let shared = spec.as_ref().is_ok_and(|spec| spec.access == Some(Access::Shared));
+        let share = spec
+            .as_ref()
+            .ok()
+            .filter(|_| shared)
+            .and_then(|spec| spec.share.as_ref()?.vram.bytes());
+        let key = claim.key();
+        let namespace = key.split('/').nth(1).unwrap_or_default().to_string();
+        let holder = spec
+            .as_ref()
+            .ok()
+            .filter(|spec| !matches!(spec.access, Some(Access::Shared | Access::Client)))
+            .and_then(|spec| holder_key(&key, spec.holder.as_deref()?));
+        let found = spec
+            .map_err(|e| e.to_string())
+            .and_then(|spec| resolve_one(store, &namespace, &spec));
+        (
+            key,
+            Known {
+                shared,
+                share,
+                holder,
+                found,
+            },
+        )
+    });
+    let known = crate::resource_index(claims);
     // Who each claim's status says holds it, and the share it was admitted with: a holder keeps its
     // share while it asks for no more than that, even where the Device has less vram than it asks
     // (a smaller label is not their turn lost). Asking for more is fitted again like a new claim.
