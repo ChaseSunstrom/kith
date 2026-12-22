@@ -88,6 +88,7 @@ mod split;
 mod tpm;
 mod udev;
 mod ui;
+mod unserved;
 mod update;
 mod view;
 mod vm;
@@ -1925,9 +1926,14 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
             );
         };
         let house = async {
-            if !serving {
-                home::run(shared.clone(), stopping.clone()).await;
-            }
+            let home = async {
+                if !serving {
+                    home::run(shared.clone(), stopping.clone()).await;
+                }
+            };
+            // (What the store asks of this node and is not begun above with a root part of its own.)
+            let unserved = unserved::run(shared.clone(), serving, stopping.clone());
+            tokio::join!(apart(home), apart(unserved));
         };
         if serving {
             tokio::spawn(split::beats());

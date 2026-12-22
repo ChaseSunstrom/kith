@@ -1413,6 +1413,9 @@ pub async fn netboot(
         // (Waited for: a netboot that is off has let its sockets go before the answer says so.)
         netboot::off_and_wait().await;
         Ok(netboot::status())
+    } else if crate::split::serving() {
+        // (Its DHCP and TFTP take ports only root may have, and a socket on the card.)
+        Err(crate::split::lacks("netboot"))
     } else {
         async {
             // (Read only now: who may not turn it on has sent 96 MB to nobody.)

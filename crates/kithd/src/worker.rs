@@ -625,7 +625,9 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
         "Volume" if fields.contains_key("reason") => {
             let mine = crate::volumes::encrypted(store, node)
                 .iter()
-                .any(|(dir, _)| key == format!("Volume/{}/{}", dir.namespace, dir.name));
+                .any(|(dir, _)| key == format!("Volume/{}/{}", dir.namespace, dir.name))
+                // (And one it does not give to others, or keep a copy of, with `--split`.)
+                || crate::unserved::has_a_part(store, node, key);
             // (Text a terminal shows: `kith get` prints it, so no control character.)
             let text = |why: &str| why.len() <= 1024 && !why.chars().any(char::is_control);
             let shaped = fields.len() == 1 && fields["reason"].as_str().is_none_or(text);
