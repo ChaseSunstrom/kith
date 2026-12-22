@@ -17,7 +17,7 @@ const CAP: u64 = 4 << 20;
 const KEPT: u32 = 4;
 /// The format of an entry, written as its `"format"` (an entry with none is 1). It goes up when
 /// a build writes what an earlier one would misread; a file with an entry of a newer one is
-/// refused by [`Audit::tail`] (T-0219).
+/// refused by [`Audit::open_tail`] (T-0219).
 pub const FORMAT: u32 = 1;
 /// Most lines one read gives.
 pub const MOST: u64 = 1000;
@@ -110,7 +110,9 @@ impl Audit {
     }
 
     /// The last `lines` entries (at most [`MOST`]), oldest first: from the file moved
-    /// aside too, when the one being written is short of them.
+    /// aside too, when the one being written is short of them. The daemon reads through
+    /// [`Audit::open_tail`] and [`TailFiles::read`]; this one-call form is for the tests.
+    #[cfg(test)]
     pub fn tail(&self, lines: u64) -> std::io::Result<Vec<serde_json::Value>> {
         self.open_tail()?.read(lines)
     }
