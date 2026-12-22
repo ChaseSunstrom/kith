@@ -23,7 +23,7 @@ pub const TOO_EARLY: &str = "the slot this node runs from is not marked good yet
 
 /// How often the boot loader starts a new slot before it gives up on it.
 const TRIES: u32 = 3;
-const ESP: &str = "/run/esp";
+pub const ESP: &str = "/run/esp";
 /// The wait before a restart after a failed start: ten seconds, doubled for each failed
 /// start in a row before it, and ten minutes at most.
 const WAIT: u64 = 10;
