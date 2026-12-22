@@ -586,7 +586,12 @@ fn set_value(assignment: &str) -> Result<serde_json::Value, String> {
     let Some((path, value)) = assignment.split_once('=') else {
         return fail(format!("--set {assignment}: write KEY=VALUE"));
     };
-    let value = kith_yaml::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.into()));
+    // (kith_yaml reads no null document, so the null spellings are read here: `key=null` clears a
+    // default, and an empty value is empty text.)
+    let value = match value {
+        "null" | "Null" | "NULL" | "~" => serde_json::Value::Null,
+        _ => kith_yaml::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.into())),
+    };
     let nest = |inside, key: &str| serde_json::json!({ key: inside });
     Ok(path.rsplit('.').fold(value, nest))
 }
@@ -666,7 +671,7 @@ enum NodeCommand {
     Undrain { name: String },
     /// Have this node install machines that start from the network (PXE): each erases its disk and joins
     ///
-    /// For an hour at most, and only the machines whose network cards are named. Without
+    /// For half an hour at most, and only the machines whose network cards are named. Without
     /// arguments: whether it is on, and which machines have fetched the installer.
     Netboot {
         /// The network boot file (os/build.sh writes target/os/kith-netboot.efi): turns it on
@@ -675,8 +680,11 @@ enum NodeCommand {
         /// A machine to install, by its network card's address (52:54:00:12:34:56); may repeat
         #[arg(long, value_name = "ADDRESS", requires = "image")]
         mac: Vec<String>,
-        /// Turn it off after this many minutes
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=60))]
+        /// Only this network card answers (its name, as `ip link` shows it); without it, every card does
+        #[arg(long, value_name = "NAME", requires = "image")]
+        card: Option<String>,
+        /// Turn it off after this many minutes (at most 30: a token lasts an hour, the install the rest)
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=30))]
         minutes: u64,
         /// The disk each machine installs on: a name, or `only` for machines with one disk
         #[arg(long, default_value = "only", value_name = "NAME")]
@@ -2287,6 +2295,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 NodeCommand::Netboot {
                     image,
                     mac,
+                    card,
                     minutes,
                     disk,
                     encrypt,
@@ -2299,8 +2308,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let now: serde_json::Value = match (image, off) {
                 (Some(image), _) => {
                     let file = std::fs::read(&image).or_else(|e| fail(format!("{}: {e}", image.display())))?;
+                    // (A card's name is letters, digits and `._-` as the kernel names one: anything else is not in the query.)
+                    let card = match card {
+                        Some(card)
+                            if card.is_empty()
+                                || !card.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) =>
+                        {
+                            return fail(format!("--card {card}: a network card's name, as `ip link` shows it"));
+                        }
+                        Some(card) => format!("&card={card}"),
+                        None => String::new(),
+                    };
                     let path = format!(
-                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}",
+                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}{card}",
                         mac.join(",")
                     );
                     request(&kithd, "PUT", &path, &file)?
@@ -3958,5 +3978,26 @@ mod node_lock_tests {
             out.extend_from_slice(&last[..count - 1]);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod set_value_tests {
+    use super::set_value;
+    use serde_json::json;
+
+    /// `--set key=null` clears a default: it is YAML's null, in each spelling the resolver reads, not
+    /// the text "null"; an empty value stays empty text.
+    #[test]
+    fn set_value_reads_the_null_spellings_as_null() {
+        for spelling in ["null", "Null", "NULL", "~"] {
+            assert_eq!(
+                set_value(&format!("key={spelling}")).unwrap(),
+                json!({ "key": null }),
+                "{spelling}"
+            );
+        }
+        assert_eq!(set_value("key=").unwrap(), json!({ "key": "" }));
+        assert_eq!(set_value("a.key=null").unwrap(), json!({ "a": { "key": null } }));
     }
 }

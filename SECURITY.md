@@ -656,7 +656,9 @@ done as root.
 
 These are how kith is today. Each is a decision or a gap that is known; plan around it.
 
-- **Netboot (`PUT /v1/netboot`) is on for an hour at most, for a named machine's file.** The timer
+- **Netboot (`PUT /v1/netboot`) is on for half an hour at most, for a named machine's file** (a join
+  token lasts an hour, and the rest of it is the install's). With `--card`, only that card answers
+  TFTP, the HTTP file and proxy DHCP; without it, every card with an address does. The timer
   uses elapsed time as well as the wall clock. Moving the clock back cannot extend the elapsed
   time limit. A forward jump or a suspend can bring the wall clock to its deadline first.
   Each file is named with a random per-machine secret, so the MAC alone does not fetch it (HTTP and
@@ -667,8 +669,8 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   defended: the proxy-DHCP answer that carries the secret is broadcast, so
   any host on the segment that hears the machine's question reads it and can fetch the file and
   its join token; a host that opens pre-auth places from sixteen addresses can still push a
-  machine's pre-auth place out; and the HTTP and TFTP ports are on every card's address, not only
-  the PXE network's. Open: ANDON.md.
+  machine's pre-auth place out; and without `--card` the HTTP and TFTP ports are on every card's
+  address, not only the PXE network's (with `--card`, they are that card's alone). Open: ANDON.md.
 
 - **Whoever may apply a Workload, a NodeWorkload or a Job runs code on the cluster's
   nodes.** A container is kept small by default (see "A container" above), and its

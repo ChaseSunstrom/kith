@@ -1337,7 +1337,8 @@ async fn made(
 
 /// `/v1/netboot`: GET says whether this node answers machines that start from the
 /// network; PUT turns it on (the body is the network boot file; `?macs=` the cards'
-/// addresses, with commas, `minutes=` and `disk=`); DELETE turns it off. See netboot.rs.
+/// addresses, with commas, `minutes=`, `disk=` and `card=` the one card that answers); DELETE
+/// turns it off. See netboot.rs.
 /// It makes join tokens and has machines erase their disks: for who may make tokens.
 pub async fn netboot(
     State(shared): State<Arc<Shared>>,
@@ -1387,7 +1388,11 @@ pub async fn netboot(
             let encrypt = asked.get("encrypt").is_some_and(|encrypt| encrypt == "true");
             // (Only a node started with `--mesh`: a machine given the flag could not follow the Cluster's switch.)
             let mesh = shared.mesh_flag.load(std::sync::atomic::Ordering::Relaxed);
-            netboot::on(image.to_vec(), machines, minutes, disk, encrypt, mesh, || {
+            // (`card=` names the one card netboot answers on; without it, every card with an address does.
+            // An empty name is no card: netboot refuses it, rather than answering on all of them.)
+            let card = asked.get("card").map(String::as_str);
+            let install = netboot::Install { disk, encrypt, mesh };
+            netboot::on(image.to_vec(), machines, minutes, install, card, || {
                 cluster.tokens.mint(&ca.cert, Some(&cluster.me), pki::Lets::Control)
             })
             .await

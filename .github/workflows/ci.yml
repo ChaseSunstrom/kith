@@ -38,12 +38,14 @@ jobs:
       - name: The Python tests (ci/test_*.py)
         run: for t in ci/test_*.py; do python3 "$t" || exit 1; done
       # ci/vm.sh's own selftests: sh, mktemp and python3 only, no KVM (the VM tests themselves run elsewhere).
-      - name: ci/vm.sh selftests
+      - name: ci/vm.sh and OS build selftests (os/prune.sh, os/conflicts.sh)
         run: |
           sh ci/vm.sh --selftest-said
           sh ci/vm.sh --selftest-sweep
           sh ci/vm.sh --selftest-web
           sh ci/vm.sh --selftest-kill
+          sh ci/os-prune-test.sh
+          sh ci/os-conflicts-test.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       # kith's remote feature (--server, TLS to a node) is off in the workspace build: its code is built and tested here.
