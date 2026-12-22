@@ -9,8 +9,8 @@
 //! ConfigMap `kith-system/kith-values`, the same in the release's namespace, the
 //! release's own.
 //
-// ponytail: hooks run on install and upgrade only (no delete hooks, weights or delete policies:
-// a hook Job is kept until its version or spec changes, or the Release goes); no values per
+// ponytail: hooks run on install, upgrade and delete (no weights or delete policies: a hook Job
+// is kept until its version or spec changes, or the Release goes); no values per
 // node; a version is one version, not a range.
 // A render is remembered by the revisions of what went in, so every Release is looked at
 // on every change to the store but rendered once. `lookup(kind, namespace, name)` in a
@@ -44,7 +44,18 @@ pub const HOOK: &str = "kith.dev/hook";
 /// The annotation on a hook Job kithd applied: the version and the hook as rendered when it
 /// ran. A Job with another is of an older version or spec, and is deleted before the new one.
 const RAN: &str = "kith.dev/hook-ran";
-const POINTS: [&str; 4] = ["pre-install", "post-install", "pre-upgrade", "post-upgrade"];
+const POINTS: [&str; 6] = [
+    "pre-install",
+    "post-install",
+    "pre-upgrade",
+    "post-upgrade",
+    "pre-delete",
+    "post-delete",
+];
+/// The status field a Release being deleted carries: set by [`crate::api::deleted`] instead of
+/// removing it, so that its hooks run first. An older kithd keeps such a Release as it is (it
+/// does not know the field), until a kithd that does finishes its deletion.
+pub const DELETING: &str = "deleting";
 /// The annotation beside [`WRITER`] when that is an Identity: the print of its `publicKey`
 /// (`pki::key_print`) when it applied. An Identity made again under the name has another
 /// key, so what the old one applied is not acted on as the new one. None for the local socket.
@@ -639,6 +650,10 @@ type Newer<'a> = BTreeMap<String, (Inputs, &'a Resource, Vec<Value>)>;
 
 fn newers(store: &Store) -> Newer<'_> {
     let upgrade = |release: &Resource| {
+        // (One being deleted is not upgraded: its hooks are what it runs now.)
+        if deleting(release) {
+            return None;
+        }
         let installed = release.status.as_ref()?["version"].as_str()?;
         if release.spec["autoUpgrade"] == true {
             return None;
@@ -974,12 +989,123 @@ fn gate(store: &Store, release: &str, version: &str, hooks: &[&Resource], point:
     Ok(gate)
 }
 
+/// Is `release` marked to be deleted ([`DELETING`])?
+pub fn deleting(release: &Resource) -> bool {
+    release.status.as_ref().is_some_and(|status| status[DELETING] == true)
+}
+
+/// The version and the hooks a Release being deleted runs, from the render it has. None while that
+/// render is awaited. A Release with no package to render it from, or whose render failed, has no
+/// hooks it can run, and goes without them.
+fn deletion_hooks(store: &Store, release: &Resource, renders: &Renders) -> Option<(String, Vec<Resource>)> {
+    let installed = release.status.as_ref().and_then(|status| status["version"].as_str());
+    let key = release.key();
+    let Ok((now, _, _)) = inputs(store, release, false) else {
+        return Some((installed.unwrap_or_default().to_string(), Vec::new()));
+    };
+    match renders.get(&key) {
+        Some(render @ (_, output)) if fresh(store, release, render, &now) => Some(match output {
+            Ok(output) => (
+                output.version.clone(),
+                output.resources.iter().filter(|r| is_hook(r)).cloned().collect(),
+            ),
+            Err(_) => (installed.unwrap_or_default().to_string(), Vec::new()),
+        }),
+        _ => None,
+    }
+}
+
+/// What a Release being deleted does next, as the store stands: its pre-delete hooks, then its
+/// resources go, then its post-delete hooks, then the Release itself. Each step waits on what the
+/// store says, so a new leader carries on where the last one stopped. Its status says what it waits
+/// for; the last step writes none.
+fn plan_deletion(
+    store: &Store,
+    release: &Resource,
+    version: &str,
+    hooks: &[&Resource],
+) -> (Vec<Resource>, Vec<String>, Option<Map<String, Value>>) {
+    let key = release.key();
+    let status = |state: &str, message: Option<String>| {
+        json!({ "state": state, "deleting": true, "message": message })
+            .as_object()
+            .cloned()
+    };
+    let fail = |why: String| (Vec::new(), Vec::new(), status("error", Some(why)));
+    let pre = match gate(store, &key, version, hooks, "pre-delete") {
+        Ok(gate) => gate,
+        Err(why) => return fail(why),
+    };
+    if let Some(why) = pre.failed {
+        return fail(why);
+    }
+    if let Some(job) = &pre.waiting {
+        return (
+            pre.apply,
+            pre.delete,
+            status("deleting", Some(format!("waiting for {job}"))),
+        );
+    }
+    let rest = match reconcile(store, &key, &recorded(release), &[], true) {
+        Ok(rest) => rest,
+        Err(why) => return fail(why),
+    };
+    if let Err(why) = writer_may(store, release, &[], &rest.delete) {
+        return fail(why);
+    }
+    if !rest.delete.is_empty() {
+        return (
+            Vec::new(),
+            rest.delete,
+            status("deleting", Some("removing its resources".into())),
+        );
+    }
+    let post = match gate(store, &key, version, hooks, "post-delete") {
+        Ok(gate) => gate,
+        Err(why) => return fail(why),
+    };
+    if let Some(why) = post.failed {
+        return fail(why);
+    }
+    if post.waiting.is_some() || !post.apply.is_empty() || !post.delete.is_empty() {
+        let message = post.waiting.as_ref().map(|job| format!("waiting for {job}"));
+        return (post.apply, post.delete, status("deleting", message));
+    }
+    (Vec::new(), vec![key], None)
+}
+
 /// What the store needs done for its Releases, given the renders there are and the upgrades
 /// previewed; `now` (unix seconds) is when a version newly installed is written down.
 fn plan(store: &Store, renders: &Renders, upgrades: &Renders, newer: &Newer, now: u64) -> Plan {
     let mut plan = Plan::default();
     for release in store.list(Some("Release")) {
         let key = release.key();
+        if deleting(release) {
+            // (Its hooks are waited for, as an install's are: not decided while its render is.)
+            let Some((version, hooks)) = deletion_hooks(store, release, renders) else {
+                continue;
+            };
+            let hooks: Vec<&Resource> = hooks.iter().collect();
+            let (apply, delete, status) = plan_deletion(store, release, &version, &hooks);
+            let live = release.status.as_ref();
+            let mut step = Step {
+                release: key.clone(),
+                apply,
+                delete,
+                status: None,
+            };
+            if let Some(status) = status
+                && !status
+                    .iter()
+                    .all(|(field, value)| live.is_some_and(|live| &live[field] == value))
+            {
+                step.status = Some(status);
+            }
+            if !step.apply.is_empty() || !step.delete.is_empty() || step.status.is_some() {
+                plan.steps.push(step);
+            }
+            continue;
+        }
         let (output, package) = match inputs(store, release, false) {
             Err(e) => (Err(e), None),
             Ok((now, package, _)) => match renders.get(&key) {
@@ -1829,6 +1955,104 @@ mod tests {
             assert!(refuse_access(&store, &mut again));
             assert_eq!(again.status, None, "{kind}: said once, then silent");
         }
+    }
+
+    /// `hooked`, with a pre-delete and a post-delete hook in place of the install and upgrade ones.
+    fn hooked_for_delete(version: &str) -> Resource {
+        let job = |point: &str| {
+            format!(
+                "---\napiVersion: kith.dev/v1\nkind: Job\nmetadata: {{ name: {{{{ name }}}}-{point}, annotations: {{ 'kith.dev/hook': {point} }} }}\n\
+                 spec: {{ template: {{ exec: [{{ name: run, command: ['{{{{ values.colour }}}}'] }}] }} }}\n"
+            )
+        };
+        let jobs: Vec<String> = ["pre-delete", "post-delete"].map(job).into();
+        package(version, &[("map.yaml", &format!("{MAP}{}", jobs.concat()))])
+    }
+
+    /// What a node writes when a Release is marked to be deleted ([`crate::api::deleted`]).
+    fn mark_deleting(store: &mut Store, key: &str) {
+        let fields = json!({ "deleting": true }).as_object().unwrap().clone();
+        let statuses = vec![(key.to_string(), fields)];
+        kith_store::run(store, kith_store::Command::Patch { statuses }).unwrap();
+    }
+
+    /// A Release with a delete hook before and after its resources: its pre hook runs first, the
+    /// resources go, its post hook runs, and only then is the Release itself removed.
+    #[test]
+    fn hooks_delete_runs_pre_then_removes_the_rest_then_post_then_the_release_goes() {
+        let (mut store, mut renders) = (Store::default(), Renders::new());
+        store.apply(hooked_for_delete("1.0.0")).unwrap();
+        apply(&mut store, RELEASE);
+        settle(&mut store, &mut renders);
+        assert_eq!(maps(&store), 2);
+        mark_deleting(&mut store, "Release/shop/mine");
+        settle(&mut store, &mut renders);
+        // The pre hook runs first, and the Release and what it made are still there.
+        assert_eq!(
+            (jobs(&store), maps(&store)),
+            (vec!["mine-maps-pre-delete".to_string()], 2)
+        );
+        let said = status_of(&store);
+        assert_eq!((&said["state"], &said["deleting"]), (&json!("deleting"), &json!(true)));
+        assert!(
+            said["message"]
+                .as_str()
+                .unwrap()
+                .contains("Job/shop/mine-maps-pre-delete")
+        );
+        end(&mut store, "pre-delete", "running");
+        settle(&mut store, &mut renders);
+        assert_eq!(maps(&store), 2, "a running hook is waited for");
+        end(&mut store, "pre-delete", "succeeded");
+        settle(&mut store, &mut renders);
+        // The rest is removed, the post hook runs, and the Release waits for it.
+        assert_eq!(maps(&store), 0);
+        assert_eq!(jobs(&store), ["mine-maps-post-delete", "mine-maps-pre-delete"]);
+        assert!(store.get("Release/shop/mine").is_some());
+        end(&mut store, "post-delete", "succeeded");
+        settle(&mut store, &mut renders);
+        assert!(store.get("Release/shop/mine").is_none());
+        assert_eq!(jobs(&store), Vec::<String>::new());
+    }
+
+    /// A pre hook that fails keeps the Release, with its error, and what it made.
+    #[test]
+    fn hooks_delete_a_failed_pre_hook_keeps_the_release_and_what_it_made() {
+        let (mut store, mut renders) = (Store::default(), Renders::new());
+        store.apply(hooked_for_delete("1.0.0")).unwrap();
+        apply(&mut store, RELEASE);
+        settle(&mut store, &mut renders);
+        mark_deleting(&mut store, "Release/shop/mine");
+        settle(&mut store, &mut renders);
+        end(&mut store, "pre-delete", "failed");
+        settle(&mut store, &mut renders);
+        let said = status_of(&store);
+        assert_eq!(said["state"], "error");
+        assert!(
+            said["message"]
+                .as_str()
+                .unwrap()
+                .contains("Job/shop/mine-maps-pre-delete")
+        );
+        assert_eq!(
+            (maps(&store), jobs(&store)),
+            (2, vec!["mine-maps-pre-delete".to_string()])
+        );
+        assert!(store.get("Release/shop/mine").is_some());
+    }
+
+    /// A Release whose package is gone has no hooks it can be given: it goes without them.
+    #[test]
+    fn hooks_delete_with_no_package_goes_without_them() {
+        let (mut store, mut renders) = (Store::default(), Renders::new());
+        store.apply(hooked_for_delete("1.0.0")).unwrap();
+        apply(&mut store, RELEASE);
+        settle(&mut store, &mut renders);
+        store.delete("Package/maps-1.0.0").unwrap();
+        mark_deleting(&mut store, "Release/shop/mine");
+        settle(&mut store, &mut renders);
+        assert!(store.get("Release/shop/mine").is_none());
+        assert_eq!((maps(&store), jobs(&store)), (0, Vec::<String>::new()));
     }
 
     #[test]

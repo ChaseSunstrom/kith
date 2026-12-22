@@ -905,6 +905,42 @@ pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) 
             access::control_stays(store, &[(node, None)]).map_err(Error::Invalid)
         })?;
     }
+    // A Release is marked and kept: kithd removes it once its delete hooks ran and its resources
+    // are gone ([`crate::releases::plan_deletion`]). Marked again, it is marked still.
+    let there = shared
+        .store
+        .lock()
+        .expect("a handler panicked holding the store")
+        .store
+        .get(&key)
+        .cloned();
+    if let (true, Some(release)) = (key.starts_with("Release/"), there) {
+        if !crate::releases::deleting(&release) {
+            let fields = serde_json::json!({ crate::releases::DELETING: true });
+            let fields = fields.as_object().cloned().unwrap_or_default();
+            let said = shared
+                .submit(Command::Patch {
+                    statuses: vec![(key.clone(), fields)],
+                })
+                .await;
+            let what = vec![key.clone()];
+            shared.audit.record(
+                caller,
+                "delete",
+                what,
+                said.as_ref().map(drop).map_err(|e| e.to_string()),
+            );
+            said.map_err(ApiError::Store)?;
+        }
+        let kept = shared
+            .store
+            .lock()
+            .expect("a handler panicked holding the store")
+            .store
+            .get(&key)
+            .cloned();
+        return kept.ok_or_else(|| ApiError::Store(Error::NotFound(key)));
+    }
     match change(shared, caller, "delete", vec![key.clone()], Command::Delete { key }).await? {
         Done::Deleted(resource) => Ok(*resource),
         _ => Err(odd()),
@@ -1523,6 +1559,31 @@ spec: {size: 1Gi}
         assert_eq!(done.after.metadata.revision, Some(5));
         assert_eq!(done.after.spec, first.spec);
         assert_eq!(head(&shared).metadata.revision, Some(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting a Release marks it and keeps it: the controller removes it once its hooks ran and
+    /// its resources are gone ([`crate::releases::plan`]). Asked again, it is marked still.
+    #[tokio::test]
+    async fn deleting_a_release_marks_it_and_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("kithd-release-delete-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
+        let release = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        applied(&shared, &Caller::Admin, vec![release]).await.ok().unwrap();
+        let key = "Release/shop/mine";
+        let kept = |shared: &Arc<Shared>| shared.store.lock().unwrap().store.get(key).cloned();
+        let marked = deleted(&shared, &Caller::Admin, key.into()).await.ok().unwrap();
+        assert_eq!(
+            marked.status.as_ref().map(|status| &status["deleting"]),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            kept(&shared).and_then(|release| release.status.map(|s| s["deleting"].clone())),
+            Some(serde_json::json!(true))
+        );
+        deleted(&shared, &Caller::Admin, key.into()).await.ok().unwrap();
+        assert!(kept(&shared).is_some(), "asked again, it is still kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
