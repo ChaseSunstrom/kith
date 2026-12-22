@@ -1243,6 +1243,41 @@ fn erase_due(copy: &Found, store: &Store, barrier: bool, lost: impl Fn(&str) -> 
     barrier && copy.absent(store, lost) == Some(true)
 }
 
+/// How long a round waits for its barrier before it gives up for now: the next round tries again.
+const BARRIER_WAIT: Duration = Duration::from_secs(5);
+
+/// The erase step of a round, past its barrier. `barrier` says whether this node's store has what is
+/// committed: it is given up at [`BARRIER_WAIT`] (the step then runs with no), and at a stop, which
+/// gives the step up and runs nothing, so a shutdown is not kept waiting on a barrier.
+async fn past_barrier<T, F: Future<Output = T>>(
+    barrier: impl Future<Output = bool>,
+    stopping: &mut watch::Receiver<bool>,
+    erase: impl FnOnce(bool) -> F,
+) -> Option<T> {
+    let passed = tokio::select! {
+        passed = tokio::time::timeout(BARRIER_WAIT, barrier) => matches!(passed, Ok(true)),
+        _ = stopping.changed() => return None,
+    };
+    Some(erase(passed).await)
+}
+
+/// The copies of a round that are erased, given the barrier's answer: each due copy that is still the file the
+/// timers saw, and that `store` says is absent ([`erase_due`]). Without the barrier, none is.
+fn erase_step(
+    state: &Path,
+    forgot: Vec<Found>,
+    store: &Store,
+    barrier: bool,
+    lost: impl Fn(&str) -> Option<Duration> + Copy,
+) -> Vec<(std::io::Result<()>, PathBuf)> {
+    forgot
+        .into_iter()
+        .filter(|copy| copy.unchanged())
+        .filter(|copy| erase_due(copy, store, barrier, lost))
+        .map(|copy| (forget(state, &copy.path), copy.path))
+        .collect()
+}
+
 /// Erase a key kept in `path`: written over with zeros, then unlinked. One that is not there
 /// is erased.
 fn erase(path: &Path) -> std::io::Result<()> {
@@ -1383,27 +1418,28 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
         if !forgot.is_empty() && !timers.dirty {
             let at = state.clone();
             let current = shared.clone();
-            // (Erased only past the barrier: the store may be behind what is committed, and then
-            // a Volume that is there is not in it.)
-            let barrier = crate::cluster::committed_here(&shared).await.is_ok();
-            let erased = tokio::task::spawn_blocking(move || {
-                forgot
-                    .into_iter()
-                    .filter_map(|copy| {
-                        if !copy.unchanged() || current.raft.metrics().borrow().current_leader.is_none() {
-                            return None;
+            // (Erased only past the barrier: the store may be behind what is committed, and then a Volume that
+            // is there is not in it. A barrier that is late or a stop gives the step up for now.)
+            let erased = past_barrier(
+                async { crate::cluster::committed_here(&shared).await.is_ok() },
+                &mut stopping,
+                |barrier| async move {
+                    tokio::task::spawn_blocking(move || {
+                        if current.raft.metrics().borrow().current_leader.is_none() {
+                            return Vec::new();
                         }
-                        let due = {
-                            let held = current.store.lock().expect("a handler panicked holding the store");
-                            erase_due(&copy, &held.store, barrier, |owner| {
-                                current.members.lost_for(owner, std::time::Instant::now())
-                            })
-                        };
-                        due.then(|| (forget(&at, &copy.path), copy.path))
+                        let held = current.store.lock().expect("a handler panicked holding the store");
+                        erase_step(&at, forgot, &held.store, barrier, |owner| {
+                            current.members.lost_for(owner, std::time::Instant::now())
+                        })
                     })
-                    .collect::<Vec<_>>()
-            });
-            for (done, path) in erased.await.unwrap_or_default() {
+                    .await
+                    .unwrap_or_default()
+                },
+            )
+            .await
+            .unwrap_or_default();
+            for (done, path) in erased {
                 let at = path.display().to_string();
                 match done {
                     Ok(()) => {
@@ -3094,7 +3130,13 @@ mod rules {
         };
         if let Some(files) = files {
             store
-                .apply(resource("Node", None, "n1", json!({ "trust": "control" }), Some(json!({ "encrypted": files }))))
+                .apply(resource(
+                    "Node",
+                    None,
+                    "n1",
+                    json!({ "trust": "control" }),
+                    Some(json!({ "encrypted": files })),
+                ))
                 .unwrap();
         }
         store
@@ -3126,7 +3168,10 @@ mod rules {
     fn round(w: &World, copy: &Found) -> World {
         let local = store_of(w.local);
         let now = w.day as u64 * DAY;
-        let seen = |day: u8| Missing { file: copy.file, since: day as u64 * DAY };
+        let seen = |day: u8| Missing {
+            file: copy.file,
+            since: day as u64 * DAY,
+        };
         let mut timers = Timers {
             seen: w.seen.map(|day| (copy.path.clone(), seen(day))).into_iter().collect(),
             dirty: false,
@@ -3173,15 +3218,40 @@ mod rules {
             }
         }
         if w.lost.is_none() {
-            out.push(("the owner goes out of contact", World { lost: Some(0), ..w.clone() }));
+            out.push((
+                "the owner goes out of contact",
+                World {
+                    lost: Some(0),
+                    ..w.clone()
+                },
+            ));
         } else {
-            out.push(("the owner is back in contact", World { lost: None, ..w.clone() }));
+            out.push((
+                "the owner is back in contact",
+                World {
+                    lost: None,
+                    ..w.clone()
+                },
+            ));
         }
         if w.day < 2 {
             // (Out of contact, the days count for the owner's grace: capped at one.)
-            out.push(("a day passes", World { day: w.day + 1, lost: w.lost.map(|_| 1), ..w.clone() }));
+            out.push((
+                "a day passes",
+                World {
+                    day: w.day + 1,
+                    lost: w.lost.map(|_| 1),
+                    ..w.clone()
+                },
+            ));
         }
-        out.push(("the leader is lost or back", World { leader: !w.leader, ..w.clone() }));
+        out.push((
+            "the leader is lost or back",
+            World {
+                leader: !w.leader,
+                ..w.clone()
+            },
+        ));
         if w.settled {
             for volume in [false, true] {
                 for owner in [Owner::Gone, Owner::Unlisted, Owner::Lists] {
@@ -3189,15 +3259,32 @@ mod rules {
                     if local != w.truth {
                         out.push((
                             "this node falls behind, and its store shows the Volume and the owner's files as they were",
-                            World { settled: false, local, ..w.clone() },
+                            World {
+                                settled: false,
+                                local,
+                                ..w.clone()
+                            },
                         ));
                     }
                 }
             }
         } else {
-            out.push(("this node catches up with the cluster", World { settled: true, local: w.truth, ..w.clone() }));
+            out.push((
+                "this node catches up with the cluster",
+                World {
+                    settled: true,
+                    local: w.truth,
+                    ..w.clone()
+                },
+            ));
         }
-        out.push(("the kithd restarts, and the journal is what it saved", World { seen: w.saved, ..w.clone() }));
+        out.push((
+            "the kithd restarts, and the journal is what it saved",
+            World {
+                seen: w.saved,
+                ..w.clone()
+            },
+        ));
         out
     }
 
@@ -3245,5 +3332,94 @@ mod rules {
         let _ = std::fs::remove_dir_all(&dir);
         eprintln!("retention rule: {states} states");
         assert!(states > 100, "the model reached only {states} states");
+    }
+}
+
+/// The erase step of a round past its barrier: a failing barrier, a late one, and a stop during it erase
+/// nothing, and a passing one erases the copy that is due.
+#[cfg(test)]
+mod barrier {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// A key copy of node n1 for volume ns/vol: a real file under `state`, as it is now.
+    fn copy_in(state: &Path) -> Found {
+        let path = state.join("volume-keys").join("n1").join("ns").join("vol");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        Found {
+            file: (meta.dev(), meta.ino()),
+            namespace: "ns".into(),
+            name: "vol".into(),
+            path,
+            owner: Some("n1".into()),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_late_or_stopped_barrier_erases_nothing() {
+        let state = std::env::temp_dir().join(format!("kith-barrier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        // The Volume is gone from the store, and its owner is gone too: the copy is due, were the barrier passed.
+        let store = Store::default();
+        let no_timer = |_: &str| None::<Duration>;
+        // (The steps below take references: each closure copies them, the paths and store stay for the asserts.)
+        let (state_ref, store_ref) = (&state, &store);
+
+        // A barrier that says no.
+        let (_tx, mut stop) = watch::channel(false);
+        let copy = copy_in(&state);
+        let path = copy.path.clone();
+        let failed = past_barrier(async { false }, &mut stop, |barrier| async move {
+            erase_step(state_ref, vec![copy], store_ref, barrier, no_timer)
+        })
+        .await;
+        assert_eq!(
+            failed.map(|done| done.len()),
+            Some(0),
+            "a failing barrier erases nothing"
+        );
+        assert!(path.exists(), "the copy stays");
+
+        // A barrier that answers after the limit: given up, and nothing is erased.
+        let copy = copy_in(&state);
+        let late = past_barrier(
+            async {
+                tokio::time::sleep(BARRIER_WAIT * 2).await;
+                true
+            },
+            &mut stop,
+            |barrier| async move { erase_step(state_ref, vec![copy], store_ref, barrier, no_timer) },
+        )
+        .await;
+        assert_eq!(late.map(|done| done.len()), Some(0), "a late barrier erases nothing");
+        assert!(path.exists(), "the copy stays");
+
+        // A stop while the barrier waits: it returns at once, and the erase is not run.
+        let copy = copy_in(&state);
+        let (tx, mut stop) = watch::channel(false);
+        tx.send(true).unwrap();
+        let stopped = past_barrier(std::future::pending::<bool>(), &mut stop, |barrier| async move {
+            erase_step(state_ref, vec![copy], store_ref, barrier, no_timer)
+        })
+        .await;
+        assert!(stopped.is_none(), "a stop gives the step up");
+        assert!(path.exists(), "the copy stays");
+
+        // The control: the same copy, past a passing barrier, is erased.
+        let copy = copy_in(&state);
+        let (_tx, mut stop) = watch::channel(false);
+        let passed = past_barrier(async { true }, &mut stop, |barrier| async move {
+            erase_step(state_ref, vec![copy], store_ref, barrier, no_timer)
+        })
+        .await;
+        assert_eq!(
+            passed.map(|done| done.len()),
+            Some(1),
+            "past a passing barrier the copy is erased"
+        );
+        assert!(!path.exists(), "and its file is gone");
+        let _ = std::fs::remove_dir_all(&state);
     }
 }
