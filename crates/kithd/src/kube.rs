@@ -1564,35 +1564,51 @@ fn table(kind: &Kind, objects: &[Value], at: u64) -> Value {
     })
 }
 
-/// Why an object is refused: an item of a merge-keyed list (`MERGED`) that carries none of the list's
-/// keys, wherever in the object the list is. Kubernetes answers 422 to it: such an item cannot be found
-/// again by the next apply, so it would be added again each time. A list-level `replace` names no item,
-/// and is not asked; a `delete` names one, and needs its key.
-fn keyless_item(object: &Value) -> Option<String> {
-    match object {
-        Value::Object(fields) => fields.iter().find_map(|(field, value)| {
-            let keys: Vec<&str> = MERGED
-                .iter()
-                .filter(|(of, _)| *of == field)
-                .map(|(_, by)| *by)
-                .collect();
-            if let (Value::Array(items), false) = (value, keys.is_empty()) {
-                let keyless = items
-                    .iter()
-                    .any(|item| match item.get("$patch").and_then(Value::as_str) {
-                        Some("replace") => false,
-                        _ => !keys.iter().any(|by| !item[*by].is_null()),
-                    });
-                if keyless {
-                    return Some(format!(
-                        "{field}: an item has none of its keys ({}): a merge-keyed list needs each item named",
-                        keys.join(", ")
-                    ));
+/// Why the lists that a merge key names ([`MERGED`]) are refused, wherever in `value` they are (`list` is the
+/// field it is in), as the API server refuses them with a 422. An item with none of its list's keys
+/// cannot be found again by the next apply, and would be added again each time. A strategic patch
+/// (`apply` is false) is asked that alone, and not of a list-level `replace`, which names no item. A
+/// server-side apply says the whole of its items: they have one key among them, no two the same (a
+/// port's is its number and protocol), and no directive of a strategic patch, which would take
+/// another manager's fields away with no conflict.
+fn refused_lists(list: &str, value: &Value, apply: bool) -> Option<String> {
+    match value {
+        Value::Array(items) => {
+            let keys: Vec<&str> = MERGED.iter().filter(|(of, _)| *of == list).map(|(_, by)| *by).collect();
+            let named = |item: &Value| keys.iter().any(|by| !item[*by].is_null());
+            let whole = |item: &Value| !apply && item["$patch"] == "replace";
+            if !keys.is_empty() && !items.iter().all(|item| named(item) || whole(item)) {
+                return Some(format!(
+                    "{list}: an item has none of its keys ({}): a merge-keyed list needs each item named",
+                    keys.join(", ")
+                ));
+            }
+            if apply && let Some(by) = items.first().and_then(|first| merge_key(list, first)) {
+                let mut seen = BTreeSet::new();
+                for item in items {
+                    if item[by].is_null() {
+                        return Some(format!("{list}: an item has no {by}, which names it"));
+                    }
+                    let key = item_key(by, item);
+                    if !seen.insert(key.clone()) {
+                        return Some(format!("{list}: two items have the key {key}"));
+                    }
                 }
             }
-            keyless_item(value)
+            items.iter().find_map(|item| refused_lists("", item, apply))
+        }
+        Value::Object(map) => map.iter().find_map(|(field, child)| {
+            let directive = field == "$patch"
+                || field == "$retainKeys"
+                || field.starts_with("$setElementOrder/")
+                || field.starts_with("$deleteFromPrimitiveList/");
+            match apply && directive {
+                true => Some(format!(
+                    "{field}: a directive of a strategic merge patch: a server-side apply takes none"
+                )),
+                false => refused_lists(field, child, apply),
+            }
         }),
-        Value::Array(items) => items.iter().find_map(keyless_item),
         _ => None,
     }
 }
@@ -1709,6 +1725,7 @@ fn merged(have: &mut Value, items: Vec<Value>, by: &str, ssa: bool) {
 // ponytail: one budget for the whole patch; per-copy limits if a real patch ever meets these.
 const PATCH_OPS: usize = 256;
 const PATCH_COPY_BYTES: usize = 16 << 20;
+
 /// Refuses `value` put at `pointer` if it would nest past [`MAX_DEPTH`] levels from the root,
 /// before it is built, copied or dropped (each of which recurses). The limit is the one a
 /// submitted resource has, so a document a patch builds is one that can be submitted.
@@ -1989,25 +2006,34 @@ fn matches_key(item: &Value, key: &Value) -> bool {
     })
 }
 
-/// The fields `value` sets, each by its path: a field with a value of its own (a scalar, an
-/// empty mapping, a list no key names) is one, and a mapping or a keyed list is its parts.
-fn leaves(at: &mut Path, list: &str, value: &Value, out: &mut BTreeMap<Path, Value>) {
+/// Each field of `value` that has no fields of its own, by its path: a scalar, an empty mapping, a list
+/// no key names, or a null. A mapping is its fields, and a keyed list its items' (`k:`).
+fn walk(at: &mut Path, list: &str, value: &Value, each: &mut dyn FnMut(&Path, &Value)) {
     let items = value.as_array().and_then(|items| Some((items, keyed(list, items)?)));
     if let Some((items, by)) = items {
         for item in items {
             at.push(format!("k:{}", item_key(by, item)));
-            leaves(at, "", item, out);
+            walk(at, "", item, each);
             at.pop();
         }
     } else if let Some(map) = value.as_object().filter(|map| !map.is_empty()) {
         for (field, value) in map {
             at.push(format!("f:{field}"));
-            leaves(at, field, value, out);
+            walk(at, field, value, each);
             at.pop();
         }
-    } else if !value.is_null() {
-        out.insert(at.clone(), value.clone());
+    } else {
+        each(at, value);
     }
+}
+
+/// The fields `value` sets, each by its path ([`walk`]): a null sets none.
+fn leaves(at: &mut Path, list: &str, value: &Value, out: &mut BTreeMap<Path, Value>) {
+    walk(at, list, value, &mut |at, value| {
+        if !value.is_null() {
+            out.insert(at.clone(), value.clone());
+        }
+    });
 }
 
 /// What nobody manages: who the object is, what it is, and what kithd says of it.
@@ -2020,37 +2046,30 @@ const UNMANAGED: [&[&str]; 6] = [
     &["f:metadata", "f:managedFields"],
 ];
 
-/// Every field of `object` that can be managed, by its path, with its value.
+/// Whether nobody manages the field at `at` ([`UNMANAGED`]).
+fn unmanaged(at: &Path) -> bool {
+    let under = |skip: &&[&str]| at.len() >= skip.len() && at.iter().zip(skip.iter().copied()).all(|(a, b)| a == b);
+    UNMANAGED.iter().any(under)
+}
+
 /// The paths of the nulls in an object that a manager sets: a null is the wish to remove that field, so over a
-/// field another manager owns it is a change, as a set is. A list is not walked (its items are merged by key).
+/// field another manager owns it is a change, as a set is. In an item of a keyed list too: the item is
+/// merged, and its null removes the field there.
 fn nulls_of(object: &Value) -> Vec<Path> {
-    fn walk(at: &mut Path, value: &Value, out: &mut Vec<Path>) {
-        match value {
-            Value::Null => out.push(at.clone()),
-            Value::Object(map) => {
-                for (field, value) in map {
-                    at.push(format!("f:{field}"));
-                    walk(at, value, out);
-                    at.pop();
-                }
-            }
-            _ => {}
-        }
-    }
     let mut out = Vec::new();
-    walk(&mut Vec::new(), object, &mut out);
-    let under =
-        |at: &Path, skip: &[&str]| at.len() >= skip.len() && at.iter().zip(skip.iter().copied()).all(|(a, b)| a == b);
-    out.retain(|at| !UNMANAGED.iter().any(|skip| under(at, skip)));
+    walk(&mut Vec::new(), "", object, &mut |at, value| {
+        if value.is_null() && !unmanaged(at) {
+            out.push(at.clone());
+        }
+    });
     out
 }
 
+/// Every field of `object` that can be managed, by its path, with its value.
 fn fields_of(object: &Value) -> BTreeMap<Path, Value> {
     let mut out = BTreeMap::new();
     leaves(&mut Vec::new(), "", object, &mut out);
-    let under =
-        |at: &Path, skip: &[&str]| at.len() >= skip.len() && at.iter().zip(skip.iter().copied()).all(|(a, b)| a == b);
-    out.retain(|at, _| !UNMANAGED.iter().any(|skip| under(at, skip)));
+    out.retain(|at, _| !unmanaged(at));
     out
 }
 
@@ -2143,8 +2162,8 @@ fn shown(path: &Path) -> String {
     path.iter().map(step).collect()
 }
 
-/// Kubernetes's words for fields another manager has and the apply would change.
-/// The paths of `fields` that overlap `at`: one above it (a prefix of it), or one under it.
+/// The paths of `fields` that overlap `at`: one above it (a prefix of it), one under it, or one that has
+/// a list's items where `at` has a mapping's fields (or the other way): only one of the two can be there.
 fn overlapping(fields: &BTreeSet<Path>, at: &Path) -> Vec<Path> {
     let above = (1..at.len())
         .map(|end| at[..end].to_vec())
@@ -2154,7 +2173,13 @@ fn overlapping(fields: &BTreeSet<Path>, at: &Path) -> Vec<Path> {
         .take_while(|path| path.starts_with(at))
         .filter(|path| path.len() > at.len())
         .cloned();
-    above.chain(under).collect()
+    let other_shape = (0..at.len()).flat_map(|end| {
+        let (parent, other) = (&at[..end], if at[end].starts_with("k:") { "f:" } else { "k:" });
+        let from = [parent, &[other.to_string()]].concat();
+        let theirs = move |path: &&Path| path.starts_with(parent) && path[end].starts_with(other);
+        fields.range(from..).take_while(theirs).cloned()
+    });
+    above.chain(under).chain(other_shape).collect()
 }
 
 /// The value at a path of an object, by its fields and the items its keys name.
@@ -2189,6 +2214,7 @@ fn expanded(object: &Value, at: Path) -> Vec<Path> {
     out
 }
 
+/// Kubernetes's words for fields another manager has and the apply would change.
 fn conflicts(found: &[(String, String, Path)]) -> No {
     let mut by_manager: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for (name, version, path) in found {
@@ -2308,36 +2334,10 @@ fn whole_items(
 /// sets, over what is there; the fields `who` set before and leaves out of it taken out, where
 /// no other manager has them. Another manager's field `who` would change is a conflict, but
 /// with `force`, when it is `who`'s.
-/// Refuses a keyed list the API server would: an item with no key, or two with one key (a port's
-/// key is its number and protocol). Under apply such a list cannot be merged item by item, and
-/// is not written whole either, so the refusal names the key.
-fn unique_keys(list: &str, value: &Value) -> Result<(), String> {
-    match value {
-        Value::Array(items) => {
-            if let Some(by) = items.first().and_then(|first| merge_key(list, first)) {
-                let mut seen = BTreeSet::new();
-                for item in items {
-                    if item[by].is_null() {
-                        return Err(format!("{list}: an item has no {by}, which names it"));
-                    }
-                    let key = item_key(by, item);
-                    if !seen.insert(key.clone()) {
-                        return Err(format!("{list}: two items have the key {key}"));
-                    }
-                }
-            }
-            items.iter().try_for_each(|item| unique_keys("", item))
-        }
-        Value::Object(map) => map.iter().try_for_each(|(field, child)| unique_keys(field, child)),
-        _ => Ok(()),
-    }
-}
-
 fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bool) -> Result<Value, No> {
-    if let Some(why) = keyless_item(&config) {
+    if let Some(why) = refused_lists("", &config, true) {
         return Err(invalid(why));
     }
-    unique_keys("", &config).map_err(invalid)?;
     let mut live = live.unwrap_or_else(|| json!({}));
     let mut all = managers(&live);
     if let Some(meta) = live.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -2361,19 +2361,17 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     }
     // A null is the wish to remove the field: over a field that holds something, and that another manager owns
     // (or owns a part of), it is a conflict as a set is; with force it takes the field away, and the owner's.
+    // One in a mapping laid over another manager's scalar or list removes that too: the mapping replaces it.
     for at in nulls_of(&config) {
-        if !held.keys().any(|path| path.starts_with(&at)) {
-            continue;
-        }
+        let there = held.keys().any(|path| path.starts_with(&at));
+        let removed = |theirs: &Path| match at.len() > theirs.len() && at.starts_with(theirs) {
+            true => held.get(theirs).is_some_and(|value| *value != json!({})),
+            false => there || !theirs.starts_with(&at),
+        };
         for other in all.iter().filter(|other| other.name != who) {
-            if other.fields.contains(&at) {
-                found.push((other.name.clone(), other.version.clone(), at.clone()));
-            }
-            found.extend(
-                overlapping(&other.fields, &at)
-                    .into_iter()
-                    .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
-            );
+            let same = other.fields.get(&at).cloned().into_iter();
+            let theirs = same.chain(overlapping(&other.fields, &at)).filter(removed);
+            found.extend(theirs.map(|theirs| (other.name.clone(), other.version.clone(), theirs)));
         }
     }
     found.sort();
@@ -3214,7 +3212,7 @@ async fn write_once(
         let revision = live.and_then(|live| live.metadata.revision);
         // A strategic patch merges its items into the list it is laid over: an item it cannot name is refused, as an apply is.
         if matches!(how, How::Patch { strategic: true })
-            && let Some(why) = keyless_item(&body)
+            && let Some(why) = refused_lists("", &body, false)
         {
             return Err(invalid(why));
         }
@@ -8064,8 +8062,14 @@ mod rules {
         }
     }
 
-    /// Puts a random field into a random object of `at`, down to `depth` levels.
+    /// Puts a random field into a random object of `at`, down to `depth` levels (a list is one of its items).
     fn graft(rng: &mut Rng, at: &mut Value, depth: u32) {
+        if let Value::Array(items) = at
+            && !items.is_empty()
+        {
+            let one = rng.below(items.len() as u64) as usize;
+            return graft(rng, &mut items[one], depth);
+        }
         let Some(fields) = at.as_object_mut() else { return };
         if rng.chance(2) {
             fields.insert(rng.pick(&KEYS).to_string(), gen_value(rng, 4));
@@ -8076,6 +8080,25 @@ mod rules {
             if let Some(child) = fields.get_mut(&key) {
                 graft(rng, child, depth - 1);
             }
+        }
+    }
+
+    /// Puts a null over a random field that is there, at any depth (a list is one of its items).
+    fn null_one(rng: &mut Rng, at: &mut Value) {
+        match at {
+            Value::Object(fields) if !fields.is_empty() => {
+                let keys: Vec<String> = fields.keys().cloned().collect();
+                let child = &mut fields[rng.pick(&keys).as_str()];
+                match child {
+                    Value::Object(_) | Value::Array(_) if !rng.chance(6) => null_one(rng, child),
+                    _ => *child = Value::Null,
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                let one = rng.below(items.len() as u64) as usize;
+                null_one(rng, &mut items[one]);
+            }
+            _ => {}
         }
     }
 
@@ -8284,12 +8307,15 @@ mod rules {
     }
 
     /// Two different manifests of one object (the same kind and name): the second is the first with more
-    /// fields grafted in.
+    /// fields grafted in, and one time in two with a null over one that is there, in a list's item too.
     fn gen_pair(rng: &mut Rng) -> (Value, Value) {
         let first = gen_manifest(rng);
         let mut second = first.clone();
         for _ in 0..1 + rng.below(3) {
             graft(rng, &mut second, 4);
+        }
+        if rng.chance(2) {
+            null_one(rng, &mut second);
         }
         (first, second)
     }
@@ -8320,6 +8346,11 @@ mod rules {
 #[cfg(test)]
 mod directives {
     use super::*;
+
+    /// Why a strategic patch of `body` is refused.
+    fn refused(body: Value) -> Option<String> {
+        refused_lists("", &body, false)
+    }
 
     fn live() -> Value {
         json!({ "containers": [{ "name": "a", "image": "x" }, { "name": "b", "image": "y" }] })
@@ -8360,27 +8391,50 @@ mod directives {
 
     #[test]
     fn a_keyless_item_in_a_merge_keyed_list_is_refused() {
-        assert!(keyless_item(&json!({ "containers": [{ "name": "a" }] })).is_none());
+        assert!(refused(json!({ "containers": [{ "name": "a" }] })).is_none());
         assert!(
-            keyless_item(&json!({ "containers": [{ "image": "x" }] })).is_some(),
+            refused(json!({ "containers": [{ "image": "x" }] })).is_some(),
             "no name"
         );
-        assert!(keyless_item(&json!({ "containers": [{ "$patch": "replace" }, { "name": "a" }] })).is_none());
+        assert!(refused(json!({ "containers": [{ "$patch": "replace" }, { "name": "a" }] })).is_none());
         assert!(
-            keyless_item(&json!({ "containers": [{ "$patch": "delete" }] })).is_some(),
+            refused(json!({ "containers": [{ "$patch": "delete" }] })).is_some(),
             "a delete needs its key"
         );
         // Nested, as a pod template has it.
         let nested = json!({ "spec": { "template": { "spec": { "containers": [{ "image": "x" }] } } } });
-        assert!(keyless_item(&nested).is_some());
+        assert!(refused(nested).is_some());
         // A list that is not merged by key has no key to need.
-        assert!(keyless_item(&json!({ "args": [{ "x": 1 }] })).is_none());
+        assert!(refused(json!({ "args": [{ "x": 1 }] })).is_none());
     }
 
     #[test]
     fn apply_refuses_a_keyless_item_in_a_merge_keyed_list() {
         let config = json!({ "containers": [{ "image": "x" }] });
         assert!(apply(None, config, "a", "v1", false).is_err());
+    }
+
+    /// A server-side apply takes no directive: one would take away what another manager set, and no conflict
+    /// would say so. (Kubernetes knows no such field of the object, and refuses it.)
+    #[test]
+    fn an_apply_takes_no_directive_of_a_strategic_patch() {
+        let pod = |spec: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": spec });
+        let web = json!({ "name": "web", "image": "nginx" });
+        let first = apply(None, pod(json!({ "containers": [web] })), "a", "v1", false).unwrap();
+        for spec in [
+            json!({ "containers": [{ "name": "web", "$patch": "delete" }] }),
+            json!({ "containers": [{ "$patch": "replace" }] }),
+            json!({ "containers": [{ "name": "web", "$retainKeys": ["name"] }] }),
+            json!({ "$patch": "replace" }),
+            json!({ "$setElementOrder/containers": [{ "name": "web" }] }),
+            json!({ "$deleteFromPrimitiveList/finalizers": ["x"] }),
+        ] {
+            for force in [false, true] {
+                let no = apply(Some(first.clone()), pod(spec.clone()), "b", "v1", force);
+                let no = no.expect_err(&format!("{spec} is taken"));
+                assert_eq!(no.code, StatusCode::UNPROCESSABLE_ENTITY, "{spec}: {}", no.why);
+            }
+        }
     }
 }
 
@@ -8419,6 +8473,88 @@ mod nulls {
                 .any(|m| m.name == "a" && m.fields.contains(&owned)),
             "and the first manager no longer owns it"
         );
+    }
+
+    /// The same in an item of a keyed list, at any depth: a container's field, a mapping of it whole, and an env
+    /// item's. The item is merged by its key, so its null removes the first manager's field.
+    #[test]
+    fn a_null_in_a_keyed_item_over_another_managers_field_is_a_conflict_unless_forced() {
+        let web = |container: Value| {
+            json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web", "namespace": "default" },
+                "spec": { "template": { "spec": { "containers": [container] } } } })
+        };
+        let first = web(
+            json!({ "name": "web", "image": "nginx", "resources": { "limits": { "cpu": "1" } },
+            "env": [{ "name": "A", "value": "1" }], "ports": [{ "containerPort": 80, "hostPort": 8080 }] }),
+        );
+        let first = apply(None, first, "a", "apps/v1", false).unwrap();
+        for (nulled, at) in [
+            (json!({ "name": "web", "resources": null }), "/resources"),
+            (
+                json!({ "name": "web", "resources": { "limits": null } }),
+                "/resources/limits",
+            ),
+            (json!({ "name": "web", "env": null }), "/env"),
+            (
+                json!({ "name": "web", "env": [{ "name": "A", "value": null }] }),
+                "/env/0/value",
+            ),
+            (
+                json!({ "name": "web", "ports": [{ "containerPort": 80, "hostPort": null }] }),
+                "/ports/0/hostPort",
+            ),
+        ] {
+            let no = apply(Some(first.clone()), web(nulled.clone()), "b", "apps/v1", false);
+            let no = no.expect_err(&format!("{nulled} is taken with no conflict"));
+            assert_eq!(no.code, StatusCode::CONFLICT, "{nulled}: {}", no.why);
+            assert!(no.why.contains("with \"a\""), "it names the manager: {}", no.why);
+
+            let forced = apply(Some(first.clone()), web(nulled.clone()), "b", "apps/v1", true).unwrap();
+            let at = format!("/spec/template/spec/containers/0{at}");
+            assert!(first.pointer(&at).is_some() && forced.pointer(&at).is_none(), "{at}");
+            // What the first manager has left is there, and what went is no longer its.
+            let held = fields_of(&forced);
+            for manager in managers(&forced) {
+                assert!(
+                    manager.fields.iter().all(|at| held.contains_key(at)),
+                    "{nulled}: {}",
+                    manager.name
+                );
+            }
+        }
+        // Over a field that nobody set it removes nothing.
+        let none = web(json!({ "name": "web", "command": null, "env": [{ "name": "A", "valueFrom": null }] }));
+        assert!(apply(Some(first), none, "b", "apps/v1", false).is_ok());
+    }
+
+    /// A mapping laid over another manager's list or scalar takes it away, whether it sets a field or only
+    /// has nulls: a conflict, unless forced.
+    #[test]
+    fn a_mapping_over_another_managers_list_or_scalar_is_a_conflict_unless_forced() {
+        let service =
+            |spec: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "x" }, "spec": spec });
+        let first = service(json!({ "ports": [{ "port": 80 }], "type": "ClusterIP", "selector": {} }));
+        let first = apply(None, first, "a", "v1", false).unwrap();
+        for (over, at) in [
+            (json!({ "ports": { "x": 1 } }), "/spec/ports/0"),
+            (json!({ "ports": { "x": null } }), "/spec/ports/0"),
+            (json!({ "type": { "x": 1 } }), "/spec/type"),
+            (json!({ "type": { "x": null } }), "/spec/type"),
+        ] {
+            let no = apply(Some(first.clone()), service(over.clone()), "b", "v1", false);
+            let no = no.expect_err(&format!("{over} is taken with no conflict"));
+            assert_eq!(no.code, StatusCode::CONFLICT, "{over}: {}", no.why);
+            let forced = apply(Some(first.clone()), service(over.clone()), "b", "v1", true).unwrap();
+            assert_ne!(first.pointer(at), forced.pointer(at), "{over}");
+        }
+        // Items over a mapping: the other way round.
+        let mapped = apply(None, service(json!({ "ports": { "x": 1 } })), "a", "v1", false).unwrap();
+        let items = service(json!({ "ports": [{ "port": 80 }] }));
+        let no = apply(Some(mapped), items, "b", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
+        // A null in a mapping that is empty removes nothing.
+        let none = service(json!({ "selector": { "x": null } }));
+        assert!(apply(Some(first), none, "b", "v1", false).is_ok());
     }
 
     /// A null over a field nobody manages removes nothing and is no conflict.
