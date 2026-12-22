@@ -102,6 +102,9 @@ enum Command {
     Delete {
         #[command(flatten)]
         target: Target,
+        /// Skip a Release's delete hooks: it goes at once
+        #[arg(long)]
+        now: bool,
     },
     /// List the revisions of a resource
     History {
@@ -1021,9 +1024,17 @@ impl Backend {
     }
 
     fn delete(&self, key: &str) -> Result<Resource, String> {
+        self.delete_with(key, false)
+    }
+
+    /// `delete`, with `now` skipping a Release's delete hooks.
+    fn delete_with(&self, key: &str, now: bool) -> Result<Resource, String> {
         match self {
             Backend::Local(path) => Self::local(path, true, |store| store.delete(key)),
-            Backend::Daemon(socket) => request(socket, "DELETE", &format!("/v1/resources/{}", escape(key)), b""),
+            Backend::Daemon(socket) => {
+                let query = if now { "?now=true" } else { "" };
+                request(socket, "DELETE", &format!("/v1/resources/{}{query}", escape(key)), b"")
+            }
         }
     }
 
@@ -1816,10 +1827,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
         }
-        Command::Delete { target } => {
+        Command::Delete { target, now } => {
             let key = target.key(&backend)?;
-            backend()?.delete(&key)?;
-            println!("{key} deleted");
+            let gone = backend()?.delete_with(&key, now)?;
+            // A Release with delete hooks is kept, marked, until they ran: that is not gone yet.
+            let status = gone.status.as_ref();
+            let marked = status.is_some_and(|status| status["deleting"] == true && status["hooksFinished"] != true);
+            match marked {
+                true => println!("{key} being deleted"),
+                false => println!("{key} deleted"),
+            }
         }
         Command::Run { on, via, argv } => {
             let Backend::Daemon(kithd) = backend()? else {
