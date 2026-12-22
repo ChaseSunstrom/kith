@@ -130,11 +130,11 @@ pub fn job_for(cron: &Resource, name: String) -> Resource {
     }
 }
 
-/// `asked` is what a write of these resources is asked of the store (`Shared::asked_of`): a Job it
-/// refuses is not made.
 /// What a write of these resources is asked of the store (`Shared::asked_of`).
 type Asked<'a> = dyn Fn(&Store, &[Resource]) -> Result<(), String> + 'a;
 
+/// `asked` is what a write of these resources is asked of the store (`Asked`): a Job it refuses is not
+/// made.
 fn plan(store: &Store, at: u64, asked: &Asked<'_>) -> Step {
     let mut step = Step::default();
     // The Jobs that were made for something, by its key.
@@ -268,6 +268,10 @@ async fn round(shared: &Shared, at: u64) {
                 Ok(false) => return,
                 Err(e) => {
                     eprintln!("kithd: a CronJob's Jobs: {e}");
+                    refused.extend(
+                        of.clone()
+                            .map(|of| (of, Map::from_iter([("message".to_string(), json!(e.to_string()))]))),
+                    );
                     removed = false;
                     break;
                 }
@@ -276,31 +280,25 @@ async fn round(shared: &Shared, at: u64) {
         if !removed {
             continue;
         }
+        // The Job is this node's own write of what the plan made, so it is forwarded to the leader when this
+        // node leads no more: the next leader makes it at the same minute (create-only, a Conflict is made).
         match shared
-            .submit_node_here(Command::Apply {
+            .submit_node(Command::Apply {
                 resources: vec![job],
                 at,
             })
             .await
         {
-            Ok(true) | Err(kith_api::store::Error::Conflict(_)) => made.extend(of),
-            Ok(false) => return,
+            Ok(_) | Err(kith_api::store::Error::Conflict(_)) => made.extend(of),
             Err(e) => {
                 eprintln!("kithd: a CronJob's Jobs: {e}");
                 refused.extend(of.map(|of| (of, Map::from_iter([("message".to_string(), json!(e.to_string()))]))));
             }
         }
     }
-    // The history limits prune after the makes: a Job that cannot be removed is only said.
-    for key in step.delete {
-        match shared.submit_node_here(Command::Delete { key }).await {
-            Ok(true) | Err(kith_api::store::Error::NotFound(_)) => {}
-            Ok(false) => return,
-            Err(e) => eprintln!("kithd: a CronJob's old Jobs: {e}"),
-        }
-    }
     // A CronJob's `last` is written once its Job is in, or was in already: one that was not made is made
-    // again at the next minute it is due, rather than counted as run.
+    // again at the next minute it is due, rather than counted as run. It is written before the history
+    // limits prune, and the prune waits for it.
     let mut statuses: Vec<(String, Map<String, Value>)> = step
         .last
         .into_iter()
@@ -311,8 +309,19 @@ async fn round(shared: &Shared, at: u64) {
         match shared.write_here(Command::Patch { statuses }).await {
             Ok(true) => {}
             // (This node leads no more: the round is over, and the next leader writes the status.)
-            Ok(false) => {}
-            Err(e) => eprintln!("kithd: a CronJob's status: {e}"),
+            Ok(false) => return,
+            Err(e) => {
+                eprintln!("kithd: a CronJob's status: {e}");
+                return;
+            }
+        }
+    }
+    // The history limits prune after the makes: a Job that cannot be removed is only said.
+    for key in step.delete {
+        match shared.submit_node_here(Command::Delete { key }).await {
+            Ok(true) | Err(kith_api::store::Error::NotFound(_)) => {}
+            Ok(false) => return,
+            Err(e) => eprintln!("kithd: a CronJob's old Jobs: {e}"),
         }
     }
 }
