@@ -334,7 +334,7 @@ impl Drop for Copying {
 /// `name` into `dir`, from the first of `from` (node, address) that gives it. The copy runs in
 /// a task of its own: it goes on, and is kept, when the caller that asked is gone; a caller
 /// that asks while it runs waits for that one copy and makes none.
-async fn copied(client: &reqwest::Client, dir: &Path, name: &str, from: Vec<(String, String)>) -> Result<(), String> {
+async fn copied(client: &reqwest::Client, dir: &Path, name: &str, from: Vec<(String, Contact)>) -> Result<(), String> {
     let path = dir.join(name);
     let mut answers = {
         let mut copying = COPYING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -371,7 +371,7 @@ async fn copying_task(
     client: reqwest::Client,
     dir: PathBuf,
     name: String,
-    from: Vec<(String, String)>,
+    from: Vec<(String, Contact)>,
     tell: watch::Sender<Option<Result<(), String>>>,
     copying: Copying,
 ) {
@@ -396,11 +396,48 @@ async fn copying_task(
     tell.send_replace(Some(answer));
 }
 
+#[derive(Clone)]
+struct Contact {
+    address: String,
+    lan: Option<String>,
+}
+
+impl Contact {
+    fn of(node: &kith_api::Resource) -> Option<Self> {
+        Some(Self {
+            address: node.status.as_ref()?["address"].as_str()?.to_owned(),
+            lan: crate::view::lan_fallback(node).map(str::to_owned),
+        })
+    }
+}
+
+/// Both addresses belong to the same holder. Use the same client (including
+/// its peer pin for streaming) and retry only when the connection failed.
+async fn request(
+    client: &reqwest::Client,
+    address: &str,
+    lan: Option<&str>,
+    name: &str,
+) -> reqwest::Result<reqwest::Response> {
+    let send = |at: &str| client.get(format!("https://{at}/v1/blob-copy/{name}")).send();
+    match (send(address).await, lan) {
+        (Err(e), Some(other)) if e.is_connect() => send(other).await,
+        (answer, _) => answer,
+    }
+}
+
+fn holder_addresses(store: &kith_api::store::Store) -> BTreeMap<String, Contact> {
+    let holders = store
+        .list(Some("Node"))
+        .filter_map(|node| Some((node.metadata.name.clone(), Contact::of(node)?)));
+    crate::resource_index(holders)
+}
+
 /// `name` from the node at `address`, into `dir` under its name if its bytes are its.
-async fn fetch(client: &reqwest::Client, address: &str, name: &str, dir: &Path) -> Result<(), String> {
+async fn fetch(client: &reqwest::Client, contact: &Contact, name: &str, dir: &Path) -> Result<(), String> {
     // (A node that stops answering halfway must not hold up every other blob.)
     let slow = |_| format!("nothing came for {} s", QUIET.as_secs());
-    let asked = client.get(format!("https://{address}/v1/blob-copy/{name}")).send();
+    let asked = request(client, &contact.address, contact.lan.as_deref(), name);
     let asked = tokio::time::timeout(QUIET, asked).await.map_err(slow)?;
     let mut answer = asked
         .and_then(reqwest::Response::error_for_status)
@@ -451,7 +488,7 @@ fn start_copy(
 async fn fetch_many(
     client: &reqwest::Client,
     dir: &Path,
-    addresses: &BTreeMap<String, String>,
+    addresses: &BTreeMap<String, Contact>,
     fetches: Vec<(String, Vec<String>)>,
 ) -> String {
     let mut copies: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
@@ -489,11 +526,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         }
         let (wants, addresses, workers) = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
-            let address = |node: &kith_api::Resource| {
-                let address = node.status.as_ref()?["address"].as_str()?;
-                Some((node.metadata.name.clone(), address.to_string()))
-            };
-            let addresses: BTreeMap<String, String> = state.store.list(Some("Node")).filter_map(address).collect();
+            let addresses = holder_addresses(&state.store);
             // A worker is never one that should hold a blob: no node lets go of its copy on
             // a worker's word, and a worker keeps one only as long as it uses it.
             let workers: BTreeSet<String> = addresses
@@ -640,7 +673,7 @@ pub fn chunks(file: std::fs::File) -> impl futures_util::Stream<Item = std::io::
 pub async fn here(shared: &Shared, key: &str) -> Result<PathBuf, String> {
     let name = key.rsplit('/').next().unwrap_or_default();
     let (dir, me) = (dir(shared), shared.members.me());
-    let from: Vec<(String, String)> = {
+    let from: Vec<(String, Contact)> = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let blob = state
             .store
@@ -650,8 +683,8 @@ pub async fn here(shared: &Shared, key: &str) -> Result<PathBuf, String> {
         let nodes = blob.status.as_ref().and_then(|status| status["nodes"].as_array());
         let nodes = nodes.into_iter().flatten().filter_map(Value::as_str);
         let address = |node: &str| {
-            let there = state.store.get(&format!("Node/{node}"))?.status.as_ref()?;
-            Some((node.to_string(), there["address"].as_str()?.to_string()))
+            let there = state.store.get(&format!("Node/{node}"))?;
+            Some((node.to_string(), Contact::of(there)?))
         };
         nodes.filter(|node| *node != me).filter_map(address).collect()
     };
@@ -759,15 +792,18 @@ pub async fn get(
         let blob = state.store.get(&key).filter(|_| named(&name)).ok_or_else(missing)?;
         let nodes = blob.status.as_ref().and_then(|status| status["nodes"].as_array());
         let nodes = nodes.into_iter().flatten().filter_map(Value::as_str);
-        let there = |node: &str| Upstream::of(state.store.get(&format!("Node/{node}"))?);
-        let elsewhere: Vec<Upstream> = nodes.filter(|node| *node != me).filter_map(there).collect();
+        let there = |name: &str| {
+            let node = state.store.get(&format!("Node/{name}"))?;
+            Some((Upstream::of(node)?, crate::view::lan_fallback(node).map(str::to_owned)))
+        };
+        let elsewhere: Vec<_> = nodes.filter(|node| *node != me).filter_map(there).collect();
         (blob.spec["size"].as_u64(), elsewhere)
     };
     if let Ok(reply) = file_reply(&dir(&shared).join(&name)) {
         return Ok(reply);
     }
     let mut failed = format!("no node says it holds blob {name} yet");
-    for there in elsewhere {
+    for (there, lan) in elsewhere {
         let Some(cluster) = &shared.cluster else { break };
         // (The holder the Blob names and no other at its address: its bytes are passed on unchecked.)
         let client = match cluster.to(&there) {
@@ -777,9 +813,8 @@ pub async fn get(
                 continue;
             }
         };
-        let address = &there.address;
-        let asked = client.get(format!("https://{address}/v1/blob-copy/{name}"));
-        match asked.send().await.and_then(reqwest::Response::error_for_status) {
+        let asked = request(&client, &there.address, lan.as_deref(), &name).await;
+        match asked.and_then(reqwest::Response::error_for_status) {
             // (Passed on as it comes: the node it comes from checked the bytes when it took them.)
             Ok(answer) => {
                 let size = answer.content_length().or(size).unwrap_or_default();
@@ -1260,6 +1295,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lan_fallback_fetches_and_proxies_from_a_moved_holder() {
+        use std::net::{Ipv6Addr, SocketAddr};
+        use std::sync::atomic::Ordering;
+        let (shared, name, peer) = copier("blob-fallback").await;
+        let port = peer.address.parse::<SocketAddr>().unwrap().port();
+        // The holder listens on IPv4 only. The first contact has the right port
+        // but no listener, just as when the tunnel is no longer available.
+        let first = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        {
+            let mut state = shared.store.lock().unwrap();
+            let mut status = state.store.get("Node/b").unwrap().status.clone().unwrap();
+            status["lan"] = json!(peer.address);
+            status["address"] = json!(first);
+            state.store.set_status("Node/b", Some(status)).unwrap();
+        }
+        peer.gate.send(true).unwrap();
+        let key = format!("Blob/default/{name}");
+        let path = here(&shared, &key).await.expect("copy via the LAN contact");
+        assert_eq!(std::fs::read(&path).unwrap(), BYTES);
+        std::fs::remove_file(&path).unwrap();
+        let reply = get(
+            State(shared.clone()),
+            Extension(Caller::Admin),
+            UrlPath(("default".into(), name.clone())),
+        )
+        .await
+        .ok()
+        .expect("stream via the same pinned holder");
+        let body = axum::body::to_bytes(reply.into_body(), BYTES.len()).await.unwrap();
+        assert_eq!(body.as_ref(), BYTES);
+        let addresses = holder_addresses(&shared.store.lock().unwrap().store);
+        let fetches = vec![(name.clone(), vec!["b".into()])];
+        let client = &shared.cluster.as_ref().unwrap().client;
+        assert_eq!(fetch_many(client, &dir(&shared), &addresses, fetches).await, "");
+        assert_eq!(std::fs::read(&path).unwrap(), BYTES);
+        assert_eq!(peer.served.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
     async fn scrub_removes_a_held_copy_whose_bytes_do_not_match_its_name() {
         use std::sync::atomic::Ordering;
         let (shared, name, peer) = copier("scrub-fetch").await;
@@ -1283,7 +1357,7 @@ mod tests {
 
         let wanted = wants(&shared.store.lock().unwrap().store);
         let (fetches, _) = plan(&wanted, &have, "a", &["a", "b"]);
-        let addresses = BTreeMap::from([("b".into(), peer.address.clone())]);
+        let addresses = holder_addresses(&shared.store.lock().unwrap().store);
         peer.gate.send(true).unwrap();
         let client = &shared.cluster.as_ref().unwrap().client;
         assert_eq!(fetch_many(client, &dir, &addresses, fetches).await, "");
@@ -1345,7 +1419,7 @@ mod tests {
         let served = names.clone();
         let peer = serving_each(&ca, move |name| served[name]).await;
         let shared = shared_with("multi-blob", node(&ca, "a"), &[at("b", &peer.address, None)]).await;
-        let addresses = BTreeMap::from([("b".to_string(), peer.address.clone())]);
+        let addresses = holder_addresses(&shared.store.lock().unwrap().store);
         let requests = names.keys().map(|name| (name.clone(), vec!["b".into()])).collect();
         let dir = dir(&shared);
         let copying = fetch_many(&shared.cluster.as_ref().unwrap().client, &dir, &addresses, requests);

@@ -190,7 +190,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         let peers: BTreeMap<String, Upstream> = {
             let store = shared.store.lock().expect("nothing panics holding the store");
             let at = |node: &kith_api::Resource| Some((node.metadata.name.clone(), Upstream::of(node)?));
-            store.store.list(Some("Node")).filter_map(at).collect()
+            crate::resource_index(store.store.list(Some("Node")).filter_map(at))
         };
         // Only Nodes are remembered, so what a member can make this node hold is bounded;
         // a new one is known of from now.

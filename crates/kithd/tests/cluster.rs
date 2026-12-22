@@ -540,9 +540,9 @@ fn running_log_entries(node: &Node) -> Option<String> {
     log_entries(&copy).ok()
 }
 
-/// Every member's kithd reads store format 4, and says so with each answer to Raft's calls:
-/// the leader marks the store (format 2, then 3, then 4), every control node's log holds the three
-/// marks (and so says format 4), and a node started again on that state serves. (Not behind KITH_E2E: it pulls nothing.)
+/// Every member's kithd reads store format 5, and says so with each answer to Raft's calls:
+/// the leader marks the store (formats 2 through 5), every control node's log holds the four
+/// marks (and so says format 5), and a node started again on that state serves. (Not behind KITH_E2E: it pulls nothing.)
 #[test]
 fn the_store_is_marked_once_every_member_reads_its_format() {
     let test = "mark";
@@ -555,7 +555,8 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
     let mark = r#""payload":{"Normal":"Mark"}"#;
     let signing = r#""payload":{"Normal":"MarkSigned"}"#;
     let checked = r#""payload":{"Normal":"MarkChecked"}"#;
-    let marks = [mark, signing, checked];
+    let timed = r#""payload":{"Normal":"MarkTimed"}"#;
+    let marks = [mark, signing, checked, timed];
     let marked = |node: &Node| running_log_entries(node).is_some_and(|log| marks.iter().all(|m| log.contains(m)));
     wait_for("both logs to hold the marks", || marked(&alpha) && marked(&beta));
     // Each answers Raft's calls with the format its kithd reads: what a leader waits to hear
@@ -571,7 +572,7 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
     };
     for (of, by) in [(&alpha, &beta), (&beta, &alpha)] {
         let said = says(of, by);
-        assert!(said.contains("x-kith-store: 4"), "{said}");
+        assert!(said.contains("x-kith-store: 5"), "{said}");
     }
     // What is made now is of its entry in the log: both nodes answer, and agree.
     let config = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: after }\nspec: { data: { a: '1' } }\n";
@@ -584,7 +585,7 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
         assert!(marks.iter().all(|m| store_holds(node, m)), "{}", node.dir.display());
         let snapshot = std::fs::read_to_string(node.dir.join("state/raft/snapshot.json")).unwrap_or_default();
         assert!(
-            snapshot.is_empty() || snapshot.starts_with(r#"{"format":4,"#),
+            snapshot.is_empty() || snapshot.starts_with(r#"{"format":5,"#),
             "{snapshot:.80}"
         );
     }
@@ -1315,6 +1316,47 @@ fn relays_reach_the_node_they_name() {
 }
 
 #[test]
+fn replicas_move_round_trip_syncs_the_latest_files() {
+    if std::env::var_os("KITH_E2E").is_none() {
+        eprintln!("skipped: set KITH_E2E=1");
+        return;
+    }
+    let test = "volume-move";
+    let alpha = Node::start(test, "alpha", &[]);
+    wait_for("one voter", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let token = alpha.ok(&["node", "token"]);
+    let beta = Node::start(test, "beta", &["--join", &alpha.address(), "--token", token.trim()]);
+    wait_for("two nodes with addresses", || {
+        alpha.nodes().iter().filter(|(_, at)| !at.is_empty()).count() == 2
+    });
+
+    let data = |node: &Node| node.dir.join("state/volumes/default/data/d");
+    let has = |node: &Node, text: &str| std::fs::read_to_string(data(node).join("file")).is_ok_and(|file| file == text);
+    std::fs::create_dir_all(data(&alpha)).unwrap();
+    let old = data(&alpha).with_file_name(".d.was-1");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(data(&alpha).join("file"), "before").unwrap();
+    let yaml = "apiVersion: kith.dev/v1\nkind: Volume\nmetadata: { name: data }\nspec: { node: alpha, path: d, replicas: 2, sync: 1h, keepPrevious: 30d }\n";
+    std::fs::write(alpha.dir.join("volume.yaml"), yaml).unwrap();
+    alpha.ok(&["apply", "-f", "volume.yaml"]);
+    wait_for("the first copy", || has(&beta, "before"));
+    assert!(old.is_dir());
+    std::fs::write(data(&alpha).join("file"), "out").unwrap();
+    let hand = |node: &Node, to: &str| {
+        let said = node.ok(&["volume", "move", "data", "--to", to, "--timeout", "60"]);
+        assert!(said.contains(&format!("{to} is now primary")), "{said}");
+    };
+    hand(&alpha, "beta");
+    assert!(has(&beta, "out"));
+    wait_for("alpha to sync and expire only old copies", || !old.exists());
+    std::fs::write(data(&beta).join("file"), "back").unwrap();
+    hand(&beta, "alpha");
+    assert!(has(&alpha, "back"));
+}
+
+#[test]
 fn a_volumes_replica_has_its_files_and_takes_over_when_its_node_is_lost() {
     if std::env::var_os("KITH_E2E").is_none() {
         eprintln!("skipped: set KITH_E2E=1");
@@ -1792,12 +1834,12 @@ fn signed_access_writes_are_applied_alike_and_bare_ones_are_refused_under_requir
     wait_for("beta to hold the admin's key", || {
         beta.kith(&["get", "cluster/home", "-o", "json"]).1.contains(&key)
     });
-    // Every member reads format 4 (a signed write is wrapped as Signed only from there).
-    let checked = r#""payload":{"Normal":"MarkChecked"}"#;
-    wait_for("both logs to hold the format 4 mark", || {
+    // Wait until every member requires a time on the signed entry.
+    let timed = r#""payload":{"Normal":"MarkTimed"}"#;
+    wait_for("both logs to hold the format 5 mark", || {
         [&alpha, &beta]
             .iter()
-            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(checked)))
+            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(timed)))
     });
 
     let at = |node: &Node, method: &str, path: &str, target: &str, nonce: u32, body: &str| {
@@ -1831,9 +1873,9 @@ fn signed_access_writes_are_applied_alike_and_bare_ones_are_refused_under_requir
             node.kith(&["get", "role/signed-role"]).0 == 0
         });
     }
-    // Written Signed: the leader's log holds the entry with its path.
-    wait_for("the leader's log to hold the Signed entry", || {
-        running_log_entries(&alpha).is_some_and(|log| log.contains("\"Signed\""))
+    // The proposing leader wrote the time with the signed entry.
+    wait_for("the leader's log to hold the timed Signed entry", || {
+        running_log_entries(&alpha).is_some_and(|log| log.contains("\"Signed\"") && log.contains("\"proposed_at\":"))
     });
 
     // Bare: at either local socket (no signature), and passed on by beta for the local socket.

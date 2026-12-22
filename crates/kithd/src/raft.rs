@@ -702,7 +702,7 @@ async fn write(
             return Json(None::<(Reply, u64)>).into_response();
         }
         // The store's format is the leader's own to change (`tend_format`, where it leads): a
-        // Mark, MarkSigned or MarkChecked sent here is taken only as a no-op, the barrier an
+        // Mark, MarkSigned, MarkChecked or MarkTimed sent here is taken only as a no-op, the barrier an
         // older follower's relayed write waits for (T-0779). A signed entry is the leader's own
         // to write, from a signed request it checked (`Shared::write_as`): never taken from
         // another node, whoever the headers say it is for (T-0783).
@@ -713,6 +713,7 @@ async fn write(
                 Command::Mark if format < 2 => Some("the store's format: only the leader changes it"),
                 Command::MarkSigned if format < 3 => Some("the store's format: only the leader changes it"),
                 Command::MarkChecked if format < 4 => Some("the store's format: only the leader changes it"),
+                Command::MarkTimed if format < 5 => Some("the store's format: only the leader changes it"),
                 // (A node's own write, signed by its key: every node checks it at apply.)
                 Command::Signed { ref header, .. }
                     if who.is_none()
@@ -756,7 +757,7 @@ async fn write(
         let shared = shared.clone();
         let done = tokio::spawn(access_sign::within(signed, async move {
             let turn = shared.turn(&command, who.as_ref()).await?;
-            let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(command)).await;
+            let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(shared.proposal(command))).await;
             drop(turn);
             Ok(match written {
                 Ok(Ok(written)) => Some((written.data, written.log_id.index)),
@@ -836,7 +837,7 @@ async fn write(
 async fn passed(shared: &Shared, name: &str, command: Command) -> Option<(Reply, u64)> {
     // (Its name goes with it, so the leader holds it to this worker's list, not to ours.)
     let worker = Caller::Node(name.to_string());
-    match shared.write_as(command, Some(&worker)).await {
+    match shared.write_as(command, Some(&worker)).await.0 {
         Ok((done, index)) => Some((Ok(done), index)),
         Err(Error::Io(_)) => None,
         Err(refused) => Some((Err(refused), 0)),
@@ -844,7 +845,7 @@ async fn passed(shared: &Shared, name: &str, command: Command) -> Option<(Reply,
 }
 
 /// How long a change waits for a leader and a majority.
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
 tokio::task_local! {
     /// Set while a node's own write is made (`Shared::submit_node`).
@@ -876,12 +877,22 @@ impl Shared {
     /// [`Shared::submit`] for this node's own write of what only it makes (a Volume it
     /// provisions, a cron Job, an ACME secret, its own Node): signed by its key, where callers sign.
     pub async fn submit_node(&self, command: Command) -> Result<Done, Error> {
-        as_node(self.submit(command)).await
+        self.submit_node_logged(command).await.0
+    }
+
+    /// [`Shared::submit_node`], and whether the change reached the log (`write_as`).
+    pub async fn submit_node_logged(&self, command: Command) -> (Result<Done, Error>, bool) {
+        as_node(self.submit_as_logged(command, None)).await
     }
 
     /// [`Shared::submit`] for `who`: an Identity's write is decided again where it is put in
     /// the log ([`Shared::turn`]).
     pub async fn submit_as(&self, command: Command, who: Option<&Caller>) -> Result<Done, Error> {
+        self.submit_as_logged(command, who).await.0
+    }
+
+    /// [`Shared::submit_as`], and whether the change reached the log (`write_as`).
+    pub async fn submit_as_logged(&self, command: Command, who: Option<&Caller>) -> (Result<Done, Error>, bool) {
         // What every writer is asked, a Release's, a Source's and a controller's too: these
         // are not rules of the API alone. (Asked of this node's store: of two writes at once
         // both can pass, and then each node's own rule decides, `pods::chosen`.)
@@ -897,9 +908,28 @@ impl Shared {
                         crate::services::unclaimed(&state.store, crate::mesh::prefix(&cluster.me.ca), resources)
                     })
                 });
-            asked.map_err(Error::Invalid)?;
+            if let Err(why) = asked {
+                return (Err(Error::Invalid(why)), false);
+            }
         }
-        self.write_as(command, who).await.map(|(done, _)| done)
+        let (done, logged) = self.write_as(command, who).await;
+        (done.map(|(done, _)| done), logged)
+    }
+
+    /// Stamp only the copy going to local Raft, after waiting our turn. A forwarded
+    /// node write never gets to choose this time, even if the sender supplied one.
+    fn proposal(&self, mut command: Command) -> Command {
+        if let Command::Signed { proposed_at, .. } = &mut command {
+            let timed = self
+                .store
+                .lock()
+                .expect("a handler panicked holding the store")
+                .store
+                .entry_time()
+                .is_some();
+            *proposed_at = timed.then(kith_api::store::now);
+        }
+        command
     }
 
     /// Put `command` in the log here and nowhere else: whether it was (`false`: this node leads no
@@ -907,7 +937,7 @@ impl Shared {
     /// its own view as the leader (the Services' IPv4 addresses): sent on to a new leader it would
     /// overwrite what that one, with a view of its own, gave.
     pub async fn write_here(&self, command: Command) -> Result<bool, String> {
-        match tokio::time::timeout(PATIENCE, self.raft.client_write(command)).await {
+        match tokio::time::timeout(PATIENCE, self.raft.client_write(self.proposal(command))).await {
             Ok(Ok(written)) => written.data.map(|_| true).map_err(|e| e.to_string()),
             Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => Ok(false),
             Ok(Err(e)) => Err(e.to_string()),
@@ -922,7 +952,7 @@ impl Shared {
 
     /// [`Shared::write`], and the index of the log the change is at: this node has applied it.
     pub async fn write_at(&self, command: Command) -> Result<(Done, u64), Error> {
-        self.write_as(command, None).await
+        self.write_as(command, None).await.0
     }
 
     /// Leave to put `command` in the log here, to be held until it is in: decided again for
@@ -979,8 +1009,21 @@ impl Shared {
         }
     }
 
-    /// [`Shared::submit_as`] after the blobs: [`Shared::write_at`] for `who`.
-    async fn write_as(&self, command: Command, who: Option<&Caller>) -> Result<(Done, u64), Error> {
+    /// [`Shared::submit_as`] after the blobs: [`Shared::write_at`] for `who`, and whether the change
+    /// reached the log. It did when the leader put it there, refused or not (the store's refusal is
+    /// its answer, and the entry is in the log); it did not when it was turned away before that.
+    async fn write_as(&self, command: Command, who: Option<&Caller>) -> (Result<(Done, u64), Error>, bool) {
+        let mut logged = false;
+        let done = self.write_logged(command, who, &mut logged).await;
+        (done, logged)
+    }
+
+    async fn write_logged(
+        &self,
+        command: Command,
+        who: Option<&Caller>,
+        logged: &mut bool,
+    ) -> Result<(Done, u64), Error> {
         // Whoever applies, here is where a kind's admission module is asked.
         let command = match command {
             Command::Apply { resources, at } => {
@@ -1016,6 +1059,7 @@ impl Shared {
         let relay = access_sign::current().and_then(|signed| Some((signed.header, signed.relay?)));
         let plain = match relay {
             Some((header, relay)) if checking && relay.signs(&command) => Command::Signed {
+                proposed_at: None,
                 header,
                 method: relay.method,
                 path: relay.path,
@@ -1037,11 +1081,14 @@ impl Shared {
                 None => plain.clone(),
             };
             let turn = self.turn(&command, who).await?;
-            let written = tokio::time::timeout(PATIENCE, self.raft.client_write(entry.clone())).await;
+            let written = tokio::time::timeout(PATIENCE, self.raft.client_write(self.proposal(entry.clone()))).await;
             // (Let go before the leader is asked: it holds its own.)
             drop(turn);
             let leader = match written {
-                Ok(Ok(written)) => return written.data.map(|done| (done, written.log_id.index)),
+                Ok(Ok(written)) => {
+                    *logged = true;
+                    return written.data.map(|done| (done, written.log_id.index));
+                }
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => to.leader_id.zip(to.leader_node),
                 Ok(Err(e)) => return Err(unavailable(e)),
                 Err(_) => return Err(no_majority(refused)),
@@ -1051,7 +1098,10 @@ impl Shared {
                     .forward(id, &leader, if own_signed { &entry } else { &command }, who)
                     .await
                 {
-                    Forward::Done(reply, index) => return reply.map(|done| (done, index)),
+                    Forward::Done(reply, index) => {
+                        *logged = true;
+                        return reply.map(|done| (done, index));
+                    }
                     Forward::Failed(e) => return Err(e),
                     Forward::Again(why) => refused = why.or(refused),
                     Forward::Wait(wait, why) if Instant::now() + wait > deadline => return Err(rate_wait(&why)),
@@ -1203,7 +1253,7 @@ impl Shared {
                 };
                 // (An empty Patch: a write that changes nothing, which any node may send on.)
                 let barrier = Command::Patch { statuses: vec![] };
-                let index = match Box::pin(self.write_as(barrier, None)).await {
+                let index = match Box::pin(self.write_as(barrier, None)).await.0 {
                     Ok((_, index)) => index,
                     Err(e) => return Forward::Failed(e),
                 };
@@ -1253,7 +1303,8 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::Report { .. }
         | Command::Mark
         | Command::MarkSigned
-        | Command::MarkChecked => false,
+        | Command::MarkChecked
+        | Command::MarkTimed => false,
     }
 }
 
@@ -1337,7 +1388,7 @@ fn nodes_of(store: &kith_api::store::Store) -> BTreeMap<NodeId, BasicNode> {
         let id = status["raftId"].as_str()?.parse().ok()?;
         Some((id, BasicNode::new(status["address"].as_str()?)))
     };
-    store.list(Some("Node")).filter_map(member).collect()
+    crate::resource_index(store.list(Some("Node")).filter_map(member))
 }
 
 /// The sender's store format on every snapshot chunk. Until this header was
@@ -1395,7 +1446,7 @@ const FRESH: Duration = Duration::from_secs(30);
 
 /// Which of `members` (but `me`) are not known to read format `wanted`: not heard lately,
 /// or heard saying less. While there is one the leader does not move the store to it
-/// ([`Command::Mark`], [`Command::MarkSigned`], [`Command::MarkChecked`]), which such a kithd
+/// ([`Command::Mark`], [`Command::MarkSigned`], [`Command::MarkChecked`], [`Command::MarkTimed`]), which such a kithd
 /// could not read.
 fn not_reading(
     heard: &BTreeMap<NodeId, (u32, Instant)>,
@@ -1458,6 +1509,11 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
     let members = metrics.membership_config.membership().nodes().map(|(id, _)| *id);
     let members: BTreeSet<NodeId> = members.chain(nodes_of_store(shared).into_keys()).collect();
     let format = kith_store::format_of(&shared.store.lock().expect("nothing panics holding the store").store);
+    // A mark may have been applied after tend_format read the previous format.
+    if format >= kith_store::FORMAT {
+        said.clear();
+        return Ok(());
+    }
     let wanted = format + 1;
     let waiting = {
         let heard = HEARD.lock().expect("nothing panics holding what was heard");
@@ -1466,14 +1522,20 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
     if waiting.is_empty() {
         // The mark that brings `wanted` is the one the store's own mapping says (`came_in`), so
         // the test that holds that mapping to FORMAT holds this too.
-        let command = [Command::Mark, Command::MarkSigned, Command::MarkChecked]
-            .into_iter()
-            .find(|mark| kith_store::came_in(mark) == wanted)
-            .unwrap_or(Command::MarkChecked);
+        let command = [
+            Command::Mark,
+            Command::MarkSigned,
+            Command::MarkChecked,
+            Command::MarkTimed,
+        ]
+        .into_iter()
+        .find(|mark| kith_store::came_in(mark) == wanted)
+        .expect("each new store format has a mark");
         let what = match wanted {
             2 => "when each resource was first made",
             3 => "the nonces of signed entries",
-            _ => "signed requests as signed entries, every node checking them",
+            4 => "signed requests as signed entries, every node checking them",
+            _ => "leader proposal times on signed entries",
         };
         let marked = shared.submit(command).await;
         marked.map_err(|e| format!("moving the store to format {wanted}: {e}"))?;
@@ -1679,7 +1741,7 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
         let paths = shared.mesh.lock().expect("nothing panics holding the mesh").clone();
         let shook = paths.as_array().into_iter().flatten();
         let shook = shook.filter_map(|path| Some((path["node"].as_str()?, path["handshake"].as_u64()?)));
-        let shook: BTreeMap<&str, u64> = shook.collect();
+        let shook = crate::resource_index(shook);
         // (The mesh's own look comes a few seconds after the start: no handshake is not yet a stale one.)
         static LOOKING_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let settled = LOOKING_SINCE.get_or_init(Instant::now).elapsed().as_secs() >= 2 * SHOOK;
@@ -1702,7 +1764,8 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
         }
     }
     let membership = metrics.membership_config.membership();
-    let known: BTreeMap<NodeId, BasicNode> = membership.nodes().map(|(id, node)| (*id, node.clone())).collect();
+    let known: BTreeMap<NodeId, BasicNode> =
+        crate::resource_index(membership.nodes().map(|(id, node)| (*id, node.clone())));
     let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
     // Within a hundred changes of the leader's log counts as having it.
     let last = metrics.last_log_index.unwrap_or(0);
@@ -2532,7 +2595,7 @@ mod tests {
     /// member to say it reads 3: one that reads 2 holds back 3, not 2.
     #[test]
     fn store_format_3_waits_for_every_member_to_say_it_reads_it() {
-        assert_eq!(kith_store::FORMAT, 4);
+        assert_eq!(kith_store::FORMAT, 5);
         let now = Instant::now() + Duration::from_secs(3600);
         let ago = |seconds: u64| now - Duration::from_secs(seconds);
         let set = |ids: &[u64]| ids.iter().copied().collect::<BTreeSet<_>>();
@@ -2551,6 +2614,8 @@ mod tests {
         kith_store::run(&mut store, Command::MarkSigned).unwrap();
         assert_eq!(kith_store::format_of(&store) + 1, 4);
         kith_store::run(&mut store, Command::MarkChecked).unwrap();
+        assert_eq!(kith_store::format_of(&store) + 1, 5);
+        kith_store::run(&mut store, Command::MarkTimed).unwrap();
         assert_eq!(kith_store::format_of(&store), kith_store::FORMAT);
     }
 
@@ -2581,6 +2646,18 @@ mod tests {
         HEARD.lock().unwrap().insert(id, (4, Instant::now()));
         mark(&shared, &mut said, false).await.unwrap();
         assert_eq!(format(&shared), 4);
+        // The same member must announce format 5 before any time is required.
+        mark(&shared, &mut said, false).await.unwrap();
+        assert_eq!(format(&shared), 4);
+        HEARD.lock().unwrap().insert(id, (5, Instant::now()));
+        mark(&shared, &mut said, true).await.unwrap();
+        assert_eq!(format(&shared), 4);
+        mark(&shared, &mut said, false).await.unwrap();
+        assert_eq!(format(&shared), 5);
+        // A second look after the last mark must not wait for a nonexistent format.
+        mark(&shared, &mut said, false).await.unwrap();
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(format(&shared), 5);
     }
 
     /// A leader whose own slot is still on trial does not move the store's format: if the slot
@@ -2598,6 +2675,10 @@ mod tests {
         slot.set(true, true);
         tend_format_once(&shared).await;
         assert_eq!(format(&shared), before + 1);
+        // Another leader's mark can arrive after tend_format reads the format.
+        shared.write(Command::MarkTimed).await.unwrap();
+        mark(&shared, &mut Vec::new(), false).await.unwrap();
+        assert_eq!(format(&shared), kith_store::FORMAT);
     }
 
     /// One pass of tend_format's loop: its stop is already sent, so it returns after one look.
@@ -3140,6 +3221,7 @@ mod tests {
         ];
         let refused = |said: &Option<(Reply, u64)>, why: &str| matches!(said, Some((Err(Error::Invalid(said)), 0)) if said.contains(why));
         let signed = || Command::Signed {
+            proposed_at: None,
             header: String::new(),
             method: "POST".into(),
             path: "/v1/apply".into(),
@@ -3154,13 +3236,33 @@ mod tests {
             (2, Some(Command::Mark)),
             (3, Some(Command::MarkSigned)),
             (4, Some(Command::MarkChecked)),
+            (5, Some(Command::MarkTimed)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
             }
             assert_eq!(format(&shared), now);
+            // A remote node's proposal time is never used, even if present.
+            let mut incoming = signed();
+            if let Command::Signed { proposed_at, .. } = &mut incoming {
+                *proposed_at = Some(u64::MAX);
+            }
+            let before = kith_api::store::now();
+            let Command::Signed { proposed_at, .. } = shared.proposal(incoming) else {
+                unreachable!()
+            };
+            if now < 5 {
+                assert_eq!(proposed_at, None);
+            } else {
+                assert!((before..=kith_api::store::now()).contains(&proposed_at.unwrap()));
+            }
             for (n, headers) in headers.into_iter().enumerate() {
-                for (made, mark) in [(2, Command::Mark), (3, Command::MarkSigned), (4, Command::MarkChecked)] {
+                for (made, mark) in [
+                    (2, Command::Mark),
+                    (3, Command::MarkSigned),
+                    (4, Command::MarkChecked),
+                    (5, Command::MarkTimed),
+                ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {
                         (true, 2 | 3) => assert!(matches!(said, Some((Err(_), 0))), "{headers:?}: {said:?}"),

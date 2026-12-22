@@ -599,6 +599,11 @@ fn encrypt_in_place(config: &std::path::Path, record: &crate::crypt::Record) -> 
     if !due.map_err(io("reading the encryption marker"))? {
         return Ok(());
     }
+    // Recheck on this boot in case an update landed after the request.
+    // Once the journal exists, finish the pass even if the ESP needs repair.
+    if !in_place::begun(&config).map_err(io("reading the encryption journal"))? {
+        crate::os::in_place_slots()?;
+    }
     let device = labelled("state").ok_or("an encryption in place is due, and no partition is labelled state")?;
     let part = rw(&device).map_err(io("opening the state partition"))?;
     let total = (&part)
