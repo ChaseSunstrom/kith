@@ -1194,19 +1194,26 @@ async fn pass(a: TcpStream, b: TcpStream, first: std::time::Duration, idle: std:
     let begun = tokio::time::Instant::now();
     let (a_read, a_write) = a.into_split();
     let (b_read, b_write) = b.into_split();
-    // (When a byte last moved, either way; `None` until one has.)
-    let moved = std::sync::Mutex::new(None::<tokio::time::Instant>);
+    // (When a byte last moved, either way, `None` until one has. Each move is sent to the idle watch
+    // below, which must hear of it: one that slept to the deadline of an earlier move would end a
+    // connection that is still moving.)
+    let (moved, _) = tokio::sync::watch::channel(None::<tokio::time::Instant>);
     let both = async { tokio::try_join!(way(a_read, b_write, &moved, idle), way(b_read, a_write, &moved, idle),) };
     let quiet = async {
+        let mut moves = moved.subscribe();
         loop {
-            let until = match *moved.lock().expect("nothing panics holding it") {
+            let last = *moves.borrow_and_update();
+            let until = match last {
                 Some(at) => at + idle,
                 None => begun + first,
             };
             if tokio::time::Instant::now() >= until {
                 return;
             }
-            tokio::time::sleep_until(until).await;
+            tokio::select! {
+                _ = tokio::time::sleep_until(until) => {}
+                _ = moves.changed() => {}
+            }
         }
     };
     tokio::select! {
@@ -1220,7 +1227,7 @@ async fn pass(a: TcpStream, b: TcpStream, first: std::time::Duration, idle: std:
 async fn way(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
-    moved: &std::sync::Mutex<Option<tokio::time::Instant>>,
+    moved: &tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
     idle: std::time::Duration,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1230,11 +1237,11 @@ async fn way(
         if length == 0 {
             return to.shutdown().await;
         }
-        *moved.lock().expect("nothing panics holding it") = Some(tokio::time::Instant::now());
+        moved.send_replace(Some(tokio::time::Instant::now()));
         tokio::time::timeout(idle, to.write_all(&buffer[..length]))
             .await
             .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))?;
-        *moved.lock().expect("nothing panics holding it") = Some(tokio::time::Instant::now());
+        moved.send_replace(Some(tokio::time::Instant::now()));
     }
 }
 
