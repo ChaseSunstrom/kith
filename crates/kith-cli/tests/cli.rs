@@ -721,6 +721,44 @@ fn the_kith_build_package_renders_a_volume_a_job_and_an_image() {
     assert!(notes.contains(&format!("localhost:5000/default/{name}:v2")), "{notes}");
 }
 
+/// The optional pod changes only the build Job. Existing recipes keep the same output.
+#[test]
+fn kith_build_uses_a_pod_only_on_request() {
+    let sandbox = Sandbox::new("build-pod");
+    let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/kith-build");
+    let render = |extra: &[&str]| {
+        let mut args = vec![
+            "package",
+            "render",
+            package,
+            "--name",
+            "tool",
+            "--set",
+            "node=n1",
+            "--set",
+            "script=cp /bin/tool /out/tool",
+        ];
+        args.extend_from_slice(extra);
+        let (code, out, notes) = sandbox.kith(&args);
+        assert_eq!(code, 0, "{notes}");
+        out
+    };
+    let plain = render(&[]);
+    assert_eq!(render(&["--set", "pod=false"]), plain);
+    let parsed = |text: &str| -> Vec<serde_json::Value> {
+        text.split("\n---\n")
+            .map(|doc| kith_yaml::from_str(doc).unwrap())
+            .collect()
+    };
+    let mut expected = parsed(&plain);
+    assert_eq!(expected[1]["kind"], "Job");
+    let template = &mut expected[1]["spec"]["template"];
+    assert!(template.get("pod").is_none());
+    assert_eq!(template["containers"][0]["volumeMounts"][0]["path"], "/out");
+    template["pod"] = true.into();
+    assert_eq!(parsed(&render(&["--set", "pod=true"])), expected);
+}
+
 /// `kith package render` of kith-dev as release `name`, with a node and an image, and then each
 /// of `sets` as a `--set` (a later one overrides an earlier).
 fn render_dev(sb: &Sandbox, package: &str, name: &str, sets: &[&str]) -> (i32, String, String) {
@@ -934,6 +972,76 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
 }
 
 #[test]
+fn nas_image_script_is_built_by_kith_build() {
+    let sandbox = Sandbox::new("nas-build");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/nas/image.sh");
+    let recipe = std::fs::read_to_string(script).expect("packages/nas/image.sh");
+    assert!(Command::new("sh").args(["-n", script]).status().unwrap().success());
+    for part in ["smbd", "smbpasswd", "libnss_wrapper.so", "/share", "/out"] {
+        assert!(recipe.contains(part), "recipe is missing {part}");
+    }
+    let mut values = String::from("script: |\n");
+    for line in recipe.lines() {
+        values.push_str(&format!("  {line}\n"));
+    }
+    sandbox.write("samba.yaml", &values);
+    let build = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/kith-build");
+    let (code, out, notes) = sandbox.kith(&[
+        "package",
+        "render",
+        build,
+        "--name",
+        "samba",
+        "--set",
+        "node=n1",
+        "--set",
+        "pod=true",
+        "--set",
+        "builder=mirror.gcr.io/library/alpine:3.23",
+        "-f",
+        "samba.yaml",
+    ]);
+    assert_eq!(code, 0, "{notes}");
+    let docs: Vec<serde_json::Value> = out.split("\n---\n").map(|s| kith_yaml::from_str(s).unwrap()).collect();
+    let [volume, job, image] = &docs[..] else {
+        panic!("{out}")
+    };
+    assert_eq!(volume["kind"], "Volume");
+    assert_eq!(job["kind"], "Job");
+    assert_eq!(job["spec"]["template"]["pod"], true);
+    let build = &job["spec"]["template"]["containers"][0];
+    assert_eq!(build["command"], serde_json::json!(["/bin/sh", "-c", recipe]));
+    assert_eq!(build["volumeMounts"][0]["path"], "/out");
+    assert_eq!(image["kind"], "Image");
+    assert_eq!(image["spec"]["volume"], volume["metadata"]["name"]);
+    assert_eq!(image["spec"]["job"], job["metadata"]["name"]);
+    assert!(notes.contains("localhost:5000/default/samba-kith-build:1"), "{notes}");
+}
+
+#[test]
+fn nas_pod_and_share_use_the_same_writable_owner() {
+    let sandbox = Sandbox::new("nas-owner");
+    let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/nas");
+    for (extra, uid, gid) in [("", 65533, 65533), ("uid: 4201\ngid: 4202\n", 4201, 4202)] {
+        sandbox.write(
+            "owners.yaml",
+            &format!("users: [ada]\npasswords: users\npodPort: 1445\n{extra}"),
+        );
+        let (code, out, err) = sandbox.kith(&["package", "render", package, "--name", "films", "-f", "owners.yaml"]);
+        assert_eq!(code, 0, "{err}");
+        let (share, workload) = out.rsplit_once("\n---\n").unwrap();
+        let share: serde_json::Value = kith_yaml::from_str(share).unwrap();
+        let workload: serde_json::Value = kith_yaml::from_str(workload).unwrap();
+        let env = workload["spec"]["template"]["containers"][0]["env"].as_array().unwrap();
+        for (field, name, value) in [("uid", "KITH_SHARE_UID", uid), ("gid", "KITH_SHARE_GID", gid)] {
+            assert_eq!(share["spec"][field], value);
+            let setting = env.iter().find(|v| v["name"] == name).unwrap();
+            assert_eq!(setting["value"], value.to_string());
+        }
+    }
+}
+
+#[test]
 fn the_nas_package_renders_a_share_and_its_smb_server() {
     let sandbox = Sandbox::new("nas");
     let nas = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/nas");
@@ -973,11 +1081,42 @@ fn the_nas_package_renders_a_share_and_its_smb_server() {
         "{out}"
     );
     assert!(notes.contains("port 445, for ada, bob"), "{notes}");
+
     // And it is what `kith apply` takes.
     sandbox.write("rendered.yaml", &out);
     let (code, out, err) = sandbox.kith(&["apply", "-f", "rendered.yaml"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.matches("created").count(), 2, "{out}");
+
+    // Samba changes its groups. For the supplied recipe it runs in a pod's user namespace.
+    let (code, pod, msg) = sandbox.kith(&[
+        "package",
+        "render",
+        nas,
+        "--name",
+        "films",
+        "-f",
+        "mine.yaml",
+        "--set",
+        "podPort=1445",
+    ]);
+    assert_eq!(code, 0, "{msg}");
+    let workload: serde_json::Value = kith_yaml::from_str(pod.rsplit("\n---\n").next().unwrap()).unwrap();
+    let template = &workload["spec"]["template"];
+    assert_eq!(template["pod"], true);
+    let smb = &template["containers"][0];
+    assert_eq!(smb["ports"][0], serde_json::json!({"port":1445,"publish":true}));
+    assert!(
+        smb["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "KITH_SMB_PORT" && e["value"] == "1445")
+    );
+    assert!(msg.contains("port 1445, for ada, bob"), "{msg}");
+    sandbox.write("smb-pod.yaml", &pod);
+    let (code, _, err) = sandbox.kith(&["apply", "-f", "smb-pod.yaml"]);
+    assert_eq!(code, 0, "{err}");
 
     // What the container runs, with stand-ins for Samba's two programs and a directory
     // here for /run/samba: each user is given its own password, and the server its share.

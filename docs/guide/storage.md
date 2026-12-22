@@ -117,29 +117,53 @@ spec:
   says the `node` and `path`; on a client, `mount -t nfs4 NODE:PATH /mnt`. Every client is the
   Share's `uid` and `gid` on the files (nobody, 65534, unless you say: name the user a container
   on the volume runs as). One Share gives a volume over NFS (the first by name).
-- **SMB** is a Samba container the `nas` package runs on the volume's node (port 445):
+- **SMB** runs on the volume's node. Kith ships a Samba build recipe in
+  `packages/nas/image.sh`. From the repository root, build it in the same namespace
+  as the share. This example uses node `n1` and the default namespace. The builder
+  needs access to Alpine's main and community repositories.
+
+  ```sh
+  { echo 'script: |'; sed 's/^/  /' packages/nas/image.sh; } >samba.yaml
+  kith package render packages/kith-build --name samba --set node=n1 \
+      --set builder=mirror.gcr.io/library/alpine:3.23 --set pod=true -f samba.yaml | kith apply -f -
+  kith get image samba-kith-build
+  ```
+
+  Wait for the Image to be ready. Set `podPort` to a free TCP port from 1024 to 65535
+  so Samba can change groups inside a pod's user namespace. Use a volume on a file
+  system that supports id-mapped mounts. Set the package's `uid` and `gid` to the
+  owner of the volume's files. The `nas` package defaults to 65533 for both. The
+  directory must be writable by that owner for uploads. Avoid 65534 for Samba
+  because the image uses it for `nobody`. When upgrading an existing share, check
+  the directory owner and set both values explicitly. Changing the package settings
+  leaves existing files and their owners in place. In another namespace replace
+  `default` in the image name.
 
   ```sh
   kith apply -f passwords.yaml    # a Secret with a password under each user's name
   kith package render packages/nas --name films \
       --set volume=media --set 'users=[ada,grace]' --set passwords=nas-passwords \
-      --set image=registry.example/nas/samba:1 | kith apply -f -
+      --set podPort=1445 --set image=localhost:5000/default/samba-kith-build:1 | kith apply -f -
+  smbclient //NODE/films-nas -p 1445 -U ada
   ```
 
+  Use the volume node's address for `NODE`. A published port listens on every IPv4
+  address of that node. Clients must support choosing the port. Omitting `podPort`
+  keeps the original host-network setup on port 445 for images that can run with
+  [the node's restricted capabilities](workloads.md#what-a-container-is-kept-from).
+
   The package makes the Share too (`--set 'nfs.clients=[192.168.1.0/24]'` for NFS beside it).
-  kith ships no Samba image: name one you trust, with Samba 4.15 or later and `nss_wrapper`.
 - A Share's `status` says why it is given to nobody, or where it is (`node`, `path`) and, for
   one that names `nfs.clients`, `served`: whether that node says it serves it (the node lists
   the Shares it serves in its own Node's `status.shares`; `served` is false until it has, and
-  while it is down it is what it last said). A Share can have both: one that names `nfs.clients`
-  and a `users` entry that is not an Identity gets its place and `served` beside the message
-  `there is no Identity X`, since its NFS clients are let in whatever its users say. Applying one
-  takes leave to apply its Volume.
-- Not yet: NFS trusts an address (no Kerberos), so name single addresses or a network you trust
-  (wider than a /8 is refused); IPv6 clients are not served; SMB users all write as one user, on
-  port 445 of every address (one `nas` release a node); a `kith-system` Volume cannot be given;
-  **the Samba half has been rendered and its start script run against stand-ins, not run with a
-  real Samba here**.
+  while it is down it is what it last said). A Share can have both. If a user
+  has no Identity, the Share reports that problem and still lists its NFS address
+  and `served` status when its NFS clients can connect. Applying a Share requires
+  permission to apply its Volume.
+- NFS trusts the client address and has no Kerberos support. Use single addresses
+  or a network you trust. Kith refuses ranges wider than a /8 and does not serve
+  IPv6 clients. SMB users all write as one user on the volume. A `kith-system`
+  Volume cannot be shared.
 
 ### Replicas
 

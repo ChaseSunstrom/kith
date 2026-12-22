@@ -1,18 +1,20 @@
 # The Volume to give, in the release's namespace. Set it.
 volume: data
-# Nobody may write.
+# Set true to refuse writes from clients.
 readOnly: false
-# Whoever uses the share is this user on the volume's files (65534 is nobody: make the
-# volume's directory theirs, or name the user whose it is).
-uid: 65534
-gid: 65534
+# Clients use this owner on the volume. Match the directory owner for writes.
+# Avoid 65534 for Samba. The image uses that identity for nobody.
+uid: 65533
+gid: 65533
 # The Identities that may use it over SMB. Each one's password is under its name in the
 # Secret `passwords`. None: no SMB server runs.
 users: []
 passwords: ""
-# The image the SMB server runs from. kith ships none: name one you built or trust, with
-# Samba 4.15 or later and nss_wrapper in it (on Alpine: samba-server, samba-common-tools,
-# nss_wrapper).
+# Use an isolated pod and publish this TCP port for the supplied Samba recipe.
+# Omit for a host-network image that can run with the node's restricted capabilities.
+# podPort: 1445
+# Build packages/nas/image.sh with kith-build (see docs/guide/storage.md) or
+# use a trusted image with Samba 4.15 or later and nss_wrapper. Replace the example.
 image: registry.example/nas/samba:1
 # What the server is promised on its node (CPUs, memory).
 reserve:

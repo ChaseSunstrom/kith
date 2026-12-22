@@ -130,6 +130,16 @@
         # here): kith itself, put where a node keeps an image it has pulled, in a state
         # partition made again with that in it.
         seed() { # DISK
+            # Only the optional offline SMB fixture needs more than the 32 MiB seed.
+            if [ "$test" = share ] && [ -n "${KITH_VM_SAMBA_ROOT:-}" ]; then
+                if [ ! -x "$KITH_VM_SAMBA_ROOT/usr/bin/smbclient" ] || [ ! -x "$KITH_VM_SAMBA_ROOT/usr/sbin/smbd" ]; then
+                    fail "KITH_VM_SAMBA_ROOT needs the nas image with samba-client added"
+                fi
+                # The last partition is state. Grow this guest copy before filling it.
+                truncate -s +128M "$1"
+                sfdisk --relocate gpt-bak-std "$1" >/dev/null
+                echo ',+' | sfdisk -N 7 "$1" >/dev/null
+            fi
             if ! [ -f "$work/state.img" ]; then
                 digest=$(printf kith | sha256sum | cut -d ' ' -f 1)
                 image=$work/seed/runtime/images/$digest
@@ -256,6 +266,15 @@
                 # user's directory is not its own. `unshare -r` makes this user root, to mkfs.)
                 as_root=''
                 [ "$test" != kube ] || as_root='unshare -r'
+                if [ "$test" = share ] && [ -n "${KITH_VM_SAMBA_ROOT:-}" ]; then
+                    digest=$(printf samba | sha256sum | cut -d ' ' -f 1)
+                    image=$work/seed/runtime/images/$digest
+                    mkdir -p "$image/rootfs"
+                    cp -a "$KITH_VM_SAMBA_ROOT/." "$image/rootfs/"
+                    echo '{}' >"$image/config.json"
+                    printf '{"digest":"sha256:%s","entrypoint":[],"cmd":[],"env":[],"user":null}' "$digest" >"$work/seed/runtime/refs/kith.test%2fsamba:1"
+                    as_root='unshare -r'
+                fi
                 # shellcheck disable=SC2086 # ($project is nothing, or the mkfs options of quota: split on purpose)
                 $as_root mkfs.ext4 -q -d "$work/seed" -E root_owner=0:0 $project "$work/state.img" "$((state_sectors / 2))k" >&2
             fi

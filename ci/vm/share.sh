@@ -282,6 +282,84 @@ if not ok:
 sys.exit(1 if out.raw[56:58] == b"\x53\xef" else 0)
 PY
 
+            # Optional offline test. Seed the nas root with samba-client added so a
+            # second container on the volume's node can act as each of two clients.
+            if [ -n "${KITH_VM_SAMBA_ROOT:-}" ]; then
+                # Use the package's default owner. Check what the
+                # mapped Samba pod sees and verify the same on disk with a read-only mount
+                # in the client Job, which keeps the node's users.
+                cat >"$work/films-data.json" <<'EOF'
+[{"apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"films"},"spec":{"node":"n1","path":"films"}},
+ {"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"films-data"},"spec":{"retries":0,"template":{"containers":[
+  {"name":"writer","image":"kith.test/samba:1","runAsUser":65533,"command":["/bin/sh","-c","echo films > /share/title"],
+   "volumeMounts":[{"volume":"films","path":"/share"}]}]}}}]
+EOF
+                any POST /v1/apply "$work/films-data.json" >/dev/null || fail "preparing the SMB volume"
+                until_job films-data succeeded
+                kith=$(sh "$root/ci/musl.sh")/kith
+                "$kith" package render "$root/packages/nas" --name films --set volume=films \
+                    --set 'users=[ada,grace]' --set passwords=films-users --set podPort=1445 --set image=kith.test/samba:1 >"$work/films.yaml"
+                KITH_STORE="$work/films.json" "$kith" apply -f "$work/films.yaml" >&2
+                KITH_STORE="$work/films.json" "$kith" get -o json >"$work/films-resources.json"
+                python3 - "$work/films-resources.json" >"$work/films-apply.json" <<'PY'
+import json, secrets, sys
+with open(sys.argv[1]) as file:
+    resources = json.load(file)
+for obj in resources:
+    obj["metadata"].pop("revision", None)
+    if obj["kind"] == "Workload":
+        # Verify numeric owners before the unmodified server script starts.
+        command = obj["spec"]["template"]["containers"][0]["command"]
+        command[2] = """set -eu
+for f in /share /share/title; do
+    [ "$(/bin/busybox stat -c '%u:%g' "$f")" = 65533:65533 ] || exit 1
+done
+""" + command[2]
+
+def add(kind, name, **spec):
+    resources.append(dict(apiVersion="kith.dev/v1", kind=kind, metadata=dict(name=name), spec=spec))
+
+users = ["ada", "grace"]
+add("Secret", "films-users", data={user: secrets.token_hex(16) for user in users})
+check = """
+set -eu
+for user in ada grace; do
+    case $user in ada) PASSWD=$ADA ;; grace) PASSWD=$GRACE ;; esac
+    export PASSWD
+    smb() { smbclient //localhost/films-nas -p 1445 -m SMB3 -U "$user" -c "$1"; }
+    n=0
+    until smb ls >/dev/null 2>&1; do
+        n=$((n + 1))
+        [ "$n" -lt 40 ] || exit 1
+        /bin/busybox sleep 1
+    done
+    cd /tmp
+    smb "get title original-$user"
+    [ "$(cat "original-$user")" = films ]
+    echo "$user" >"from-$user"
+    smb "put from-$user"
+    smb ls | /bin/busybox grep -q "from-$user"
+    smb "get from-$user back-$user"
+    [ "$(cat "back-$user")" = "$user" ]
+    [ "$(cat "/original/from-$user")" = "$user" ]
+    [ "$(/bin/busybox stat -c '%u:%g' "/original/from-$user")" = 65533:65533 ]
+done
+[ "$(cat /original/title)" = films ]
+for f in /original /original/title; do
+    [ "$(/bin/busybox stat -c '%u:%g' "$f")" = 65533:65533 ]
+done
+"""
+env = [dict(name=user.upper(), secret=dict(name="films-users", key=user)) for user in users]
+client = dict(name="client", image="kith.test/samba:1", command=["/bin/sh", "-c", check], env=env,
+              volumeMounts=[dict(volume="films", path="/original", readOnly=True)])
+add("Job", "smb-client", retries=0, template=dict(containers=[client]))
+json.dump(resources, sys.stdout)
+PY
+                any POST /v1/apply "$work/films-apply.json" >/dev/null || fail "applying the SMB server and client"
+                until_job smb-client succeeded
+                echo "vm.sh: ok: both SMB users listed, wrote and read their file through the nas server"
+            fi
+
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
             ! grep -al 'Address in use' "$work"/n?.log || fail "a node's console shows Address in use (a rebind of an NFS port failed)"
             echo "vm.sh: ok: two nodes on the mesh; a file made in a shared volume by a container on the node that does not hold it was there for one on the node that does, and the other way round; nothing answered NFS from outside the mesh until a Share named this machine, which then made a directory in the Share's volume, could not write a read-only Share, and saw nothing else; an encrypted volume was made on the second node with its key kept by the first, its file system not to be seen on the node's disk, closed when the node was told to restart and opened again with the key the first node handed back, what was written in it still there; a pod's root was not the node's (two at once had ranges of ids of their own, the node's /sys was nobody's to them, a file only the node's root opens did not open, and each bound port 80 of its own network) while a container on the node's network kept the node's users and the node's ports under 1024 stayed its root's, and what containers made in a volume was owned on disk as before"
