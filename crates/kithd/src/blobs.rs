@@ -511,7 +511,9 @@ impl Copies {
         self.done.clear();
     }
 
-    /// Takes a round's list, and starts what the free slots allow.
+    /// Takes a round's list, and starts what the free slots allow (the tests read a round whole; `run`
+    /// calls `set_round` and `start_copies`).
+    #[cfg(test)]
     fn round(
         &mut self,
         list: Vec<(String, Vec<String>)>,
