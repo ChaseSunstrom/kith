@@ -1361,6 +1361,41 @@ spec: { node: a, path: tiny, size: 1Gi }
         )
     }
 
+    /// A Volume's directory is made by the root part (`root_part::volume`), so no code of kithd
+    /// outside this file and the root part calls `host_dir` itself (T-1493): the share, the VM and
+    /// the encrypted volumes all ask through it. Only the code above each file's test module counts.
+    #[test]
+    fn no_code_outside_the_root_part_makes_a_volume_directory_itself() {
+        fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 20, "the source of kithd was not found: {files:?}");
+        let mut calls = Vec::new();
+        for file in files {
+            if file.ends_with("volumes.rs") || file.ends_with("root_part.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let code = text.split("\nmod tests").next().unwrap_or_default();
+            for (at, line) in code.lines().enumerate() {
+                let code_line = !line.trim_start().starts_with("//");
+                if code_line && line.contains("host_dir(") && !line.contains("host_dir_under(") {
+                    calls.push(format!("{}:{}", file.display(), at + 1));
+                }
+            }
+        }
+        assert!(calls.is_empty(), "host_dir is called outside the root part: {calls:?}");
+    }
+
     #[test]
     fn wipes_lists_a_made_volume_whose_claim_is_gone_for_its_node() {
         let source = [

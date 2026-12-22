@@ -169,7 +169,7 @@ pub fn make_images(state: &Path, images: &[Image]) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     for Image { dir, file, size } in images {
         let said = |why: &dyn std::fmt::Display| format!("volume {}: {file}: {why}", dir.name);
-        let root = crate::volumes::host_dir(state, dir).map_err(|e| format!("volume {}: {e}", dir.name))?;
+        let root = crate::root_part::volume(state, dir).map_err(|e| format!("volume {}: {e}", dir.name))?;
         let at = root.held().join(file);
         // (`create_new` is O_EXCL: it makes nothing where a link is, and does not follow one.)
         let made = std::fs::OpenOptions::new()
