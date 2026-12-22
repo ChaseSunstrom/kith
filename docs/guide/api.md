@@ -176,6 +176,9 @@ them to the list you hold: replace or add each resource, and remove each deleted
 server answers with the whole list instead (no `delta` field) when it cannot say what
 changed: the generation is older than its record, a change did not record its keys, or a
 Role, a RoleBinding or an Identity changed, since what you may see may then have changed.
+Every reply has an `instance`, which is the same for one kithd run and differs after a
+restart. Send it back with `after` (as `instance=`), because a generation is only
+comparable within one run: a question with another instance, or none, is answered whole.
 
 The workload controller has no debounce. A change wakes it immediately. A process exit
 or a pending deadline can also wake it, and it checks again after at most 10 seconds

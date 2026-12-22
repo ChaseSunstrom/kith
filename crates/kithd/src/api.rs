@@ -31,8 +31,8 @@
 //! otherwise it waits up to `wait` seconds (default and cap 25) for a change
 //! and replies with the current resources either way: compare, then ask again
 //! with the new generation. Without `after` it replies at once. With `delta=1` the
-//! reply is `{generation, delta: true, resources, deleted}`: what changed since `after`
-//! (see [`Moves`]), or the whole list when the change log cannot say.
+//! reply is `{generation, instance, delta: true, resources, deleted}`: what changed since `after`
+//! (see [`Moves`]) if `instance` is the one that gave `after`, else the whole list.
 
 pub(crate) mod run;
 
@@ -798,6 +798,8 @@ struct WatchOptions {
     wait: Option<u64>,
     /// `1`: with `after`, reply with what changed since it (see [`Moves`]), if that is known.
     delta: Option<u8>,
+    /// The `instance` of the reply that gave `after`: another kithd's generation is not compared.
+    instance: Option<u64>,
 }
 
 /// How many changes `watch` can answer a delta for, how many keys one change may name, and how
@@ -811,11 +813,26 @@ const MOVES_TOTAL: usize = 65536;
 /// `None` where it named none (or replaced the store). Every change to the store goes through
 /// [`Moves::bump`], which keeps one entry per generation. A change that did not (a bump made
 /// some other way) leaves a hole in the generations, and a delta across a hole is not given.
-#[derive(Default)]
 pub struct Moves {
     log: std::collections::VecDeque<(u64, Option<Vec<String>>)>,
     /// The keys the log holds, all of its entries together.
     held: usize,
+    /// Random for each kithd run (kept to 53 bits, which a JavaScript number holds exactly): a
+    /// generation is only compared with one from the same instance.
+    pub instance: u64,
+}
+
+impl Default for Moves {
+    fn default() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        let mut seed = std::collections::hash_map::RandomState::new().build_hasher();
+        seed.write_u64(std::process::id().into());
+        Moves {
+            log: Default::default(),
+            held: 0,
+            instance: seed.finish() & ((1 << 53) - 1),
+        }
+    }
 }
 
 impl Moves {
@@ -888,13 +905,22 @@ async fn watch(
     read(&shared, |store| {
         // (Under the store's lock, so the generation and the log match what is read.)
         let now = *shared.generation.borrow();
-        if let (Some(1), Some(after)) = (options.delta, options.after) {
+        let own = shared
+            .moves
+            .lock()
+            .expect("a handler panicked holding the change log")
+            .instance;
+        // (A generation from another instance, or none, is not compared: the whole list is said.)
+        if let (Some(1), Some(after), Some(theirs)) = (options.delta, options.after, options.instance)
+            && theirs == own
+        {
             let log = shared.moves.lock().expect("a handler panicked holding the change log");
             if let Some(moved) = log.since(after, now)
                 && let Some((changed, deleted)) = delta_of(store, &caller, kind, &moved)
             {
                 return Ok(serde_json::json!({
                     "generation": now,
+                    "instance": own,
                     "delta": true,
                     "resources": changed,
                     "deleted": deleted,
@@ -903,6 +929,7 @@ async fn watch(
         }
         Ok(serde_json::json!({
             "generation": now,
+            "instance": own,
             // (What it may see is asked again here: the wait may have been long.)
             "resources": seen(store, &caller, Verb::Watch, kind).collect::<Vec<_>>(),
         }))
@@ -2412,11 +2439,13 @@ spec: {}
         kind: Option<&str>,
         delta: bool,
     ) -> serde_json::Value {
+        let instance = delta.then(|| shared.moves.lock().unwrap().instance);
         let options = WatchOptions {
             after: Some(after),
             kind: kind.map(String::from),
             wait: Some(0),
             delta: delta.then_some(1),
+            instance,
         };
         match watch(State(shared.clone()), Extension(caller), certificate, Query(options)).await {
             Ok(Json(reply)) => reply,
@@ -2474,6 +2503,46 @@ spec: {}
             keys_of(&whole),
             ["ConfigMap/default/b", "ConfigMap/default/c", "Service/shop/web"]
         );
+    }
+
+    /// A delta is for the kithd that gave the generation: another instance's (a restarted kithd, or
+    /// another node a page reached) is answered whole, and every answer says which instance it is.
+    #[tokio::test]
+    async fn a_delta_watch_is_whole_for_another_instances_generation() {
+        let dir = crate::scratch::Scratch::new("kithd-watch-delta-instance");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        put(
+            &shared,
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {name: a}\nspec: {data: {value: '1'}}\n",
+        )
+        .await;
+        let after = *shared.generation.borrow();
+        put(
+            &shared,
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {name: b}\nspec: {data: {value: '1'}}\n",
+        )
+        .await;
+        let own = shared.moves.lock().unwrap().instance;
+
+        let delta = watched(&shared, Caller::Admin, None, after, None, true).await;
+        assert_eq!(delta["delta"], true, "{delta}");
+        assert_eq!(delta["instance"], own, "{delta}");
+
+        let options = WatchOptions {
+            after: Some(after),
+            kind: None,
+            wait: Some(0),
+            delta: Some(1),
+            instance: Some(own ^ 1),
+        };
+        let Ok(Json(whole)) = watch(State(shared.clone()), Extension(Caller::Admin), None, Query(options)).await else {
+            panic!("the watch was refused");
+        };
+        assert!(whole.get("delta").is_none(), "{whole}");
+        assert_eq!(whole["instance"], own, "{whole}");
+        assert_eq!(keys_of(&whole), ["ConfigMap/default/a", "ConfigMap/default/b"]);
     }
 
     /// A delta is not given where it cannot be shown: a Role, a RoleBinding or an Identity
@@ -2624,6 +2693,7 @@ spec: {role: reader, subjects: [alice]}
                 kind: None,
                 wait: Some(0),
                 delta: None,
+                instance: None,
             };
             watch(
                 State(shared.clone()),
@@ -2648,6 +2718,7 @@ spec: {role: reader, subjects: [alice]}
             kind: None,
             wait: Some(30),
             delta: None,
+            instance: None,
         };
         let watching = watch(
             State(shared.clone()),
@@ -2732,6 +2803,7 @@ spec: {role: reader, subjects: [gateway]}
                 kind: None,
                 wait: Some(0),
                 delta: None,
+                instance: None,
             };
             watch(
                 State(shared.clone()),
