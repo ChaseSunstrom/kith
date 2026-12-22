@@ -22,9 +22,10 @@ const DISCOVERED: &str = "kith.dev/discovered";
 pub(crate) const ABSENT: &str = "kith.dev/absent";
 
 /// Every label discovery writes. Adding a name here lets a worker set it.
-pub(crate) const LABELS: [&str; 14] = [
+pub(crate) const LABELS: [&str; 15] = [
     DISCOVERED,
     ABSENT,
+    WAS_IDENTITY,
     "kith.dev/node",
     "class",
     "vendor",
@@ -69,12 +70,21 @@ fn identity_of(device: &Path) -> (String, String) {
     (hashed(&parts.join("\0")), place)
 }
 
+/// The label that carries a camera's identity as main stored it, where this build names it plainly
+/// (see [`same_identities`]). Scans give it; a listing never stores it.
+const WAS_IDENTITY: &str = "identity-was";
+
 /// Two devices of one class that say the same serial and ids are told apart by their place, both of
 /// them: with neither's place in its identity, a swap of the two at a boot would not be seen. Nodes of one
 /// device (a camera's capture and metadata nodes, one `device` link) are one place, so they are not
 /// twins: a device's identity changes only when another device in another place says the same.
+///
+/// Main counted the nodes instead, and put the place into the identity of every one of them. A device
+/// that main stored so, with two nodes in one place, is the same device under the plain identity: its
+/// stored identity is named in [`WAS_IDENTITY`], so that a grant is not lost by the rewrite (K-43 review).
 fn same_identities(found: &mut [Found], places: &BTreeMap<(&str, String), String>) {
     let mut same: BTreeMap<(&str, String), BTreeSet<String>> = BTreeMap::new();
+    let mut nodes: BTreeMap<(&str, String), usize> = BTreeMap::new();
     for (class, name, _, labels) in found.iter() {
         if let Some((_, identity)) = labels.iter().find(|(key, _)| *key == "identity") {
             let place = places
@@ -82,18 +92,25 @@ fn same_identities(found: &mut [Found], places: &BTreeMap<(&str, String), String
                 .cloned()
                 .unwrap_or_else(|| name.clone());
             same.entry((*class, identity.clone())).or_default().insert(place);
+            *nodes.entry((*class, identity.clone())).or_default() += 1;
         }
     }
     for (class, name, _, labels) in found.iter_mut() {
+        let Some(place) = places.get(&(*class, name.clone())).cloned() else {
+            continue;
+        };
         let Some((_, identity)) = labels.iter_mut().find(|(key, _)| *key == "identity") else {
             continue;
         };
-        if same
-            .get(&(*class, identity.clone()))
-            .is_some_and(|places| places.len() > 1)
-            && let Some(place) = places.get(&(*class, name.clone()))
-        {
+        let key = (*class, identity.clone());
+        let mut was = None;
+        if same.get(&key).is_some_and(|places| places.len() > 1) {
             *identity = hashed(&format!("{identity}\0{place}"));
+        } else if nodes.get(&key).is_some_and(|n| *n > 1) {
+            was = Some(hashed(&format!("{identity}\0{place}")));
+        }
+        if let Some(was) = was {
+            labels.push((WAS_IDENTITY, was));
         }
     }
 }
@@ -611,7 +628,12 @@ type Held = (String, Option<String>);
 fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec<String>, Vec<Held>) {
     let (mut apply, mut held, mut changed) = (Vec::new(), Vec::new(), Vec::new());
     let nodes = nodes(store);
-    for new in found {
+    for scanned in found {
+        // (The identity main stored a camera with, when the scan kept it: see `same_identities`. It is
+        // never stored: a live Device stored so is the same device, and its label is rewritten.)
+        let mut stripped = scanned.clone();
+        let was = stripped.metadata.labels.remove(WAS_IDENTITY);
+        let new = &stripped;
         let theirs = whose_of(&nodes, &new.metadata.name);
         if !theirs.is_empty() && !theirs.contains(&node) {
             held.push((new.key(), Some(theirs.join(", "))));
@@ -625,6 +647,7 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
             Some(live)
                 if ours(live, node)
                     && identity_changed(live, new)
+                    && !stored_as(live, was.as_deref())
                     && live.metadata.labels.contains_key(crate::claims::NAMESPACES) =>
             {
                 eprintln!(
@@ -643,7 +666,7 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
             }
             // Another device behind the same name (an input's event index, given to the next one
             // at once): deleted this pass, its grant and holder with it, and listed as new at the next.
-            Some(live) if ours(live, node) && identity_changed(live, new) => {
+            Some(live) if ours(live, node) && identity_changed(live, new) && !stored_as(live, was.as_deref()) => {
                 eprintln!(
                     "kithd: devices: {}: another device is behind this name now: it is taken from its holder and listed again at the next pass",
                     new.key()
@@ -723,7 +746,6 @@ pub(crate) fn relabelled_to_system(live: &Resource, new: &Resource) -> bool {
     };
     live.kind == "Device"
         && new.kind == "Device"
-        && live.metadata.labels.contains_key(crate::claims::NAMESPACES)
         && identity_changed(live, new)
         && new.metadata.labels.get(crate::claims::NAMESPACES).map(String::as_str) == Some(crate::volumes::SYSTEM)
         && others(live) == others(new)
@@ -737,6 +759,19 @@ fn identity_changed(live: &Resource, new: &Resource) -> bool {
         let was = live.metadata.labels.get(*label);
         was.is_some() && was != new.metadata.labels.get(*label)
     })
+}
+
+/// Whether `live` is the Device that a scan says main stored as `was` (its identity with the place, see
+/// [`same_identities`]): the same device as the plain identity names, so only its label is rewritten.
+fn stored_as(live: &Resource, was: Option<&str>) -> bool {
+    was.is_some_and(|was| live.metadata.labels.get("identity").map(String::as_str) == Some(was))
+}
+
+/// Whether a pass of discovery's writes stops at the failure `e`. A refusal (`Invalid`: of that batch or
+/// key, as a control node answers it, and a worker's view says it too) is about that change, and the rest
+/// go on; any other failure is the leader's, and each of the rest would wait out its own.
+fn stops_the_pass(e: &kith_api::store::Error) -> bool {
+    !matches!(e, kith_api::store::Error::Invalid(_))
 }
 
 /// What to say of the names held: each once, and again only when what is held changes.
@@ -811,7 +846,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>, dmem:
                 eprintln!("kithd: devices: listing this node's hardware: {e}");
                 // (A refusal is about that batch; any other failure is the leader's, and the rest would each
                 // wait out its own: the next pass tries them.)
-                if !matches!(e, kith_api::store::Error::Invalid(_)) {
+                if stops_the_pass(&e) {
                     break;
                 }
             }
@@ -821,7 +856,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>, dmem:
                 // (One key's refusal is about that key: the others go on. Any other failure is the leader's:
                 // the rest wait for the next pass, not for their own timeouts.)
                 eprintln!("kithd: devices: taking {key} away: {e}");
-                if !matches!(e, kith_api::store::Error::Invalid(_)) {
+                if stops_the_pass(&e) {
                     break;
                 }
                 continue;
@@ -2092,8 +2127,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A worker relabels to kith-system only a Device an admin labelled: one with no admin label is not given
-    /// it by a worker, even when its identity changed (K-04 review: the worker may only change a label).
+    /// A worker's request to relabel a Device to kith-system is taken only for one an admin labelled: the
+    /// worker may change that label, not add one. Its check is the request's (`worker::checked`), so a
+    /// replayed entry is decided as it was (K-43 review).
     #[test]
     fn a_worker_relabels_only_a_device_an_admin_labelled() {
         let device = |labels: &str| {
@@ -2102,15 +2138,83 @@ mod tests {
             );
             Resource::from_source(&source).unwrap().remove(0).unwrap()
         };
-        let labelled = device("identity: old, kith.dev/namespaces: default");
-        let swapped = device("identity: new, kith.dev/namespaces: kith-system");
-        assert!(relabelled_to_system(&labelled, &swapped));
-        let unlabelled = device("identity: old");
-        let given = device("identity: new, kith.dev/namespaces: kith-system");
+        let asks = |live: Resource, new: Resource| {
+            let mut store = Store::default();
+            store.apply(node("n1", "worker")).unwrap();
+            store.apply(live).unwrap();
+            let command = kith_store::Command::Apply {
+                resources: vec![new],
+                at: kith_api::store::now(),
+            };
+            as_worker(&store, "n1", command).is_ok()
+        };
+        let swapped = device("identity: new, kith.dev/namespaces: kith-system, kith.dev/discovered: 'true'");
+        let labelled = device("identity: old, kith.dev/namespaces: default, kith.dev/discovered: 'true'");
+        assert!(asks(labelled, swapped.clone()), "a labelled Device's relabel is taken");
+        let unlabelled = device("identity: old, kith.dev/discovered: 'true'");
         assert!(
-            !relabelled_to_system(&unlabelled, &given),
-            "a worker adds the admin's label"
+            !asks(unlabelled, swapped),
+            "a worker adds the admin's label where there is none"
         );
+    }
+
+    /// A camera with two nodes that main stored under its place, granted to a namespace, is the same device
+    /// now: its identity label is rewritten to the plain one, and its grant stays (K-43 review). Nothing is
+    /// relabelled to kith-system and nothing is listed as gone.
+    #[test]
+    fn a_camera_stored_by_main_with_two_nodes_keeps_its_grant() {
+        let root = tree("camera-main-form");
+        let cam = root.join("devices/pci0000:00/0000:00:14.0/cam-a");
+        put(&root, "devices/pci0000:00/0000:00:14.0/cam-a/serial", "SAME\n");
+        put(&root, "devices/pci0000:00/0000:00:14.0/cam-a/idVendor", "046d\n");
+        put(&root, "devices/pci0000:00/0000:00:14.0/cam-a/idProduct", "0825\n");
+        std::fs::create_dir_all(cam.join("1-2:1.0")).unwrap();
+        for video in ["video0", "video1"] {
+            let link = root.join(format!("class/video4linux/{video}/device"));
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(cam.join("1-2:1.0"), &link).unwrap();
+        }
+        let found = scan(&root, "n1");
+        let plain = get(&found, "n1-camera-video0").metadata.labels["identity"].clone();
+        let was = get(&found, "n1-camera-video0").metadata.labels[WAS_IDENTITY].clone();
+        assert_ne!(was, plain, "main's identity is not the plain one");
+        // The Device as main stored it: its identity with the place, and the namespace an admin gave it.
+        let mut live = get(&found, "n1-camera-video0").clone();
+        live.metadata.labels.remove(WAS_IDENTITY);
+        live.metadata.labels.insert("identity".into(), was);
+        live.metadata
+            .labels
+            .insert(crate::claims::NAMESPACES.into(), "default".into());
+        let mut store = Store::default();
+        store.apply(live).unwrap();
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty(), "{gone:?}");
+        let camera = apply
+            .iter()
+            .find(|r| r.key() == "Device/n1-camera-video0")
+            .expect("its identity label is rewritten");
+        assert_eq!(camera.metadata.labels["identity"], plain);
+        assert_eq!(
+            camera
+                .metadata
+                .labels
+                .get(crate::claims::NAMESPACES)
+                .map(String::as_str),
+            Some("default")
+        );
+        assert!(
+            !camera.metadata.labels.contains_key(WAS_IDENTITY),
+            "a scan's label is never stored"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pass of the writes stops at a failure that is not a refusal (the leader lost), and goes on past
+    /// a refusal of one batch or key (K-43 review: a view worker's refusal is a refusal, not a lost leader).
+    #[test]
+    fn a_refusal_does_not_stop_the_pass_and_a_lost_leader_does() {
+        assert!(!stops_the_pass(&kith_api::store::Error::Invalid("refused".into())));
+        assert!(stops_the_pass(&kith_api::store::Error::Io("no leader".into())));
     }
 
     /// The two nodes of one camera (its capture and metadata nodes, one `device` link and one serial) are one
