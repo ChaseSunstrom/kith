@@ -884,13 +884,31 @@ async fn volume_move(
     Ok(Json(serde_json::json!({"to":to})))
 }
 
+#[derive(Deserialize, Default)]
+struct PlanOptions {
+    #[serde(rename = "for")]
+    step: Option<String>,
+}
+
+fn drain_version(store: &Store, key: &str, node: &Resource) -> Result<kith_api::DrainVersion, Error> {
+    let revision = node
+        .metadata
+        .revision
+        .ok_or_else(|| Error::Invalid(format!("{key} has no revision")))?;
+    Ok(kith_api::DrainVersion {
+        revision,
+        born: store.born(key).map_or(0, |b| b.0),
+    })
+}
+
 /// What `kith node drain` would do to what runs on the node (`GET /v1/drain/NAME`): one line
 /// per Workload, Job and NodeWorkload with a copy there, for whoever may get those kinds.
 async fn drain_plan(
     State(shared): State<Arc<Shared>>,
     Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
-) -> Reply<Vec<serde_json::Value>> {
+    Query(options): Query<PlanOptions>,
+) -> Reply<kith_api::DrainPlan> {
     // (The node's own name is asked: a role that names nodes gives its Identity only those.)
     permit_key(&shared, &caller, Verb::Get, &format!("Node/{name}"))?;
     drains_here(&shared)?;
@@ -899,7 +917,18 @@ async fn drain_plan(
     read(&shared, |store| {
         // A name that is no node's is not a node with nothing on it.
         let key = format!("Node/{name}");
-        store.get(&key).ok_or(Error::NotFound(key))?;
+        let node = store.get(&key).ok_or_else(|| Error::NotFound(key.clone()))?;
+        let version = match options.step.as_deref() {
+            None => None,
+            Some("drain") => Some(drain_version(store, &key, node)?),
+            Some("undrain") => {
+                return Ok(kith_api::DrainPlan::At {
+                    plan: Vec::new(),
+                    version: drain_version(store, &key, node)?,
+                });
+            }
+            Some(_) => return Err(Error::Invalid("expected drain or undrain".into())),
+        };
         let grants = Grants::of(&caller, store);
         let lines = crate::sched::drain_lines(store, &seen, grace, &name);
         // (Each line is asked by its own name: a role that names some Workloads shows only those.)
@@ -908,7 +937,11 @@ async fn drain_plan(
             let named = line["key"].as_str().and_then(|key| key.rsplit('/').next());
             grants.may(&Verb::Get, kind, line["namespace"].as_str(), named)
         };
-        Ok(lines.into_iter().filter(may).collect())
+        let plan = lines.into_iter().filter(may).collect();
+        Ok(match version {
+            Some(version) => kith_api::DrainPlan::At { plan, version },
+            None => kith_api::DrainPlan::Lines(plan),
+        })
     })
 }
 
@@ -922,20 +955,63 @@ async fn drain_set(
 ) -> Reply<Vec<Change>> {
     permit_key(&shared, &caller, Verb::Apply, &format!("Node/{name}"))?;
     drains_here(&shared)?;
+    let signed = crate::access_sign::current();
+    let version = if let Some(signed) = &signed {
+        let operation = signed.relay.as_ref().and_then(crate::access_sign::Relay::drain);
+        match operation {
+            Some((asked, step, version)) if asked == name && step == options.step => Some(version),
+            _ => {
+                return Err(ApiError::Refused(
+                    "sign the exact drain or undrain as the admin, including the Node revision and creation entry"
+                        .into(),
+                ));
+            }
+        }
+    } else if matches!(caller, Caller::Via(..) | Caller::Checked(..)) {
+        return Err(ApiError::Refused(
+            "a forwarded drain requires the admin's signature".into(),
+        ));
+    } else {
+        None
+    };
+    let Json(node) = read(&shared, |store| drain_node(store, &name, &options.step, version))?;
+    applied(&shared, &caller, vec![node]).await.map(Json)
+}
+
+/// Make the same change in the handler and at application on each voter.
+/// Keep the observed spec revision. The store preserves live status on
+/// apply, so a routine status report need not invalidate a signed drain.
+pub(crate) fn drain_node(
+    store: &Store,
+    name: &str,
+    step: &str,
+    version: Option<kith_api::DrainVersion>,
+) -> Result<Resource, Error> {
+    if version.is_some() && !store.signed_drain() {
+        return Err(Error::Invalid(
+            "a signed drain needs every member on store format 10".into(),
+        ));
+    }
     let key = format!("Node/{name}");
-    let Json(mut node) = read(&shared, |store| {
-        store.get(&key).cloned().ok_or(Error::NotFound(key.clone()))
-    })?;
-    match options.step.as_str() {
+    let changed = || Error::Conflict(format!("{key} changed. Inspect the Node and sign again"));
+    let mut node = match version {
+        Some(expected) => {
+            let node = store.get(&key).ok_or_else(changed)?;
+            if drain_version(store, &key, node)? != expected {
+                return Err(changed());
+            }
+            let mut node = node.clone();
+            node.status = None;
+            node
+        }
+        None => store.get(&key).cloned().ok_or(Error::NotFound(key))?,
+    };
+    match step {
         "drain" => crate::sched::drain_on(&mut node.spec),
         "undrain" => crate::sched::drain_off(&mut node.spec),
-        other => {
-            return Err(ApiError::Store(Error::Invalid(format!(
-                "do is drain or undrain, not {other}"
-            ))));
-        }
+        other => return Err(Error::Invalid(format!("do is drain or undrain, not {other}"))),
     }
-    applied(&shared, &caller, vec![node]).await.map(Json)
+    Ok(node)
 }
 
 #[derive(Deserialize)]
@@ -3828,8 +3904,14 @@ spec: {}
             }
         }
         let who = |name: &str| Extension(Caller::Identity(name.into()));
-        let plan =
-            |caller: Extension<Caller>, node: &str| drain_plan(State(shared.clone()), caller, Path(node.to_string()));
+        let plan = |caller: Extension<Caller>, node: &str| {
+            drain_plan(
+                State(shared.clone()),
+                caller,
+                Path(node.to_string()),
+                Query(PlanOptions::default()),
+            )
+        };
         let set = |caller: Extension<Caller>, step: &str| {
             let options = Query(DrainOptions { step: step.into() });
             drain_set(State(shared.clone()), caller, Path("n1".to_string()), options)

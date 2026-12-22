@@ -171,7 +171,11 @@ The admin's passphrase, which signs this change:
 ```
 
 - **What you typed is signed at once:** `apply -f`, `delete`, `rollback --to`, `launch`, `package push`,
-  `machine create --node`.
+  `machine create --node`. Format 10 also accepts `node drain NAME` and `node undrain NAME`.
+  The signature covers the requested operation, Node name, spec revision and creation
+  entry. The Identity needs `get` on that Node for the plan (including `--dry-run`)
+  and the version read before a signed drain or undrain. If either operation fails,
+  inspect `kith get node/NAME` before signing again.
 - **What is made of the node's answers is shown first.** `switch`, `renew-tls`, `rollback --base`, `source approve`,
   `controller set`, `admin key`, `machine run`, `machine rm` and `machine create` with no `--node` read
   from the node you call and write that back, and a taken node answers what it likes. `kith` prints all

@@ -1650,6 +1650,56 @@ fn drain_text(name: &str, plan: &[serde_json::Value]) -> Vec<String> {
         .collect()
 }
 
+/// Only the operation and Node the user named can be signed. The two
+/// numbers from the plan are preconditions, never a spec to write back.
+fn drain_change(kithd: &Kithd, name: &str, step: &str, dry_run: bool) -> Result<(), String> {
+    use kith_api::DrainPlan;
+    kith_api::check_name(name).or_else(fail)?;
+    let route = format!("/v1/drain/{name}");
+    let status = if dry_run {
+        serde_json::Value::Null
+    } else {
+        signing_status(kithd)?
+    };
+    let guarded = status["signing"] == "required" || status["unsure"] == true;
+    let mut path = format!("{route}?do={step}");
+    // An open cluster can allow an undrain to someone without Get.
+    if guarded || step == "drain" {
+        let get = if guarded { format!("{route}?for={step}") } else { route };
+        let plan = match request(kithd, "GET", &get, b"")? {
+            DrainPlan::At { plan, version } if guarded => {
+                let kith_api::DrainVersion { revision, born } = version;
+                path.push_str(&format!("&revision={revision}&born={born}"));
+                if kith_api::drain_request(&path).is_none() {
+                    return fail("kithd gave an invalid Node version");
+                }
+                println!("{step} Node/{name} at revision {revision}, creation entry {born}");
+                plan
+            }
+            DrainPlan::Lines(plan) if !guarded => plan,
+            _ => return fail("a signed drain needs a Node version from kithd. Update every member to store format 10"),
+        };
+        if step == "drain" {
+            for line in drain_text(name, &plan) {
+                println!("{line}");
+            }
+        }
+    }
+    if dry_run {
+        println!("dry run: nothing changed");
+        return Ok(());
+    }
+    let signature = if guarded {
+        signature_for(kithd, "POST", &path, b"", &status)?
+    } else {
+        None
+    };
+    let (_, reply) = exchange(kithd, "POST", &path, b"", signature).map_err(|(_, why)| why)?;
+    serde_json::from_slice::<serde_json::Value>(&reply)
+        .map(drop)
+        .or_else(|e| fail(format!("reading kithd's reply: {e}")))
+}
+
 /// One HTTP request to kithd over its unix socket.
 // ponytail: HTTP/1.1 by hand keeps an HTTP client and an async runtime out of the CLI
 // (the size and RSS budgets). It relies on `Connection: close` and kithd never
@@ -1744,7 +1794,8 @@ static KEY: std::sync::OnceLock<ring::signature::Ed25519KeyPair> = std::sync::On
 /// Identity whose certificate this is:
 /// - a read, a dry run and `kith run` write no spec, and the certificate says who asks;
 /// - a volume's files, a blob, a disk, netboot, a token and `backup now` are the node's to write;
-/// - a peer, a drain, a lock and duress write a spec that no entry carries a person's signature for:
+/// - drain and undrain sign the typed name and operation, never the plan the node returned;
+/// - a peer, a lock and duress write a spec that no entry carries a person's signature for:
 ///   signed or not, at the socket too, the cluster refuses them under `required`;
 /// - an Identity's certificate, the CA's, the node's status and a volume's move are the socket's alone.
 fn signed_over_tls(method: &str, path: &str) -> bool {
@@ -2028,7 +2079,16 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
     if !asked_for {
         return Ok(None);
     }
-    let status = signing_status(kithd)?;
+    signature_for(kithd, method, path, body, &signing_status(kithd)?)
+}
+
+fn signature_for(
+    kithd: &Kithd,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    status: &serde_json::Value,
+) -> Result<Option<String>, String> {
     // (Where the node cannot say, a passphrase at hand signs, and with none kithd decides.)
     let unsure = status["unsure"] == true;
     if status["signing"] != "required" && !unsure && !SIGN_ANYWAY.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3008,28 +3068,21 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Node {
             command: NodeCommand::Drain { name, dry_run },
         } => {
-            let Backend::Daemon(kithd) = backend()? else {
+            let Backend::Daemon(kithd) = backend()?.typed() else {
                 return fail("drains are planned by kithd: leave out --store");
             };
-            // kithd works out what the drain does; this only says it, before anything changes.
-            let plan: Vec<serde_json::Value> = request(&kithd, "GET", &format!("/v1/drain/{name}"), b"")?;
-            for line in drain_text(&name, &plan) {
-                println!("{line}");
-            }
-            if dry_run {
-                println!("dry run: nothing changed");
-            } else {
-                let _: serde_json::Value = request(&kithd, "POST", &format!("/v1/drain/{name}?do=drain"), b"")?;
+            drain_change(&kithd, &name, "drain", dry_run)?;
+            if !dry_run {
                 println!("{name} is drained: its replicas above move, and nothing new is placed on it");
             }
         }
         Command::Node {
             command: NodeCommand::Undrain { name },
         } => {
-            let Backend::Daemon(kithd) = backend()? else {
+            let Backend::Daemon(kithd) = backend()?.typed() else {
                 return fail("drains are set by kithd: leave out --store");
             };
-            let _: serde_json::Value = request(&kithd, "POST", &format!("/v1/drain/{name}?do=undrain"), b"")?;
+            drain_change(&kithd, &name, "undrain", false)?;
             println!("{name} takes replicas again: the replicas that moved off it are not moved back");
         }
         Command::Node {

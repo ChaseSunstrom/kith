@@ -451,7 +451,7 @@ struct Options {
 }
 
 /// The change `method` on `path` with `body` makes of `store` for `signer`, as `api.rs`'s apply,
-/// delete and rollback routes make it (before a kind's admission, and with `at` 0): what a
+/// delete, rollback and drain routes make it (before a kind's admission, and with `at` 0): what a
 /// signed entry's command must be. Any other route makes none.
 fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]) -> Result<Command, String> {
     let uri: axum::http::Uri = path.parse().map_err(|e| format!("{path}: {e}"))?;
@@ -467,6 +467,13 @@ fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]
         Ok(Command::Apply { resources, at: 0 })
     };
     match method {
+        "POST" if let Some((name, step, version)) = kith_api::drain_request(path) => {
+            if signer != &Caller::Admin || !body.is_empty() {
+                return Err("a signed drain requires the admin and an empty body".into());
+            }
+            let node = crate::api::drain_node(store, name, step, Some(version)).map_err(|e| e.to_string())?;
+            applied(vec![node])
+        }
         "POST" if route == "/v1/apply" => {
             if options.dry_run {
                 return Err("a dry run writes nothing".into());
@@ -706,7 +713,8 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         | Command::MarkGuarded
         | Command::MarkWitnessed
         | Command::MarkHooks
-        | Command::MarkRegistration => return Ok(()),
+        | Command::MarkRegistration
+        | Command::MarkDrain => return Ok(()),
     };
     // (The command first: the scan of the store for `required` only runs for such a write.)
     match store.checking() && required(store) {
@@ -740,7 +748,8 @@ fn targets(command: &Command) -> Vec<String> {
         | Command::MarkGuarded
         | Command::MarkWitnessed
         | Command::MarkHooks
-        | Command::MarkRegistration => Vec::new(),
+        | Command::MarkRegistration
+        | Command::MarkDrain => Vec::new(),
         Command::Register { node, .. } => vec![node.key()],
     }
 }
@@ -878,7 +887,7 @@ pub struct Signed {
 }
 
 /// A signed change as it came (`POST /v1/apply`, `DELETE /v1/resources/…` or `POST
-/// /v1/rollback/…`): a control node that is not the leader sends the leader this method, path and
+/// /v1/rollback/…` or a drain): a control node that is not the leader sends the leader this method, path and
 /// body, with the same header, and the leader checks them as signed.
 #[derive(Clone, Debug)]
 pub struct Relay {
@@ -894,6 +903,13 @@ pub struct Relay {
 }
 
 impl Relay {
+    pub(crate) fn drain(&self) -> Option<(&str, &str, kith_api::DrainVersion)> {
+        if self.method != "POST" || self.who != Caller::Admin || !self.body.is_empty() {
+            return None;
+        }
+        kith_api::drain_request(&self.path)
+    }
+
     /// Is this request passed on as it came to make `command`? The routes [`Relay::signs`] names
     /// but the certificate route's, which is the local socket's alone.
     pub fn carries(&self, command: &Command) -> bool {
@@ -906,6 +922,10 @@ impl Relay {
     /// applied as it goes back, so it is an Apply made by a rollback route. The certificate route
     /// makes an Apply of its Identity ([`certified`]).
     pub fn signs(&self, command: &Command) -> bool {
+        if let Some((name, _, _)) = self.drain() {
+            return matches!(command,Command::Apply{resources,..}
+                if matches!(resources.as_slice(),[node] if node.kind=="Node" && node.metadata.name==name));
+        }
         if let Some(name) = certificate_of(&self.path) {
             let identity = matches!(command, Command::Apply { resources, .. }
                 if resources.iter().all(|resource| resource.kind == "Identity" && resource.metadata.name == name));
@@ -1341,6 +1361,7 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::MarkWitnessed
         | Command::MarkHooks
         | Command::MarkRegistration
+        | Command::MarkDrain
         | Command::Register { .. } => return Ok(None),
     }
     Ok(Some(after))
@@ -2610,6 +2631,229 @@ mod tests {
         );
     }
 
+    #[test]
+    fn signed_drain_uses_the_local_node_and_checks_the_complete_operation() {
+        let mut store = store_with(admin().public_key().as_ref(), ", signing: required");
+        let node =
+            resource("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: cedar}\nspec: {unschedulable: true}\n");
+        store.apply(node).unwrap();
+        let path = "/v1/drain/cedar?do=drain&revision=1&born=0";
+        let derive = |store: &Store, path: &str| derived(store, &Caller::Admin, "POST", path, &[]);
+        kith_store::run(&mut store, Command::MarkRegistration).unwrap();
+        assert!(derive(&store, path).is_err());
+        kith_store::run(&mut store, Command::MarkDrain).unwrap();
+        let action = derive(&store, path).unwrap();
+        let relay = Relay {
+            method: "POST".into(),
+            path: path.into(),
+            body: axum::body::Bytes::new(),
+            who: Caller::Admin,
+            room: Arc::new(test_room()),
+        };
+        assert!(relay.carries(&action));
+        assert!(!relay.carries(&applies(vec![map("other")])));
+        let Command::Apply { resources, .. } = &action else {
+            panic!("expected a Node apply")
+        };
+        let [drained] = resources.as_slice() else {
+            panic!("expected one Node")
+        };
+        assert!(drained.status.is_none());
+        assert_eq!(
+            drained.metadata.revision,
+            store.get("Node/cedar").unwrap().metadata.revision
+        );
+        assert!(drained.metadata.revision.is_some());
+        assert!(crate::sched::has_record(&drained.spec, "kith.dev/drain"));
+        let mut changed = drained.clone();
+        changed.metadata.labels.insert("other".into(), "change".into());
+        assert!(same(&store, action.clone(), &applies(vec![changed])).is_err());
+        assert!(derive(&store, "/v1/drain/cedar?do=drain&dryRun=true").is_err());
+        assert!(derive(&store, "/v1/drain/cedar?do=drain&do=undrain").is_err());
+        assert!(derived(&store, &Caller::Admin, "POST", path, b"unexpected").is_err());
+        assert!(derived(&store, &Caller::Admin, "GET", path, &[]).is_err());
+        assert!(derived(&store, &Caller::Identity("alice".into()), "POST", path, &[]).is_err());
+        store.apply(drained.clone()).unwrap();
+        let stale = derive(&store, path).unwrap_err();
+        assert!(stale.contains("changed") && stale.contains("sign again"), "{stale}");
+        let undo = derive(&store, "/v1/drain/cedar?do=undrain&revision=2&born=0").unwrap();
+        let Command::Apply { resources, .. } = undo else {
+            unreachable!()
+        };
+        assert!(!crate::sched::has_record(&resources[0].spec, "kith.dev/drain"));
+        assert_eq!(resources[0].spec["unschedulable"], true, "the owner's cordon stays");
+    }
+
+    #[test]
+    fn a_replaced_node_at_the_same_revision_requires_a_fresh_drain() {
+        let mut store = store_with(admin().public_key().as_ref(), ", signing: required");
+        kith_store::run(&mut store, Command::MarkDrain).unwrap();
+        let node = resource("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: cedar}\nspec: {}\n");
+        let operation = |store: &Store, path: &str| derived(store, &Caller::Admin, "POST", path, &[]);
+        store.entry(80);
+        store.apply(node.clone()).unwrap();
+        let first = "/v1/drain/cedar?do=drain&revision=1&born=80";
+        assert!(operation(&store, first).is_ok());
+        store.delete("Node/cedar").unwrap();
+        store.entry(83);
+        store.apply(node).unwrap();
+        assert_eq!(store.get("Node/cedar").unwrap().metadata.revision, Some(1));
+        let why = operation(&store, first).unwrap_err();
+        assert!(why.contains("changed") && why.contains("sign again"), "{why}");
+        assert!(operation(&store, "/v1/drain/cedar?do=drain&revision=1&born=83").is_ok());
+    }
+
+    // The resulting Apply, including the metadata, is part of format 10.
+    #[test]
+    fn format_ten_pins_each_cordon_and_the_handoff_to_an_update_plan() {
+        use kith_api::DrainVersion;
+        use serde_json::json;
+        let node = |spec, revision| {
+            json!({
+                "apiVersion": "kith.dev/v1", "kind":"Node",
+                "metadata": {"name":"cedar", "labels":{"rack":"east"}, "revision": revision},
+                "spec":spec
+            })
+        };
+        let drain = json!({"key":"kith.dev/drain","effect":"noExecute"});
+        let owned = json!({"key":"kith.dev/drain","effect":"noExecute","value":"owner"});
+        let update = json!({"key":"kith.dev/update","effect":"noSchedule"});
+        let plan = json!({"key":"kith.dev/update","effect":"noSchedule","value":"owner;plan:summer"});
+        let cases = [
+            (
+                json!({"roaming":true}),
+                json!({"roaming":true,"unschedulable":true,"taints":[drain]}),
+                json!({"roaming":true,"taints":[]}),
+            ),
+            (
+                json!({"unschedulable":true}),
+                json!({"unschedulable":true,"taints":[owned]}),
+                json!({"unschedulable":true,"taints":[]}),
+            ),
+            (
+                json!({"unschedulable":true,"taints":[update]}),
+                json!({"unschedulable":true,"taints":[update,owned]}),
+                json!({"unschedulable":true,"taints":[update]}),
+            ),
+            (
+                json!({"unschedulable":true,"taints":[plan]}),
+                json!({"unschedulable":true,"taints":[plan,owned]}),
+                json!({"unschedulable":true,"taints":[plan]}),
+            ),
+        ];
+        let store_at = |spec| {
+            let mut store = Store::default();
+            kith_store::run(&mut store, Command::MarkDrain).unwrap();
+            store.entry(9);
+            let mut first = node(spec, 1);
+            first["metadata"].as_object_mut().unwrap().remove("revision");
+            store.apply(serde_json::from_value(first).unwrap()).unwrap();
+            store.set_status("Node/cedar", Some(json!({"live":true}))).unwrap();
+            store
+        };
+        let change = |store: &Store, step, revision| {
+            crate::api::drain_node(store, "cedar", step, Some(DrainVersion { revision, born: 9 })).unwrap()
+        };
+        for (before, drained, after) in cases {
+            let mut store = store_at(before);
+            let on = change(&store, "drain", 1);
+            assert_eq!(serde_json::to_value(&on).unwrap(), node(drained, 1));
+            store.apply(on).unwrap();
+            let off = change(&store, "undrain", 2);
+            assert_eq!(serde_json::to_value(&off).unwrap(), node(after, 2));
+            store.apply(off).unwrap();
+            assert_eq!(store.get("Node/cedar").unwrap().status, Some(json!({"live":true})));
+        }
+        // The drain came first. Hand responsibility for lifting its
+        // cordon to the update while keeping the plan's stamp.
+        let store = store_at(json!({"unschedulable":true,"taints":[drain,plan]}));
+        assert_eq!(
+            serde_json::to_value(change(&store, "undrain", 1)).unwrap(),
+            node(
+                json!({"unschedulable":true,"taints":[{"key":"kith.dev/update","effect":"noSchedule","value":"plan:summer"}]}),
+                1
+            )
+        );
+    }
+
+    const TEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../kith-store/fixtures/format-10");
+
+    /// The two public requests just after the snapshot of entry 35.
+    #[test]
+    #[ignore = "writes the signed format 10 requests once"]
+    fn write_signed_format_ten_requests() {
+        let key = admin();
+        let mut store = store_with(key.public_key().as_ref(), ", signing: required");
+        kith_store::run(&mut store, Command::MarkDrain).unwrap();
+        store.entry(35);
+        store
+            .apply(resource(
+                "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: moving}\nspec: {roaming: true}\n",
+            ))
+            .unwrap();
+        let requests = [(1, "drain"), (2, "undrain")].map(|(revision, step)| {
+            let path = format!("/v1/drain/moving?do={step}&revision={revision}&born=35");
+            let asked = Asked {
+                method: "POST",
+                path: &path,
+                body: b"",
+            };
+            let nonce = nonce(100 + revision);
+            let message = bytes(CLUSTER, "*", &asked, "local socket", NOW, &nonce);
+            let sig = base64::engine::general_purpose::STANDARD.encode(key.sign(message.as_bytes()));
+            let mut command = derived(&store, &Caller::Admin, "POST", &path, &[]).unwrap();
+            let Command::Apply { at, .. } = &mut command else {
+                unreachable!()
+            };
+            *at = NOW;
+            let signed = Command::Signed {
+                proposed_at: Some(NOW),
+                header: format!("v1; who=local socket; target=*; expires={NOW}; nonce={nonce}; sig={sig}"),
+                method: "POST".into(),
+                path,
+                body: String::new(),
+                command: Box::new(command),
+            };
+            admit(&store, CLUSTER, &signed, 7).unwrap();
+            kith_store::run(&mut store, signed.clone()).unwrap();
+            signed
+        });
+        let file = std::fs::File::create_new(format!("{TEN}-drains.json")).unwrap();
+        serde_json::to_writer_pretty(file, &(crate::pki::hex(key.public_key().as_ref()), requests)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn format_ten_replays_both_signed_drains_through_admission() {
+        use kith_store::openraft::{EntryPayload, RaftLogReader, storage::RaftStateMachine};
+        let scratch = crate::scratch::Scratch::new("kith-drain-replay");
+        for file in ["snapshot.json", "log.redb"] {
+            std::fs::copy(std::path::Path::new(TEN).join(file), scratch.join(file)).unwrap();
+        }
+        let mut log = kith_store::Log::open(&scratch.join("log.redb")).unwrap();
+        let mut machine =
+            kith_store::Machine::open(&scratch, Arc::new(|_| {}), verifier(Some(CLUSTER.into()), None)).unwrap();
+        assert_eq!(machine.applied_state().await.unwrap().0.unwrap().index, 35);
+        let tail = log.try_get_log_entries(36..).await.unwrap();
+        assert_eq!(tail.len(), 2);
+        for (entry, (step, revision)) in tail.into_iter().zip([("drain", 1), ("undrain", 2)]) {
+            let EntryPayload::Normal(command) = &entry.payload else {
+                panic!("missing signed operation")
+            };
+            let Command::Signed { path, .. } = command else {
+                panic!("unsigned operation")
+            };
+            assert_eq!(path, &format!("/v1/drain/moving?do={step}&revision={revision}&born=35"));
+            admit(&machine.state.lock().unwrap().store, CLUSTER, command, 7).unwrap();
+            let replies = machine.apply([entry]).await.unwrap();
+            assert!(replies[0].is_ok());
+            let state = machine.state.lock().unwrap();
+            let node = state.store.get("Node/moving").unwrap();
+            assert_eq!(node.metadata.revision, Some(revision + 1));
+            assert_eq!(crate::sched::has_record(&node.spec, "kith.dev/drain"), step == "drain");
+            assert!(node.status.is_some());
+        }
+    }
+
     /// The entry the certificate route writes for `name`: the admin's signature over `POST
     /// /v1/certificate` of `signed`, carrying `body` and `command`.
     fn certificate_entry(name: &str, n: u32, signed: &[u8], body: &[u8], command: Command) -> Command {
@@ -3240,12 +3484,19 @@ mod tests {
         assert_eq!(code, 200, "{said}");
         assert_eq!(send("POST", restore, b"", None).await.0, 404);
 
+        // This store knows format 7. The TLS route carries exactly
+        // the signed drain but its application still needs format 10.
+        let before = held("Node/spare").unwrap();
+        let (code, said) = signed(19, "POST", "/v1/drain/spare?do=drain&revision=3&born=0", b"").await;
+        assert!(code == 422 && said.contains("format 10"), "{code} {said}");
+        assert_eq!(held("Node/spare").unwrap().spec, before.spec);
+
         // Anywhere else the admin's signature is refused, whoever brings it: a node that was sent one for
         // every node (a `kith run`'s) has no use of it here. It is not so much as read.
         for (n, method, path) in [
             (20, "POST", "/v1/run"),
             (21, "POST", "/v1/tokens"),
-            (22, "POST", "/v1/drain/spare?do=drain"),
+            (22, "POST", "/v1/drain/spare?do=plan"),
             (23, "POST", "/v1/lock/spare?do=wipe"),
             (24, "PUT", "/v1/blobs?namespace=default"),
             (25, "POST", "/v1/backups/default/none/now"),

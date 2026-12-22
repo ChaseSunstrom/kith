@@ -160,6 +160,10 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     registration: bool,
+    /// Each replica verifies a signed drain after the format 10 mark.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    signed_drain: bool,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -180,6 +184,7 @@ impl PartialEq for Store {
                     store.witnessed,
                     store.hooks,
                     store.registration,
+                    store.signed_drain,
                 )
             };
             if self.signers != other.signers || marks(self) != marks(other) {
@@ -484,6 +489,16 @@ impl Store {
         self.registration
     }
 
+    #[cfg(feature = "signing")]
+    pub fn mark_drain(&mut self) {
+        self.signed_drain = true;
+    }
+
+    #[cfg(feature = "signing")]
+    pub fn signed_drain(&self) -> bool {
+        self.signed_drain
+    }
+
     /// Keep the signers' books, format and entry time of `from`: what an
     /// import brings in is a store, not the cluster's record of what was signed.
     #[cfg(feature = "signing")]
@@ -495,6 +510,7 @@ impl Store {
         self.witnessed = from.witnessed;
         self.hooks = from.hooks;
         self.registration = from.registration;
+        self.signed_drain = from.signed_drain;
     }
 
     /// From the format 7 mark on, keep the signed requests with the replicated state.
