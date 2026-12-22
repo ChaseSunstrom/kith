@@ -47,9 +47,8 @@ fn signed(name: &str, version: &str, blob: &[u8]) -> Vec<u8> {
 /// Are `files` few and small enough, and every path one inside a directory? (Paths come
 /// from registries too, and are written to disk by `package pull`.)
 pub fn plain(files: &BTreeMap<String, String>) -> Fallible<()> {
-    let (most, bytes) = (crate::FILES_LIMIT, crate::PACKAGE_LIMIT);
-    if files.len() > most || files.values().map(String::len).sum::<usize>() > bytes {
-        return Err(format!("more than {most} files, or more than {bytes} bytes in them"));
+    if files.len() > crate::FILES_LIMIT || files.values().map(String::len).sum::<usize>() > crate::PACKAGE_LIMIT {
+        return Err(crate::package_limit());
     }
     let plain = |path: &str| {
         let part = |part: &str| !matches!(part, "" | "." | "..") && !part.contains(['\\', '\0']);

@@ -25,6 +25,9 @@ pub async fn append(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     crate::api::permit(&shared, &caller, Verb::Apply, |_| vec![("RoleBinding".into(), None)])?;
     // (A follower does not forward it: the entry is the leader's own, so the test asks the leader.)
+    entry
+        .check_depth()
+        .map_err(|why| ApiError::Store(Error::Invalid(format!("not appended: {why}"))))?;
     let written = shared.raft.client_write(entry).await;
     let written = written.map_err(|e| ApiError::Store(Error::Invalid(format!("not appended: {e}"))))?;
     Ok(Json(match written.data {

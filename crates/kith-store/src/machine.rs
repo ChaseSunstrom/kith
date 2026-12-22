@@ -155,6 +155,8 @@ impl Machine {
             StorageIOError::write_snapshot(Some(saved.meta.signature()), AnyError::error(e)).into()
         };
         let bytes = serde_json::to_vec(saved).map_err(|e| failed(&e))?;
+        // (Read back as a load reads it, or not saved: a snapshot nobody can read stops every install.)
+        serde_json::from_slice::<Saved>(&bytes).map_err(|e| failed(&e))?;
         let mut on_disk = self.saved.lock().expect("nothing panics holding the snapshot");
         if saved.meta.last_log_id < *on_disk {
             return Ok(());
@@ -333,5 +335,45 @@ impl RaftStateMachine<TypeConfig> for Machine {
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, Failed> {
         self.load()?.map(snapshot).transpose()
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use openraft::{SnapshotMeta, StoredMembership};
+
+    /// A snapshot holding an object `levels` deep is saved when a load reads it back, and not otherwise:
+    /// at 64 it is saved and reads back; at 127 the save is refused and no snapshot file is written.
+    #[test]
+    fn a_snapshot_is_saved_only_when_a_load_reads_it_back() {
+        for (levels, saved) in [(64usize, true), (127, false)] {
+            let dir = std::env::temp_dir().join(format!("kith-snapshot-depth-{}-{levels}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let machine = Machine::open(&dir, Arc::new(|| {}), crate::tests::any()).unwrap();
+            let mut state = State::default();
+            state.store.apply(crate::tests::deep(levels)).unwrap();
+            let snapshot = Saved {
+                format: crate::format_of(&state.store),
+                meta: SnapshotMeta {
+                    last_log_id: None,
+                    last_membership: StoredMembership::default(),
+                    snapshot_id: "depth".into(),
+                },
+                state,
+            };
+            let result = machine.save(&snapshot);
+            assert_eq!(result.is_ok(), saved, "{levels} levels: save");
+            assert_eq!(machine.file.exists(), saved, "{levels} levels: the file");
+            if saved {
+                let bytes = std::fs::read(&machine.file).unwrap();
+                assert!(
+                    read(&bytes, &machine.file).is_ok(),
+                    "{levels} levels: the saved snapshot reads back"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

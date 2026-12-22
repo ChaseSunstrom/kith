@@ -110,10 +110,12 @@ fn next_of(ids: impl Iterator<Item = u32>) -> u32 {
 impl Projects {
     /// The projects of the pods whose directories are on `state`.
     pub fn read(state: &Path) -> Projects {
-        let dirs = std::fs::read_dir(state.join(crate::files::REPLICAS))
+        // (Also what is set aside in `gone/` and waits to be removed: its project is not given again
+        // until it is gone, so a restart does not hand that id to a new pod.)
+        let dirs = [crate::files::REPLICAS, crate::files::GONE]
             .into_iter()
-            .flatten();
-        let ids = dirs.flatten().filter_map(|dir| kith_dm_sys::project(&dir.path()).ok());
+            .flat_map(|dir| std::fs::read_dir(state.join(dir)).into_iter().flatten().flatten());
+        let ids = dirs.filter_map(|dir| kith_dm_sys::project(&dir.path()).ok());
         Projects {
             state: state.to_path_buf(),
             next: next_of(ids.map(|(id, _)| id)),
@@ -410,8 +412,8 @@ fn scratch_name(near: &Path) -> PathBuf {
 /// pod with running roots that is walked has), or when the pod is gone and its replica
 /// directory is removed. One that is gone or made while the directory is listed is no error.
 /// (Removals of a whole replica directory, of a pod's directory in `pods/` and of a sync's
-/// leftovers in `replicas/` make their levels beside the directory they remove: those are for
-/// `files::sweep` and `pods::forget`, not this.)
+/// leftovers in `replicas/` make their levels beside the directory they remove: those trees are
+/// set aside in `gone/` and removed by `files::remove_gone`, not this.)
 pub fn sweep(replica: &Path, stop: &AtomicBool) {
     sweep_until(replica, &|| stop.load(Ordering::Relaxed));
 }
@@ -501,10 +503,11 @@ const BATCH: usize = 1024;
 ///
 /// A halt leaves `root` and the levels where they are, each named `scratch.*` beside `root`:
 /// in a replica directory for a scratch of it (`sweep` removes them as trees of their own),
-/// and in `replicas/` (removed by `files::sweep`), in `pods/` (by the next `forget` of a pod)
-/// or beside an unpack (`.NAME.restoring`, where nothing removes them: a call that is never
-/// halted leaves levels only after an error, which it logs). A second remover of the same
-/// scratch at the same moment is harmless: what the first removed is `ENOENT` to the other,
+/// and in `replicas/` or `pods/` (a tree set aside there is removed from `gone/` by
+/// `files::remove_gone`, the levels with it), or beside an unpack (`.NAME.restoring`, where
+/// nothing removes them: a call that is never halted leaves levels only after an error, which it
+/// logs). A second remover of the same scratch at the same moment is harmless: what the first
+/// removed is `ENOENT` to the other,
 /// which ignores it (a directory that leaves not empty ends the removal at its own `rmdir`).
 /// Any other error that leaves an entry in place ends the removal with it, as `remove_dir_all`
 /// does: no path goes round again. A `root` that is a link or a file is unlinked.

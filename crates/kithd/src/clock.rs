@@ -86,6 +86,18 @@ static UNSET: AtomicBool = AtomicBool::new(false);
 /// set to or kept at: `serve` marks its answer so (`VOUCH`), and a member does not follow a leader
 /// without the mark that is hours from its own clock (see `ask`).
 static VOUCHED: AtomicBool = AtomicBool::new(false);
+/// Whether this node's clock is confirmed: set, and kept at the time the operator's server (or a marked
+/// leader) gave. A LAN root is replaced only while it is (`pki::lan`).
+pub fn confirmed() -> bool {
+    confirmed_when(crate::init::is_init())
+}
+
+/// [`confirmed`], given whether kithd is the machine's first process (the one that keeps the clock).
+/// Where it is not, something else keeps the machine's clock, which counts as confirmed.
+fn confirmed_when(first: bool) -> bool {
+    !first || (!UNSET.load(Ordering::Relaxed) && VOUCHED.load(Ordering::Relaxed))
+}
+
 /// The header `/v1/clock` says `server` in beside the time, while `VOUCHED`. (Left out, the time is
 /// taken as no server's: a node of the version before the mark says none.)
 const VOUCH: &str = "kith-clock";
@@ -2013,5 +2025,23 @@ mod status {
     fn clock_status_is_null_until_a_check_has_run() {
         // (Where kithd is not a machine's first process, none runs: the Node says nothing of a clock.)
         assert_eq!(status(), Value::Null);
+    }
+
+    /// Where kithd keeps no clock (it is not the machine's first process), the machine's own counts as
+    /// confirmed whatever this process has set or heard; where it keeps one, only a time it was given does
+    /// (audit: a LAN root was never renewed on a machine whose time came from its own system).
+    #[test]
+    fn the_clock_of_a_machine_kithd_does_not_keep_is_confirmed() {
+        UNSET.store(true, Ordering::Relaxed);
+        VOUCHED.store(false, Ordering::Relaxed);
+        assert!(confirmed_when(false), "something else keeps the clock");
+        assert!(
+            !confirmed_when(true),
+            "a first process with no time given is not confirmed"
+        );
+        UNSET.store(false, Ordering::Relaxed);
+        VOUCHED.store(true, Ordering::Relaxed);
+        assert!(confirmed_when(true), "a first process with its time given is confirmed");
+        VOUCHED.store(false, Ordering::Relaxed);
     }
 }

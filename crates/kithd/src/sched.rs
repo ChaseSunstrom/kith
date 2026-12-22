@@ -79,6 +79,10 @@ fn every_node(resource: &Resource, nodes: &[Node], grace: Duration, control: boo
     if control {
         spec.selector.insert(TRUST.into(), "control".into());
     }
+    // NodeWorkloads skip ordinary placement. Check policy here, for drain previews too.
+    for key in crate::policy::needs(&spec.template, false, true) {
+        spec.selector.insert(format!("{ALLOWS}{key}"), "true".into());
+    }
     let mut left = kith_sched::node_workload(nodes, &spec.selector, grace);
     let old = resource.status.as_ref().and_then(|s| s["nodes"].as_object());
     let mut bound: Map<String, Value> = old.into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -295,8 +299,7 @@ fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&str>) -> De
         // What of it a node's policy may refuse: it goes where all of that is allowed. (Not
         // its claimed Devices or its Volumes: those are on one node, which says so itself.)
         let template = crate::controller::template_of(resource).ok();
-        let needs =
-            template.map(|(template, _)| crate::policy::needs(&template, false, resource.kind == "NodeWorkload"));
+        let needs = template.map(|(template, _)| crate::policy::needs(&template, false, false));
         let needs = needs.unwrap_or_default();
         if !needs.is_empty() {
             let (require, prefer) = Default::default();
@@ -1498,6 +1501,50 @@ spec: {{ template: {{ {} }} }}
             toobig["nodes"].is_null() && toobig["unschedulable"]["0"].is_string(),
             "{toobig}"
         );
+    }
+
+    #[test]
+    fn node_workload_bindings_follow_the_nodes_policy() {
+        let source = "
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: a, labels: { kith.dev/policy-allows-hostUsers: 'true' } }
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Node
+metadata: { name: b }
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: NodeWorkload
+metadata: { name: agent }
+spec:
+  template:
+    pod: true
+    containers: [{ name: web, image: x, userNamespaces: true }]
+";
+        let owner = "NodeWorkload/default/agent";
+        let there = |_: &str| (Some((4.0, 8e9)), None);
+        let mut store = drained_store(source, &[]);
+        let mut bound = |policy: Value| {
+            store.set_status("Node/a", Some(json!({ "policy": policy }))).unwrap();
+            let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+            kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+            store.get(owner).unwrap().status.clone().unwrap()
+        };
+        let first = bound(Value::Null);
+        assert_eq!(first["nodes"], json!({ "0": "a", "1": "b" }));
+        for policy in [
+            crate::policy::Policy::hardened().status(),
+            json!({ "hostUsers": false }),
+            json!({ "unconfined": false }),
+        ] {
+            let kept = bound(policy);
+            assert_eq!(kept["nodes"], json!({ "1": "b" }));
+            assert_eq!(kept["replicas"], 1);
+        }
+        assert_eq!(bound(Value::Null)["nodes"], first["nodes"]);
     }
 
     /// The store as `kith node drain a` leaves it: `a` cordoned and under the `kith.dev/drain`
