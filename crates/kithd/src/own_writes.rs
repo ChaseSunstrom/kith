@@ -200,7 +200,7 @@ fn applied(store: &Store, who: &Worker, resource: &mut Resource) -> Result<(), S
             )),
         };
     }
-    worker::apply(store, who, resource)
+    worker::apply(store, who, resource, false)
 }
 
 /// `command` as it is given to Raft for the control node `name`, which names no caller, or why not.

@@ -824,7 +824,7 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
     Ok(Some(said.into()))
 }
 
-pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource) -> Result<(), String> {
+pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource, request: bool) -> Result<(), String> {
     let (key, node) = (resource.key(), who.name);
     let live = store.get(&key);
     let spec = resource.spec.as_object().cloned().unwrap_or_default();
@@ -854,7 +854,12 @@ pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource) -> Res
             }
             // The one exception: discovery's relabel of a labelled Device whose identity changed to
             // kith-system (`devices::relabelled_to_system`), which a worker may make of its own.
-            let relabel = live.is_some_and(|live| crate::devices::relabelled_to_system(live, resource));
+            // (A worker's request for it must come from a labelled Device: the admin's label is what it
+            // would otherwise add. Replayed entries are decided as they were: `request` is false there.)
+            let relabel = live.is_some_and(|live| {
+                crate::devices::relabelled_to_system(live, resource)
+                    && (!request || live.metadata.labels.contains_key(crate::claims::NAMESPACES))
+            });
             if !relabel
                 && !crate::devices::admin_labels(resource).eq(live.into_iter().flat_map(crate::devices::admin_labels))
             {
@@ -996,7 +1001,7 @@ pub fn checked(store: &Store, who: &Worker, command: Command) -> Result<Command,
         Command::Apply { mut resources, at } => {
             resources
                 .iter_mut()
-                .try_for_each(|resource| apply(store, who, resource))?;
+                .try_for_each(|resource| apply(store, who, resource, true))?;
             Ok(Command::Apply { resources, at })
         }
         Command::Delete { key } => delete(store, who, &key).map(|()| Command::Delete { key }),
