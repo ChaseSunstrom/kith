@@ -880,6 +880,14 @@ impl ImageStore {
                 fetch.push((layer, blob, 1));
             }
         }
+        // Refused before the pull is listed or anything is stored: an image past what kith unpacks
+        // would be refused at unpack, after its layers were downloaded.
+        if bytes_total > Budget::IMAGE.bytes {
+            return err(format!(
+                "image {reference} declares {bytes_total} bytes of layers: more than the {} bytes kith unpacks",
+                Budget::IMAGE.bytes
+            ));
+        }
         let counts = Arc::new(Counts {
             layers: AtomicUsize::new(stored),
             layers_total: manifest.layers.len(),
@@ -1945,6 +1953,54 @@ mod tests {
         let steps = DURABLE.with(|log| log.take());
         assert_eq!(steps, ["tree", "config", "dir", "renamed", "images"], "the order it was made durable in");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An image whose layers, as declared, pass Budget::IMAGE (32 GiB) is refused before any layer
+    /// is asked for: one declared past it, or two that together pass it. The registry holds no
+    /// layer blob, so a request for one would fail with another reason.
+    #[tokio::test]
+    async fn an_image_whose_declared_layers_pass_the_budget_is_refused_before_download() {
+        let limit = Budget::IMAGE.bytes;
+        for declared in [vec![limit + 1], vec![limit / 2 + 1, limit / 2 + 1]] {
+            let (dir, _) = sandbox("declared-budget");
+            let registry = Registry::start(false);
+            let layer = {
+                let mut tar = tar::Builder::new(Vec::new());
+                let mut h = tar::Header::new_gnu();
+                h.set_size(5);
+                h.set_mode(0o644);
+                tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+                tar.into_inner().unwrap()
+            };
+            registry.publish_layer("1", "/bin/one", layer.clone(), 1024);
+            let digest = sha(&layer);
+            let key = "/v2/team/hello/manifests/1";
+            {
+                let mut files = registry.files.lock().unwrap();
+                let mut manifest: serde_json::Value = serde_json::from_slice(&files[key].1).unwrap();
+                manifest["layers"] = declared
+                    .iter()
+                    .map(|size| serde_json::json!({ "mediaType": TAR, "digest": digest, "size": size }))
+                    .collect::<Vec<_>>()
+                    .into();
+                files.get_mut(key).unwrap().1 = manifest.to_string().into_bytes();
+                files.remove(&format!("/v2/team/hello/blobs/{digest}"));
+            }
+            let store = ImageStore::new(dir.join("store")).unwrap();
+            let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
+            let Ok(result) =
+                tokio::time::timeout(Duration::from_secs(20), store.pull(&reference, PullPolicy::Always)).await
+            else {
+                panic!("the pull was still going after 20 s");
+            };
+            let Err(reason) = result else {
+                panic!("pulled an image declared at {declared:?} bytes against a budget of {limit}");
+            };
+            assert!(reason.to_string().contains(&limit.to_string()), "{reason}");
+            let hex = sha256_hex(&digest).unwrap();
+            assert!(!dir.join("store/blobs/sha256").join(hex).exists(), "a layer was kept");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// A gzip layer is named by the digest of the bytes as they lie on disk (the compressed
