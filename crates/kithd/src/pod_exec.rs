@@ -560,7 +560,10 @@ async fn exec_here(
         let why = format!("pod {namespace}/{pod} does not run on this node");
         return Err((StatusCode::CONFLICT, why));
     }
-    let slot = shared.sessions.take(caller).map_err(|failed| no(failed, StatusCode::TOO_MANY_REQUESTS))?;
+    let slot = shared
+        .sessions
+        .take(caller)
+        .map_err(|failed| no(failed, StatusCode::TOO_MANY_REQUESTS))?;
     let run = enter(placed.id, &ask)
         .await
         .map_err(|failed| no(failed, StatusCode::UNPROCESSABLE_ENTITY))?;
@@ -860,7 +863,9 @@ mod tests {
             !node.0.lock().unwrap().contains_key("cap-alice"),
             "no entry is left once all are back"
         );
-        let many: Vec<Slot> = (0..SESSIONS_MAX).map(|n| node.take(&format!("cap-{n}")).unwrap()).collect();
+        let many: Vec<Slot> = (0..SESSIONS_MAX)
+            .map(|n| node.take(&format!("cap-{n}")).unwrap())
+            .collect();
         let refused = node.take("cap-last").err().expect("a session over the node's cap");
         assert!(
             refused.message.contains(&SESSIONS_MAX.to_string()),
