@@ -2121,10 +2121,7 @@ impl Controller {
             // Its pod is taken back with its owner's egress rules, as a slot's is.
             let pid = handle.pid();
             let adopt = |pod: &str, owner: &str| {
-                let egress = {
-                    let held = shared.store.lock().expect("a handler panicked holding the store");
-                    crate::services::egress_of(&held.store, owner, crate::services::mesh_prefix(shared))
-                };
+                let egress = pod_egress(shared, owner);
                 let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
                 pods.adopt(self.logs.parent().unwrap_or(&self.logs), pod, pid, owner, egress)
             };
@@ -2624,11 +2621,7 @@ impl Controller {
                             if let Some((handle, _)) = taken {
                                 eprintln!("kithd: {id}: taken back, as it ran");
                                 if let Some((pod, _)) = slot.pod.as_ref().filter(|_| nix::unistd::getuid().is_root()) {
-                                    let egress = {
-                                        let held = shared.store.lock().expect("a handler panicked holding the store");
-                                        let prefix = crate::services::mesh_prefix(shared);
-                                        crate::services::egress_of(&held.store, &slot.owner, prefix)
-                                    };
+                                    let egress = pod_egress(shared, &slot.owner);
                                     let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
                                     let state = self.logs.parent().unwrap_or(&self.logs);
                                     if let Err(e) = pods.adopt(state, pod, handle.pid(), &slot.owner, egress) {
@@ -3857,6 +3850,13 @@ fn retry_input(sys: &Path, id: &str, slot: &mut Slot) {
     }
 }
 
+/// A new pod and one taken back after a restart start with the same rules. Release
+/// the store before taking the pods lock.
+fn pod_egress(shared: &Shared, owner: &str) -> Option<Vec<kith_mesh::pod::Egress>> {
+    let held = shared.store.lock().expect("a handler panicked holding the store");
+    crate::services::egress_of(&held.store, owner, crate::services::mesh_prefix(shared))
+}
+
 /// `mesh`: the cluster's mesh and this node's name, for a volume another node serves.
 async fn prepare(
     shared: &std::sync::Arc<Shared>,
@@ -4024,10 +4024,7 @@ async fn prepare(
             let net = mesh.map(|(prefix, me)| kith_mesh::node_net(prefix, me));
             // What its policies let it reach, asked of the store before the pods' lock (the
             // pod is made with it: held from its first moment).
-            let egress = {
-                let state = shared.store.lock().expect("a handler panicked holding the store");
-                crate::services::egress_of(&state.store, &slot.owner, crate::services::mesh_prefix(shared))
-            };
+            let egress = pod_egress(shared, &slot.owner);
             let ask = crate::root_part::Request::Pod {
                 id: pod.clone(),
                 namespace: namespace.into(),
@@ -4270,6 +4267,39 @@ fn signers(rules: &[(String, Vec<String>)], image: &str, template: &[String]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn controller_egress_uses_the_pod_owner_and_the_current_mesh() {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        let ca = crate::pki::Ca::create().unwrap();
+        let me = node(&ca, "a");
+        let prefix = crate::mesh::prefix(&me.ca);
+        let shared = shared_with("controller-egress", me, &[]).await;
+        let web = "Workload/default/web";
+        let apply = |source: &str| {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(source).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        };
+        for name in ["web", "db"] {
+            apply(&format!(
+                "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: {name}, labels: {{ app: {name} }} }}\n\
+                 spec: {{ template: {{ pod: true, containers: [{{ name: main, image: example.org/web }}] }} }}"
+            ));
+        }
+        assert!(pod_egress(&shared, web).is_none());
+        apply(
+            "apiVersion: kith.dev/v1\nkind: NetworkPolicy\nmetadata: { name: web }\n\
+             spec:\n  selector: { app: web }\n  egress: [{ action: allow, peers: [{ node: b }], ports: [443] }]",
+        );
+        assert!(pod_egress(&shared, "Workload/default/db").is_none());
+        let rules = pod_egress(&shared, web).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].allow);
+        assert_eq!(rules[0].ports, [443]);
+        assert_eq!(rules[0].to, [(kith_mesh::node_address(prefix, "b").into(), 128)]);
+    }
 
     #[test]
     fn claims_seat_env_sets_wayland_and_pipewire_unless_the_workload_does() {
