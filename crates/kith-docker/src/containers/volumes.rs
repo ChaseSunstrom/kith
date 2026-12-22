@@ -261,7 +261,9 @@ impl Containers {
         // removal is decided in the log's order, so the answer is the same 409 as the check's.
         match self.store.delete(&key("Volume", &kith)) {
             Ok(()) => Ok(empty(204)),
-            Err(why) if why.contains("is mounted by") => Err(message(409, format!("remove {docker}: volume is in use: {why}"))),
+            Err(why) if why.contains("is mounted by") => {
+                Err(message(409, format!("remove {docker}: volume is in use: {why}")))
+            }
             Err(why) => Err(store_failed(why)),
         }
     }

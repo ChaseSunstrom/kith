@@ -590,7 +590,9 @@ impl Containers {
                     return Err(store_failed(e));
                 }
                 Err(read) => {
-                    return Err(store_failed(format!("{e}; reading {old_key} then failed too ({read}): both are left")));
+                    return Err(store_failed(format!(
+                        "{e}; reading {old_key} then failed too ({read}): both are left"
+                    )));
                 }
             }
         }
@@ -808,7 +810,9 @@ fn job_from(parked: &Value) -> Value {
 /// Any other signal (HUP and USR1 reload a service, and kithd has no signal call) is refused with
 /// 501, naming it: the container keeps running, and the caller is not told it stopped.
 fn signal_exit(query: &str) -> Result<i64, Reply> {
-    let named = param(query, "signal").filter(|signal| !signal.is_empty()).unwrap_or("KILL");
+    let named = param(query, "signal")
+        .filter(|signal| !signal.is_empty())
+        .unwrap_or("KILL");
     let upper = named.to_ascii_uppercase();
     let bare = upper.strip_prefix("SIG").unwrap_or(&upper);
     match bare {
@@ -1030,7 +1034,10 @@ fn container_of(config: &Value, name: &str) -> Result<Value, Reply> {
     // program itself, with no args (an args-only spec would bring the image's entrypoint back).
     if entrypoint.len() == 1 && entrypoint[0].is_empty() {
         if command.is_empty() {
-            return Err(message(400, "kith: --entrypoint \"\" needs a command: the program to run"));
+            return Err(message(
+                400,
+                "kith: --entrypoint \"\" needs a command: the program to run",
+            ));
         }
         c.insert("command".into(), json!(command));
     } else {
@@ -2900,7 +2907,10 @@ mod tests {
         let (status, said) = call(&c, "POST", "/containers/create?name=web", run);
         assert_eq!(status, 409, "{said}");
         assert!(said.to_string().contains("data"), "{said}");
-        assert!(mem.get("Workload/docker/web").unwrap().is_none(), "a mount without its Volume");
+        assert!(
+            mem.get("Workload/docker/web").unwrap().is_none(),
+            "a mount without its Volume"
+        );
     }
 
     /// A remove whose check finds nothing that mounts its Volume, and which a Workload that mounts
@@ -2921,7 +2931,10 @@ mod tests {
         let c = Containers::new(Box::new(racing));
         let (status, said) = call(&c, "DELETE", "/volumes/data", "");
         assert_eq!(status, 409, "{said}");
-        assert!(mem.get(&key("Volume", "data")).unwrap().is_some(), "the mounted Volume was removed");
+        assert!(
+            mem.get(&key("Volume", "data")).unwrap().is_some(),
+            "the mounted Volume was removed"
+        );
     }
 
     /// A signal that does not stop a container is refused, and the container keeps running (kithd
@@ -3116,7 +3129,11 @@ mod tests {
         let (status, said) = call(&c, "POST", "/containers/once/stop", "");
         assert_eq!(status, 204, "{said}");
         assert!(mem.get("Job/docker/once").unwrap().is_none());
-        assert_eq!(call(&c, "GET", "/containers/once/json", "").0, 200, "the container is gone");
+        assert_eq!(
+            call(&c, "GET", "/containers/once/json", "").0,
+            200,
+            "the container is gone"
+        );
     }
 
     /// A store with no node (kith docker serve without --node): the Volume names no node.
