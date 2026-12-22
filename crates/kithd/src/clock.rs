@@ -119,10 +119,13 @@ static SOURCES: Mutex<Sources> = Mutex::new(Sources {
     gateway: None,
 });
 static STATUS: Mutex<Value> = Mutex::new(Value::Null);
+/// Where each change of [`SOURCES`] is told on: a root part of its own has the network cards, and its
+/// serving part keeps the clock.
+static PASSED: std::sync::OnceLock<std::sync::mpsc::Sender<crate::split::Event>> = std::sync::OnceLock::new();
 
 /// Where time may come from, other than the cluster.
-#[derive(Debug, Default, PartialEq)]
-struct Sources {
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Sources {
     dhcp: Vec<Ipv4Addr>,
     told: Option<SocketAddr>,
     gateway: Option<Ipv4Addr>,
@@ -161,11 +164,33 @@ pub fn learn(ntp: &[Ipv4Addr], gateway: Option<Ipv4Addr>) {
     sources.gateway = gateway.or(sources.gateway);
     drop(sources);
     LEARNED.notify_one();
+    pass();
 }
 
 /// The server the command line or the config names.
 pub fn told(server: Option<SocketAddr>) {
     SOURCES.lock().expect("nothing panics holding the sources").told = server;
+    pass();
+}
+
+/// What is known of the sources told to `to`, now and at each change.
+pub fn pass_on(to: std::sync::mpsc::Sender<crate::split::Event>) {
+    let _ = PASSED.set(to);
+    pass();
+}
+
+fn pass() {
+    if let Some(to) = PASSED.get() {
+        // (Held while it is told, so that two changes at once are told in the order they were made.)
+        let sources = SOURCES.lock().expect("nothing panics holding the sources");
+        let _ = to.send(crate::split::Event::Times(sources.clone()));
+    }
+}
+
+/// The sources as the root part tells them, which is all there is to know of them here.
+pub fn heard_sources(sources: Sources) {
+    *SOURCES.lock().expect("nothing panics holding the sources") = sources;
+    LEARNED.notify_one();
 }
 
 /// Who to ask: the one the operator told, and no other (what the network says, DHCP's option 42
@@ -805,6 +830,19 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the network cards' part learned of time servers is all known to the part that keeps the clock.
+    #[test]
+    fn the_sources_of_time_reach_the_serving_part_as_they_are() {
+        let sources = Sources {
+            dhcp: vec![Ipv4Addr::new(10, 0, 0, 1)],
+            told: Some(([10, 0, 0, 2], 1123).into()),
+            gateway: Some(Ipv4Addr::new(10, 0, 0, 3)),
+        };
+        let event = crate::split::Event::Times(sources);
+        let text = serde_json::to_vec(&event).unwrap();
+        assert_eq!(serde_json::from_slice::<crate::split::Event>(&text).unwrap(), event);
+    }
 
     /// An answer to `request`, as a server whose clock is `skew` microseconds ahead of ours
     /// writes it (stratum 2, version 4, server mode), `tweak`ed.

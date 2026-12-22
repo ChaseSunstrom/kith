@@ -98,6 +98,8 @@ pub enum Event {
     Stop { off: bool },
     /// The system is on trial no more.
     Good,
+    /// Where the time may be asked: what the network and the node's config say of it now.
+    Times(crate::clock::Sources),
 }
 
 // ---- What both parts ask ----
@@ -973,7 +975,10 @@ pub fn attend(
             })
             .map_err(no_thread)?;
     }
+    crate::clock::pass_on(tell.clone());
     let mut asked: Option<Instant> = None;
+    let begun = Instant::now();
+    let mut hung = false;
     let status = rt.block_on(async {
         let (mut term, mut int) = early.map_or_else(crate::stops, Ok).map_err(|e| e.to_string())?;
         let mut children =
@@ -995,6 +1000,7 @@ pub fn attend(
                         crate::init::POWER_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     asked.get_or_insert_with(Instant::now);
+                    holding.rest.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
                     let _ = tell.send(Event::Stop { off });
                 }
                 Woke::Child => {
@@ -1013,6 +1019,18 @@ pub fn attend(
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
                 return Ok::<_, String>(status);
             }
+            // (The watchdog of kith OS hears this part, which goes on: it is this one that tells a
+            // serving part whose threads all wait from one that serves. One that stops has its own time.)
+            let beat = *holding.rest.beat.lock().unwrap_or_else(|e| e.into_inner());
+            let lives = crate::init::alive(begun.elapsed(), beat.map(|beat| beat.elapsed()));
+            if asked.is_none() && !lives && !hung {
+                hung = true;
+                eprintln!(
+                    "kithd: the serving part has not said for {} s that it runs: killed, to start both parts again",
+                    beat.unwrap_or(begun).elapsed().as_secs()
+                );
+                let _ = child.kill();
+            }
             // (Looked at each `LOOK` at the latest.)
             if asked.is_some_and(|since| since.elapsed() > STOPPED) {
                 eprintln!(
@@ -1023,6 +1041,17 @@ pub fn attend(
             }
         }
     })?;
+    // (What goes through a tree on the state disk ends where it is, and is waited for a moment, as one
+    // process does: the disk may be unmounted next.)
+    holding.rest.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+    let until = Instant::now() + Duration::from_secs(2);
+    while matches!(
+        holding.rest.walking.try_write(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ) && Instant::now() < until
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     Ok(over(asked.is_some(), &status))
 }
 
@@ -1131,6 +1160,19 @@ pub async fn stopped_within(wait: Duration) -> Result<bool, String> {
 }
 
 // ---- The serving part ----
+
+/// Tells the root part that the runtime this is spawned on runs, for as long as it does: what ends one
+/// whose threads all wait for each other (`init::alive`).
+pub async fn beats() {
+    let mut tick = tokio::time::interval(crate::init::PET_EVERY);
+    // (After a while in which it did not run, one is enough.)
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        // (One that is not answered is followed by the next.)
+        let _ = tokio::task::spawn_blocking(|| more::done(More::Beat)).await;
+    }
+}
 
 /// What the serving part begins with.
 pub struct Begun {
@@ -1258,8 +1300,9 @@ fn hear(input: &UnixDatagram) {
             break;
         }
         match serde_json::from_slice(&said[..n]) {
-            // Told again while it stops: it ends now, and what still runs is for the next start.
-            Ok(Event::Stop { .. }) if stopping => {
+            // Told again while it stops: it ends now, and what still runs is for the next start. (Not
+            // where kithd is the machine's first process: its end unmounts the disks.)
+            Ok(Event::Stop { .. }) if twice(stopping, told().is_some_and(|told| told.first)) => {
                 eprintln!("kithd: told to stop twice: ending now, with what it had not stopped left to the next start");
                 std::process::exit(1);
             }
@@ -1274,6 +1317,11 @@ fn hear(input: &UnixDatagram) {
     entries(|entries| entries.over = true);
     ENTRIES.1.notify_all();
     std::process::exit(1);
+}
+
+/// Whether being told to stop ends this part at once: `stopping`, it was told before.
+fn twice(stopping: bool, first: bool) -> bool {
+    stopping && !first
 }
 
 fn heard(event: Event) {
@@ -1292,6 +1340,7 @@ fn heard(event: Event) {
             ENTRIES.1.notify_all();
         }
         Event::Good => crate::os::GOOD.store(true, std::sync::atomic::Ordering::Relaxed),
+        Event::Times(sources) => crate::clock::heard_sources(sources),
         Event::Stop { off } => {
             if off {
                 crate::init::POWER_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1986,6 +2035,13 @@ mod tests {
                 assert!(made.is_ok() && taken.is_ok(), "{at}");
             }
         }
+    }
+
+    /// Told twice while it stops, the machine's first process goes on stopping: its end unmounts the disks.
+    #[test]
+    fn a_second_press_of_the_power_button_ends_only_a_kithd_that_is_not_the_first_process() {
+        assert_eq!([twice(false, false), twice(true, false)], [false, true]);
+        assert_eq!([twice(false, true), twice(true, true)], [false, false]);
     }
 
     #[test]

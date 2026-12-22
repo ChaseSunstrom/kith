@@ -1375,6 +1375,9 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         };
     }
     let failed = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
+    if first_process {
+        init::reserve_for(confine::SERVING_ID);
+    }
     let made = (|| {
         split::begins(&opened.state)
             .and_then(|()| split::settle(&opened.state, Some(confine::SERVING_ID)))
@@ -1926,6 +1929,9 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
                 home::run(shared.clone(), stopping.clone()).await;
             }
         };
+        if serving {
+            tokio::spawn(split::beats());
+        }
         let (served, nodes, (), (), (), (), (), (), (), (), _) = tokio::join!(
             server,
             apart(nodes),

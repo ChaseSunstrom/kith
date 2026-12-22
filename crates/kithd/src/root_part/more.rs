@@ -82,6 +82,8 @@ pub enum More {
     /// The minor NVIDIA's driver gives its card at this place on the PCI bus: its files are in no /proc but
     /// the node's.
     Nvidia { address: String },
+    /// The serving part runs (`split::beats`).
+    Beat,
     /// The address the network gave this machine, where kithd asked for one.
     Address,
     /// The clock set to `us` microseconds since 1970 (`rtc`: the hardware one).
@@ -199,7 +201,7 @@ pub fn check(more: &More, own: &BTreeSet<u16>) -> Result<(), String> {
     match more {
         More::Tell(Tell::Mesh { name, .. } | Tell::Node { name, .. }) => kith_api::check_name(name),
         More::Tell(Tell::Claim(devices)) => few("devices", devices.len()),
-        More::Tell(_) | More::RemoveGone | More::Address | More::Render | More::Lock(_) => Ok(()),
+        More::Tell(_) | More::RemoveGone | More::Address | More::Beat | More::Render | More::Lock(_) => Ok(()),
         More::Open { address, port, .. } => {
             if own.contains(port) || OWN_PORTS.contains(port) {
                 return Err(format!("port {port} is one kithd serves on itself"));
@@ -309,6 +311,13 @@ pub struct Rest {
     node: Mutex<Option<(Ipv6Addr, String)>>,
     /// The lock record and the key of an encrypted state.
     pub lock: Option<Mutex<crate::crypt::Keeper>>,
+    /// When the serving part last said that it runs.
+    pub beat: Mutex<Option<std::time::Instant>>,
+    /// kithd stops: what takes as long as a tree is big ends where it is.
+    pub stopping: std::sync::atomic::AtomicBool,
+    /// Held (to read) by what goes through a tree on the state disk, for as long as it does: the disk is
+    /// not unmounted under it.
+    pub walking: std::sync::RwLock<()>,
 }
 
 impl Rest {
@@ -444,17 +453,19 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             Ok((Said::Yes(crate::files::gone_pending(&bases)), Vec::new()))
         }
         More::RemoveGone => {
+            let _walking = rest.walking.read();
             let bases = [Some(state), crate::files::memory_dir()];
             // (What a stop leaves is for the next kithd.)
             let failed = bases.iter().flatten().fold(false, |failed, base| {
-                crate::files::remove_gone(base, &|| false) | failed
+                crate::files::remove_gone(base, &|| rest.stopping.load(Ordering::Relaxed)) | failed
             });
             Ok((Said::Yes(failed), Vec::new()))
         }
         More::Aside { pod, sweep } => {
+            let _walking = rest.walking.read();
             let replica = state.join(crate::files::REPLICAS).join(pod);
             match sweep {
-                true => crate::controller::storage::sweep(&replica, &std::sync::atomic::AtomicBool::new(false)),
+                true => crate::controller::storage::sweep(&replica, &rest.stopping),
                 false => drop(crate::controller::storage::aside(&replica.join("scratch"))),
             }
             done(Ok(()))
@@ -466,8 +477,12 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             Ok((Said::Number(id), Vec::new()))
         }
         More::Count { pods } => {
+            let _walking = rest.walking.read();
             let units = units()?;
-            let counted = pods.into_iter().map(|pod| count(units, book, &state, pod)).collect();
+            let counted = pods
+                .into_iter()
+                .map(|pod| count(units, book, &state, pod, &rest.stopping))
+                .collect();
             Ok((Said::Counted(counted), Vec::new()))
         }
         More::Unused { keep, floor, tidy } => {
@@ -477,6 +492,10 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             Ok((Said::Unused { tidied, unused }, Vec::new()))
         }
         More::Address => Ok((Said::Address(crate::init::address()), Vec::new())),
+        More::Beat => {
+            *rest.beat.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            done(Ok(()))
+        }
         More::Nvidia { address } => {
             let minor = crate::devices::minor(Path::new("/proc"), &address);
             Ok((Said::Minor(minor), Vec::new()))
@@ -558,7 +577,13 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
 }
 
 /// `pod` counted: the roots and cgroups are those of its units held here (`storage::measure`).
-fn count(units: &socket::Units<Made>, book: &Book, state: &Path, pod: Counting) -> Counted {
+fn count(
+    units: &socket::Units<Made>,
+    book: &Book,
+    state: &Path,
+    pod: Counting,
+    stopping: &std::sync::atomic::AtomicBool,
+) -> Counted {
     use crate::controller::storage;
     let place = |made: &Made| (made.upper(), made.cgroup().to_path_buf());
     // (One another lane has in hand for a moment, to tune it say, is waited for: left out, its pod
@@ -594,7 +619,7 @@ fn count(units: &socket::Units<Made>, book: &Book, state: &Path, pod: Counting) 
         files: 0,
         most: 0,
     };
-    let counted = storage::measure(asked, &roots, &cgroups, &std::sync::atomic::AtomicBool::new(false));
+    let counted = storage::measure(asked, &roots, &cgroups, stopping);
     Counted {
         pod: counted.id,
         bytes: counted.bytes,
