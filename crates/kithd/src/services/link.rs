@@ -238,13 +238,14 @@ impl Shared {
     }
 
     /// The stream is over both ways, if it was not already: its halves fail, and the other
-    /// end is told.
-    fn reset(&self, id: u32) {
+    /// end is told. `drop_waiting` says the far end no longer wants the bytes this side has queued for
+    /// it (it sent a Reset, or broke the protocol): they are then not sent. Otherwise, as when this side
+    /// resets, the queued bytes go out first and the Reset after them. Either way they stay counted until
+    /// the writer takes them.
+    fn reset(&self, id: u32, drop_waiting: bool) {
         let gone = self.state().streams.remove(&id);
         if let Some(entry) = gone {
-            // Bytes queued ahead of this side's `End` are the stream's to send, even when its last half is
-            // dropped after the end (a reader that was never kept does that); a reset before the end drops them.
-            if !entry.local_end {
+            if drop_waiting {
                 entry.gauge.alive.store(false, Ordering::SeqCst);
             }
             entry.window.close();
@@ -295,7 +296,7 @@ impl Shared {
                 let queued = entry.queued.fetch_add(bytes.len(), Ordering::SeqCst) + bytes.len();
                 if entry.remote_end || queued > WINDOW {
                     drop(state);
-                    return self.reset(id);
+                    return self.reset(id, true);
                 }
                 let _ = entry.events.send(Event::Data(bytes));
             }
@@ -305,7 +306,7 @@ impl Shared {
                 };
                 if std::mem::replace(&mut entry.remote_end, true) {
                     drop(state);
-                    return self.reset(id);
+                    return self.reset(id, true);
                 }
                 let _ = entry.events.send(Event::End);
                 if entry.local_end {
@@ -329,7 +330,7 @@ impl Shared {
                 let taken = entry.gauge.taken.load(Ordering::SeqCst);
                 if entry.credited + more > taken || entry.window.available_permits() + more > WINDOW {
                     drop(state);
-                    return self.reset(id);
+                    return self.reset(id, true);
                 }
                 entry.credited += more;
                 entry.window.add_permits(more);
@@ -346,7 +347,7 @@ struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.shared.reset(self.id);
+        self.shared.reset(self.id, false);
     }
 }
 
@@ -565,7 +566,7 @@ impl Tx {
 
     /// The stream is over, both ways, for both ends.
     pub fn reset(&self) {
-        self.guard.shared.reset(self.guard.id);
+        self.guard.shared.reset(self.guard.id, false);
     }
 }
 
@@ -608,7 +609,7 @@ impl Rx {
 
     /// The stream is over, both ways, for both ends.
     pub fn reset(&self) {
-        self.guard.shared.reset(self.guard.id);
+        self.guard.shared.reset(self.guard.id, false);
     }
 }
 
@@ -1182,23 +1183,28 @@ mod tests {
         assert!(!near.is_down(), "the link stays up: one stream is reset");
     }
 
-    /// A stream reset while its bytes wait for the writer: they are not sent after the reset (the far end
-    /// is told the stream is over, and is sent nothing of it). K-05 review.
+    /// A Reset received from the far end drops the bytes this side has queued for that stream: they are not
+    /// sent after it (the far end does not want them). K-05 review.
     #[tokio::test]
-    async fn a_reset_streams_bytes_waiting_for_the_writer_are_not_sent() {
+    async fn a_reset_received_from_the_far_end_drops_the_bytes_queued_for_its_stream() {
         let (near_io, mut far) = tokio::io::duplex(8192);
         let (near, _incoming) = link(near_io, true);
         let _first = stalled_writer(&near).await;
         let mut second = near.open().unwrap();
         second.tx.write(&[2; 1024]).await.unwrap();
-        second.tx.reset();
+        far.write_all(&frame(3, Kind::Reset, b"")).await.unwrap();
+        // (Processed before the writer goes on: the stream reads as reset.)
+        assert!(timeout(WAIT, second.rx.read()).await.unwrap().is_err());
+        // A sentinel stream queued after it: once its byte arrives, the writer has passed the reset stream's.
+        let mut sentinel = near.open().unwrap();
+        sentinel.tx.write(b"x").await.unwrap();
         let mut sent = 0;
         loop {
             let (stream, kind, bytes) = timeout(WAIT, read_frame(&mut far)).await.expect("a frame in time");
             if stream == 3 && kind == Kind::Data {
                 sent += bytes.len();
             }
-            if stream == 3 && kind == Kind::Reset {
+            if stream == 5 && kind == Kind::Data {
                 break;
             }
         }
@@ -1208,6 +1214,30 @@ mod tests {
         );
     }
 
+    /// This side resets a stream whose `+` is queued behind a stalled writer: the `+` goes out first, and
+    /// then the Reset, so the far end knows the reply was given before the stream is over. The opener
+    /// relies on it (services.rs: before its `+`, a stream resets for nothing else). K-05 review.
+    #[tokio::test]
+    async fn a_local_reset_sends_the_bytes_queued_before_it() {
+        let (near_io, mut far) = tokio::io::duplex(8192);
+        let (near, _incoming) = link(near_io, true);
+        let _first = stalled_writer(&near).await;
+        let mut second = near.open().unwrap();
+        second.tx.write(b"+").await.unwrap();
+        second.tx.reset();
+        let mut got = Vec::new();
+        loop {
+            let (stream, kind, bytes) = timeout(WAIT, read_frame(&mut far)).await.expect("a frame in time");
+            if stream == 3 && kind == Kind::Data {
+                got.extend(bytes);
+            }
+            if stream == 3 && kind == Kind::Reset {
+                break;
+            }
+        }
+        assert_eq!(got, b"+", "the `+` goes out before the Reset");
+    }
+
     /// A far end that never reads, and opens and resets streams in a loop while this end writes a window
     /// into each: what waits for the writer is bounded, so the link goes down at the bound (K-05 review).
     #[tokio::test]
@@ -1215,6 +1245,9 @@ mod tests {
         const BOUND: usize = 1 << 20;
         let (near_io, mut far) = tokio::io::duplex(8192);
         let (near, _incoming) = link_with_bytes(near_io, true, BOUND);
+        // The writer is stalled first, so that nothing the loop queues is taken: the bytes of each reset
+        // stream stay counted for as long as the link lives.
+        let _first = stalled_writer(&near).await;
         let mut cycles = 0usize;
         // (Kept, so that this end does not reset them itself: only the far end's reset does.)
         let mut kept = Vec::new();
@@ -1222,12 +1255,17 @@ mod tests {
             if stream.tx.write(&[0; WINDOW]).await.is_err() {
                 break;
             }
-            kept.push(stream);
-            // (Stream numbers are odd here, from 1.)
-            let id = 2 * cycles as u32 + 1;
+            // (`_first` is stream 1, so the loop's streams are 3, 5, ...)
+            let id = 2 * cycles as u32 + 3;
             if far.write_all(&frame(id, Kind::Reset, b"")).await.is_err() {
                 break;
             }
+            // The Reset is processed before the next open: the stream reads as reset (or the link is down).
+            timeout(WAIT, stream.rx.read())
+                .await
+                .expect("the Reset is processed")
+                .ok();
+            kept.push(stream);
             cycles += 1;
         }
         assert!(near.is_down(), "{cycles} cycles, and the link is still up");
