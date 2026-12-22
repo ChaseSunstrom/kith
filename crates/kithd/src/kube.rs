@@ -2318,7 +2318,10 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     let mut found = Vec::new();
     for (at, value) in &sets {
         for other in all.iter().filter(|other| other.name != who) {
-            if other.fields.contains(at) && held.get(at) != Some(value) {
+            // (An empty mapping over a live mapping is no change to it: a mapping with fields is recorded
+            // by its parts, so its live value is not `{}` and the exact path is not the one it is set at.)
+            let over_mapping = value.as_object().is_some_and(|map| map.is_empty()) && is_mapping_at(&live, at);
+            if other.fields.contains(at) && held.get(at) != Some(value) && !over_mapping {
                 found.push((other.name.clone(), other.version.clone(), at.clone()));
             }
             // (A path that overlaps this one, above it or under it, is another manager's too: a
@@ -2417,8 +2420,11 @@ fn updated(live: &Value, after: &mut Value) {
         return;
     }
     let (before, now) = (fields_of(live), fields_of(after));
+    // (A path with no value left in `after` is no manager's: the mapping it was in is gone with it.)
     for manager in &mut all {
-        manager.fields.retain(|at| before.get(at) == now.get(at));
+        manager
+            .fields
+            .retain(|at| before.get(at) == now.get(at) && value_at(&*after, at).is_some());
     }
     managed(after, all);
 }
@@ -7553,6 +7559,71 @@ spec: {role: writer, subjects: [carol]}
         }
         let live = step(live, empty, "a");
         assert_eq!(live["spec"]["volumes"], want, "field first: {live}");
+    }
+
+    /// Applying `emptyDir: {}` where the live value is a mapping (another manager's field under it) is
+    /// no conflict, so a manager that owns `{}` may apply it again, and one that drops its field under
+    /// the mapping may apply `{}` (the review's sequences, without force).
+    #[test]
+    fn an_empty_mapping_over_a_live_mapping_is_no_conflict() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let (empty, medium) = (json!({}), json!({ "medium": "Memory" }));
+        // A owns the empty mapping, B the field under it; B then applies {} to drop its field.
+        let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
+        let ab = apply(Some(a), pod(medium.clone()), "b", "v1", false).unwrap();
+        let dropped = apply(Some(ab), pod(empty.clone()), "b", "v1", false)
+            .unwrap_or_else(|no| panic!("b drops its field: {}", no.why));
+        assert_eq!(
+            dropped["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": {} }]),
+            "{dropped}"
+        );
+        // A and C own the empty mapping, B the field; A repeats its unchanged apply.
+        let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
+        let c = apply(Some(a), pod(empty.clone()), "c", "v1", false).unwrap();
+        let b = apply(Some(c), pod(medium.clone()), "b", "v1", false).unwrap();
+        let again = apply(Some(b), pod(empty.clone()), "a", "v1", false)
+            .unwrap_or_else(|no| panic!("a repeats {{}} under b's field: {}", no.why));
+        assert_eq!(
+            again["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": medium }]),
+            "{again}"
+        );
+    }
+
+    /// A path with no value left in the object is no manager's: when the update takes the whole
+    /// mapping out, another manager's `{}` and the field under it go, and the field's owner may apply
+    /// it again without a conflict with the mapping that is gone.
+    #[test]
+    fn a_path_with_no_value_left_is_dropped_by_an_update() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let (empty, medium) = (json!({}), json!({ "medium": "Memory" }));
+        let a = apply(None, pod(empty), "a", "v1", false).unwrap();
+        let ab = apply(Some(a), pod(medium.clone()), "b", "v1", false).unwrap();
+        // A PUT takes the emptyDir out of the object.
+        let mut after = ab.clone();
+        after["spec"]["volumes"] = json!([{ "name": "data" }]);
+        updated(&ab, &mut after);
+        let owners = who(&after);
+        assert!(
+            owners
+                .iter()
+                .all(|(_, fields)| fields.iter().all(|at| !at.contains("f:emptyDir"))),
+            "no owner keeps a path under a mapping that is gone: {owners:?}"
+        );
+        let back = apply(Some(after), pod(medium.clone()), "b", "v1", false)
+            .unwrap_or_else(|no| panic!("b applies its field again: {}", no.why));
+        assert_eq!(
+            back["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": medium }]),
+            "{back}"
+        );
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
