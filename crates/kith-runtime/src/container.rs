@@ -2104,6 +2104,23 @@ pub fn started(pid: Pid) -> Option<u64> {
     stat.rsplit_once(") ")?.1.split(' ').nth(19)?.parse().ok()
 }
 
+/// The handle of the process `pid` (started at `start`, as [`started`] tells) that a kithd which ran
+/// before left running: what [`Handle::try_wait`] asks of it. (Made the way the runtime's `adopt` makes
+/// one, for a test of what a kithd does with such a unit.)
+pub fn adopted_at(pid: i32, start: u64) -> Handle {
+    Handle {
+        container: None,
+        go: None,
+        pid: Pid::from_raw(pid),
+        reaped: false,
+        bundle: PathBuf::new(),
+        cgroup: PathBuf::new(),
+        range: None,
+        adopted: Some(start),
+        note: None,
+    }
+}
+
 /// How the process `pid` ended, as process 1 wrote it down ([`crate::EXITS`]): its code and
 /// its start time, which tells it from another process given the same pid after it.
 fn ended(pid: Pid) -> Option<(i32, u64)> {
@@ -2716,7 +2733,6 @@ fn give_fd_with(
         let at = dir.as_raw_fd();
         for entry in dir.iter() {
             let entry = entry?;
-            budget.spend()?;
             let name = entry.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
@@ -2724,6 +2740,11 @@ fn give_fd_with(
             // (Its type now, from the directory that holds it: what a program swapped it for
             // since it was listed is what is seen.)
             let seen = fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
+            // (An entry already owned as it is wanted is no work: a walk that ran out of budget is
+            // done again by the next start, and what it gave already is not charged for again.)
+            if (seen.st_uid, seen.st_gid) != (uid, gid) {
+                budget.spend()?;
+            }
             let kind = SFlag::from_bits_truncate(seen.st_mode) & SFlag::S_IFMT;
             if kind == SFlag::S_IFDIR {
                 if deeper == 0 {
@@ -4383,7 +4404,7 @@ mod tests {
             0,
             "a walk past its budget kept its slots"
         );
-        assert_ne!(fs::metadata(dir.join("a")).unwrap().gid(), other);
+        // (What the walk got to before it ran out is given: the next start goes on from there.)
         // Out of time before it starts.
         let late = GiveLimit {
             time: std::time::Duration::ZERO,
@@ -4400,6 +4421,40 @@ mod tests {
             0
         );
         assert_eq!(fs::metadata(dir.join("a")).unwrap().gid(), other);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Entries already owned as they are wanted cost no budget, so a walk that ran out is done again
+    /// and gets further: with room for one entry to change, a tree whose other entries are given
+    /// already is given. (The directory's own `.` and `..` are no entries of the budget.)
+    #[test]
+    fn give_nofollow_entries_already_owned_as_wanted_cost_no_budget() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, _, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-owned-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for sub in ["a", "b", "c"] {
+            fs::write(dir.join(sub), "x").unwrap();
+        }
+        for sub in ["a", "b"] {
+            nix::unistd::chown(&dir.join(sub), None, Some(other.into())).unwrap();
+        }
+        let slots = GiveSlots::new(GIVE_COST);
+        let short = std::time::Duration::from_millis(100);
+        let open = || fs::OpenOptions::new().read(true).open(&dir).unwrap();
+        let one = GiveLimit {
+            time: std::time::Duration::from_secs(60),
+            entries: 1,
+        };
+        assert_eq!(give_fd_with(&slots, short, one, "", open(), uid, other).unwrap(), 0);
+        assert_eq!(
+            fs::metadata(dir.join("c")).unwrap().gid(),
+            other,
+            "the entry to change is not given"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -2511,7 +2511,7 @@ mod tests {
         }
         assert!(root.hands.reached().is_empty());
         // A pod this node did not make has no sockets to make in: never the node's own.
-        let why = Pods::default().sockets("w_a_b_0", false, 1).unwrap_err();
+        let why = crate::pods::test_pods().sockets("w_a_b_0", false, 1).unwrap_err();
         assert!(why.contains("not on this node"), "{why}");
     }
 
@@ -3027,7 +3027,7 @@ mod tests {
     fn crossings_of_a_container_start_are_at_most_three() {
         let (book, state) = book("start");
         let root = Direct::with(Fake::default(), &book).under(policy("no-host-paths"));
-        let pods = Mutex::new(Pods::default());
+        let pods = Mutex::new(crate::pods::test_pods());
         pods.lock().unwrap().pretend("w_a_b_0", &state);
         // The first container of a pod: its pod, its creation, its start.
         start_one(&root, &pods, &state, "w_a_b_0", "first");
@@ -3056,7 +3056,7 @@ mod tests {
     fn crossings_of_a_pod_told_once_are_not_asked_again() {
         let (book, state) = book("told");
         let root = Direct::with(Fake::default(), &book);
-        let pods = Mutex::new(Pods::default());
+        let pods = Mutex::new(crate::pods::test_pods());
         pods.lock().unwrap().pretend("w_a_b_0", &state);
         let first = pod(&root, &pods, pod_ask("w_a_b_0", "a", "b-0", None)).unwrap();
         let again = pod(&root, &pods, pod_ask("w_a_b_0", "a", "b-0", None)).unwrap();
@@ -3829,7 +3829,7 @@ mod tests {
             let kept: Vec<_> = listener.incoming().flatten().collect();
             drop(kept);
         });
-        let pods = Mutex::new(Pods::default());
+        let pods = Mutex::new(crate::pods::test_pods());
         let mut held = Vec::new();
         for at in 0..n {
             let one = crate::pods::through(root, &pods, "w_a_b_0", port).await;
@@ -3876,7 +3876,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let root = Direct::with(Fake::default(), &book);
-        let pods = Mutex::new(Pods::default());
+        let pods = Mutex::new(crate::pods::test_pods());
         crate::pods::through(&root, &pods, "w_a_b_0", port).await.unwrap();
         // 16 made, one taken: seven more are taken from them with nothing asked.
         for _ in 0..7 {
@@ -3890,7 +3890,7 @@ mod tests {
         // A refused refill is the connection's error, with nothing spare.
         let (broken, _) = (Book::new(), ());
         let none = Direct::with(Nobody, &broken);
-        let pods = Mutex::new(Pods::default());
+        let pods = Mutex::new(crate::pods::test_pods());
         assert!(crate::pods::through(&none, &pods, "w_a_b_0", port).await.is_err());
         assert_eq!(broken.crossed(Kind::Sockets), 1);
     }
@@ -4268,7 +4268,7 @@ mod tests {
         // (That a cached image is not unpacked is the pull's: `cached_image_is_asked_for_again_after_it_is_deleted`.)
         let (book, state, _store) = imaged("unpack-cached");
         let root = Direct::with(Fake::default(), &book).under(policy("no-host-paths"));
-        let pods = Mutex::new(Pods::default());
+        let pods = Mutex::new(crate::pods::test_pods());
         pods.lock().unwrap().pretend("w_a_b_0", &state);
         // The ADR's three, and no more.
         start_one(&root, &pods, &state, "w_a_b_0", "first");
@@ -4501,7 +4501,7 @@ mod tests {
     fn a_start_with_volumes_adds_one_crossing_for_each_and_nothing_else() {
         let (book, state) = book("start-volumes");
         let root = Direct::with(Fake::default(), &book).under(policy("no-host-paths"));
-        let pods = Mutex::new(Pods::default());
+        let pods = Mutex::new(crate::pods::test_pods());
         pods.lock().unwrap().pretend("w_a_b_0", &state);
         start_one(&root, &pods, &state, "w_a_b_0", "first");
         // The ADR's three, and one `Volume` for each the unit mounts, which the controller asks
@@ -5080,7 +5080,7 @@ mod tests {
     fn crossings_over_socket_of_a_container_start_are_at_most_three() {
         let (book, state) = book("socket-start");
         let root = Direct::with(Fake::default(), &book).under(policy("no-host-paths"));
-        let pods = Mutex::new(Pods::default());
+        let pods = Mutex::new(crate::pods::test_pods());
         pods.lock().unwrap().pretend("w_a_b_0", &state);
         over_socket(&root, &Limits::default(), |socket| {
             // The first container of a pod: its pod, its creation, its start.

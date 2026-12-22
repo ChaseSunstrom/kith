@@ -105,9 +105,20 @@ pub struct Pods {
     unsent: bool,
     /// The (address, port) pairs of the Services, the only ones of the node's own a pod reaches by TCP.
     services: Vec<(IpAddr, u16)>,
+    /// Where the records are kept (`None`: [`RECORDS`], the node's). Only a test sets it.
+    records: Option<PathBuf>,
     /// Whether the people's table was there when the tables were last made (the guard passes kwg0
     /// then): [`guard_again`] makes them again when that changes.
     people: std::sync::atomic::AtomicBool,
+}
+
+/// A `Pods` of a test, whose records are in a directory of its own: a sweep of another test's, or of
+/// the node's records, would take them.
+#[cfg(test)]
+pub(crate) fn test_pods() -> Pods {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Pods::with_records(std::env::temp_dir().join(format!("kith-records-{}-{n}", std::process::id())))
 }
 
 /// Where each pod made is written down (its number, its exit's tunnel, its address) for a
@@ -180,6 +191,20 @@ fn forget(dir: &Path) {
 }
 
 impl Pods {
+    /// The directory the records of the pods are kept in (see [`RECORDS`]).
+    fn records_dir(&self) -> PathBuf {
+        self.records.clone().unwrap_or_else(|| PathBuf::from(RECORDS))
+    }
+
+    /// A `Pods` whose records are kept in `dir`: a test's, so that its sweeps touch no other's.
+    #[cfg(test)]
+    pub(crate) fn with_records(dir: PathBuf) -> Pods {
+        Pods {
+            records: Some(dir),
+            ..Pods::default()
+        }
+    }
+
     /// The pod `id` (of `namespace`, called `hostname`), made if it is not there yet.
     /// `net`: this node's /80 of the mesh, where there is a cluster. `exit`: the tunnel it
     /// leaves by, and where it asks for names (through it), for one of an exit's. `owner`
@@ -250,7 +275,8 @@ impl Pods {
             };
             // (For a kithd started again: what it needs to take the pod back, its network held by its processes.)
             let record = format!("{number} {} {address}\n", tunnel.map_or("-".into(), |t| t.to_string()));
-            let _ = std::fs::create_dir_all(RECORDS).and_then(|()| std::fs::write(Path::new(RECORDS).join(id), record));
+            let records = self.records_dir();
+            let _ = std::fs::create_dir_all(&records).and_then(|()| std::fs::write(records.join(id), record));
             self.made.insert(id.into(), pod);
             if let Err(e) = self.serve() {
                 if let Some(pod) = self.made.remove(id) {
@@ -335,13 +361,14 @@ impl Pods {
         let idle = |spare: &Spare| spare.used.is_some_and(|at| at.elapsed() > SPARE_IDLE);
         self.spares.retain(|id, spare| wanted(id) && !idle(spare));
         // (A record of a pod this node never took back is not in `made`: it goes with the others.)
-        sweep_records(Path::new(RECORDS), &wanted);
+        let records = self.records_dir();
+        sweep_records(&records, &wanted);
         self.made.retain(|id, pod| {
             let kept = wanted(id);
             if !kept {
                 self.docker_clients.update(pod.number, &pod.owner, false);
                 forget(&pod.dir);
-                let _ = std::fs::remove_file(Path::new(RECORDS).join(id));
+                let _ = std::fs::remove_file(records.join(id));
                 // (What of it lingers still goes nowhere: `release` leaves that rule.)
                 if pod.exit.is_some()
                     && let Err(e) = kith_mesh::exit::release(&kith_mesh::exit::link(pod.number))
@@ -376,7 +403,7 @@ impl Pods {
             return Ok(());
         }
         let failed = |e: &dyn std::fmt::Display| format!("taking back the pod {id}'s network: {e}");
-        let record = std::fs::read_to_string(Path::new(RECORDS).join(id)).map_err(|e| failed(&e))?;
+        let record = std::fs::read_to_string(self.records_dir().join(id)).map_err(|e| failed(&e))?;
         let words: Vec<&str> = record.split_whitespace().collect();
         let [number, exit, address] = words[..] else {
             return Err(failed(&"its record is not whole"));
@@ -1434,7 +1461,7 @@ mod tests {
     /// Only the IPv4 address of a pod made here is a pod's: another address of the range is not.
     #[test]
     fn serves4_is_the_made_pods_addresses_only() {
-        let mut pods = Pods::default();
+        let mut pods = test_pods();
         pods.made.insert("a".into(), pod("Workload/default/web", 2, None));
         let (served, other) = (range().address(2), range().address(3));
         assert!(pods.serves4(served));
@@ -1453,7 +1480,7 @@ mod tests {
             to: vec![],
             ports: vec![port],
         };
-        let mut pods = Pods::default();
+        let mut pods = test_pods();
         pods.made.insert("a".into(), pod("Workload/default/web", 2, None));
         pods.made.insert("b".into(), pod("Workload/default/web", 3, None));
         pods.made
@@ -1504,7 +1531,7 @@ mod tests {
     /// has no pod for once the old one goes (a relay that enters it is refused, and drops all).
     #[test]
     fn a_rolled_replicas_port_is_relayed_to_its_live_pod() {
-        let mut pods = Pods::default();
+        let mut pods = test_pods();
         pods.pretend("web-0b", Path::new("/nonexistent"));
         pods.set_live(BTreeMap::from([("web-0".to_string(), "web-0b".to_string())]));
         let asked = vec![("web-0".to_string(), "default".to_string(), vec![(false, 8080)])];
@@ -2017,7 +2044,7 @@ mod tests {
     #[test]
     fn sockets_made_for_a_pod_let_go_meanwhile_are_not_the_new_pods() {
         let state = std::env::temp_dir().join("kith-pods-remade");
-        let pods = std::sync::Mutex::new(Pods::default());
+        let pods = std::sync::Mutex::new(test_pods());
         pods.lock().unwrap().pretend("w_a_b_0", &state);
         let root = Remakes(&pods, &state);
         let taken = take(&root, &pods, "w_a_b_0", false);
@@ -2036,7 +2063,7 @@ mod tests {
     async fn connect_made_refuses_a_pod_that_is_not_made_and_does_not_fall_back_to_the_loopback() {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let pods = std::sync::Mutex::new(Pods::default());
+        let pods = std::sync::Mutex::new(test_pods());
         let refused = connect_made(&pods, "w_a_b_0", port).await.unwrap_err();
         assert!(refused.to_string().contains("no network"), "{refused}");
         assert!(

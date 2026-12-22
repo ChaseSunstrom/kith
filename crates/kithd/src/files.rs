@@ -140,7 +140,7 @@ pub fn one(dir: &Path, path: &str) -> io::Result<PathBuf> {
 
 /// Under which, beside the replicas, the directories set aside (see [`set_aside`]) wait to be removed.
 /// `sweep` does not walk it, and only [`remove_gone`] empties it.
-const GONE: &str = "gone";
+pub(crate) const GONE: &str = "gone";
 
 /// Moves `path`, a replica's or a pod's directory (`base/replicas/NAME`, `base/pods/ID`), to the
 /// `gone` directory of its `base`, under a name not there yet: a rename, quick whatever is in it,
@@ -191,23 +191,41 @@ pub fn sweep(bases: &[&Path], keep: &BTreeSet<String>) {
 /// container wrote is not walked down and up (it may be deeper than there are descriptors), and
 /// the limit of its project (on a disk that keeps them) is cleared once nothing is left in it. A
 /// kithd that stopped midway leaves what it had not removed here, for the next one to remove.
-pub fn remove_gone(base: &Path, halted: &dyn Fn() -> bool) {
+/// Returns whether an error left one behind (it is tried again, after a tick: see the controller).
+pub fn remove_gone(base: &Path, halted: &dyn Fn() -> bool) -> bool {
+    let mut failed = false;
     for entry in std::fs::read_dir(base.join(GONE)).into_iter().flatten().flatten() {
         if halted() {
-            return;
+            return failed;
         }
         let path = entry.path();
         let id = kith_dm_sys::project(&path).map_or(0, |(id, _)| id);
         match crate::controller::storage::remove_tree(&path, halted) {
-            Err(e) => eprintln!("kithd: removing {}: {e}", path.display()),
-            // (A container's root may be left in it a while: then the limit stays, and the
-            // next pod given the id sets its own first.)
-            Ok(_) if id != 0 && kith_dm_sys::project_usage(base, id).is_ok_and(|(bytes, files)| bytes + files == 0) => {
-                let _ = kith_dm_sys::set_project_limit(base, id, 0, 0);
+            Err(e) => {
+                failed = true;
+                // (Said once: a tree that stays is tried again each time, and each try would say it.)
+                if said().insert(path.clone()) {
+                    eprintln!("kithd: removing {}: {e}: tried again later", path.display());
+                }
             }
-            Ok(_) => {}
+            Ok(_) => {
+                said().remove(&path);
+                // (A container's root may be left in it a while: then the limit stays, and the
+                // next pod given the id sets its own first.)
+                if id != 0 && kith_dm_sys::project_usage(base, id).is_ok_and(|(bytes, files)| bytes + files == 0) {
+                    let _ = kith_dm_sys::set_project_limit(base, id, 0, 0);
+                }
+            }
         }
     }
+    failed
+}
+
+/// The paths whose removal failed and was said (see [`remove_gone`]).
+static SAID: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+
+fn said() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -267,6 +285,31 @@ mod tests {
         remove_gone(&base, &|| false);
         assert!(!gone_pending(&[&base]));
         assert!(base.join(REPLICAS).join("w_default_web_1/scratch/cache/file").exists());
+        let _ = crate::controller::storage::remove_tree(&base, &|| false);
+    }
+
+    /// An entry of `gone` that cannot be removed (a directory with a file in it that may not be
+    /// deleted, its owner not allowed to write there) is reported as a failure, and each try says
+    /// it once; when it can be removed, the next try reports none, and it is gone.
+    #[test]
+    fn a_gone_entry_that_cannot_be_removed_is_reported_as_a_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("kith-files-stuck-{}", std::process::id()));
+        let _ = crate::controller::storage::remove_tree(&base, &|| false);
+        let stuck = base.join(GONE).join("w_default_web_0.1");
+        std::fs::create_dir_all(stuck.join("inner")).unwrap();
+        std::fs::write(stuck.join("inner/file"), "x").unwrap();
+        // (`remove_tree` opens up what its owner may not read or write, so the entry is stuck by the
+        // directory it is in: without write in `gone/`, it cannot be taken out of it.)
+        std::fs::set_permissions(base.join(GONE), PermissionsExt::from_mode(0o500)).unwrap();
+        assert!(
+            remove_gone(&base, &|| false),
+            "a stuck entry is not reported as a failure"
+        );
+        assert!(remove_gone(&base, &|| false), "the same failure is reported again");
+        std::fs::set_permissions(base.join(GONE), PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(!remove_gone(&base, &|| false), "a removed entry is still reported");
+        assert!(!stuck.exists(), "the entry is still there");
         let _ = crate::controller::storage::remove_tree(&base, &|| false);
     }
 
