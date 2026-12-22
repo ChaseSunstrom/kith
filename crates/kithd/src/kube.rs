@@ -2142,14 +2142,25 @@ fn conflicts(found: &[(String, String, Path)]) -> No {
 
 /// Takes the field at `path` out of `value`, and what it leaves empty with it; whether `value`
 /// is itself empty then.
-fn unset(value: &mut Value, path: &[String]) -> bool {
+/// Takes the field at `path` out of `value` (see [`unset_at`]); `keep` are the paths a container
+/// emptied by it is kept at, as `{}` or an empty list.
+fn unset(value: &mut Value, path: &[String], keep: &BTreeSet<Path>) -> bool {
+    unset_at(value, path, &mut Vec::new(), keep)
+}
+
+/// [`unset`] with `at`, the path of `value` in the object, to tell a container that is `keep` apart: an
+/// apply that empties a mapping or a list item that it sets itself, or another manager owns, leaves it
+/// as it is, empty, and does not take it out with its fields.
+fn unset_at(value: &mut Value, path: &[String], at: &mut Path, keep: &BTreeSet<Path>) -> bool {
     let Some((step, rest)) = path.split_first() else {
         return true;
     };
-    match (value, step.split_once(':')) {
+    at.push(step.clone());
+    let empty = match (value, step.split_once(':')) {
         (Value::Object(map), Some(("f", field))) => {
             if let Some(child) = map.get_mut(field)
-                && unset(child, rest)
+                && unset_at(child, rest, at, keep)
+                && (rest.is_empty() || !keep.contains(&*at))
             {
                 map.remove(field);
             }
@@ -2159,15 +2170,25 @@ fn unset(value: &mut Value, path: &[String]) -> bool {
             let key: Value = serde_json::from_str(key).unwrap_or_default();
             // (A port with no protocol is TCP, as its key says.)
             let named = |item: &Value| matches_key(item, &key);
-            if let Some(at) = items.iter().position(named)
-                && unset(&mut items[at], rest)
+            if let Some(index) = items.iter().position(named)
+                && unset_at(&mut items[index], rest, at, keep)
+                && (rest.is_empty() || !keep.contains(&*at))
             {
-                items.remove(at);
+                items.remove(index);
             }
             items.is_empty()
         }
         _ => false,
-    }
+    };
+    at.pop();
+    empty
+}
+
+/// Whether the field at `at` of `fields` is set as an empty mapping (`{}`).
+fn empty_at(fields: &BTreeMap<Path, Value>, at: &Path) -> bool {
+    fields
+        .get(at)
+        .is_some_and(|value| value.as_object().is_some_and(|map| map.is_empty()))
 }
 
 /// Whether `fields` has `at` or a path under it: a field another manager holds, in any part of it.
@@ -2281,11 +2302,14 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
             // (A path that overlaps this one, above it or under it, is another manager's too: a
             // list set empty over its items, or a leaf set over a mapping that has fields. An
             // empty mapping sets nothing under it, so the fields under it are no conflict.)
+            // (The same whichever applied first: a mapping that another set empty, above this path, is
+            // no conflict either.)
             let empty_map = value.as_object().is_some_and(|map| map.is_empty());
             found.extend(
                 overlapping(&other.fields, at)
                     .into_iter()
                     .filter(|theirs| !(empty_map && theirs.len() > at.len()))
+                    .filter(|theirs| !(theirs.len() < at.len() && empty_at(&held, theirs)))
                     .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
             );
         }
@@ -2320,13 +2344,20 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     patched(&mut object, config, true, true);
     // (An item that goes whole goes first: its key is found while it is whole, and no field of it
     // is then left to look for by a key that a removal has just taken out.)
+    // (A container that the config sets, or another manager has a field of, stays as it is when
+    // its fields go: `{}`, not nothing.)
+    let keep: BTreeSet<Path> = sets
+        .keys()
+        .cloned()
+        .chain(others.iter().flat_map(|other| other.fields.iter().cloned()))
+        .collect();
     let whole = whole_items(&mine, &gone, &sets, &under, &others);
     for item in &whole {
-        unset(&mut object, item);
+        unset(&mut object, item, &keep);
     }
     for at in gone {
         if !whole.iter().any(|item| at.starts_with(item)) {
-            unset(&mut object, at);
+            unset(&mut object, at, &keep);
         }
     }
     let fields: BTreeSet<Path> = sets.into_keys().collect();
@@ -6406,6 +6437,82 @@ spec: {role: writer, subjects: [carol]}
         let no = apply(Some(stored), svc(changed), "a", "v1", false).unwrap_err();
         assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
         assert!(no.why.contains("conflict with \"b\""), "{}", no.why);
+    }
+
+    /// A mapping that an apply empties is kept as `{}` while another manager owns it: the owner of
+    /// `emptyDir: {}` keeps the volume's source when the other manager lets go of its medium.
+    #[test]
+    fn an_emptied_mapping_another_manager_has_is_kept_as_empty() {
+        let pod = |volumes: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "volumes": volumes } });
+        let medium = json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]);
+        let b = apply(None, pod(medium.clone()), "b", "v1", false).unwrap();
+        let a = apply(
+            Some(b),
+            pod(json!([{ "name": "data", "emptyDir": {} }])),
+            "a",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(a["spec"]["volumes"], medium, "{a}");
+        let gone = apply(Some(a), pod(json!([{ "name": "data" }])), "b", "v1", false).unwrap();
+        assert_eq!(
+            gone["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": {} }]),
+            "{gone}"
+        );
+        let owners = who(&gone);
+        assert!(
+            owners
+                .iter()
+                .any(|(name, fields)| name == "a" && fields.iter().any(|at| at.ends_with("f:emptyDir"))),
+            "{owners:?}"
+        );
+    }
+
+    /// A mapping this manager empties is kept as `{}` when it is still set: `emptyDir: {}` after
+    /// `emptyDir: {medium: Memory}` is a volume with an empty source, not no source.
+    #[test]
+    fn an_emptied_mapping_this_manager_sets_is_kept_as_empty() {
+        let pod = |volumes: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "volumes": volumes } });
+        let first = apply(
+            None,
+            pod(json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let emptied = apply(
+            Some(first),
+            pod(json!([{ "name": "data", "emptyDir": {} }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            emptied["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": {} }]),
+            "{emptied}"
+        );
+    }
+
+    /// An empty mapping conflicts with no other manager's field under it, whichever applied first:
+    /// `emptyDir: {}` then another's `emptyDir: {medium: Memory}` is as much accepted as the reverse.
+    #[test]
+    fn an_empty_mapping_conflicts_with_no_field_under_it_in_either_order() {
+        let pod = |volumes: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "volumes": volumes } });
+        let medium = json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]);
+        let empty = json!([{ "name": "data", "emptyDir": {} }]);
+        let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
+        let ab = apply(Some(a), pod(medium.clone()), "b", "v1", false)
+            .unwrap_or_else(|no| panic!("empty first, then a field under it: {}", no.why));
+        assert_eq!(ab["spec"]["volumes"], medium, "{ab}");
+        let b = apply(None, pod(medium.clone()), "b", "v1", false).unwrap();
+        let ba = apply(Some(b), pod(empty), "a", "v1", false)
+            .unwrap_or_else(|no| panic!("a field first, then the empty mapping: {}", no.why));
+        assert_eq!(ba["spec"]["volumes"], medium, "{ba}");
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
