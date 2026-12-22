@@ -14,6 +14,7 @@
 #![allow(clippy::result_large_err)]
 
 mod authority;
+pub mod fields;
 mod log;
 mod machine;
 #[cfg(test)]
@@ -40,9 +41,14 @@ use std::sync::{Arc, Mutex};
 /// older kithd reads, and going back is possible until every member has the newer. Format 3
 /// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], 5 after
 /// [`Command::MarkTimed`], 6 after [`Command::MarkGuarded`], 7 after [`Command::MarkWitnessed`],
-/// 8 after [`Command::MarkHooks`], 9 after [`Command::MarkRegistration`] and
-/// 10 after [`Command::MarkDrain`].
-pub const FORMAT: u32 = 10;
+/// 8 after [`Command::MarkHooks`], 9 after [`Command::MarkRegistration`],
+/// 10 after [`Command::MarkDrain`] and 11 after [`Command::MarkFields`].
+pub const FORMAT: u32 = 11;
+
+/// The first format in which a Package's file may be a blob (`kith_packages::artifact::kept`), and in
+/// which the fields that came since format 10 are taken. A build before it renders the one as text and
+/// refuses the others at apply, so its store would part from the rest.
+pub const FIELDS: u32 = 11;
 
 /// The first format in which an admin may sign a drain or undrain.
 pub const SIGNED_DRAIN: u32 = 10;
@@ -60,7 +66,8 @@ pub const HOOKS_FORMAT: u32 = 8;
 /// The format that brings the rules of format 6 into force ([`Command::MarkGuarded`]).
 pub const GUARDED: u32 = 6;
 
-/// The format `store` is written in: 10 once it verifies signed drains,
+/// The format `store` is written in: 11 once every member knows the fields that came with it,
+/// 10 once it verifies signed drains,
 /// 9 once it admits roaming Nodes in one write,
 /// 8 once it runs a Release's delete hooks ([`Command::MarkHooks`]),
 /// 7 once it keeps signed requests for snapshots,
@@ -72,6 +79,9 @@ pub const GUARDED: u32 = 6;
 /// 2 once it keeps when each resource was first made (an older build would drop that, and
 /// order by what is left), 1 before.
 pub fn format_of(store: &Store) -> u32 {
+    if store.fields() {
+        return FIELDS;
+    }
     if store.signed_drain() {
         return SIGNED_DRAIN;
     }
@@ -266,6 +276,9 @@ pub enum Command {
     /// once every member reads it. Interrupted earlier joins can still
     /// finish with a status patch.
     MarkRegistration,
+    /// Format 11. The fields that came with it are taken, and a Package's big file may be a blob, once
+    /// every member knows them.
+    MarkFields,
     /// Admit signed drains once all members know the operation.
     MarkDrain,
     /// A new roaming Node with its initial status and public key print.
@@ -312,6 +325,15 @@ fn map_depth(fields: &serde_json::Map<String, serde_json::Value>) -> usize {
 }
 
 impl Command {
+    /// The resources this command applies, itself or as what somebody signed.
+    pub fn applied(&self) -> &[Resource] {
+        match self {
+            Command::Apply { resources, .. } | Command::Install { resources, .. } => resources,
+            Command::Signed { command, .. } => command.applied(),
+            _ => &[],
+        }
+    }
+
     /// Refused, with what it is and how deep, if what this command would store nests deeper than
     /// [`MAX_OBJECT_DEPTH`]. Asked of every command a node proposes, whichever way it came in (an
     /// apply, a kube request, a patch, a status, a rollback, an import, a signed write, which is asked
@@ -382,6 +404,7 @@ pub fn came_in(command: &Command) -> u32 {
         Command::MarkHooks | Command::Install { .. } | Command::DeleteNow { .. } => HOOKS_FORMAT,
         Command::MarkRegistration | Command::Register { .. } => REGISTRATION,
         Command::MarkDrain => SIGNED_DRAIN,
+        Command::MarkFields => FIELDS,
     }
 }
 
@@ -474,6 +497,7 @@ fn install(
         let why = format!("{release} is being deleted: nothing more is made for it");
         return Err(Error::Conflict(why));
     }
+    fields::understood(store, &resources).map_err(Error::Invalid)?;
     store.at(Some(at));
     let changes = store.apply_all(resources);
     store.at(None);
@@ -597,6 +621,7 @@ fn register(store: &mut Store, mut node: Resource, at: u64) -> Reply {
 pub fn run(store: &mut Store, command: Command) -> Reply {
     match command {
         Command::Apply { resources, at } => {
+            fields::understood(store, &resources).map_err(Error::Invalid)?;
             store.at(Some(at));
             let changes = store.apply_all(resources);
             store.at(None);
@@ -679,6 +704,11 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
         }
         Command::Register { node, at } => register(store, *node, at),
+        Command::MarkFields => {
+            run(store, Command::MarkDrain)?;
+            store.mark_fields();
+            Ok(Done::Nothing)
+        }
         Command::MarkDrain => {
             run(store, Command::MarkRegistration)?;
             store.mark_drain();
@@ -881,6 +911,7 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
         | Command::MarkHooks
         | Command::MarkRegistration
         | Command::MarkDrain
+        | Command::MarkFields
         | Command::Register { .. }
         | Command::DeleteNow { .. }
         | Command::DeleteVolume { .. } => Vec::new(),

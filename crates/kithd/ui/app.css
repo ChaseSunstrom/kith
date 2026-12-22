@@ -300,6 +300,9 @@ button.range[aria-pressed="true"] { background: var(--accent); border-color: var
 
 .low { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: calc(var(--unit) * 7) calc(var(--unit) * 9); }
 .low .panel:nth-child(2) { animation-delay: var(--step); }
+.panels { display: grid; gap: calc(var(--unit) * 7); }
+/* Drawn anew when one of their resources changes: they do not come in again each time. */
+.panels .panel { animation: none; }
 .more { margin-left: auto; font-size: var(--small); font-weight: 700; color: var(--accent-text); text-decoration: none; }
 .more:hover { text-decoration: underline; }
 .busiest .spark.small { width: 96px; height: 20px; margin: 0; }

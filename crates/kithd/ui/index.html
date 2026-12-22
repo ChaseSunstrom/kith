@@ -46,14 +46,14 @@
   <p id="warning" class="warning" role="status" hidden></p>
   <div id="tiles" class="tiles"></div>
 
-  <section class="panel pulse" aria-labelledby="pulse-title">
+  <section id="pulse-part" class="panel pulse" aria-labelledby="pulse-title">
     <h2 id="pulse-title">Pulse <span id="pulse-said" class="dim"></span></h2>
     <svg id="pulse" role="img" aria-labelledby="pulse-said" height="150"></svg>
   </section>
 
   <div id="charts" class="charts"></div>
 
-  <div class="low">
+  <div id="activity" class="low">
     <section class="panel" aria-labelledby="busiest-title">
       <h2 id="busiest-title">Workloads by CPU</h2>
       <div class="scroll"><table id="busiest" class="busiest"></table></div>
@@ -63,6 +63,8 @@
       <ol id="recent" class="events"></ol>
     </section>
   </div>
+
+  <div id="panels" class="panels" hidden></div>
 </main>
 
 <main id="packages" class="dash" aria-labelledby="packages-title" hidden>

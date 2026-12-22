@@ -575,8 +575,9 @@ fn live(
     use kith_api::kinds::Verb;
     let mut live = kith_packages::Live::default();
     let mut stamps = BTreeMap::new();
-    // (Any file: the NOTES are rendered with `lookup` too.)
-    if !files.values().any(|text| text.contains("lookup")) {
+    // (Any file: the NOTES are rendered with `lookup` too. One kept as a blob is not read yet: it may.)
+    let looks = |text: &String| text.contains("lookup") || crate::blobs::reference(text).is_some();
+    if !files.values().any(looks) {
         return (live, stamps, None);
     }
     // Whoever applied `owner` (the Release, or the Package), as it was when they did.
@@ -1842,24 +1843,54 @@ async fn carry_out_plan(shared: &Shared, renders: &Renders, upgrades: &Renders) 
     carry_out(shared, plan.steps, plan.orphans).await;
 }
 
+/// How long a Release whose package has a file that cannot be read here waits to be tried again.
+const UNREAD: Duration = Duration::from_secs(30);
+
+/// Render each of `jobs` into `renders`, its files kept as blobs read first. One whose files cannot
+/// be read is a failed render, which says so in its status, and is put in `unread` to be tried again.
+async fn render_all(
+    shared: &Shared,
+    jobs: Vec<(String, Inputs, Job)>,
+    renders: &mut Renders,
+    unread: &mut BTreeMap<String, tokio::time::Instant>,
+) {
+    // (Each in a kithd of its own, one at a time: a package is someone else's code, and
+    // what it grows to, a panic or a stack it overflows ends only that one.)
+    for (key, inputs, mut job) in jobs {
+        let rendered = match crate::blobs::read_files(shared, &mut job.files).await {
+            Ok(()) => apart(&job).await,
+            Err(why) => {
+                unread.insert(key.clone(), tokio::time::Instant::now());
+                Err(why)
+            }
+        };
+        renders.insert(key, learned(inputs, rendered));
+    }
+}
+
 /// Install the Releases, as long as this node leads the store, until told to stop.
 pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let (mut renders, mut upgrades) = (Renders::new(), Renders::new());
+    let mut unread = BTreeMap::new();
     let mut generation = shared.generation.subscribe();
     loop {
         let metrics = shared.raft.metrics().borrow().clone();
         if metrics.current_leader == Some(metrics.id) {
+            crate::blobs::sweep(&shared).await;
+            unread.retain(|key, tried: &mut tokio::time::Instant| {
+                let waits = tried.elapsed() < UNREAD;
+                if !waits {
+                    renders.remove(key);
+                    upgrades.remove(key);
+                }
+                waits
+            });
             let jobs = {
                 let state = shared.store.lock().expect("nothing panics holding the store");
                 renders.retain(|key, _| state.store.get(key).is_some());
                 pending(&state.store, &renders)
             };
-            // (Each in a kithd of its own, one at a time: a package is someone else's code, and
-            // what it grows to, a panic or a stack it overflows ends only that one.)
-            for (key, inputs, job) in jobs {
-                let rendered = apart(&job).await;
-                renders.insert(key, learned(inputs, rendered));
-            }
+            render_all(&shared, jobs, &mut renders, &mut unread).await;
             carry_out_plan(&shared, &renders, &upgrades).await;
             // The previews come after what installs: a package that spins delays only what
             // it says about itself. When one is made, what it says is written now.
@@ -1870,10 +1901,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 upgrading(&state.store, &upgrades, &newer)
             };
             let made = !previews.is_empty();
-            for (key, inputs, job) in previews {
-                let rendered = apart(&job).await;
-                upgrades.insert(key, learned(inputs, rendered));
-            }
+            render_all(&shared, previews, &mut upgrades, &mut unread).await;
             if made {
                 carry_out_plan(&shared, &renders, &upgrades).await;
             }

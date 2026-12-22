@@ -218,11 +218,8 @@ impl VisibleKinds {
             row
         });
         let defined = self.defined.into_iter().map(|(key, mut spec, may)| {
-            let version = format!(
-                "{}/{}",
-                spec["group"].as_str().unwrap_or_default(),
-                spec["version"].as_str().unwrap_or_default()
-            );
+            let group = spec["group"].as_str().unwrap_or_default().to_string();
+            let version = format!("{group}/{}", spec["version"].as_str().unwrap_or_default());
             // A resource of it is shaped like any other, around the spec its definition describes.
             let mut schema = schemas.get(kith_api::kind("ConfigMap").expect("kith has ConfigMaps"));
             schema["title"] = spec["kind"].clone();
@@ -233,12 +230,25 @@ impl VisibleKinds {
                 Value::Null => json!({ "type": "object" }),
                 schema => schema,
             };
+            if !spec["statusSchema"].is_null() {
+                schema["properties"]["status"] = spec["statusSchema"].take();
+            }
+            // (The form of a resource of another version is drawn from that one's schema.)
+            let mut versions = serde_json::Map::new();
+            for other in spec["versions"].as_array_mut().into_iter().flatten() {
+                let version = format!("{group}/{}", other["version"].as_str().unwrap_or_default());
+                let mut schema = schema.clone();
+                schema["properties"]["apiVersion"] = json!({ "const": version });
+                schema["properties"]["spec"] = other["schema"].take();
+                versions.insert(version, schema);
+            }
             let mut row = json!({
                 "kind": spec["kind"], "apiVersion": version, "namespaced": spec["namespaced"] != false,
                 "about": version, "schema": null, "columns": spec["columns"].as_array().map_or(&[][..], Vec::as_slice),
                 "definition": key, "may": may,
             });
             row["schema"] = schema;
+            row["versions"] = versions.into();
             row
         });
         own.chain(defined).collect()
@@ -398,6 +408,27 @@ mod tests {
         assert_eq!(hers[1]["may"], json!(["get", "list", "apply"]));
         // For one with no Role: nothing.
         assert!(kinds(&store, &Grants::of(&Caller::Identity("mallory".into()), &store)).is_empty());
+    }
+
+    /// A kind of several versions gives a form for each, by the apiVersion a resource of it has.
+    #[test]
+    fn ui_schemas_have_each_version_of_a_kind() {
+        let two = format!(
+            "{GAME}  statusSchema: {{ type: object, required: [players] }}\n  versions:\n    \
+             - {{ version: v2, schema: {{ type: object, required: [maps] }} }}\n"
+        );
+        let store = store(&two);
+        let all = kinds(&store, &Grants::of(&Caller::Admin, &store));
+        let game = all.last().unwrap();
+        assert_eq!(game["schema"]["properties"]["spec"]["required"], json!(["map"]));
+        let other = &game["versions"]["games.example.com/v2"];
+        assert_eq!(other["properties"]["spec"]["required"], json!(["maps"]));
+        for schema in [&game["schema"], other] {
+            assert_eq!(schema["properties"]["status"]["required"], json!(["players"]));
+        }
+        assert_eq!(other["properties"]["apiVersion"]["const"], "games.example.com/v2");
+        assert!(other["$defs"]["Metadata"].is_object());
+        assert_eq!(game["versions"].as_object().unwrap().len(), 1);
     }
 
     #[test]

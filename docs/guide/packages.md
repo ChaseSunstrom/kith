@@ -32,7 +32,8 @@ kith package render packages/web --name shop | kith apply -f -
   default({})).password`): only in the release's own namespace, and only of kinds whoever applied
   the Release may `get` and, for a package pushed here rather than fetched from the Release's
   Repository, its pusher may `get` too (the template is the pusher's: it reads no more than they
-  may, as its output makes no more); with `kith package render` nothing is live. The Release is
+  may, as its output makes no more). `kith package render` finds nothing unless `--live` is given: it
+  then sees what is in the namespace (`-n`) now, as far as you may read it. The Release is
   rendered again when a resource it looked up, a Role or binding, or the Identity of its writer
   or pusher changes; a namespace over 1 MB of specs fails the lookup. A missing value, a template that never ends or writes over 1 MB is an error. A template reads only its package; `namespace()` is not there.
 - Output is checked like any resource (an error shows the rendered line), put in the release's
@@ -61,6 +62,26 @@ spec:
   package: { name: web, version: 0.1.0 }   # no version: the newest pushed
   values: { replicas: 3 }
 ```
+
+A pushed package's file of 64 KiB or more is kept as a blob, beside the image layers and not in the
+store: the Package then has `{% this_text_is_kept_as_a_blob_that_only_a_newer_kith_reads "NAME" %}`
+where the text was, and `kith get package/web-0.1.0 -o yaml` shows that. An older `kith` or kithd that
+meets it stops at that sentence and renders nothing.
+
+- **When:** only after every node is updated ([format 11](os.md) of the store). Until then the text
+  stays in the store, as before.
+- **A push is answered** once a majority of the nodes that vote hold the blob: it is as safe as the
+  entry that names it, and outlives the leader like it. If no majority takes it within 5 seconds, the
+  text stays in the store instead. As many copies are kept from then on, and two at least.
+- **A render** reads the text back, from another node if need be. If no node that is there has it, the
+  Release is `state: error` and says so (push the package again), and what it installed stays.
+- **The blob is the Package's:** it goes once no kept revision of a Package names it, and until then
+  nobody can delete it, or put the same bytes in `kith-system` as a blob of their own. A Package takes no
+  such sentence but its own: push the file.
+- **The text stays in the store** for a Package applied with a signature (every node checks what was
+  signed), one a Source applied, and one whose very file was in `kith-system` already, put there with
+  `kith blob put`.
+- **A backup** of `raft/` alone has the names and not the blobs: [take `blobs/` too](os.md).
 
 | | |
 |---|---|
@@ -116,10 +137,10 @@ spec:
 | Fetched | It has no pusher: the Repository's key is its trust, so whoever may apply a Repository gives the rights of every Release that names it. Only kithd's fetcher sets `kith.dev/repository`: an apply or a Source's file that carries it is refused. |
 | Reaching a registry | `kith` goes through kithd. Plain HTTP only to a registry on the same machine. |
 | Many versions | A package's tags are read page by page, as far as the registry's `Link: <…>; rel="next"` headers go (up to 50 pages and 50 000 tags; more is an error). A next page on another host or port than the registry's is refused. |
-| Credentials | `spec: { url: …, credentials: { namespace: ops, secret: registry } }` names a Secret whose `username` and `password` kithd sends as Basic auth to the registry, or to the token service it names. The Secret is read with the rights of whoever applied the Repository (it must be allowed to `get` it; a Repository applied before kithd wrote that down reads none until applied again). Fetching uses them; `kith package push` stays anonymous, and so do `oci://` Sources. |
+| Credentials | `spec: { url: …, credentials: { namespace: ops, secret: registry } }` names a Secret whose `username` and `password` kithd sends as Basic auth to the registry, or to the token service it names. The Secret is read with the rights of whoever applied the Repository (it must be allowed to `get` it; a Repository applied before kithd wrote that down reads none until applied again). Fetching uses them, and a Source has [its own](#sources-gitops). `kith package push --to`, `kith package pull` and `kith source push` use the login you have here: what `docker login` keeps in `~/.docker/config.json` (or `$DOCKER_CONFIG`) for that registry goes to kithd with the request, and from there to the registry or its token service alone. One a credential helper keeps is not asked for: `kith` says so and goes on without. With kithd on another machine no login is sent for a registry on `localhost`: there it is another registry. |
 
 Not yet: `dependencies` are read and nothing more; no `lookup` outside the release's
-namespace or in `.kith` files, no registry credentials for pushing or for Sources.
+namespace or in `.kith` files.
 
 ### A desktop is a package
 
@@ -209,7 +230,7 @@ kith source push conf --to oci://registry.example/sources/conf:v1   # for `spec.
 | `status.state` | `synced` (at `revision`), `pending` (`pending.revision` waits for `kith source approve`, with what it would change) or `error` (with `message`; what was applied stays). When the source moves on, a manual Source waits again. |
 | Approval | It is for a revision: a Source whose `path` or `prune` you change applies the revision already approved the new way. |
 | Drift | What a Source applied and someone changed since is put back and listed in `status.drift`: the source is what is true. Deleting a Source deletes what it applied. |
-| git | The node's `git` program, over `https://` or `ssh://` only, with no credentials but what ssh has. Nothing is checked out, so links in a repository are skipped (`status.skipped`); a source is 2000 files and 4 MB at most. git runs under `ulimit -f` and writes no file over 256 MB. |
+| git | The node's `git` program, over `https://` or `ssh://` only (ssh with the node's own keys, for a Source in `kith-system`). Nothing is checked out, so links in a repository are skipped (`status.skipped`); a source is 2000 files and 4 MB at most. git runs under `ulimit -f` and writes no file over 256 MB. |
 | Addresses | Only a Source in `kith-system` is fetched over `ssh://` (the node's own keys open the door) or from this node and its own networks (loopback, private, link-local and shared addresses, by whatever name; any address of this machine's cards or a Node's advertised). Any other Source is fetched from the very address that was checked: a name that answers differently a moment later, or a redirect, leads nowhere else (git follows none and needs 2.37 or newer; a registry's redirects and token host are checked the same way). |
-
-Not yet: signed-commit verification, credentials for private repositories.
+| Private repositories | `spec: { git: { url: 'https://git.example/team/shop' }, credentials: { namespace: ops, secret: git } }` names a Secret whose `username` and `password` (a token) the git server is asked with, or an `oci://` registry. As for a Repository, the Secret is read with the rights of whoever applied the Source, and applying one takes the right to `get` it. git then follows no redirect: write the repository's own address. |
+| Signed commits | `spec: { git: { url: …, verifySignedCommits: true, signers: ["ssh-ed25519 AAAA… ann"] } }` applies only a commit that one of the `signers` signed (`git commit -S` with `gpg.format=ssh`; each signer is a line of a `.pub` file). The commit that is applied is the one checked: it holds every file by its hash, whatever its parents are. Only `ssh-ed25519` keys count, so a merge commit a forge signs with its own OpenPGP key does not. An unsigned commit, or `verifySignedCommits` without `signers`, is `state: error`, and what was applied before stays. `signers` alone ask for the check too; `verifySignedCommits: false` turns it off. Before, `verifySignedCommits` was taken and did nothing: a Source that has it is `state: error` from the update on, applies nothing new and keeps what it applied, until it has `signers`. Those, like `credentials`, are taken only after every node is updated ([format 11](os.md) of the store), and refused with that reason until then. |

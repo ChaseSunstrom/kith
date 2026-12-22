@@ -68,7 +68,8 @@ struct Node {
 }
 
 impl Node {
-    /// Start a kithd named `name` with its state under `test`, plus `args`.
+    /// Start a kithd named `name` with its state under `test`, plus `args` (`--kithd PATH` first: that
+    /// one in place of the one built here).
     fn start(test: &str, name: &str, args: &[&str]) -> Node {
         // free_port gives the port back before kithd binds it, and these tests run in parallel
         // (and beside other builds): another node can take it in between ("Address already in
@@ -134,7 +135,10 @@ impl Node {
     }
 
     fn spawn_in(ns: Option<&str>, host: &str, dir: &Path, name: &str, port: u16, args: &[&str]) -> Child {
-        let kithd = env!("CARGO_BIN_EXE_kithd");
+        let (kithd, args) = match args {
+            ["--kithd", other, rest @ ..] => (*other, rest),
+            _ => (env!("CARGO_BIN_EXE_kithd"), args),
+        };
         let mut command = match ns {
             // (nsenter, not `ip netns exec`: that hides the cgroups kithd puts its units in.)
             Some(ns) => {
@@ -573,6 +577,7 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
         marks.get(&6) == Some(&"MarkGuarded")
             && marks.get(&9) == Some(&"MarkRegistration")
             && marks.get(&10) == Some(&"MarkDrain")
+            && marks.get(&11) == Some(&"MarkFields")
             && marks.keys().copied().eq(2..=kith_store::FORMAT)
     };
     let marked = |node: &Node| running_log_entries(node).is_some_and(|log| complete(&log));
@@ -802,6 +807,201 @@ fn the_store_survives_its_leader() {
     wait_for("alpha to be ready again", || {
         states(&alpha) == ["ready", "ready", "ready"]
     });
+}
+
+/// A Package's big file, pushed at a node that does not lead, is a blob every node knows and most
+/// voters hold when the push is answered: so when the leader dies without a word right then, the
+/// next one renders the file's text, and never the name of the blob (T-1022).
+/// (Not behind KITH_E2E: it pulls nothing.)
+#[test]
+fn a_packages_big_file_outlives_the_leader() {
+    let test = "spill";
+    let mut alpha = Node::start(test, "alpha", &[]);
+    wait_for("alpha to list itself", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let join = |name: &str| {
+        let token = alpha.ok(&["node", "token"]);
+        Node::start(test, name, &["--join", &alpha.address(), "--token", token.trim()])
+    };
+    let (beta, gamma) = (join("beta"), join("gamma"));
+    wait_for("three voters", || {
+        [&alpha, &beta, &gamma].iter().all(|node| {
+            let status = node.kith(&["node", "status"]).1;
+            status.contains("voters:    alpha, beta, gamma") && status.contains("leader:    alpha")
+        })
+    });
+    wait_for("the format of kept files", || {
+        running_log_entries(&alpha).is_some_and(|log| log.contains("\"MarkFields\""))
+    });
+
+    let package = gamma.dir.join("web");
+    std::fs::create_dir_all(package.join("templates")).unwrap();
+    std::fs::write(package.join("package.yaml"), "name: web\nversion: 1.0.0\n").unwrap();
+    let text = format!(
+        "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: rendered }}\nspec: {{ data: {{ a: '{}' }} }}\n",
+        "x".repeat(70 << 10)
+    );
+    std::fs::write(package.join("templates/big.yaml"), &text).unwrap();
+    gamma.ok(&["package", "push", "web"]);
+    let holders = |nodes: &[&Node]| {
+        let holds = |node: &&&Node| store_blob(node, text.as_bytes());
+        nodes.iter().filter(holds).count()
+    };
+    let held = holders(&[&alpha, &beta, &gamma]);
+    assert!(held >= 2, "{held} of 3 voters hold the file when the push is answered");
+
+    let _ = Command::new("kill")
+        .args(["-9", &alpha.child.id().to_string()])
+        .stderr(Stdio::null())
+        .status();
+    let _ = alpha.child.wait();
+    let named = beta.ok(&["get", "package/web-1.0.0", "-o", "yaml"]);
+    assert!(named.contains("this_text_is_kept_as_a_blob") && !named.contains("xxxxxxxx"));
+    let release = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: r }\nspec: { package: { name: web } }\n";
+    std::fs::write(beta.dir.join("release.yaml"), release).unwrap();
+    wait_for("a leader without alpha", || {
+        beta.kith(&["apply", "-f", "release.yaml"]).0 == 0
+    });
+    wait_for("the file's text rendered", || {
+        gamma
+            .kith(&["get", "configmap/rendered", "-o", "yaml"])
+            .1
+            .contains(&"x".repeat(70 << 10))
+    });
+}
+
+/// While one of three nodes is not updated yet, an updated one that leads keeps a Package's big file
+/// as text, which the older one reads when it is back, and the new fields are in no store, whichever
+/// node is asked and whichever leads. Once that one is updated too, the file is a blob and the fields
+/// are taken.
+#[ignore = "set KITHD_OLDER to a kithd whose newest format is 10"]
+#[test]
+fn an_older_node_holds_back_what_it_cannot_read() {
+    let older = std::env::var("KITHD_OLDER").expect("KITHD_OLDER");
+    let test = "older";
+    let mut alpha = Node::start(test, "alpha", &["--kithd", &older]);
+    wait_for("alpha to list itself", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let join = |name: &str| {
+        let token = alpha.ok(&["node", "token"]);
+        Node::start(test, name, &["--join", &alpha.address(), "--token", token.trim()])
+    };
+    let (beta, gamma) = (join("beta"), join("gamma"));
+    let status = |node: &Node| node.kith(&["node", "status"]).1;
+    wait_for("three voters", || {
+        [&alpha, &beta, &gamma]
+            .iter()
+            .all(|node| status(node).contains("voters:    alpha, beta, gamma"))
+    });
+    let marked = |mark: &str| running_log_entries(&beta).is_some_and(|log| log.contains(mark));
+    wait_for("the format the older one reads", || marked("\"MarkDrain\""));
+    // A Source with a new field, asked for at `node` as it is and with null for a value: what is said.
+    let git = "\"git\":{\"url\":\"https://git.invalid/r\"";
+    let ask_for = |node: &Node, spec: &str| {
+        let head = "{\"apiVersion\":\"kith.dev/v1\",\"kind\":\"Source\",\"metadata\":{\"name\":\"s\"}";
+        let mut curl = Command::new("curl");
+        curl.current_dir(&node.dir).args(["--unix-socket", "kithd.sock"]);
+        let body = format!("[{head},\"spec\":{{{spec}}}}}]");
+        ask(curl, "POST", "http://kithd/v1/apply", &[], Some(&body))
+    };
+    let new = [
+        format!("{git},\"signers\":[\"k\"]}}"),
+        format!("{git}}},\"credentials\":null"),
+    ];
+    let in_no_store = |nodes: &[&Node], what: &str| {
+        // (What was asked before this is in each store, if it was ever taken.)
+        let after = format!("apiVersion: kith.dev/v1\nkind: Namespace\nmetadata: {{ name: {what} }}\nspec: {{}}\n");
+        std::fs::write(beta.dir.join("after.yaml"), after).unwrap();
+        beta.ok(&["apply", "-f", "after.yaml"]);
+        for node in nodes {
+            wait_for(what, || node.kith(&["get", &format!("namespace/{what}")]).0 == 0);
+            assert_ne!(node.kith(&["get", "source/s"]).0, 0, "{what}: {}", node.dir.display());
+        }
+    };
+    for spec in &new {
+        for node in [&alpha, &beta] {
+            let (code, said) = ask_for(node, spec);
+            assert_ne!(code, "200", "an older leader: {said}");
+        }
+    }
+    in_no_store(&[&alpha, &beta, &gamma], "older-leads");
+    alpha.stop();
+    wait_for("an updated leader", || {
+        let said = status(&beta);
+        said.contains("leader:    beta") || said.contains("leader:    gamma")
+    });
+
+    let text = "x".repeat(70 << 10);
+    let package = beta.dir.join("web");
+    std::fs::create_dir_all(package.join("templates")).unwrap();
+    std::fs::write(package.join("NOTES"), &text).unwrap();
+    let config = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: c }\nspec: { data: { a: b } }\n";
+    std::fs::write(package.join("templates/c.yaml"), config).unwrap();
+    let push = |version: &str| {
+        std::fs::write(package.join("package.yaml"), format!("name: web\nversion: {version}\n")).unwrap();
+        wait_for("the push", || {
+            let (code, _, said) = beta.kith(&["package", "push", "web"]);
+            if code != 0 {
+                eprintln!("the push of {version}: {said}");
+            }
+            code == 0
+        });
+        beta.ok(&["get", &format!("package/web-{version}"), "-o", "yaml"])
+    };
+    let source = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: s }\nspec:\n  \
+                  git: { url: 'https://git.invalid/r', verifySignedCommits: true, signers: [k] }\n";
+    std::fs::write(beta.dir.join("source.yaml"), source).unwrap();
+    assert!(push("1.0.0").contains(&text));
+    let (code, _, said) = beta.kith(&["apply", "-f", "source.yaml"]);
+    assert!(code != 0 && said.contains("after every node is updated"), "{said}");
+
+    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &["--kithd", &older]);
+    wait_for("the package's text on the older one", || {
+        alpha
+            .kith(&["get", "package/web-1.0.0", "-o", "yaml"])
+            .1
+            .contains(&text)
+    });
+    for spec in &new {
+        for node in [&alpha, &beta] {
+            let (code, said) = ask_for(node, spec);
+            assert!(
+                code != "200" && said.contains("after every node is updated"),
+                "{code} {said}"
+            );
+        }
+    }
+    in_no_store(&[&alpha, &beta, &gamma], "older-follows");
+    assert!(!marked("\"MarkFields\""));
+
+    alpha.stop();
+    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
+    wait_for("the format of kept files", || marked("\"MarkFields\""));
+    let named = push("1.0.1");
+    assert!(named.contains("this_text_is_kept_as_a_blob") && !named.contains(&text));
+    beta.ok(&["apply", "-f", "source.yaml"]);
+    wait_for("both on the one updated last", || {
+        ["package/web-1.0.1", "source/s"]
+            .iter()
+            .all(|key| alpha.kith(&["get", key]).0 == 0)
+    });
+}
+
+/// Is a file of exactly `bytes` among the blobs of `node`?
+fn store_blob(node: &Node, bytes: &[u8]) -> bool {
+    let mut dirs = vec![node.dir.join("state/blobs")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match entry.path() {
+                path if path.is_dir() => dirs.push(path),
+                path if std::fs::read(&path).is_ok_and(|held| held == bytes) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// A forget of key `id` typed at `at`, signed with `code` (the cluster's duress code): the nonce

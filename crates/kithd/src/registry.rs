@@ -2,9 +2,9 @@
 //! as the repository `PATH/NAME`, each version an artifact tagged with it. The artifact
 //! is what [`kith_packages::artifact`] says: one blob, the signature an annotation.
 //
-// ponytail: a login only from a Repository's Secret (read as its writer may read it), sent
-// as Basic to the registry or to its token realm, never to a Source's registry or a push;
-// plain HTTP only to this machine.
+// ponytail: a login comes from the Secret a Repository or a Source names (read as its writer may
+// read it), or with a push or a pull somebody asks for; it is sent as Basic to the registry or to
+// its token realm, and nowhere else; plain HTTP only to this machine.
 // A registry is one an admin named, but not trusted to drown us or to send us inward:
 // the blob is capped (and pulled by oci-client), the manifest, the list of tags and the
 // token's answer are our own capped requests, a token is asked for only at the registry's
@@ -127,6 +127,7 @@ fn place(url: &str, name: &str, version: &str, outward: bool) -> Fallible<(Clien
         outward,
         token: Default::default(),
         login: None,
+        pushes: false,
     };
     Ok((Client::new(config), reference, web))
 }
@@ -135,7 +136,7 @@ fn place(url: &str, name: &str, version: &str, outward: bool) -> Fallible<(Clien
 pub type Login = (String, String);
 
 /// `Authorization: Basic …` for `login`.
-fn basic(login: &Login) -> String {
+pub(crate) fn basic(login: &Login) -> String {
     use base64::Engine;
     format!(
         "Basic {}",
@@ -152,9 +153,11 @@ struct Web {
     /// What the registry wanted to be sent (an `Authorization` header's value), once it was
     /// known: a Bearer token fetched, or Basic.
     token: std::sync::Mutex<Option<String>>,
-    /// What a Repository's Secret says to ask with, to the registry's token service or, where
-    /// it challenges Basic, the registry. None: Anonymous.
+    /// What to ask with, to the registry's token service or, where it challenges Basic, the
+    /// registry. None: Anonymous.
     login: Option<Login>,
+    /// Whether a token is asked for to push with, not only to pull.
+    pushes: bool,
 }
 
 /// A client that connects only where `url`'s host was just seen to be: outside this node
@@ -178,7 +181,7 @@ async fn held(url: &reqwest::Url) -> Fallible<reqwest::Client> {
 
 /// GET `url` as `web` does: with its client, or, `outward`, hop by hop through [`held`]
 /// ones (five at most, never from https to less, the `token`, an `Authorization` header's
-/// value (a Bearer or a Basic one), only to the first host).
+/// value (a Bearer or a Basic one), only to the first origin).
 async fn get(web: &Web, url: &str, accept: &str, token: Option<&str>) -> Fallible<reqwest::Response> {
     let authorized = |request: reqwest::RequestBuilder, token: Option<&str>| match token {
         Some(token) => request.header("accept", accept).header("authorization", token),
@@ -202,7 +205,7 @@ async fn get(web: &Web, url: &str, accept: &str, token: Option<&str>) -> Fallibl
         if url.scheme() == "https" && to.scheme() != "https" {
             return Err(format!("a redirect from https to {to}"));
         }
-        if to.host_str() != url.host_str() {
+        if to.origin() != url.origin() {
             token = None;
         }
         url = to;
@@ -328,7 +331,7 @@ impl Pull {
     }
 }
 
-/// A token for pulling `reference` (as the `Authorization` value `Bearer …`), from the realm
+/// A token for `reference` (as the `Authorization` value `Bearer …`), from the realm
 /// a `challenge` (the registry's `WWW-Authenticate`) names, if that is the registry's own
 /// (same scheme, host and port) or one that is https and outside this node's networks.
 async fn bearer(oci: &Client, web: &Web, reference: &Reference, challenge: &str) -> Fallible<String> {
@@ -362,7 +365,8 @@ async fn bearer(oci: &Client, web: &Web, reference: &Reference, challenge: &str)
     }
     {
         let mut query = realm.query_pairs_mut();
-        query.append_pair("scope", &format!("repository:{}:pull", reference.repository()));
+        let may = if web.pushes { "pull,push" } else { "pull" };
+        query.append_pair("scope", &format!("repository:{}:{may}", reference.repository()));
         if let Some(service) = param("service") {
             query.append_pair("service", &service);
         }
@@ -411,29 +415,57 @@ async fn patiently<T>(what: &Reference, asked: impl Future<Output = oci_client::
     }
 }
 
-/// One request of an outward push: to an address that was just vetted, following nothing.
-async fn sent(method: reqwest::Method, url: &reqwest::Url, kind: &str, body: Vec<u8>) -> Fallible<reqwest::Response> {
-    let asked = held(url).await?.request(method, url.clone());
-    let asked = asked.header("content-type", kind).body(body);
-    asked.send().await.map_err(|e| e.to_string())
+/// One request of a push, `outward` to an address that was just vetted and following nothing.
+/// What the registry wanted to be sent (`web.token`) goes to its own origin (`base`'s) alone.
+async fn sent(
+    web: &Web,
+    base: &reqwest::Url,
+    method: reqwest::Method,
+    url: &reqwest::Url,
+    kind: &str,
+    body: Vec<u8>,
+) -> Fallible<reqwest::Response> {
+    let client = match web.outward {
+        true => held(url).await?,
+        false => web.http.clone(),
+    };
+    let token = web.token.lock().expect("nothing panics holding it").clone();
+    let mut asked = client.request(method, url.clone()).header("content-type", kind);
+    if let Some(token) = token.filter(|_| url.origin() == base.origin()) {
+        asked = asked.header("authorization", token);
+    }
+    asked.body(body).send().await.map_err(|e| e.to_string())
 }
 
 /// `blob` into the repository at `base` (`…/v2/REPOSITORY/`) as a registry takes one:
-/// asked where it goes, then put there, if that is outside this node's networks too.
-async fn upload(base: &reqwest::Url, digest: &str, blob: Vec<u8>) -> Fallible<()> {
+/// asked where it goes, then put there, if that is a place [`sent`] goes to. A registry that asks
+/// who it is is told, once, if there is a login.
+async fn upload(
+    oci: &Client,
+    web: &Web,
+    reference: &Reference,
+    base: &reqwest::Url,
+    digest: &str,
+    blob: Vec<u8>,
+) -> Fallible<()> {
     const BYTES: &str = "application/octet-stream";
     let start = base.join("blobs/uploads/").map_err(|e| e.to_string())?;
-    let started = sent(reqwest::Method::POST, &start, BYTES, Vec::new()).await?;
+    let mut started = sent(web, base, reqwest::Method::POST, &start, BYTES, Vec::new()).await?;
+    let told = web.token.lock().expect("nothing panics holding it").is_some();
+    if started.status() == 401 && web.login.is_some() && !told {
+        let challenge = started.headers().get("www-authenticate").and_then(|h| h.to_str().ok());
+        answer(oci, web, reference, challenge.unwrap_or_default()).await?;
+        started = sent(web, base, reqwest::Method::POST, &start, BYTES, Vec::new()).await?;
+    }
     let to = started.headers().get("location").and_then(|to| to.to_str().ok());
     let (202, Some(mut to)) = (started.status().as_u16(), to.and_then(|to| start.join(to).ok())) else {
-        // (No login to give: see the module's note.)
         return Err(format!("{start}: {}, not where to send it", started.status()));
     };
     if start.scheme() == "https" && to.scheme() != "https" {
         return Err(format!("sent on from https to {to}"));
     }
     to.query_pairs_mut().append_pair("digest", digest);
-    let done = sent(reqwest::Method::PUT, &to, BYTES, blob).await?;
+    let done = sent(web, base, reqwest::Method::PUT, &to, BYTES, blob).await?;
     match done.status().is_success() {
         true => Ok(()),
         false => Err(format!("{to}: {}", done.status())),
@@ -446,7 +478,8 @@ async fn upload(base: &reqwest::Url, digest: &str, blob: Vec<u8>) -> Fallible<()
 /// `outward`: whoever asks is not the node, and may send only where a pull may come from:
 /// every request (the registry's, and where it says each blob goes) is made by a client
 /// that connects only to an address just vetted, and oci-client, which goes wherever it
-/// is sent, is not used.
+/// is sent, is not used. Nor is it with a `login`, which it would send to whatever realm it
+/// is told of.
 pub async fn push(
     url: &str,
     name: &str,
@@ -454,13 +487,15 @@ pub async fn push(
     blob: Vec<u8>,
     signature: Option<String>,
     outward: bool,
+    login: Option<Login>,
 ) -> Fallible<String> {
-    let (client, reference, web) = place(url, name, version, outward)?;
+    let (client, reference, mut web) = place(url, name, version, outward)?;
+    (web.login, web.pushes) = (login, true);
     let layers = [ImageLayer::new(blob, LAYER.to_string(), None)];
     let config = Config::new(b"{}".to_vec(), CONFIG.to_string(), None);
     let annotations = signature.map(|signature| BTreeMap::from([(SIGNATURE.to_string(), signature)]));
     let manifest = OciImageManifest::build(&layers, &config, annotations);
-    if !outward {
+    if !outward && web.login.is_none() {
         let pushing = client.push(&reference, &layers, config, &Anonymous, Some(manifest));
         patiently(&reference, pushing).await?;
         return Ok(reference.to_string());
@@ -475,13 +510,15 @@ pub async fn push(
         (config.sha256_digest(), config.data.to_vec()),
     ];
     for (digest, blob) in blobs {
-        upload(&base, &digest, blob).await.map_err(what)?;
+        upload(&client, &web, &reference, &base, &digest, blob)
+            .await
+            .map_err(what)?;
     }
     let to = base
         .join(&format!("manifests/{version}"))
         .map_err(|e| what(e.to_string()))?;
     let body = serde_json::to_vec(&manifest).map_err(|e| what(e.to_string()))?;
-    let done = sent(reqwest::Method::PUT, &to, MANIFEST_TYPE, body)
+    let done = sent(&web, &base, reqwest::Method::PUT, &to, MANIFEST_TYPE, body)
         .await
         .map_err(what)?;
     match done.status().is_success() {
@@ -491,14 +528,10 @@ pub async fn push(
 }
 
 /// The blob and the signature of `name` at `version` in the repository `url`: not yet
-/// checked against any key, only against the digest the registry's manifest gives.
+/// checked against any key, only against the digest the registry's manifest gives. Asked for as
+/// `login` where the registry wants one (Anonymous when none).
 ///
 /// `outward`: see the module's note.
-pub async fn pull(url: &str, name: &str, version: &str, outward: bool) -> Fallible<(Vec<u8>, Option<String>)> {
-    pull_as(url, name, version, outward, None).await.map_err(String::from)
-}
-
-/// [`pull`], asking as `login` where the registry wants one (Anonymous when none).
 pub async fn pull_as(
     url: &str,
     name: &str,
@@ -703,38 +736,41 @@ fn wanted(store: &Store) -> BTreeSet<Wanted> {
     all
 }
 
-/// The login the Repository `name` names a Secret for, if it does: read as whoever applied
-/// the Repository may read that Secret (never more than that one's rights), so a Repository
-/// is no way to a Secret its writer could not `get`. One with nobody written down, or a
-/// Secret that is not there or has no `username` and `password`, is an error.
+/// The login the Repository `name` names a Secret for, if it does ([`login`]).
 fn credentials(store: &Store, name: &str) -> Fallible<Option<Login>> {
-    use crate::access::{Caller, Grants};
-    use crate::releases::WRITER;
-    use kith_api::kinds::{RegistryCredentials, SecretSpec, Verb};
     let Some(repository) = store.get(&format!("Repository/{name}")) else {
         return Ok(None);
     };
     let Ok(spec) = serde_json::from_value::<RepositorySpec>(repository.spec.clone()) else {
         return Ok(None);
     };
-    let Some(RegistryCredentials { namespace, secret }) = spec.credentials else {
-        return Ok(None);
-    };
-    let Some(writer) = repository.metadata.annotations.get(WRITER) else {
+    spec.credentials
+        .map(|named| login(store, repository, named))
+        .transpose()
+}
+
+/// The login in the Secret that `owner` (a Repository, a Source) names: read as whoever applied
+/// `owner` may read that Secret (never more than that one's rights), so neither is a way to a Secret
+/// its writer could not `get`. One with nobody written down, or a Secret that is not there or has no
+/// `username` and `password`, is an error.
+pub(crate) fn login(store: &Store, owner: &Resource, named: kith_api::kinds::RegistryCredentials) -> Fallible<Login> {
+    use crate::access::{Caller, Grants};
+    use crate::releases::WRITER;
+    use kith_api::kinds::{RegistryCredentials, SecretSpec, Verb};
+    let (key, RegistryCredentials { namespace, secret }) = (owner.key(), named);
+    let Some(writer) = owner.metadata.annotations.get(WRITER) else {
         return Err(format!(
-            "nobody is written down as having applied Repository/{name} (it was applied before kithd wrote \
+            "nobody is written down as having applied {key} (it was applied before kithd wrote \
              that down), so its credentials are not read: apply it again"
         ));
     };
     let Some(caller) = Caller::named(writer) else {
-        return Err(format!(
-            "Repository/{name} was applied by {writer}, as whom kithd reads no Secret"
-        ));
+        return Err(format!("{key} was applied by {writer}, as whom kithd reads no Secret"));
     };
-    crate::releases::same_writer(store, repository, &caller)?;
+    crate::releases::same_writer(store, owner, &caller)?;
     if !Grants::of(&caller, store).may(&Verb::Get, "Secret", Some(&namespace), Some(&secret)) {
         return Err(format!(
-            "Repository/{name} was applied by {writer}, and {writer} may not get Secret in namespace {namespace}"
+            "{key} was applied by {writer}, and {writer} may not get Secret in namespace {namespace}"
         ));
     }
     let Some(found) = store.get(&format!("Secret/{namespace}/{secret}")) else {
@@ -748,7 +784,7 @@ fn credentials(store: &Store, name: &str) -> Fallible<Option<Login>> {
             .cloned()
             .ok_or_else(|| format!("Secret {secret} in namespace {namespace} has no {key}"))
     };
-    Ok(Some((field("username")?, field("password")?)))
+    Ok((field("username")?, field("password")?))
 }
 
 /// How many versions that do not check out are passed over for an older one that does.
@@ -985,6 +1021,10 @@ mod tests {
         store.apply(serde_json::from_value(ann).unwrap()).unwrap();
         let names: Vec<String> = wanted(&store).into_iter().map(|wanted| wanted.name).collect();
         assert_eq!(names, ["anns", "sockets"]);
+    }
+
+    async fn pull(url: &str, name: &str, version: &str, outward: bool) -> Fallible<(Vec<u8>, Option<String>)> {
+        pull_as(url, name, version, outward, None).await.map_err(String::from)
     }
 
     /// What a fake registry says: status, header lines, body.
@@ -1261,13 +1301,13 @@ mod tests {
             "oci://10.0.0.7/x",
             "oci://169.254.169.254/x",
         ] {
-            let refused = push(inward, "p", "1.0.0", b"{}".to_vec(), None, true)
+            let refused = push(inward, "p", "1.0.0", b"{}".to_vec(), None, true, None)
                 .await
                 .unwrap_err();
             assert!(refused.contains("this node or its own networks"), "{inward}: {refused}");
         }
         // The node itself may: that one is tried, and nothing listens there.
-        let tried = push("oci://127.0.0.1:1/x", "p", "1.0.0", b"{}".to_vec(), None, false)
+        let tried = push("oci://127.0.0.1:1/x", "p", "1.0.0", b"{}".to_vec(), None, false, None)
             .await
             .unwrap_err();
         assert!(!tried.contains("its own networks"), "{tried}");
@@ -1283,7 +1323,16 @@ mod tests {
             false => (201, vec![], vec![]),
         })
         .await;
-        let at = push(&url(port), "pkg", "1.0.0", BLOB.to_vec(), Some("sig".into()), true).await;
+        let at = push(
+            &url(port),
+            "pkg",
+            "1.0.0",
+            BLOB.to_vec(),
+            Some("sig".into()),
+            true,
+            None,
+        )
+        .await;
         assert!(at.unwrap().ends_with("pkg:1.0.0"));
         let asked = asked.lock().unwrap().clone();
         let put = |blob: &[u8]| format!("/up/1?state=x&digest={}", digest(blob).replace(':', "%3a"));
@@ -1299,7 +1348,7 @@ mod tests {
         let (elsewhere, reached) = fake(|_, _, _| (201, vec![], vec![])).await;
         let location = format!("location: http://0.0.0.0:{elsewhere}/up");
         let (port, _) = fake(move |_, _, _| (202, vec![location.clone()], vec![])).await;
-        let refused = push(&url(port), "pkg", "1.0.0", BLOB.to_vec(), None, true).await;
+        let refused = push(&url(port), "pkg", "1.0.0", BLOB.to_vec(), None, true, None).await;
         let refused = refused.unwrap_err();
         assert!(refused.contains("its own networks"), "{refused}");
         assert!(
@@ -1478,6 +1527,81 @@ mod tests {
         assert_eq!(blob.as_slice(), BLOB);
         let reached = reached.lock().unwrap().clone();
         assert!(reached.is_empty(), "the login was sent to another realm: {reached:?}");
+    }
+
+    /// What a registry is told is told to its own origin: a redirect to another port of the same host is
+    /// followed without it.
+    #[tokio::test]
+    async fn a_redirect_to_another_port_gets_no_login() {
+        crate::sources::LOOPBACK_IS_OUTSIDE.set(true);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let manifest = manifest(0);
+        let (other, _) = headed(move |_, _, authorization| {
+            log.lock().unwrap().push(authorization.to_string());
+            (200, vec![], BLOB.to_vec())
+        })
+        .await;
+        let (port, _) = headed(move |_, path, authorization| match path {
+            _ if authorization != basic(&ann()) => (401, vec!["www-authenticate: Basic realm=\"fake\"".into()], vec![]),
+            _ if path.contains("/manifests/") => (200, vec![], manifest.clone()),
+            _ => (307, vec![format!("location: http://127.0.0.1:{other}/blob")], vec![]),
+        })
+        .await;
+        let (blob, _) = pull_as(&url(port), "pkg", "1.0.0", true, Some(&ann())).await.unwrap();
+        assert_eq!(
+            (blob.as_slice(), seen.lock().unwrap().as_slice()),
+            (BLOB, &[String::new()][..])
+        );
+    }
+
+    /// A push with a login gives it to the registry's own token service, or to the registry where
+    /// that asks for Basic, and what it got for it to the registry alone: not to where a blob is sent
+    /// on to. A push without one is refused by such a registry as before (T-0053).
+    #[tokio::test]
+    async fn push_with_a_login_is_taken_by_a_registry_that_wants_one() {
+        for (bare, outward) in [(false, false), (true, false), (false, true)] {
+            crate::sources::LOOPBACK_IS_OUTSIDE.set(outward);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let (cdn, _) = headed(move |_, _, authorization| {
+                log.lock().unwrap().push(authorization.to_string());
+                (201, vec![], vec![])
+            })
+            .await;
+            let wanted = if bare { basic(&ann()) } else { "Bearer tok".to_string() };
+            let (port, asked) = headed(move |port, path, authorization| {
+                if path.starts_with("/token") {
+                    let ours = authorization == basic(&ann()) && path.contains("push");
+                    return (if ours { 200 } else { 401 }, vec![], br#"{"token":"tok"}"#.to_vec());
+                }
+                if authorization != wanted {
+                    let challenge = match bare {
+                        true => "www-authenticate: Basic realm=\"fake\"".to_string(),
+                        false => format!("www-authenticate: Bearer realm=\"http://127.0.0.1:{port}/token\""),
+                    };
+                    return (401, vec![challenge], vec![]);
+                }
+                match path.ends_with("/blobs/uploads/") {
+                    true => (202, vec![format!("location: http://127.0.0.1:{cdn}/up")], vec![]),
+                    false => (201, vec![], vec![]),
+                }
+            })
+            .await;
+            let to = url(port);
+            let push = |login| push(&to, "pkg", "1.0.0", BLOB.to_vec(), None, outward, login);
+            let at = push(Some(ann())).await;
+            assert!(at.as_ref().is_ok_and(|at| at.ends_with("pkg:1.0.0")), "{bare}: {at:?}");
+            assert!(asked.lock().unwrap().last().unwrap().ends_with("/manifests/1.0.0"));
+            assert_eq!(
+                *seen.lock().unwrap(),
+                ["", ""],
+                "the login went on to where a blob is kept"
+            );
+            assert!(push(None).await.is_err(), "{bare}: anonymous");
+            let wrong = ("ann".to_string(), "other".to_string()); // pragma: allowlist secret
+            assert!(push(Some(wrong)).await.is_err(), "{bare}: another password");
+        }
     }
 
     /// A package's blob as a registry holds it: its files as JSON, `package.yaml` says what it is.
