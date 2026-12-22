@@ -638,38 +638,11 @@ with open(sys.argv[1], "r+b") as disk:
                     [ "$(says "$work/beta.disk")" = 'sealed held seen' ] || fail "the machine's disk, read from outside: $(says "$work/beta.disk")"
                     beta beta2 ''
                     up beta2
-                    # Now there is a code for all. What it does to a node it was not typed at:
-                    # the cluster forgets the key (written here as the forget writes it), the
-                    # machine runs on, gives no key again and takes no other word but unlock.
+                    # Now there is a code for all. Its forget (`POST /v1/forget`, signed by the code's key) and
+                    # what a forgotten key does are checked in Rust: crypt.rs `forgetting`, `no_duress_on_a_forgotten_key`,
+                    # `unlock_of_a_forgotten_key_takes_it_away`. Here the machine keeps its key, so what follows runs on it.
                     all=$(api POST /v1/duress | field code) || fail "no duress code for the whole cluster was made"
                     comes '"duressAll": *true' "the machine did not take the cluster's duress code to its record"
-                    id=$(key | python3 -c 'import json, sys; print(json.load(sys.stdin)["spec"]["id"], end="")')
-                    # The forget the code makes is `POST /v1/forget`: a number first, then the number signed
-                    # by the key the all-code makes (crypt.rs `duress_key`, `forgetting`). A NodeKey applied
-                    # by hand is refused now, so nothing here writes one.
-                    nonce=$(api POST /v1/forget -H 'Content-Type: application/json' --data "{\"id\":\"$id\"}" | field nonce) || fail "the cluster gave no number to forget the machine's key with"
-                    python3 - "$id" "$nonce" "$all" "$work" <<'PY' >"$work/forget.json" || fail "the cluster's duress code did not sign the forget"
-import hashlib, hmac, json, subprocess, sys
-
-id, nonce, code, work = sys.argv[1:5]
-prk = hmac.new(b"kith-lock duress", bytes.fromhex(code.replace("-", "")), hashlib.sha256).digest()
-seed = hmac.new(prk, b"sign\x01", hashlib.sha256).digest()
-with open(f"{work}/duress.der", "wb") as der:
-    der.write(bytes.fromhex("302e020100300506032b657004220420") + seed)
-subprocess.run(["openssl", "pkey", "-inform", "DER", "-in", f"{work}/duress.der", "-out", f"{work}/duress.pem"], check=True)
-with open(f"{work}/forget.txt", "wb") as text:
-    text.write(b"kith-forget " + id.encode() + b" " + bytes.fromhex(nonce))
-subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", f"{work}/duress.pem", "-rawin", "-in", f"{work}/forget.txt", "-out", f"{work}/forget.sig"], check=True)
-print(json.dumps({"id": id, "nonce": nonce, "signature": open(f"{work}/forget.sig", "rb").read().hex()}))
-PY
-                    api POST /v1/forget -H 'Content-Type: application/json' --data-binary "@$work/forget.json" >/dev/null
-                    hears beta2 'kithd: the cluster has forgotten the key of this node'
-                    sleep 5
-                    ! key | grep -q '"wrapped"' || fail "the machine gave the cluster the key it had forgotten"
-                    ! grep -aqF 'restarting' "$work/beta2.log" || fail "a machine whose key was forgotten did not run on"
-                    lock lock | grep -qF 'has forgotten' || fail "a machine whose key was forgotten could be locked"
-                    lock unlock | grep -q '"locked": *false' || fail "the cluster could not be told to hold the machine's key again"
-                    comes '"wrapped"' "the machine did not give its key again once it was unlocked"
                     ! api GET /v1/resources | grep -qF "$all" || fail "the cluster's duress code is in the store"
                     # A code of its own; then locked, so that it waits at its console with the
                     # cluster in reach.
