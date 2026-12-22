@@ -240,10 +240,10 @@ const SHAKE_TIME: Duration = Duration::from_secs(5);
 
 /// Of the [`GUESTS`] slots, how many one address may hold: a host that opens connections
 /// and says nothing fills its own share, and nobody else's.
-//
-// ponytail: many addresses still fill the slots between them. A firewall then, or slots
-// kept apart for the addresses the members have, if that is ever seen.
 const GUESTS_EACH: u32 = GUESTS as u32 / 8;
+
+/// Extra handshakes for mesh nodes when ordinary slots are busy, two per node.
+const MESH_SLOTS: usize = 8;
 
 /// The handshakes of the people (peers of the people's device) have slots of their own, so that
 /// a crowd of them leaves the others' [`GUESTS`] free (docs/adr-people.md, slice E2b).
@@ -267,10 +267,10 @@ impl Crowd {
     }
 }
 
-/// The slots of [`listen`]: the others', and the people's with their /64 (a node started with
-/// `--people`).
+/// The ordinary slots, the mesh reserve, and the people's pool on a node with `--people`.
 struct Pools {
     others: Pool,
+    members: Pool,
     people: Option<(std::net::Ipv6Addr, Pool)>,
 }
 
@@ -294,32 +294,58 @@ impl Pool {
             crowd: Arc::new(Crowd::new(bits, each)),
         }
     }
+
+    fn seat(&self, from: std::net::IpAddr) -> Option<Seat> {
+        let place = self.crowd.place(from)?;
+        Some(Seat {
+            room: self.room.clone(),
+            _line: self.line.clone().try_acquire_owned().ok()?,
+            place,
+        })
+    }
 }
 
 impl Pools {
     fn new(people64: Option<std::net::Ipv6Addr>) -> Pools {
         Pools {
             others: Pool::new(GUESTS, 64, GUESTS_EACH),
+            members: Pool::new(MESH_SLOTS, 128, 2),
             people: people64.map(|net| (net, Pool::new(PEOPLE_GUESTS, 128, PEOPLE_GUESTS_EACH))),
         }
     }
 
-    /// A place in the line for a slot of `from`'s pool: the people's if `from` is a person, else
-    /// the others' (a mesh node, a member, anyone). None if the address holds its share or the line
-    /// is full: the connection is hung up on. The line is a pool's own, so a crowd of the others
-    /// never keeps a person from a slot, and this does not wait: the accept loop never stalls.
-    fn seat(&self, from: std::net::IpAddr) -> Option<Seat> {
-        let pool = match &self.people {
-            Some((net, pool)) if crate::people::holds(*net, from) => pool,
-            _ => &self.others,
-        };
-        let place = pool.crowd.place(from)?;
-        Some(Seat {
-            room: pool.room.clone(),
-            _line: pool.line.clone().try_acquire_owned().ok()?,
-            place,
-        })
+    fn people(&self, from: std::net::IpAddr) -> Option<&Pool> {
+        self.people
+            .as_ref()
+            .and_then(|(net, pool)| crate::people::holds(*net, from).then_some(pool))
     }
+
+    fn seat(&self, from: std::net::IpAddr) -> Option<Seat> {
+        self.people(from).unwrap_or(&self.others).seat(from)
+    }
+
+    /// Pick a line without waiting in the accept loop. Only the first address of a node's /80
+    /// may borrow the reserve. This buys time for TLS, never an identity.
+    fn handshake(&self, mesh: Option<Ipv6Addr>, from: std::net::IpAddr) -> Option<(Seat, Option<Ipv6Addr>)> {
+        let ordinary = self.seat(from);
+        if ordinary.as_ref().is_none_or(|seat| seat.room.available_permits() == 0)
+            && let (Some(mesh), std::net::IpAddr::V6(ip)) = (mesh, from)
+            && kith_mesh::in_mesh(mesh, ip)
+            && !kith_mesh::is_service_address(mesh, ip)
+            && ip.octets()[10..] == [0, 0, 0, 0, 0, 1]
+            && self.people(from).is_none()
+            && let Some(seat) = self.members.seat(from)
+        {
+            return Some((seat, Some(ip)));
+        }
+        ordinary.map(|seat| (seat, None))
+    }
+}
+
+/// Only the matching node certificate can finish a reserved handshake. Node admission
+/// and authorization still take place at the request as on every other connection.
+fn matches_member(ip: Ipv6Addr, subject: Option<&pki::Subject>) -> bool {
+    matches!(subject, Some(pki::Subject::Node(name, ..)) if kith_mesh::node_address(ip, name) == ip)
 }
 
 /// A place in a pool's line.
@@ -428,8 +454,8 @@ fn listen_pools(
     mesh: Option<Ipv6Addr>,
 ) -> std::io::Result<TlsListener> {
     let local = tcp.local_addr()?;
-    let mesh = mesh.filter(|_| local.ip().is_unspecified());
-    let (tx, ready) = mpsc::channel(GUESTS + PEOPLE_GUESTS);
+    let filter = mesh.filter(|_| local.ip().is_unspecified());
+    let (tx, ready) = mpsc::channel(GUESTS + PEOPLE_GUESTS + MESH_SLOTS);
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
     tokio::spawn(async move {
         loop {
@@ -442,12 +468,12 @@ fn listen_pools(
             };
             keep_alive(&stream);
             // (Asked of the socket, not the peer: which of this machine's addresses it called.)
-            if hung_up_on(stream.local_addr(), mesh) {
+            if hung_up_on(stream.local_addr(), filter) {
                 continue;
             }
             // An address that holds its share already, or a line that is full, is hung up on: it
             // waits for itself. The rest wait for a slot in their own task, not in this loop.
-            let Some(seat) = pools.seat(addr.ip()) else {
+            let Some((seat, reserved)) = pools.handshake(mesh, addr.ip()) else {
                 continue;
             };
             let (acceptor, tx) = (acceptor.clone(), tx.clone());
@@ -455,6 +481,9 @@ fn listen_pools(
                 if let Some((slot, stream)) = served(seat, acceptor.accept(stream)).await {
                     let certs = stream.get_ref().1.peer_certificates();
                     let subject = certs.and_then(|certs| pki::subject_of(certs.first()?));
+                    if reserved.is_some_and(|ip| !matches_member(ip, subject.as_ref())) {
+                        return;
+                    }
                     // Whoever the CA vouches for gives the slot back; a guest keeps it, for a short while.
                     // (An Identity or a node this node knows to be revoked never got here: `revoked`, in the handshake.)
                     let guest = subject
@@ -3841,6 +3870,86 @@ mod tests {
             pools.others.crowd.0.lock().unwrap().is_empty(),
             "so is the address's place"
         );
+    }
+
+    #[test]
+    fn mesh_handshake_reserve_requires_the_matching_member() {
+        let mesh = kith_mesh::node_address(kith_mesh::prefix(b"test"), "alpha");
+        let peer = kith_mesh::node_address(mesh, "beta").into();
+        let pools = Pools::new(None);
+        let _full = pools.others.room.try_acquire_many(GUESTS as u32).unwrap();
+        let _line = pools.others.line.try_acquire_many((GUESTS * LINE) as u32).unwrap();
+        let (seat, reserved) = pools
+            .handshake(Some(mesh), peer)
+            .expect("a mesh member can still get in line");
+        let _slot = try_slot(seat).expect("a mesh member has a slot at once");
+        let ip = reserved.expect("certificate required");
+        assert_eq!(peer, std::net::IpAddr::V6(ip));
+        let node = |name: &str| pki::Subject::Node(name.into(), vec![], None);
+        assert!(matches_member(ip, Some(&node("beta"))));
+        assert!(!matches_member(ip, Some(&node("alpha"))));
+        assert!(!matches_member(ip, Some(&pki::Subject::User("beta".into(), vec![]))));
+        assert!(!matches_member(ip, None));
+        assert!(pools.handshake(None, peer).is_none());
+        let elsewhere = kith_mesh::node_address(kith_mesh::prefix(b"elsewhere"), "beta");
+        assert!(pools.handshake(Some(mesh), elsewhere.into()).is_none());
+        let mut service = ip.octets();
+        service[6..10].fill(0xff);
+        assert!(pools.handshake(Some(mesh), Ipv6Addr::from(service).into()).is_none());
+        let pod = Ipv6Addr::from(u128::from(ip) + 1);
+        assert!(pools.handshake(Some(mesh), pod.into()).is_none());
+    }
+
+    #[test]
+    fn mesh_handshake_limits_release_and_leave_the_normal_lines_intact() {
+        let mesh = kith_mesh::prefix(b"test");
+        let peer = kith_mesh::node_address(mesh, "beta").into();
+        let pools = Pools::new(None);
+        let connect = |ip| pools.handshake(Some(mesh), ip);
+        assert!(connect(peer).unwrap().1.is_none(), "ordinary slots first");
+        let held: Vec<_> = (0..GUESTS_EACH).map(|_| pools.seat(peer).unwrap()).collect();
+        let first = connect(peer).unwrap();
+        let second = connect(peer).unwrap();
+        assert!(first.1.is_some() && second.1.is_some());
+        assert!(connect(peer).is_none(), "only two extra places per address");
+        drop(first);
+        assert!(connect(peer).unwrap().1.is_some());
+        drop((second, held));
+        let full = pools.others.room.try_acquire_many(GUESTS as u32).unwrap();
+        let mut slots = Vec::new();
+        for i in 0..MESH_SLOTS {
+            let address = kith_mesh::node_address(mesh, &format!("node-{i}"));
+            let (seat, reserved) = connect(address.into()).unwrap();
+            assert_eq!(reserved, Some(address));
+            slots.push(try_slot(seat).expect("a free reserved slot"));
+        }
+        assert_eq!(pools.members.room.available_permits(), 0);
+        let waiting: Vec<_> = (0..MESH_SLOTS * LINE)
+            .map(|i| {
+                let address = kith_mesh::node_address(mesh, &format!("waiting-{i}"));
+                let pending = connect(address.into()).unwrap();
+                assert_eq!(pending.1, Some(address));
+                pending
+            })
+            .collect();
+        assert!(connect(peer).unwrap().1.is_none(), "the ordinary line still works");
+        drop((slots, waiting, full));
+        assert_eq!(pools.members.room.available_permits(), MESH_SLOTS);
+        assert_eq!(pools.members.line.available_permits(), MESH_SLOTS * LINE);
+        assert!(pools.members.crowd.0.lock().unwrap().is_empty());
+        assert_eq!(pools.others.line.available_permits(), GUESTS * LINE);
+    }
+
+    #[test]
+    fn mesh_handshake_never_borrows_for_the_people_pool() {
+        let mesh = kith_mesh::prefix(b"test");
+        let person = kith_mesh::node_address(mesh, "overlap");
+        let pools = Pools::new(Some(person));
+        let connect = || pools.handshake(Some(mesh), person.into());
+        let first = connect().unwrap();
+        let second = connect().unwrap();
+        assert!(first.1.is_none() && second.1.is_none());
+        assert!(connect().is_none());
     }
 
     /// With every slot of the others' taken, a person's seat still gets a slot at once.

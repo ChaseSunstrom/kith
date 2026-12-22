@@ -39,7 +39,14 @@ Only the newest version is fixed. There are no security releases of older ones.
   browser holds.)
   A connection holds one of 64 slots until it has shown a certificate, and one that
   shows none for at most 15 seconds; one address (an IPv4 address, an IPv6 /64) holds
-  at most 8 of them. The node's own loopback is not counted. On a node started with
+  at most 8 of them. The node's own loopback is not counted against an address limit.
+  When those slots, the queue or an address's share fill up, mesh nodes have 8 extra
+  handshake slots and 32 waiting places. A node address holds at most 2 places in
+  total in this reserve. A connection can wait 15 seconds for a slot, then has 5 seconds
+  for TLS. Only the first address of a node's mesh /80 can use the reserve. The node
+  must present a valid certificate whose name gives that address. The usual membership
+  and access checks still apply to each request.
+  On a node started with
   `--people` the people's addresses (`100.89.0.0/16` and their /64) have 16 slots of their
   own, 2 to an address (an IPv6 peer counted whole, not by its /64), so a crowd of them
   leaves the 64 free, and a crowd of strangers filling the 64 does not keep them from being
@@ -1603,7 +1610,9 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
 - **Someone on the network can still keep others from connecting** with many addresses
   at once, and eight connections from one address keep out whoever shares that address
   with them (a node behind the same NAT, or in the same IPv6 /64): the count is taken
-  before a certificate is shown. A firewall in front of the port is the answer to that.
+  before a certificate is shown. Mesh nodes have the separate reserve above. That helps
+  between nodes on the mesh but leaves connections over the ordinary network subject to
+  the same limits. A firewall in front of the port helps there.
 - **A Service connection the kernel passes on** (kith OS: a container on the node's own
   network connecting to a Service with a replica on the same node and no NetworkPolicy)
   is not seen by kithd: it is not counted against the node's limit of Service
