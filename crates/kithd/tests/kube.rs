@@ -1032,6 +1032,27 @@ fn workflows_kubectl_exec_and_cp_run_in_the_replica() {
         out.len(),
         big.len()
     );
+    // Twenty-four execs of one caller at once (T-1609): each is told its own two lines and exit status 3,
+    // and none is refused with a 429. The per-caller cap is what a lower value of PER_CALLER would hit.
+    let pod: &str = &web0;
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..24)
+            .map(|n| {
+                let cluster = &cluster;
+                scope.spawn(move || {
+                    let script = format!("echo start-{n}; sleep 5; echo end-{n}; exit 3");
+                    (n, cluster.kubectl(&["exec", pod, "--", "sh", "-c", &script]))
+                })
+            })
+            .collect();
+        for run in runs {
+            let (n, (ok, out, err)) = run.join().unwrap();
+            assert!(
+                !ok && out == format!("start-{n}\nend-{n}\n") && err.contains("exit code 3") && !err.contains("429"),
+                "exec {n}: ok {ok} out {out:?} err {err:?}"
+            );
+        }
+    });
     // cp up, then down.
     cluster.write("up.txt", "uploaded\n");
     cluster.ok(&["cp", "up.txt", &format!("{web0}:/tmp/up.txt")]);
