@@ -779,8 +779,9 @@ pub async fn serve(
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)] // (These pull into this process, as a test of the images must.)
 mod tests {
+    // (These pull into this process, as a test of the images must.)
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use kith_api::Resource;
 
