@@ -2963,11 +2963,14 @@ impl IntoResponse for Written {
 /// try reads again, so the last one is made on what is there now; after that it is answered Conflict.
 const WRITE_TRIES: usize = 3;
 
-/// The reason a try gives when its apply lost a race: it is never answered, `write` tries again.
+/// The reason a try gives when its apply lost a race. Kith's own: `write` never lets it out, it
+/// answers a Conflict, which is what Kubernetes clients know.
 const RACED: &str = "Raced";
 
 /// A write, made on what it reads under the store's lock and held to it, and read again while a
-/// change of what it read (its own object, or a Service an Ingress is sent with) got in first.
+/// change of what it read (its own object, or a Service an Ingress is sent with) got in first. A
+/// write that loses that race is tried again, unless it is a JSON patch or its tries are spent; then
+/// it is a 409 Conflict, whatever the try said.
 async fn write(
     call: &Call,
     kind: &'static Kind,
@@ -2979,8 +2982,8 @@ async fn write(
     let mut tries = 1;
     loop {
         match write_once(call, kind, namespace, name, how, body.clone()).await {
-            Err(mut no) if retried(how, no.reason) => {
-                if tries == WRITE_TRIES {
+            Err(mut no) if no.reason == RACED => {
+                if !retried(how) || tries == WRITE_TRIES {
                     no.reason = "Conflict";
                     return Err(no);
                 }
@@ -2991,11 +2994,10 @@ async fn write(
     }
 }
 
-/// Whether a write that ended with `reason` is made again: one that raced another is, but a JSON
-/// patch is not, since its own first try may be the change it raced, and a second would apply it
-/// twice; its conflict is answered as it was before there were retries.
-fn retried(how: How, reason: &str) -> bool {
-    reason == RACED && how != How::JsonPatch
+/// Whether a write that raced another is made again. A JSON patch is not: its own first try may be
+/// the change it raced, and a second would apply it twice.
+fn retried(how: How) -> bool {
+    how != How::JsonPatch
 }
 
 /// The paths a JSON patch sets: the `path` of each operation but a `test`, which only reads its
@@ -4703,9 +4705,45 @@ spec: {role: writer, subjects: [carol]}
     /// strategic patch that raced is.
     #[test]
     fn a_json_patch_is_not_tried_again_over_its_own_first_try() {
-        assert!(!retried(How::JsonPatch, RACED));
-        assert!(retried(How::Patch { strategic: true }, RACED));
-        assert!(!retried(How::Patch { strategic: true }, "Conflict"));
+        assert!(!retried(How::JsonPatch));
+        assert!(retried(How::Patch { strategic: true }));
+    }
+
+    /// A JSON patch that loses a race is a 409 Conflict, never the internal reason `Raced` (which no
+    /// Kubernetes client knows), and it is not applied: the write that landed in between is kept.
+    #[tokio::test]
+    async fn a_json_patch_that_loses_a_race_is_a_conflict_and_is_not_applied() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-json-raced-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let configs = "namespaces/default/configmaps";
+        let made =
+            json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": "c" }, "data": { "a": "1" } });
+        let (code, body) = sent_as(&shared, "POST", "application/json", configs, &[], made).await;
+        assert_eq!(code, StatusCode::CREATED, "{body}");
+        let rest = format!("{configs}/c");
+        let (reached, go) = hold(&shared, "ConfigMap");
+        let patch = tokio::spawn({
+            let (shared, rest) = (shared.clone(), rest.clone());
+            async move {
+                let ops = json!([{ "op": "add", "path": "/data/b", "value": "2" }]);
+                json_patch_as_served(&shared, &rest, ops).await
+            }
+        });
+        reached.await.unwrap();
+        // The patch has read the ConfigMap. Another writer lands before its patch is applied.
+        let other = json!({ "data": { "c": "3" } });
+        let (code, body) = sent_as(&shared, "PATCH", "application/merge-patch+json", &rest, &[], other).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        go.send(()).unwrap();
+        // A refusal is the whole answer (its code, its reason and its words): the patch must be refused.
+        let no = patch.await.unwrap().expect_err("the patch was applied over the write that landed");
+        assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
+        assert_eq!(no.reason, "Conflict", "{}", no.why);
+        let (code, now) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{now}");
+        assert_eq!(now["data"]["c"], "3", "the writer's change is kept: {now}");
+        assert!(now["data"]["b"].is_null(), "the patch was applied: {now}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// RFC 6902's six operations, in order, over a document: each as the RFC says it works,
@@ -7439,6 +7477,23 @@ spec: {role: writer, subjects: [carol]}
             }
             Err(no) => (no.code, json!(no.why)),
         }
+    }
+
+    /// A JSON patch of `rest` as `serve` answers it, with a refusal as the whole `No` (its code, its
+    /// reason and its words), which `sent_as` cuts down to the words.
+    async fn json_patch_as_served(shared: &Arc<crate::Shared>, rest: &str, ops: Value) -> Result<(), No> {
+        let mut request = axum::http::Request::builder()
+            .method("PATCH")
+            .header(header::CONTENT_TYPE, "application/json-patch+json")
+            .body(())
+            .unwrap();
+        request.extensions_mut().insert(Caller::Admin);
+        let (parts, ()) = request.into_parts();
+        let asked: Asked = std::iter::empty().collect();
+        let body = ops.to_string();
+        serve(shared.clone(), parts, group_of(rest), rest, asked, body.as_bytes())
+            .await
+            .map(|_| ())
     }
 
     const DEPLOYMENTS: &str = "namespaces/default/deployments";
