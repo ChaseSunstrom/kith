@@ -77,6 +77,29 @@ fn admit(head: &str, secret: &str) -> Result<(String, u64), &'static str> {
 /// How long a refused upgrade's answer is read for when it says no length.
 const REFUSAL_WAIT: Duration = Duration::from_secs(5);
 
+/// Copies what kithd sends after a refusal's head, up to `limit` bytes, and for no longer than `wait`
+/// in all: the patience before each read is what is left of it, so a kithd that trickles does not
+/// hold the forward either.
+fn copy_refusal(kithd: &mut Wire, browser: &mut TcpStream, limit: u64, wait: Duration) -> io::Result<()> {
+    let until = Instant::now() + wait;
+    let mut some = [0u8; 4096];
+    let mut left = limit;
+    while left > 0 {
+        let Some(remaining) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            break;
+        };
+        kithd.set_patience(Some(remaining))?;
+        let want = usize::try_from(left).map_or(some.len(), |left| left.min(some.len()));
+        let more = kithd.read(&mut some[..want])?;
+        if more == 0 {
+            break;
+        }
+        browser.write_all(&some[..more])?;
+        left -= more as u64;
+    }
+    Ok(())
+}
+
 /// The Content-Length of an answer's head, if it has one.
 fn refused_length(head: &[u8]) -> Option<u64> {
     std::str::from_utf8(head).ok()?.lines().find_map(|line| {
@@ -154,16 +177,9 @@ fn forward(mut browser: TcpStream, route: &Route, secret: &str) -> io::Result<()
                 .windows(4)
                 .position(|four| four == b"\r\n\r\n")
                 .map_or(answer.len(), |at| at + 4);
-            match refused_length(&answer[..end]) {
-                Some(length) => {
-                    let rest = length.saturating_sub((answer.len() - end) as u64);
-                    drop(io::copy(&mut (&mut kithd).take(rest), &mut browser));
-                }
-                None => {
-                    drop(kithd.set_patience(Some(REFUSAL_WAIT)));
-                    drop(io::copy(&mut kithd, &mut browser));
-                }
-            }
+            let limit = refused_length(&answer[..end])
+                .map_or(u64::MAX, |length| length.saturating_sub((answer.len() - end) as u64));
+            drop(copy_refusal(&mut kithd, &mut browser, limit, REFUSAL_WAIT));
             return browser.shutdown(Shutdown::Both);
         }
     }
@@ -336,6 +352,54 @@ mod tests {
             "forward did not return after kithd refused the upgrade and kept the connection open"
         );
         assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_a_refusal_promising_more_bytes_than_it_sends_still_ends_the_forward() {
+        let dir = std::env::temp_dir().join(format!("kith-ui-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("kithd.sock");
+        let kithd = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // A kithd that says 10 bytes of body, sends 3, and keeps the connection open.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let kithd_thread = std::thread::spawn(move || {
+            let (mut asked, _) = kithd.accept().unwrap();
+            asked.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut some = [0u8; 1024];
+            while let Ok(more) = asked.read(&mut some) {
+                if more == 0 {
+                    break;
+                }
+            }
+            asked
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 10\r\n\r\nabc")
+                .unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(60));
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let (taken, _) = listener.accept().unwrap();
+        let route = Route::Socket(socket);
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            drop(forward(taken, &route, "s3cret"));
+            let _ = done.send(());
+        });
+        let head = "GET /s3cret/v1/exec/default/web-0 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        browser.write_all(head.as_bytes()).unwrap();
+        let mut answer = String::new();
+        drop(browser.read_to_string(&mut answer));
+        let returned = finished.recv_timeout(Duration::from_secs(20)).is_ok();
+        let _ = release.send(());
+        kithd_thread.join().unwrap();
+        assert!(returned, "forward waited for the 7 bytes kithd never sent");
+        assert!(
+            answer.starts_with("HTTP/1.1 403") && answer.ends_with("abc"),
+            "{answer}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
