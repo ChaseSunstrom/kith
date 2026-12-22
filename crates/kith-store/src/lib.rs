@@ -470,11 +470,16 @@ fn install(
 }
 
 /// Set `fields` of the status of `key` and leave the others. A key that is gone is skipped.
-fn patch(store: &mut Store, key: &str, fields: serde_json::Map<String, serde_json::Value>) {
+fn patch(store: &mut Store, key: &str, mut fields: serde_json::Map<String, serde_json::Value>) {
     let mut status = match store.get(key).and_then(|r| r.status.clone()) {
         Some(serde_json::Value::Object(status)) => status,
         _ => serde_json::Map::new(),
     };
+    // Replay older leave records verbatim, including an explicit null.
+    if store.registering() && key.starts_with("Node/") && fields.get("mesh").is_some_and(serde_json::Value::is_null) {
+        fields.remove("mesh");
+        status.remove("mesh");
+    }
     status.extend(fields);
     let _ = store.set_status(key, Some(status.into()));
 }

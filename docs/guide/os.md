@@ -429,6 +429,8 @@ files. So:
 address and its certificate key print enter the store in one write.
 The node that holds the CA signs this write even if another node leads.
 A join interrupted before the mark can finish under the same name.
+When a node leaves, a status patch with `mesh: null` now removes the
+Node’s `mesh` field. Earlier patches keep their original meaning.
 After the mark, use a build that reads format 9 or recover from the
 backup made before the upgrade.
 

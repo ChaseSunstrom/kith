@@ -2673,6 +2673,7 @@ fn every_command_keeps_its_meaning_in_each_format() {
         ),
     ];
     for (format, marks) in states {
+        mesh_patch_at(format, &marks);
         for (name, command, want) in &rows {
             let mut store = Store::default();
             store.put(config("a", "1"));
@@ -3552,4 +3553,110 @@ fn catchup_resends_precise_floats_without_a_spurious_difference() {
     };
     log.put([entry.clone()]).unwrap();
     log.check_overlap(&[entry]).unwrap();
+}
+
+/// The format in effect when this entry is applied decides the meaning
+/// of the null. A mark never edits an earlier status.
+fn mesh_patch_at(format: u32, marks: &[Command]) {
+    use serde_json::json;
+    let mut store = Store::default();
+    let mut node =
+        kith_api::Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: tablet}\nspec: {}\n")
+            .unwrap()
+            .remove(0)
+            .unwrap();
+    node.status = None;
+    store.put(node);
+    let map = config("map", "v");
+    let config_key = map.key();
+    store.put(map);
+    for mark in marks {
+        run(&mut store, mark.clone()).unwrap();
+    }
+    let changes = |fields: serde_json::Value| Command::Patch {
+        statuses: ["Node/tablet", &config_key]
+            .into_iter()
+            .map(|key| (key.to_string(), fields.as_object().unwrap().clone()))
+            .collect(),
+    };
+    run(&mut store, changes(json!({"mesh":{"port":7080},"state":"ready"}))).unwrap();
+    run(&mut store, changes(json!({"nested":{"mesh":null}}))).unwrap();
+    let current = |store: &Store, key: &str| store.get(key).unwrap().status.clone().unwrap();
+    assert_eq!(current(&store, "Node/tablet")["mesh"]["port"], 7080);
+    let leave = changes(json!({"mesh":null,"other":null}));
+    run(&mut store, leave.clone()).unwrap();
+    let old = json!({"mesh":null,"state":"ready","nested":{"mesh":null},"other":null});
+    assert_eq!(current(&store, &config_key), old);
+    let expected = if format >= 9 {
+        json!({"state":"ready","nested":{"mesh":null},"other":null})
+    } else {
+        old
+    };
+    for _ in 0..2 {
+        assert_eq!(current(&store, "Node/tablet"), expected, "Patch at format {format}");
+        run(&mut store, leave.clone()).unwrap();
+    }
+}
+
+#[test]
+fn the_mesh_patch_replays_across_the_mark_and_snapshots() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftSnapshotBuilder};
+    let node =
+        kith_api::Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: tablet}\nspec: {}\n")
+            .unwrap()
+            .remove(0)
+            .unwrap();
+    let leave = Command::Patch {
+        statuses: vec![(
+            "Node/tablet".into(),
+            serde_json::from_value(serde_json::json!({"mesh":null,"other":null})).unwrap(),
+        )],
+    };
+    let entries: Vec<Entry<TypeConfig>> = [
+        Command::MarkHooks,
+        Command::Apply {
+            resources: vec![node],
+            at: 1,
+        },
+        leave.clone(),
+        Command::MarkRegistration,
+        leave,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, c)| Entry {
+        log_id: LogId::new(CommittedLeaderId::new(1, 1), i as u64 + 1),
+        payload: EntryPayload::Normal(c),
+    })
+    .collect();
+    let expected = whole(entries.clone());
+    let open = |d: &Scratch| Machine::open(&d.0, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
+    for cut in 2..=entries.len() {
+        let dir = Scratch::new();
+        let mut machine = open(&dir);
+        block(async {
+            machine.apply(entries[..cut].to_vec()).await.unwrap();
+            machine.build_snapshot().await.unwrap();
+        });
+        drop(machine);
+        let mut again = open(&dir);
+        assert_eq!(again.state.lock().unwrap().store, whole(entries[..cut].to_vec()));
+        if cut == 3 || cut == 4 {
+            let state = again.state.lock().unwrap();
+            let held = state.store.get("Node/tablet").unwrap().status.as_ref().unwrap();
+            assert_eq!(held.get("mesh"), Some(&serde_json::Value::Null));
+        }
+        if cut < entries.len() {
+            block(async {
+                again.apply(entries[cut..].to_vec()).await.unwrap();
+            });
+        }
+        let state = again.state.lock().unwrap();
+        assert_eq!(state.store, expected);
+        assert_eq!(
+            state.store.get("Node/tablet").unwrap().status.as_ref().unwrap(),
+            &serde_json::json!({"other":null})
+        );
+    }
 }
