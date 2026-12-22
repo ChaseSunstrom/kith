@@ -19,7 +19,9 @@
 //! that is, once they have been written on. A stream nobody reads thus holds at most its
 //! window in memory, on the far side, and its sender waits on its own semaphore while the
 //! other streams' frames pass. A peer that sends past a window (or frames this does not
-//! know) has that stream reset, or the link taken down for a malformed frame.
+//! know) has that stream reset, or the link taken down for a malformed frame; and a link
+//! with more frames waiting for its writer than [`MAX_QUEUED`] (a peer that reads nothing
+//! while its streams are read) is taken down too.
 //
 // ponytail: the link lives until its connection ends or [`Link::close`]; a window is one
 // size for every stream; a `Tx` dropped without [`Tx::end`] ends nothing (the stream is
@@ -39,13 +41,19 @@ pub const WINDOW: usize = 64 * 1024;
 const MAX_DATA: usize = 16 * 1024;
 /// Streams open on one link at a time, and opened by the other end and not yet accepted.
 const MAX_STREAMS: usize = 4096;
-const ACCEPTING: usize = 64;
+/// Opened by the other end and not yet accepted: as many as the accepting side takes at once. A
+/// burst of opens lands in one read, which that side cannot empty until the read is done.
+const ACCEPTING: usize = super::receive::STREAMS;
 const HEADER: usize = 7;
 /// The most frames the writer takes into one write.
 const BATCH: usize = 256;
-/// The most `Reset` frames that may wait for the writer: past it the link is taken down (every
-/// stream open at once may be reset, and each of those that were refused).
-const MAX_RESETS: usize = 2 * MAX_STREAMS;
+/// The most frames, of every kind, that may wait for the writer. A peer that reads nothing has them
+/// wait: a credit for each read, a reset for each stream it opens and is refused. Past it the link
+/// is taken down.
+const MAX_QUEUED: usize = 8 * MAX_STREAMS;
+/// The most `Data` bytes that may wait for the writer: what every stream open at once may have in
+/// its window. Past it the link is taken down.
+const MAX_QUEUED_BYTES: usize = MAX_STREAMS * WINDOW;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -116,8 +124,10 @@ struct Shared {
     frames: mpsc::UnboundedSender<Frame>,
     /// Frames and writes made, to see how many share one.
     counts: (AtomicU64, AtomicU64),
-    /// `Reset` frames queued and not yet taken by the writer.
-    resets: AtomicUsize,
+    /// Frames queued and not yet taken by the writer, of every kind (see [`MAX_QUEUED`]).
+    queued: AtomicUsize,
+    /// `Data` bytes queued and not yet taken by the writer (see [`MAX_QUEUED_BYTES`]).
+    queued_bytes: AtomicUsize,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -131,9 +141,13 @@ impl Shared {
     }
 
     fn send(&self, stream: u32, kind: Kind, bytes: Vec<u8>) {
-        // A peer that opens what is refused and reads nothing is answered with a reset each, which
-        // the writer cannot send: the link goes down when it holds more than a link may.
-        if kind == Kind::Reset && self.resets.fetch_add(1, Ordering::Relaxed) >= MAX_RESETS {
+        // A peer that reads nothing is answered with a frame each time it makes the link do something
+        // (a reset for each stream it opens and is refused, a credit for each read of its bytes), and
+        // the writer cannot send them: the link goes down when more wait than a link may hold.
+        let waiting = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
+        let data = if kind == Kind::Data { bytes.len() } else { 0 };
+        let waiting_bytes = self.queued_bytes.fetch_add(data, Ordering::Relaxed) + data;
+        if waiting > MAX_QUEUED || waiting_bytes > MAX_QUEUED_BYTES {
             return self.down();
         }
         // (Failing, the link is down: its streams have been told.)
@@ -315,7 +329,8 @@ pub fn link<T: AsyncRead + AsyncWrite + Send + 'static>(io: T, odd: bool) -> (Li
         }),
         frames,
         counts: Default::default(),
-        resets: AtomicUsize::new(0),
+        queued: AtomicUsize::new(0),
+        queued_bytes: AtomicUsize::new(0),
         tasks: Mutex::new(Vec::new()),
     });
     let writer = tokio::spawn(write_frames(shared.clone(), write, waits));
@@ -334,8 +349,9 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     while waits.recv_many(&mut frames, BATCH).await > 0 {
         out.clear();
         for frame in frames.drain(..) {
-            if frame.kind == Kind::Reset {
-                shared.resets.fetch_sub(1, Ordering::Relaxed);
+            shared.queued.fetch_sub(1, Ordering::Relaxed);
+            if frame.kind == Kind::Data {
+                shared.queued_bytes.fetch_sub(frame.bytes.len(), Ordering::Relaxed);
             }
             encode(&mut out, frame.stream, frame.kind, &frame.bytes);
             shared.counts.0.fetch_add(1, Ordering::Relaxed);
@@ -924,5 +940,30 @@ mod tests {
         for client in clients {
             timeout(WAIT, client).await.expect("a client that got no end").unwrap();
         }
+    }
+
+    /// A peer that reads nothing, and sends one byte at a time to a stream whose reader reads each
+    /// of them: a credit is queued to it for each read, and the writer, which its full pipe stops,
+    /// never takes them. Whatever waits is bounded, so the link goes down rather than growing.
+    #[tokio::test]
+    async fn a_peer_that_never_reads_cannot_grow_the_credits_queued_to_it_without_end() {
+        let (near_io, mut far) = tokio::io::duplex(8192);
+        let (near, mut incoming) = link(near_io, true);
+        far.write_all(&frame(2, Kind::Open, b"")).await.unwrap();
+        let mut stream = timeout(WAIT, incoming.accept()).await.unwrap().unwrap();
+        tokio::spawn(async move { while let Ok(Some(_)) = stream.rx.read().await {} });
+        let one = frame(2, Kind::Data, b"x");
+        for _ in 0..200_000 {
+            if far.write_all(&one).await.is_err() {
+                break;
+            }
+        }
+        timeout(WAIT, async {
+            while !near.is_down() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the link is down: the credits waiting for a peer that never reads are bounded");
     }
 }
