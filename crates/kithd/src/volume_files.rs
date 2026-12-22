@@ -908,7 +908,10 @@ mod tests {
         tar.append(&header, &b"hi"[..]).unwrap();
         let tar = tar.into_inner().unwrap();
         let put = sent(&tar, &into).unwrap();
-        assert_eq!((put.files, std::fs::read(into.join("late")).unwrap()), (1, b"hi".to_vec()));
+        assert_eq!(
+            (put.files, std::fs::read(into.join("late")).unwrap()),
+            (1, b"hi".to_vec())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

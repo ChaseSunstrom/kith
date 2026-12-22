@@ -728,11 +728,7 @@ pub async fn run(shared: Arc<Shared>, grace: Duration, mut stopping: watch::Rece
                 .any(|node| has_record(&node.spec, kith_sched::DRAIN));
             let handing = store.list(Some("Volume")).any(|volume| {
                 let status = volume.status.as_ref();
-                status.is_some_and(|status| {
-                    crate::replicas::FIELDS[3..]
-                        .iter()
-                        .any(|field| !status[*field].is_null())
-                })
+                status.is_some_and(|status| crate::replicas::HANDOVER.iter().any(|field| !status[*field].is_null()))
             });
             let plan = if draining || handing {
                 handovers(store, &seen, grace, None, false)
