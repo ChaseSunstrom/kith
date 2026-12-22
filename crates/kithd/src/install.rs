@@ -403,8 +403,8 @@ pub fn plan(answers: &Answers, disks: &[Disk], image: u64, room: u64) -> Result<
         None => words.push("--claim".into()),
     }
     let config = words.join(" ");
-    if config.len() as u64 >= room {
-        return Err("the answers are longer than the node's config partition".into());
+    if config.len() as u64 >= config_room(room) {
+        return Err("the answers are longer than the node's config partition (64 KiB at most)".into());
     }
     Ok((disk.clone(), config))
 }
@@ -533,8 +533,8 @@ fn found(image: &File, wanted: &str) -> Result<(u64, u64, u64), String> {
 pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnMut(u64)) -> Result<(), String> {
     use ring::digest::{Context, SHA256};
     let (length, at, room) = layout(image)?;
-    if config.len() as u64 >= room {
-        return Err("the answers are longer than the node's config partition".into());
+    if config.len() as u64 >= config_room(room) {
+        return Err("the answers are longer than the node's config partition (64 KiB at most)".into());
     }
     let io = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
     image.seek(SeekFrom::Start(0)).map_err(io("reading the image"))?;
@@ -577,13 +577,26 @@ pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnM
     put_config(disk, at, room, config)
 }
 
+/// The longest a node's config may be, and the room it has: what its first start reads back
+/// (`init`), so a longer config is refused where it is made, never cut to fit.
+const CONFIG_MAX: u64 = 64 << 10;
+
+/// How long a config may be in a partition `room` long.
+fn config_room(room: u64) -> u64 {
+    room.min(CONFIG_MAX)
+}
+
 /// Write `config` at `at` in the config partition (`room` long), and read it back. It is
-/// padded with zeros to the partition's end (or 64 KiB): a config written before this one
-/// would otherwise show through.
+/// padded with zeros to the config's room (64 KiB at most): a config written before this one
+/// would otherwise show through. A config as long as that room, or longer, is refused.
 fn put_config(file: &File, at: u64, room: u64, config: &str) -> Result<(), String> {
     let io = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
+    let limit = config_room(room);
+    if config.len() as u64 >= limit {
+        return Err("the answers are longer than the node's config partition (64 KiB at most)".into());
+    }
     let mut text = config.as_bytes().to_vec();
-    text.resize(room.min(64 << 10) as usize, 0);
+    text.resize(limit as usize, 0);
     file.write_all_at(&text, at).map_err(io("writing the node's config"))?;
     file.sync_all().map_err(io("writing the node's config"))?;
     let mut back = vec![0; text.len()];
@@ -1351,7 +1364,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sys);
         for name in ["nvme0n1", "vda", "sda", "sdb"] {
             std::fs::create_dir_all(sys.join(name).join("device")).unwrap();
+            std::fs::create_dir_all(sys.join(name).join("queue")).unwrap();
             std::fs::write(sys.join(name).join("size"), "2048").unwrap();
+            std::fs::write(sys.join(name).join("queue/logical_block_size"), "512").unwrap();
         }
         // Where each says it: NVMe its controller, VirtIO's block disk itself, a SCSI or
         // SATA disk its page 0x80 (four bytes of header, then the serial, padded).
@@ -1411,7 +1426,9 @@ mod tests {
             ("sdc", "128000000", "1"),
         ] {
             std::fs::create_dir_all(sys.join(name).join("device")).unwrap();
+            std::fs::create_dir_all(sys.join(name).join("queue")).unwrap();
             std::fs::write(sys.join(name).join("size"), size).unwrap();
+            std::fs::write(sys.join(name).join("queue/logical_block_size"), "512").unwrap();
             std::fs::write(sys.join(name).join("ro"), "0").unwrap();
             std::fs::write(sys.join(name).join("removable"), removable).unwrap();
         }
@@ -1777,21 +1794,57 @@ mod tests {
 
     /// A disk image of 64 sectors with a GPT whose third partition is `config`, 4 sectors at sector 40.
     fn image(named: &str) -> Vec<u8> {
-        let mut image: Vec<u8> = (0..64 * 512).map(|at| (at % 251) as u8).collect();
+        image_of(named, 64, 40, 43)
+    }
+
+    /// A disk image of `total` sectors whose partition `named` is sectors `first` to `last`.
+    fn image_of(named: &str, total: u64, first: u64, last: u64) -> Vec<u8> {
+        let mut image: Vec<u8> = (0..total * 512).map(|at| (at % 251) as u8).collect();
         let header = &mut image[512..1024];
         header[..8].copy_from_slice(b"EFI PART");
-        header[32..40].copy_from_slice(&63u64.to_le_bytes());
+        header[32..40].copy_from_slice(&(total - 1).to_le_bytes());
         header[72..80].copy_from_slice(&2u64.to_le_bytes());
         header[80..84].copy_from_slice(&4u32.to_le_bytes());
         header[84..88].copy_from_slice(&128u32.to_le_bytes());
         image[1024..1024 + 4 * 128].fill(0);
         let entry = &mut image[1024 + 2 * 128..1024 + 3 * 128];
-        entry[32..40].copy_from_slice(&40u64.to_le_bytes());
-        entry[40..48].copy_from_slice(&43u64.to_le_bytes());
+        entry[32..40].copy_from_slice(&first.to_le_bytes());
+        entry[40..48].copy_from_slice(&last.to_le_bytes());
         for (at, unit) in named.encode_utf16().enumerate() {
             entry[56 + at * 2..58 + at * 2].copy_from_slice(&unit.to_le_bytes());
         }
         image
+    }
+
+    /// A config is written whole or not at all: one as long as a node's config may be (64 KiB,
+    /// what it reads back) is refused before the disk is touched where the partition is longer,
+    /// and one a byte under it is written and reads back whole (T-1574).
+    #[test]
+    fn a_config_of_64_kib_or_more_is_refused_and_one_under_is_written_whole() {
+        let dir = std::env::temp_dir().join(format!("kith-install-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A 1 MiB disk, and a config partition of 256 KiB at sector 40.
+        std::fs::write(dir.join("image"), image_of("config", 2048, 40, 551)).unwrap();
+        std::fs::write(dir.join("disk"), vec![0x5a; 1 << 20]).unwrap();
+        let open = |name: &str| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join(name))
+                .unwrap()
+        };
+        let long = format!("kith.hostname={}", "a".repeat(64 << 10));
+        let why = write(&mut open("image"), &mut open("disk"), &long, |_| ()).unwrap_err();
+        assert!(why.contains("longer than"), "{why}");
+        assert!(std::fs::read(dir.join("disk")).unwrap().iter().all(|byte| *byte == 0x5a), "the disk was touched");
+        let under = format!("kith.hostname={}", "a".repeat((64 << 10) - 1 - "kith.hostname=".len()));
+        assert_eq!(under.len(), (64 << 10) - 1);
+        write(&mut open("image"), &mut open("disk"), &under, |_| ()).unwrap();
+        let wrote = std::fs::read(dir.join("disk")).unwrap();
+        let at = 40 * 512;
+        assert_eq!(&wrote[at..at + under.len()], under.as_bytes(), "the config was cut or moved");
+        assert!(wrote[at + under.len()..at + (64 << 10)].iter().all(|byte| *byte == 0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A reused disk: what it held past the image (an older install's state, someone's
