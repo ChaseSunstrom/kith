@@ -4179,6 +4179,8 @@ mod tests {
         a.labels.insert("pool".into(), "web".into());
         let gone = step(&with_status(spec.clone(), status), None, std::slice::from_ref(&a), 200);
         assert_eq!(gone.status["of"], json!("next@1"), "{:?}", gone.status);
+        // The release-missing branch puts back the cordon the plan put on and the Node does not show.
+        assert!(gone.cordon.contains(&("a".to_string(), true)), "{:?}", gone.cordon);
         let back = step(
             &with_status(spec, gone.status.clone().into()),
             Some(("2", "next@1")),
