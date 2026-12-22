@@ -83,17 +83,17 @@ fn string(s: &str, indent: usize) -> String {
 
 /// A JSON string is a valid YAML double-quoted scalar.
 fn quoted(s: &str) -> String {
-    escape_c1(&serde_json::to_string(s).expect("strings always serialize"))
+    escape_controls(&serde_json::to_string(s).expect("strings always serialize"))
 }
 
-/// The C1 controls (U+0080 to U+009F) as `\uXXXX` escapes: JSON leaves them as they are, and
-/// U+009B starts a sequence on an 8-bit terminal. They are never JSON or YAML syntax, so the
+/// DEL and the C1 controls (U+007F to U+009F) as `\uXXXX` escapes: JSON leaves them as they are,
+/// and U+009B starts a sequence on an 8-bit terminal. They are never JSON or YAML syntax, so the
 /// escape changes only the text of a string.
-pub fn escape_c1(text: &str) -> String {
+pub fn escape_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
-            '\u{80}'..='\u{9f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            '\u{7f}'..='\u{9f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
             _ => out.push(c),
         }
     }
