@@ -100,9 +100,33 @@ def test_a_row_is_one_line():
     assert "\n" not in line and line.endswith("k3s max_pods=110"), line
 
 
-def test_the_raw_line_is_written_with_printf():
+def only_block(text, nth):
+    """The KITH_COMPARE_ONLY block of compare.sh, from its `if` to the `fi` at its own indent: kith's is the first, k3s's the second."""
+    lines = text.splitlines(keepends=True)
+    start = [i for i, line in enumerate(lines) if line == '    if [ -n "${KITH_COMPARE_ONLY:-}" ]; then\n'][nth]
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == "    fi\n")
+    return "".join(lines[start:end + 1])
+
+
+def run_block(block, raw, **values):
+    """Runs the block as a function, as compare.sh does, with its raw file and the row it is given; `bash -O xpg_echo`
+    makes echo read \\n as a newline, as dash's echo does (dash is not installed here)."""
+    script = "note() { :; }\nf() {\n" + block + "}\nf\n"
+    env = {**os.environ, **values, "raw": raw, "KITH_COMPARE_ONLY": "1"}
+    subprocess.run(["bash", "-O", "xpg_echo", "-c", script], env=env, check=True)
+
+
+def test_the_compare_only_rows_are_one_raw_line_each():
+    # Both blocks write the row with printf: a JSON limit's \n escape must stay two characters in the raw file.
     compare = open(os.path.join(HERE, "compare.sh")).read()
-    assert 'echo "k3s tried' not in compare and 'echo "kith tried' not in compare, "dash's echo turns the JSON's \\n into a newline"
+    out = sw.run(Fake(fail=ValueError("a\nb")), "k3s", {})
+    for nth, var, prefix in ((0, "said", "kith tried "), (1, "more", "k3s tried ")):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = os.path.join(tmp, "raw")
+            run_block(only_block(compare, nth), raw, **{var: json.dumps(out)})
+            with open(raw) as f:
+                lines = f.read().splitlines()
+        assert len(lines) == 1 and json.loads(lines[0][len(prefix):]) == out, (prefix, lines)
 
 
 def test_a_newline_in_the_limit_is_one_raw_line():
