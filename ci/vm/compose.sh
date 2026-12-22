@@ -1,6 +1,5 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2154 # (names the driver and its parts share)
-# shellcheck disable=SC2015 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test compose: it runs inside the driver's shell, with its
 # variables and functions; not a script to run alone.
 # (The tools the docker half needs are checked before the kith half runs, as ci/compare.sh checks its own.)
@@ -36,7 +35,7 @@ json.dump(found, sys.stdout)
         every=y
         for pair in $names; do
             name=${pair%%:*} count=${pair#*:}
-            line=$(units Workload "$name") && [ "${line%% *}" = "$count" ] || { every=''; unready="$name: $line"; }
+            if line=$(units Workload "$name") && [ "${line%% *}" = "$count" ]; then :; else every=''; unready="$name: $line"; fi
         done
         [ -z "$every" ] || break
         waited=$((waited + 1))
@@ -83,7 +82,7 @@ EOF
         any GET "/v1/logs/Job/default/ask-$ask" >"$work/$tag-ask-$ask.out" 2>/dev/null || true
         printf '%s\n' "$line" | grep -q succeeded || fail "the Job ask-$ask did not succeed: $line: $(cat "$work/$tag-ask-$ask.out")"
         ! grep -q 'failed: ' "$work/$tag-ask-$ask.out" || fail "the Job asking for $ask was not always answered: $(cat "$work/$tag-ask-$ask.out")"
-        grep -q 'HTTP/1.0 200 OK' "$work/$tag-ask-$ask.out" && grep -q "$want-0" "$work/$tag-ask-$ask.out" || fail "the name $ask was not answered by $want-0: $(cat "$work/$tag-ask-$ask.out")"
+        if grep -q 'HTTP/1.0 200 OK' "$work/$tag-ask-$ask.out" && grep -q "$want-0" "$work/$tag-ask-$ask.out"; then :; else fail "the name $ask was not answered by $want-0: $(cat "$work/$tag-ask-$ask.out")"; fi
     done
 }
 # docker compose up of the same media file, on an Alpine machine of its own (KITH_E2E=1): docker as
@@ -101,7 +100,7 @@ dock() {
     fi
     [ "$(sha512sum "$img" | cut -d ' ' -f 1)" = '8d756f6fc7653daa4fb4e2e213d8a66007bcb1e5a846e28891af62c47b90685c694486c2746099ad99e9e8f5278db76b69d11dfe1e9361aa4c8406df16929a9c' ] || fail "$img is not the Alpine image ci/compare.sh names (remove it to fetch it again)"
     # The test pod as an image docker can import: its binary at /bin/pod, as the compose file runs it.
-    mkdir -p "$work/dock/bin" && cp "$work/pod" "$work/dock/bin/pod" && tar -C "$work/dock" -cf "$work/dock.tar" bin || fail "the test pod was not put in a tar"
+    if mkdir -p "$work/dock/bin" && cp "$work/pod" "$work/dock/bin/pod" && tar -C "$work/dock" -cf "$work/dock.tar" bin; then :; else fail "the test pod was not put in a tar"; fi
     ssh-keygen -q -t ed25519 -N '' -f "$work/dock-id" || fail "ssh-keygen could not make the docker machine's key"
     mkdir "$work/dock-seed"
     printf 'instance-id: dock\nlocal-hostname: dock\n' >"$work/dock-seed/meta-data"
@@ -110,7 +109,9 @@ dock() {
     xorriso -as mkisofs -quiet -V cidata -J -r -o "$work/dock-seed.iso" "$work/dock-seed" 2>/dev/null || fail "xorriso could not make the docker machine's seed"
     qemu-img create -q -f qcow2 -b "$img" -F qcow2 "$work/dock.qcow2" 8G || fail "qemu-img could not make the docker machine's disk"
     # (The kith node goes first: this machine is the only one running while docker is timed.)
+    # shellcheck disable=SC2086 # ($vms is a list of pids: split on purpose)
     kill $vms 2>/dev/null || true
+    # shellcheck disable=SC2086 # ($vms is a list of pids: split on purpose)
     wait $vms 2>/dev/null || true
     vms=''
     # (Installing and three runs take longer than the kith machines' time.)

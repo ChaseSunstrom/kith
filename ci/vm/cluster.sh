@@ -1,6 +1,5 @@
 # shellcheck shell=sh
 # shellcheck disable=SC1091,SC2034,SC2154 # (names the driver and its parts share)
-# shellcheck disable=SC2086 # (as the script had them before it was cut)
 # Sourced by ci/vm.sh for --test rollout and the tests on a cluster of nodes: it runs inside the driver's shell, with its
 # variables and functions; not a script to run alone.
         for tool in curl python3 xxd; do
@@ -257,6 +256,7 @@
                 # user's directory is not its own. `unshare -r` makes this user root, to mkfs.)
                 as_root=''
                 [ "$test" != kube ] || as_root='unshare -r'
+                # shellcheck disable=SC2086 # ($project is nothing, or the mkfs options of quota: split on purpose)
                 $as_root mkfs.ext4 -q -d "$work/seed" -E root_owner=0:0 $project "$work/state.img" "$((state_sectors / 2))k" >&2
             fi
             read -r state_start state_sectors <"$work/state.at"
@@ -358,6 +358,7 @@ EOF
             [ -f "$work/n$1.raw" ] || { cp "$base/kith-os.raw" "$work/n$1.raw" && seed "$work/n$1.raw"; }
             lanport=$((port + 8))
             [ "$test$1" != home4 ] || lanport=$((port + 9)) # (the bridge's other side)
+            # shellcheck disable=SC2086 # ($dumps, $ports and $guest are lists of QEMU options: split on purpose)
             timeout --foreground "$time" qemu-system-x86_64 -enable-kvm -cpu host -m 512 -smp 2 -display none \
                 -machine q35 -bios "$firmware" -drive "file=$work/n$1.raw,format=raw,if=virtio" -device qemu-xhci,id=usb \
                 -netdev "socket,id=lan,mcast=230.0.0.1:$lanport,localaddr=127.0.0.1" -device "virtio-net-pci,netdev=lan,mac=52:54:00:00:09:0$1" \
@@ -443,7 +444,11 @@ EOF
             python3 -I "$root/ci/lan_bridge.py" $((port + 8)) $((port + 9)) "$work/cut" 2>"$work/bridge.err" &
             vms="$vms $!"
         fi
+        # (mesh: n1's LAN card kept, for mesh.sh to read what the nodes carried between them (T-1317). n1 only: the
+        # file name is shared, and n2 would write to it too.)
+        [ "$test" != mesh ] || dumps="-object filter-dump,id=lan-dump,netdev=lan,file=$work/lan.pcap"
         node 1 "--claim ${first:-}"
+        [ "$test" != mesh ] || dumps=''
         net_restrict=$keep
         tries=0
         until token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/n1.log" 2>/dev/null) && [ -n "$token" ] \
