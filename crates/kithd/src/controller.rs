@@ -1343,6 +1343,30 @@ fn retry_due(tried: Option<Instant>) -> bool {
     tried.is_none_or(|at| at.elapsed() >= STOP_RETRY)
 }
 
+/// What the held loop does with an adopted unit nothing wants under its mark.
+#[derive(Debug, PartialEq)]
+enum HeldStep {
+    /// Kept: it is held by an update still going, runs, and its pod is taken back.
+    Keep,
+    /// Stopped: it is not held, its pod could not be taken back, or it has ended (a unit that
+    /// ended answers nobody); a stop that failed before is tried again once its retry is due.
+    Stop,
+    /// Left for the next pass: a stop that failed too lately to be tried again.
+    Wait,
+}
+
+/// The keep-or-stop choice for an adopted unit: `held` by an update, `ended` (its process is gone),
+/// `adopted` (its pod taken back, which a held unit needs), `retry` (its last failed stop is due).
+fn held_step(held: bool, ended: bool, adopted: bool, retry: bool) -> HeldStep {
+    if held && !ended && adopted {
+        HeldStep::Keep
+    } else if retry {
+        HeldStep::Stop
+    } else {
+        HeldStep::Wait
+    }
+}
+
 /// The pods of the adopted units `ids` that are [`held`]: they answer without a slot, so they are
 /// taken back and kept like the pods of the slots.
 fn held_pods<'a>(
@@ -2048,10 +2072,12 @@ impl Controller {
         // status: it only answers till its replacement does. Its pod is taken back here, as a slot's
         // is where it starts (no rule of its pod's link, no Service could reach it), and kept below.
         let mut unwanted: Vec<String> = Vec::new();
-        for (id, (handle, was)) in &self.adopted {
+        for (id, (handle, was)) in self.adopted.iter_mut() {
             if !wanted.get(id).is_none_or(|new| &mark(new) != was) {
                 continue;
             }
+            // (A held unit whose process ended answers nobody: it is stopped, and its pod with it.)
+            let ended = !matches!(handle.try_wait(), Ok(None));
             // Its pod is taken back with its owner's egress rules, as a slot's is.
             let adopt = |pod: &str, owner: &str| {
                 let egress = {
@@ -2069,14 +2095,17 @@ impl Controller {
             };
             // (One whose pod cannot be taken back answers nobody: stopped, as if not held.)
             let holder = held_by(&self.surging, &wanted, id);
-            let kept = holder.is_some()
-                && match nix::unistd::getuid().is_root() {
-                    true => adopt(pod_of_unit(id), holder.unwrap_or_default())
+            let adopted = match (holder, ended) {
+                (Some(holder), false) => match nix::unistd::getuid().is_root() {
+                    true => adopt(pod_of_unit(id), holder)
                         .inspect_err(|e| eprintln!("kithd: {id}: {e}"))
                         .is_ok(),
                     false => true,
-                };
-            if !kept && retry_due(self.stuck.get(id).copied()) {
+                },
+                _ => false,
+            };
+            let step = held_step(holder.is_some(), ended, adopted, retry_due(self.stuck.get(id).copied()));
+            if step == HeldStep::Stop {
                 unwanted.push(id.clone());
             }
         }
@@ -4342,6 +4371,30 @@ mod tests {
         let held = pulling(None, "a", false, &unit, Some(vast)).unwrap();
         assert_eq!(held["containers"][0]["pull"]["bytesTotal"], 1u64 << 50, "{held}");
         assert_eq!(held["containers"][0]["pull"]["layers"], 1u64 << 16, "{held}");
+    }
+
+    /// A held unit that is alive and whose pod is taken back is kept; one whose process ended is
+    /// stopped even though its pod could be taken back; a failed stop waits for `STOP_RETRY` before it
+    /// is tried again; and a unit not held is stopped.
+    #[test]
+    fn held_step_stops_an_ended_held_unit_and_keeps_a_live_one() {
+        assert_eq!(held_step(true, false, true, false), HeldStep::Keep);
+        assert_eq!(
+            held_step(true, true, true, true),
+            HeldStep::Stop,
+            "an ended unit is kept"
+        );
+        assert_eq!(held_step(true, true, true, false), HeldStep::Wait);
+        assert_eq!(
+            held_step(true, false, false, false),
+            HeldStep::Wait,
+            "a stop that failed is retried at once"
+        );
+        assert_eq!(held_step(true, false, false, true), HeldStep::Stop);
+        assert_eq!(held_step(false, false, false, true), HeldStep::Stop);
+        // (A stop that failed a moment ago waits for STOP_RETRY; one never tried is due.)
+        assert!(!retry_due(Some(Instant::now())));
+        assert!(retry_due(None));
     }
 
     /// The status a pull writes is sent as a report of this node (`own_writes`), which `worker::report`

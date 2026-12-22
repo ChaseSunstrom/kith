@@ -335,6 +335,8 @@ impl Pods {
         self.told.retain(|id, _| wanted(id));
         let idle = |spare: &Spare| spare.used.is_some_and(|at| at.elapsed() > SPARE_IDLE);
         self.spares.retain(|id, spare| wanted(id) && !idle(spare));
+        // (A record of a pod this node never took back is not in `made`: it goes with the others.)
+        sweep_records(Path::new(RECORDS), &wanted);
         self.made.retain(|id, pod| {
             let kept = wanted(id);
             if !kept {
@@ -1138,6 +1140,16 @@ const FIRST: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long a connection of a published port is kept with nothing passed either way.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Removes each record in `dir` whose pod `wanted` does not name (a record is the pod's word, as
+/// the node took it, for a kithd that starts again: one of a pod let go is not wanted).
+fn sweep_records(dir: &Path, wanted: &dyn Fn(&str) -> bool) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !wanted(&entry.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Pass each connection to `at` on to `to` through a socket `to_pod` makes, each given
 /// `first`, then `idle` (see [`FIRST`]), and room of `node`'s past the port's own.
 async fn connections(
@@ -1868,6 +1880,27 @@ mod tests {
         relay.abort();
         read.expect("the half-closed connection hung").unwrap();
         assert_eq!(answer, b"last words");
+    }
+
+    /// The record sweep removes the records of the pods not wanted (one never taken back too), and
+    /// no other file: a record of a wanted pod stays for a kithd that starts again.
+    #[test]
+    fn sweep_records_removes_only_the_records_of_unwanted_pods() {
+        let dir = std::env::temp_dir().join(format!("kith-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in ["kept", "let-go", "never-taken"] {
+            std::fs::write(dir.join(id), "1 - 10.0.0.1").unwrap();
+        }
+        std::fs::create_dir(dir.join("a-directory")).unwrap();
+        sweep_records(&dir, &|id| id == "kept" || id == "a-directory");
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, ["a-directory", "kept"]);
     }
 
     /// A root part that, while it makes sockets in the pod's namespace, has the pod let go
