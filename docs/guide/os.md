@@ -374,7 +374,7 @@ in that state, which is not open when the stick is read. Use the cluster's updat
 ### What an update keeps: the format of the store
 
 ```sh
-cargo test -p kith-store format        # this build reads a state written in formats 1 to 5
+cargo test -p kith-store format        # this build reads a state written in formats 1 to 8
 ```
 
 A node's copy of the cluster's resources is two files in its state, `raft/log.redb` and
@@ -387,8 +387,11 @@ leader's log names who it waits for and every node orders hosts as before; a nod
 or never updated, holds the mark back. From the entry on, a kithd from before refuses the
 files. So:
 
-1. Before updating, back the store up: stop a control node's kithd, copy the `raft/` directory
-   of its state, and start it again.
+1. Before updating, back the store up on **every voter**, one at a time.
+   Record the voter names and the current store format. Stop kithd on one voter, copy its entire
+   `raft/` directory and label the copy with that node's name. Restart kithd and
+   wait for that voter to catch up before stopping the next. Keep the copies
+   together as one backup. Finish this step before starting the first update.
 2. Update one node at a time. Until the last is updated, any can be put back on its old kithd.
 3. Half a minute or less after the last answers, the leader says `the store keeps from now on
    when each resource was first made`, and there is no going back short of that backup. A
@@ -409,8 +412,9 @@ files. So:
    the checks on a node's own signed writes.
 8. Format 7 starts at `MarkWitnessed`. Under required signing, sign the full list
    of voters in the Cluster immediately after the mark. See [voter changes](cluster.md).
-   After the mark, use a build that reads format 7 or recover from the backup
-   made before the upgrade. A trial slot holds back each mark.
+   After this mark, rolling back to a build that cannot read format 7 requires
+   the saved copies from before the update. Follow the whole-cluster recovery
+   steps below. A trial slot holds back each mark.
 9. Format 8 starts at `MarkHooks`. Release deletion now runs the recorded
    [delete hooks](packages.md). Once the mark is in the log, rolling back
    requires a build that reads format 8 or the backup from before the upgrade.

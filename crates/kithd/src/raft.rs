@@ -250,23 +250,59 @@ async fn append(
     State(shared): State<Arc<Shared>>,
     Json(mut rpc): Json<AppendEntriesRequest<TypeConfig>>,
 ) -> Result<Answer<AppendEntriesResponse<NodeId>>, (StatusCode, String)> {
-    let turn = shared.replication.clone().lock_owned().await;
+    use kith_store::PreviewError;
+    let payload = !rpc.entries.is_empty();
+    let batch = if payload {
+        Some(shared.replication.clone().lock_owned().await)
+    } else {
+        None
+    };
+    let turn = (batch, shared.append_turn.clone().lock_owned().await);
     let mut missing = false;
-    if !rpc.entries.is_empty() {
-        missing = !shared
-            .store
-            .lock()
-            .expect("nothing panics holding the store")
-            .preview(&shared.local_log, rpc.prev_log_id, &rpc.entries, &shared.entry_check)
-            .map_err(|why| (StatusCode::FORBIDDEN, why))?;
-        if missing {
-            // Give Raft the leader's vote and prefix, but never a configuration
-            // we could not check, even if the prefix arrives in the meantime.
-            rpc.entries.clear();
+    let mut repair = None;
+    if payload {
+        let preview = shared.store.lock().expect("nothing panics holding the store").preview(
+            &shared.local_log,
+            rpc.prev_log_id,
+            &rpc.entries,
+            &shared.entry_check,
+        );
+        match preview {
+            Ok(true) => {}
+            Ok(false) => {
+                // Negotiate the prefix without admitting an unchecked configuration.
+                missing = true;
+                rpc.entries.clear();
+                rpc.leader_commit = None;
+            }
+            Err(PreviewError::Backlog) => {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, PreviewError::Backlog.to_string()));
+            }
+            Err(PreviewError::Rejected(why)) => return Err((StatusCode::FORBIDDEN, why)),
+            Err(PreviewError::Different(id)) => {
+                // Preview already ruled out applied and durably committed entries.
+                // Check the core too: its commit point may be ahead of storage.
+                let committed = match shared.raft.with_raft_state(|s| s.committed).await {
+                    Ok(point) => point,
+                    Err(fatal) => return Ok(Json(Err(fatal.into()))),
+                };
+                if id.index == 0 || id.leader_id.term == 0 || committed.is_some_and(|c| c.index >= id.index) {
+                    return Err((StatusCode::FORBIDDEN, PreviewError::Different(id).to_string()));
+                }
+                // OpenRaft compares IDs alone. Signal the mismatch locally with
+                // the reserved initial term at this nonzero index. Its normal
+                // prefix check validates the vote, rechecks the commit boundary,
+                // and rolls back both log and effective membership together.
+                // This call must neither append nor advance the commit point.
+                repair = Some(id);
+                rpc.prev_log_id = Some(kith_store::openraft::LogId::new(Default::default(), id.index));
+                rpc.entries.clear();
+                rpc.leader_commit = None;
+            }
         }
     }
     let from = rpc.vote.leader_id().voted_for();
-    let mut answer = if rpc.entries.is_empty() {
+    let mut answer = if !payload {
         shared.raft.append_entries(rpc).await
     } else {
         // The peer can disconnect after dispatch. Keep the turn in the
@@ -279,6 +315,19 @@ async fn append(
         .await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Raft append stopped".into()))?
     };
+    if let Some(id) = repair {
+        match answer {
+            Ok(AppendEntriesResponse::Conflict) => eprintln!(
+                "kithd: inconsistent Raft entry {} in term {}! Discarding the uncommitted suffix and requesting it again",
+                id.index, id.leader_id.term
+            ),
+            // If it committed in the meantime the core left it alone.
+            Ok(AppendEntriesResponse::Success | AppendEntriesResponse::PartialSuccess(_)) => {
+                return Err((StatusCode::FORBIDDEN, PreviewError::Different(id).to_string()));
+            }
+            _ => {}
+        }
+    }
     if missing
         && matches!(
             answer,
@@ -1876,8 +1925,13 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             _ => "the rules for this store version",
         };
         // Stay on this leader. Forwarding to a new one would lose its turn.
-        let marked = shared.write(command).await;
-        marked.map_err(|e| format!("moving the store to format {wanted}: {e}"))?;
+        if !shared
+            .write_here(command)
+            .await
+            .map_err(|e| format!("moving the store to format {wanted}: {e}"))?
+        {
+            return Ok(());
+        }
         eprintln!("kithd: the store keeps from now on {what} (format {wanted}: an older kithd does not read it)");
         return Ok(());
     }
@@ -3170,9 +3224,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_heartbeat_can_finish_during_snapshot_install() {
+        let (shared, _) = leading("heartbeat-during-snapshot", &[]).await;
+        let _snapshot = shared.replication.lock().await;
+        let heartbeat = AppendEntriesRequest {
+            vote: Default::default(),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        };
+        // A batch already queued for the snapshot must not hold the
+        // append lock. Poll it once before sending the heartbeat.
+        let batch = append(
+            State(shared.clone()),
+            Json(AppendEntriesRequest {
+                vote: Default::default(),
+                prev_log_id: None,
+                entries: vec![kith_store::openraft::Entry {
+                    log_id: Default::default(),
+                    payload: kith_store::openraft::EntryPayload::Blank,
+                }],
+                leader_commit: None,
+            }),
+        );
+        tokio::pin!(batch);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut batch)
+                .await
+                .is_err()
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), append(State(shared.clone()), Json(heartbeat))).await;
+        assert!(matches!(result, Ok(Ok(_))), "an idle heartbeat waited for the snapshot");
+    }
+
+    #[tokio::test]
+    async fn a_new_leader_can_repair_a_different_uncommitted_record_only() {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        use kith_store::openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftLogReader, Vote};
+        let ca = pki::Ca::create().unwrap();
+        let x = shared_with("local-log-x", node(&ca, "first"), &[]).await;
+        let y = shared_with("local-log-y", node(&ca, "second"), &[]).await;
+        let base = LogId::default();
+        let id = LogId::new(CommittedLeaderId::new(1, 7), 1);
+        let record = |name: &str| Entry::<TypeConfig> {
+            log_id: id,
+            payload: EntryPayload::Normal(Command::Apply {
+                resources: vec![map(name)],
+                at: 1,
+            }),
+        };
+        // Construct two local stores with one common prefix. Neither
+        // replica has committed the last record.
+        for (state, name) in [(&x, "x"), (&y, "y")] {
+            let rpc = AppendEntriesRequest {
+                vote: Vote::new_committed(1, 7),
+                prev_log_id: None,
+                entries: vec![
+                    Entry {
+                        log_id: base,
+                        payload: EntryPayload::Blank,
+                    },
+                    record(name),
+                ],
+                leader_commit: Some(base),
+            };
+            let answer = state.raft.append_entries(rpc).await.unwrap();
+            assert!(matches!(answer, AppendEntriesResponse::Success));
+        }
+        let vote = Vote::new_committed(2, x.raft.metrics().borrow().id);
+        let send = |state: &Arc<Shared>, name: &str| {
+            append(
+                State(state.clone()),
+                Json(AppendEntriesRequest {
+                    vote,
+                    prev_log_id: Some(base),
+                    entries: vec![record(name)],
+                    leader_commit: Some(id),
+                }),
+            )
+        };
+        assert!(matches!(
+            send(&x, "x").await,
+            Ok(Json(Ok(AppendEntriesResponse::Success)))
+        ));
+        let answer = send(&y, "x").await;
+        assert!(
+            matches!(answer, Ok(Json(Ok(AppendEntriesResponse::Conflict)))),
+            "Raft must discard only the uncommitted suffix"
+        );
+        assert!(y.local_log.clone().try_get_log_entries(1..).await.unwrap().is_empty());
+        assert!(matches!(
+            send(&y, "x").await,
+            Ok(Json(Ok(AppendEntriesResponse::Success)))
+        ));
+        for state in [&x, &y] {
+            state
+                .raft
+                .wait(Some(Duration::from_secs(5)))
+                .applied_index_at_least(Some(1), "first record committed")
+                .await
+                .unwrap();
+            assert!(holds(state, "ConfigMap/default/x"));
+            assert!(!holds(state, "ConfigMap/default/y"));
+        }
+        assert!(send(&y, "y").await.is_err(), "an applied record must remain unchanged");
+        assert_eq!(y.local_log.clone().try_get_log_entries(1..).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn concurrent_appends_wait_for_the_same_replication_turn() {
         let (shared, _ca) = leading("append-turn", &[]).await;
-        let held = shared.replication.lock().await;
+        let held = shared.append_turn.lock().await;
         let request = || AppendEntriesRequest {
             vote: Default::default(),
             prev_log_id: None,

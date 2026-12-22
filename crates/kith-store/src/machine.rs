@@ -78,7 +78,9 @@ impl State {
 
     /// Preview a contiguous batch starting at or before the next unapplied entry.
     pub fn check_append(&self, entries: &[Entry<TypeConfig>], check: &crate::Check) -> Result<(), String> {
-        self.preview_membership(None, entries, check).map(drop)
+        self.preview_membership(None, entries, check)
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// OpenRaft uses a configuration before apply. Include local entries between
@@ -89,15 +91,20 @@ impl State {
         prev: Option<LogId<u64>>,
         entries: &[Entry<TypeConfig>],
         check: &crate::Check,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, crate::PreviewError> {
         let mut expected = prev.map_or(Some(0), |id| id.index.checked_add(1));
         for entry in entries {
             if expected != Some(entry.log_id.index) {
-                return Err("append entries must immediately follow their prefix".into());
+                return Err(crate::PreviewError::Rejected(
+                    "append entries must immediately follow their prefix".into(),
+                ));
             }
             expected = entry.log_id.index.checked_add(1);
         }
         let start = entries.partition_point(|entry| self.applied.is_some_and(|id| entry.log_id.index <= id.index));
+        // A retained applied record may be checked but never replaced.
+        log.check_overlap(&entries[..start])
+            .map_err(|e| crate::PreviewError::Rejected(e.to_string()))?;
         let fresh = &entries[start..];
         if fresh.is_empty() {
             return Ok(true);
@@ -119,7 +126,7 @@ impl State {
         prefix: Option<(&crate::Log, LogId<u64>)>,
         entries: &[Entry<TypeConfig>],
         check: &crate::Check,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, crate::PreviewError> {
         let applied = self.index();
         let Some(last) = entries
             .iter()

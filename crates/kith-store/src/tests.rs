@@ -1,4 +1,4 @@
-use crate::{Command, Done, Log, Machine, TypeConfig, came_in, node_id, reported, run};
+use crate::{Command, Done, Log, Machine, PreviewError, TypeConfig, came_in, node_id, reported, run};
 use kith_api::store::{Error, Store};
 use openraft::StorageError;
 use openraft::testing::{StoreBuilder, Suite};
@@ -3198,7 +3198,7 @@ fn membership_after_an_unapplied_decision_uses_the_local_log_prefix() {
         for reply in machine.apply(fixture_7_entries()).await.unwrap() {
             reply.unwrap();
         }
-        let view = machine.state.lock().unwrap();
+        let view = machine.state.lock().unwrap().clone();
         let incoming = [next];
         let preview = |prev| view.preview(&log, Some(prev), &incoming, &any()).unwrap();
         assert!(!preview(id(32)), "Raft needs to back up first");
@@ -3222,7 +3222,19 @@ fn membership_after_an_unapplied_decision_uses_the_local_log_prefix() {
             },
             incoming[0].clone(),
         ];
-        assert!(view.preview(&log, Some(id(31)), &overlap, &any()).is_err());
+        assert!(matches!(
+            view.preview(&log, Some(id(31)), &overlap, &any()),
+            Err(PreviewError::Different(other)) if other == id(32)
+        ));
+        // The log may commit before apply catches up. A retransmission
+        // must never discard the committed copy during this window.
+        use openraft::storage::RaftLogStorage;
+        log.clone().save_committed(Some(id(32))).await.unwrap();
+        assert!(matches!(
+            view.preview(&log, Some(id(31)), &overlap, &any()),
+            Err(PreviewError::Rejected(_))
+        ));
+        assert!(preview(id(32)));
         assert!(view.preview(&log, None, &incoming, &any()).is_err());
         let zero = Entry {
             log_id: id(0),
@@ -3448,4 +3460,90 @@ fn install_snapshot_compares_the_position_before_replacing_the_file() {
         assert_eq!(replica.state.lock().unwrap().index(), index);
         assert_eq!(std::fs::read(dir.0.join("snapshot.json")).unwrap(), before);
     });
+}
+
+#[test]
+fn catchup_keeps_a_verified_withdrawal_when_creation_aged_out() {
+    use openraft::storage::RaftStateMachine;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let dir = Scratch::new();
+    let mut machine = Machine::open(&dir.0, Arc::new(|_| {}), any()).unwrap();
+    let mut temporary = required_cluster();
+    temporary.metadata.name = "temporary".into();
+    temporary.spec["voters"] = serde_json::json!(["n1"]);
+    let entry = |i: u64, command: Command| Entry {
+        log_id: LogId::new(CommittedLeaderId::new(6, 7), i),
+        payload: EntryPayload::Normal(timed(signed("local socket", 1900, i as u8, command), 1800)),
+    };
+    let apply = |i, r| {
+        entry(
+            i,
+            Command::Apply {
+                resources: vec![r],
+                at: 1800,
+            },
+        )
+    };
+    block(async {
+        for reply in machine.apply(fixture_7_entries()).await.unwrap() {
+            reply.unwrap();
+        }
+        let before = machine.state.lock().unwrap().clone();
+        let delete = entry(33, Command::Delete { key: temporary.key() });
+        for reply in machine.apply([apply(32, temporary), delete]).await.unwrap() {
+            reply.unwrap();
+        }
+        let role: kith_api::Resource = serde_json::from_value(serde_json::json!({
+            "apiVersion":kith_api::API_VERSION,"kind":"Role","metadata":{"name":"visitor"},"spec":{"rules":[]}
+        }))
+        .unwrap();
+        for reply in machine
+            .apply((34..=34 + kith_api::store::HISTORY_LIMIT as u64).map(|i| apply(i, role.clone())))
+            .await
+            .unwrap()
+        {
+            reply.unwrap();
+        }
+        let mut next = machine.state.lock().unwrap().clone();
+        let policy = next.voter_policy();
+        assert!(before.store.get("Cluster/temporary").is_none());
+        crate::authority::check_snapshot(&before, &mut next, &any()).unwrap();
+        assert!(next.store.get("Cluster/temporary").is_none());
+        assert_eq!(next.voter_policy(), policy);
+    });
+}
+
+#[test]
+fn catchup_backpressure_is_distinct_from_a_missing_prefix() {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let dir = Scratch::new();
+    let log = Log::open(&dir.0.join("log.redb")).unwrap();
+    let end = LogId::new(CommittedLeaderId::new(6, 7), 65_537);
+    assert!(!log.prefix(1, end, |_| Ok(())).unwrap());
+    log.put([Entry {
+        log_id: end,
+        payload: EntryPayload::Blank,
+    }])
+    .unwrap();
+    assert!(
+        matches!(log.prefix(1, end, |_| Ok(())), Err(PreviewError::Backlog)),
+        "the leader needs to retry the same prefix"
+    );
+}
+
+#[test]
+fn catchup_resends_precise_floats_without_a_spurious_difference() {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let dir = Scratch::new();
+    let log = Log::open(&dir.0.join("log.redb")).unwrap();
+    let values: Vec<_> = (1..=256).map(|step| f64::from_bits(1.0_f64.to_bits() + step)).collect();
+    let status = serde_json::json!({"samples":values});
+    let entry = Entry::<TypeConfig> {
+        log_id: LogId::new(CommittedLeaderId::new(6, 7), 32),
+        payload: EntryPayload::Normal(Command::Status {
+            statuses: vec![("Node/reader".into(), Some(status))],
+        }),
+    };
+    log.put([entry.clone()]).unwrap();
+    log.check_overlap(&[entry]).unwrap();
 }

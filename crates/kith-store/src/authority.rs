@@ -240,7 +240,15 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
         let store = expected.to_mut();
         (check)(store, request, *leader).map_err(|e| format!("snapshot access at {index}: {e}"))?;
         store.entry(index);
-        crate::run(store, request.as_ref().clone()).map_err(|e| format!("snapshot access at {index}: {e}"))?;
+        // The earlier create may have aged out. Run the verified envelope
+        // in full so its nonce and proposal time are still recorded. Only
+        // an already absent target of this exact Delete has the desired result.
+        match crate::run(store, request.as_ref().clone()) {
+            Ok(_) => {}
+            Err(kith_api::store::Error::NotFound(missing)) if matches!(command.as_ref(), Command::Delete {key} if *key == missing && store.get(key).is_none()) =>
+                {}
+            Err(e) => return Err(format!("snapshot access at {index}: {e}")),
+        }
         store.entry(0);
         verified.record(index, *leader, request.clone());
         if !known_from && verified.voters(&expected).as_ref() == from {

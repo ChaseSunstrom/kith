@@ -18,6 +18,32 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
 type Failed = StorageError<u64>;
 
+/// A missing prefix calls for negotiation. A backed-up state machine
+/// needs time instead. An unequal retained record needs Raft's conflict
+/// handling and may only be discarded above the committed index.
+#[derive(Debug)]
+pub enum PreviewError {
+    Rejected(String),
+    Backlog,
+    Different(LogId<u64>),
+}
+
+impl From<String> for PreviewError {
+    fn from(why: String) -> Self {
+        Self::Rejected(why)
+    }
+}
+
+impl std::fmt::Display for PreviewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(why) => f.write_str(why),
+            Self::Backlog => f.write_str("waiting for the local store to apply the retained prefix"),
+            Self::Different(id) => write!(f, "entry {} differs from its retained log ID", id.index),
+        }
+    }
+}
+
 fn reading(e: impl std::fmt::Display) -> Failed {
     StorageIOError::read_logs(AnyError::error(e)).into()
 }
@@ -86,7 +112,7 @@ impl Log {
     /// Raft retains entries at matching log IDs, including their payloads.
     /// Compare the overlap before admission, stopping at the first ID Raft
     /// will replace. A normal append reads only the first missing key.
-    pub(crate) fn check_overlap(&self, entries: &[Entry<TypeConfig>]) -> Result<(), String> {
+    pub(crate) fn check_overlap(&self, entries: &[Entry<TypeConfig>]) -> Result<(), PreviewError> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -104,7 +130,17 @@ impl Log {
             // Normalize defaults on older records through the same reader.
             let bytes = |e: &Entry<TypeConfig>| serde_json::to_vec(e).map_err(|e| read(&e));
             if bytes(&held)? != bytes(entry)? {
-                return Err(format!("entry {} differs from its retained log ID", entry.log_id.index));
+                let committed = self
+                    .meta::<Option<LogId<u64>>>("committed")
+                    .map_err(|e| read(&e))?
+                    .flatten();
+                if committed.is_some_and(|id| id.index >= entry.log_id.index) {
+                    return Err(PreviewError::Rejected(format!(
+                        "entry {} differs from the committed log",
+                        entry.log_id.index
+                    )));
+                }
+                return Err(PreviewError::Different(entry.log_id));
             }
         }
         Ok(())
@@ -117,7 +153,7 @@ impl Log {
         first: u64,
         last: LogId<u64>,
         mut visit: impl FnMut(Entry<TypeConfig>) -> Result<(), String>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, PreviewError> {
         let read = |e: &dyn std::fmt::Display| format!("reading the membership prefix: {e}");
         let txn = self.db.begin_read().map_err(|e| read(&e))?;
         let table = txn.open_table(LOG).map_err(|e| read(&e))?;
@@ -131,7 +167,7 @@ impl Log {
         // Backpressure while apply drains a very long queue. Heartbeats
         // still advance the commit point so the next attempt can proceed.
         if last.index - first >= 65_536 {
-            return Ok(false);
+            return Err(PreviewError::Backlog);
         }
         // Bound temporary space to one entry in addition to the final one.
         let mut wanted = first;

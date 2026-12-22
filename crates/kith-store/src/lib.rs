@@ -20,7 +20,7 @@ mod machine;
 mod tests;
 
 pub use authority::{ACCESS_KINDS, required};
-pub use log::Log;
+pub use log::{Log, PreviewError};
 pub use machine::{Machine, State};
 pub use openraft;
 

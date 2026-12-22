@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 kith-api = { workspace = true, features = ["signing"] }
 serde = { workspace = true, features = ["rc"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 openraft = { version = "0.9", default-features = false, features = ["serde", "storage-v2"] }
 redb = "4"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }

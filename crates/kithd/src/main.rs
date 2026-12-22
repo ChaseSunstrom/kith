@@ -327,8 +327,11 @@ pub struct Shared {
     /// Use the apply verifier before giving a membership change to Raft.
     pub entry_check: kith_store::Check,
     pub local_log: kith_store::Log,
-    /// One check and its Raft operation, including completed snapshot installs.
+    /// Serialize snapshot installation with batches that need a store preview.
     pub replication: Arc<tokio::sync::Mutex<()>>,
+    /// Serialize all appends, including heartbeats. Take after replication
+    /// so a batch queued for a snapshot cannot block a heartbeat.
+    pub append_turn: Arc<tokio::sync::Mutex<()>>,
     pub receiving: tokio::sync::Mutex<
         Option<kith_store::openraft::network::snapshot_transport::Streaming<kith_store::TypeConfig>>,
     >,
@@ -862,6 +865,7 @@ async fn replica(
         entry_check: access_sign::verifier(id, None),
         local_log: replica.log,
         replication: Arc::default(),
+        append_turn: Arc::default(),
         receiving: tokio::sync::Mutex::new(None),
         raft: replica.raft,
         changed,
