@@ -1832,7 +1832,7 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
         return Err(refuse(StatusCode::CONFLICT, why));
     }
     pki::valid_name(&request.name).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    // The spec of the Node this join writes first (below).
+    // The spec of the Node this join admits.
     let mut spec = match request.mesh {
         Some(_) => serde_json::json!({ "roaming": true }),
         None => serde_json::json!({}),
@@ -1933,29 +1933,6 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
         let why = "no node of this cluster is on the mesh (--mesh), and a node that roams is reached there";
         return Err(refuse(StatusCode::CONFLICT, why));
     }
-    // Its Node first, then its certificate, which says by which index of the store the Node
-    // was there (`unheard`). The Node admits nobody until `register` gives it a status. A Node
-    // that is there already is not written again: the index this store has applied is at or
-    // after the one it was made at, and that is the index it was there from.
-    let unavailable = |e| refuse(StatusCode::SERVICE_UNAVAILABLE, e);
-    let failed = |e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
-    let born = match resumed {
-        true => applied(&shared),
-        false => {
-            let node = serde_json::json!({
-                "apiVersion": kith_api::API_VERSION, "kind": "Node",
-                "metadata": { "name": request.name }, "spec": spec,
-            });
-            let resources = vec![serde_json::from_value(node).expect("a Node with a valid name")];
-            let at = kith_api::store::now();
-            let (_, born) = crate::raft::as_node(shared.write_at(Command::Apply { resources, at }))
-                .await
-                .map_err(unavailable)?;
-            born
-        }
-    };
-    let (cert, key) = ca.issue_born(&request.name, born).map_err(failed)?;
-    let print = pki::print_of(&cert).map_err(failed)?;
     // (What a roaming node says of itself on the mesh goes in with the rest: the other
     // nodes take it as a peer by this key, and it calls them.)
     let mut more = serde_json::Map::new();
@@ -1974,9 +1951,69 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
     }
     let address = address.to_string();
     let id = kith_store::node_id(&request.name);
-    register(&shared, &request.name, &address, id, &print, more.into())
-        .await
-        .map_err(unavailable)?;
+    let unavailable = |e| refuse(StatusCode::SERVICE_UNAVAILABLE, e);
+    let failed = |e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
+    let node = serde_json::json!({
+        "apiVersion": kith_api::API_VERSION, "kind": "Node",
+        "metadata": { "name": request.name }, "spec": spec,
+    });
+    let mut node: kith_api::Resource = serde_json::from_value(node).expect("a Node with a valid name");
+    let together = request.mesh.is_some()
+        && shared
+            .store
+            .lock()
+            .expect("a handler panicked holding the store")
+            .store
+            .registering();
+    let (cert, key) = if together {
+        // Only the public print goes in the entry. The certificate
+        // includes the actual log index returned by the state machine.
+        let key = rcgen::KeyPair::generate().map_err(|e| failed(e.to_string()))?;
+        let print = pki::key_print(&rcgen::PublicKeyData::subject_public_key_info(&key));
+        more.insert("address".into(), address.clone().into());
+        more.insert("raftId".into(), id.to_string().into());
+        more.insert("certificate".into(), print.into());
+        let born = if resumed {
+            // An interrupted join from before the mark already has its
+            // spec. Complete the initial registration without a new Apply.
+            let statuses = vec![(node_key(&request.name), more)];
+            crate::raft::as_node(shared.write_at(Command::Patch { statuses }))
+                .await
+                .map_err(unavailable)?
+                .1
+        } else {
+            node.status = Some(more.into());
+            let command = Command::Register {
+                node: Box::new(node),
+                at: kith_api::store::now(),
+            };
+            let done = shared.submit_node(command).await.map_err(unavailable)?;
+            let kith_store::Done::Registered { born, .. } = done else {
+                return Err(failed("no birth returned for the roaming registration".into()));
+            };
+            born
+        };
+        let cert = ca.node_for(&request.name, Some(born), &key).map_err(failed)?;
+        (cert, key.serialize_pem())
+    } else {
+        // Earlier stores and fixed-address nodes keep the original join.
+        let born = if resumed {
+            applied(&shared)
+        } else {
+            let resources = vec![node];
+            let at = kith_api::store::now();
+            crate::raft::as_node(shared.write_at(Command::Apply { resources, at }))
+                .await
+                .map_err(unavailable)?
+                .1
+        };
+        let (cert, key) = ca.issue_born(&request.name, born).map_err(failed)?;
+        let print = pki::print_of(&cert).map_err(failed)?;
+        register(&shared, &request.name, &address, id, &print, more.into())
+            .await
+            .map_err(unavailable)?;
+        (cert, key)
+    };
     cluster.tokens.good(&request.token, true);
     eprintln!(
         "kithd: node {} joined from {}, to be reached at {address}",
@@ -2541,6 +2578,89 @@ pub(crate) mod pinned_peer {
         );
         let store = shared.store.lock().unwrap();
         assert!(store.store.get("Node/w-gpu").is_none() && store.store.get("Device/w-gpu-card0").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_roaming_node_is_born_in_the_entry_that_completed_its_join() {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        for (tag, interrupted) in [("join-one-entry", false), ("join-from-eight", true)] {
+            let ca = pki::Ca::create().unwrap();
+            let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+            let token = cluster
+                .tokens
+                .mint(&cluster.me.ca, Some(&cluster.me), pki::Lets::Worker)
+                .unwrap();
+            let shared = shared_of(tag, cluster, &[]).await;
+            let id = shared.raft.metrics().borrow().id;
+            shared
+                .raft
+                .wait(Some(Duration::from_secs(30)))
+                .current_leader(id, "leads")
+                .await
+                .unwrap();
+            let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7000));
+            let peer = Peer { addr, subject: None };
+            let original =
+                kith_api::Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: a}\nspec: {}\n")
+                    .unwrap()
+                    .remove(0)
+                    .unwrap();
+            {
+                let mut state = shared.store.lock().unwrap();
+                state.store.apply(original).unwrap();
+                let pin = pki::print_of(&shared.cluster.as_ref().unwrap().me.cert).unwrap();
+                let status = serde_json::json!({"address":addr.to_string(), "certificate":pin,"ca":true,
+                "raftId":id.to_string(),"mesh":{"key":"12".repeat(32),"port":7002}});
+                state.store.set_status("Node/a", Some(status)).unwrap();
+            }
+            if interrupted {
+                let old = serde_json::json!({"apiVersion":"kith.dev/v1","kind":"Node","metadata":{"name":"moving"},"spec":{"roaming":true,"trust":"worker"}});
+                let resource = serde_json::from_value(old).unwrap();
+                shared
+                    .write_at(Command::Apply {
+                        resources: vec![resource],
+                        at: 1,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let (_, before) = shared.write_at(Command::MarkRegistration).await.unwrap();
+            let request = JoinRequest {
+                token,
+                name: "moving".into(),
+                port: 7000,
+                mesh: Some(OnMesh {
+                    key: "34".repeat(32),
+                    port: 7001,
+                }),
+                view: true,
+                ingress: false,
+            };
+            let joined = join(State(shared.clone()), ConnectInfo(peer), Json(request))
+                .await
+                .map_err(|(code, _)| code)
+                .unwrap();
+            let der = CertificateDer::from_pem_slice(joined.cert.as_bytes()).unwrap();
+            let Some(pki::Subject::Node(name, public, Some(born))) = pki::subject_of(&der) else {
+                panic!("missing birth")
+            };
+            assert_eq!(name, "moving");
+            let state = shared.store.lock().unwrap();
+            let node = state.store.get("Node/moving").unwrap();
+            let status = node.status.as_ref().unwrap();
+            assert_eq!(status["mesh"]["key"], "34".repeat(32));
+            assert_eq!(status["certificate"], pki::key_print(&public));
+            assert_eq!(status["view"], true);
+            if !interrupted {
+                assert_eq!(state.store.born("Node/moving").unwrap().0, born);
+            }
+            assert_eq!(born, before + 1);
+            assert_eq!(
+                state.index(),
+                born,
+                "the Node and its initial status must be one log entry"
+            );
+        }
     }
 
     /// A join cut off after its Node was written (no status) is finished by the same name with a

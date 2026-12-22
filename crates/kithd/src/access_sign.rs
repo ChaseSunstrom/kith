@@ -600,6 +600,7 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         ids(live.status.as_ref()) != ids(new.as_ref())
     };
     let what = match command {
+        Command::Register { .. } => return Err("a roaming registration needs the CA node's signature".into()),
         Command::Apply { .. }
         | Command::Install { .. }
         | Command::Delete { .. }
@@ -630,7 +631,8 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         | Command::MarkTimed
         | Command::MarkGuarded
         | Command::MarkWitnessed
-        | Command::MarkHooks => return Ok(()),
+        | Command::MarkHooks
+        | Command::MarkRegistration => return Ok(()),
     };
     // (The command first: the scan of the store for `required` only runs for such a write.)
     match store.checking() && required(store) {
@@ -663,7 +665,9 @@ fn targets(command: &Command) -> Vec<String> {
         | Command::MarkTimed
         | Command::MarkGuarded
         | Command::MarkWitnessed
-        | Command::MarkHooks => Vec::new(),
+        | Command::MarkHooks
+        | Command::MarkRegistration => Vec::new(),
+        Command::Register { node, .. } => vec![node.key()],
     }
 }
 
@@ -1176,7 +1180,9 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::MarkTimed
         | Command::MarkGuarded
         | Command::MarkWitnessed
-        | Command::MarkHooks => return Ok(None),
+        | Command::MarkHooks
+        | Command::MarkRegistration
+        | Command::Register { .. } => return Ok(None),
     }
     Ok(Some(after))
 }

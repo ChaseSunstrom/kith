@@ -133,6 +133,8 @@ fn protected(command: &Command) -> Vec<String> {
         | Command::MarkGuarded
         | Command::MarkWitnessed
         | Command::MarkHooks
+        | Command::MarkRegistration
+        | Command::Register { .. }
         | Command::DeleteNow { .. } => Vec::new(),
     }
 }

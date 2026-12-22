@@ -380,11 +380,11 @@ in that state, which is not open when the stick is read. Use the cluster's updat
 ### What an update keeps: the format of the store
 
 ```sh
-cargo test -p kith-store format        # this build reads a state written in formats 1 to 8
+cargo test -p kith-store format        # this build reads a state written in formats 1 to 9
 ```
 
 A node's copy of the cluster's resources is two files in its state, `raft/log.redb` and
-`raft/snapshot.json`, each saying its format, 1 through 8 (a file from before the number is 1).
+`raft/snapshot.json`, each saying its format, 1 through 9 (a file from before the number is 1).
 Format 2 keeps when each resource was first made, apart from its history (which is trimmed): it
 says which of two Services naming one host was there first. A state stays in format 1 until the
 cluster's leader marks the store with one entry in the log, once every other node that keeps the
@@ -425,6 +425,13 @@ files. So:
    [delete hooks](packages.md). Once the mark is in the log, rolling back
    requires a build that reads format 8 or the backup from before the upgrade.
 
+**Format 9** starts at `MarkRegistration`. A new roaming Node, its mesh
+address and its certificate key print enter the store in one write.
+The node that holds the CA signs this write even if another node leads.
+A join interrupted before the mark can finish under the same name.
+After the mark, use a build that reads format 9 or recover from the
+backup made before the upgrade.
+
 **Restoring a whole cluster** discards changes made since the backup. Never start
 one old copy beside a live majority. To repair a single member of a healthy
 cluster, let it catch up from that cluster.
@@ -450,7 +457,7 @@ Service edited more than a hundred times before may count as newer than one that
 Where that matters, keep the host with its Namespace's `hosts` before updating.
 
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
-  `format-8` are a state as each format writes it. A build that changes what is written takes the next
+  `format-9` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.

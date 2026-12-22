@@ -156,6 +156,10 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     hooks: bool,
+    /// Atomic roaming registration is active after the format 9 mark.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    registration: bool,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -175,6 +179,7 @@ impl PartialEq for Store {
                     store.guarded,
                     store.witnessed,
                     store.hooks,
+                    store.registration,
                 )
             };
             if self.signers != other.signers || marks(self) != marks(other) {
@@ -468,6 +473,17 @@ impl Store {
         self.hooks
     }
 
+    /// Begin writing roaming Nodes with their initial status in one entry.
+    #[cfg(feature = "signing")]
+    pub fn mark_registration(&mut self) {
+        self.registration = true;
+    }
+
+    #[cfg(feature = "signing")]
+    pub fn registering(&self) -> bool {
+        self.registration
+    }
+
     /// Keep the signers' books, format and entry time of `from`: what an
     /// import brings in is a store, not the cluster's record of what was signed.
     #[cfg(feature = "signing")]
@@ -478,6 +494,7 @@ impl Store {
         self.guarded = from.guarded;
         self.witnessed = from.witnessed;
         self.hooks = from.hooks;
+        self.registration = from.registration;
     }
 
     /// From the format 7 mark on, keep the signed requests with the replicated state.

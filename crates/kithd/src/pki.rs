@@ -274,11 +274,20 @@ impl Ca {
     }
 
     fn issue_node(&self, name: &str, born: Option<u64>) -> Fallible<(String, String)> {
+        let key = tls("making the key", KeyPair::generate())?;
+        let cert = self.node_for(name, born, &key)?;
+        Ok((cert, key.serialize_pem()))
+    }
+
+    /// The key can be pinned before committing a join. The certificate
+    /// then names its actual birth in the log, never a predicted index.
+    pub(crate) fn node_for(&self, name: &str, born: Option<u64>, key: &KeyPair) -> Fallible<String> {
         let mut names = vec![format!("{name}{NODE_SUFFIX}"), ANY_NODE.into()];
         names.extend(born.map(|born| format!("{born}{BORN_SUFFIX}")));
         let both = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
-        let (cert, key) = self.sign(name, names, both)?;
-        Ok((cert, key.serialize_pem()))
+        let params = self.params(name, names, both)?;
+        let issuer = Issuer::new(ca_params(), &self.key);
+        Ok(tls("signing the certificate", params.signed_by(key, &issuer))?.pem())
     }
 
     /// A key pair and certificate for the Identity `name`: good for calling the API, not

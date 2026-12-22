@@ -566,7 +566,9 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
                 marks.insert(kith_store::came_in(&mark), name);
             }
         }
-        marks.get(&6) == Some(&"MarkGuarded") && marks.keys().copied().eq(2..=kith_store::FORMAT)
+        marks.get(&6) == Some(&"MarkGuarded")
+            && marks.get(&9) == Some(&"MarkRegistration")
+            && marks.keys().copied().eq(2..=kith_store::FORMAT)
     };
     let marked = |node: &Node| running_log_entries(node).is_some_and(|log| complete(&log));
     wait_for("both logs to hold the marks", || marked(&alpha) && marked(&beta));

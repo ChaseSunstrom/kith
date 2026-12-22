@@ -198,6 +198,10 @@ impl Log {
                 // a signed entry before MarkSigned is refused at apply, and the store stays in
                 // format 2, T-0779.)
                 let format = match &entry.payload {
+                    // A signed Register also needs the new reader for the inner command.
+                    openraft::EntryPayload::Normal(command) if crate::came_in(command) >= crate::REGISTRATION => {
+                        crate::came_in(command)
+                    }
                     openraft::EntryPayload::Normal(crate::Command::Mark) => 2,
                     openraft::EntryPayload::Normal(crate::Command::MarkSigned) => 3,
                     openraft::EntryPayload::Normal(crate::Command::MarkChecked) => 4,

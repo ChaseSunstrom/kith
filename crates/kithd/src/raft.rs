@@ -891,6 +891,7 @@ async fn write(
                 | Command::MarkGuarded
                 | Command::MarkWitnessed
                 | Command::MarkHooks
+                | Command::MarkRegistration
                     if format < kith_store::came_in(&command) =>
                 {
                     Some("the store's format: only the leader changes it")
@@ -1185,6 +1186,9 @@ impl Shared {
     /// ([`Command::check_depth`]), which is asked of every proposal, whichever way it came in.
     fn proposal(&self, mut command: Command) -> Result<Command, String> {
         command.check_depth()?;
+        if matches!(command, Command::Register { .. }) {
+            return Err("a roaming registration needs the CA node's signature".into());
+        }
         if let Command::Signed {
             proposed_at,
             header,
@@ -1195,6 +1199,9 @@ impl Shared {
         } = &mut command
         {
             let state = self.store.lock().expect("a handler panicked holding the store");
+            if kith_store::came_in(command) >= kith_store::REGISTRATION && !state.store.registering() {
+                return Err("a roaming registration needs every member on format 9".into());
+            }
             access_sign::verifiable(&state.store, header, path, body, command)?;
             if let Some(cluster) = &self.cluster {
                 crate::own_writes::check_issuance(&state.store, path, command, &cluster.me.ca)?;
@@ -1368,7 +1375,8 @@ impl Shared {
         // to the leader so (`own_writes`): signed afresh at each try below (a nonce is taken once,
         // and a try whose answer was lost may have taken it), and refused where it cannot be
         // signed (a bare Volume, Job or Secret is refused at apply).
-        let own = OWN.try_with(|_| ()).is_ok() && checking && required;
+        // Register always binds the first pin to the CA node's signature.
+        let own = OWN.try_with(|_| ()).is_ok() && checking && (required || matches!(command, Command::Register { .. }));
         let own = self.cluster.as_ref().filter(|_| own);
         let relay = access_sign::current().and_then(|signed| Some((signed.header, signed.relay?)));
         let plain = match relay {
@@ -1640,7 +1648,9 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::MarkTimed
         | Command::MarkGuarded
         | Command::MarkWitnessed
-        | Command::MarkHooks => false,
+        | Command::MarkHooks
+        | Command::MarkRegistration
+        | Command::Register { .. } => false,
     }
 }
 
@@ -1857,6 +1867,7 @@ fn mark_for(wanted: u32) -> Option<Command> {
         Command::MarkGuarded,
         Command::MarkWitnessed,
         Command::MarkHooks,
+        Command::MarkRegistration,
     ]
     .into_iter()
     .find(|mark| kith_store::came_in(mark) == wanted)
@@ -1937,6 +1948,7 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             6 => "the rules that guard a store's volumes and a node's own signed writes",
             7 => "signed access history and, under required signing, only the admin's signed voter changes",
             8 => "a Release's delete hooks, run before what it holds goes",
+            9 => "a roaming Node and its initial status together",
             _ => "the rules for this store version",
         };
         // Stay on this leader. Forwarding to a new one would lose its turn.
@@ -4175,6 +4187,7 @@ mod tests {
             (6, Some(Command::MarkGuarded)),
             (7, Some(Command::MarkWitnessed)),
             (8, Some(Command::MarkHooks)),
+            (9, Some(Command::MarkRegistration)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
@@ -4203,6 +4216,7 @@ mod tests {
                     (6, Command::MarkGuarded),
                     (7, Command::MarkWitnessed),
                     (8, Command::MarkHooks),
+                    (9, Command::MarkRegistration),
                 ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {

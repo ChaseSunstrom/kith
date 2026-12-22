@@ -287,6 +287,22 @@ fn rules(
     let who = Worker { name, prefix, held };
     let mine = format!("Node/{name}");
     match command {
+        Command::Register { ref node, .. } => {
+            if !holds_ca(store, &who) || node.metadata.name == name {
+                return Err(refused(node.key(), "only the CA node may register another Node"));
+            }
+            let prefix = prefix.ok_or_else(|| refused(node.key(), "the mesh prefix is unknown"))?;
+            let address = kith_mesh::node_address(prefix, &node.metadata.name);
+            if node
+                .status
+                .as_ref()
+                .is_none_or(|s| s["mesh"]["address"] != address.to_string())
+            {
+                return Err(refused(node.key(), "the mesh address must match the Node name"));
+            }
+            kith_store::registration(store, node).map_err(|e| e.to_string())?;
+            Ok(command)
+        }
         Command::Patch { statuses } => {
             for (key, fields) in &statuses {
                 if *key == mine {
@@ -345,7 +361,8 @@ fn rules(
         | Command::MarkTimed
         | Command::MarkGuarded
         | Command::MarkWitnessed
-        | Command::MarkHooks => {
+        | Command::MarkHooks
+        | Command::MarkRegistration => {
             let made = kith_store::came_in(&command);
             match kith_store::format_of(store) >= made {
                 true => Ok(command),
@@ -1722,6 +1739,43 @@ mod tests {
         resource(
             serde_json::json!({ "apiVersion": kith_api::API_VERSION, "kind": kind, "metadata": metadata, "spec": spec }),
         )
+    }
+
+    #[test]
+    fn a_follower_holding_the_ca_registers_a_roaming_node_once_after_the_mark() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b"]);
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let leader = kith_store::node_id("b");
+        let address = kith_mesh::node_address(crate::mesh::prefix(&ca.cert), "mobile");
+        let mut node = named("Node", "mobile", serde_json::json!({"roaming":true}));
+        node.status = Some(
+            serde_json::json!({"mesh":{"key":"ab".repeat(32),"address":address,"port":7000},
+           "address":format!("[{address}]:7001"),"certificate":"cd".repeat(32),"raftId":kith_store::node_id("mobile").to_string()}),
+        );
+        let command = Command::Register {
+            node: Box::new(node),
+            at: 10,
+        };
+        let entry = |i: usize| proposed(sign(&nodes[i], &id, &command));
+        kith_store::run(&mut store, Command::MarkHooks).unwrap();
+        assert!(crate::access_sign::admit(&store, &id, &entry(0), leader).is_err());
+        kith_store::run(&mut store, Command::MarkRegistration).unwrap();
+        assert!(crate::access_sign::admit(&store, &id, &entry(1), leader).is_err());
+        assert!(crate::access_sign::admit(&store, &id, &command, leader).is_err());
+        for index in [93, 99] {
+            store.entry(index);
+            let signed = entry(0);
+            crate::access_sign::admit(&store, &id, &signed, leader).unwrap();
+            let reply = kith_store::run(&mut store, signed).unwrap();
+            assert_eq!(
+                reply,
+                kith_store::Done::Registered {
+                    key: "Node/mobile".into(),
+                    born: 93
+                }
+            );
+        }
     }
 
     /// A store in format 4 that says `spec.signing: required`, with the control nodes `names` of

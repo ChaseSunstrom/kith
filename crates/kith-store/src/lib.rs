@@ -40,8 +40,11 @@ use std::sync::{Arc, Mutex};
 /// older kithd reads, and going back is possible until every member has the newer. Format 3
 /// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], 5 after
 /// [`Command::MarkTimed`], 6 after [`Command::MarkGuarded`], 7 after [`Command::MarkWitnessed`],
-/// and 8 after [`Command::MarkHooks`].
-pub const FORMAT: u32 = 8;
+/// 8 after [`Command::MarkHooks`] and 9 after [`Command::MarkRegistration`].
+pub const FORMAT: u32 = 9;
+
+/// The first format that admits a roaming Node with its initial status.
+pub const REGISTRATION: u32 = 9;
 
 /// The first format that retains authority for snapshots and voter changes.
 pub const WITNESSED: u32 = 7;
@@ -53,7 +56,8 @@ pub const HOOKS_FORMAT: u32 = 8;
 /// The format that brings the rules of format 6 into force ([`Command::MarkGuarded`]).
 pub const GUARDED: u32 = 6;
 
-/// The format `store` is written in: 8 once it runs a Release's delete hooks ([`Command::MarkHooks`]),
+/// The format `store` is written in: 9 once it admits roaming Nodes in one write,
+/// 8 once it runs a Release's delete hooks ([`Command::MarkHooks`]),
 /// 7 once it keeps signed requests for snapshots,
 /// 6 once it runs the rules of format 6 ([`Command::MarkGuarded`]),
 /// 5 once it keeps leader proposal times,
@@ -63,6 +67,9 @@ pub const GUARDED: u32 = 6;
 /// 2 once it keeps when each resource was first made (an older build would drop that, and
 /// order by what is left), 1 before.
 pub fn format_of(store: &Store) -> u32 {
+    if store.registering() {
+        return REGISTRATION;
+    }
     if store.hooked() {
         return HOOKS_FORMAT;
     }
@@ -247,6 +254,13 @@ pub enum Command {
     },
     /// From here on the rules of format 8 run (a Release's delete hooks). Once, after the marks before it.
     MarkHooks,
+    /// Enable a single entry for a roaming join after every reader supports it.
+    MarkRegistration,
+    /// A new roaming Node with its initial status and public key print.
+    Register {
+        node: Box<Resource>,
+        at: u64,
+    },
     /// What the leader puts in for the Release `release`, all or nothing, and in the same entry the
     /// delete hooks of the version it is of (`record`, fields of the Release's status): so what a
     /// deletion runs first is always of the version whose resources are there. Refused where the
@@ -303,6 +317,7 @@ impl Command {
         };
         match self {
             Command::Apply { resources, .. } => resources.iter().try_for_each(resource),
+            Command::Register { node, .. } => resource(node),
             Command::Install {
                 resources,
                 release,
@@ -353,6 +368,7 @@ pub fn came_in(command: &Command) -> u32 {
         Command::MarkGuarded | Command::DeleteVolume { .. } => 6,
         Command::MarkWitnessed => WITNESSED,
         Command::MarkHooks | Command::Install { .. } | Command::DeleteNow { .. } => HOOKS_FORMAT,
+        Command::MarkRegistration | Command::Register { .. } => REGISTRATION,
     }
 }
 
@@ -361,6 +377,7 @@ pub fn came_in(command: &Command) -> u32 {
 pub enum Done {
     Changes(Vec<Change>),
     Deleted(Box<Resource>),
+    Registered { key: String, born: u64 },
     Nothing,
 }
 
@@ -462,6 +479,102 @@ fn patch(store: &mut Store, key: &str, fields: serde_json::Map<String, serde_jso
     let _ = store.set_status(key, Some(status.into()));
 }
 
+/// Check before making the Node. Replaying a completed admission returns
+/// its original index without reapplying the first status over live state.
+pub fn registration(store: &Store, node: &Resource) -> Result<Option<u64>, Error> {
+    use std::net::SocketAddrV6;
+    if !store.registering() {
+        return Err(Error::Invalid("a roaming registration before store format 9".into()));
+    }
+    let key = node.key();
+    let invalid = || {
+        Error::Invalid(format!(
+            "{key}: expected the complete initial registration of a roaming Node"
+        ))
+    };
+    let spec = node.spec.as_object().ok_or_else(invalid)?;
+    let worker = node.spec["trust"] == "worker";
+    if node.kind != "Node"
+        || node.metadata.namespace.is_some()
+        || node.metadata.revision.is_some()
+        || !node.metadata.annotations.is_empty()
+        || !node.metadata.labels.is_empty()
+        || node.spec["roaming"] != true
+        || !spec.iter().all(|(k, v)| match k.as_str() {
+            "roaming" => true,
+            "trust" => worker,
+            "ingress" => worker && v == true,
+            _ => false,
+        })
+    {
+        return Err(invalid());
+    }
+    let status = node.status.as_ref().ok_or_else(invalid)?;
+    let mesh = &status["mesh"];
+    let address = status["address"]
+        .as_str()
+        .and_then(|s| s.parse::<SocketAddrV6>().ok())
+        .ok_or_else(invalid)?;
+    let hex = |field: &serde_json::Value| {
+        field
+            .as_str()
+            .is_some_and(|text| text.len() == 64 && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+    };
+    let raft_id = node_id(&node.metadata.name).to_string();
+    if !status.as_object().is_some_and(|s| s.len() == 4 + usize::from(worker))
+        || !mesh.as_object().is_some_and(|m| m.len() == 3)
+        || !hex(&status["certificate"])
+        || !hex(&mesh["key"])
+        || status["raftId"].as_str() != Some(raft_id.as_str())
+        || mesh["address"] != address.ip().to_string()
+        || address.port() == 0
+        || !matches!(mesh["port"].as_u64(), Some(1..=65535))
+        || (worker && status["view"] != true)
+    {
+        return Err(invalid());
+    }
+    if let Some(live) = store.get(&key) {
+        if let Some(held) = &live.status
+            && live.spec == node.spec
+            && held["certificate"] == status["certificate"]
+            && held["mesh"]["key"] == mesh["key"]
+            && held["raftId"] == status["raftId"]
+            && let Some((born, _)) = store.born(&key)
+        {
+            return Ok(Some(born));
+        }
+        return Err(Error::Conflict(format!("{key} already exists")));
+    }
+    if store.list(Some("Node")).any(|other| {
+        other
+            .status
+            .as_ref()
+            .is_some_and(|s| s["mesh"]["key"] == mesh["key"] || s["raftId"] == status["raftId"])
+    }) {
+        return Err(Error::Conflict(format!(
+            "{key}: the mesh key or raft id is already in use"
+        )));
+    }
+    Ok(None)
+}
+
+fn register(store: &mut Store, mut node: Resource, at: u64) -> Reply {
+    let key = node.key();
+    if let Some(born) = registration(store, &node)? {
+        return Ok(Done::Registered { key, born });
+    }
+    let status = node.status.take();
+    let born = store.entry_index();
+    store.at(Some(at));
+    let applied = store.apply(node);
+    store.at(None);
+    applied?;
+    // The only error from set_status is a missing key. This validated
+    // Node was created just above, under the same exclusive borrow.
+    store.set_status(&key, status)?;
+    Ok(Done::Registered { key, born })
+}
+
 /// Run `command` against `store`. Deterministic: the same store and command give the
 /// same store and reply on every node.
 pub fn run(store: &mut Store, command: Command) -> Reply {
@@ -547,6 +660,12 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
                 return Err(Error::Conflict(format!("{key} is mounted by {user}")));
             }
             store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
+        }
+        Command::Register { node, at } => register(store, *node, at),
+        Command::MarkRegistration => {
+            run(store, Command::MarkHooks)?;
+            store.mark_registration();
+            Ok(Done::Nothing)
         }
         Command::MarkHooks => {
             run(store, Command::MarkWitnessed)?;
@@ -738,6 +857,8 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
         | Command::MarkGuarded
         | Command::MarkWitnessed
         | Command::MarkHooks
+        | Command::MarkRegistration
+        | Command::Register { .. }
         | Command::DeleteNow { .. }
         | Command::DeleteVolume { .. } => Vec::new(),
     })
@@ -748,6 +869,7 @@ pub fn changed(reply: &Reply) -> Vec<String> {
     match reply {
         Ok(Done::Changes(changes)) => changes.iter().map(|change| change.after.key()).collect(),
         Ok(Done::Deleted(gone)) => vec![gone.key()],
+        Ok(Done::Registered { key, .. }) => vec![key.clone()],
         Ok(Done::Nothing) | Err(_) => Vec::new(),
     }
 }
@@ -802,7 +924,7 @@ fn drops_a_key(reply: &Reply) -> Option<String> {
             })
             .map(|change| change.after.key()),
         Ok(Done::Deleted(gone)) => wrapped(gone).map(|_| gone.key()),
-        Ok(Done::Nothing) | Err(_) => None,
+        Ok(Done::Nothing | Done::Registered { .. }) | Err(_) => None,
     }
 }
 
