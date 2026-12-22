@@ -3341,7 +3341,7 @@ mod tests {
     #[test]
     fn pids_limit_skip_is_reported_only_for_a_cgroup_refusal() {
         let line = cgroup_skip("failed to create: cgroup error: no pids").expect("a cgroup refusal skips");
-        assert!(line.starts_with("::warning ") && line.contains("SKIP"), "{line}");
+        assert!(line.contains("takes no container"), "{line}");
         assert!(line.contains("no pids"), "the cause is in the line: {line}");
         assert!(cgroup_skip("failed to prepare rootfs").is_none());
         assert!(cgroup_skip("").is_none());
