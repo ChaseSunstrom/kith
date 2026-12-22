@@ -894,6 +894,13 @@ pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource) -> Res
             if there || (who.held)(&name) {
                 return Err(refused(&key, "a blob of that name is there already"));
             }
+            // The copies a new Blob asks for are held to what an Image or Backup of its Volume here asks
+            // for, as a raise is: an absent count is the default.
+            let copies = resource.spec["copies"].as_u64().unwrap_or(crate::blobs::COPIES as u64);
+            if !asks_for(store, &namespace, node, copies) {
+                let why = format!("no Image or Backup of its Volume on this node asks for {copies} copies of it");
+                return Err(refused(&key, why));
+            }
             resource.metadata.annotations.insert(MADE_ON.into(), node.into());
             Ok(())
         }
@@ -2171,6 +2178,25 @@ spec: { volume: there, every: 1d }
         // Four, which the Backup does not ask for; and the same count on a node that has no such Backup.
         assert!(try_as(&store, "w", apply(raised(&held, 4))).is_err());
         assert!(try_as(&store, "w-b", apply(raised(&held, 4))).is_err());
+    }
+
+    /// A new Blob, for bytes of a worker's own, asks for no more copies than an Image or Backup of its
+    /// Volume on this node asks for: the limit on a raise holds for a creation too.
+    #[test]
+    fn a_new_blob_asks_for_no_more_copies_than_an_image_or_backup_here_asks_for() {
+        let store = store();
+        let name = format!("{:062x}", 0x70);
+        let made = |copies: u64| {
+            let mut blob = blob("default", &name, None);
+            blob.spec["copies"] = copies.into();
+            Command::Apply {
+                resources: vec![blob],
+                at: 0,
+            }
+        };
+        let why = try_as(&store, "w", made(1000)).unwrap_err();
+        assert!(why.contains("copies"), "{why}");
+        assert!(try_as(&store, "w", made(2)).is_ok());
     }
 
     /// A Blob is raised for an Image or a Backup of its Volume on this node that asks for the
