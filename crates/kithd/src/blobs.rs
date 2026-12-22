@@ -110,7 +110,11 @@ impl Incoming {
         let kept = match std::fs::File::options().write(true).open(&to) {
             // (Its age is what keeps a file no Blob names yet from being removed.)
             Ok(there) => there.set_modified(SystemTime::now()),
-            Err(_) => self.file.sync_all().and_then(|()| std::fs::rename(&self.path, &to)),
+            Err(_) => self
+                .file
+                .sync_all()
+                .and_then(|()| std::fs::rename(&self.path, &to))
+                .and_then(|()| kith_api::sync_parent(&to)),
         };
         kept.map_err(|e| format!("{}: {e}", to.display()))?;
         Ok((name, self.size))
