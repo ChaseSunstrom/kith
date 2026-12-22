@@ -194,18 +194,26 @@ impl Containers {
         // Read from where the log stands now: an exited container's log holds the runs before this
         // one, which are not sent again.
         let logs = flag(query, "logs");
+        // Only an attach that asks for the stream waits for the start (`docker start -a` does): `logs`
+        // alone sends what the log holds and ends.
+        let waits = !st.running && flag(query, "stream");
+        let fresh = if logs || waits {
+            LogFrom::Start
+        } else {
+            LogFrom::Tail(0)
+        };
         let created = st.status == "created";
-        // (An exited container's tap is made now, and read once before the start: Tail is worked out
-        // at the first read, which would come after the start. A created one's is made after it,
-        // as its key is the resource that runs then.)
-        let mut tap = (!created).then(|| {
-            let mut tap = self.tap(&doc, wants, if logs { LogFrom::Start } else { LogFrom::Tail(0) });
-            if !logs && !st.running {
-                let _ = tap.poll(&*self.store);
-            }
-            tap
-        });
-        if !st.running {
+        let kind = doc["kind"].clone();
+        // A stopped container's place in its log is read now, before any start: Tail is worked out at the
+        // first read, which would come after the start. A read that fails leaves no place to keep.
+        let mut tap = (!created && !st.running && !logs)
+            .then(|| {
+                let mut tap = self.tap(&doc, wants, LogFrom::Tail(0));
+                let (_, failed) = tap.poll(&*self.store);
+                failed.is_none().then_some(tap)
+            })
+            .flatten();
+        if waits {
             // `docker start -a` attaches before it starts, as a created container is attached to.
             let started = starts(&doc);
             // ponytail: a client that left while it waits shows only by this ceiling (nothing is
@@ -229,8 +237,13 @@ impl Containers {
                 }
             }
         }
-        // (A created container's log is new: all of it is this run's.)
-        let mut tap = tap.unwrap_or_else(|| self.tap(&doc, wants, LogFrom::Start));
+        // A tap made before the start is kept while it reads the same resource: a stopped Workload is a
+        // Job again once started, with a log of its own. Otherwise the log is read from the run that
+        // follows (a created container's log is new: all of it is that run's).
+        let mut tap = match tap {
+            Some(tap) if doc["kind"] == kind => tap,
+            _ => self.tap(&doc, wants, fresh),
+        };
         self.follow(&name, &mut tap, true, &mut out, reader, true);
         let _ = stream.shutdown(Shutdown::Both);
         Ok(())
@@ -397,8 +410,17 @@ impl Containers {
             serde_json::from_slice(body).map_err(|e| message(400, format!("kith: the exec body is not JSON: {e}")))?
         };
         if config["Detach"].as_bool() == Some(true) {
-            // (Refused, so the exec will never run: its entry goes with the refusal.)
-            self.execs().remove(id);
+            // (Refused, so an exec that never started will not run, and its entry goes with the refusal.
+            // One that did start is answered as a start of one is, and keeps its entry: its exit code.)
+            let mut execs = self.execs();
+            match execs.get(id).map(|exec| exec.started) {
+                Some(true) => return Err(message(409, format!("Exec command {id} already started"))),
+                Some(false) => {
+                    execs.remove(id);
+                }
+                None => return Err(message(404, format!("No such exec instance: {id}"))),
+            }
+            drop(execs);
             return Err(message(
                 501,
                 "kith: docker exec -d is not supported: the command's output has nowhere to go",
