@@ -446,9 +446,6 @@ fn taken(query: &[u8], said: Said, up: SocketAddr) -> (Vec<u8>, Option<SocketAdd
     (reply, Some(up))
 }
 
-/// The zone's answer with what the upstreams say for its CNAME's target (one question, over TCP
-/// when the client used it, or when the UDP answer came back truncated); the CNAME alone when
-/// they say nothing useful.
 /// Asks the upstreams in their configured order, until `deadline`, and returns the reply the chase uses
 /// and the upstream that gave it (SERVFAIL, with none, when none did). Each upstream after the first is asked
 /// a head start after the one before, or at once when that one fails, so a silent one does not hold back the
@@ -519,7 +516,10 @@ async fn ask_together(
         if let (Said::Pending, Some(at)) = (s, asked_at[i])
             && SILENT.ready(Instant::now())
         {
-            eprintln!("{}", unanswered(upstreams[i], deadline.saturating_duration_since(at), None));
+            eprintln!(
+                "{}",
+                unanswered(upstreams[i], deadline.saturating_duration_since(at), None)
+            );
         }
     }
     if let Pick::Take(i) = pick(&said, true) {

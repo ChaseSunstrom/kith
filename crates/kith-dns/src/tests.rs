@@ -1988,7 +1988,7 @@ async fn a_refusal_nothing_else_answers_leaves_the_cname_alone() {
     assert_eq!((r.rcode(), r.an.len(), r.an[0].ty), (0, 1, CNAME));
 }
 
-/// The line names the wait that was used: a chase gives each upstream a share of its second.
+/// The line names the wait that was given to the silent upstream: from when it was asked to the deadline.
 #[test]
 fn a_silent_upstream_is_named_with_the_wait_that_was_used() {
     let up = "192.0.2.1:53".parse().unwrap();
