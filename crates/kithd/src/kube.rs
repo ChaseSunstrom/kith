@@ -532,6 +532,31 @@ fn key(kind: &Kind, namespace: Option<&str>, name: &str) -> String {
     }
 }
 
+/// What kith gives a resource, and serves as kubectl reads it (a Service's mesh address, a claim's volume),
+/// is left out of a write that sends it back unchanged: kith-kube refuses an address it gives, and a `None`
+/// it was not given would make a Service headless. A value the object holds itself is kept (a headless
+/// Service's own `None`), and so is one a JSON patch names (`named`: the paths of its operations).
+fn unserved_given(sent: &mut Value, live: Option<&Resource>, named: &[&str]) {
+    let as_served = live.and_then(served).map(|(_, object)| object);
+    let held = live.and_then(raw).map(|(_, object)| object);
+    for at in ["/spec/clusterIP", "/spec/clusterIPs", "/spec/volumeName"] {
+        let given =
+            sent.pointer(at).is_some() && sent.pointer(at) == as_served.as_ref().and_then(|served| served.pointer(at));
+        let kept = sent.pointer(at) == held.as_ref().and_then(|held| held.pointer(at));
+        let names = named
+            .iter()
+            .any(|path| at == *path || at.starts_with(&format!("{path}/")));
+        if given
+            && !kept
+            && !names
+            && let Some((parent, field)) = at.rsplit_once('/')
+            && let Some(map) = sent.pointer_mut(parent).and_then(Value::as_object_mut)
+        {
+            map.remove(field);
+        }
+    }
+}
+
 /// The object a resource holds as it was sent, and its kind; none for a resource that was
 /// not made here. What kith holds elsewhere is put back: a Secret's and a ConfigMap's data
 /// are the kith resource's, kept once.
@@ -2423,6 +2448,9 @@ async fn write_exposes(call: &Call, place: &str, but: &str) -> Result<(), No> {
         if changes.is_empty() {
             return Ok(());
         }
+        // (A test holds a delete's write here, after the Services it is sent with were read, to change one.)
+        #[cfg(test)]
+        tests::pause_before_write(&call.shared, "Ingress").await;
         match api::applied(&call.shared, &call.caller, changes).await {
             Ok(_) => {}
             Err(refused) => {
@@ -2704,7 +2732,39 @@ impl IntoResponse for Written {
     }
 }
 
+/// How many times a write is read and applied when what it read changed before it was applied. Each
+/// try reads again, so the last one is made on what is there now; after that it is answered Conflict.
+const WRITE_TRIES: usize = 3;
+
+/// The reason a try gives when its apply lost a race: it is never answered, `write` tries again.
+const RACED: &str = "Raced";
+
+/// A write, made on what it reads under the store's lock and held to it, and read again while a
+/// change of what it read (its own object, or a Service an Ingress is sent with) got in first.
 async fn write(
+    call: &Call,
+    kind: &'static Kind,
+    namespace: Option<&str>,
+    name: Option<&str>,
+    how: How,
+    body: Value,
+) -> Result<Written, No> {
+    let mut tries = 1;
+    loop {
+        match write_once(call, kind, namespace, name, how, body.clone()).await {
+            Err(mut no) if no.reason == RACED => {
+                if tries == WRITE_TRIES {
+                    no.reason = "Conflict";
+                    return Err(no);
+                }
+                tries += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
+async fn write_once(
     call: &Call,
     kind: &'static Kind,
     namespace: Option<&str>,
@@ -2828,7 +2888,12 @@ async fn write(
         let revision = live.and_then(|live| live.metadata.revision);
         let mut sent = match (how, before) {
             (How::Create, Some(_)) => return Err(exists()),
-            (How::Create | How::Apply, _) | (How::Replace, Some(_)) => body,
+            (How::Create | How::Apply, _) => body,
+            (How::Replace, Some(_)) => {
+                let mut body = body;
+                unserved_given(&mut body, live, &[]);
+                body
+            }
             (_, None) => return Err(not_found(kind, &name)),
             (How::Patch { strategic }, Some((_, mut before))) => {
                 patched(&mut before, body, strategic);
@@ -2842,7 +2907,6 @@ async fn write(
                 if bare {
                     set(&mut before, "/metadata/annotations", json!({}));
                 }
-                let served = before.clone();
                 let mut patched = json_patch(&before, &body).map_err(invalid)?;
                 let empty = patched.pointer("/metadata/annotations").and_then(Value::as_object);
                 if bare && empty.is_some_and(|annotations| annotations.is_empty()) {
@@ -2850,21 +2914,14 @@ async fn write(
                         .as_object_mut()
                         .map(|meta| meta.remove("annotations"));
                 }
-                // What kith gives (a Service's mesh address, a claim's volume) is served as kubectl reads it,
-                // and is left out of what is sent back unless the object holds that value itself (a headless
-                // Service's `None`): kith-kube refuses an address it gives, and a `None` it was not given
-                // would make a Service headless.
-                let held = live.and_then(raw).map(|(_, object)| object);
-                for at in ["/spec/clusterIP", "/spec/clusterIPs", "/spec/volumeName"] {
-                    let given = patched.pointer(at).is_some() && patched.pointer(at) == served.pointer(at);
-                    if given
-                        && patched.pointer(at) != held.as_ref().and_then(|held| held.pointer(at))
-                        && let Some((parent, field)) = at.rsplit_once('/')
-                        && let Some(map) = patched.pointer_mut(parent).and_then(Value::as_object_mut)
-                    {
-                        map.remove(field);
-                    }
-                }
+                // The paths the patch names are the caller's own word, whatever they hold.
+                let named: Vec<&str> = body
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|op| ["path", "from"].into_iter().filter_map(|field| op[field].as_str()))
+                    .collect();
+                unserved_given(&mut patched, live, &named);
                 patched
             }
         };
@@ -2947,7 +3004,7 @@ async fn write(
         // Sent back to what was read: a write that lands after the lock was let go is not
         // written over, the store answers a conflict (kubectl shows a 409).
         #[cfg(test)]
-        tests::pause_before_write(&call.shared).await;
+        tests::pause_before_write(&call.shared, kind.kind).await;
         let base = Some(revision.unwrap_or(0));
         let back = api::rolled_back(&call.shared, &call.caller, primary, to, base).await;
         let object = back.map_err(refusal)?.after;
@@ -2968,15 +3025,31 @@ async fn write(
     }
     // (A test holds a write here, after the resources it is sent with were read, to change one of them.)
     #[cfg(test)]
-    tests::pause_before_write(&call.shared).await;
+    tests::pause_before_write(&call.shared, kind.kind).await;
     let done = match call.asked.contains_key("dryRun") {
         true => api::plan(&call.shared, &call.caller, resources).await,
         false => api::applied(&call.shared, &call.caller, resources).await,
     };
-    let changes = done.map_err(|e| match e {
-        ApiError::Store(Error::Conflict(_)) if how == How::Create => exists(),
-        e => refusal(e),
-    })?;
+    let changes = match done {
+        Ok(changes) => changes,
+        // A create is AlreadyExists only when the object itself is there now; a conflict over a
+        // sibling (a Service an Ingress is sent with) is read again, as is one over the object.
+        Err(ApiError::Store(Error::Conflict(_))) => {
+            let there = {
+                let state = call.shared.store.lock().expect("a handler panicked holding the store");
+                state.store.get(&primary).is_some()
+            };
+            if how == How::Create && there {
+                return Err(exists());
+            }
+            return Err(status(
+                StatusCode::CONFLICT,
+                RACED,
+                format!("{primary} changed as it was read"),
+            ));
+        }
+        Err(e) => return Err(refusal(e)),
+    };
     let change = changes.into_iter().find(|change| change.after.key() == primary);
     let code = match change.as_ref().map(|change| change.action) {
         Some(Action::Created) => StatusCode::CREATED,
@@ -3727,16 +3800,31 @@ async fn pod_decision(
 mod tests {
     use super::*;
 
-    /// Where a test holds a write (by its `Shared`) between its read of what it changes and its apply:
-    /// it says it is there, then waits to be let go.
+    /// Where a test holds a write (by its `Shared` and its kind) between its read of what it changes and
+    /// its apply: it says it is there, then waits to be let go. Each hold is taken by one such write.
     type Hold = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
-    static HELD: std::sync::Mutex<Vec<(usize, Hold)>> = std::sync::Mutex::new(Vec::new());
+    static HELD: std::sync::Mutex<Vec<(usize, &'static str, Hold)>> = std::sync::Mutex::new(Vec::new());
 
-    pub(super) async fn pause_before_write(shared: &Arc<crate::Shared>) {
+    /// Holds the next write of `kind` on `shared`: its receiver says the write has read, and its sender lets it go.
+    pub(super) fn hold(
+        shared: &Arc<crate::Shared>,
+        kind: &'static str,
+    ) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (there, reached) = tokio::sync::oneshot::channel();
+        let (go, wait) = tokio::sync::oneshot::channel();
+        HELD.lock()
+            .unwrap()
+            .push((Arc::as_ptr(shared) as usize, kind, (there, wait)));
+        (reached, go)
+    }
+
+    pub(super) async fn pause_before_write(shared: &Arc<crate::Shared>, kind: &str) {
         let me = Arc::as_ptr(shared) as usize;
         let hold = {
             let mut held = HELD.lock().unwrap();
-            held.iter().position(|(of, _)| *of == me).map(|at| held.remove(at).1)
+            held.iter()
+                .position(|(of, of_kind, _)| *of == me && *of_kind == kind)
+                .map(|at| held.remove(at).2)
         };
         if let Some((there, go)) = hold {
             let _ = there.send(());
@@ -3919,6 +4007,20 @@ spec: {role: rooter, subjects: [dana]}
         assert_eq!(headless.pointer("/spec/clusterIPs"), Some(&json!(["None"])));
     }
 
+    /// The API group of the resources at `rest`: the Deployments and ReplicaSets are apps, the Ingresses networking.
+    fn group_of(rest: &str) -> &'static str {
+        if ["deployments", "replicasets", "statefulsets"]
+            .iter()
+            .any(|plural| rest.contains(plural))
+        {
+            "apps"
+        } else if rest.contains("ingresses") {
+            "networking.k8s.io"
+        } else {
+            ""
+        }
+    }
+
     const SERVICES: &str = "namespaces/default/services";
     const CLAIMS: &str = "namespaces/default/persistentvolumeclaims";
 
@@ -3949,43 +4051,56 @@ spec: {role: rooter, subjects: [dana]}
         state.store.put(held);
     }
 
-    /// A JSON patch is laid over the Service as kubectl reads it, which has the address the mesh
-    /// gave it as its clusterIP. That address is kith's to give, so it is not written back (kith-kube
-    /// refuses it, a 422). A Service with no address yet reads `None`, and a patch of it must not make
-    /// it headless; a headless Service keeps its `None`.
+    /// The `headless` the store holds for Service `name`: a headless Service is held so, and an address
+    /// kith gives is not held at all.
+    fn stored_headless(shared: &Arc<crate::Shared>, name: &str) -> Option<Value> {
+        let state = shared.store.lock().unwrap();
+        let held = state.store.get(&format!("Service/default/{name}")).unwrap();
+        held.spec.get("headless").cloned()
+    }
+
+    /// A Service the mesh gave an address, one with none yet, and a headless one: a JSON patch and a replace
+    /// (as kubectl sends one, `get` then `replace`) of each is answered with what is served and holds what it
+    /// held. The address is kith's to give, so it is not written back (kith-kube refuses it, a 422); a
+    /// pending Service is not made headless. A patch that names clusterIP sets it on purpose, so `None` there
+    /// is headless.
     #[tokio::test]
-    async fn a_json_patch_of_a_service_does_not_write_back_the_address_kith_gave_it() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-svc-patch-{}", std::process::id()));
+    async fn a_write_of_a_service_does_not_write_back_the_address_kith_gave_it() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-svc-write-{}", std::process::id()));
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         served_service(&shared, "mesh", None, Some("fd00::7")).await;
         served_service(&shared, "pending", None, None).await;
         served_service(&shared, "headless", Some("None"), None).await;
-        let ops = json!([{ "op": "replace", "path": "/spec/ports/0/port", "value": 81 }]);
-        for (name, served, held) in [
-            ("mesh", json!("fd00::7"), None),
-            ("pending", json!("None"), None),
-            // (A headless Service is held as `headless: true`, not as a clusterIP of its own.)
-            ("headless", json!("None"), None),
+        served_service(&shared, "named", None, None).await;
+        let port = json!([{ "op": "replace", "path": "/spec/ports/0/port", "value": 81 }]);
+        let named = json!([{ "op": "replace", "path": "/spec/clusterIP", "value": "None" }]);
+        // (name, the patch, the clusterIP served after it, the `headless` held after it)
+        for (name, ops, served, headless) in [
+            ("mesh", port.clone(), "fd00::7", None),
+            ("pending", port.clone(), "None", None),
+            ("headless", port.clone(), "None", Some(json!(true))),
+            ("named", named, "None", Some(json!(true))),
         ] {
             let rest = format!("{SERVICES}/{name}");
-            let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], ops.clone()).await;
-            assert_eq!(code, StatusCode::OK, "{name}: {done}");
-            assert_eq!(done["spec"]["ports"][0]["port"], 81, "{name}: {done}");
-            assert_eq!(done["spec"]["clusterIP"], served, "{name}: {done}");
-            let stored = shared
-                .store
-                .lock()
-                .unwrap()
-                .store
-                .get(&format!("Service/default/{name}"))
-                .unwrap()
-                .spec
-                .clone();
-            assert_eq!(
-                stored.get("clusterIP").cloned(),
-                held,
-                "{name}: what is held is {stored}"
-            );
+            let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], ops).await;
+            assert_eq!(code, StatusCode::OK, "patch {name}: {done}");
+            assert_eq!(done["spec"]["clusterIP"], served, "patch {name}: {done}");
+            assert_eq!(stored_headless(&shared, name), headless, "patch {name}");
+        }
+        // Each is read, as kubectl does, and sent back unchanged by a replace.
+        for (name, served, headless) in [
+            ("mesh", "fd00::7", None),
+            ("pending", "None", None),
+            ("headless", "None", Some(json!(true))),
+            ("named", "None", Some(json!(true))),
+        ] {
+            let rest = format!("{SERVICES}/{name}");
+            let (code, got) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+            assert_eq!(code, StatusCode::OK, "get {name}: {got}");
+            let (code, done) = sent_as(&shared, "PUT", "application/json", &rest, &[], got).await;
+            assert_eq!(code, StatusCode::OK, "replace {name}: {done}");
+            assert_eq!(done["spec"]["clusterIP"], served, "replace {name}: {done}");
+            assert_eq!(stored_headless(&shared, name), headless, "replace {name}");
         }
     }
 
@@ -4019,58 +4134,156 @@ spec: {role: rooter, subjects: [dana]}
         assert!(stored.get("volumeName").is_none(), "what is held is {stored}");
     }
 
-    /// An Ingress is written with the Services of its namespace as it read them. A Service that changes
-    /// between that read and the write is not written over: the Ingress's write is a conflict.
-    #[tokio::test]
-    async fn an_ingress_write_does_not_overwrite_a_service_that_changed_after_it_was_read() {
-        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-race-{}", std::process::id()));
-        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
-        served_service(&shared, "web", None, None).await;
-        let ingress = json!({
+    /// `sent_as`, which says a refusal as the Status it is: its `reason` and its `message`.
+    async fn full_as(
+        shared: &Arc<crate::Shared>,
+        method: &str,
+        content_type: &str,
+        rest: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(())
+            .unwrap();
+        request.extensions_mut().insert(Caller::Admin);
+        let (parts, ()) = request.into_parts();
+        let asked: Asked = Asked::new();
+        match serve(
+            shared.clone(),
+            parts,
+            group_of(rest),
+            rest,
+            asked,
+            body.to_string().as_bytes(),
+        )
+        .await
+        {
+            Ok(answer) => {
+                let (code, body) = (answer.status(), answer.into_body());
+                let text = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                (code, serde_json::from_slice(&text).unwrap_or(Value::Null))
+            }
+            Err(no) => (no.code, json!({ "reason": no.reason, "message": no.why })),
+        }
+    }
+
+    const INGRESSES: &str = "namespaces/default/ingresses";
+
+    fn ingress_front() -> Value {
+        json!({
             "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": { "name": "front" },
             "spec": { "rules": [{ "host": "web.example.com", "http": { "paths": [{
                 "path": "/", "pathType": "Prefix",
                 "backend": { "service": { "name": "web", "port": { "number": 80 } } },
             }] } }] },
-        });
-        let ops = json!([{ "op": "replace", "path": "/spec/ports/0/port", "value": 81 }]);
-        // The Ingress write says it has read the Services, then waits for the change to land.
-        let (there, paused) = tokio::sync::oneshot::channel();
-        let (release, go) = tokio::sync::oneshot::channel();
-        HELD.lock().unwrap().push((Arc::as_ptr(&shared) as usize, (there, go)));
-        let writing = sent_as(
-            &shared,
-            "POST",
-            "application/json",
-            "namespaces/default/ingresses",
-            &[],
-            ingress,
-        );
-        let changing = async {
-            tokio::time::timeout(Duration::from_secs(20), paused)
-                .await
-                .expect("the Ingress write to reach its apply")
-                .unwrap();
-            let rest = format!("{SERVICES}/web");
-            let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], ops).await;
-            assert_eq!(code, StatusCode::OK, "{done}");
-            release.send(()).unwrap();
+        })
+    }
+
+    /// A write of Ingress `front` (a POST of `ingress`, or a DELETE when it is None), held after it has
+    /// read the Services of the namespace. Each of `ports` is then set as Service `web`'s port by a change
+    /// that lands while the write is held: one per read the write makes. Returns the write's answer, and `web`.
+    async fn ingress_write_raced(
+        shared: &Arc<crate::Shared>,
+        ingress: Option<Value>,
+        ports: &[i64],
+    ) -> ((StatusCode, Value), Value) {
+        let (reached, go): (Vec<_>, Vec<_>) = ports.iter().map(|_| hold(shared, "Ingress")).unzip();
+        let writing = async {
+            match ingress {
+                Some(body) => full_as(shared, "POST", "application/json", INGRESSES, body).await,
+                None => {
+                    let rest = format!("{INGRESSES}/front");
+                    full_as(shared, "DELETE", "application/json", &rest, Value::Null).await
+                }
+            }
         };
-        let ((code, said), ()) = tokio::join!(writing, changing);
-        let (_, served) = sent_as(
-            &shared,
-            "GET",
-            "application/json",
-            &format!("{SERVICES}/web"),
-            &[],
-            Value::Null,
-        )
-        .await;
+        let changing = async {
+            for ((reached, go), port) in reached.into_iter().zip(go).zip(ports) {
+                tokio::time::timeout(Duration::from_secs(20), reached)
+                    .await
+                    .expect("the Ingress write to read the Services")
+                    .unwrap();
+                let ops = json!([{ "op": "replace", "path": "/spec/ports/0/port", "value": port }]);
+                let rest = format!("{SERVICES}/web");
+                let (code, done) = sent_as(shared, "PATCH", "application/json-patch+json", &rest, &[], ops).await;
+                assert_eq!(code, StatusCode::OK, "{done}");
+                go.send(()).unwrap();
+            }
+        };
+        let (answer, ()) = tokio::join!(writing, changing);
+        let rest = format!("{SERVICES}/web");
+        let (_, web) = sent_as(shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        (answer, web)
+    }
+
+    /// An Ingress is written with the Services of its namespace as it read them: a Service that changed
+    /// after that read is read again by the write, which is then made on what is there now. (It is not
+    /// written over, and the Ingress is not refused for it.)
+    #[tokio::test]
+    async fn an_ingress_create_read_again_after_a_service_changed_is_made() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-race-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "web", None, None).await;
+        let ((code, said), web) = ingress_write_raced(&shared, Some(ingress_front()), &[81]).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
         assert_eq!(
-            served["spec"]["ports"][0]["port"], 81,
-            "the Ingress wrote over the change: {served}"
+            web["spec"]["ports"][0]["port"], 81,
+            "the Ingress wrote over the change: {web}"
         );
+        let rest = format!("{INGRESSES}/front");
+        let (code, _) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "the Ingress is not made");
+    }
+
+    /// A Service that changes on every try of the write leaves the write a Conflict once its tries are
+    /// spent. The reason is Conflict, not AlreadyExists: the Ingress is not there.
+    #[tokio::test]
+    async fn an_ingress_create_changed_on_every_try_is_a_conflict_not_already_exists() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-tries-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "web", None, None).await;
+        let ((code, said), web) = ingress_write_raced(&shared, Some(ingress_front()), &[81, 82, 83]).await;
         assert_eq!(code, StatusCode::CONFLICT, "{said}");
+        assert_eq!(said["reason"], "Conflict", "{said}");
+        assert_eq!(web["spec"]["ports"][0]["port"], 83, "{web}");
+        let rest = format!("{INGRESSES}/front");
+        let (code, _) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "the Ingress is made");
+    }
+
+    /// A create of an Ingress that is there is AlreadyExists, and says so as the reason.
+    #[tokio::test]
+    async fn a_create_of_an_ingress_that_is_there_is_already_exists() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-exists-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "web", None, None).await;
+        let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{said}");
+        assert_eq!(said["reason"], "AlreadyExists", "{said}");
+    }
+
+    /// A delete of an Ingress reads the Services again when one changed as it was read: the change stays,
+    /// and the Ingress is gone.
+    #[tokio::test]
+    async fn an_ingress_delete_read_again_after_a_service_changed_keeps_the_change() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-delete-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "web", None, None).await;
+        let (code, said) = full_as(&shared, "POST", "application/json", INGRESSES, ingress_front()).await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
+        let ((code, said), web) = ingress_write_raced(&shared, None, &[81]).await;
+        assert_eq!(code, StatusCode::OK, "{said}");
+        assert_eq!(
+            web["spec"]["ports"][0]["port"], 81,
+            "the delete wrote over the change: {web}"
+        );
+        let rest = format!("{INGRESSES}/front");
+        let (code, _) = sent_as(&shared, "GET", "application/json", &rest, &[], Value::Null).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "the Ingress is still there");
     }
 
     /// A Service as the Kubernetes API serves it: what was sent (`extra` merged into its
@@ -5278,18 +5491,16 @@ spec: {role: writer, subjects: [carol]}
     /// The Service `name` of the default namespace as the store has it.
     fn service_of(shared: &Arc<crate::Shared>, name: &str) -> Option<Resource> {
         let state = shared.store.lock().unwrap();
-        let found = state.store.get(&format!("Service/default/{name}")).cloned();
-        found
+        state.store.get(&format!("Service/default/{name}")).cloned()
     }
 
     /// Whether the Ingress `name` is kept in the store (as the KubeObject that holds it).
     fn ingress_kept(shared: &Arc<crate::Shared>, name: &str) -> bool {
         let state = shared.store.lock().unwrap();
-        let found = state
+        state
             .store
             .list(Some("KubeObject"))
-            .any(|held| held.spec["object"]["kind"] == "Ingress" && held.spec["object"]["metadata"]["name"] == name);
-        found
+            .any(|held| held.spec["object"]["kind"] == "Ingress" && held.spec["object"]["metadata"]["name"] == name)
     }
 
     /// Deletes the Ingress `name` as Admin, through the Kubernetes API; `dry` asks for a server-side dry run.
@@ -6654,17 +6865,16 @@ spec: {role: writer, subjects: [carol]}
         request.extensions_mut().insert(Caller::Admin);
         let (parts, ()) = request.into_parts();
         let asked: Asked = asked.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let group = if ["deployments", "replicasets", "statefulsets"]
-            .iter()
-            .any(|plural| rest.contains(plural))
+        match serve(
+            shared.clone(),
+            parts,
+            group_of(rest),
+            rest,
+            asked,
+            body.to_string().as_bytes(),
+        )
+        .await
         {
-            "apps"
-        } else if rest.contains("ingresses") {
-            "networking.k8s.io"
-        } else {
-            ""
-        };
-        match serve(shared.clone(), parts, group, rest, asked, body.to_string().as_bytes()).await {
             Ok(answer) => {
                 let (code, body) = (answer.status(), answer.into_body());
                 let text = axum::body::to_bytes(body, 1 << 20).await.unwrap();
@@ -6998,11 +7208,7 @@ spec: {role: writer, subjects: [carol]}
         revised(&shared, "v1", &["v2", "v3"]).await;
         let rest = format!("{DEPLOYMENTS}/x");
         let v1 = replica_sets(&shared).await.remove(0).3;
-        let (there, reached) = tokio::sync::oneshot::channel();
-        let (go, wait) = tokio::sync::oneshot::channel();
-        HELD.lock()
-            .unwrap()
-            .push((Arc::as_ptr(&shared) as usize, (there, wait)));
+        let (reached, go) = hold(&shared, "Deployment");
         let undo = tokio::spawn({
             let (shared, rest) = (shared.clone(), rest.clone());
             async move {
