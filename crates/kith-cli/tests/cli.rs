@@ -2252,3 +2252,32 @@ fn replicas_move_surfaces_the_failure_instead_of_claiming_success() {
     assert_ne!(code, 0);
     assert!(err.contains("sync was refused"), "{err}");
 }
+
+/// `kith get -o yaml > backup.yaml` on a full disk is a failure, not a backup that succeeded:
+/// the output cannot be written, so the command says so and exits non-zero. (Stdout set to
+/// /dev/full: every write there fails with ENOSPC, as a full disk's does.)
+#[test]
+fn a_failed_stdout_write_is_an_error_not_a_success() {
+    let sb = Sandbox::new("stdout-full");
+    sb.write(
+        "cm.yaml",
+        "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: web-config }\nspec: { data: { motd: hi } }\n",
+    );
+    let (code, _, err) = sb.kith(&["apply", "-f", "cm.yaml"]);
+    assert_eq!(code, 0, "{err}");
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+        .args(["get", "configmap", "web-config", "-o", "yaml"])
+        .current_dir(sb.path())
+        .env("KITH_STORE", sb.path().join("store/store.json"))
+        .stdout(full)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a full stdout exited {:?} with: {err}",
+        out.status
+    );
+    assert!(err.contains("stdout"), "the failed write is said on stderr: {err}");
+}

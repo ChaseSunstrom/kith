@@ -308,7 +308,11 @@ pub fn plan(answers: &Answers, disks: &[Disk], image: u64, room: u64) -> Result<
     // sectors, and on a disk of others it would not be found, the install said done.)
     match disk.logical_block {
         512 => {}
-        0 => return Err(format!("{disk}: its sector size cannot be read, so kith OS cannot be written to it")),
+        0 => {
+            return Err(format!(
+                "{disk}: its sector size cannot be read, so kith OS cannot be written to it"
+            ));
+        }
         bytes => {
             return Err(format!(
                 "{disk} has {bytes}-byte sectors: kith OS is written for 512-byte sectors, and would not start from it"
@@ -455,7 +459,11 @@ pub fn interview(disks: &[Disk], mut ask: impl FnMut(usize, &str) -> String) -> 
     {
         "yes" | "y" => true,
         "" | "no" | "n" => false,
-        other => return Err(format!("`{other}` is not yes or no for the state's encryption: nothing was written")),
+        other => {
+            return Err(format!(
+                "`{other}` is not yes or no for the state's encryption: nothing was written"
+            ));
+        }
     };
     let state = if encrypt { "encrypted" } else { "NOT encrypted" };
     let again = ask(
@@ -581,8 +589,10 @@ pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnM
                 .into(),
         );
     }
-    zero_after(disk, length, &mut block, CLEAR_STEP, |percent| said(Step::Clearing, percent))
-        .map_err(io("clearing the disk past kith OS"))?;
+    zero_after(disk, length, &mut block, CLEAR_STEP, |percent| {
+        said(Step::Clearing, percent)
+    })
+    .map_err(io("clearing the disk past kith OS"))?;
     put_config(disk, at, room, config)
 }
 
@@ -672,7 +682,13 @@ const CLEAR_STEP: u64 = 1 << 30;
 /// clears the range itself where it can (unmapped, then zeroed in place); else it is written.
 /// Done in steps of `step` bytes, and `said` is told how far it is, in percent, after each (a
 /// disk that clears slowly is not silent for hours).
-fn zero_after(disk: &mut File, from: u64, block: &mut [u8], step: u64, mut said: impl FnMut(u64)) -> std::io::Result<()> {
+fn zero_after(
+    disk: &mut File,
+    from: u64,
+    block: &mut [u8],
+    step: u64,
+    mut said: impl FnMut(u64),
+) -> std::io::Result<()> {
     use nix::fcntl::{FallocateFlags as F, fallocate};
     let end = disk.seek(SeekFrom::End(0))?;
     let Some(len) = end.checked_sub(from).filter(|len| *len > 0) else {
@@ -680,7 +696,10 @@ fn zero_after(disk: &mut File, from: u64, block: &mut [u8], step: u64, mut said:
     };
     let percent = |at: u64| (at - from) * 100 / len;
     let fd = std::os::fd::AsRawFd::as_raw_fd(&*disk);
-    let modes = [F::FALLOC_FL_PUNCH_HOLE | F::FALLOC_FL_KEEP_SIZE, F::FALLOC_FL_ZERO_RANGE];
+    let modes = [
+        F::FALLOC_FL_PUNCH_HOLE | F::FALLOC_FL_KEEP_SIZE,
+        F::FALLOC_FL_ZERO_RANGE,
+    ];
     // (The first step tells how this disk clears a range; each step after is cleared that way.)
     let mut how = None;
     // (`said` is told each change of the percent and no other: the caller redraws on each call.)
@@ -690,7 +709,10 @@ fn zero_after(disk: &mut File, from: u64, block: &mut [u8], step: u64, mut said:
         let some = step.min(end - at);
         let cleared = match how {
             Some(mode) => fallocate(fd, mode, at as i64, some as i64).is_ok(),
-            None => match modes.into_iter().find(|mode| fallocate(fd, *mode, at as i64, some as i64).is_ok()) {
+            None => match modes
+                .into_iter()
+                .find(|mode| fallocate(fd, *mode, at as i64, some as i64).is_ok())
+            {
                 Some(mode) => {
                     how = Some(mode);
                     true
@@ -1832,11 +1854,17 @@ mod tests {
         let mut none: Option<fb::Device> = None;
         let started = std::time::Instant::now();
         hold_recovery_key(&mut none, "0000-0000", &typed, std::time::Duration::from_millis(200)).unwrap();
-        assert!(started.elapsed() >= std::time::Duration::from_millis(200), "the key was released with nobody typing");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(200),
+            "the key was released with nobody typing"
+        );
         lines.send(String::new()).unwrap();
         let started = std::time::Instant::now();
         hold_recovery_key(&mut none, "0000-0000", &typed, std::time::Duration::from_secs(10)).unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "a line did not release the key");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a line did not release the key"
+        );
     }
 
     /// A disk whose logical sectors are not 512 bytes, or whose size of them cannot be read, is
@@ -1846,15 +1874,35 @@ mod tests {
     fn a_disk_of_other_than_512_byte_sectors_is_refused_by_the_plan() {
         let mut big = disk("sda", 8);
         big.logical_block = 4096;
-        let why = plan(&answers("disk: sda\n").unwrap(), std::slice::from_ref(&big), 300 << 20, 1 << 20).unwrap_err();
+        let why = plan(
+            &answers("disk: sda\n").unwrap(),
+            std::slice::from_ref(&big),
+            300 << 20,
+            1 << 20,
+        )
+        .unwrap_err();
         assert!(why.contains("4096"), "{why}");
         let mut unknown = disk("sdb", 8);
         unknown.logical_block = 0;
-        let why = plan(&answers("disk: sdb\n").unwrap(), std::slice::from_ref(&unknown), 300 << 20, 1 << 20).unwrap_err();
+        let why = plan(
+            &answers("disk: sdb\n").unwrap(),
+            std::slice::from_ref(&unknown),
+            300 << 20,
+            1 << 20,
+        )
+        .unwrap_err();
         assert!(why.contains("sector"), "{why}");
         let mut usual = disk("sdc", 8);
         usual.logical_block = 512;
-        assert!(plan(&answers("disk: sdc\n").unwrap(), std::slice::from_ref(&usual), 300 << 20, 1 << 20).is_ok());
+        assert!(
+            plan(
+                &answers("disk: sdc\n").unwrap(),
+                std::slice::from_ref(&usual),
+                300 << 20,
+                1 << 20
+            )
+            .is_ok()
+        );
     }
 
     /// The sector size is read from the disk's own queue file, where the kernel says it.
@@ -1920,13 +1968,23 @@ mod tests {
         let long = format!("kith.hostname={}", "a".repeat(64 << 10));
         let why = write(&mut open("image"), &mut open("disk"), &long, |_, _| ()).unwrap_err();
         assert!(why.contains("longer than"), "{why}");
-        assert!(std::fs::read(dir.join("disk")).unwrap().iter().all(|byte| *byte == 0x5a), "the disk was touched");
+        assert!(
+            std::fs::read(dir.join("disk"))
+                .unwrap()
+                .iter()
+                .all(|byte| *byte == 0x5a),
+            "the disk was touched"
+        );
         let under = format!("kith.hostname={}", "a".repeat((64 << 10) - 1 - "kith.hostname=".len()));
         assert_eq!(under.len(), (64 << 10) - 1);
         write(&mut open("image"), &mut open("disk"), &under, |_, _| ()).unwrap();
         let wrote = std::fs::read(dir.join("disk")).unwrap();
         let at = 40 * 512;
-        assert_eq!(&wrote[at..at + under.len()], under.as_bytes(), "the config was cut or moved");
+        assert_eq!(
+            &wrote[at..at + under.len()],
+            under.as_bytes(),
+            "the config was cut or moved"
+        );
         assert!(wrote[at + under.len()..at + (64 << 10)].iter().all(|byte| *byte == 0));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1949,9 +2007,12 @@ mod tests {
                 .unwrap()
         };
         let mut steps = Vec::new();
-        write(&mut open("image"), &mut open("disk"), "kith.hostname=alpha", |step, percent| {
-            steps.push((step, percent))
-        })
+        write(
+            &mut open("image"),
+            &mut open("disk"),
+            "kith.hostname=alpha",
+            |step, percent| steps.push((step, percent)),
+        )
         .unwrap();
         // Clearing is a step of its own, reported as it goes, to 100 (the installer says it on
         // the screen and the console: a disk that clears slowly is not silent for hours, T-1354).
@@ -1960,8 +2021,16 @@ mod tests {
             .filter(|(step, _)| *step == Step::Clearing)
             .map(|(_, percent)| *percent)
             .collect();
-        assert_eq!(clearing.last(), Some(&100), "the clearing was not reported to 100: {steps:?}");
-        assert!(steps.iter().any(|(step, percent)| *step == Step::Copying && *percent == 100));
+        assert_eq!(
+            clearing.last(),
+            Some(&100),
+            "the clearing was not reported to 100: {steps:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|(step, percent)| *step == Step::Copying && *percent == 100)
+        );
         let wrote = std::fs::read(dir.join("disk")).unwrap();
         assert_eq!(wrote.len(), (3 << 20) + 777);
         assert!(wrote[64 * 512..].iter().all(|byte| *byte == 0));
@@ -1996,11 +2065,17 @@ mod tests {
         let mut block = vec![0; 1 << 20];
         let mut said = Vec::new();
         zero_after(&mut disk, 64 * 512, &mut block, 1 << 20, |percent| said.push(percent)).unwrap();
-        assert!(said.len() >= 3 && said.windows(2).all(|pair| pair[0] < pair[1]), "{said:?}");
+        assert!(
+            said.len() >= 3 && said.windows(2).all(|pair| pair[0] < pair[1]),
+            "{said:?}"
+        );
         assert_eq!(said.last(), Some(&100));
         let wrote = std::fs::read(dir.join("disk")).unwrap();
         assert!(wrote[64 * 512..].iter().all(|byte| *byte == 0));
-        assert!(wrote[..64 * 512].iter().all(|byte| *byte == 0x5a), "the image was touched");
+        assert!(
+            wrote[..64 * 512].iter().all(|byte| *byte == 0x5a),
+            "the image was touched"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2023,11 +2098,16 @@ mod tests {
         let mut disk = open("disk", &vec![0xee; 100 * 512]);
         let mut percents = Vec::new();
         // (The copy's percents: the clearing after it is a step of its own, checked elsewhere.)
-        write(&mut from, &mut disk, "kith.hostname=alpha -- --claim", |step, percent| {
-            if step == Step::Copying {
-                percents.push(percent)
-            }
-        })
+        write(
+            &mut from,
+            &mut disk,
+            "kith.hostname=alpha -- --claim",
+            |step, percent| {
+                if step == Step::Copying {
+                    percents.push(percent)
+                }
+            },
+        )
         .unwrap();
         assert_eq!(percents.last(), Some(&100));
         assert!(percents.windows(2).all(|pair| pair[0] < pair[1]), "{percents:?}");

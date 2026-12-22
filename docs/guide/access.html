@@ -45,7 +45,7 @@
 <p>On a node, whoever can open kithd's socket is the admin: <code>kith</code> there may do everything. From anywhere else, a person or a program calls a node's TLS port (<code>--listen</code>) as an <strong>Identity</strong>, with a certificate from the cluster's CA, and may do what the <strong>Roles</strong> bound to it allow: nothing, to begin with. Trust, and how to report a hole: <a href="https://github.com/ChaseSunstrom/kith/blob/main/SECURITY.md">SECURITY.md</a>.</p>
 <pre><code class="language-sh">kith identity cert alice --out ~/alice    # on the node the cluster was started on
 </code></pre>
-<p>writes <code>alice.crt</code>, <code>alice.key</code> and <code>ca.crt</code>, and makes <code>Identity/alice</code> if it is not there. Then say what she may do:</p>
+<p>writes <code>alice.crt</code>, <code>alice.key</code> and <code>ca.crt</code>, and makes <code>Identity/alice</code> if it is not there. The key is made on the machine that runs the command: only its public half is sent to the node, which signs it, so the node never has <code>alice.key</code>. On a cluster that requires signed requests whose store format is below 7, that key is refused (the command says so: the format has to be raised first), and then <code>kith identity cert alice --node-key</code> makes the key on the node, as before. Then say what she may do:</p>
 <pre><code class="language-yaml">apiVersion: kith.dev/v1
 kind: Role
 metadata: { name: web-editor }

@@ -2243,7 +2243,11 @@ spec: {}
             let text = format!(
                 "apiVersion: kith.dev/v1\nkind: Repository\nmetadata: {{name: hub}}\nspec: {{url: 'oci://{url}'}}\n"
             );
-            Resource::from_source(&text).unwrap().into_iter().map(Result::unwrap).collect()
+            Resource::from_source(&text)
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap)
+                .collect()
         };
         for url in ["127.0.0.1:1/a", "127.0.0.1:1/b"] {
             let by_admin = applied(&shared, &Caller::Admin, hub(url));
@@ -2317,10 +2321,11 @@ spec: {}
     async fn the_admins_delete_of_a_node_key_still_passes() {
         let dir = crate::scratch::Scratch::new("kithd-node-key-delete");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
-        let key = Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n1}\nspec: {id: QUFB}\n")
-            .unwrap()
-            .remove(0)
-            .unwrap();
+        let key =
+            Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n1}\nspec: {id: QUFB}\n")
+                .unwrap()
+                .remove(0)
+                .unwrap();
         shared.store.lock().unwrap().store.apply(key).unwrap();
         deleted(&shared, &Caller::Admin, "NodeKey/n1".into())
             .await

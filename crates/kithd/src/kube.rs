@@ -5342,18 +5342,16 @@ spec: {role: writer, subjects: [carol]}
     /// The Service `name` of the default namespace as the store has it.
     fn service_of(shared: &Arc<crate::Shared>, name: &str) -> Option<Resource> {
         let state = shared.store.lock().unwrap();
-        let found = state.store.get(&format!("Service/default/{name}")).cloned();
-        found
+        state.store.get(&format!("Service/default/{name}")).cloned()
     }
 
     /// Whether the Ingress `name` is kept in the store (as the KubeObject that holds it).
     fn ingress_kept(shared: &Arc<crate::Shared>, name: &str) -> bool {
         let state = shared.store.lock().unwrap();
-        let found = state
+        state
             .store
             .list(Some("KubeObject"))
-            .any(|held| held.spec["object"]["kind"] == "Ingress" && held.spec["object"]["metadata"]["name"] == name);
-        found
+            .any(|held| held.spec["object"]["kind"] == "Ingress" && held.spec["object"]["metadata"]["name"] == name)
     }
 
     /// Deletes the Ingress `name` as Admin, through the Kubernetes API; `dry` asks for a server-side dry run.

@@ -1597,10 +1597,11 @@ mod tests {
         .unwrap()
         .remove(0)
         .unwrap();
-        let key = Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n9}\nspec: {id: QUFB}\n")
-            .unwrap()
-            .remove(0)
-            .unwrap();
+        let key =
+            Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n9}\nspec: {id: QUFB}\n")
+                .unwrap()
+                .remove(0)
+                .unwrap();
         let store = Store::default();
         let why = writer_may(&store, &owner, std::slice::from_ref(&key), &[]).unwrap_err();
         assert!(why.contains("NodeKey"), "{why}");
