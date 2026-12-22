@@ -632,9 +632,18 @@ fn map(path: &Path, name: &str, key: &[u8]) -> Result<PathBuf, String> {
     mapped
 }
 
+/// How long mkfs.ext4 may run on a volume's device before it is given up on (T-1683): a device that
+/// stalls it must not stall the boot path, where `make` is awaited.
+const MKFS_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// The file system a volume starts as, on `device`: the seed copied in, or with no seed (a node that
-/// is not kith OS) the `mkfs.ext4` found on `path` run on it (T-1031).
-fn fresh_fs(device: &Path, seed: Option<File>, path: &std::ffi::OsStr) -> Result<(), String> {
+/// is not kith OS) the `mkfs.ext4` found on `path` run on it (T-1031), for at most `limit` (T-1683).
+fn fresh_fs(
+    device: &Path,
+    seed: Option<File>,
+    path: &std::ffi::OsStr,
+    limit: std::time::Duration,
+) -> Result<(), String> {
     let said = |e: std::io::Error| format!("making it: {e}");
     let Some(mut seed) = seed else {
         let Some(mkfs) = find_mkfs(path) else {
@@ -643,26 +652,57 @@ fn fresh_fs(device: &Path, seed: Option<File>, path: &std::ffi::OsStr) -> Result
             ));
         };
         // ponytail: sized by mkfs to the whole device; discard is off (a dm-crypt over a file has none to give).
-        // (-F: no question on the null stdin; -q: its output is captured, not the log's.)
-        let made = std::process::Command::new(mkfs)
-            .env_clear()
-            .args(["-q", "-F", "-E", "nodiscard"])
-            .arg(device)
-            .stdin(std::process::Stdio::null())
-            .output();
-        return match made {
-            Ok(out) if out.status.success() => Ok(()),
-            // (Its words in the log, not in the Volume's status: that is read by the namespace.)
-            Ok(out) => {
-                eprintln!("kithd: mkfs.ext4 said: {}", String::from_utf8_lossy(&out.stderr).trim());
-                Err(format!("mkfs.ext4 failed ({})", out.status))
-            }
-            Err(e) => Err(format!("mkfs.ext4 on PATH could not be run: {}", e.kind())),
-        };
+        return run_mkfs(&mkfs, device, limit);
     };
     let mut through = File::options().write(true).open(device).map_err(said)?;
     std::io::copy(&mut seed, &mut through).map_err(said)?;
     through.sync_all().map_err(said)
+}
+
+/// Run `mkfs` on `device` for at most `limit` (T-1683). `-F` is no question on the null stdin; `-q`
+/// keeps its progress out of the log. Its words go to the log, not the Volume's status (the namespace
+/// reads that). A mkfs still running at the limit is killed, and reaped by a thread of its own: a
+/// process stuck in device I/O may not die, and the boot path does not wait for it.
+fn run_mkfs(mkfs: &Path, device: &Path, limit: std::time::Duration) -> Result<(), String> {
+    let mut child = std::process::Command::new(mkfs)
+        .env_clear()
+        .args(["-q", "-F", "-E", "nodiscard"])
+        .arg(device)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("mkfs.ext4 on PATH could not be run: {}", e.kind()))?;
+    // (Read on a thread of its own: a full pipe would stop mkfs, and the wait below has the limit.)
+    let (words, read) = std::sync::mpsc::channel();
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stderr, &mut bytes);
+            let _ = words.send(bytes);
+        });
+    }
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= limit => {
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(format!("mkfs.ext4 took longer than {limit:?}"));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => return Err(format!("mkfs.ext4 could not be waited for: {}", e.kind())),
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let bytes = read.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or_default();
+    eprintln!("kithd: mkfs.ext4 said: {}", String::from_utf8_lossy(&bytes).trim());
+    Err(format!("mkfs.ext4 failed ({status})"))
 }
 
 /// The mkfs.ext4 in the first absolute directory of `path` that has one. A relative or empty element
@@ -721,7 +761,7 @@ fn make(state: &Path, dir: &Dir, key: &[u8], size: u64) -> Result<(), String> {
         whole.map_err(|e| format!("room for its {size} bytes: {e}"))?;
         let name = mapping(&dir.namespace, &dir.name);
         let device = map(&new, &name, key)?;
-        let wrote = fresh_fs(&device, seed.take(), &mkfs_path(std::env::var_os("PATH")));
+        let wrote = fresh_fs(&device, seed.take(), &mkfs_path(std::env::var_os("PATH")), MKFS_LIMIT);
         let closed = kith_dm_sys::remove(&name);
         wrote?;
         closed.map_err(said)?;
@@ -1992,13 +2032,13 @@ mod tests {
         // No seed and no mkfs.ext4 on the PATH: refused, saying why.
         let empty = state.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        let why = fresh_fs(&device, None, empty.as_os_str()).unwrap_err();
+        let why = fresh_fs(&device, None, empty.as_os_str(), MKFS_LIMIT).unwrap_err();
         assert!(why.contains("mkfs.ext4") && why.contains("not on PATH"), "{why}");
         // One that is there and cannot be run (not executable) is said so, not as absent (no exec: no ETXTBSY).
         let unrunnable = state.join("unrunnable");
         std::fs::create_dir_all(&unrunnable).unwrap();
         std::fs::write(unrunnable.join("mkfs.ext4"), "not a program").unwrap();
-        let why = fresh_fs(&device, None, unrunnable.as_os_str()).unwrap_err();
+        let why = fresh_fs(&device, None, unrunnable.as_os_str(), MKFS_LIMIT).unwrap_err();
         assert!(why.contains("could not be run") && !why.contains("absent"), "{why}");
         // One that fails says so in short: its words are in the log, not in a status the namespace reads.
         std::fs::write(bin.join("mkfs.ext4"), "#!/bin/sh\necho 'secret path /x' >&2\nexit 3\n").unwrap();
@@ -2009,7 +2049,7 @@ mod tests {
         );
         // A seed, when there is one, is copied and mkfs is not run.
         std::fs::write(state.join("seed"), b"seed fs").unwrap();
-        fresh_fs(&device, File::open(state.join("seed")).ok(), bin.as_os_str()).unwrap();
+        fresh_fs(&device, File::open(state.join("seed")).ok(), bin.as_os_str(), MKFS_LIMIT).unwrap();
         assert!(std::fs::read(&device).unwrap().starts_with(b"seed fs"));
         let _ = std::fs::remove_dir_all(&state);
     }
@@ -2017,15 +2057,42 @@ mod tests {
     /// `fresh_fs` with no seed, run again while the script is still being written by another test's fork:
     /// exec then says ETXTBSY, which is no fault of the code under test, so it is tried again a few times.
     fn fresh_fs_untaken(device: &Path, path: &std::ffi::OsStr) -> Result<(), String> {
-        let mut made = fresh_fs(device, None, path);
+        let mut made = fresh_fs(device, None, path, MKFS_LIMIT);
         for _ in 0..40 {
             if !made.as_ref().is_err_and(|why| why.contains("executable file busy")) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
-            made = fresh_fs(device, None, path);
+            made = fresh_fs(device, None, path, MKFS_LIMIT);
         }
         made
+    }
+
+    /// T-1683: a mkfs.ext4 that runs past the limit is given up on, with the limit said, and not waited for:
+    /// the fake one sleeps for 30 s and the limit is 200 ms, so the failure comes back within seconds.
+    #[test]
+    fn encrypted_fresh_fs_gives_up_on_a_mkfs_past_its_limit() {
+        let state = state("fresh-fs-limit");
+        let (bin, device) = (state.join("bin"), state.join("device"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(&device, b"").unwrap();
+        let fake = bin.join("mkfs.ext4");
+        std::fs::write(&fake, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let limit = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let mut made = fresh_fs(&device, None, bin.as_os_str(), limit);
+        for _ in 0..40 {
+            if !made.as_ref().is_err_and(|why| why.contains("executable file busy")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            made = fresh_fs(&device, None, bin.as_os_str(), limit);
+        }
+        let why = made.unwrap_err();
+        assert!(why.contains("took longer than"), "{why}");
+        assert!(started.elapsed() < Duration::from_secs(10), "waited {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// An unset PATH is the usual one, and an empty one stays empty (no directory, so no mkfs.ext4 in it);
