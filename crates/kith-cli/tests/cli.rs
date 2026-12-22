@@ -868,6 +868,8 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         "{notes}"
     );
     assert!(notes.contains("are under \"/var/tmp\", off the Volume"), "{notes}");
+    assert!(notes.contains("Each copy includes HOME in plain text"), "{notes}");
+    assert!(notes.contains("allow namespace default"), "{notes}");
     // An empty node is refused: the Volume would begin nowhere.
     let (code, _, _) = render_dev(&sandbox, package, "dev", &["node="]);
     assert_ne!(code, 0, "a render with an empty node must fail");
@@ -885,6 +887,33 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert!(!out.contains("encrypted"), "{out}");
     // The default claim follows the node named: node=n1 asks for ci-kvm-n1, not the placeholder.
     assert!(out.contains("    deviceClaims:\n      - ci-kvm-n1\n"), "{out}");
+    assert!(err.contains("Losing this node loses the only copy"), "{err}");
+    assert!(err.contains("Going over \"50Gi\" replaces the pod"), "{err}");
+    // A workspace can reserve more space for a build without changing the Volume
+    // or the default CPU and memory. The CI device grant is specific to its namespace.
+    let (code, out, notes) = sandbox.kith(&[
+        "package",
+        "render",
+        package,
+        "--name",
+        "dev",
+        "-n",
+        "lab",
+        "--set",
+        "node=n1",
+        "--set",
+        "image=x:1",
+        "--set",
+        "reserve.storage=96Gi",
+    ]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(
+        out.contains("resources:\n          cpu: \"2\"\n          memory: 4Gi\n          storage: 96Gi\n"),
+        "{out}"
+    );
+    assert!(notes.contains("Going over \"96Gi\" replaces the pod"), "{notes}");
+    assert!(notes.contains("allow namespace lab"), "{notes}");
+    assert!(notes.contains("grants access only to ci"), "{notes}");
     // A node name that reads as a number is a number to --set, which the schema refuses (a node
     // is text): quoted for YAML it is the text it is.
     let (code, _, err) = render_dev(&sandbox, package, "dev", &["node=2"]);
@@ -931,6 +960,7 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     let (code, out, err) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "none.yaml"]);
     assert_eq!(code, 0, "{err}");
     assert!(!out.contains("deviceClaims"), "{out}");
+    assert!(!err.contains("allow namespace"), "{err}");
     // An encrypted Volume has no copies: encrypted with copies is refused.
     let (code, _, err) = render_dev(&sandbox, package, "dev", &["encrypted=true", "replicas=2"]);
     assert_ne!(code, 0, "an encrypted Volume with copies must fail the render");

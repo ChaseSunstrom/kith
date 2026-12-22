@@ -1,5 +1,19 @@
 {#- Values are written with tojson: a value with control bytes in it must not reach the terminal as them. -#}
 {{ name }} is a workspace: the Volume {{ name }}-work ({% if values.encrypted %}encrypted, {{ values.size | tojson }}{% else %}{{ values.replicas }} cop{{ "y" if values.replicas == 1 else "ies" }}, plain on each node's disk{% endif %}) is mounted at {{ values.mountPath | tojson }} (also HOME) in the pod {{ name }}-0, which runs {{ values.image | tojson }} as user {{ values.user }}, holding {{ values.reserve.cpu | tojson }} CPU and {{ values.reserve.memory | tojson }}{% if values.reserve.storage %}, and may write {{ values.reserve.storage | tojson }} outside the Volume{% endif %}{% set claims = values.deviceClaims if values.deviceClaims is defined else ["ci-kvm-" ~ values.node] %}{% if claims %} and the claims {{ claims | tojson }}{% endif %}.
+{% if values.replicas == 1 -%}
+Losing this node loses the only copy. Back up your work.
+{% else -%}
+Each copy includes HOME in plain text on its node. Keep credentials out of this Volume.
+{% endif -%}
+{% if values.reserve.storage -%}
+Going over {{ values.reserve.storage | tojson }} replaces the pod and ends the shell. Set reserve.storage to fit your build before applying.
+{% endif -%}
+{% if claims -%}
+Create the DeviceClaims in {{ release.namespace }} and check that their Devices allow namespace {{ release.namespace }}.
+{% if values.deviceClaims is not defined and release.namespace != "ci" -%}
+The CI script grants access only to ci. Arrange a grant for this namespace or set deviceClaims=[] to run without KVM.
+{% endif -%}
+{% endif -%}
 Open a shell in it, then clone the repository into {{ values.mountPath | tojson }}:
   kith exec {{ name }}-0 -n {{ release.namespace }} -- sh
 Build output, cargo's registry and rustup's toolchains are under {{ values.scratch | tojson }}, off the Volume (a restart clears them). Keep tokens in a Secret, not under {{ values.mountPath | tojson }} (see docs/guide/development.md).
