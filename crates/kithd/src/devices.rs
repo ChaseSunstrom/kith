@@ -49,22 +49,47 @@ fn identity(device: &Path) -> String {
 }
 
 /// Who the device of a kernel class directory's `device` link is, for a label that tells it from
-/// another at the same kernel name (a `video0`, a card): its real place on the bus, its ids and its
-/// serial where it has them. A USB device's ids and serial are its parent's, its interface being
-/// the directory the link names.
+/// another at the same kernel name (a `video0`, a card): its serial where it has one, which tells it
+/// wherever it is plugged; else its place on the bus, with the bus numbers a boot may give
+/// differently taken out. Its ids go in either way. A USB device's ids and serial are its
+/// parent's, its interface being the directory the link names.
 fn plugged(device: &Path) -> String {
-    let place = std::fs::canonicalize(device).map(|real| real.to_string_lossy().into_owned());
     let parent = device.join("..");
+    let serial = read(&device.join("serial")).or_else(|| read(&parent.join("serial")));
+    let place = match serial {
+        Some(_) => String::new(),
+        None => std::fs::canonicalize(device)
+            .map(|real| bus_free(&real.to_string_lossy()))
+            .unwrap_or_default(),
+    };
     let parts = [
-        place.unwrap_or_default(),
+        place,
+        serial.unwrap_or_default(),
         read(&device.join("vendor")).unwrap_or_default(),
         read(&device.join("device")).unwrap_or_default(),
-        read(&device.join("serial")).unwrap_or_default(),
         read(&parent.join("idVendor")).unwrap_or_default(),
         read(&parent.join("idProduct")).unwrap_or_default(),
-        read(&parent.join("serial")).unwrap_or_default(),
     ];
     hashed(&parts.join("\0"))
+}
+
+/// A sysfs path with the USB bus numbers taken out, which a boot may give in another order: the
+/// root hub's `usbN` goes, and a device's `N-P` loses its bus `N` and keeps its port `P` (and its
+/// interface, `:1.0`). The controller's PCI address and the ports stay: that is where it is.
+fn bus_free(real: &str) -> String {
+    let bus_less = |part: &str| match part.split_once('-') {
+        Some((bus, rest)) if !bus.is_empty() && bus.bytes().all(|b| b.is_ascii_digit()) => rest.to_string(),
+        _ => part.to_string(),
+    };
+    real.split('/')
+        .filter(|part| {
+            !part
+                .strip_prefix("usb")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(bus_less)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// 16 hex of `text`'s sha256: a label that tells two apart and says neither.
@@ -183,10 +208,6 @@ fn number<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 /// One piece of hardware found: its class, the kernel's name for it, its device node and its labels.
 type Found = (&'static str, String, Option<String>, Vec<(&'static str, String)>);
 
-/// What NVIDIA's driver has in `dev` for its card at `address` on the PCI bus: the card's
-/// own node (`nvidiaN`, N being the minor the driver gives it in `proc`), and the nodes all
-/// its cards share. Only those that are there: the driver makes none itself (its
-/// `nvidia-modprobe` does, or udev).
 /// Whether a name is a PCI address as the kernel writes it: `0000:01:00.0`.
 fn is_pci_address(name: &str) -> bool {
     name.len() == 12
@@ -197,6 +218,10 @@ fn is_pci_address(name: &str) -> bool {
         })
 }
 
+/// What NVIDIA's driver has in `dev` for its card at `address` on the PCI bus: the card's
+/// own node (`nvidiaN`, N being the minor the driver gives it in `proc`), and the nodes all
+/// its cards share. Only those that are there: the driver makes none itself (its
+/// `nvidia-modprobe` does, or udev).
 fn nvidia(proc: &Path, dev: &Path, address: &str) -> (Option<String>, Vec<String>) {
     let said = read(&proc.join("driver/nvidia/gpus").join(address).join("information"));
     let minor = |line: &str| line.strip_prefix("Device Minor:")?.trim().parse::<u32>().ok();
@@ -329,7 +354,11 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
         // A card on NVIDIA's driver that is no DRM card (the driver loaded to compute, not
         // to draw): a GPU all the same, its node the driver's own.
         if driver == Some("nvidia") && kind.starts_with("0x03") && !drawing.contains(&name) {
-            let mut labels = vec![("driver", "nvidia".to_string()), ("pci", name.clone())];
+            let mut labels = vec![
+                ("driver", "nvidia".to_string()),
+                ("pci", name.clone()),
+                ("identity", plugged(&dir)),
+            ];
             labels.extend(id(&dir.join("vendor")).map(|vendor| ("vendor", vendor)));
             labels.extend(id(&dir.join("device")).map(|model| ("model", model)));
             let (own, nodes) = nvidia(proc, dev, &name);
@@ -352,6 +381,7 @@ fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
             ("driver", "vfio-pci".to_string()),
             ("function", function.to_string()),
             ("pci", name.clone()),
+            ("identity", plugged(&dir)),
         ];
         labels.extend(id(&dir.join("vendor")).map(|vendor| ("vendor", vendor)));
         labels.extend(id(&dir.join("device")).map(|model| ("model", model)));
@@ -527,6 +557,23 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
         }
         match store.get(&new.key()) {
             None => apply.push(new.clone()),
+            // A labelled GPU keeps its restriction: an unlabelled GPU is every namespace's, so it is
+            // listed again for kith-system alone, until an admin gives it to a namespace.
+            Some(live) if ours(live, node) && identity_changed(live, new) && restricted_gpu(live, new) => {
+                eprintln!(
+                    "kithd: devices: {}: another GPU is behind this name now: it stays for kith-system alone until an admin labels it again",
+                    new.key()
+                );
+                let mut wanted = new.clone();
+                for (key, value) in admin_labels(live).filter(|(key, _)| key.as_str() != crate::claims::NAMESPACES) {
+                    wanted.metadata.labels.insert(key.clone(), value.clone());
+                }
+                wanted
+                    .metadata
+                    .labels
+                    .insert(crate::claims::NAMESPACES.into(), crate::volumes::SYSTEM.into());
+                apply.push(wanted);
+            }
             // Another device behind the same name (an input's event index, given to the next one
             // at once): deleted this pass, its grant and holder with it, and listed as new at the next.
             Some(live) if ours(live, node) && identity_changed(live, new) => {
@@ -587,6 +634,14 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
     // (What this pass takes away holds nothing: the name is listed at the next.)
     held.retain(|(key, _)| !gone.contains(key));
     (apply, gone, held)
+}
+
+/// Whether `live` is a GPU an admin gave namespaces (`kith.dev/namespaces`) and `new` is a GPU too: its
+/// restriction is what a change of identity must keep (an unlabelled GPU is given to every namespace).
+fn restricted_gpu(live: &Resource, new: &Resource) -> bool {
+    new.spec["class"] == "gpu"
+        && live.spec["class"] == "gpu"
+        && live.metadata.labels.contains_key(crate::claims::NAMESPACES)
 }
 
 /// Whether `live` said who it is (an input's or a camera's identity, a stick's serial) and `new` says
@@ -1041,6 +1096,8 @@ mod tests {
         }
         let found = scan(&root, "n1");
         let gpu = get(&found, "n1-pci-0000-01-00.0");
+        // (A PCI device has an identity like a card's, so a swap at its address is another one.)
+        assert!(gpu.metadata.labels.get("identity").is_some_and(|id| id.len() == 16));
         assert_eq!(
             gpu.spec,
             json!({ "node": "n1", "class": "pci", "path": "/sys/bus/pci/devices/0000:01:00.0" })
@@ -1597,6 +1654,114 @@ mod tests {
         put(&root, "class/video4linux/video0/device/serial", "CAM-C\n");
         let (_, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
         assert!(gone.is_empty(), "{gone:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A camera taken away and another put at its name while it is marked absent is another Device:
+    /// the marked one keeps its identity label, so the change is seen and the grant goes with it.
+    #[test]
+    fn a_camera_swapped_while_absent_is_another_device() {
+        let root = tree("absent-swap");
+        laptop(&root);
+        put(&root, "class/video4linux/video0/device/serial", "CAM-A\n");
+        let mut store = Store::default();
+        store.apply(node("n1", "worker")).unwrap();
+        for resource in &scan(&root, "n1") {
+            store.apply(resource.clone()).unwrap();
+        }
+        let mut granted = get(&scan(&root, "n1"), "n1-camera-video0").clone();
+        granted
+            .metadata
+            .labels
+            .insert(crate::claims::NAMESPACES.into(), "ops".into());
+        store.apply(granted.clone()).unwrap();
+        // Taken away: kept, marked absent, with its identity.
+        std::fs::remove_dir_all(root.join("class/video4linux/video0")).unwrap();
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(gone.is_empty(), "{gone:?}");
+        let marked = apply.iter().find(|r| r.key() == granted.key()).expect("marked absent");
+        assert!(marked.metadata.labels.contains_key(ABSENT));
+        assert_eq!(
+            marked.metadata.labels.get("identity"),
+            granted.metadata.labels.get("identity")
+        );
+        store.apply(marked.clone()).unwrap();
+        // Another camera at video0 in its place: the absent one is deleted, grant and all.
+        put(&root, "class/video4linux/video0/device/serial", "CAM-B\n");
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert_eq!(gone, [granted.key()]);
+        assert!(!apply.iter().any(|r| r.key() == granted.key()), "{apply:?}");
+    }
+
+    /// A USB camera is the same Device whichever bus its controller is numbered on at a boot: its
+    /// identity hashes its serial and ids, or its place with the bus numbers taken out.
+    #[test]
+    fn a_usb_camera_keeps_its_identity_when_its_bus_is_numbered_another_way() {
+        let root = tree("usb-bus");
+        let identity = |root: &Path| plugged(&root.join("class/video4linux/video0/device"));
+        // The camera's interface, on the port `port` of the root hub `bus`, under a controller.
+        let plug = |bus: &str, port: &str| {
+            let dir = root.join(format!("devices/pci0000:00/0000:00:14.0/{bus}/{port}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("idVendor"), "046d\n").unwrap();
+            std::fs::write(dir.join("idProduct"), "0825\n").unwrap();
+            let interface = dir.join(format!("{port}:1.0"));
+            std::fs::create_dir_all(&interface).unwrap();
+            let link = root.join("class/video4linux/video0/device");
+            let _ = std::fs::remove_file(&link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&interface, &link).unwrap();
+        };
+        plug("usb1", "1-2");
+        let on_one = identity(&root);
+        plug("usb3", "3-2");
+        assert_eq!(identity(&root), on_one, "the same camera on another bus");
+        // With a serial, the place is not part of it: the serial tells it wherever it is.
+        std::fs::write(root.join("devices/pci0000:00/0000:00:14.0/usb3/3-2/serial"), "CAM-9\n").unwrap();
+        let with_serial = identity(&root);
+        plug("usb1", "1-2");
+        std::fs::write(root.join("devices/pci0000:00/0000:00:14.0/usb1/1-2/serial"), "CAM-9\n").unwrap();
+        assert_eq!(identity(&root), with_serial, "the serial tells it, wherever it is");
+        std::fs::write(root.join("devices/pci0000:00/0000:00:14.0/usb1/1-2/serial"), "CAM-8\n").unwrap();
+        assert_ne!(identity(&root), with_serial);
+    }
+
+    /// A labelled GPU whose identity changes stays restricted: it is listed again for kith-system
+    /// alone, so no workload of another namespace may claim it until an admin labels it again.
+    #[test]
+    fn a_labelled_gpu_whose_identity_changes_stays_restricted() {
+        let root = tree("gpu-restricted");
+        laptop(&root);
+        let mut store = Store::default();
+        store.apply(node("n1", "worker")).unwrap();
+        let found = scan(&root, "n1");
+        for resource in &found {
+            store.apply(resource.clone()).unwrap();
+        }
+        let mut granted = get(&found, "n1-gpu-card0").clone();
+        granted
+            .metadata
+            .labels
+            .insert(crate::claims::NAMESPACES.into(), "ops".into());
+        store.apply(granted.clone()).unwrap();
+        // Another card at card0: its model is another, so its identity is.
+        put(&root, "class/drm/card0/device/device", "0x7300\n");
+        let (apply, gone, _) = changes(&store, "n1", &scan(&root, "n1"));
+        assert!(!gone.contains(&granted.key()), "{gone:?}");
+        let listed = apply.iter().find(|r| r.key() == granted.key()).expect("listed again");
+        assert_eq!(
+            listed
+                .metadata
+                .labels
+                .get(crate::claims::NAMESPACES)
+                .map(String::as_str),
+            Some("kith-system")
+        );
+        assert!(!crate::claims::given(listed, "ops"));
+        assert!(!crate::claims::given(listed, "default"));
+        assert!(crate::claims::given(listed, "kith-system"));
+        // Unlabelled, a GPU is every namespace's: that is what a labelled one must not become.
+        assert!(listed.metadata.labels.contains_key(crate::claims::NAMESPACES));
         let _ = std::fs::remove_dir_all(&root);
     }
 

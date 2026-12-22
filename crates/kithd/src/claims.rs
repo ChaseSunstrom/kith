@@ -1713,7 +1713,6 @@ spec: { node: b, devices: [b-usb0] }
         let _ = std::fs::remove_dir_all(&empty);
     }
 
-    /// A stand-in GPU on `a`, with no real card behind it: `extra` is more labels (`, vram: '1073741824'`).
     /// A PCI device at `address` in a synthetic `/sys` (`root`), bound to `driver` when there is one.
     fn pci_device(root: &Path, address: &str, driver: Option<&str>) {
         let dir = root.join("bus/pci/devices").join(address);
@@ -1831,6 +1830,7 @@ spec: { node: b, devices: [b-usb0] }
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A stand-in GPU on `a`, with no real card behind it: `extra` is more labels (`, vram: '1073741824'`).
     fn card(name: &str, extra: &str) -> String {
         format!(
             "---\napiVersion: kith.dev/v1\nkind: Device\nmetadata: {{ name: {name}, labels: {{ class: gpu, kith.dev/node: a{extra} }} }}\n\
