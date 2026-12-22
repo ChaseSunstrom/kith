@@ -2170,12 +2170,13 @@ fn signed_access_writes_are_applied_alike_and_bare_ones_are_refused_under_requir
     wait_for("beta to hold the admin's key", || {
         beta.kith(&["get", "cluster/home", "-o", "json"]).1.contains(&key)
     });
-    // Wait until every member requires a time on the signed entry.
-    let timed = r#""payload":{"Normal":"MarkTimed"}"#;
-    wait_for("both logs to hold the format 5 mark", || {
+    // Once format 7 is active every replica must be able to verify
+    // the public key from the signed certificate request itself.
+    let witnessed = r#""payload":{"Normal":"MarkWitnessed"}"#;
+    wait_for("both logs to hold the format 7 mark", || {
         [&alpha, &beta]
             .iter()
-            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(timed)))
+            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(witnessed)))
     });
 
     let at = |node: &Node, method: &str, path: &str, target: &str, nonce: u32, body: &str| {
@@ -2252,23 +2253,25 @@ fn signed_access_writes_are_applied_alike_and_bare_ones_are_refused_under_requir
 
     // The certificate route at the leader writes the Identity Signed, and both hold its key.
     let path = "/v1/identities/carol/certificate";
-    let (code, said) = at(&alpha, "POST", path, "alpha", 3, "");
+    let public = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .unwrap()
+        .public_key_pem();
+    let body = serde_json::json!({"publicKey":public}).to_string();
+    let (code, said) = at(&alpha, "POST", path, "alpha", 3, &body);
     assert_eq!(code, "200", "{said}");
-    let public = |node: &Node| {
-        let said = node.kith(&["get", "identity/carol", "-o", "json"]).1;
-        let (begin, end) = ("-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----");
-        let from = said.find(begin)?;
-        said.find(end).map(|to| said[from..to].to_string())
-    };
-    wait_for("both to hold carol's key", || {
-        let (one, two) = (public(&alpha), public(&beta));
-        one.is_some() && one == two
+    let reply: serde_json::Value = serde_json::from_str(&said).unwrap();
+    assert!(reply.get("key").is_none());
+    wait_for("both to hold carol's supplied key", || {
+        [&alpha, &beta].iter().all(|node| {
+            let (code, out, _) = node.kith(&["get", "identity/carol", "-o", "json"]);
+            code == 0 && serde_json::from_str::<serde_json::Value>(&out).unwrap()["spec"]["publicKey"] == public
+        })
     });
     wait_for("the leader's log to hold the certificate's Signed entry", || {
         running_log_entries(&alpha).is_some_and(|log| log.contains(path))
     });
     // Replayed, it is refused (its nonce was taken in the log).
-    let (code, said) = at(&alpha, "POST", path, "alpha", 3, "");
+    let (code, said) = at(&alpha, "POST", path, "alpha", 3, &body);
     assert!(code == "401" && said.contains("used already"), "{code} {said}");
 }
 

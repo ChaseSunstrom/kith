@@ -1122,6 +1122,12 @@ fn watch_read(mut stream: std::os::unix::net::UnixStream) -> serde_json::Value {
 #[test]
 fn watch_reports_changes() {
     let daemon = Daemon::start("watch");
+    // Each format mark advances the watch generation even on a single
+    // node. Finish the initial upgrade before measuring an idle store.
+    let format = format!("store format: {}", kith_store::FORMAT);
+    wait_for("the last store format mark", || {
+        daemon.ok(&["node", "status"]).lines().any(|line| line == format)
+    });
     daemon.apply(CONFIG);
     let now = watch_request(&daemon, "");
     let g = now["generation"].as_u64().unwrap();
