@@ -6,7 +6,7 @@ directory is refused.
 
 | Setting | Flag, env | Default |
 |---|---|---|
-| Socket | `--socket`, `KITH_SOCKET` | `$XDG_RUNTIME_DIR/kith/kithd.sock` |
+| Socket | `--socket`, `KITH_SOCKET` | `/run/kith/kithd.sock` as root, else `$XDG_RUNTIME_DIR/kith/kithd.sock` |
 | State directory | `--state`, `KITH_STATE` | `~/.local/state/kith/raft` |
 | How long `kith` waits (a change that timed out may still have been applied) | `--timeout`, `KITH_TIMEOUT` (s) | 30 |
 | How long an unused image is kept | `--image-grace` (s) | a day |

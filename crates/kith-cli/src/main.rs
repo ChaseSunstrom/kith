@@ -31,7 +31,7 @@ use wire::{Route, Wire};
     about = "Configure a kith cluster through declarative resources"
 )]
 struct Cli {
-    /// kithd's socket [default: $XDG_RUNTIME_DIR/kith/kithd.sock, or /run/kith/kithd.sock]
+    /// kithd's socket [default: /run/kith/kithd.sock as root, else $XDG_RUNTIME_DIR/kith/kithd.sock]
     #[arg(long, env = "KITH_SOCKET", global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
     /// Give up when kithd has not answered for this many seconds
@@ -1589,7 +1589,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
         let server = cli.server.clone().or_else(|| chosen.as_ref().map(|c| c.server.clone()));
         let identity = cli.identity.clone().or_else(|| chosen.map(|c| c.identity));
-        match (&cli.store, server, cli.socket.clone().or_else(kith_api::default_socket)) {
+        let root = nix::unistd::getuid().is_root();
+        match (&cli.store, server, cli.socket.clone().or_else(|| kith_api::default_socket(root))) {
             (Some(path), _, _) => Ok(Backend::Local(path.clone())),
             (None, Some(server), _) => match identity {
                 Some(identity) => Ok(Backend::Daemon(Kithd {
@@ -1623,7 +1624,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Docker {
             command: DockerCommand::Serve { listen, node },
         } => {
-            let path = match listen.or_else(|| kith_api::default_socket().map(|s| s.with_file_name("docker.sock"))) {
+            let root = nix::unistd::getuid().is_root();
+            let path = match listen.or_else(|| kith_api::default_socket(root).map(|s| s.with_file_name("docker.sock"))) {
                 Some(path) => path,
                 None => return fail("no place for the socket: set --listen PATH"),
             };

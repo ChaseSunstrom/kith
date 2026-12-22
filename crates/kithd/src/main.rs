@@ -120,7 +120,7 @@ struct Args {
     /// Where the store, images and logs live [default: $XDG_STATE_HOME/kith, or /var/lib/kith as root]
     #[arg(long, env = "KITH_STATE", value_name = "DIR")]
     state: Option<PathBuf>,
-    /// Socket to serve the API on [default: $XDG_RUNTIME_DIR/kith/kithd.sock]
+    /// Socket to serve the API on [default: /run/kith/kithd.sock as root, else $XDG_RUNTIME_DIR/kith/kithd.sock]
     #[arg(long, env = "KITH_SOCKET", value_name = "PATH")]
     socket: Option<PathBuf>,
     /// Bytes of output kept per unit and stream before the file is moved aside (one old copy is kept)
@@ -1052,7 +1052,7 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     let socket = args
         .socket
         .clone()
-        .or_else(kith_api::default_socket)
+        .or_else(|| kith_api::default_socket(nix::unistd::getuid().is_root()))
         .ok_or("no socket path: set --socket")?;
     let fail = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
 
