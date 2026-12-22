@@ -929,10 +929,15 @@ fn taken(store: &Store, namespace: Option<&str>, name: &str) -> bool {
     held("Job", name) || held("Workload", name) || pod_owner(name).is_some_and(|(holder, owner, _)| held(holder, owner))
 }
 
-/// Whether a bare Pod of `namespace` has the name of a pod that `holder`'s resource `name` would run
+/// Whether a bare Pod of `namespace` has the name of a Job, Workload or one of the pods it would run
 /// (any replica: `taken`'s own reading, the other way). Two pods of one name are one to every verb.
 fn shadowed(store: &Store, namespace: Option<&str>, runs: &str, name: &str) -> bool {
     let namespace = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
+    // A Pod held as a Job also reserves its exact name against a Workload,
+    // and vice versa. NodeWorkloads share only the replica names.
+    if matches!(runs, "Job" | "Workload") && held_bare(store, Some(namespace), name).is_some() {
+        return true;
+    }
     ["Job", "Workload"].into_iter().any(|kind| {
         store.list(Some(kind)).any(|held| {
             let here = held
@@ -3097,7 +3102,7 @@ async fn write_once(
         {
             return Err(exists());
         }
-        // And the other way: what runs pods may not be made where a bare Pod has the name of one of them.
+        // And the other way, including a bare Pod held under the other kind.
         if matches!(kind.held, Held::As("Job" | "Workload" | "NodeWorkload"))
             && (how == How::Create || (how == How::Apply && !there))
             && shadowed(&state.store, namespace, holder(kind), &name)
@@ -6271,7 +6276,7 @@ spec: {role: writer, subjects: [carol]}
         let template = |name: &str| json!({ "metadata": { "labels": { "a": name } }, "spec": { "restartPolicy": "Never", "containers": [{ "name": "main", "image": "i" }] } });
         let made = |kind: &str, name: &str| {
             let mut object = json!({ "apiVersion": "apps/v1", "kind": kind, "metadata": { "name": name }, "spec": { "selector": { "matchLabels": { "a": name } }, "template": template(name) } });
-            if kind == "Deployment" {
+            if matches!(kind, "Deployment" | "StatefulSet") {
                 object["spec"]["replicas"] = 1.into();
             }
             if kind == "Job" {
@@ -6285,6 +6290,7 @@ spec: {role: writer, subjects: [carol]}
             let (group, plural) = match kind {
                 "Job" => ("batch", "jobs"),
                 "Deployment" => ("apps", "deployments"),
+                "StatefulSet" => ("apps", "statefulsets"),
                 _ => ("apps", "daemonsets"),
             };
             async move {
@@ -6292,6 +6298,41 @@ spec: {role: writer, subjects: [carol]}
                 answer_as(shared, Caller::Admin, "POST", group, &rest, body).await
             }
         };
+        // A bare Pod and its namesake must conflict even across backing kinds.
+        // Never holds a Pod as a Job, while Always holds it as a Workload.
+        for (pod, policy, kind) in [
+            ("one", Some("Never"), "Deployment"),
+            ("two", Some("Never"), "StatefulSet"),
+            ("three", None, "Job"),
+        ] {
+            let (code, said) = send_pod(&shared, Caller::Admin, a_pod(pod, policy)).await;
+            assert_eq!(code, StatusCode::CREATED, "{pod}: {said}");
+            let (code, said) = create(kind, pod).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{kind} {pod} after Pod {pod}: {said}");
+            let (code, one) = pods_of(&shared, &format!("namespaces/default/pods/{pod}")).await;
+            assert_eq!(code, StatusCode::OK, "{pod}: {one}");
+            assert_eq!(one["metadata"]["labels"]["app"], pod);
+        }
+        let (code, said) = sent_as(
+            &shared,
+            "PATCH",
+            "application/apply-patch+yaml",
+            "namespaces/default/deployments/one",
+            &[("fieldManager", "test")],
+            made("Deployment", "one"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT, "{said}");
+        let (code, said) = answer_as(
+            shared.clone(),
+            Caller::Admin,
+            "POST",
+            "apps",
+            "namespaces/else/deployments",
+            made("Deployment", "one"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{said}");
         // A Pod `x-0` (a Workload's replica name, whichever it is held as) and `x-j0` (a Job's).
         for (pod, policy, refused, fine) in [
             ("a-0", None, ["Deployment"], ["Job", "DaemonSet"]),
