@@ -1969,14 +1969,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
         Command::Delete { target, now } => {
             let key = target.key(&backend)?;
-            let gone = backend()?.delete_with(&key, now)?;
-            // A Release with delete hooks is kept, marked, until they ran: that is not gone yet.
-            let status = gone.status.as_ref();
-            let marked = status.is_some_and(|status| status["deleting"] == true && status["hooksFinished"] != true);
-            match marked {
-                true => println!("{key} being deleted"),
-                false => println!("{key} deleted"),
-            }
+            let answer = backend()?.delete_with(&key, now)?;
+            println!("{}", deletion_message(&key, &answer));
         }
         Command::Run { on, via, argv } => {
             let Backend::Daemon(kithd) = backend()? else {
@@ -3541,6 +3535,65 @@ fn encrypt_text(name: &str, cancel: bool, said: &serde_json::Value) -> Result<St
     Ok(format!(
         "{name}'s recovery key, shown this once and kept nowhere: write it down. {name} restarts now and encrypts its state as it starts, which takes a while: it is down until that is done. Typed at {name}'s console when it starts and no node hands its key out, the key opens its state. `kith node encrypt {name} --cancel` takes the encryption away only until it starts. On flash, old plain blocks may survive: see the cluster guide.\n\n    {key}\n"
     ))
+}
+
+/// What `kith delete` says of the answer it got. A Release with delete hooks that is only marked is
+/// being deleted: its hooks run before it goes. One removed with its hooks not run (below the format
+/// that runs them, every node must be updated first) says so, plainly.
+fn deletion_message(key: &str, answer: &kith_api::Resource) -> String {
+    let status = answer.status.as_ref();
+    let flag = |name: &str| status.is_some_and(|status| status[name] == true);
+    if flag("deleting") && !flag("hooksFinished") {
+        return format!("{key} being deleted: its delete hooks run before it goes");
+    }
+    let had_hooks = status.is_some_and(|status| status["deleteHooks"] == true);
+    if had_hooks && !flag("deleting") {
+        return format!(
+            "{key} deleted; its delete hooks ran none: they run once every node is updated to the format that runs them"
+        );
+    }
+    format!("{key} deleted")
+}
+
+#[cfg(test)]
+mod deletion_message_tests {
+    use super::deletion_message;
+
+    fn release(status: serde_json::Value) -> kith_api::Resource {
+        let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
+        let mut release = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        release.status = Some(status);
+        release
+    }
+
+    /// A marked Release is "being deleted", and a finished one is "deleted".
+    #[test]
+    fn a_marked_release_is_being_deleted_and_a_finished_one_is_deleted() {
+        let marked = release(serde_json::json!({ "deleting": true }));
+        assert_eq!(
+            deletion_message("Release/shop/mine", &marked),
+            "Release/shop/mine being deleted: its delete hooks run before it goes"
+        );
+        let done = release(serde_json::json!({ "deleting": true, "hooksFinished": true }));
+        assert_eq!(
+            deletion_message("Release/shop/mine", &done),
+            "Release/shop/mine deleted"
+        );
+    }
+
+    /// A Release with delete hooks removed without them says its hooks ran none, and why.
+    #[test]
+    fn a_release_removed_with_hooks_not_run_says_so() {
+        let removed = release(serde_json::json!({ "deleteHooks": true }));
+        let said = deletion_message("Release/shop/mine", &removed);
+        assert!(said.contains("its delete hooks ran none"), "{said}");
+        assert!(said.contains("once every node is updated"), "{said}");
+        let plain = release(serde_json::json!({ "version": "1.0.0" }));
+        assert_eq!(
+            deletion_message("Release/shop/mine", &plain),
+            "Release/shop/mine deleted"
+        );
+    }
 }
 
 #[cfg(test)]
