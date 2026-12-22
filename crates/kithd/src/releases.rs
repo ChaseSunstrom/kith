@@ -994,25 +994,59 @@ pub fn deleting(release: &Resource) -> bool {
     release.status.as_ref().is_some_and(|status| status[DELETING] == true)
 }
 
-/// The version and the hooks a Release being deleted runs, from the render it has. None while that
-/// render is awaited. A Release with no package to render it from, or whose render failed, has no
-/// hooks it can run, and goes without them.
-fn deletion_hooks(store: &Store, release: &Resource, renders: &Renders) -> Option<(String, Vec<Resource>)> {
-    let installed = release.status.as_ref().and_then(|status| status["version"].as_str());
+/// The version, the hooks a Release being deleted runs, and what it skips, from the render it has.
+/// A hook is skipped when it is no Job at a known point ([`hook_problem`]), or when the Release's
+/// writer, or the pusher of a package not fetched, may not apply it; what is skipped is named, and
+/// it does not hold the removal. None while the render is awaited. A Release with no package to
+/// render it from, or whose render failed, has no hooks it can run, and goes without them.
+fn deletion_hooks(
+    store: &Store,
+    release: &Resource,
+    renders: &Renders,
+) -> Option<(String, Vec<Resource>, Vec<String>)> {
+    let installed = release
+        .status
+        .as_ref()
+        .and_then(|status| status["version"].as_str())
+        .unwrap_or_default()
+        .to_string();
     let key = release.key();
-    let Ok((now, _, _)) = inputs(store, release, false) else {
-        return Some((installed.unwrap_or_default().to_string(), Vec::new()));
+    let Ok((now, package, _)) = inputs(store, release, false) else {
+        return Some((installed, Vec::new(), Vec::new()));
     };
-    match renders.get(&key) {
-        Some(render @ (_, output)) if fresh(store, release, render, &now) => Some(match output {
-            Ok(output) => (
-                output.version.clone(),
-                output.resources.iter().filter(|r| is_hook(r)).cloned().collect(),
-            ),
-            Err(_) => (installed.unwrap_or_default().to_string(), Vec::new()),
-        }),
-        _ => None,
+    let output = match renders.get(&key) {
+        Some(render @ (_, output)) if fresh(store, release, render, &now) => output,
+        _ => return None,
+    };
+    let Ok(output) = output else {
+        return Some((installed, Vec::new(), Vec::new()));
+    };
+    let pusher = (!fetched(store, release, package)).then_some(package);
+    let (mut hooks, mut skipped) = (Vec::new(), Vec::new());
+    for hook in output.resources.iter().filter(|r| is_hook(r)) {
+        let one = std::slice::from_ref(hook);
+        let refused = hook_problem(hook)
+            .or_else(|| writer_may(store, release, one, &[]).err())
+            .or_else(|| pusher.and_then(|pusher| writer_may(store, pusher, one, &[]).err()));
+        match refused {
+            Some(why) => skipped.push(format!("{} ({why})", hook.key())),
+            None => hooks.push(hook.clone()),
+        }
     }
+    Some((output.version.clone(), hooks, skipped))
+}
+
+/// Why `resource` may not be a hook, if it may not: a hook is a Job, at one of [`POINTS`]. The one
+/// check both install and deletion make of the hooks a render gives.
+fn hook_problem(resource: &Resource) -> Option<String> {
+    let point = resource.metadata.annotations.get(HOOK)?;
+    (resource.kind != "Job" || !POINTS.contains(&point.as_str())).then(|| {
+        format!(
+            "{} is annotated {HOOK}: {point}, but only a Job can be a hook, at one of {}",
+            resource.key(),
+            POINTS.join(", ")
+        )
+    })
 }
 
 /// What a Release being deleted does next, as the store stands: its pre-delete hooks, then its
@@ -1024,9 +1058,17 @@ fn plan_deletion(
     release: &Resource,
     version: &str,
     hooks: &[&Resource],
+    skipped: &[String],
 ) -> (Vec<Resource>, Vec<String>, Option<Map<String, Value>>) {
     let key = release.key();
+    // (What was skipped is named in every status, so that it is seen while the deletion runs.)
     let status = |state: &str, message: Option<String>| {
+        let mut message = message.unwrap_or_default();
+        if !skipped.is_empty() {
+            let sep = if message.is_empty() { "" } else { "; " };
+            message = format!("{message}{sep}skipped {}", skipped.join(", "));
+        }
+        let message = (!message.is_empty()).then_some(message);
         json!({ "state": state, "deleting": true, "message": message })
             .as_object()
             .cloned()
@@ -1050,9 +1092,8 @@ fn plan_deletion(
         Ok(rest) => rest,
         Err(why) => return fail(why),
     };
-    if let Err(why) = writer_may(store, release, &[], &rest.delete) {
-        return fail(why);
-    }
+    // (Not asked of the writer: a writer gone or without a right would hold the removal. The one who
+    // deleted was asked at the log, where the Delete was.)
     if !rest.delete.is_empty() {
         return (
             Vec::new(),
@@ -1082,11 +1123,11 @@ fn plan(store: &Store, renders: &Renders, upgrades: &Renders, newer: &Newer, now
         let key = release.key();
         if deleting(release) {
             // (Its hooks are waited for, as an install's are: not decided while its render is.)
-            let Some((version, hooks)) = deletion_hooks(store, release, renders) else {
+            let Some((version, hooks, skipped)) = deletion_hooks(store, release, renders) else {
                 continue;
             };
             let hooks: Vec<&Resource> = hooks.iter().collect();
-            let (apply, delete, status) = plan_deletion(store, release, &version, &hooks);
+            let (apply, delete, status) = plan_deletion(store, release, &version, &hooks, &skipped);
             let live = release.status.as_ref();
             let mut step = Step {
                 release: key.clone(),
@@ -1117,19 +1158,8 @@ fn plan(store: &Store, renders: &Renders, upgrades: &Renders, newer: &Newer, now
         let live = release.status.as_ref();
         let done = output.and_then(|output| {
             let hooks: Vec<&Resource> = output.resources.iter().filter(|r| is_hook(r)).collect();
-            fn point(hook: &Resource) -> &str {
-                hook.metadata.annotations.get(HOOK).map_or("", String::as_str)
-            }
-            if let Some(odd) = hooks
-                .iter()
-                .find(|hook| hook.kind != "Job" || !POINTS.contains(&point(hook)))
-            {
-                return Err(format!(
-                    "{} is annotated {HOOK}: {}, but only a Job can be a hook, at one of {}",
-                    odd.key(),
-                    point(odd),
-                    POINTS.join(", ")
-                ));
+            if let Some(why) = hooks.iter().find_map(|hook| hook_problem(hook)) {
+                return Err(why);
             }
             let rest: Vec<Resource> = output.resources.iter().filter(|r| !is_hook(r)).cloned().collect();
             let mut done = reconcile(store, &key, &recorded(release), &rest, true)?;
@@ -2064,6 +2094,70 @@ mod tests {
         settle(&mut store, &mut renders);
         assert!(store.get("Release/shop/mine").is_none());
         assert_eq!((maps(&store), jobs(&store)), (0, Vec::<String>::new()));
+    }
+
+    /// `hooked_for_delete`, with a Secret as its pre-delete hook: a hook must be a Job.
+    fn package_with_a_secret_hook(version: &str) -> Resource {
+        let secret = "---\napiVersion: kith.dev/v1\nkind: Secret\nmetadata: { name: {{ name }}-bad, annotations: { 'kith.dev/hook': pre-delete } }\nspec: { data: {} }\n";
+        package(version, &[("map.yaml", &format!("{MAP}{secret}"))])
+    }
+
+    /// A hook that is no Job is skipped, and what it would apply is not applied, and the Release
+    /// goes all the same.
+    #[test]
+    fn hooks_delete_a_hook_that_is_no_job_is_skipped_and_does_not_block_the_removal() {
+        let (mut store, mut renders) = (Store::default(), Renders::new());
+        store.apply(hooked_for_delete("1.0.0")).unwrap();
+        apply(&mut store, RELEASE);
+        settle(&mut store, &mut renders);
+        // The upgrade to a version whose pre-delete hook is a Secret is refused by the install.
+        store.apply(package_with_a_secret_hook("2.0.0")).unwrap();
+        settle(&mut store, &mut renders);
+        mark_deleting(&mut store, "Release/shop/mine");
+        settle(&mut store, &mut renders);
+        assert!(
+            store.get("Secret/shop/mine-bad").is_none(),
+            "a hook that is no Job is never applied"
+        );
+        assert!(
+            store.get("Release/shop/mine").is_none(),
+            "and it does not hold the removal"
+        );
+        assert_eq!(maps(&store), 0);
+    }
+
+    /// A Release whose writer may not apply Jobs: its Job hook is skipped and the removal goes on.
+    #[test]
+    fn hooks_delete_a_writer_without_job_rights_skips_its_hooks_and_the_removal_goes_on() {
+        let (mut store, mut renders) = (Store::default(), Renders::new());
+        store.apply(hooked_for_delete("1.0.0")).unwrap();
+        apply(&mut store, RELEASE);
+        settle(&mut store, &mut renders);
+        // Written by an identity with no roles: it applies what a Release makes, but no Job.
+        let mut release = store.get("Release/shop/mine").unwrap().clone();
+        release.metadata.annotations.insert(WRITER.into(), "bob".into());
+        store.apply(release).unwrap();
+        mark_deleting(&mut store, "Release/shop/mine");
+        settle(&mut store, &mut renders);
+        assert_eq!(jobs(&store), Vec::<String>::new(), "no Job is applied for the writer");
+        assert!(store.get("Release/shop/mine").is_none());
+        assert_eq!(maps(&store), 0);
+    }
+
+    /// The same for the pusher of the package: a Job it may not apply is skipped.
+    #[test]
+    fn hooks_delete_a_pusher_without_job_rights_skips_its_hooks_and_the_removal_goes_on() {
+        let (mut store, mut renders) = (Store::default(), Renders::new());
+        store.apply(hooked_for_delete("1.0.0")).unwrap();
+        apply(&mut store, RELEASE);
+        settle(&mut store, &mut renders);
+        let mut pushed = store.get("Package/maps-1.0.0").unwrap().clone();
+        pushed.metadata.annotations.insert(WRITER.into(), "bob".into());
+        store.apply(pushed).unwrap();
+        mark_deleting(&mut store, "Release/shop/mine");
+        settle(&mut store, &mut renders);
+        assert_eq!(jobs(&store), Vec::<String>::new(), "no Job is applied for the pusher");
+        assert!(store.get("Release/shop/mine").is_none());
     }
 
     #[test]
