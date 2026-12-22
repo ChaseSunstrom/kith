@@ -35,6 +35,30 @@ fn not_what_it_names(digest: &str) -> String {
     format!("layer {digest} is not what its digest names")
 }
 
+/// Lets go each of `layers` (a manifest's digest and the blob file it is stored as) whose bytes are
+/// not that digest: each file is hashed as it is opened, and removed only if the path still is that
+/// file. A layer that cannot be read is left alone. Returns how many were let go.
+fn let_go_damaged(layers: &[(String, PathBuf)]) -> usize {
+    let mut let_go = 0;
+    for (digest, blob) in layers {
+        let Ok(file) = File::open(blob) else { continue };
+        let Ok(opened) = file.metadata() else { continue };
+        let mut hashed = Hashed(file, ring::digest::Context::new(&ring::digest::SHA256));
+        if std::io::copy(&mut hashed, &mut std::io::sink()).is_err() {
+            continue;
+        }
+        let got = format!("sha256:{}", crate::keyless::hex(hashed.1.finish().as_ref()));
+        if got == *digest {
+            continue;
+        }
+        let still = fs::symlink_metadata(blob).ok().map(|meta| (meta.dev(), meta.ino()));
+        if still == Some((opened.dev(), opened.ino())) && fs::remove_file(blob).is_ok() {
+            let_go += 1;
+        }
+    }
+    let_go
+}
+
 /// The newest format of a `refs/` note this build reads (and writes): a note with no number is 1.
 pub const INDEX_FORMAT: u32 = 1;
 
@@ -565,10 +589,10 @@ impl ImageStore {
                         return err(format!("layer {digest} is not a regular file"));
                     }
                     if u64::try_from(layer.size).map_or(true, |size| meta.len() > size) {
-                        // Not the layer its digest names, as a damaged one is: the pull let it go.
+                        // The manifest's size is its own word: a file past it is refused as the wrong size,
+                        // and nothing is let go for it (the pull hashes the layer before it lets one go).
                         return err(format!(
-                            "{} (its file is larger than the {} bytes it is said to be)",
-                            not_what_it_names(digest),
+                            "the manifest gives the wrong size of layer {digest}: its file is larger than the {} bytes it says",
                             layer.size
                         ));
                     }
@@ -966,24 +990,19 @@ impl ImageStore {
                 .iter()
                 .map(|blob| File::open(blob).ctx(format!("opening {}", blob.display())))
                 .collect::<Result<Vec<_>>>()?;
-            // What each file read is (device and inode), so a path that has since been replaced is not removed.
-            let read: Vec<Option<(u64, u64)>> = files
-                .iter()
-                .map(|file| file.metadata().ok().map(|meta| (meta.dev(), meta.ino())))
-                .collect();
             if let Err(why) = unpack(digest.clone(), manifest_text, files).await {
-                // A stored layer that is not the bytes its digest names is damaged, and every pull that
-                // finds it would be refused the same way: it is let go here, and the next pull fetches it.
-                let mut let_go = false;
-                for (i, (layer, blob)) in manifest.layers.iter().zip(&layers).enumerate() {
-                    let still = fs::symlink_metadata(blob).ok().map(|meta| (meta.dev(), meta.ino()));
-                    if why.contains(&not_what_it_names(&layer.digest)) && still.is_some() && still == read[i] {
-                        let_go |= fs::remove_file(blob).is_ok();
-                    }
-                }
-                return Err(crate::Error(match let_go {
-                    true => format!("{why}; the damaged copy is let go, so pull again to fetch it"),
-                    false => why,
+                // The stored layers are judged by their bytes, never by what the error says: an entry
+                // path in a layer can say anything, and a manifest's size is only its own word.
+                let stored: Vec<(String, PathBuf)> = manifest
+                    .layers
+                    .iter()
+                    .zip(&layers)
+                    .map(|(layer, blob)| (layer.digest.clone(), blob.clone()))
+                    .collect();
+                return Err(crate::Error(match let_go_damaged(&stored) {
+                    0 => why,
+                    1 => format!("{why}; 1 damaged stored layer is let go, so pull again to fetch it"),
+                    n => format!("{why}; {n} damaged stored layers are let go, so pull again to fetch them"),
                 }));
             }
         }
@@ -2175,10 +2194,92 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(why.contains(&not_what_it_names(&sha(&body))), "{why}");
+        assert!(why.contains("let go"), "{why}");
         assert!(!blob.exists(), "the longer layer is still stored");
         let again = store.pull(&reference, PullPolicy::Always).await.unwrap();
         assert!(again.rootfs.join("bin/hello").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two images share a stored layer, and the second names its digest with a size too small.
+    /// The layer is good, so the pull that refuses the second keeps it: a manifest's size is its
+    /// own word, and it is not a reason to let a layer another image uses go.
+    #[tokio::test]
+    async fn a_manifest_with_a_wrong_size_does_not_let_go_a_good_shared_layer() {
+        let (dir, _) = sandbox("shared-wrong-size");
+        let body = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let registry = Layers::start();
+        registry.publish("1", &[(&body, 0)], &[]);
+        registry.publish("2", &[(&body, 0)], &[]);
+        {
+            let mut files = registry.files.lock().unwrap();
+            let key = "/v2/team/hello/manifests/2";
+            let mut manifest: serde_json::Value = serde_json::from_slice(&files[key].1).unwrap();
+            manifest["layers"][0]["size"] = 10.into();
+            files.get_mut(key).unwrap().1 = manifest.to_string().into_bytes();
+        }
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let first = format!("127.0.0.1:{}/team/hello:1", registry.port);
+        let second = format!("127.0.0.1:{}/team/hello:2", registry.port);
+        store.pull(&first, PullPolicy::Always).await.unwrap();
+        let blob = dir.join("store/blobs/sha256").join(sha256_hex(&sha(&body)).unwrap());
+        let why = store.pull(&second, PullPolicy::Always).await.unwrap_err().to_string();
+        assert!(why.contains("wrong size"), "{why}");
+        assert!(blob.exists(), "a good layer another image uses was let go: {why}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A layer whose entry path holds the words of another layer's digest error does not get that
+    /// layer let go: what decides it is the bytes of each stored layer, never the error's text.
+    #[tokio::test]
+    async fn an_entry_path_saying_a_digest_is_wrong_does_not_let_go_that_layer() {
+        let (dir, _) = sandbox("crafted-path");
+        let good = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let good_digest = sha(&good);
+        let crafted = {
+            let mut tar = tar::Builder::new(Vec::new());
+            // The tar crate will not write a `..` path, so the name is written as a GNU long name, as a
+            // hostile layer would carry it, and the entry's header holds its first hundred bytes.
+            let path = format!("../{}", not_what_it_names(&good_digest));
+            let mut long = tar::Header::new_gnu();
+            long.set_path("././@LongLink").unwrap();
+            long.set_entry_type(tar::EntryType::new(b'L'));
+            long.set_mode(0o644);
+            long.set_size(path.len() as u64 + 1);
+            long.set_cksum();
+            let mut name = path.clone().into_bytes();
+            name.push(0);
+            tar.append(&long, &name[..]).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.as_old_mut().name[..100].copy_from_slice(&path.as_bytes()[..100]);
+            h.set_size(1);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tar.append(&h, &b"x"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let registry = Layers::start();
+        registry.publish("1", &[(&good, 0), (&crafted, 0)], &[]);
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
+        let why = store.pull(&reference, PullPolicy::Always).await.unwrap_err().to_string();
+        assert!(why.contains("escapes"), "{why}");
+        let blob = dir.join("store/blobs/sha256").join(sha256_hex(&good_digest).unwrap());
+        assert!(blob.exists(), "a good layer was let go by the text of another layer's entry: {why}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
