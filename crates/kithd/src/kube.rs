@@ -1626,7 +1626,7 @@ fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
 /// Whether two items of a list have one key: their `by`, and for a port under server-side
 /// apply (`ssa`) their protocol too, so 53/UDP and 53/TCP are two ports.
 fn same_key(a: &Value, b: &Value, by: &str, ssa: bool) -> bool {
-    a[by] == b[by] && (!ssa || !is_port(by) || protocol(a) == protocol(b))
+    a[by] == b[by] && (!ssa || key_of(by, a) == key_of(by, b))
 }
 
 /// The list of a strategic patch merged into the list that is there: each item into the
@@ -1883,13 +1883,23 @@ fn protocol(item: &Value) -> &str {
     item["protocol"].as_str().unwrap_or("TCP")
 }
 
-/// The key of a keyed item as `fieldsV1` writes it: its merge key, and for a port its protocol.
-fn item_key(by: &str, item: &Value) -> String {
+/// The fields that name an item of a list, as `fieldsV1` writes them: its merge key, and the other
+/// keys Kubernetes's list-map types give it: a port's protocol (TCP when it has none), and a
+/// topology spread constraint's `whenUnsatisfiable`, so two constraints on one key are two.
+fn key_of(by: &str, item: &Value) -> serde_json::Map<String, Value> {
     let mut key: serde_json::Map<String, Value> = [(by.to_string(), item[by].clone())].into_iter().collect();
     if is_port(by) {
         key.insert("protocol".into(), protocol(item).into());
     }
-    Value::Object(key).to_string()
+    if by == "topologyKey" {
+        key.insert("whenUnsatisfiable".into(), item["whenUnsatisfiable"].clone());
+    }
+    key
+}
+
+/// The key of a keyed item as `fieldsV1` writes it (see [`key_of`]).
+fn item_key(by: &str, item: &Value) -> String {
+    Value::Object(key_of(by, item)).to_string()
 }
 
 /// A field path as this build writes it. A port's key from before ports had protocols names it by
@@ -1918,6 +1928,14 @@ fn renamed(object: &Value, at: &Path) -> Path {
         {
             let protocol = items.iter().find(|item| item[by] == key[by]).map_or("TCP", protocol);
             key.insert("protocol".into(), protocol.into());
+        }
+        // (A constraint's key from before it had `whenUnsatisfiable` names it by its topology key alone.)
+        if key.contains_key("topologyKey") && !key.contains_key("whenUnsatisfiable") {
+            let when = items
+                .iter()
+                .find(|item| item["topologyKey"] == key["topologyKey"])
+                .map_or(Value::Null, |item| item["whenUnsatisfiable"].clone());
+            key.insert("whenUnsatisfiable".into(), when);
         }
         let key = Value::Object(key);
         here = items
@@ -2979,7 +2997,7 @@ async fn write(
     let mut tries = 1;
     loop {
         match write_once(call, kind, namespace, name, how, body.clone()).await {
-            Err(mut no) if no.reason == RACED => {
+            Err(mut no) if retried(how, no.reason) => {
                 if tries == WRITE_TRIES {
                     no.reason = "Conflict";
                     return Err(no);
@@ -2989,6 +3007,24 @@ async fn write(
             done => return done,
         }
     }
+}
+
+/// Whether a write that ended with `reason` is made again: one that raced another is, but a JSON
+/// patch is not, since its own first try may be the change it raced, and a second would apply it
+/// twice; its conflict is answered as it was before there were retries.
+fn retried(how: How, reason: &str) -> bool {
+    reason == RACED && how != How::JsonPatch
+}
+
+/// The paths a JSON patch sets: the `path` of each operation but a `test`, which only reads its
+/// path. A move or a copy's `from` is not one: its value is read, or taken away.
+fn patch_paths(body: &Value) -> Vec<&str> {
+    body.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|op| op["op"] != "test")
+        .filter_map(|op| op["path"].as_str())
+        .collect()
 }
 
 async fn write_once(
@@ -3142,12 +3178,7 @@ async fn write_once(
                         .map(|meta| meta.remove("annotations"));
                 }
                 // The paths the patch names are the caller's own word, whatever they hold.
-                let named: Vec<&str> = body
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|op| ["path", "from"].into_iter().filter_map(|field| op[field].as_str()))
-                    .collect();
+                let named = patch_paths(&body);
                 unserved_given(&mut patched, live, &named);
                 patched
             }
@@ -4668,6 +4699,31 @@ spec: {role: writer, subjects: [carol]}
             patched(&mut live.clone(), odd.clone(), true, false);
             patched(&mut json!(7), odd, true, false);
         }
+    }
+
+    /// A JSON patch names the paths it sets: a `test` only reads its path, and a copy or a move
+    /// names a `from` that is only read or taken away.
+    #[test]
+    fn a_json_patch_names_the_paths_it_sets_and_not_the_ones_it_reads() {
+        let patch = json!([
+            { "op": "test", "path": "/spec/clusterIP", "value": "None" },
+            { "op": "copy", "from": "/spec/ports/0", "path": "/spec/ports/1" },
+            { "op": "move", "from": "/spec/a", "path": "/spec/b" },
+            { "op": "replace", "path": "/spec/ports/0/port", "value": 81 },
+        ]);
+        assert_eq!(
+            patch_paths(&patch),
+            vec!["/spec/ports/1", "/spec/b", "/spec/ports/0/port"]
+        );
+    }
+
+    /// A JSON patch that raced is not tried again over its own first try (it would apply twice); a
+    /// strategic patch that raced is.
+    #[test]
+    fn a_json_patch_is_not_tried_again_over_its_own_first_try() {
+        assert!(!retried(How::JsonPatch, RACED));
+        assert!(retried(How::Patch { strategic: true }, RACED));
+        assert!(!retried(How::Patch { strategic: true }, "Conflict"));
     }
 
     /// RFC 6902's six operations, in order, over a document: each as the RFC says it works,
@@ -7116,6 +7172,40 @@ spec: {role: writer, subjects: [carol]}
             json!([{ "name": "http", "port": 80, "targetPort": 8080 }]),
             "{one}"
         );
+    }
+
+    /// Two spread constraints on one topology key that differ in `whenUnsatisfiable` are two
+    /// constraints: server-side apply keys them by the key and that field, so an apply keeps both,
+    /// and the same apply again keeps both.
+    #[test]
+    fn apply_keeps_two_topology_spread_constraints_on_one_key() {
+        let pod = |constraints: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "topologySpreadConstraints": constraints } });
+        let both = json!([
+            { "topologyKey": "zone", "whenUnsatisfiable": "DoNotSchedule", "maxSkew": 1 },
+            { "topologyKey": "zone", "whenUnsatisfiable": "ScheduleAnyway", "maxSkew": 2 },
+        ]);
+        let first = apply(None, pod(both.clone()), "m", "v1", false).unwrap();
+        assert_eq!(first["spec"]["topologySpreadConstraints"], both, "{first}");
+        let again = apply(Some(first), pod(both.clone()), "m", "v1", false).unwrap();
+        assert_eq!(again["spec"]["topologySpreadConstraints"], both, "{again}");
+    }
+
+    /// A constraint whose managed field was stored before the key had `whenUnsatisfiable`
+    /// (`k:{"topologyKey":"zone"}`) is still its owner's: an apply of the same constraint keeps it.
+    #[test]
+    fn an_apply_from_before_topology_constraints_had_when_unsatisfiable_keeps_them() {
+        let pod = |constraints: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "topologySpreadConstraints": constraints } });
+        let one = json!([{ "topologyKey": "zone", "whenUnsatisfiable": "DoNotSchedule", "maxSkew": 1 }]);
+        let made = apply(None, pod(one.clone()), "m", "v1", false).unwrap();
+        // The managed fields as an older kithd wrote them: the key of the constraint is its topology key.
+        let older = made["metadata"]["managedFields"]
+            .to_string()
+            .replace(r#",\"whenUnsatisfiable\":\"DoNotSchedule\""#, "");
+        assert!(older.contains(r#"k:{\"topologyKey\":\"zone\"}"#), "{older}");
+        let mut live = made;
+        live["metadata"]["managedFields"] = serde_json::from_str(&older).unwrap();
+        let again = apply(Some(live), pod(one.clone()), "m", "v1", false).unwrap();
+        assert_eq!(again["spec"]["topologySpreadConstraints"], one, "{again}");
     }
 
     /// A number on UDP and on TCP is two ports, as server-side apply keys them: a DNS Service on
