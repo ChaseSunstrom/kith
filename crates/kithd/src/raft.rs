@@ -1302,8 +1302,14 @@ fn words_of(said: &str) -> String {
 fn refusal_of(status: reqwest::StatusCode, said: &str) -> Error {
     let words = words_of(said);
     match status.as_u16() {
-        // (NotFound displays as "{what} not found", so the leader's words lose that ending.)
-        404 => Error::NotFound(words.strip_suffix(" not found").unwrap_or(&words).to_owned()),
+        // (NotFound displays as "{what} not found", so the leader's words lose that ending. A
+        // 404 without it is a leader that does not know the route (an older kithd in an update,
+        // which answers with no words): not a missing resource, and not a final refusal.)
+        404 => match words.strip_suffix(" not found") {
+            Some(what) => Error::NotFound(what.to_owned()),
+            None if words.is_empty() => Error::Io(format!("the leader answered {status}")),
+            None => Error::Io(format!("the leader answered {status}: {words}")),
+        },
         409 => Error::Conflict(words),
         500..=599 => Error::Io(words),
         _ => Error::Invalid(words),
@@ -1874,6 +1880,8 @@ mod tests {
             (422, r#"{"error":"no value for spec.data"}"#),
             (403, r#"{"error":"not yours"}"#),
             (500, r#"{"error":"no majority, the change may still happen"}"#),
+            // (An older leader without the route answers 404 with no words.)
+            (404, ""),
         ] {
             let at = leader_answering(status, said).await;
             let relay = access_sign::Relay {
@@ -1902,6 +1910,7 @@ mod tests {
                 "invalid: no value for spec.data",
                 "invalid: not yours",
                 "io: no majority, the change may still happen",
+                "io: the leader answered 404 Not Found",
             ]
         );
     }
