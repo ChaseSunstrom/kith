@@ -47,6 +47,10 @@ EOF
             # (A writable cgroup subtree for the nested kithd's own containers: the one the cgroup check stopped.)
             variant delegate ',"userNamespaces":true,"cgroupDelegation":true'
             variant root ',"runAsUser":0'
+            # The delegate variant is the proof of T-1050 and T-1352: a nested kithd there must start a container,
+            # or nothing here shows that a delegated cgroup works. The other variants are a survey.
+            grep -q '^nested delegate | .*its container: ran' "$work/nested.rows" \
+                || fail "the delegate variant's kithd did not run its container: $(grep '^nested delegate ' "$work/nested.rows" || echo 'no delegate row')"
             # The smallest opening: the first variant whose container (kithd's) ran.
             first=$(grep -m1 'its container: ran' "$work/nested.rows" | cut -d ' ' -f 2 || true)
             # (A probe that printed no row in any variant did not run at all: that is a broken probe, not a survey.)
