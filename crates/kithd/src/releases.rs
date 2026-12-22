@@ -4328,6 +4328,47 @@ mod tests {
         );
     }
 
+    /// A Source removed after required signing was enabled can leave an access
+    /// resource with no live owner. Notify the operator once and never propose it.
+    #[tokio::test]
+    async fn a_required_orphan_waits_for_a_person() {
+        let shared = leading_with_source("protected-orphan").await;
+        let key = "Role/shop";
+        {
+            let mut state = shared.store.lock().unwrap();
+            apply(
+                &mut state.store,
+                "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: shop, annotations: {kith.dev/owned-by: Source/kith-system/old}}\nspec: {rules: []}\n",
+            );
+            apply(
+                &mut state.store,
+                &format!(
+                    "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{name: c}}\nspec: {{adminKey: {}, signing: required}}\n",
+                    "11".repeat(32)
+                ),
+            );
+            kith_store::run(&mut state.store, kith_store::Command::MarkChecked).unwrap();
+        }
+        let orphan = || {
+            let state = shared.store.lock().unwrap();
+            plan(&state.store, &Renders::new(), &Renders::new(), &Newer::new(), 1).orphans
+        };
+        let index = || shared.raft.metrics().borrow().last_log_index;
+        let before = index();
+        let memo = format!("{ORPHAN}{key}");
+        let mut notice = None;
+        for _ in 0..2 {
+            let gone = orphan();
+            assert_eq!(gone, [key]);
+            carry_out(&shared, Vec::new(), gone).await;
+            assert_eq!(before, index());
+            assert!(shared.store.lock().unwrap().store.get(key).is_some());
+            let refused = shared.refused.lock().unwrap();
+            let entry = refused.get(&memo).expect("missing operator notice");
+            assert_eq!(*notice.get_or_insert(entry.at), entry.at);
+        }
+    }
+
     /// An orphan's delete that the store refuses is held the same way.
     #[tokio::test]
     async fn a_refused_orphan_delete_is_not_proposed_again_with_the_same_inputs() {

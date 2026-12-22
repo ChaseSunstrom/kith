@@ -2207,6 +2207,17 @@ fn signed_access_writes_are_applied_alike_and_bare_ones_are_refused_under_requir
             node.kith(&["get", "role/signed-role"]).0 == 0
         });
     }
+    // Access resources left after an owner goes away are removed by a person.
+    // A signed delete at a follower must remove the Role from both replicas.
+    let (code, said) = at(&beta, "DELETE", "/v1/resources/Role/signed-role", "*", 4, "");
+    assert_eq!(code, "200", "{said}");
+    for node in [&alpha, &beta] {
+        wait_for("the signed Role deletion to reach both nodes", || {
+            let mut curl = Command::new("curl");
+            curl.current_dir(&node.dir).args(["--unix-socket", "kithd.sock"]);
+            ask(curl, "GET", "http://kithd/v1/resources/Role/signed-role", &[], None).0 == "404"
+        });
+    }
     // The proposing leader wrote the time with the signed entry.
     wait_for("the leader's log to hold the timed Signed entry", || {
         running_log_entries(&alpha).is_some_and(|log| log.contains("\"Signed\"") && log.contains("\"proposed_at\":"))

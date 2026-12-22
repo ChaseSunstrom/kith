@@ -291,6 +291,17 @@ signed. Under `required` a Release step that renders a NetworkPolicy applies not
 makes for itself (its Devices, Images and Backups) are refused under `required`, and so is a
 Blob put through the API.
 
+**When the owner is gone.** Deleting a Source or Release can leave an access rule in force.
+With required signing, the leader leaves protected resources in place and logs each remaining
+key once. Look for the message about an owner that is gone in the leader's log. Check the
+resource and its bindings before deciding whether to keep it.
+
+For example, if the log names `Role/shop`, run `kith get role/shop` and `kith get rolebinding`.
+If the role is no longer needed, remove its unused bindings first. Run `kith delete role/shop`
+through a control node's local socket and give the admin passphrase when prompted.
+The CLI signs the deletion. Check that `kith get role/shop` reports it missing. You can leave
+`signing: required` in place throughout.
+
 ## What a node refuses, whatever the cluster says
 
 Some of what the store tells a node to run is the node's own root (an `exec` unit, a root
