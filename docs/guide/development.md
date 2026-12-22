@@ -8,6 +8,7 @@
 | `crates/kith-api` | The resource envelope, the built-in kinds, JSON Schemas, and the store (apply, diff, revisions) |
 | `crates/kith-cli` | The `kith` command |
 | `crates/kith-runtime` | Image pulls and containers |
+| `crates/kith-rules` | Test helpers for generating repeatable inputs and finding the shortest sequence of steps that breaks a rule |
 | `crates/kith-store` | The replicated store: Raft (`openraft`) with its log in `redb` |
 | `crates/kith-dns` | The DNS server: wire format, zones, split horizon, forwarding |
 | `crates/kith-sched` | The scheduler, as a pure function from nodes and replicas to a plan |
