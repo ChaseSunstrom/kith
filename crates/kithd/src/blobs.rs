@@ -111,6 +111,8 @@ impl Incoming {
         // atomic, and readers with the old file open keep it; a new mtime keeps the file from
         // being removed as one no Blob names yet.
         let kept = self.file.sync_all().and_then(|()| std::fs::rename(&self.path, &to));
+        // (The directory too: a kept blob that a power cut takes back is one its caller was told it had.)
+        let kept = kept.and_then(|()| kith_api::sync_parent(&to));
         kept.map_err(|e| format!("{}: {e}", to.display()))?;
         Ok((name, self.size))
     }
