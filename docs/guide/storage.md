@@ -395,11 +395,12 @@ spec:
 
 - The volume's node packs the directory as the image's one layer and keeps it as Blobs. `kith
   get image hello -o yaml` has the `digest` when it is made, or a `message` saying why not.
+  Its `copies` raise the Blobs it keeps when it is made again; they never lower one.
 - **The registry** is on `127.0.0.1:5000` of every node (`--registry-port`; 0 turns it off), a
   read-only OCI registry: `localhost:5000/NAMESPACE/NAME:TAG` is the Image `NAME` of
   `NAMESPACE`. It answers kithd's own pull and nothing else on the node: it speaks TLS under a
   certificate and a password that kithd makes for each start, so `docker pull` on a node gets
-  nothing.
+  nothing. A pull whose layers add up to more than 32 GiB is refused before any layer downloads.
 - **The `kith-build` package** renders a Volume on the node you name, a Job that runs your
   script in a builder image with the volume at `/out` (as root), and the Image. Nothing
   privileged builds: no daemon, no nested containers.
