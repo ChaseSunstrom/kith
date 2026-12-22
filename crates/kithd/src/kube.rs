@@ -1564,17 +1564,30 @@ fn table(kind: &Kind, objects: &[Value], at: u64) -> Value {
     })
 }
 
-/// Why the lists that a merge key names ([`MERGED`]) are refused, wherever in `value` they are (`list` is the
-/// field it is in), as the API server refuses them with a 422. An item with none of its list's keys
+/// Whether the list `list` in a `kind` is one that [`MERGED`] means, whose items need their key. The table has
+/// the names alone, and the same name in another kind is another list: the `ports` of a NetworkPolicy
+/// need no port, and of a custom resource's `env` nothing is known.
+fn merges(kind: &str, list: &str) -> bool {
+    match kind {
+        "Pod" | "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "CronJob" => true,
+        "Service" => matches!(list, "ports" | "conditions" | "ownerReferences"),
+        "ServiceAccount" => matches!(list, "secrets" | "imagePullSecrets" | "ownerReferences"),
+        _ => list == "ownerReferences",
+    }
+}
+
+/// Why the lists of a `kind` that a merge key names ([`merges`]) are refused, wherever in `value` they are (`list`
+/// is the field it is in), as the API server refuses them with a 422. An item with none of its list's keys
 /// cannot be found again by the next apply, and would be added again each time. A strategic patch
 /// (`apply` is false) is asked that alone, and not of a list-level `replace`, which names no item. A
 /// server-side apply says the whole of its items: they have one key among them, no two the same (a
 /// port's is its number and protocol), and no directive of a strategic patch, which would take
 /// another manager's fields away with no conflict.
-fn refused_lists(list: &str, value: &Value, apply: bool) -> Option<String> {
+fn refused_lists(kind: &str, list: &str, value: &Value, apply: bool) -> Option<String> {
     match value {
         Value::Array(items) => {
-            let keys: Vec<&str> = MERGED.iter().filter(|(of, _)| *of == list).map(|(_, by)| *by).collect();
+            let keys = MERGED.iter().filter(|(of, _)| *of == list && merges(kind, list));
+            let keys: Vec<&str> = keys.map(|(_, by)| *by).collect();
             let named = |item: &Value| keys.iter().any(|by| !item[*by].is_null());
             let whole = |item: &Value| !apply && item["$patch"] == "replace";
             if !keys.is_empty() && !items.iter().all(|item| named(item) || whole(item)) {
@@ -1583,7 +1596,10 @@ fn refused_lists(list: &str, value: &Value, apply: bool) -> Option<String> {
                     keys.join(", ")
                 ));
             }
-            if apply && let Some(by) = items.first().and_then(|first| merge_key(list, first)) {
+            if apply
+                && !keys.is_empty()
+                && let Some(by) = items.first().and_then(|first| merge_key(list, first))
+            {
                 let mut seen = BTreeSet::new();
                 for item in items {
                     if item[by].is_null() {
@@ -1595,7 +1611,9 @@ fn refused_lists(list: &str, value: &Value, apply: bool) -> Option<String> {
                     }
                 }
             }
-            items.iter().find_map(|item| refused_lists("", item, apply))
+            // (Only an item that is merged has lists that are: any other list is written whole, whatever is in it.)
+            let kind = if keys.is_empty() { "" } else { kind };
+            items.iter().find_map(|item| refused_lists(kind, "", item, apply))
         }
         Value::Object(map) => map.iter().find_map(|(field, child)| {
             let directive = field == "$patch"
@@ -1606,7 +1624,7 @@ fn refused_lists(list: &str, value: &Value, apply: bool) -> Option<String> {
                 true => Some(format!(
                     "{field}: a directive of a strategic merge patch: a server-side apply takes none"
                 )),
-                false => refused_lists(field, child, apply),
+                false => refused_lists(kind, field, child, apply),
             }
         }),
         _ => None,
@@ -1652,7 +1670,12 @@ fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
         // one the next apply could not find again, so the list is replaced, as with no key.)
         // The key is the first item's that is not a directive (a directive names no item), and only a list whose
         // items each carry it is merged: a list-level `replace` is no item, and a `delete` needs its key.
+        // (An apply has no directives, and merges what `walk` finds the items of: a list with two items of one key is
+        // one field there, and is replaced here.)
         let by = value.as_array().and_then(|items| {
+            if ssa {
+                return keyed(&field, items);
+            }
             let first = items
                 .iter()
                 .find(|item| item.get("$patch").is_none())
@@ -2383,7 +2406,8 @@ fn whole_items(
 /// no other manager has them. Another manager's field `who` would change is a conflict, but
 /// with `force`, when it is `who`'s.
 fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bool) -> Result<Value, No> {
-    if let Some(why) = refused_lists("", &config, true) {
+    let kind = config["kind"].as_str().unwrap_or_default();
+    if let Some(why) = refused_lists(kind, "", &config, true) {
         return Err(invalid(why));
     }
     let mut live = live.unwrap_or_else(|| json!({}));
@@ -2403,14 +2427,13 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
             }
             // (A path that overlaps this one, above it or under it, is another manager's too: a
             // list set empty over its items, or a leaf set over a mapping that has fields. An
-            // empty mapping sets nothing under it, so the fields under it are no conflict.)
+            // empty mapping over a mapping sets nothing under it, so the fields under it are no conflict.)
             // (The same whichever applied first: a mapping that another set empty, above this path, is
             // no conflict either.)
-            let empty_map = value.as_object().is_some_and(|map| map.is_empty());
             found.extend(
                 overlapping(&other.fields, at)
                     .into_iter()
-                    .filter(|theirs| !(empty_map && theirs.len() > at.len()))
+                    .filter(|theirs| !(over_mapping && theirs.len() > at.len()))
                     .filter(|theirs| !(theirs.len() < at.len() && is_mapping_at(&live, theirs)))
                     .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
             );
@@ -2422,7 +2445,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     for at in nulls_of(&config) {
         let there = held.keys().any(|path| path.starts_with(&at));
         let removed = |theirs: &Path| match at.len() > theirs.len() && at.starts_with(theirs) {
-            true => held.get(theirs).is_some_and(|value| *value != json!({})),
+            true => value_at(&live, theirs).is_some() && !is_mapping_at(&live, theirs),
             false => there || !theirs.starts_with(&at),
         };
         for other in all.iter().filter(|other| other.name != who) {
@@ -3279,7 +3302,7 @@ async fn write_once(
         let revision = live.and_then(|live| live.metadata.revision);
         // A strategic patch merges its items into the list it is laid over: an item it cannot name is refused, as an apply is.
         if matches!(how, How::Patch { strategic: true })
-            && let Some(why) = refused_lists("", &body, false)
+            && let Some(why) = refused_lists(kind.kind, "", &body, false)
         {
             return Err(invalid(why));
         }
@@ -8644,7 +8667,7 @@ mod directives {
 
     /// Why a strategic patch of `body` is refused.
     fn refused(body: Value) -> Option<String> {
-        refused_lists("", &body, false)
+        refused_lists("Pod", "", &body, false)
     }
 
     fn live() -> Value {
@@ -8705,8 +8728,44 @@ mod directives {
 
     #[test]
     fn apply_refuses_a_keyless_item_in_a_merge_keyed_list() {
-        let config = json!({ "containers": [{ "image": "x" }] });
+        let config = json!({ "kind": "Pod", "containers": [{ "image": "x" }] });
         assert!(apply(None, config, "a", "v1", false).is_err());
+    }
+
+    /// A list is asked for its keys by its kind: a NetworkPolicy's port may have no `port`, two of a custom
+    /// resource's `ports` may have one number, and its `env` may be anything. They are taken by an apply
+    /// and by a patch, kept as they are, and the same after the same apply.
+    #[test]
+    fn a_list_of_another_kind_with_a_merged_name_needs_no_key() {
+        let policy = json!({ "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": { "name": "p" },
+            "spec": { "podSelector": {}, "ingress": [{ "ports": [{ "protocol": "TCP" }, { "protocol": "UDP" }] }] } });
+        let custom = json!({ "apiVersion": "example.com/v1", "kind": "Gadget", "metadata": { "name": "g" },
+            "spec": { "ports": [{ "from": 1 }, { "from": 2 }], "env": ["A=1", { "value": "x" }], "volumes": [{}] } });
+        let twice = json!({ "apiVersion": "example.com/v1", "kind": "Gadget", "metadata": { "name": "g" },
+            "spec": { "ports": [{ "port": 1, "of": "a" }, { "port": 1, "of": "b" }] } });
+        for object in [policy, custom, twice] {
+            let kind = object["kind"].as_str().unwrap();
+            assert_eq!(refused_lists(kind, "", &object, false), None, "a patch of {object}");
+            let first = apply(None, object.clone(), "a", "v1", false);
+            let first = first.unwrap_or_else(|no| panic!("{object}: {}", no.why));
+            assert_eq!(first["spec"], object["spec"]);
+            let again = apply(Some(first.clone()), object.clone(), "a", "v1", false);
+            assert_eq!(again.unwrap_or_else(|no| panic!("again: {}", no.why)), first);
+        }
+        // The same lists where they are what the table means.
+        for (kind, spec) in [
+            ("Service", json!({ "ports": [{ "protocol": "TCP" }] })),
+            (
+                "Pod",
+                json!({ "containers": [{ "name": "c", "env": [{ "value": "x" }] }] }),
+            ),
+            (
+                "ServiceAccount",
+                json!({ "imagePullSecrets": [{ "name": "a" }, { "name": "a" }] }),
+            ),
+        ] {
+            assert!(refused_lists(kind, "", &spec, true).is_some(), "{kind} {spec}");
+        }
     }
 
     /// A server-side apply takes no directive: one would take away what another manager set, and no conflict
@@ -8833,6 +8892,7 @@ mod nulls {
         for (over, at) in [
             (json!({ "ports": { "x": 1 } }), "/spec/ports/0"),
             (json!({ "ports": { "x": null } }), "/spec/ports/0"),
+            (json!({ "ports": {} }), "/spec/ports/0"),
             (json!({ "type": { "x": 1 } }), "/spec/type"),
             (json!({ "type": { "x": null } }), "/spec/type"),
         ] {
