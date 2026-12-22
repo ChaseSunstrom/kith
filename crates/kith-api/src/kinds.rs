@@ -668,8 +668,8 @@ spec! {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub protocol: Option<Protocol>,
         /// Reached at the same port of its node's own addresses too: kithd listens there
-        /// and passes each connection (or each datagram) on to the pod. Only in a `pod`,
-        /// and only ports from 1024.
+        /// and passes each connection (or each datagram) on to the pod. Only in a `pod`.
+        /// A port below 1024 is published only on a node whose policy lists it (`low-ports=`).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub publish: Option<bool>,
     }
@@ -1870,25 +1870,18 @@ pub fn parse_cidr(cidr: &str) -> Option<(std::net::IpAddr, u8)> {
 impl NetworkPolicySpec {
     /// What a new policy must meet beyond its shape (`Resource::submitted`, not `check`: replay
     /// takes one an older binary logged, and one that vanished would leave its pods open): a
-    /// peer's `cidr` is one `parse_cidr` reads, and on ingress an IPv6 one (a caller comes from
-    /// the mesh's IPv6 addresses, so an IPv4 cidr names none). A deny whose cidr kept nothing out
-    /// would be a hole; the enforcer keeps everything out for a stored one.
+    /// peer's `cidr` is one `parse_cidr` reads. On ingress either family: a LAN client of a
+    /// published port comes from IPv4, a caller of a Service from the mesh's IPv6 addresses (an
+    /// IPv4 cidr there is unmatched, and a deny of it keeps that caller out: `services::admits`).
     pub fn submitted(&self) -> Result<(), String> {
         for (side, rules) in [("ingress", &self.ingress), ("egress", &self.egress)] {
             for (i, rule) in rules.iter().enumerate() {
                 for (j, peer) in rule.peers.iter().enumerate() {
                     let Some(cidr) = &peer.cidr else { continue };
-                    let at = format!("{side}[{i}].peers[{j}].cidr: `{cidr}`");
-                    match parse_cidr(cidr) {
-                        None => {
-                            return Err(format!(
-                                "{at} is not ADDR/LEN (`fd00::/8`, `10.0.0.0/8`, a length within its family, not IPv4 written as IPv6)"
-                            ));
-                        }
-                        Some((address, _)) if side == "ingress" && address.is_ipv4() => {
-                            return Err(format!("{at} is IPv4: a caller comes from an IPv6 mesh address"));
-                        }
-                        Some(_) => {}
+                    if parse_cidr(cidr).is_none() {
+                        return Err(format!(
+                            "{side}[{i}].peers[{j}].cidr: `{cidr}` is not ADDR/LEN (`fd00::/8`, `10.0.0.0/8`, a length within its family, not IPv4 written as IPv6)"
+                        ));
                     }
                 }
             }
@@ -2156,6 +2149,47 @@ impl Spec for ImageSpec {
         }
         if self.working_dir.as_ref().is_some_and(|dir| !dir.starts_with('/')) {
             return Err("workingDir: an absolute path".into());
+        }
+        Ok(())
+    }
+}
+
+/// The shortest `every` a Backup may submit, in seconds. Shorter, a node archives the volume again
+/// as soon as the last archive ends, and every other backup on the node waits behind it.
+pub const BACKUP_MIN_EVERY: u64 = 3600;
+
+impl BackupSpec {
+    /// What a new Backup must meet beyond its `check` (`submitted_by_node`: replay takes one an
+    /// older binary logged, and `kithd` still runs it no more often than [`BACKUP_MIN_EVERY`]).
+    pub fn submitted(&self) -> Result<(), String> {
+        match self.every.as_deref().and_then(every) {
+            Some(seconds) if seconds < BACKUP_MIN_EVERY => {
+                return Err(format!(
+                    "every: `{}` is under an hour: a backup that often keeps its node archiving the volume (use `1h` or more)",
+                    self.every.as_deref().unwrap_or_default()
+                ));
+            }
+            _ => {}
+        }
+        // (Two days of minutes from the epoch: two copies of a schedule less than an hour apart would
+        // not both be made, so it is refused, as a short `every` is.)
+        if let Some(schedule) = self
+            .schedule
+            .as_deref()
+            .and_then(|text| crate::cron::Schedule::parse(text).ok())
+        {
+            let mut last: Option<u64> = None;
+            for minute in 0..2 * 1440 {
+                if schedule.due(minute * 60) {
+                    if last.is_some_and(|last| minute - last < 60) {
+                        return Err(format!(
+                            "schedule: `{}` fires more often than once an hour: a backup is made once an hour at most",
+                            self.schedule.as_deref().unwrap_or_default()
+                        ));
+                    }
+                    last = Some(minute);
+                }
+            }
         }
         Ok(())
     }
@@ -2523,10 +2557,10 @@ impl Template {
                 if !pod {
                     return Err(format!("{at}: publish: only a `pod`'s ports are published"));
                 }
-                if p.port < 1024 {
-                    return Err(format!(
-                        "{at}: publish: only ports from 1024 (those below are the node's)"
-                    ));
+                // (Ports below 1024 are not refused here: a node publishes one only where its
+                // `--node-policy` lists it, `low-ports=`, and refuses it otherwise.)
+                if p.port == 0 {
+                    return Err(format!("{at}: publish: port 0 is no port"));
                 }
                 if let Some((_, what)) = KITHD_PORTS.iter().find(|(port, _)| *port == p.port) {
                     return Err(format!(
@@ -3616,13 +3650,11 @@ mod access_tests {
                 );
             }
         }
-        // Callers of an ingress rule come from the mesh's IPv6 addresses: an IPv4 cidr names none.
+        // Callers of an ingress rule are on the mesh (IPv6) or a LAN client of a published port
+        // (IPv4): either family is read there.
         for cidr in ["10.0.0.0/8", "0.0.0.0/0"] {
-            let refused = submit("ingress", "deny", cidr).unwrap_err();
-            assert!(
-                refused.contains("ingress[0].peers[0].cidr") && refused.contains("IPv6"),
-                "{refused}"
-            );
+            submit("ingress", "deny", cidr).unwrap_or_else(|e| panic!("{cidr}: {e}"));
+            submit("ingress", "allow", cidr).unwrap_or_else(|e| panic!("{cidr}: {e}"));
         }
     }
 

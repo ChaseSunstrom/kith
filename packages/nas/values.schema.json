@@ -9,6 +9,7 @@
     "gid": { "type": "integer", "minimum": 0 },
     "users": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "passwords": { "type": "string" },
+    "podPort": { "type": "integer", "minimum": 1024, "maximum": 65535 },
     "image": { "type": "string", "minLength": 1 },
     "reserve": {
       "type": "object",

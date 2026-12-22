@@ -1325,8 +1325,12 @@ impl Shared {
                 let _ = caught_up.applied_index_at_least(Some(index), "own write").await;
                 Forward::Done(Ok(done), index)
             }
-            // (The leader refused it: what it says is the reply, as for a write.)
-            Ok(reply) => Forward::Failed(Error::Invalid(reply.text().await.unwrap_or_default())),
+            // (The leader refused it: the error its status says, as its own route would answer.)
+            Ok(reply) => {
+                let status = reply.status();
+                let said = reply.text().await.unwrap_or_default();
+                Forward::Failed(refusal_of(status, &said))
+            }
             // Never reached it: nothing happened, and asking again is safe.
             Err(e) if e.is_connect() => Forward::Again(Some(format!(
                 "the leader at {at} was not reached: {}",
@@ -1384,15 +1388,52 @@ enum Forward {
 
 /// What a leader's answer (not a 429) to a forwarded write is: its reply and index; a refusal
 /// of this node itself (401, 403: asking again gets the same, and the leader's words say why) at
-/// once; and for anything else (`null`: not the leader any more; a 5xx) ask again.
+/// once; a `null` (not the leader any more) asked again; and any other status (a 5xx) asked
+/// again, with the leader, the status and its words as the reason, which the failure keeps.
 fn answered(status: reqwest::StatusCode, said: &str, at: &str) -> Forward {
     if matches!(status.as_u16(), 401 | 403) {
-        let said: String = said.chars().take(300).collect();
-        return Forward::Failed(Error::Invalid(format!("the leader at {at} refused ({status}): {said}")));
+        let words: String = words_of(said).chars().take(300).collect();
+        return Forward::Failed(Error::Invalid(format!(
+            "the leader at {at} refused ({status}): {words}"
+        )));
+    }
+    if !status.is_success() {
+        let words: String = words_of(said).chars().take(300).collect();
+        return Forward::Again(Some(format!("the leader at {at} answered {status}: {words}")));
     }
     match serde_json::from_str::<Option<(Reply, u64)>>(said) {
         Ok(Some((reply, index))) => Forward::Done(reply, index),
         _ => Forward::Again(None),
+    }
+}
+
+/// What a leader's answer says in words: the `error` of its `{"error": ...}` body (api.rs), or
+/// the body as it is.
+fn words_of(said: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(said)
+        .ok()
+        .and_then(|body| body["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| said.to_owned())
+}
+
+/// The error a leader's refusal of a passed-on write is, as its own route answers it (`api.rs`):
+/// a 404 a NotFound, a 409 a Conflict, a 422 an Invalid, with the plain words. A 5xx is an Io,
+/// which is not asked again: the leader may have made the change. 401 and 403 have no variant
+/// of their own, so they are an Invalid with the words too.
+fn refusal_of(status: reqwest::StatusCode, said: &str) -> Error {
+    let words = words_of(said);
+    match status.as_u16() {
+        // (NotFound displays as "{what} not found", so the leader's words lose that ending. A
+        // 404 without it is a leader that does not know the route (an older kithd in an update,
+        // which answers with no words): not a missing resource, and not a final refusal.)
+        404 => match words.strip_suffix(" not found") {
+            Some(what) => Error::NotFound(what.to_owned()),
+            None if words.is_empty() => Error::Io(format!("the leader answered {status}")),
+            None => Error::Io(format!("the leader answered {status}: {words}")),
+        },
+        409 => Error::Conflict(words),
+        500..=599 => Error::Io(words),
+        _ => Error::Invalid(words),
     }
 }
 
@@ -1527,6 +1568,19 @@ fn not_reading(
     others.filter(|member| !reads(member)).copied().collect()
 }
 
+/// The mark that brings the store to format `wanted`: the one the store's own mapping says
+/// (`came_in`), so the test that holds that mapping to FORMAT holds this too.
+fn mark_for(wanted: u32) -> Option<Command> {
+    [
+        Command::Mark,
+        Command::MarkSigned,
+        Command::MarkChecked,
+        Command::MarkTimed,
+    ]
+    .into_iter()
+    .find(|mark| kith_store::came_in(mark) == wanted)
+}
+
 /// On the leader, until the store is in this build's format: move it a format on once every
 /// member's kithd reads that (marked, then keeping signers' nonces). On every node that
 /// keeps the store, in a cluster or not: any may come to lead.
@@ -1586,15 +1640,9 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
     if waiting.is_empty() {
         // The mark that brings `wanted` is the one the store's own mapping says (`came_in`), so
         // the test that holds that mapping to FORMAT holds this too.
-        let command = [
-            Command::Mark,
-            Command::MarkSigned,
-            Command::MarkChecked,
-            Command::MarkTimed,
-        ]
-        .into_iter()
-        .find(|mark| kith_store::came_in(mark) == wanted)
-        .expect("each new store format has a mark");
+        // (A format with no mark is an error, not another format's mark: the store would stay
+        // where it is while the leader waits for it to move.)
+        let command = mark_for(wanted).ok_or_else(|| format!("no mark brings the store to format {wanted}"))?;
         let what = match wanted {
             2 => "when each resource was first made",
             3 => "the nonces of signed entries",
@@ -1904,21 +1952,114 @@ mod tests {
                 _ => panic!("{status} is not refused at once"),
             }
         }
-        for (status, said) in [
-            (S::SERVICE_UNAVAILABLE, "overloaded"),
-            (S::OK, "null"),
-            (S::BAD_GATEWAY, ""),
-        ] {
-            assert!(
-                matches!(answered(status, said, "a"), Forward::Again(None)),
-                "{status} {said}"
-            );
+        // A 5xx is asked again, and the reason names the leader, the status and its words, so
+        // that the write's failure (`no_majority`) says why the last try was not taken.
+        for (status, said) in [(S::SERVICE_UNAVAILABLE, "overloaded"), (S::BAD_GATEWAY, "")] {
+            match answered(status, said, "10.0.0.2:1") {
+                Forward::Again(Some(why)) => {
+                    assert!(
+                        why.contains("10.0.0.2:1") && why.contains(status.as_str()) && why.contains(said),
+                        "{why}"
+                    );
+                    let failed = no_majority(Some(why)).to_string();
+                    assert!(failed.contains(status.as_str()), "{failed}");
+                }
+                _ => panic!("{status} {said} is not asked again with its reason"),
+            }
         }
+        // A 200 with `null`: not the leader any more, asked again with no reason.
+        assert!(matches!(answered(S::OK, "null", "a"), Forward::Again(None)));
         let said = serde_json::to_string(&Some((Reply::Err(Error::NotFound("x".into())), 7u64))).unwrap();
         assert!(matches!(
             answered(S::OK, &said, "a"),
             Forward::Done(Err(Error::NotFound(_)), 7)
         ));
+    }
+
+    /// A loopback server that answers its one request with `status` and `said`, as a leader does.
+    async fn leader_answering(status: u16, said: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let reply = format!(
+            "HTTP/1.1 {status} refused\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{said}",
+            said.len()
+        );
+        tokio::spawn(async move {
+            let (mut conn, _) = tcp.accept().await.unwrap();
+            let _ = conn.read(&mut [0u8; 4096]).await;
+            conn.write_all(reply.as_bytes()).await.unwrap();
+            let _ = conn.shutdown().await;
+        });
+        address
+    }
+
+    /// A signed write a follower passes on, refused by the leader, is the error its status and
+    /// its words say, as the leader's own answer would be (`api.rs`): 404 a NotFound, 409 a
+    /// Conflict, 422 an Invalid, all with the plain words, not the JSON body. A 5xx is an Io,
+    /// which is not asked again: the leader may have made the change.
+    #[tokio::test]
+    async fn a_relayed_refusal_keeps_its_status_and_plain_words() {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("relayed-refusal", node(&ca, "a"), &[]).await;
+        let path = "/v1/resources/ConfigMap/default/x";
+        let mut kinds = Vec::new();
+        for (status, said) in [
+            (404, r#"{"error":"ConfigMap default/x not found"}"#),
+            (409, r#"{"error":"the resource changed since its revision"}"#),
+            (422, r#"{"error":"no value for spec.data"}"#),
+            (403, r#"{"error":"not yours"}"#),
+            (500, r#"{"error":"no majority, the change may still happen"}"#),
+            // (An older leader without the route answers 404 with no words.)
+            (404, ""),
+        ] {
+            let at = leader_answering(status, said).await;
+            let relay = access_sign::Relay {
+                method: "DELETE".into(),
+                path: path.into(),
+                body: axum::body::Bytes::new(),
+                who: Caller::Admin,
+                room: Arc::new(access_sign::test_room()),
+            };
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let call = client.delete(format!("http://{at}{path}"));
+            let kind = match shared.relayed(call, &at, &relay).await {
+                Forward::Failed(Error::NotFound(what)) => format!("not found: {what}"),
+                Forward::Failed(Error::Conflict(words)) => format!("conflict: {words}"),
+                Forward::Failed(Error::Invalid(words)) => format!("invalid: {words}"),
+                Forward::Failed(Error::Io(words)) => format!("io: {words}"),
+                _ => panic!("{status} was not a refusal of the leader's: {said}"),
+            };
+            kinds.push(kind);
+        }
+        assert_eq!(
+            kinds,
+            [
+                "not found: ConfigMap default/x",
+                "conflict: the resource changed since its revision",
+                "invalid: no value for spec.data",
+                "invalid: not yours",
+                "io: no majority, the change may still happen",
+                "io: the leader answered 404 Not Found",
+            ]
+        );
+    }
+
+    /// Each format from 2 to the newest has the mark that brings it in, and a format with none
+    /// has no mark at all: a silent fallback to another mark would move the store to a format
+    /// it does not name (T-1641).
+    #[test]
+    fn every_format_has_the_mark_that_brings_it_in() {
+        for wanted in 2..=kith_store::FORMAT {
+            let mark = mark_for(wanted).unwrap_or_else(|| panic!("format {wanted} has no mark"));
+            assert_eq!(kith_store::came_in(&mark), wanted, "{mark:?}");
+        }
+        assert!(
+            mark_for(kith_store::FORMAT + 1).is_none(),
+            "a format with no mark gets one"
+        );
     }
 
     /// A worker is held to one barrier a second, and the map keeps no name whose second is over
@@ -2968,6 +3109,17 @@ mod tests {
         .await;
         assert_eq!(other.write_here(apply(map("not-kept"))).await, Ok(false));
         assert!(!holds(&other, "ConfigMap/default/not-kept"));
+    }
+
+    /// The release controller treats a logged delete of a missing object as complete.
+    /// It must be able to distinguish that result from a failure to submit the delete.
+    #[tokio::test]
+    async fn the_leader_reports_a_missing_delete_as_logged() {
+        let (shared, _) = leading("logged-delete", &[]).await;
+        let key = "ConfigMap/default/missing";
+        let (reply, logged) = shared.submit_node_logged(Command::Delete { key: key.into() }).await;
+        assert!(matches!(reply, Err(Error::NotFound(ref gone)) if gone == key));
+        assert!(logged, "the state machine answered the delete");
     }
 
     fn map(name: &str) -> kith_api::Resource {

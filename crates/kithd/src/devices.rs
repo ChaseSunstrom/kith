@@ -215,7 +215,12 @@ pub fn wants(sys: &Path) -> Vec<&'static str> {
         .map(|(name, _)| *name)
         .collect();
     if wanted.contains(&"all") {
-        wanted.retain(|name| !["gpu-amd-phoenix", "gpu-nvidia-pascal"].contains(name));
+        // (The features `all` conflicts with, as its feature file's `# conflicts:` line names them.)
+        let conflicts = OS_CONFLICTS
+            .iter()
+            .find(|(name, _)| *name == "all")
+            .map_or(&[][..], |(_, others)| *others);
+        wanted.retain(|name| !conflicts.contains(name));
     }
     wanted
 }
@@ -863,6 +868,18 @@ mod tests {
             assert!(!pascal.1.contains(&("10de", id)), "{id}");
         }
         assert!(OS_FEATURES.iter().all(|(_, ids)| !ids.is_empty()));
+    }
+
+    /// `all` declares its conflicts in its feature file (`# conflicts:`), which build.rs puts in
+    /// OS_CONFLICTS: the two GPU features that share its driver, and no other feature's.
+    #[test]
+    fn os_conflicts_table_has_the_conflicts_all_declares() {
+        let all = OS_CONFLICTS
+            .iter()
+            .find(|(name, _)| *name == "all")
+            .expect("all declares conflicts");
+        assert_eq!(all.1.to_vec(), vec!["gpu-amd-phoenix", "gpu-nvidia-pascal"]);
+        assert_eq!(OS_CONFLICTS.len(), 1, "{OS_CONFLICTS:?}");
     }
 
     /// A made-up PCI bus under `root`, with a card for each (vendor, device) as sysfs shows it.

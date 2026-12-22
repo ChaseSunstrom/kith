@@ -764,6 +764,52 @@ mod tests {
         );
     }
 
+    /// A burst of opens that arrive in one read (as a peer writes them in one batch) is all accepted:
+    /// the link takes as many streams as the stream limit allows, and the runtime that holds the
+    /// accepting side is not emptying its queue meanwhile. Each stream asks for a replica that echoes.
+    #[tokio::test]
+    async fn link_a_burst_of_opens_in_one_read_is_all_accepted_up_to_the_stream_limit() {
+        let (replica, _done) = listen(echoes).await;
+        let (mut raw, task) = raw_with(Limits::new(4096, 4096), LOOSE, finder(vec![("web", replica)]));
+        let ids: Vec<u32> = (0..STREAMS as u32).map(|n| 2 * n + 1).collect();
+        let opens: Vec<u8> = ids.iter().flat_map(|&id| frame(id, OPEN, b"")).collect();
+        let mut asks = Vec::new();
+        for &id in &ids {
+            asks.extend(frame(id, DATA, b"1 web\n"));
+            asks.extend(frame(id, END, b""));
+        }
+        // (All sent before anything is read: the opens are one write, as a peer's batch is.)
+        raw.write_all(&opens).await.unwrap();
+        raw.write_all(&asks).await.unwrap();
+        let mut bytes: std::collections::HashMap<u32, Vec<u8>> = ids.iter().map(|&id| (id, Vec::new())).collect();
+        let mut ended = 0;
+        while ended < ids.len() {
+            let Some((stream, kind, more)) = timeout(WAIT, next(&mut raw)).await.expect("a frame in time") else {
+                break;
+            };
+            match kind {
+                DATA => bytes
+                    .get_mut(&stream)
+                    .expect("a frame of an open stream")
+                    .extend_from_slice(&more),
+                END | RESET => {
+                    ended += 1;
+                    if kind == RESET {
+                        bytes.get_mut(&stream).unwrap().push(b'!');
+                    }
+                }
+                _ => {}
+            }
+        }
+        let refused: Vec<u32> = ids.iter().copied().filter(|id| bytes[id] != b"+").collect();
+        assert_eq!(
+            refused,
+            Vec::<u32>::new(),
+            "every stream of the burst is answered with +"
+        );
+        task.abort();
+    }
+
     /// Twenty-four clients at once on one link: each its own bytes to its replica and back, in
     /// order and never mixed with another's, more than a window of them each; one whose reader
     /// stopped holds only its own window; one's replica ends and its end is passed on; one

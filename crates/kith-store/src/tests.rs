@@ -348,9 +348,11 @@ fn fixture_2_entries() -> Vec<openraft::Entry<TypeConfig>> {
     entries
 }
 
-/// A state as format 3's builds wrote it: format 2's log, then the entry that starts the
-/// signers' book, two signed writes and a blank. Its snapshot ends after the first signed
-/// write, so both files hold what format 2 has not.
+/// A state that reads as format 3: format 2's log, then the entry that starts the signers' book,
+/// two signed writes and a blank. The two signed entries were put in by this test, not by a
+/// build: no real format-3 build applied one (a T-0779 kithd refuses every Signed entry,
+/// docs/adr-taken-node.md). Its snapshot ends after the first signed write, so both files hold
+/// what format 2 has not.
 const FIXTURE_3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/format-3");
 const SNAPSHOT_3: usize = 16;
 
@@ -1171,9 +1173,23 @@ fn settings_are_openrafts_but_for_ours() {
     assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
 }
 
-/// Raft between replicas in one process. A node that is not in the map is down.
+/// Raft between replicas in one process. A node that is not in the map is down. A node in the
+/// set is up, but its append and snapshot calls wait until it is let go: it keeps what it has
+/// and falls behind, as a slow follower does (`lag`).
 #[derive(Clone, Default)]
-struct Net(Arc<std::sync::Mutex<std::collections::BTreeMap<u64, crate::Raft>>>);
+struct Net(
+    Arc<std::sync::Mutex<std::collections::BTreeMap<u64, crate::Raft>>>,
+    Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
+);
+
+impl Net {
+    /// Waits while `node` is held.
+    async fn let_through(&self, node: u64) {
+        while self.1.lock().unwrap().contains(&node) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
 
 struct Link(Net, u64);
 
@@ -1201,6 +1217,7 @@ impl openraft::RaftNetwork<TypeConfig> for Link {
         rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
         _: openraft::network::RPCOption,
     ) -> Rpc<openraft::raft::AppendEntriesResponse<u64>> {
+        self.0.let_through(self.1).await;
         let answer = self.raft()?.append_entries(rpc).await;
         answer.map_err(|e| openraft::error::RemoteError::new(self.1, e).into())
     }
@@ -1210,6 +1227,7 @@ impl openraft::RaftNetwork<TypeConfig> for Link {
         rpc: openraft::raft::InstallSnapshotRequest<TypeConfig>,
         _: openraft::network::RPCOption,
     ) -> Rpc<openraft::raft::InstallSnapshotResponse<u64>, openraft::error::InstallSnapshotError> {
+        self.0.let_through(self.1).await;
         let answer = self.raft()?.install_snapshot(rpc).await;
         answer.map_err(|e| openraft::error::RemoteError::new(self.1, e).into())
     }
@@ -1386,6 +1404,81 @@ fn forgotten_key_is_in_no_snapshot_or_log_entry() {
             .history("NodeKey/n1")
             .map(<[_]>::len);
         assert_eq!(history.ok(), Some(1));
+        for replica in replicas {
+            replica.raft.shutdown().await.unwrap();
+        }
+    });
+}
+
+/// A follower that is up but behind (its append and snapshot calls held) serves what it had: a
+/// delete the leader made is not in its store until the calls get through, and then it is, as
+/// on every other replica. The leader and the other follower have the delete at once.
+#[test]
+fn a_lagging_follower_serves_what_it_had_until_the_delete_reaches_it() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dirs = [Scratch::new(), Scratch::new(), Scratch::new()];
+        let net = Net::default();
+        let start = async |id: u64| {
+            let dir = &dirs[id as usize - 1].0;
+            let replica = crate::open(dir, id, net.clone(), Arc::new(|| {}), any()).await.unwrap();
+            net.0.lock().unwrap().insert(id, replica.raft.clone());
+            replica
+        };
+        let replicas = vec![start(1).await, start(2).await, start(3).await];
+        let members = (1..=3).map(|id| (id, openraft::BasicNode::default()));
+        replicas[0]
+            .raft
+            .initialize(members.collect::<std::collections::BTreeMap<_, _>>())
+            .await
+            .unwrap();
+        let key = "ConfigMap/default/a";
+        let at = write(
+            &net,
+            Command::Apply {
+                resources: vec![config("a", "1")],
+                at: 1,
+            },
+        )
+        .await;
+        for replica in &replicas {
+            caught_up(&replica.raft, at, 0).await;
+        }
+
+        // One follower lags from here on: it has the object, and no call of the leader's gets in.
+        let leader = replicas[0].raft.metrics().borrow().current_leader.unwrap();
+        let lagging = replicas.iter().find(|replica| replica.id != leader).unwrap().id;
+        net.1.lock().unwrap().insert(lagging);
+        let gone = write(&net, Command::Delete { key: key.into() }).await;
+        for replica in replicas.iter().filter(|replica| replica.id != lagging) {
+            caught_up(&replica.raft, gone, 0).await;
+            assert!(
+                replica.state.lock().unwrap().store.get(key).is_none(),
+                "{} still serves it",
+                replica.id
+            );
+        }
+        let behind = replicas.iter().find(|replica| replica.id == lagging).unwrap();
+        let applied = behind.raft.metrics().borrow().last_applied.map(|at| at.index);
+        assert!(
+            applied.is_some_and(|at| at < gone),
+            "the lagging follower applied the delete: {applied:?}"
+        );
+        assert!(
+            behind.state.lock().unwrap().store.get(key).is_some(),
+            "the lagging follower lost the object before the delete reached it"
+        );
+
+        // Let through, it applies the delete, and no replica serves the object.
+        net.1.lock().unwrap().remove(&lagging);
+        caught_up(&behind.raft, gone, 0).await;
+        assert!(
+            behind.state.lock().unwrap().store.get(key).is_none(),
+            "the delete did not reach it"
+        );
         for replica in replicas {
             replica.raft.shutdown().await.unwrap();
         }

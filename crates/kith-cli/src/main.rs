@@ -586,7 +586,12 @@ fn set_value(assignment: &str) -> Result<serde_json::Value, String> {
     let Some((path, value)) = assignment.split_once('=') else {
         return fail(format!("--set {assignment}: write KEY=VALUE"));
     };
-    let value = kith_yaml::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.into()));
+    // (kith_yaml reads no null document, so the null spellings are read here: `key=null` clears a
+    // default, and an empty value is empty text.)
+    let value = match value {
+        "null" | "Null" | "NULL" | "~" => serde_json::Value::Null,
+        _ => kith_yaml::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.into())),
+    };
     let nest = |inside, key: &str| serde_json::json!({ key: inside });
     Ok(path.rsplit('.').fold(value, nest))
 }
@@ -666,7 +671,7 @@ enum NodeCommand {
     Undrain { name: String },
     /// Have this node install machines that start from the network (PXE): each erases its disk and joins
     ///
-    /// For an hour at most, and only the machines whose network cards are named. Without
+    /// For half an hour at most, and only the machines whose network cards are named. Without
     /// arguments: whether it is on, and which machines have fetched the installer.
     Netboot {
         /// The network boot file (os/build.sh writes target/os/kith-netboot.efi): turns it on
@@ -675,8 +680,11 @@ enum NodeCommand {
         /// A machine to install, by its network card's address (52:54:00:12:34:56); may repeat
         #[arg(long, value_name = "ADDRESS", requires = "image")]
         mac: Vec<String>,
-        /// Turn it off after this many minutes
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=60))]
+        /// Only this network card answers (its name, as `ip link` shows it); without it, every card does
+        #[arg(long, value_name = "NAME", requires = "image")]
+        card: Option<String>,
+        /// Turn it off after this many minutes (at most 30: a token lasts an hour, the install the rest)
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=30))]
         minutes: u64,
         /// The disk each machine installs on: a name, or `only` for machines with one disk
         #[arg(long, default_value = "only", value_name = "NAME")]
@@ -1042,6 +1050,35 @@ impl Backend {
                 let body = serde_json::to_vec(&resources).or_else(fail)?;
                 let query = if dry_run { "?dryRun=true" } else { "" };
                 request(socket, "POST", &format!("/v1/apply{query}"), &body)
+            }
+        }
+    }
+
+    /// Applies one resource, and only if it creates it: `None` when the object is there already
+    /// (the resource's revision says what it is based on: 0 is none).
+    fn create(&self, resource: Resource) -> Result<Option<Change>, String> {
+        resource.submitted()?;
+        match self {
+            Backend::Local(path) => {
+                let mut file_store = FileStore::open(path).or_else(fail)?;
+                let changes = match file_store.store.apply_all(vec![resource]) {
+                    Ok(changes) => changes,
+                    Err(store::Error::Conflict(_)) => return Ok(None),
+                    Err(e) => return fail(e),
+                };
+                file_store.save().or_else(fail)?;
+                Ok(changes.into_iter().next())
+            }
+            Backend::Daemon(socket) => {
+                let body = serde_json::to_vec(&[resource]).or_else(fail)?;
+                match raw_status(socket, "POST", "/v1/apply", &body) {
+                    Ok((_, reply)) => {
+                        let changes: Vec<Change> = serde_json::from_slice(&reply).or_else(fail)?;
+                        Ok(changes.into_iter().next())
+                    }
+                    Err((409, _)) => Ok(None),
+                    Err((_, why)) => Err(why),
+                }
             }
         }
     }
@@ -1625,13 +1662,22 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
 
 /// The same, the reply's body as it came.
 fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    raw_status(kithd, method, path, body)
+        .map(|(_, reply)| reply)
+        .map_err(|(_, why)| why)
+}
+
+/// The same, with kithd's status: the reply's status and body, or a refusal's status (0 when
+/// kithd was not reached) and why.
+fn raw_status(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), (u16, String)> {
     use std::io::Write;
+    let plain = |e: String| (0u16, e);
     // (Before the connection: a signed write first asks kithd for its cluster's id.)
-    let signed = match signed(kithd, method, path, body)? {
+    let signed = match signed(kithd, method, path, body).map_err(plain)? {
         Some(header) => format!("{}: {header}\r\n", signing::SIGNED),
         None => String::new(),
     };
-    let mut stream = connect(kithd)?;
+    let mut stream = connect(kithd).map_err(plain)?;
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: kithd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{signed}\r\n",
         body.len()
@@ -1641,34 +1687,40 @@ fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, 
     // kithd may refuse a request before reading all of it (too large): its reply still explains why.
     let read = stream.read_to_end(&mut reply);
     let sent = if reply.is_empty() { sent } else { Ok(()) };
-    sent.and(read).or_else(|e| match e.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-            let secs = kithd.timeout.as_secs();
-            // A change that timed out may still have landed: say so rather than imply it did not.
-            let maybe = if method == "GET" {
-                ""
-            } else {
-                "; the change may still have been applied"
-            };
-            fail(format!(
-                "kithd has not answered for {secs} s (--timeout sets how long to wait){maybe}"
-            ))
-        }
-        _ => fail(format!("talking to kithd: {e}")),
-    })?;
+    sent.and(read)
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                let secs = kithd.timeout.as_secs();
+                // A change that timed out may still have landed: say so rather than imply it did not.
+                let maybe = if method == "GET" {
+                    ""
+                } else {
+                    "; the change may still have been applied"
+                };
+                fail(format!(
+                    "kithd has not answered for {secs} s (--timeout sets how long to wait){maybe}"
+                ))
+            }
+            _ => fail(format!("talking to kithd: {e}")),
+        })
+        .map_err(plain)?;
 
     let split = reply
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or("error: kithd sent no reply")?;
+        .ok_or((0, "error: kithd sent no reply".to_string()))?;
     let head = String::from_utf8_lossy(&reply[..split]).to_ascii_lowercase();
     let body = &reply[split + 4..];
     if head.contains("transfer-encoding") {
-        return fail("kithd sent a chunked reply, which this kith cannot read");
+        return fail("kithd sent a chunked reply, which this kith cannot read").map_err(plain);
     }
-    let ok = head.split(' ').nth(1).is_some_and(|status| status.starts_with('2'));
-    if !ok {
-        return fail(refusal(body));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err((status, format!("error: {}", refusal(body))));
     }
     // (A reply cut short is not the reply: a blob that came through another node, say.)
     let said = head.lines().find_map(|line| line.strip_prefix("content-length:"));
@@ -1676,9 +1728,9 @@ fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, 
         .and_then(|length| length.trim().parse().ok())
         .is_some_and(|length: usize| length != body.len())
     {
-        return fail("kithd's reply was cut short");
+        return fail("kithd's reply was cut short").map_err(plain);
     }
-    Ok(body.to_vec())
+    Ok((status, body.to_vec()))
 }
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
@@ -2287,6 +2339,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 NodeCommand::Netboot {
                     image,
                     mac,
+                    card,
                     minutes,
                     disk,
                     encrypt,
@@ -2299,8 +2352,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let now: serde_json::Value = match (image, off) {
                 (Some(image), _) => {
                     let file = std::fs::read(&image).or_else(|e| fail(format!("{}: {e}", image.display())))?;
+                    // (A card's name is letters, digits and `._-` as the kernel names one: anything else is not in the query.)
+                    let card = match card {
+                        Some(card)
+                            if card.is_empty()
+                                || !card.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) =>
+                        {
+                            return fail(format!("--card {card}: a network card's name, as `ip link` shows it"));
+                        }
+                        Some(card) => format!("&card={card}"),
+                        None => String::new(),
+                    };
                     let path = format!(
-                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}",
+                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}{card}",
                         mac.join(",")
                     );
                     request(&kithd, "PUT", &path, &file)?
@@ -3958,5 +4022,26 @@ mod node_lock_tests {
             out.extend_from_slice(&last[..count - 1]);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod set_value_tests {
+    use super::set_value;
+    use serde_json::json;
+
+    /// `--set key=null` clears a default: it is YAML's null, in each spelling the resolver reads, not
+    /// the text "null"; an empty value stays empty text.
+    #[test]
+    fn set_value_reads_the_null_spellings_as_null() {
+        for spelling in ["null", "Null", "NULL", "~"] {
+            assert_eq!(
+                set_value(&format!("key={spelling}")).unwrap(),
+                json!({ "key": null }),
+                "{spelling}"
+            );
+        }
+        assert_eq!(set_value("key=").unwrap(), json!({ "key": "" }));
+        assert_eq!(set_value("a.key=null").unwrap(), json!({ "a": { "key": null } }));
     }
 }

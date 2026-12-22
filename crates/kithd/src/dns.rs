@@ -60,10 +60,20 @@ fn spec<S: serde::de::DeserializeOwned>(resource: &Resource) -> Result<S, String
 
 /// The records one DNSRecord stands for, in the zone with this `domain` and default `ttl`.
 fn records_of(record: &DnsRecordSpec, domain: &str, ttl: u32) -> Result<Vec<Record>, String> {
-    let name = match record.name.as_str() {
+    // (Lower case, as the server holds it: `NAS` and `nas` are one name, for the clash check too.)
+    let name = match record.name.to_ascii_lowercase().as_str() {
         "@" => domain.to_string(),
         name => format!("{name}.{domain}"),
     };
+    // (A name under one of the cluster's own zones is the cluster's: refused here, whatever zone
+    // composed it, so a record stored by an older version is not served either.)
+    let lower = name.trim_start_matches("*.").to_ascii_lowercase();
+    if let Some(zone) = kith_api::kinds::RESERVED_ZONES
+        .iter()
+        .find(|zone| kith_api::kinds::under_zone(&lower, zone))
+    {
+        return Err(format!("`{name}` is under `{zone}`, a zone of the cluster's own"));
+    }
     let full = |value: &str| value.trim_end_matches('.').to_string();
     let one = |value: &String| {
         let bad = || format!("`{value}` is not a value for this type");
@@ -264,8 +274,8 @@ impl Built {
 }
 
 /// What the zones are made of, as `run` compares it with the last build: each resource's key and
-/// spec, and a Node's address, what it serves and its state (the ingress addresses come from
-/// those); a Workload's labels (which Services pick it) and each replica's node, readiness and
+/// spec, and a Node's address, what it serves, its state and its mesh address (the ingress addresses
+/// come from those, and `<node>.mesh.kith` from the last: the mesh writes it apart from the Node); a Workload's labels (which Services pick it) and each replica's node, readiness and
 /// address (the names come from those). Not the revision: deleted and made again, it starts over.
 fn zones_made_of(store: &Store) -> Vec<(String, Value, Option<Value>)> {
     #[cfg(test)]
@@ -277,7 +287,7 @@ fn zones_made_of(store: &Store) -> Vec<(String, Value, Option<Value>)> {
         .map(|r| {
             let status = r.status.as_ref().map(|s| {
                 if r.kind == "Node" {
-                    json!([s["address"], s["lan"], s["serves"], s["state"]])
+                    json!([s["address"], s["lan"], s["serves"], s["state"], s["mesh"]["address"]])
                 } else if matches!(r.kind.as_str(), "Workload" | "Job") {
                     let units = s["containers"].as_array().into_iter().flatten();
                     let units: Vec<Value> = units
@@ -476,13 +486,20 @@ pub fn zones_serving(
                 return Err(format!("`{name}` is under `{own}`, a zone of the cluster's own"));
             }
             let (trial, aliases) = trial.entry((zone.domain.clone(), zone.clients.clone())).or_default();
+            // Checked whole before anything is added: a record refused here (a clash, a cap) leaves none
+            // of its values in the trial, where they would count against the records after it.
+            let mut here: BTreeMap<&str, bool> = BTreeMap::new();
             for record in &records {
                 let alias = matches!(record.data, Rdata::Cname(_));
-                if aliases.get(&record.name).is_some_and(|other| alias || *other) {
+                let other = here.get(record.name.as_str()).or_else(|| aliases.get(&record.name));
+                if other.is_some_and(|other| alias || *other) {
                     return Err(format!("`{}` is a CNAME and has other records too", record.name));
                 }
-                trial.add(record.clone())?;
-                aliases.insert(record.name.clone(), alias);
+                here.insert(record.name.as_str(), alias);
+            }
+            trial.add_all(records.clone())?;
+            for (name, alias) in here {
+                aliases.insert(name.to_string(), alias);
             }
             zone.records.extend(records);
             Ok(())
@@ -908,7 +925,8 @@ pub async fn run(
         }
     };
     // Answered on a thread of its own: a busy API, controller or Service does not hold a
-    // lookup up. (Where none can be started, on kithd's own, as before.)
+    // lookup up. (Where none can be started, on kithd's own, as before. A node may run two of
+    // these at once: `run` is called for its names and for its resolver, in main.rs.)
     let thread = crate::services::thread("kith-dns".into()).unwrap_or_else(|e| {
         eprintln!("kithd: DNS: starting a thread: {e}");
         tokio::runtime::Handle::current()
@@ -1196,6 +1214,44 @@ mod tests {
             0 => Ok(found.answers.iter().filter_map(address).collect()),
             rcode => Err(Some(rcode)),
         }
+    }
+
+    /// A record whose full name lies under one of the cluster's own zones is refused where it is
+    /// served, whichever zone composed it: `web.default.svc.cluster` in `local` is
+    /// `web.default.svc.cluster.local`, which the cluster answers for itself.
+    #[test]
+    fn a_record_under_the_clusters_own_zone_is_refused_where_it_is_served() {
+        let yaml = "
+apiVersion: kith.dev/v1
+kind: DNSZone
+metadata: { name: lan }
+spec: { domain: local }
+---
+apiVersion: kith.dev/v1
+kind: DNSRecord
+metadata: { name: svc }
+spec: { zone: lan, name: web.default.svc.cluster, type: A, values: [203.0.113.7] }
+---
+apiVersion: kith.dev/v1
+kind: DNSRecord
+metadata: { name: fine }
+spec: { zone: lan, name: nas, type: A, values: [192.168.1.20] }
+";
+        let (_, status) = zones_of(&store(yaml), None);
+        let of = |name: &str| {
+            status
+                .iter()
+                .find(|(key, _)| key.starts_with("DNSRecord/") && key.ends_with(name))
+                .map(|(_, report)| report.clone())
+                .unwrap_or_else(|| panic!("no status for {name}: {status:?}"))
+        };
+        let svc = of("/svc");
+        assert_eq!(svc["state"], "error", "{svc}");
+        assert!(
+            svc["message"].as_str().unwrap_or_default().contains("cluster.local"),
+            "{svc}"
+        );
+        assert_eq!(of("/fine")["state"], "served", "{status:?}");
     }
 
     const HOME: &str = "
@@ -1604,6 +1660,68 @@ spec: {}
             .unwrap();
         assert!(!built.changed(&store), "nothing to build");
         assert_eq!(zone_reads(), reads, "zones_made_of was not called");
+    }
+
+    /// A name is one name whatever its case: an A record `NAS` and a CNAME `nas` in one zone clash.
+    /// And a record refused for its size adds none of its values, so the next record is judged on
+    /// what is served, not on what was refused.
+    #[test]
+    fn dns_a_clash_is_by_lower_case_name_and_a_refused_record_adds_none_of_its_values() {
+        let values = |net: &str| (1..=60).map(|n| format!("{net}.{n}")).collect::<Vec<_>>().join(", ");
+        let yaml = format!(
+            "apiVersion: kith.dev/v1\nkind: DNSZone\nmetadata: {{ name: lab }}\nspec: {{ domain: lab.example }}\n---\n\
+             apiVersion: kith.dev/v1\nkind: DNSRecord\nmetadata: {{ name: upper }}\nspec: {{ zone: lab, name: NAS, type: A, values: [192.0.2.7] }}\n---\n\
+             apiVersion: kith.dev/v1\nkind: DNSRecord\nmetadata: {{ name: alias }}\nspec: {{ zone: lab, name: nas, type: CNAME, values: [elsewhere.example] }}\n---\n\
+             apiVersion: kith.dev/v1\nkind: DNSRecord\nmetadata: {{ name: first }}\nspec: {{ zone: lab, name: big, type: A, values: [{first}] }}\n---\n\
+             apiVersion: kith.dev/v1\nkind: DNSRecord\nmetadata: {{ name: second }}\nspec: {{ zone: lab, name: big, type: A, values: [{second}] }}\n---\n\
+             apiVersion: kith.dev/v1\nkind: DNSRecord\nmetadata: {{ name: third }}\nspec: {{ zone: lab, name: big, type: A, values: [192.0.2.200, 192.0.2.201] }}\n",
+            first = values("10.0.1"),
+            second = values("10.0.2"),
+        );
+        let store = store(&yaml);
+        let (_, status) = zones_of(&store, None);
+        // (Records are judged in key order, so which of the two is refused is the order's: one is.)
+        let clashing = [&status["DNSRecord/upper"]["state"], &status["DNSRecord/alias"]["state"]];
+        assert_eq!(
+            clashing.iter().filter(|state| ***state == "error").count(),
+            1,
+            "NAS and nas are one name: one of the two is refused, {clashing:?}"
+        );
+        assert_eq!(status["DNSRecord/first"]["state"], "served");
+        assert_eq!(
+            status["DNSRecord/second"]["state"], "error",
+            "more than 100 A records for big"
+        );
+        assert_eq!(
+            status["DNSRecord/third"]["state"], "served",
+            "the refused second record added none of its 60 values"
+        );
+    }
+
+    /// A node's mesh address is published as `<node>.mesh.kith`, and it is written after the Node
+    /// exists: the zones are built again when it appears, and when it changes (or goes).
+    #[test]
+    fn dns_a_node_mesh_address_that_appears_or_changes_builds_again() {
+        let mut store = store(EXPOSED);
+        expose_nodes(&mut store);
+        let mut built = Built::default();
+        assert!(built.changed(&store), "the first look builds");
+        let node = |mesh: Option<&str>| {
+            let mut status = json!({ "address": "192.0.2.10:7443", "serves": { "dns": 53, "ingress": true } });
+            if let Some(address) = mesh {
+                status["mesh"] = json!({ "address": address });
+            }
+            status
+        };
+        store.set_status("Node/edge-a", Some(node(Some("fd00::10")))).unwrap();
+        assert!(
+            built.changed(&store),
+            "a mesh address that appears builds the zones again"
+        );
+        store.set_status("Node/edge-a", Some(node(Some("fd00::11")))).unwrap();
+        assert!(built.changed(&store), "a mesh address that changes builds again");
+        store.set_status("Node/edge-a", Some(node(None))).unwrap();
+        assert!(built.changed(&store), "a mesh address that goes builds again");
     }
 
     /// A Service is one of the kinds the zones are made of: its addition builds again.

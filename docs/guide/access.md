@@ -99,8 +99,8 @@ RoleBindings (it could give itself every right anyway).
 
 Every change made through a node, and every refusal (a missing certificate, or one that no longer
 stands for its Identity, too), is one line in its audit log (`audit.log` in its state directory,
-4 MB, and four older files `.1` to `.4`): when, who, what, how it went. `kith audit` shows the
-last lines, as does `GET /v1/audit` for an Identity with `get` on `Audit` (no custom kind may take
+4 MB, and four older files `.1` to `.4`): when, who, what, how it went. An entry names at most 100
+things (`whatLeftOut` counts the rest). `kith audit` shows the last lines, as does `GET /v1/audit` for an Identity with `get` on `Audit` (no custom kind may take
 that name). A watch, and a followed `kubectl logs -f`, ends when its Identity is deleted or given another certificate. Permission is
 asked again on the leader as an apply, delete or rollback is put in the log, so a RoleBinding
 deleted meanwhile stops it; a write already in the log stays.
@@ -311,7 +311,8 @@ NodeWorkload's: the node's own users; off, no NodeWorkload runs); `node-network`
 firmware or disks as node paths, or a hypervisor other than qemu; `vms` alone runs none of use); `passthrough`; `host-paths` (a Volume in `kith-system` at any path on the node);
 `run` (`kith run`); `wipe` (the cluster erasing this node's key or setting duress codes);
 `devices=gpu+input` (the Device classes a DeviceClaim hands out: `all`, or none after the `=`;
-with classes named, only Devices the node listed itself). `no-` before a word turns it off; they
+with classes named, only Devices the node listed itself); `low-ports=25+123` (the ports below 1024 a
+pod may publish: none unless listed, none under `hardened`). `no-` before a word turns it off; they
 are read left to right. On kith OS they go at the end of what the config partition says (` --
 --node-policy hardened`); elsewhere `KITH_NODE_POLICY` does too.
 

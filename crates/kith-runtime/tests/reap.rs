@@ -10,8 +10,7 @@ use std::sync::{Arc, mpsc};
 
 #[test]
 fn a_create_is_not_robbed_of_its_process_by_the_reaper() {
-    if !kith_runtime::has_delegated_cgroup() {
-        eprintln!("skipped: no delegated cgroup here");
+    if kith_runtime::skip_without_cgroup() {
         return;
     }
     const THREADS: usize = 8;

@@ -745,3 +745,16 @@ fn import_cut_inside_a_letter_at_the_limit_is_refused_by_its_size() {
         "refused by its size"
     );
 }
+
+/// A text part costs steps by its length, as an expression part does: a long literal repeated
+/// by a comprehension is stopped by the step limit, not left to use up memory.
+#[test]
+fn a_long_text_part_costs_steps_by_its_length() {
+    let long = "x".repeat(1024);
+    let src = format!("{{ a: [for x in range(10000): \"{long}\"] }}");
+    let stopped = refused(&src).contains("did not end in 500000 steps");
+    assert!(
+        stopped,
+        "a 1 KiB text part ten thousand times was not stopped by the steps"
+    );
+}

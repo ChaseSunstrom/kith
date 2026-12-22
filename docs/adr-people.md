@@ -580,8 +580,10 @@ Not built: IPv6 through an Exit, the Exit of another node, the API or DNS throug
 
 - **The Service listener takes the people.** A node started with `--people` accepts, on the
   Services' listeners it has, a connection from the people's ranges (100.89.0.0/16, the people /64)
-  as well as the mesh's; the relay for the other nodes, and the strays the ingress hands over, stay
-  mesh-only. A person is served only if its address (exact, not the /64) is a RemotePeer's whose
+  as well as the mesh's; the relay for the other nodes stays mesh-only. The strays the ingress hands
+  over are served for a mesh source and, where `--people` lists them, for a person (`stray_served`:
+  a person's connection to a Service on the ingress's 443 and 80 is served as one on the Service
+  listeners is, to the places its level lists). A person is served only if its address (exact, not the /64) is a RemotePeer's whose
   level names that Service address and port (`levels::reach`, read from the store each round; a
   Service with no port listed is reached on none: fail closed, though the level never makes one):
   another level's Service, and a source in the ranges that is no peer's, are hung up on. The
@@ -608,7 +610,7 @@ Not built: IPv6 through an Exit, the Exit of another node, the API or DNS throug
   the pods' range less the people's range and /64 (`dns::forwarders`, `Cidr::without`), so the deny
   wins over fc00::/7, which holds the /64; a mesh source is forwarded as before.
 - Not built: bandwidth limits (the table has no rate); a person to a Service on port 443 or 80 of
-  a node with the ingress (those are the ingress's: the strays are mesh-only).
+  a node with the ingress (those are the ingress's: its strays are served for the mesh and, with `--people`, for a person).
 
 ## Built: slice F
 
@@ -639,11 +641,6 @@ design; this is what was built.
 
 ## Open
 
-- **People do not reach the Services on an `--ingress` node's 443 and 80 (not built).** Those
-  ports are the ingress's: its listener hands the strays over to the Service listener, and that
-  hand-over is mesh-only, so a person's connection to a Service on them is hung up on, though the
-  kernel's table lets it in. A level that names such a Service is not served on those ports until
-  the ingress takes the people's ranges too (with the same places and the level's reach).
 - **Should the filter tell people apart?** Then the router routes `100.89.0.0/16` to the node
   and the node stops masquerading to the LAN; otherwise every peer is the node there.
 - **A resolver hard-coded on 53: refused (here), or answered by the level's resolver** (one

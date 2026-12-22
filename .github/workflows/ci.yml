@@ -38,12 +38,14 @@ jobs:
       - name: The Python tests (ci/test_*.py)
         run: for t in ci/test_*.py; do python3 "$t" || exit 1; done
       # ci/vm.sh's own selftests: sh, mktemp and python3 only, no KVM (the VM tests themselves run elsewhere).
-      - name: ci/vm.sh selftests
+      - name: ci/vm.sh and OS build selftests (os/prune.sh, os/conflicts.sh)
         run: |
           sh ci/vm.sh --selftest-said
           sh ci/vm.sh --selftest-sweep
           sh ci/vm.sh --selftest-web
           sh ci/vm.sh --selftest-kill
+          sh ci/os-prune-test.sh
+          sh ci/os-conflicts-test.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       # kith's remote feature (--server, TLS to a node) is off in the workspace build: its code is built and tested here.
@@ -73,6 +75,15 @@ jobs:
         run: systemd-run --user --scope --quiet python3 ci/budgets.py --self-test
       - name: Binary-size and RSS budgets
         run: systemd-run --user --scope --quiet python3 ci/budgets.py
+      # The cgroup-dependent tests (kithd's kube, kith-runtime's lib, reap and zombie) skipped in the
+      # `cargo test --workspace` step above, which runs in the runner's own cgroup, where a skip is a pass. Here, in
+      # the user's scope, KITH_REQUIRE_CGROUP=1 makes a missing cgroup a failure. Few threads: their containers and
+      # units have fixed deadlines, and the budgets above are measured without them. (kithd's and kith-runtime's
+      # e2e tests return before any cgroup check unless KITH_E2E is set, which CI never does: they are not run here.)
+      - name: The cgroup-dependent tests, in the user's scope (a missing cgroup fails)
+        run: |
+          systemd-run --user --scope --quiet env KITH_REQUIRE_CGROUP=1 cargo test -p kithd --test kube -- --test-threads=2
+          systemd-run --user --scope --quiet env KITH_REQUIRE_CGROUP=1 cargo test -p kith-runtime --lib --test reap --test zombie -- --test-threads=2
       # kithd's idle memory is low because the code it runs at start is linked together, in the
       # order of a file: one that names little of today's kithd orders little (and a toolchain
       # with no lld of its own orders nothing: this fails then too, saying so).

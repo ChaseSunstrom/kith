@@ -578,6 +578,8 @@ fn lans(store: &Store, me: &str) -> Vec<(String, Dir, Lan)> {
 
 /// The leader's part: what each Share's status should say, where it says otherwise. Where
 /// its volume is (`node`, and `path` as an NFS client names it), or why it is given to nobody.
+/// A Share can have both at once: an NFS Share with an unknown user has its place and `served`
+/// beside the message about the user (docs/guide/storage.md).
 pub fn writes(store: &Store) -> Vec<(String, Option<Value>)> {
     let mut writes = Vec::new();
     // Which Share gives each volume over NFS: the first by name.
@@ -592,6 +594,19 @@ pub fn writes(store: &Store) -> Vec<(String, Option<Value>)> {
         if let (true, Some(dir)) = (names, crate::volumes::dir(store, namespace, &spec.volume)) {
             nfs.entry(dir).or_insert_with(|| share.metadata.name.clone());
         }
+        // Where the volume is: its node and path, and (for NFS) whether that node serves it, as the
+        // node itself says (`status.shares` of its Node; false until it has said so, as when it is down).
+        let placed = |dir: &Dir| {
+            let mut said = json!({ "node": dir.node, "path": format!("/{}/{}/{}", dir.namespace, dir.name, dir.path) });
+            if names {
+                let name = format!("{namespace}/{}", share.metadata.name);
+                let node = store.get(&format!("Node/{}", dir.node));
+                let serving = node.and_then(|node| node.status.as_ref()?["shares"].as_array());
+                said["served"] = json!(serving.is_some_and(|names| names.iter().any(|served| *served == name)));
+            }
+            said
+        };
+        // (The NFS conflict comes before an unknown user: a conflict is what the Share cannot be applied for.)
         let status = match (
             crate::volumes::dir(store, namespace, &spec.volume),
             spec.users.iter().find(unknown),
@@ -600,26 +615,23 @@ pub fn writes(store: &Store) -> Vec<(String, Option<Value>)> {
             (Some(dir), _) if dir.namespace == crate::volumes::SYSTEM => {
                 json!({ "message": format!("a Volume in {} cannot be given", crate::volumes::SYSTEM) })
             }
-            (Some(_), Some(user)) => json!({ "message": format!("there is no Identity {user}") }),
-            (Some(dir), None) if names && nfs.get(&dir).is_some_and(|first| *first != share.metadata.name) => {
+            (Some(dir), _) if names && nfs.get(&dir).is_some_and(|first| *first != share.metadata.name) => {
                 json!({ "message": format!("the Share {} gives that volume over NFS already: one does", nfs[&dir]) })
+            }
+            // (An unknown user says so, and where the volume is too when it is served over NFS: its
+            // clients are let in whatever the users say, so the place is what the status must show.)
+            (Some(dir), Some(user)) => {
+                let mut said = match names {
+                    true => placed(&dir),
+                    false => json!({}),
+                };
+                said["message"] = json!(format!("there is no Identity {user}"));
+                said
             }
             (Some(_), None) if spec.users.is_empty() && spec.nfs.is_none_or(|nfs| nfs.clients.is_empty()) => {
                 json!({ "message": "it is given to nobody: name `nfs.clients` or `users`" })
             }
-            (Some(dir), None) => {
-                let mut said =
-                    json!({ "node": dir.node, "path": format!("/{}/{}/{}", dir.namespace, dir.name, dir.path) });
-                // Whether that node serves it over NFS, as the node itself says (`status.shares`
-                // of its Node; false until it has said so, as when it is down).
-                if names {
-                    let name = format!("{namespace}/{}", share.metadata.name);
-                    let node = store.get(&format!("Node/{}", dir.node));
-                    let serving = node.and_then(|node| node.status.as_ref()?["shares"].as_array());
-                    said["served"] = json!(serving.is_some_and(|names| names.iter().any(|served| *served == name)));
-                }
-                said
-            }
+            (Some(dir), None) => placed(&dir),
         };
         if share.status.as_ref() != Some(&status) {
             writes.push((share.key(), Some(status)));
@@ -765,14 +777,14 @@ pub async fn run(shared: Arc<crate::Shared>, state: PathBuf, mut stopping: tokio
             // (One volume whose directory cannot be made does not take the others with it.)
             let (mut served, mut not) = (Vec::with_capacity(dirs.len()), String::new());
             for dir in &dirs {
-                match crate::volumes::host_dir(&state, dir).and_then(Export::held) {
+                match crate::root_part::volume(&state, dir).and_then(Export::held) {
                     Ok(made) => served.push(made),
                     Err(e) => not.push_str(&format!("; {}/{} is not served: {e}", dir.namespace, dir.name)),
                 }
             }
             let mut given = BTreeMap::new();
             for (name, dir, lan) in shares.clone() {
-                match crate::volumes::host_dir(&state, &dir).and_then(Export::held) {
+                match crate::root_part::volume(&state, &dir).and_then(Export::held) {
                     Ok(dir) => drop(given.insert(name, Lan { dir, ..lan })),
                     Err(e) => not.push_str(&format!("; the Share {name} is not served: {e}")),
                 }
@@ -1103,6 +1115,69 @@ spec: {volume: gone, nfs: {clients: [192.168.1.9]}}
         let statuses = writes(&store);
         kith_store::run(&mut store, kith_store::Command::Status { statuses }).unwrap();
         assert!(writes(&store).is_empty());
+    }
+
+    /// A Share with NFS clients and an unknown user still says where its volume is (node, path and
+    /// whether it is served), beside the unknown user; an NFS conflict is said before the user; a
+    /// Share with no NFS says the unknown user alone, as it always did.
+    #[test]
+    fn an_unknown_user_on_an_nfs_share_still_says_where_its_volume_is() {
+        let mut store = Store::default();
+        let text = "
+apiVersion: kith.dev/v1
+kind: Node
+metadata: {name: a}
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Volume
+metadata: {name: media}
+spec: {node: a, path: films}
+---
+apiVersion: kith.dev/v1
+kind: Share
+metadata: {name: films}
+spec: {volume: media, nfs: {clients: [192.168.1.0/24]}, users: [bob]}
+---
+apiVersion: kith.dev/v1
+kind: Share
+metadata: {name: second}
+spec: {volume: media, nfs: {clients: [192.168.1.0/24]}, users: [bob]}
+---
+apiVersion: kith.dev/v1
+kind: Share
+metadata: {name: smb-only}
+spec: {volume: media, users: [bob]}
+";
+        for resource in kith_api::Resource::from_source(text).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        let said: BTreeMap<String, Value> = writes(&store)
+            .into_iter()
+            .map(|(key, status)| (key, status.unwrap()))
+            .collect();
+        assert_eq!(
+            said["Share/default/films"],
+            json!({
+                "node": "a",
+                "path": "/default/media/films",
+                "served": false,
+                "message": "there is no Identity bob"
+            })
+        );
+        // (The second Share gives the same volume over NFS: the conflict is what it says, not the user.)
+        assert!(
+            said["Share/default/second"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("the Share films gives that volume over NFS already"),
+            "{}",
+            said["Share/default/second"]
+        );
+        assert_eq!(
+            said["Share/default/smb-only"],
+            json!({ "message": "there is no Identity bob" })
+        );
     }
 
     /// A Share's status says whether the node that has its volume serves it: from what that node
