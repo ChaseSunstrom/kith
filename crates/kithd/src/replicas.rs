@@ -30,6 +30,7 @@ use kith_store::Command;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -382,6 +383,19 @@ fn marker(state: &Path, dir: &Dir) -> PathBuf {
     state.join(COPIES).join(&dir.namespace).join(&dir.name)
 }
 
+/// Writes `text` to `path` as a whole: to a temp file beside it, synced, then renamed over `path`
+/// and the directory synced, so that a crash leaves the old text or the new, never a part of one.
+fn write_synced(path: &Path, text: &str) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let temp = path.with_file_name(format!(".{name}.new"));
+    let mut file = std::fs::File::create(&temp)?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, path)?;
+    std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+}
+
 /// The hash of the copy last synced of `dir`, if its marker was written under `epoch` (the
 /// Volume's primary epoch now): a copy synced under another primary is not one of this Volume.
 fn recorded(state: &Path, dir: &Dir, epoch: &str) -> Option<String> {
@@ -610,7 +624,6 @@ async fn sync(
     dir: &Dir,
     now: u64,
 ) -> Result<String, String> {
-    let marker = marker(state, dir);
     let epoch = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         epoch_of(&state.store, dir)
@@ -649,9 +662,14 @@ async fn sync(
                 crate::backups::remove_unpacked(new);
             })
         })?;
+        // (The copy's files and its rename reach the disk before the marker says they did: a crash
+        // after the marker must not leave a short copy that the next sync takes for the Volume's.)
+        let target = into.path.parent().unwrap_or(&state);
+        let flushed = std::fs::File::open(target).and_then(|dir| nix::unistd::syncfs(dir.as_raw_fd()).map_err(Into::into));
+        flushed.map_err(|e| format!("{}: {e}", target.display()))?;
         // (Under the epoch the sync began in: a primary change since then makes it set the copy aside.)
         let wrote = std::fs::create_dir_all(marker.parent().unwrap_or(&state))
-            .and_then(|()| std::fs::write(&marker, format!("{epoch}\n{hash}")));
+            .and_then(|()| write_synced(&marker, &format!("{epoch}\n{hash}")));
         wrote.map_err(|e| format!("{}: {e}", marker.display()))?;
         Ok::<_, String>(hash)
     });
@@ -859,6 +877,25 @@ mod tests {
         let marker = marker(state, dir);
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, format!("{epoch}\n{hash}")).unwrap();
+    }
+
+    /// A marker is replaced as a whole: its text is the new one, and no temp file is left beside it.
+    #[test]
+    fn a_marker_is_replaced_whole_with_no_temp_file_left_beside_it() {
+        let root = std::env::temp_dir().join(format!("kith-replica-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("default").join("data");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_synced(&path, "a-1\nhash").unwrap();
+        write_synced(&path, "a-2\nhash2").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((text.as_str(), names), ("a-2\nhash2", vec!["data".to_string()]));
     }
 
     fn volume_dir() -> Dir {
