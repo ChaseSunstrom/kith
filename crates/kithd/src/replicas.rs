@@ -428,6 +428,13 @@ fn clear_leftover(target: &Path) -> std::io::Result<()> {
     }
 }
 
+/// What a sync does before it asks for anything: the copy a swap left beside the Volume that
+/// `open` names is removed.
+fn leftover_before_sync(open: impl FnOnce() -> Result<std::path::PathBuf, String>) -> Result<(), String> {
+    let target = open()?;
+    clear_leftover(&target).map_err(|e| e.to_string())
+}
+
 /// Puts the directory at `new` in the place of `target`: renames only. What was in `target` is
 /// set beside it, and returned when it is to go (it is not kept: no `aside`, or it was empty);
 /// the caller removes it once the store is let go.
@@ -609,10 +616,11 @@ async fn sync(
     // (A swap that died between its renames left the copy it replaced beside the Volume: that goes
     // now, once the Volume is there with data in it, not only at the next changed copy.)
     let (state_path, volume) = (state.to_path_buf(), dir.clone());
-    let leftover = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let into = crate::root_part::open(&state_path, &volume)?;
-        let into = Destination::for_volume(&into)?;
-        clear_leftover(&into.path).map_err(|e| e.to_string())
+    let leftover = tokio::task::spawn_blocking(move || {
+        leftover_before_sync(|| {
+            let into = crate::root_part::open(&state_path, &volume)?;
+            Ok(Destination::for_volume(&into)?.path)
+        })
     })
     .await
     .map_err(|e| e.to_string())
@@ -1260,6 +1268,27 @@ mod tests {
         assert!(!old.exists(), "the replaced copy is left behind");
         assert!(own.exists());
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "volume");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sync_takes_the_copy_a_swap_left_out_before_it_asks_for_anything() {
+        let root = std::env::temp_dir().join(format!("kith-replica-sync-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, old) = (root.join("d"), root.join(".d.old"));
+        for (at, text) in [(&dir, "volume"), (&old, "replaced")] {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join("file"), text).unwrap();
+        }
+        // (The call sync makes: the Volume's directory as `root_part` names it.)
+        leftover_before_sync(|| Ok(dir.clone())).unwrap();
+        assert!(
+            !old.exists(),
+            "the copy a swap left is still there at the start of a sync"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "volume");
+        // A Volume that cannot be opened is said, not taken for an empty one.
+        assert!(leftover_before_sync(|| Err("no such Volume".to_string())).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

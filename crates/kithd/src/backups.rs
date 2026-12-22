@@ -50,6 +50,8 @@ struct Job {
     spec: BackupSpec,
     /// Those there are, oldest first.
     backups: Vec<Value>,
+    /// Whether the last try was refused for the size of its archive (what its status says).
+    oversize: bool,
 }
 
 /// A new Backup starts with one copy. After a gap, make at most one
@@ -87,18 +89,18 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
         let requested = status["asked"]
             .as_u64()
             .is_some_and(|asked| Some(asked) > since && asked <= now);
+        let wait = spec.every.as_deref().and_then(every);
+        // (The wait after a try that failed, for both reasons it is due: again in AGAIN, or sooner by
+        // `every`. One refused for its size waits `every`, or OVERSIZE: its archive is made whole.)
+        let again = if oversize {
+            wait.unwrap_or(OVERSIZE)
+        } else {
+            wait.unwrap_or(AGAIN).min(AGAIN)
+        };
         let ready = requested
-            || (gone && tried.is_none_or(|tried| now.saturating_sub(tried) >= AGAIN))
+            || (gone && tried.is_none_or(|tried| now.saturating_sub(tried) >= again))
             || since.is_none_or(|since| {
-                let wait = spec.every.as_deref().and_then(every);
                 if tried > last {
-                    // (A try that failed is again in AGAIN, or sooner by `every`. One refused for its
-                    // size is not tried again for `every`, or for OVERSIZE: its archive is made whole.)
-                    let again = if oversize {
-                        wait.unwrap_or(OVERSIZE)
-                    } else {
-                        wait.unwrap_or(AGAIN).min(AGAIN)
-                    };
                     now.saturating_sub(since) >= again
                 } else if let Some(wait) = wait {
                     now.saturating_sub(since) >= wait
@@ -119,6 +121,7 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
             dir,
             spec,
             backups: backups.cloned().unwrap_or_default(),
+            oversize: status["oversize"] == true,
         })
     };
     store.list(Some("Backup")).filter_map(job).collect()
@@ -903,7 +906,40 @@ impl From<String> for Refused {
 /// Another store may take more, so it is not held to that.
 fn single_put_limit(endpoint: &str) -> Option<u64> {
     let host = reqwest::Url::parse(endpoint).ok()?.host_str()?.to_ascii_lowercase();
-    (host == "amazonaws.com" || host.ends_with(".amazonaws.com")).then_some(SINGLE_PUT)
+    let aws = host == "amazonaws.com" || host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn");
+    aws.then_some(SINGLE_PUT)
+}
+
+/// The status fields of a Backup that was made: its copies. `oversize` is sent only when it has to
+/// be cleared (it was true), so an older leader that does not know the field accepts the rest.
+pub(crate) fn made_fields(kept: Vec<Value>, was_oversize: bool) -> Value {
+    let mut fields = json!({ "backups": kept, "message": null, "tried": null });
+    if was_oversize {
+        fields["oversize"] = Value::Null;
+    }
+    fields
+}
+
+/// The status fields of a Backup whose archive was not made: `oversize` is sent when the archive is
+/// too big for its store, and cleared when it was and is not.
+pub(crate) fn refused_fields(why: &str, oversize: bool, now: u64, was_oversize: bool) -> Value {
+    let mut fields = json!({ "message": why, "tried": now });
+    if oversize {
+        fields["oversize"] = true.into();
+    } else if was_oversize {
+        fields["oversize"] = Value::Null;
+    }
+    fields
+}
+
+/// The status fields of a Backup whose status could not be written with its own: the failure, and
+/// (when it was refused for its size before) that the mark is cleared.
+pub(crate) fn patch_failed_fields(why: &str, now: u64, was_oversize: bool) -> Value {
+    let mut fields = json!({ "message": why, "tried": now });
+    if was_oversize {
+        fields["oversize"] = Value::Null;
+    }
+    fields
 }
 
 /// Sends the archive `blob` of `size` bytes as `object` in one PUT, unless it is over `limit`:
@@ -1080,11 +1116,11 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                     let (kept, gone) = kept(backups, new, keep);
                     remove = gone;
                     eprintln!("kithd: backup {} made ({} kept)", job.key, kept.len());
-                    json!({ "backups": kept, "message": null, "tried": null, "oversize": null })
+                    made_fields(kept, job.oversize)
                 }
                 Err(e) => {
                     eprintln!("kithd: backup {} was not made: {}", job.key, e.why);
-                    json!({ "message": e.why, "tried": now, "oversize": e.oversize })
+                    refused_fields(&e.why, e.oversize, now, job.oversize)
                 }
             };
             let statuses = vec![(job.key.clone(), fields.as_object().expect("an object").clone())];
@@ -1092,7 +1128,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 eprintln!("kithd: backup {}: its status was not written: {e}", job.key);
                 // (Refused whole, as a worker's that names a blob another node made is: said
                 // on it and tried again later, not made anew each round.)
-                let failed = json!({ "message": e.to_string(), "tried": now });
+                let failed = patch_failed_fields(&e.to_string(), now, job.oversize);
                 let statuses = vec![(job.key.clone(), failed.as_object().expect("an object").clone())];
                 if shared.submit(Command::Patch { statuses }).await.is_err() {
                     checked = 0;
@@ -1633,6 +1669,11 @@ mod tests {
         // Any other failure is tried again in ten minutes, as before.
         let other = store(json!({ "backups": [{ "at": 1000, "blob": "x", "size": 1 }], "tried": 2000 }));
         assert_eq!(due(&other, "a", 2600).len(), 1);
+        // The same wait when the newest copy's Blob is gone: a refused archive is not read again sooner.
+        let gone =
+            store(json!({ "backups": [{ "at": 1000, "blob": "gone", "size": 1 }], "tried": 2000, "oversize": true }));
+        assert!(due(&gone, "a", 2000 + 3599).is_empty());
+        assert_eq!(due(&gone, "a", 2000 + 3600).len(), 1);
     }
 
     #[test]
@@ -1642,6 +1683,15 @@ mod tests {
         assert_eq!(single_put_limit("https://s3.example.org"), None);
         assert_eq!(single_put_limit("https://minio.lan:9000"), None);
         assert_eq!(single_put_limit("https://amazonaws.com.evil.example"), None);
+        assert_eq!(
+            single_put_limit("https://s3.cn-north-1.amazonaws.com.cn"),
+            Some(5 << 30)
+        );
+        assert_eq!(
+            single_put_limit("https://bucket.s3.amazonaws.com.cn:443"),
+            Some(5 << 30)
+        );
+        assert_eq!(single_put_limit("https://amazonaws.com.cn.evil.example"), None);
     }
 
     #[test]
@@ -2571,6 +2621,7 @@ mod tests {
             },
             spec: serde_json::from_value(json!({ "volume": "data", "every": "24h" })).unwrap(),
             backups: vec![],
+            oversize: false,
         };
         for blob in [&theirs, &hand, &own] {
             forget(&shared, &job, &json!({ "at": 1, "size": 2, "blob": blob }))

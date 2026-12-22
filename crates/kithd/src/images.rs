@@ -107,7 +107,11 @@ fn waiting(store: &Store) -> Vec<(String, serde_json::Map<String, Value>)> {
 }
 
 fn failure(job: &Job, why: &str, now: u64) -> Value {
-    let failures = job.failures.saturating_add(1);
+    failed_fields(why, job.failures.saturating_add(1), now)
+}
+
+/// The status fields of an Image whose make failed `failures` times in a row (red stub: as before).
+pub(crate) fn failed_fields(why: &str, failures: u32, now: u64) -> Value {
     let wait = crate::replicas::retry_after(failures).as_secs();
     json!({"message": format!("{why} (retry in {wait} seconds)"), "tried": now, "failures": failures})
 }
@@ -366,15 +370,19 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 }
             };
             let statuses = vec![(job.key.clone(), fields.as_object().expect("an object").clone())];
-            if let Err(e) = shared.submit(Command::Patch { statuses }).await {
+            let patch = shared.submit(Command::Patch { statuses });
+            let let_go = async {
+                if let Some(made) = &replaced {
+                    forget(&shared, &job, made).await;
+                }
+            };
+            if let Err(e) = after_patch(patch, let_go).await {
                 eprintln!("kithd: image {}: its status was not written: {e}", job.key);
                 // (Refused whole, as a worker's that names a blob another node made is: said
                 // on it and tried again later, not made anew each round.)
                 let failed = failure(&job, &e.to_string(), kith_api::store::now());
                 let statuses = vec![(job.key.clone(), failed.as_object().expect("an object").clone())];
                 drop(shared.submit(Command::Patch { statuses }).await);
-            } else if let Some(made) = replaced {
-                forget(&shared, &job, &made).await;
             }
         }
     }
@@ -794,10 +802,34 @@ pub async fn serve(
     behind(tcp, door, app, stopping, CONNECTIONS, IDLE, HEAD).await;
 }
 
+/// Runs `after` once `patch` is written, and not when it is refused: what `after` lets go of is
+/// what the status `patch` writes no longer names.
+async fn after_patch<T, E>(
+    patch: impl std::future::Future<Output = Result<T, E>>,
+    after: impl std::future::Future<Output = ()>,
+) -> Result<T, E> {
+    let done = patch.await?;
+    after.await;
+    Ok(done)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kith_api::Resource;
+
+    #[tokio::test]
+    async fn a_refused_image_patch_lets_go_of_nothing_it_replaced() {
+        let let_go = std::cell::Cell::new(false);
+        let refused: Result<(), &str> = after_patch(async { Err("refused") }, async { let_go.set(true) }).await;
+        assert!(refused.is_err());
+        assert!(
+            !let_go.get(),
+            "the blobs it replaced were let go of though its status was refused"
+        );
+        let accepted: Result<(), &str> = after_patch(async { Ok(()) }, async { let_go.set(true) }).await;
+        assert!(accepted.is_ok() && let_go.get());
+    }
 
     fn store(resources: Value) -> Store {
         let mut store = Store::default();
