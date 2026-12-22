@@ -192,6 +192,33 @@ fn let_go_draining(
     }
 }
 
+/// Puts on again the cordons the plan put on that the Node does not show (its write was lost, or the leader
+/// changed before it was made), for a node still draining or updating. Read after the settling and the
+/// lifts: a node let go of is not asked for.
+fn put_back_lost_cordons(
+    states: &BTreeMap<String, String>,
+    nodes: &[Node],
+    plan_name: &str,
+    cordoned: &[String],
+    cordon: &mut Vec<(String, bool)>,
+) {
+    let lost: Vec<String> = states
+        .iter()
+        .filter(|(name, state)| (*state == "draining" || *state == "updating") && cordoned.contains(*name))
+        .filter(|(name, _)| {
+            nodes
+                .iter()
+                .any(|node| node.name == ***name && node.cordon_by.as_deref() != Some(plan_name))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in lost {
+        if !cordon.iter().any(|(on, _)| *on == name) {
+            cordon.push((name, true));
+        }
+    }
+}
+
 /// Is `now` (minutes since Monday 00:00 UTC) inside `window`: `HH:MM-HH:MM`, every day,
 /// or `Sat,Sun HH:MM-HH:MM`? A window may run past midnight, into the next day.
 fn within(window: &str, now: u32) -> Result<bool, String> {
@@ -437,6 +464,7 @@ pub fn step_among(
         let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, |_| {
             false
         });
+        put_back_lost_cordons(&states, nodes, plan_name, &cordoned, &mut cordon);
         let why = match reason.is_empty() {
             true => why,
             false => format!("{why}; {reason}"),
@@ -500,24 +528,6 @@ pub fn step_among(
         &mut held,
         &mut cordon,
     );
-    // A cordon the plan put on that the Node does not show (its write was lost, or the leader changed before
-    // it was made) is put on again, for a node still draining or updating. (Read after the settling above:
-    // a node settled now is let go of, and is not asked for.)
-    let lost: Vec<String> = states
-        .iter()
-        .filter(|(name, state)| (*state == "draining" || *state == "updating") && cordoned.contains(*name))
-        .filter(|(name, _)| {
-            nodes
-                .iter()
-                .any(|node| node.name == ***name && node.cordon_by.as_deref() != Some(plan_name))
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    for name in lost {
-        if !cordon.iter().any(|(on, _)| *on == name) {
-            cordon.push((name, true));
-        }
-    }
     // A plan counts the nodes it selects only: one that failed and is no longer there does not pause it.
     let failed_here = |states: &BTreeMap<String, String>| {
         states
@@ -531,6 +541,7 @@ pub fn step_among(
     let stops = paused || failed_here(&states) > 0 || spec["drain"].as_bool() != Some(true);
     let keep = |name: &str| !stops && targets.iter().any(|node| node.name == name);
     let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, keep);
+    put_back_lost_cordons(&states, nodes, plan_name, &cordoned, &mut cordon);
     if failed_here(&states) > 0 {
         return done("Paused", reason, states, since, cordoned, cordon, held);
     }
@@ -3776,7 +3787,7 @@ mod tests {
             // The plan sees a drain that is a gone plan's, and holds it as its own.
             let mut nodes = vec![node("a", "1", false)];
             nodes[0].drained = true;
-            nodes[0].drain_by = Some("p".into());
+            nodes[0].drain_by = Some("q".into());
             nodes[0].cordon_by = Some("p".into());
             nodes[0].stale = true;
             let picked = step(&plan(json!({ "drain": true }), None), Some(("2", "next@1")), &nodes, 0);
@@ -3870,10 +3881,10 @@ mod tests {
     fn update_drain_leaves_the_operators() {
         let spec = json!({ "drain": true });
         let mut nodes = vec![node("a", "1", false)];
-        // The operator drained `a` first: the update waits for what moves, but never puts the
-        // drain on nor takes it off.
+        // The operator drained `a` first (no plan stamps its drain): the update waits for what moves, but
+        // never puts the drain on nor takes it off.
         nodes[0].drained = true;
-        nodes[0].drain_by = Some("p".into());
+        nodes[0].drain_by = None;
         nodes[0].cordon_by = Some("p".into());
         let first = step(&plan(spec.clone(), None), Some(("2", "next@1")), &nodes, 0);
         assert_eq!(states(&first), [("a".to_string(), "draining".to_string())]);
