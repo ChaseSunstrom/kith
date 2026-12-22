@@ -40,8 +40,13 @@ fn module(definition: &Resource, role: &str) -> Option<Result<Vec<u8>, String>> 
 enum Check {
     /// Is this a module at all? (Of a `KindDefinition` being applied.)
     Module(String, Vec<u8>),
-    /// May `resources[at]` be written?
-    Admit { at: usize, wasm: Vec<u8>, input: Value },
+    /// May `resources[at]` be written over what is there, at revision `over` (0: nothing is)?
+    Admit {
+        at: usize,
+        wasm: Vec<u8>,
+        input: Value,
+        over: u64,
+    },
 }
 
 fn checks(store: &Store, resources: &mut [Resource]) -> Result<Vec<Check>, String> {
@@ -72,8 +77,10 @@ fn checks(store: &Store, resources: &mut [Resource]) -> Result<Vec<Check>, Strin
         if namespaced && resource.metadata.namespace.is_none() {
             resource.metadata.namespace = Some(kith_api::DEFAULT_NAMESPACE.into());
         }
-        let input = json!({ "resource": resource, "old": store.get(&resource.key()) });
-        checks.push(Check::Admit { at, wasm, input });
+        let old = store.get(&resource.key());
+        let over = old.and_then(|old| old.metadata.revision).unwrap_or(0);
+        let input = json!({ "resource": resource, "old": old });
+        checks.push(Check::Admit { at, wasm, input, over });
     }
     Ok(checks)
 }
@@ -111,7 +118,14 @@ fn changed(resource: &Resource, answer: Value) -> Result<Resource, String> {
 
 impl Shared {
     /// `resources` as their kinds' admission modules let them be written, or the refusal.
-    pub async fn admitted(&self, mut resources: Vec<Resource>) -> Result<Vec<Resource>, Error> {
+    pub async fn admitted(&self, resources: Vec<Resource>) -> Result<Vec<Resource>, Error> {
+        self.judged(resources, false).await
+    }
+
+    /// [`Shared::admitted`]. With `held`, each resource a module was asked about names the revision
+    /// it was judged against (unless its writer named one): the store then refuses the write as a
+    /// conflict if another came first, for then the module was asked about something else.
+    pub(crate) async fn judged(&self, mut resources: Vec<Resource>, held: bool) -> Result<Vec<Resource>, Error> {
         let checks = {
             let state = self.store.lock().expect("a handler panicked holding the store");
             checks(&state.store, &mut resources).map_err(Error::Invalid)?
@@ -121,18 +135,23 @@ impl Shared {
             return Ok(resources);
         }
         let asked = self.wasm.run(move |modules| {
+            let mut judged = std::collections::BTreeSet::new();
             for check in checks {
                 match check {
                     Check::Module(of, wasm) => {
                         modules.module(&wasm).map_err(|e| format!("{of}.wasm: {e}"))?;
                     }
-                    Check::Admit { at, wasm, input } => {
+                    Check::Admit { at, wasm, input, over } => {
                         let resource = &resources[at];
                         let refused =
                             |e: String| format!("{}: refused by {}'s admission: {e}", resource.key(), resource.kind);
                         match modules.call(&wasm, "kith_admit", &input).map_err(refused)? {
                             Value::Null => {}
                             answer => resources[at] = changed(resource, answer).map_err(refused)?,
+                        }
+                        // (One that is there twice is written over its first: that one alone is held.)
+                        if held && judged.insert(resources[at].key()) {
+                            resources[at].metadata.revision.get_or_insert(over);
                         }
                     }
                 }
@@ -558,6 +577,63 @@ mod tests {
     fn a_controller_answer_with_a_dotted_service_name_is_refused() {
         let store = store(KIND);
         let mut answer = answers("ConfigMap", "permitted");
+    /// A write is judged by its kind's admission module against what it goes over: where another came
+    /// in between, it is not taken as judged, but judged again and written (T-0066).
+    #[tokio::test]
+    async fn an_admission_judged_against_what_has_changed_is_asked_again() {
+        let dir = crate::scratch::Scratch::new("kithd-judged");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        // (It lets everything be: `{"ok":null}`, eleven bytes at the start of its memory.)
+        let module = wat::parse_str(
+            r#"(module (memory (export "memory") 1) (data (i32.const 0) "{\"ok\":null}")
+                (func (export "kith_alloc") (param i32) (result i32) (i32.const 1024))
+                (func (export "kith_admit") (param i32 i32) (result i64) (i64.const 11)))"#,
+        );
+        let wasm = base64::engine::general_purpose::STANDARD.encode(module.unwrap());
+        let read = |text: &str| -> Vec<Resource> {
+            let read = Resource::from_source(text).unwrap();
+            read.into_iter().map(Result::unwrap).collect()
+        };
+        let kind = KIND.replace(
+            "schema: { type: object }",
+            &format!("schema: {{ type: object }}, admission: {{ wasm: '{wasm}' }}"),
+        );
+        let write = |resources| {
+            let at = kith_api::store::now();
+            shared.submit(kith_store::Command::Apply { resources, at })
+        };
+        write(read(&kind)).await.unwrap();
+        let one = |map: &str| {
+            let mut one = read(KIND).pop().unwrap();
+            one.spec["map"] = map.into();
+            one
+        };
+        let revision = || {
+            let state = shared.store.lock().unwrap();
+            state.store.get("GameServer/play/one").unwrap().metadata.revision
+        };
+
+        // Judged over revision 1; revision 2 comes in before it is written.
+        let judged = shared.judged(vec![one("late")], true).await.unwrap();
+        assert_eq!((judged[0].metadata.revision, revision()), (Some(1), Some(1)));
+        write(vec![one("first")]).await.unwrap();
+        assert!(matches!(write(judged).await, Err(Error::Conflict(_))));
+        assert_eq!(revision(), Some(2));
+        // A thing that was not there is held to that, and one there twice only once.
+        let mut new = one("dust");
+        new.metadata.name = "two".into();
+        let judged = shared.judged(vec![new.clone(), new], true).await.unwrap();
+        let held: Vec<_> = judged.iter().map(|resource| resource.metadata.revision).collect();
+        assert_eq!(held, [Some(0), None]);
+
+        // Through the one door every write takes, many at once: each is written, none is a conflict.
+        let writes = (0..8).map(|n| write(vec![one(&format!("map-{n}"))]));
+        for done in futures_util::future::join_all(writes).await {
+            done.unwrap();
+        }
+        assert_eq!(revision(), Some(10));
+    }
+
         answer["resources"].as_array_mut().unwrap().push(json!({
             "apiVersion":"kith.dev/v1","kind":"Service","metadata":{"name":"two.labels"},
             "spec":{"selector":{"app":"web"},"ports":[{"port":80}]}

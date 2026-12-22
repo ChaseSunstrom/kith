@@ -1104,6 +1104,10 @@ pub(crate) fn is_unavailable(error: &Error) -> bool {
     matches!(error, Error::Io(why) if why.starts_with(UNAVAILABLE))
 }
 
+/// How often a write a module judged is judged again because another came first ([`Shared::judged`]):
+/// more than there are likely to be at once on one resource.
+const JUDGED_AGAIN: usize = 16;
+
 impl Shared {
     /// Make a change to the store, on every node. Returns once this node has applied it.
     //
@@ -1181,11 +1185,11 @@ impl Shared {
         resources: &[kith_api::Resource],
     ) -> Result<(), String> {
         crate::blobs::put_first(store, resources)
+            .and_then(|()| crate::blobs::references_kept(store, resources))
             .and_then(|()| crate::api::admissible(store, resources, crate::api::cluster_prefix(self)))
     }
 
     /// Stamp only the copy going to local Raft, after waiting our turn. A forwarded
-            .and_then(|()| crate::blobs::references_kept(store, resources))
     /// node write never gets to choose this time, even if the sender supplied one.
     /// What a command is proposed as: refused if it would store an object deeper than the log reads back
     /// ([`Command::check_depth`]), which is asked of every proposal, whichever way it came in.
@@ -1357,7 +1361,24 @@ impl Shared {
     /// its answer, and the entry is in the log); it did not when it was turned away before that.
     async fn write_as(&self, command: Command, who: Option<&Caller>) -> (Result<(Done, u64), Error>, bool) {
         let mut logged = false;
-        let done = self.write_logged(command, who, &mut logged).await;
+        // What a module judges is written only over what it judged it against (`Shared::judged`): if
+        // another write came between, it is judged again. (Not where the writer named a revision: a
+        // conflict with that is their answer.)
+        let custom = |resource: &kith_api::Resource| kith_api::kind(&resource.kind).is_none();
+        let again = match &command {
+            Command::Apply { resources, .. } | Command::Install { resources, .. } => {
+                resources.iter().any(custom) && resources.iter().all(|resource| resource.metadata.revision.is_none())
+            }
+            _ => false,
+        };
+        for _ in 0..if again { JUDGED_AGAIN } else { 0 } {
+            let mut judged = false;
+            let done = self.write_logged(command.clone(), who, &mut logged, &mut judged).await;
+            if !(judged && matches!(done, Err(Error::Conflict(_)))) {
+                return (done, logged);
+            }
+        }
+        let done = self.write_logged(command, who, &mut logged, &mut false).await;
         (done, logged)
     }
 
@@ -1366,11 +1387,16 @@ impl Shared {
         command: Command,
         who: Option<&Caller>,
         logged: &mut bool,
+        judged: &mut bool,
     ) -> Result<(Done, u64), Error> {
+        // (Not what somebody signed: it is written as they signed it, which names no revision.)
+        let relay = access_sign::current().and_then(|signed| Some((signed.header, signed.relay?)));
+        let held = !relay.as_ref().is_some_and(|(_, relay)| relay.signs(&command));
         // Whoever applies, here is where a kind's admission module is asked.
         let command = match command {
             Command::Apply { resources, at } => {
-                let resources = self.admitted(resources).await?;
+                let resources = self.judged(resources, held).await?;
+                *judged = resources.iter().any(|resource| resource.metadata.revision.is_some());
                 Command::Apply { resources, at }
             }
             Command::Install {
@@ -1378,12 +1404,16 @@ impl Shared {
                 at,
                 release,
                 record,
-            } => Command::Install {
-                resources: self.admitted(resources).await?,
-                at,
-                release,
-                record,
-            },
+            } => {
+                let resources = self.judged(resources, held).await?;
+                *judged = resources.iter().any(|resource| resource.metadata.revision.is_some());
+                Command::Install {
+                    resources,
+                    at,
+                    release,
+                    record,
+                }
+            }
             Command::Rollback { key, to, at } => {
                 self.restorable(&key, to).await?;
                 Command::Rollback { key, to, at }
@@ -1411,7 +1441,6 @@ impl Shared {
         // Register always binds the first pin to the CA node's signature.
         let own = OWN.try_with(|_| ()).is_ok() && checking && (required || matches!(command, Command::Register { .. }));
         let own = self.cluster.as_ref().filter(|_| own);
-        let relay = access_sign::current().and_then(|signed| Some((signed.header, signed.relay?)));
         let plain = match relay {
             Some((header, relay)) if checking && relay.signs(&command) => Command::Signed {
                 proposed_at: None,
@@ -1440,6 +1469,8 @@ impl Shared {
             if HERE.try_with(|_| ()).is_ok() && OWN.try_with(|_| ()).is_ok() {
                 self.check_endpoint_report(&proposed).await?;
             }
+            // (A Package's big files are blobs in the entry the leader makes; `command` is what is sent on.)
+            let (proposed, spilled) = crate::blobs::spill(self, proposed).await.map_err(Error::Invalid)?;
             let written = tokio::time::timeout(PATIENCE, self.raft.client_write(proposed)).await;
             // (Let go before the leader is asked: it holds its own.)
             drop(turn);
@@ -1469,8 +1500,6 @@ impl Shared {
                 {
                     Forward::Done(reply, index) => {
                         *logged = true;
-            // (A Package's big files are blobs in the entry the leader makes; `command` is what is sent on.)
-            let (proposed, spilled) = crate::blobs::spill(self, proposed).await.map_err(Error::Invalid)?;
                         return reply.map(|done| (done, index));
                     }
                     Forward::Failed(e) => return Err(e),
