@@ -52,7 +52,8 @@ spec:
 - A Volume named like a claim is what the claim's workloads mount, even if the claim is bound to
   another Volume. The claim's `status.message` says so, naming the Volume.
 - Not yet: `subvolume: true` makes a plain directory; `size` is no quota; an `exec` unit and a
-  NodeWorkload mount nothing (the unit says so); a writable overlay per container; moving a
+  NodeWorkload mount no Volume (the unit says so; a NodeWorkload's copy has its
+  [scratch](workloads.md#what-a-container-is-given)); a writable overlay per container; moving a
   Volume's data when its node changes.
 
 ### A claim for each replica

@@ -680,6 +680,9 @@ spec:
           - scratch: cache
             path: /var/cache
             memory: true           # kept in memory [on the node's state disk]
+          - scratch: home
+            path: /home/web
+            private: true          # its container's user's alone, mode 0700 [anyone's in the replica]
 ```
 
 - **Files.** A mounted ConfigMap or Secret is read-only. When it changes, its files change in the
@@ -690,6 +693,11 @@ spec:
 - **A scratch** is an empty directory the containers of one replica that name it share. It
   outlives a restarted container and goes with its replica. On the state disk it counts toward
   `resources.storage`; in memory, as the memory of the container that wrote it.
+  `private: true` makes it the container's user's alone (that user's, mode `0700`), as a home
+  directory is: `runAsUser`'s, or the one the image names. When that user changes, what is in it is
+  given to the new one before the container starts. Containers that share a private scratch each say
+  so, with the same `runAsUser` (or none, and images of one user), or it is refused when applied. A
+  copy of a NodeWorkload has its own, as any replica has.
 - **`envFrom`** gives every key of a ConfigMap or a Secret as a variable; a variable in `env` of
   the same name wins, and a changed value replaces the container. **`field`** is the replica's
   own: `name` (`web-0`), `namespace`, `node`, or `address` (a pod's own; otherwise its node's on

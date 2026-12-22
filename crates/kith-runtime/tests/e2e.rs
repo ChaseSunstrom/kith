@@ -166,6 +166,7 @@ async fn read_only_root() {
             container: "/kept".into(),
             read_only: false,
             give: true,
+            private: false,
             part: None,
             held: None,
         };

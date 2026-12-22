@@ -54,6 +54,19 @@ kith exec sampo-worker-n1 -- sh -c 'cd /work && python3 -m pytest -q tests/a'
   container's root is read-only, and so is a pod's where a kithd that is not root runs on a
   kernel that refuses an overlay in a user namespace (linux-hardened does). `/work` is a scratch
   too.
+- **A home of its own.** A scratch is anyone's to write (mode `1777`), and some programs refuse a
+  home directory that is. One that is `private` is the container's user's alone, mode `0700`, and
+  each copy has its own:
+
+  ```yaml
+  env:
+    - { name: HOME, value: /home/worker }
+  volumeMounts:
+    - { scratch: home, path: /home/worker, private: true }    # memory: true keeps it off the disk
+  ```
+
+  It outlives a restarted container and goes with the copy. A kithd from before `private` refuses
+  the template, naming the field, so bring every node up to date first.
 - **Out of the way.** `priority: idle` gives each copy `cpu.idle`, the lowest `io.weight` and a
   `memory.high` at its `resources.memory` ([idle work](workloads.md#idle-work)), so the node's
   own programs come first; `resources.cpu` is a hard `cpu.max` on top, on every node alike.

@@ -565,6 +565,11 @@ pub struct Mount {
     /// container's user is not, it is made that user's, with all that is in it, unless it
     /// is theirs already.
     pub give: bool,
+    /// With `give`: a folder that is the container's user's alone (a private scratch). It is given
+    /// to a user who is root too: a folder another user had is closed to a root that has not the
+    /// capabilities to pass a mode by, as a container of the node's own users has not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
     /// Only this part of `host` (a subPath: `data`, `a/b`), made if it is not there. `host`
     /// is the container's to write, links included, so the part is opened beneath it with no
     /// link followed and mounted as opened ([`kith_dm_sys::beneath`]): only where the
@@ -1074,7 +1079,7 @@ impl Runtime {
         let spec = spec_shifted(id, image, unit, &cgroup, &bundle, (uid, gid), shift).ctx(&what)?;
         // (The spec names a user only where kithd is root: see `spec_shifted`.)
         let user = spec.process().as_ref().map(|process| process.user());
-        if let Some(user) = user.filter(|user| user.uid() != 0 || shift.is_some()) {
+        if let Some(user) = user.filter(|user| uid.is_root() || user.uid() != 0 || shift.is_some()) {
             // Its output is its own: an image that writes its log to /dev/stdout by name
             // opens the file again, and may only if it is its user's (the node's id of it).
             let base = shift.unwrap_or(0);
@@ -1083,7 +1088,11 @@ impl Runtime {
             }
             // (A volume is its user's on disk as it is in the container: an id-mapped mount
             // shows its owners as they are. A new one is root's until given.)
-            for volume in unit.mounts.iter().filter(|volume| volume.give && user.uid() != 0) {
+            for volume in unit
+                .mounts
+                .iter()
+                .filter(|volume| gives(volume, user.uid(), uid.is_root()))
+            {
                 let left = give_volume(volume, &unit.namespace, user.uid(), user.gid()).ctx(format!(
                     "{what}: giving {} to user {}",
                     volume.host.display(),
@@ -2982,6 +2991,12 @@ impl Executor for Entry {
     }
 }
 
+/// Whether a mount is made the container's user's before it starts: one kith made for it, for a user
+/// who is not root (who can write what is anyone's), or for whoever it is where it is private.
+fn gives(volume: &Mount, uid: u32, root: bool) -> bool {
+    volume.give && (uid != 0 || (volume.private && root))
+}
+
 /// Gives a volume to a user: all of it, when its directory is not theirs already (a new
 /// volume, one written by root before containers had users, one restored, one whose
 /// workload changed its user).
@@ -4839,6 +4854,7 @@ mod tests {
             container: at.into(),
             read_only,
             give: false,
+            private: false,
             part: None,
             held: None,
         }
@@ -5088,6 +5104,7 @@ mod tests {
             .unwrap();
         Mount {
             give: true,
+            private: false,
             held: Some(Held::new(OwnedFd::from(file))),
             ..bind(dir.to_str().unwrap(), at, false)
         }
@@ -5791,6 +5808,28 @@ mod tests {
             !given,
             "a file with a name outside the volume was given (round {rounds})"
         );
+    }
+
+    /// What is made the container's user's: what kith made for it, where that user is not root; and a
+    /// private folder whoever the user is, where kithd is root and can.
+    #[test]
+    fn a_private_folder_is_given_to_a_root_user_too() {
+        for (give, private, uid, root, wanted) in [
+            (true, false, 1000, true, true),
+            (true, false, 0, true, false),
+            (true, true, 1000, true, true),
+            (true, true, 0, true, true),
+            (true, true, 0, false, false),
+            (false, false, 1000, true, false),
+        ] {
+            let mount = Mount {
+                give,
+                private,
+                ..bind("/tmp", "/home/w", false)
+            };
+            let said = gives(&mount, uid, root);
+            assert_eq!(said, wanted, "give {give}, private {private}, user {uid}, root {root}");
+        }
     }
 
     /// `enter` waits for a container's program no longer than its caller has: here one that is made and
