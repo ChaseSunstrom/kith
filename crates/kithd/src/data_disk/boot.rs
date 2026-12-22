@@ -263,13 +263,17 @@ pub fn close() {
 }
 
 /// Look at every disk this machine has besides the one it runs from, and open the known ones.
-/// Runs once, from the storage tasks after the state is open; only as init.
+/// Runs once, from the storage tasks after the state is open. The erases a cut left are finished on
+/// every start (second review: no second remove may come for them); the scan of the disks is only as init.
 pub async fn run(state: PathBuf) {
+    // (A disk verb and this scan would race for the mappings and the state's `disks/`.)
+    let _turn = super::verbs::wait().await;
+    if let Err(e) = super::finish_erasures(&state) {
+        eprintln!("kithd: finishing an erase a cut left: {e}");
+    }
     if !crate::init::is_init() {
         return;
     }
-    // (A disk verb and this scan would race for the mappings and the state's `disks/`.)
-    let _turn = super::verbs::wait().await;
     let (verity, ours, state_disk) = crate::init::whose_disks();
     let disks = offered(verity, ours.as_deref(), state_disk.as_deref());
     let mut tasks = tokio::task::JoinSet::new();

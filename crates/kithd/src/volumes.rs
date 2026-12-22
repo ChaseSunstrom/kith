@@ -198,9 +198,7 @@ fn each_volume(store: &Store) -> impl Iterator<Item = (String, Vol)> + '_ {
 /// Binding needs random access to every volume. A single lookup goes directly
 /// to the store and enumeration can stream the entries.
 fn volumes(store: &Store) -> BTreeMap<String, Vol> {
-    let mut all = BTreeMap::new();
-    all.extend(each_volume(store));
-    all
+    crate::resource_index(each_volume(store))
 }
 
 fn volume(store: &Store, namespace: &str, name: &str) -> Option<Vol> {
@@ -340,7 +338,7 @@ pub fn made_for(claim: &Resource, node: &str) -> Resource {
 pub fn provision(store: &Store, ready: &dyn Fn(&str) -> bool) -> (Vec<Resource>, Vec<String>) {
     let nodes = store.list(Some("Node")).filter(|node| ready(&node.metadata.name));
     let mut nodes: BTreeMap<&str, (usize, &Resource)> =
-        nodes.map(|node| (node.metadata.name.as_str(), (0, node))).collect();
+        crate::resource_index(nodes.map(|node| (node.metadata.name.as_str(), (0, node))));
     for volume in store.list(Some("Volume")) {
         if let Some((count, _)) = volume.spec["node"].as_str().and_then(|node| nodes.get_mut(node)) {
             *count += 1;

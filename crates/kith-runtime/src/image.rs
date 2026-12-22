@@ -1372,7 +1372,9 @@ impl<R: Read> Read for Hashed<R> {
 
 fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, budget: &mut Budget) -> Result<()> {
     let reader: Box<dyn Read + 'a> = match media_type.rsplit(['+', '.']).next() {
-        Some("gzip") => Box::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file))),
+        // (A layer may be several gzip members in a row, as eStargz writes it: one decoder reads
+        // them all, where `GzDecoder` would end the tar at the first member's end.)
+        Some("gzip") => Box::new(flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file))),
         Some("tar") => Box::new(file),
         _ => {
             return err(format!(
@@ -1834,6 +1836,41 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("unsupported layer type"), "{e}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A layer may be several gzip members in a row (eStargz and parallel compressors write
+    /// them): the one tar is unpacked whole, not only up to the end of its first member. The
+    /// tar is `first` (512 bytes of header, 512 of body) then `second` (header at 1024, body at
+    /// 1536), split where the first member ends on an entry's boundary, and where it ends after
+    /// the second's header, inside its body.
+    #[test]
+    fn a_layer_of_several_gzip_members_is_unpacked_whole() {
+        let (dir, rootfs) = sandbox("gz-members");
+        let plain = fs::read(layer(&dir, "m.tar", &[E::File("first", "1"), E::File("second", "2")])).unwrap();
+        for cut in [1024, 1536] {
+            let mut bytes = Vec::new();
+            for part in [&plain[..cut], &plain[cut..]] {
+                let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gz.write_all(part).unwrap();
+                bytes.extend(gz.finish().unwrap());
+            }
+            fs::write(dir.join("m.tgz"), &bytes).unwrap();
+            let _ = fs::remove_dir_all(&rootfs);
+            fs::create_dir_all(&rootfs).unwrap();
+            unpack_layer(
+                &dir.join("m.tgz"),
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+                &rootfs,
+            )
+            .unwrap_or_else(|e| panic!("split at {cut}: {e}"));
+            assert_eq!(fs::read_to_string(rootfs.join("first")).unwrap(), "1", "split at {cut}");
+            assert_eq!(
+                fs::read_to_string(rootfs.join("second")).unwrap(),
+                "2",
+                "split at {cut}"
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

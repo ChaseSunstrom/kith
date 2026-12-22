@@ -17,6 +17,49 @@ fn one(src: &str) -> Resource {
     load(src).pop().unwrap()
 }
 
+/// The store is ordered by key, so one kind's resources are a run of it: a list of Nodes walks that
+/// run, not each of 10 000 ConfigMaps. (`store::VISITS` counts what `list` walks.)
+#[test]
+fn a_list_of_one_kind_walks_only_that_kind() {
+    let mut store = Store::default();
+    for i in 0..10_000 {
+        let map = format!(
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata:\n  name: c{i:05}\n  namespace: default\nspec: {{}}\n"
+        );
+        store.apply(one(&map)).unwrap();
+    }
+    store
+        .apply(one(
+            "apiVersion: kith.dev/v1\nkind: Node\nmetadata:\n  name: n1\nspec: {}\n",
+        ))
+        .unwrap();
+    // A kind whose name starts with another's is not that kind: `NodeKey/` is not `Node/`.
+    store
+        .apply(one(
+            "apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata:\n  name: k1\nspec: {id: k1}\n",
+        ))
+        .unwrap();
+    crate::store::VISITS.with(|n| n.set(0));
+    let names: Vec<_> = store.list(Some("Node")).map(|r| r.metadata.name.clone()).collect();
+    let walked = crate::store::VISITS.with(|n| n.get());
+    assert_eq!(names, ["n1"]);
+    assert!(walked <= 2, "a list of Node walked {walked} of 10 002 resources");
+    assert_eq!(store.list(None).count(), 10_002);
+}
+
+/// The directory a file is in is the one synced by its path: a bare name is the current directory,
+/// and a parent that is not there is an error (a rename into it is not on disk).
+#[test]
+fn sync_parent_syncs_the_directory_a_file_is_in() {
+    let dir = std::env::temp_dir().join(format!("kith-sync-parent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("nested")).unwrap();
+    sync_parent(std::path::Path::new("kith-no-such-file-here")).unwrap();
+    sync_parent(&dir.join("nested/file")).unwrap();
+    assert!(sync_parent(&dir.join("missing/file")).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn key_enrol_timeouts_leave_room_for_a_reply_at_each_hop() {
     let seconds = [KEY_ENROL_WAIT, KEY_ENROL_TOTAL, KEY_ENROL_FORWARD, KEY_ENROL_CLIENT].map(|v| v.as_secs());
@@ -1466,6 +1509,34 @@ fn a_backup_says_how_often_and_sends_keys_over_tls_only() {
 }
 
 #[test]
+fn seat_socket_names_have_no_slashes() {
+    let seat = |field: &str, name: &str| {
+        let name = serde_json::to_string(name).unwrap();
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Seat\nmetadata: {{ name: desk }}\nspec: {{ node: a, {field}: {name} }}\n"
+        );
+        Resource::from_source(&text).unwrap().remove(0).map_err(|e| e.msg)
+    };
+    for field in ["wayland", "pipewire"] {
+        for name in ["wayland-1", "pw_3.sock", &"a".repeat(97)] {
+            assert_eq!(seat(field, name).unwrap().spec[field], name);
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "/outside",
+            "../escape",
+            "bad\nname",
+            &"a".repeat(98),
+        ] {
+            assert!(seat(field, bad).unwrap_err().contains(field), "{field} {bad:?}");
+        }
+    }
+}
+
+#[test]
 fn a_volumes_replicas_are_at_least_itself_and_synced_no_more_often_than_every_ten_seconds() {
     let volume = |spec: &str| {
         let text = format!("apiVersion: kith.dev/v1\nkind: Volume\nmetadata: {{ name: data }}\nspec: {spec}\n");
@@ -1473,6 +1544,14 @@ fn a_volumes_replicas_are_at_least_itself_and_synced_no_more_often_than_every_te
         read.map(drop).map_err(|e| e.msg)
     };
     volume("{ node: a, path: d, replicas: 2, sync: 10s }").unwrap();
+    volume("{ node: a, path: d, replicas: 2, keepPrevious: 30d }").unwrap();
+    for bad in ["0s", "never", "1.5h"] {
+        assert!(
+            volume(&format!("{{ node: a, path: d, replicas: 2, keepPrevious: {bad} }}"))
+                .unwrap_err()
+                .contains("keepPrevious")
+        );
+    }
     assert!(
         volume("{ node: a, path: d, replicas: 0 }")
             .unwrap_err()
@@ -2975,4 +3054,46 @@ fn namespace_blob_quota_checked_in_order_credits_existing_content_and_releases_o
         store.apply(automatic).unwrap();
     }
     assert!(store.apply(blob("team", "d", 1)).is_err());
+}
+
+/// The root socket finding of the kith audit (K-06): root's socket is `/run/kith/kithd.sock` whatever its environment says, as kithd's own
+/// `memory_dir` has it: a root login session has `XDG_RUNTIME_DIR` and the service has none, and both must
+/// agree. Not root: `KITH_SOCKET`, then the runtime directory, then `/run` when there is no runtime directory.
+#[test]
+fn default_socket_is_roots_run_socket_whatever_the_runtime_directory() {
+    use std::path::PathBuf;
+    let run = PathBuf::from("/run/kith/kithd.sock");
+    let xdg = Some(std::ffi::OsString::from("/run/user/0"));
+    let kith = Some(std::ffi::OsString::from("/tmp/x.sock"));
+    assert_eq!(super::socket_choice(true, None, xdg.clone(), true), Some(run.clone()));
+    assert_eq!(super::socket_choice(true, None, None, true), Some(run.clone()));
+    assert_eq!(
+        super::socket_choice(true, kith.clone(), xdg.clone(), true),
+        Some(PathBuf::from("/tmp/x.sock"))
+    );
+    assert_eq!(
+        super::socket_choice(false, None, xdg.clone(), true),
+        Some(PathBuf::from("/run/user/0/kith/kithd.sock"))
+    );
+    assert_eq!(super::socket_choice(false, None, None, true), Some(run.clone()));
+    assert_eq!(super::socket_choice(false, None, None, false), None);
+    // An empty variable is no value.
+    assert_eq!(
+        super::socket_choice(false, Some("".into()), xdg, true),
+        Some(PathBuf::from("/run/user/0/kith/kithd.sock"))
+    );
+}
+
+/// Review 5: a root with `XDG_RUNTIME_DIR` set had its socket there before the root rule. That old path is
+/// named when the new one does not answer, and only for root with no `KITH_SOCKET` (which is the choice).
+#[test]
+fn previous_root_socket_is_the_runtime_directory_one_for_root_only() {
+    use std::path::PathBuf;
+    let xdg = Some(std::ffi::OsString::from("/run/user/0"));
+    let old = PathBuf::from("/run/user/0/kith/kithd.sock");
+    assert_eq!(super::previous_choice(true, None, xdg.clone()), Some(old.clone()));
+    assert_eq!(super::previous_choice(true, Some("".into()), xdg.clone()), Some(old));
+    assert_eq!(super::previous_choice(true, Some("/x.sock".into()), xdg.clone()), None);
+    assert_eq!(super::previous_choice(false, None, xdg), None);
+    assert_eq!(super::previous_choice(true, None, None), None);
 }

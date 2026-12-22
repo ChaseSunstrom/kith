@@ -16,6 +16,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const HISTORY_LIMIT: usize = 100;
 pub const PACKAGE_HISTORY_LIMIT: usize = 3;
 
+// The resources `Store::list` has walked on this thread: what a test of a list's cost reads.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Error {
     Invalid(String),
@@ -133,6 +139,10 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     checked: bool,
+    /// Latest leader time of a signed entry whose nonce was taken. Absent before format 5.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_time: Option<u64>,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -369,12 +379,49 @@ impl Store {
         self.checked
     }
 
-    /// The signers' books of `from` in place of these, and whether it is checked: what an
+    /// Latest signed entry time, starting at zero with the format 5 mark.
+    #[cfg(feature = "signing")]
+    pub fn entry_time(&self) -> Option<u64> {
+        self.entry_time
+    }
+
+    /// Record the format mark (zero), or the proposal time after consuming a nonce.
+    #[cfg(feature = "signing")]
+    pub fn record_entry_time(&mut self, time: u64) {
+        self.entry_time = Some(time.max(self.entry_time.unwrap_or_default()));
+    }
+
+    /// Only the log and the store decide this, including when a replica replays an old log.
+    #[cfg(feature = "signing")]
+    pub fn check_entry_time(&self, proposed_at: Option<u64>, expires: u64) -> Result<(), Error> {
+        let Some(latest) = self.entry_time else {
+            return Ok(());
+        };
+        let Some(time) = proposed_at else {
+            return Err(Error::Invalid(
+                "a signed entry without the leader's time in format 5".into(),
+            ));
+        };
+        if expires.saturating_add(SIGNED_SKEW) < time {
+            return Err(Error::Invalid(format!(
+                "signature expired at {expires}, proposed at {time}"
+            )));
+        }
+        if time.saturating_add(SIGNED_SKEW) < latest {
+            return Err(Error::Invalid(format!(
+                "entry proposed at {time}, latest signed entry at {latest}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Keep the signers' books, format and entry time of `from`: what an
     /// import brings in is a store, not the cluster's record of what was signed.
     #[cfg(feature = "signing")]
     pub fn keep_signers(&mut self, from: Store) {
         self.signers = from.signers;
         self.checked = from.checked;
+        self.entry_time = from.entry_time;
     }
 
     /// Would [`Store::nonce`] take `nonce`? The same refusals, nothing changed.
@@ -538,7 +585,14 @@ impl Store {
 
     /// Live resources, optionally of one kind, sorted by key.
     pub fn list<'a>(&'a self, kind: Option<&'a str>) -> impl Iterator<Item = &'a Resource> {
-        let live = self.resources.values().filter_map(|h| h.last()).map(|r| &r.resource);
+        // Keys are `Kind/ns/name`, so one kind's are a run of the map from `Kind/` on, and the run ends
+        // at its first key that is not of it. (No kind: the prefix is empty, and every key is in the run.)
+        let prefix = kind.map(|kind| format!("{kind}/")).unwrap_or_default();
+        let run = self.resources.range(prefix.clone()..);
+        let run = run.take_while(move |(key, _)| key.starts_with(&prefix));
+        #[cfg(test)]
+        let run = run.inspect(|_| VISITS.with(|n| n.set(n.get() + 1)));
+        let live = run.filter_map(|(_, history)| history.last()).map(|r| &r.resource);
         live.filter(move |r| kind.is_none_or(|k| r.kind == k))
     }
 
@@ -807,12 +861,7 @@ impl FileStore {
         file.sync_all().map_err(io)?;
         std::fs::rename(&tmp, &self.path).map_err(io)?;
         // The rename is in the directory, not the file: synced so a power cut keeps the new one.
-        let dir = self
-            .path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(dir).and_then(|d| d.sync_all()).map_err(io)
+        crate::sync_parent(&self.path).map_err(io)
     }
 }
 
