@@ -984,11 +984,40 @@ pub fn pass_on(call: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     }
 }
 
+/// When each signature of a read that held was last written down (the minute), and how many came since: a
+/// followed log would push the rest out of the audit log.
+struct Lines(BTreeMap<String, (u64, u32)>);
+
+impl Lines {
+    /// Most of them held. Whoever sends more in one minute, each by another path, has one line for the rest.
+    const MOST: usize = 256;
+
+    /// Is a line due for `whose` in this `minute`? With how many came since the last.
+    fn due(&mut self, mut whose: String, minute: u64) -> Option<u32> {
+        if self.0.len() >= Self::MOST && !self.0.contains_key(&whose) {
+            self.0.retain(|_, (written, _)| *written == minute);
+            if self.0.len() >= Self::MOST {
+                whose = String::new();
+            }
+        }
+        let new = !self.0.contains_key(&whose);
+        let (written, since) = self.0.entry(whose).or_insert((minute, 0));
+        if !new && *written == minute {
+            *since += 1;
+            return None;
+        }
+        *written = minute;
+        Some(std::mem::take(since))
+    }
+}
+
 /// `call`, a GET of `path` passed on to `node`, as asked by whoever signed `header` for that node and that
 /// path: under `required` no other word for who asked stands there. One that does not hold is refused
-/// here, by the same check that node makes.
+/// here, by the same check that node makes. The audit log says that `caller` sent it, held or not; of the
+/// ones that held, which a followed log sends twice a second, one a minute ([`Lines`]).
 pub fn pass_on_there(
     shared: &Shared,
+    caller: &Caller,
     call: reqwest::RequestBuilder,
     node: &str,
     path: &str,
@@ -999,8 +1028,25 @@ pub fn pass_on_there(
         path,
         body: &[],
     };
-    let signed = check(shared, header, &[node], &asked)
-        .map_err(|why| format!("refused: the signature for node {node} does not hold: {why}"))?;
+    static HELD_LINES: Mutex<Lines> = Mutex::new(Lines(BTreeMap::new()));
+    let what = format!("GET {} at node {node}", path.split('?').next().unwrap_or(""));
+    let signed = match check(shared, header, &[node], &asked) {
+        Ok(signed) => signed,
+        Err(why) => {
+            shared.audit.record(caller, "signed", vec![what], Err(why.clone()));
+            return Err(format!("refused: the signature for node {node} does not hold: {why}"));
+        }
+    };
+    let whose = format!("{} {caller} {} {what}", me(shared), signed.who);
+    let due = HELD_LINES
+        .lock()
+        .expect("nothing panics holding the lines")
+        .due(whose, now() / 60);
+    if let Some(since) = due {
+        let more = (since > 0).then(|| format!("and {since} more since the last line"));
+        let what = [what].into_iter().chain(more).collect();
+        shared.audit.record(caller, "signed", what, Ok(()));
+    }
     Ok(call
         .header(SIGNED, signed.header)
         .header(crate::access::FOR, signed.who.to_string()))
@@ -1439,6 +1485,26 @@ mod tests {
             path: "/v1/logs/Workload/default/web?follow=true",
             body: b"abc",
         }
+    }
+
+    #[test]
+    fn a_held_read_is_written_down_once_a_minute_and_the_table_is_bounded() {
+        let mut lines = Lines(BTreeMap::new());
+        let mut due = |whose: &str, minute: u64| (lines.due(whose.into(), minute), lines.0.len());
+        assert_eq!(due("alice", 1), (Some(0), 1));
+        assert_eq!(due("alice", 1), (None, 1));
+        assert_eq!(due("carol", 1), (Some(0), 2));
+        assert_eq!(due("alice", 1), (None, 2));
+        assert_eq!(due("alice", 2), (Some(2), 2), "with those since the last line");
+        assert_eq!(due("alice", 3), (Some(0), 2));
+        // One caller with a path of its own for each: a line each until the table is full, then one for all.
+        let written = (0..10_000).filter(|path| {
+            let (due, held) = due(&format!("alice {path}"), 4);
+            assert!(held <= Lines::MOST + 1);
+            due.is_some()
+        });
+        assert_eq!(written.count(), Lines::MOST + 1);
+        assert_eq!(due("alice", 5).0, Some(0), "the next minute has room again");
     }
 
     /// A request that declares `length` bytes of body and never sends them.

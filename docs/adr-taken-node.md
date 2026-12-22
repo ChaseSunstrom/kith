@@ -485,7 +485,9 @@ text above, the safe way was taken, and each is said here:
   the target. The node called checks it, asks as its signer and passes it on as `x-kith-signed`, and
   the node with the unit takes it by the rule it had: no rule of who is taken changed. The CLI makes it
   only once the read was refused without it. It learns the node from the one it calls, which may lie:
-  a taken one gets one read, of the unit the user named, at one node, and never a signature for `*`.
+  a taken one gets one read for each the user makes (`logs -f` makes one a poll), all of the unit the
+  user named, at one node, and never a signature for `*`. The node called writes each that does not
+  hold to its audit log, and of those that do one a minute for each caller, signer and path.
   Who may read the unit at the node called is still asked of the caller's own Roles.
 - **The admin signs over TLS too** (T-1360): `kith --server` signs an apply, a delete and a
   rollback with the passphrase's key, as at the socket (`who=local socket`, target `*`), and

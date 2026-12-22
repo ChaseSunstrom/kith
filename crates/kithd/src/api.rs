@@ -1458,7 +1458,8 @@ async fn output_there(
         let call = match &signed {
             Some((header, path)) => {
                 let call = client.get(format!("https://{}{path}", there.address));
-                crate::access_sign::pass_on_there(shared, call, &node, path, header).map_err(ApiError::Refused)?
+                crate::access_sign::pass_on_there(shared, caller, call, &node, path, header)
+                    .map_err(ApiError::Refused)?
             }
             None => crate::access_sign::pass_on(client.get(url)).header(crate::access::FOR, caller.to_string()),
         };

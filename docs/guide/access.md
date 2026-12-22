@@ -190,13 +190,14 @@ In a script, give the passphrase as one line on stdin, and each manifest as a fi
 stdin holds the manifest, and the change is refused. A cluster with no admin's key yet gets one with
 `kith admin key`, once. Under `required`, `kith logs` of a unit on
 another node than the one you call asks for the passphrase as well, at a node's socket and over
-`--server`: that node gives the output only for the admin's signature, made for it alone. `kubectl logs`,
-`volume get`, `volume put` and `image scan` of another node's things are still refused there: call that
-node. On an open cluster `kith --server` asks for the passphrase only for
+`--server`: that node gives the output only for the admin's signature, made for it alone. `kubectl logs` and
+`exec`, a replica's restart (`kubectl delete pod`), `volume get`, `volume put` and `image scan` of another
+node's things are still refused there: call that node. On an open cluster `kith --server` asks for the passphrase only for
 a change of [who signs](#signed-writes-specsigning-required-and-open).
 
 The node needs this version too: an older one never asks for the signature, and the change is refused as
-unsigned (`kith` says so). The audit log has a `signed` line for each signature, with the identity it
+unsigned (`kith` says so). The audit log has a `signed` line for each signature (of the ones `kith logs` sends for
+another node, each that does not hold, and one a minute of those that do, with how many came since), with the identity it
 came under and whether it held. While the cluster is `open`, one that does not hold counts for nothing:
 the Roles decide.
 

@@ -1969,7 +1969,19 @@ fn escaped(text: &str) -> String {
 const ADMINS_ALONE: &str = "changed only by a write the admin signed";
 
 /// What a refusal of a signature, or for want of one, leaves the user to look at.
-fn refusal_hint(kithd: &Kithd, signed: bool, why: &str) -> String {
+/// `there`: the read carried a signature for the node the unit runs on ([`output`]).
+fn refusal_hint(kithd: &Kithd, signed: bool, there: bool, why: &str) -> String {
+    if there && refused_there(why) {
+        let called = match &kithd.route {
+            Route::Node { server, .. } => server.to_string(),
+            Route::Socket(_) => "this node".into(),
+        };
+        return format!(
+            "\nThe admin's signature for that node went with it, and {called} did not say it was wrong: its kithd may \
+             be older than that signature, and passed the read on without it. Update it, or call the node the unit runs on"
+        );
+    }
+    let signed = signed || there;
     let Route::Node { server, .. } = &kithd.route else {
         return signature_hint(why).into();
     };
@@ -2275,6 +2287,11 @@ fn admins_key(
     Ok(Some(key))
 }
 
+/// Does `why` say that the node a read was passed on to refused it (kithd's `passed_on_answer`)?
+fn refused_there(why: &str) -> bool {
+    why.contains("asking node ") && why.contains("403 Forbidden")
+}
+
 /// A unit's output (`path`, of the resource `key`), from whichever node it runs on. Under `signing:
 /// required` that node takes nobody's word for who asks but the admin's signature, made for it: it is
 /// asked for once the node called was refused there. That node is told by the node called, which may lie:
@@ -2317,7 +2334,8 @@ fn output(kithd: &Kithd, path: &str, key: &str) -> Result<(u16, Vec<u8>), (u16, 
         return Ok(done);
     }
     let (code, why) = match ask(None) {
-        Err((code, why)) if !matches!(code, 0 | 404) => (code, why),
+        // (Where that node is down, or fails, no signature helps.)
+        Err((code, why)) if refused_there(&why) => (code, why),
         done => return done,
     };
     let replica = match path.split_once("?replica=") {
@@ -2408,7 +2426,7 @@ fn exchange(
 ) -> Result<(u16, Vec<u8>), (u16, String)> {
     use std::io::Write;
     let plain = |e: String| (0u16, e);
-    let is_signed = signature.is_some();
+    let (is_signed, is_signed_there) = (signature.is_some(), there.is_some());
     let line =
         |name: &str, header: Option<String>| header.map_or(String::new(), |header| format!("{name}: {header}\r\n"));
     let signed = line(signing::SIGNED, signature) + &line(kith_api::SIGNED_THERE, there);
@@ -2459,7 +2477,7 @@ fn exchange(
         // (A restore is asked unsigned first, whatever the node: `raw_status` says what is to be done.)
         let hint = match !is_signed && is_restore(path) {
             true => String::new(),
-            false => refusal_hint(kithd, is_signed, &why),
+            false => refusal_hint(kithd, is_signed, is_signed_there, &why),
         };
         return Err((status, format!("error: {why}{hint}")));
     }

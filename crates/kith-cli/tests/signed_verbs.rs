@@ -553,6 +553,9 @@ fn read(stream: &mut impl Read) -> Option<Got> {
     })
 }
 
+/// What the node called says where the node a unit runs on refused it.
+const THERE_REFUSED: &str = "asking node n2: HTTP status client error (403 Forbidden) for url (https://n2/v1/logs)";
+
 /// What kithd answers, as far as `kith` reads it.
 fn answer(asked: &Got, held: &BTreeMap<String, Value>) -> (u16, Value) {
     let updated = |after: &Value| json!({ "action": "updated", "before": null, "after": after });
@@ -588,13 +591,33 @@ fn answer(asked: &Got, held: &BTreeMap<String, Value>) -> (u16, Value) {
             }
             None => (404, json!({ "error": "not found" })),
         },
-        // (Two units on another node than this one, which gives what they wrote only for a signature.)
-        ("GET", "/v1/resources/Workload/default/far") => (200, json!({ "status": { "nodes": { "0": "n2" } } })),
+        // (Units on another node than this one, which gives what they wrote only for a signature.)
+        (
+            "GET",
+            "/v1/resources/Workload/default/far"
+            | "/v1/resources/Workload/default/older"
+            | "/v1/resources/Workload/default/wrong"
+            | "/v1/resources/Workload/default/down",
+        ) => (200, json!({ "status": { "nodes": { "0": "n2" } } })),
         ("GET", "/v1/resources/Workload/default/everywhere") => (200, json!({ "status": { "nodes": { "0": "*" } } })),
+        // (Of a node called that knows no such signature, one that finds it wrong, and a node that is down.)
+        ("GET", "/v1/logs/Workload/default/older") => (500, json!({ "error": THERE_REFUSED })),
+        ("GET", "/v1/logs/Workload/default/wrong") => match &asked.there {
+            Some(_) => (
+                403,
+                json!({ "error": "refused: the signature for node n2 does not hold: the signature is not local socket's \
+                    over this request" }),
+            ),
+            None => (500, json!({ "error": THERE_REFUSED })),
+        },
+        ("GET", "/v1/logs/Workload/default/down") => (
+            500,
+            json!({ "error": "asking node n2 for the output: error sending request: connection refused" }),
+        ),
         ("GET", "/v1/logs/Workload/default/far" | "/v1/logs/Workload/default/everywhere") => match &asked.there {
             Some(_) if asked.path.contains("&offset=0") => (200, json!({ "data": "said on n2\n", "next": 11 })),
             Some(_) => (200, json!({ "data": "", "next": 11 })),
-            None => (500, json!({ "error": "asking node n2: 403 Forbidden" })),
+            None => (500, json!({ "error": THERE_REFUSED })),
         },
         ("GET" | "DELETE", route) if route.starts_with("/v1/resources/") => match named("/v1/resources/") {
             Some(found) => (200, found),
@@ -1060,6 +1083,20 @@ fn logs_of_another_nodes_unit_are_signed_for_that_node() {
         assert!(!done && got.iter().all(|got| got.there.is_none()), "{said} {got:?}");
         let (done, said, got) = logs(&kithd, "workload/m", &typed);
         assert!(done && got.iter().all(|got| got.there.is_none()), "{said} {got:?}");
+        // What is left to look at is said of each: an older node called, and the passphrase.
+        for (unit, hint) in [
+            ("workload/older", "its kithd may be older than that signature"),
+            ("workload/wrong", "Is the passphrase right?"),
+        ] {
+            let (done, said, got) = logs(&kithd, unit, &typed);
+            assert!(
+                !done && said.contains(hint) && got.last().unwrap().there.is_some(),
+                "{said}"
+            );
+        }
+        // No signature helps where that node is down: none is made, and it is not said to.
+        let (done, said, got) = logs(&kithd, "workload/down", &typed);
+        assert!(!done && got.len() == 1 && !said.contains("signature"), "{said} {got:?}");
     }
     #[cfg(feature = "remote")]
     {
