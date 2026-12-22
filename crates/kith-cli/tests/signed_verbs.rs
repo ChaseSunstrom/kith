@@ -351,6 +351,7 @@ struct Kithd {
     at: Vec<String>,
     /// The cluster's id.
     id: String,
+    cluster_spec: Value,
     got: Arc<Mutex<Vec<Got>>>,
 }
 
@@ -425,6 +426,7 @@ impl Kithd {
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let got = Arc::<Mutex<Vec<Got>>>::default();
         let kept = got.clone();
+        let cluster_spec = cluster.clone();
         std::thread::spawn(move || {
             let signing = cluster["signing"].as_str().unwrap_or("open").to_string();
             let held = resources(false, "", cluster);
@@ -436,6 +438,7 @@ impl Kithd {
             dir,
             at: vec!["--socket".into(), socket.to_str().unwrap().into()],
             id: CLUSTER.into(),
+            cluster_spec,
             got,
         }
     }
@@ -482,6 +485,7 @@ impl Kithd {
             dir,
             at: at.map(String::from).to_vec(),
             id,
+            cluster_spec: json!({"signing":"required"}),
             got,
         }
     }
@@ -532,30 +536,33 @@ impl Kithd {
         let said = [out.stdout, out.stderr].map(|text| String::from_utf8_lossy(&text).into_owned());
         let got = self.got.lock().unwrap().clone();
         let mut changes: Vec<_> = got.into_iter().filter(|got| got.method != "GET").collect();
-        // The mock returns each applied resource unchanged. A confirmation
-        // must follow that write, request exactly its keys and values, and
-        // carry the socket signature only at the local socket.
+        // The mock keeps its original signing mode even after a change.
+        // Only a required socket signs the separate readback. A rollback
+        // returns the held resource, an apply returns the one it received.
         if let [write, check] = changes.as_slice()
             && check.path == "/v1/access-readback"
         {
-            assert_eq!((write.method.as_str(), write.path.as_str()), ("POST", "/v1/apply"));
             assert_eq!(check.method, "POST");
-            if self.at[0] == "--socket" {
+            if self.at[0] == "--socket" && self.cluster_spec["signing"] == "required" {
                 assert!(check.is_signed(&self.id));
             } else {
                 assert!(check.signature.is_none());
             }
-            let sent: Vec<Value> = serde_json::from_str(&write.body).unwrap();
-            let [resource] = sent.as_slice() else {
-                panic!("expected a single access change");
+            let expected = match (write.method.as_str(), write.route()) {
+                ("POST", "/v1/apply") => {
+                    let [resource]: [Value; 1] = serde_json::from_str(&write.body).unwrap();
+                    let kind = resource["kind"].as_str().unwrap();
+                    assert!(matches!(kind, "Cluster" | "KindDefinition"));
+                    let key = format!("{kind}/{}", resource["metadata"]["name"].as_str().unwrap());
+                    json!({(key): resource})
+                }
+                ("POST", "/v1/rollback/Cluster/home") => {
+                    json!({"Cluster/home": resource("Cluster", "home", self.cluster_spec.clone())})
+                }
+                ("DELETE", "/v1/resources/Cluster/home") => json!({"Cluster/home": null}),
+                other => panic!("unexpected write before a readback: {other:?}"),
             };
-            let kind = resource["kind"].as_str().unwrap();
-            assert!(matches!(kind, "Cluster" | "KindDefinition"));
-            let key = format!("{kind}/{}", resource["metadata"]["name"].as_str().unwrap());
-            assert_eq!(
-                serde_json::from_str::<Value>(&check.body).unwrap(),
-                json!({(key):resource})
-            );
+            assert_eq!(serde_json::from_str::<Value>(&check.body).unwrap(), expected);
             changes.pop();
         }
         (out.status.success(), said.concat(), changes)
@@ -1064,6 +1071,7 @@ fn an_answer_for_another_resource_is_not_taken() {
         dir: files("other"),
         at: vec!["--socket".into(), sock.to_str().unwrap().into()],
         id: CLUSTER.into(),
+        cluster_spec: Value::Null,
         got,
     };
     for args in [
