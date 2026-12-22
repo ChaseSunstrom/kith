@@ -74,6 +74,20 @@ fn admit(head: &str, secret: &str) -> Result<(String, u64), &'static str> {
     Ok((passed, length.unwrap_or(0)))
 }
 
+/// How long a refused upgrade's answer is read for when it says no length.
+const REFUSAL_WAIT: Duration = Duration::from_secs(5);
+
+/// The Content-Length of an answer's head, if it has one.
+fn refused_length(head: &[u8]) -> Option<u64> {
+    std::str::from_utf8(head).ok()?.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().ok())
+            .flatten()
+    })
+}
+
 /// kithd's answer up to the end of its head, and whatever came with it (read as it comes).
 fn answer_head(kithd: &mut Wire) -> io::Result<Vec<u8>> {
     let mut read = Vec::new();
@@ -134,7 +148,22 @@ fn forward(mut browser: TcpStream, route: &Route, secret: &str) -> io::Result<()
         let answer = answer_head(&mut kithd)?;
         browser.write_all(&answer)?;
         if !answer.starts_with(b"HTTP/1.1 101") {
-            io::copy(&mut kithd, &mut browser)?;
+            // (A refusal is what its length says. kithd may keep the connection open after it, so one
+            // with no length is read for a few seconds at most.)
+            let end = answer
+                .windows(4)
+                .position(|four| four == b"\r\n\r\n")
+                .map_or(answer.len(), |at| at + 4);
+            match refused_length(&answer[..end]) {
+                Some(length) => {
+                    let rest = length.saturating_sub((answer.len() - end) as u64);
+                    drop(io::copy(&mut (&mut kithd).take(rest), &mut browser));
+                }
+                None => {
+                    drop(kithd.set_patience(Some(REFUSAL_WAIT)));
+                    drop(io::copy(&mut kithd, &mut browser));
+                }
+            }
             return browser.shutdown(Shutdown::Both);
         }
     }
@@ -258,6 +287,54 @@ mod tests {
         let got = got.join().unwrap();
         assert!(got.starts_with("GET /v1/exec/default/web-0 HTTP/1.1\r\n"), "{got}");
         assert!(!got.contains("LATER"), "{got}");
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_a_refusal_kithd_leaves_open_still_ends_the_forward() {
+        let dir = std::env::temp_dir().join(format!("kith-ui-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("kithd.sock");
+        let kithd = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // A kithd that refuses the upgrade with no length and no close, and keeps the connection open.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let kithd_thread = std::thread::spawn(move || {
+            let (mut asked, _) = kithd.accept().unwrap();
+            asked.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut some = [0u8; 1024];
+            while let Ok(more) = asked.read(&mut some) {
+                if more == 0 {
+                    break;
+                }
+            }
+            asked
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nno\n")
+                .unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(60));
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let (taken, _) = listener.accept().unwrap();
+        let route = Route::Socket(socket);
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            drop(forward(taken, &route, "s3cret"));
+            let _ = done.send(());
+        });
+        let head = "GET /s3cret/v1/exec/default/web-0 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        browser.write_all(head.as_bytes()).unwrap();
+        let mut answer = String::new();
+        drop(browser.read_to_string(&mut answer));
+        let returned = finished.recv_timeout(Duration::from_secs(20)).is_ok();
+        let _ = release.send(());
+        kithd_thread.join().unwrap();
+        assert!(
+            returned,
+            "forward did not return after kithd refused the upgrade and kept the connection open"
+        );
         assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
         let _ = std::fs::remove_dir_all(&dir);
     }
