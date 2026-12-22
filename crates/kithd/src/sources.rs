@@ -35,7 +35,7 @@ type Fallible<T> = Result<T, String>;
 const FILES_LIMIT: usize = 2000;
 const BYTES_LIMIT: u64 = 4 << 20;
 /// The most resources one Source's files give.
-const RESOURCES_LIMIT: usize = 2000;
+pub(crate) const RESOURCES_LIMIT: usize = 2000;
 /// How long git gets for one thing.
 const PATIENCE: Duration = Duration::from_secs(120);
 /// The most git may say in one go (the list of a big repository's files fits).
@@ -432,8 +432,9 @@ pub async fn fetch_git(
     path: Option<&str>,
     local: bool,
     pins: &[String],
+    held: Option<Fetched>,
 ) -> Fallible<Fetched> {
-    fetch_within(DISK_LIMIT, dir, url, rev, path, local, pins).await
+    fetch_within(DISK_LIMIT, dir, url, rev, path, local, pins, held).await
 }
 
 /// What `dir` holds, in bytes (links are not followed).
@@ -462,6 +463,7 @@ async fn fetch_within(
     path: Option<&str>,
     local: bool,
     pins: &[String],
+    held: Option<Fetched>,
 ) -> Fallible<Fetched> {
     url_allowed(url, local)?;
     if !pins.is_empty() {
@@ -508,6 +510,11 @@ async fn fetch_within(
     let revision = text(git(limit, dir, local, pins, &["rev-parse", "FETCH_HEAD"]).await?)?
         .trim()
         .to_string();
+    // (The revision held, under the same spec (the caller's check): what it holds is what it held,
+    // so nothing is listed, read or parsed again.)
+    if let Some(held) = held.filter(|held| held.revision == revision) {
+        return Ok(held);
+    }
 
     // What is there, and how big, before any of it is read.
     let mut list = vec!["ls-tree", "-r", "-l", "-z", "FETCH_HEAD"];
@@ -873,6 +880,15 @@ fn is_due(prev: Option<(&Value, Duration, u32)>, about: &Value, every: Duration)
     prev.is_none_or(|(was, ago, failed)| was != about || ago >= backed_off(every, failed))
 }
 
+/// Whether the fetch caches were filled in `term`: `filled` is the term they were last filled in,
+/// and is set to `term` now. Another term means another leader may have applied since, so the
+/// caches are not fresh (the caller clears them).
+fn fresh_for_term(filled: &mut Option<u64>, term: u64) -> bool {
+    let fresh = *filled == Some(term);
+    *filled = Some(term);
+    fresh
+}
+
 /// How many fetches in a row of this spec have failed, once one more has `ok`ed or not. A
 /// changed Source starts again: what failed was another spec.
 fn failures_after(prev: Option<(&Value, u32)>, about: &Value, ok: bool) -> u32 {
@@ -911,13 +927,15 @@ where
     }
 }
 
-/// Fetch what `source` (the Source `key`, of the spec `about`) points at.
+/// Fetch what `source` (the Source `key`, of the spec `about`) points at. `held` is what was
+/// fetched under this same spec: a git revision it still names is not read again.
 async fn fetch_one(
     state: PathBuf,
     local: bool,
     key: String,
     source: SourceSpec,
     about: Value,
+    held: Option<Fetched>,
 ) -> (String, Value, Fallible<Fetched>) {
     let named = source.git.as_ref().map(|git| &git.url).or(source.oci.as_ref());
     let own = key.starts_with("Source/kith-system/") || (local && source.git.is_some());
@@ -930,7 +948,16 @@ async fn fetch_one(
         (_, _, Err(refused)) => Err(refused),
         (Some(git), _, Ok(pins)) => {
             let dir = clone_of(&state, &key);
-            fetch_git(&dir, &git.url, git.rev.as_deref(), source.path.as_deref(), local, &pins).await
+            fetch_git(
+                &dir,
+                &git.url,
+                git.rev.as_deref(),
+                source.path.as_deref(),
+                local,
+                &pins,
+                held,
+            )
+            .await
         }
         (None, Some(oci), _) => fetch_oci(oci, source.path.as_deref(), outward).await,
         (None, None, _) => Err("neither git nor oci".into()),
@@ -950,11 +977,19 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
     // (When each was fetched, and from what spec: a changed Source is fetched at once.)
     // (And how many fetches in a row failed: see `backed_off`.)
     let mut fetched: BTreeMap<String, (Value, tokio::time::Instant, u32)> = BTreeMap::new();
+    // (The Raft term the caches above were filled in: see `fresh_for_term`.)
+    let mut filled_in: Option<u64> = None;
     loop {
         let metrics = shared.raft.metrics().borrow().clone();
         let mut next = Duration::from_secs(INTERVAL);
         nodes(&shared).await;
         if metrics.current_leader == Some(metrics.id) {
+            // (A term another node led in since the caches were filled may have applied a newer
+            // revision: what was fetched then is not applied now.)
+            if !fresh_for_term(&mut filled_in, metrics.current_term) {
+                fetched.clear();
+                fetches.clear();
+            }
             let sources: Vec<(String, Value)> = {
                 let state = shared.store.lock().expect("nothing panics holding the store");
                 let sources = state.store.list(Some("Source"));
@@ -976,11 +1011,17 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
                 about.as_object_mut().map(|about| about.remove("approve"));
                 let prev = fetched.get(key).map(|(was, at, failed)| (was, at.elapsed(), *failed));
                 if is_due(prev, &about, interval(&source)) {
-                    due.push((key.clone(), source, about));
+                    // (What was fetched under this same spec, held for its revision: `fetch_one` reads
+                    // nothing again if that revision is still the one there.)
+                    let held = match fetched.get(key) {
+                        Some((was, _, _)) if *was == about => fetches.remove(key).and_then(Result::ok),
+                        _ => None,
+                    };
+                    due.push((key.clone(), source, about, held));
                 }
             }
             // (A stop does not wait for the fetches: they are dropped, and git with them.)
-            let start = |(key, source, about)| fetch_one(state.clone(), local, key, source, about);
+            let start = |(key, source, about, held)| fetch_one(state.clone(), local, key, source, about, held);
             let Some(done) = fetch_all(due, FETCHES_AT_ONCE, start, &mut stopping).await else {
                 return;
             };
@@ -989,6 +1030,15 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
                 let failed = failures_after(prev, &about, got.is_ok());
                 fetches.insert(key.clone(), got);
                 fetched.insert(key, (about, tokio::time::Instant::now(), failed));
+            }
+            // (Leadership may have gone while the fetches ran: then nothing is planned on them, and
+            // the caches go, as a term led again must start from what it fetches.)
+            let now = shared.raft.metrics().borrow().clone();
+            let still = now.current_leader == Some(now.id) && now.current_term == metrics.current_term;
+            if !still {
+                filled_in = None;
+                fetched.clear();
+                fetches.clear();
             }
             for (key, spec) in &sources {
                 let Ok(source) = serde_json::from_value::<SourceSpec>(spec.clone()) else {
@@ -1000,11 +1050,13 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
                 });
                 next = next.min(left.max(Duration::from_secs(1)));
             }
-            let steps = {
-                let state = shared.store.lock().expect("nothing panics holding the store");
-                plan(&state.store, &fetches)
-            };
-            carry_out(&shared, steps, Vec::new()).await;
+            if still {
+                let steps = {
+                    let state = shared.store.lock().expect("nothing panics holding the store");
+                    plan(&state.store, &fetches)
+                };
+                carry_out(&shared, steps, Vec::new()).await;
+            }
         }
         tokio::select! {
             _ = generation.changed() => {}
@@ -1229,7 +1281,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kith-pinned-{}", std::process::id()));
         let url = format!("https://kith-pinned.invalid:{port}/x.git");
         let pins = [format!("kith-pinned.invalid:{port}:127.0.0.1")];
-        let fetch = fetch_git(&dir, &url, None, None, false, &pins);
+        let fetch = fetch_git(&dir, &url, None, None, false, &pins, None);
         let reached = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
                 accepted = listener.accept() => accepted.is_ok(),
@@ -1983,6 +2035,78 @@ mod tests {
         assert!(done.success(), "{script}");
     }
 
+    /// The caches of the leader pass are fresh only within one Raft term: a term led again
+    /// (another node led between) finds them stale, and so does the first term (T-finding on
+    /// Source fetches after leadership moves).
+    #[test]
+    fn caches_filled_in_another_term_are_not_fresh() {
+        let mut filled = None;
+        assert!(!fresh_for_term(&mut filled, 5), "the first fill is not a fresh cache");
+        assert!(fresh_for_term(&mut filled, 5));
+        assert!(
+            !fresh_for_term(&mut filled, 6),
+            "a term led again is not the one filled"
+        );
+        assert!(fresh_for_term(&mut filled, 6));
+    }
+
+    /// A git Source whose revision is the one held is not listed, read or parsed again: the held
+    /// fetch comes back as it is, and a new commit is read (the finding on a git Source fetched in
+    /// full every interval).
+    #[tokio::test]
+    async fn a_held_revision_is_not_read_again() {
+        let root = std::env::temp_dir().join(format!("kith-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::write(origin.join("a.yaml"), "kind: Node\nmetadata: {name: a}\nspec: {}\n").unwrap();
+        let commit = "git init -q . && git add . && git -c user.name=t -c user.email=t@t commit -qm x";
+        sh(&origin, commit);
+        let url = format!("file://{}", origin.display());
+        let first = fetch_within(DISK_LIMIT, &root.join("repo.git"), &url, None, None, true, &[], None)
+            .await
+            .unwrap();
+        // A held copy that says what the origin does not: it comes back, so nothing was read.
+        let mut held = first;
+        held.files.insert("held-only.yaml".into(), "kind: Node".into());
+        let again = fetch_within(
+            DISK_LIMIT,
+            &root.join("repo.git"),
+            &url,
+            None,
+            None,
+            true,
+            &[],
+            Some(held),
+        )
+        .await
+        .unwrap();
+        assert!(
+            again.files.contains_key("held-only.yaml"),
+            "the held revision was read again"
+        );
+        // A new commit is read: the held copy is no longer what the origin has.
+        std::fs::write(origin.join("b.yaml"), "kind: Node\nmetadata: {name: b}\nspec: {}\n").unwrap();
+        sh(
+            &origin,
+            "git add . && git -c user.name=t -c user.email=t@t commit -qm y",
+        );
+        let newer = fetch_within(
+            DISK_LIMIT,
+            &root.join("repo.git"),
+            &url,
+            None,
+            None,
+            true,
+            &[],
+            Some(again),
+        )
+        .await
+        .unwrap();
+        assert!(newer.files.contains_key("b.yaml") && !newer.files.contains_key("held-only.yaml"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A repository with a file git cannot make small is not fetched past the bound; a
     /// small one is; and what a directory holds is counted.
     #[tokio::test]
@@ -2007,11 +2131,11 @@ mod tests {
         sh(&origin, commit);
         let url = format!("file://{}", origin.display());
 
-        let big = fetch_within(256 << 10, &root.join("big.git"), &url, None, None, true, &[]).await;
+        let big = fetch_within(256 << 10, &root.join("big.git"), &url, None, None, true, &[], None).await;
         assert!(big.is_err(), "{big:?}");
         // (What was fetched is not kept.)
         assert!(!root.join("big.git").exists());
-        let fine = fetch_within(64 << 20, &root.join("fine.git"), &url, None, None, true, &[]).await;
+        let fine = fetch_within(64 << 20, &root.join("fine.git"), &url, None, None, true, &[], None).await;
         assert!(fine.unwrap().files.contains_key("a.yaml"));
 
         let held = root.join("held");
@@ -2039,7 +2163,7 @@ mod tests {
 
         // (A bare repository is some 20 KB of templates and a pack: many files, each far
         // under 16 KB.)
-        let refused = fetch_within(16 << 10, &root.join("total.git"), &url, None, None, true, &[]).await;
+        let refused = fetch_within(16 << 10, &root.join("total.git"), &url, None, None, true, &[], None).await;
         let said = refused.expect_err("the total is over the bound");
         assert!(said.contains("on disk"), "{said}");
         assert!(!root.join("total.git").exists());
