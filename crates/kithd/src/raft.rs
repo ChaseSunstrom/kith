@@ -324,6 +324,10 @@ pub(crate) fn majority_of(voters: usize, heard: usize) -> bool {
 /// members have heard within the window (`members.rs`: every node pings every node each 2 s, and
 /// news relayed is as old as the first hearing).
 pub fn current(shared: &Shared) -> bool {
+    #[cfg(test)]
+    if shared.lost_majority.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
     let metrics = shared.raft.metrics().borrow().clone();
     let voters: Vec<NodeId> = metrics.membership_config.membership().voter_ids().collect();
     let solo = voters == [metrics.id];

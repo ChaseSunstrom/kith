@@ -343,6 +343,10 @@ pub struct Shared {
     /// The replicas a `kubectl delete pod` asked to restart here: (owner key, replica). The
     /// controller takes them at its next pass; a restart is not kept over a restart of kithd.
     pub restarts: Mutex<std::collections::BTreeSet<(String, u32)>>,
+    /// Tests only: `raft::current` answers as for a control node that has lost its majority, which a
+    /// one-node test store cannot be put into by its Raft.
+    #[cfg(test)]
+    pub lost_majority: std::sync::atomic::AtomicBool,
     /// The tunnels of the Exits this node holds.
     pub exits: Mutex<exits::Exits>,
     /// Dry runs (`/v1/diff`, `apply?dryRun`) at once, from asking admission to the answer:
@@ -834,6 +838,8 @@ async fn replica(
         stop: watch::channel(false).0,
         pods: Mutex::default(),
         restarts: Mutex::default(),
+        #[cfg(test)]
+        lost_majority: Default::default(),
         exits: Mutex::default(),
         dry_runs: tokio::sync::Semaphore::new(DRY_RUNS),
         order: tokio::sync::RwLock::default(),

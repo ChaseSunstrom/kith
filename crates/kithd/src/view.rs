@@ -276,14 +276,15 @@ struct Sender {
     generation: watch::Receiver<u64>,
     last: Option<Last>,
     wrote: Instant,
-    /// When this control node was first seen cut off from the store's majority, while it is.
-    cut_off: Option<Instant>,
+    /// When this control node was first seen cut off from the store's majority, while it is (on
+    /// tokio's clock, so that a test can run it on a paused one).
+    cut_off: Option<tokio::time::Instant>,
 }
 
 /// Whether a control node has been cut off from the store's majority (`current` is false) for
 /// [`SILENT`]: then its view ends, and the worker calls another control node. `since` is kept
 /// from the first time it is seen so, and cleared once it is current again.
-fn cut_off_for(since: &mut Option<Instant>, current: bool, now: Instant) -> bool {
+fn cut_off_for(since: &mut Option<tokio::time::Instant>, current: bool, now: tokio::time::Instant) -> bool {
     if current {
         *since = None;
         return false;
@@ -308,7 +309,7 @@ impl Sender {
             // (A control node with no majority has no store it can say is the store, and its
             // writes are not taken: a worker that hears nothing else from it calls another.)
             let current = crate::raft::current(&self.shared);
-            if cut_off_for(&mut self.cut_off, current, Instant::now()) {
+            if cut_off_for(&mut self.cut_off, current, tokio::time::Instant::now()) {
                 return None;
             }
             let message = {
@@ -492,9 +493,9 @@ struct Follower<'a> {
     saved: Instant,
     /// The copy of the store this node kept until its first view is still to erase.
     kept: bool,
-    /// What the control node last failed to send, as it was said (`follow`): said again once a
-    /// line of its view is taken.
-    said: String,
+    /// What each control node last failed to send, by its name, as it was said (`follow`): said
+    /// again once a line of its view is taken, and once more when its reason changes.
+    said: BTreeMap<String, String>,
 }
 
 /// A view that only statuses changed in is written this often: a unit that reports does not
@@ -632,13 +633,11 @@ fn control_nodes(shared: &Shared, me: &str) -> Vec<Upstream> {
 
 const OLDER: &str = "this control node is older than workers: update it";
 
-/// The line said when a view that failed (and was said so, `said`) is taken again: once, and
-/// `said` is cleared, so a failure that comes back is said again.
-fn back(said: &mut String, node: &str, address: &str) -> Option<String> {
-    (!said.is_empty()).then(|| {
-        said.clear();
-        format!("kithd: node {node} ({address}) sends its view again")
-    })
+/// The line said when a view that failed (and was said so, `said`, by node name) is taken again:
+/// once, and that node's entry is cleared, so a failure that comes back is said again.
+fn back(said: &mut BTreeMap<String, String>, node: &str, address: &str) -> Option<String> {
+    said.remove(node)
+        .map(|_| format!("kithd: node {node} ({address}) sends its view again"))
 }
 
 /// Follow the view `upstream` sends until it ends. `Ok`: something of it was taken.
@@ -731,7 +730,7 @@ pub async fn follow(shared: Arc<Shared>, state: PathBuf, ingress: bool, mut stop
         stale: false,
         saved: Instant::now(),
         kept: false,
-        said: String::new(),
+        said: BTreeMap::new(),
     };
     let mut turn = 0usize;
     while !*stopping.borrow() {
@@ -763,9 +762,11 @@ pub async fn follow(shared: Arc<Shared>, state: PathBuf, ingress: bool, mut stop
                 Err(why) => {
                     turn += 1;
                     let why = format!("node {} ({}) sends no view: {why}", upstream.name, upstream.address);
-                    if why != follower.said {
+                    // (Printed once per node and reason: a node that answers 503 alternates with
+                    // another, and each of them is said once, not on each turn.)
+                    if follower.said.get(&upstream.name) != Some(&why) {
                         eprintln!("kithd: {why}");
-                        follower.said = why;
+                        follower.said.insert(upstream.name.clone(), why);
                     }
                 }
             }
@@ -1384,7 +1385,7 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
             stale: false,
             saved: Instant::now(),
             kept: false,
-            said: String::new(),
+            said: BTreeMap::new(),
         };
         let mut stopping = shared.stop.subscribe();
         let print = pki::print_of(&a.cert).unwrap();
@@ -1455,7 +1456,7 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
             stale: false,
             saved: Instant::now(),
             kept: false,
-            said: String::new(),
+            said: BTreeMap::new(),
         };
         let mut stopping = shared.stop.subscribe();
         // Its certificate is `a`'s; its view is never answered.
@@ -1522,7 +1523,7 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
             stale: false,
             saved: Instant::now(),
             kept: false,
-            said: String::new(),
+            said: BTreeMap::new(),
         };
         let mut stopping = shared.stop.subscribe();
         let print = pki::print_of(&a.cert).unwrap();
@@ -1587,22 +1588,39 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
     /// pass takes it; said once, and not again while it still sends it.
     #[test]
     fn alone_a_view_that_comes_back_is_said_once() {
-        let mut said = String::new();
+        let mut said = BTreeMap::new();
         assert!(back(&mut said, "n1", "10.9.0.1:7443").is_none());
-        said = "node n1 (10.9.0.1:7443) sends no view: Host is unreachable".into();
+        said.insert("n1".to_string(), "node n1 (10.9.0.1:7443) sends no view: Host is unreachable".to_string());
+        said.insert("n2".to_string(), "node n2 (10.9.0.2:7443) sends no view: Host is unreachable".to_string());
         assert_eq!(
             back(&mut said, "n1", "10.9.0.1:7443").as_deref(),
             Some("kithd: node n1 (10.9.0.1:7443) sends its view again")
         );
-        assert!(said.is_empty());
+        assert!(!said.contains_key("n1") && said.contains_key("n2"), "the other node is still said");
         assert!(back(&mut said, "n1", "10.9.0.1:7443").is_none());
+    }
+
+    /// A node that alternates with another is said once per reason: the follower's record of what
+    /// each node last failed with is per node.
+    #[test]
+    fn a_node_is_said_once_per_reason_not_once_per_turn() {
+        let mut said: BTreeMap<String, String> = BTreeMap::new();
+        let mut printed = 0;
+        let turns = [("a", "503"), ("b", "503"), ("a", "503"), ("b", "503"), ("a", "reset"), ("b", "503")];
+        for (node, why) in turns {
+            if said.get(node).map(String::as_str) != Some(why) {
+                printed += 1;
+                said.insert(node.to_string(), why.to_string());
+            }
+        }
+        assert_eq!(printed, 3, "a, b, then a's reason changes; b's repeats are not said");
     }
 
     /// A control node cut off from its majority ends its view once that has lasted SILENT, and not
     /// before; a current one clears the wait, so a short election drops no worker.
     #[test]
     fn a_control_node_cut_off_from_its_majority_ends_its_view_after_silent() {
-        let began = Instant::now();
+        let began = tokio::time::Instant::now();
         let mut since = None;
         assert!(!cut_off_for(&mut since, true, began));
         assert!(!cut_off_for(&mut since, false, began));
@@ -1614,6 +1632,46 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
             !cut_off_for(&mut since, false, began + SILENT * 3),
             "a new wait starts now"
         );
+    }
+
+    /// A control node that has lost its majority answers a view with 503, and ends a view it sent
+    /// before once that has lasted SILENT (a worker is then sent to another control node). Both are
+    /// the wiring of `raft::current` in `serve` and in `Sender::next`: take either out and this fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_control_node_that_lost_its_majority_answers_503_and_ends_its_view() {
+        use crate::cluster::pinned_peer::{node, shared_of};
+        use std::sync::atomic::Ordering;
+        let ca = pki::Ca::create().unwrap();
+        let control = crate::cluster::Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let shared = shared_of("view-lost-majority", control, &[]).await;
+        // A worker the control node admits: its Node says worker, and has a raft id and no certificate.
+        {
+            let source = "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: w}\nspec: {trust: worker}\n";
+            let worker = kith_api::Resource::from_source(source).unwrap().remove(0).unwrap();
+            let mut state = shared.store.lock().unwrap();
+            state.store.apply(worker).unwrap();
+            let status = json!({ "raftId": "1", "address": "127.0.0.1:1", "state": "ready" });
+            state.store.set_status("Node/w", Some(status)).unwrap();
+        }
+        let from_worker = || Peer {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            subject: Some(pki::Subject::Node("w".into(), vec![1; 32], None)),
+        };
+        let view = serve(State(shared.clone()), ConnectInfo(from_worker())).await;
+        assert_eq!(view.status(), StatusCode::OK, "a control node with its majority sends the view");
+        // Cut off, the view that was sent is ended, not held on: its stream ends by itself.
+        shared.lost_majority.store(true, Ordering::SeqCst);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(120),
+            axum::body::to_bytes(view.into_body(), usize::MAX),
+        )
+        .await;
+        assert!(ended.is_ok(), "the view of a control node cut off from its majority did not end");
+        // A new view asked of it is refused, so the worker calls another control node.
+        let refused = serve(State(shared.clone()), ConnectInfo(from_worker())).await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let text = axum::body::to_bytes(refused.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&text).contains("cut off from the store's majority"));
     }
 
     /// A line that comes in pieces is searched once: each piece is searched from where the last
