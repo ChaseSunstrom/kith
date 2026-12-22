@@ -223,22 +223,63 @@ kinds! {
     KubeObject: KubeObjectSpec, namespaced, "A Kubernetes object kept as it was sent, which nothing in kith reads";
 }
 
-/// Where kithd listens and `kith` connects: `$KITH_SOCKET`, else
-/// `/run/kith/kithd.sock` for root, else `$XDG_RUNTIME_DIR/kith/kithd.sock`.
-pub fn default_socket() -> Option<std::path::PathBuf> {
-    let env = |name: &str| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-    };
-    if let Some(path) = env("KITH_SOCKET") {
+/// Where kithd listens and `kith` connects: `$KITH_SOCKET`, else `/run/kith/kithd.sock` for root, else
+/// `$XDG_RUNTIME_DIR/kith/kithd.sock`. `root` is whether the process runs as uid 0: the caller says so
+/// (this crate has no uid of its own), and it is the same test kithd's `memory_dir` makes.
+pub fn default_socket(root: bool) -> Option<std::path::PathBuf> {
+    let var = |name: &str| std::env::var_os(name);
+    socket_choice(
+        root,
+        var("KITH_SOCKET"),
+        var("XDG_RUNTIME_DIR"),
+        std::fs::metadata("/run").is_ok(),
+    )
+}
+
+/// [`default_socket`]'s choice, from its inputs. Root's comes before `$XDG_RUNTIME_DIR`: a root login
+/// session (pam_systemd) has that variable, a kithd run as a system service has not, and the two must
+/// agree on the socket (T-1466 audit: `kith` as root looked in root's runtime directory). An empty
+/// variable is no value.
+fn socket_choice(
+    root: bool,
+    kith_socket: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+    run_exists: bool,
+) -> Option<std::path::PathBuf> {
+    let set = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if let Some(path) = set(kith_socket) {
         return Some(path);
     }
-    // Root has no XDG_RUNTIME_DIR under systemd's system manager.
-    match env("XDG_RUNTIME_DIR") {
-        Some(dir) => Some(dir.join("kith/kithd.sock")),
-        None => std::fs::metadata("/run").ok().map(|_| "/run/kith/kithd.sock".into()),
+    if root {
+        return Some("/run/kith/kithd.sock".into());
     }
+    match set(runtime) {
+        Some(dir) => Some(dir.join("kith/kithd.sock")),
+        None => run_exists.then(|| "/run/kith/kithd.sock".into()),
+    }
+}
+
+/// The socket root had before the root rule: `$XDG_RUNTIME_DIR/kith/kithd.sock`, for root with no
+/// `KITH_SOCKET`. A kithd started before the move may still serve it (review 5): kithd does not start beside
+/// it, and `kith` names it when the new path does not answer.
+pub fn previous_root_socket(root: bool) -> Option<std::path::PathBuf> {
+    previous_choice(
+        root,
+        std::env::var_os("KITH_SOCKET"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
+fn previous_choice(
+    root: bool,
+    kith_socket: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let set = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if !root || set(kith_socket).is_some() {
+        return None;
+    }
+    set(runtime).map(|dir| dir.join("kith/kithd.sock"))
 }
 
 /// Look a kind up by name, ignoring case (`workload` finds `Workload`).

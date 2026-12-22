@@ -6,12 +6,19 @@ directory is refused.
 
 | Setting | Flag, env | Default |
 |---|---|---|
-| Socket | `--socket`, `KITH_SOCKET` | `$XDG_RUNTIME_DIR/kith/kithd.sock` |
+| Socket | `--socket`, `KITH_SOCKET` | `/run/kith/kithd.sock` as root, else `$XDG_RUNTIME_DIR/kith/kithd.sock` |
 | State directory | `--state`, `KITH_STATE` | `~/.local/state/kith/raft` |
 | How long `kith` waits (a change that timed out may still have been applied) | `--timeout`, `KITH_TIMEOUT` (s) | 30 |
 | How long an unused image is kept | `--image-grace` (s) | a day |
 | State disk kept free | `--storage-reserve` (bytes) | as root: 5% of the disk, at most 1 GiB; else 0 |
 | Log file size before it is moved aside | `--log-cap` (bytes) | 10 MiB |
+
+**After the socket moved (root).** Root's default socket is `/run/kith/kithd.sock`, which it was not before
+(it was `$XDG_RUNTIME_DIR/kith/kithd.sock` when a root login session had that variable). A kithd that was
+started before this change and still runs keeps serving the old path: restart it, then `kith` finds it.
+`kith` names the old path when the new one does not answer, and a new kithd will not start beside a kithd
+on it, unless `--socket` is given. A kithd that root runs only inside a user namespace (`unshare -r`) and that is started without
+`--socket` or `KITH_SOCKET` needs `/run/kith` to be writable; pass `--socket` there.
 
 - **The store** is a log synced to disk before a change is answered, plus a snapshot now and then:
   the store a cluster uses, with this node as its only member. `kith --store FILE` edits a plain

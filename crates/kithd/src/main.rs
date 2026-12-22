@@ -129,7 +129,7 @@ struct Args {
     /// Where the store, images and logs live [default: $XDG_STATE_HOME/kith, or /var/lib/kith as root]
     #[arg(long, env = "KITH_STATE", value_name = "DIR")]
     state: Option<PathBuf>,
-    /// Socket to serve the API on [default: $XDG_RUNTIME_DIR/kith/kithd.sock]
+    /// Socket to serve the API on [default: /run/kith/kithd.sock as root, else $XDG_RUNTIME_DIR/kith/kithd.sock]
     #[arg(long, env = "KITH_SOCKET", value_name = "PATH")]
     socket: Option<PathBuf>,
     /// Bytes of output kept per unit and stream before the file is moved aside (one old copy is kept)
@@ -1061,12 +1061,24 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     let socket = args
         .socket
         .clone()
-        .or_else(kith_api::default_socket)
+        .or_else(|| kith_api::default_socket(nix::unistd::getuid().is_root()))
         .ok_or("no socket path: set --socket")?;
     let fail = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
 
     if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
         return Err(format!("another kithd is already serving {}", socket.display()));
+    }
+    // A kithd started before root's socket moved may still serve the old path (review 5): do not run beside it.
+    // Only when --socket is not given: a path that is asked for is the user's own choice (second review).
+    if args.socket.is_none()
+        && let Some(old) = kith_api::previous_root_socket(nix::unistd::getuid().is_root())
+        && older_kithd_serves(&old, &socket)
+    {
+        return Err(format!(
+            "another kithd is already serving {} (root's socket moved to {}): restart that kithd, then start this one",
+            old.display(),
+            socket.display()
+        ));
     }
     if let Some(dir) = socket.parent() {
         // Owner-only: until RBAC exists, reaching the socket is the permission check.
@@ -1607,6 +1619,65 @@ async fn say_serves(shared: Arc<Shared>, mine: Vec<(&str, serde_json::Value)>, m
             () = rest => {}
             _ = stopping.changed() => return,
         }
+    }
+}
+
+/// Whether a kithd started at `new` must not start because a kithd still serves `old`, the socket root had
+/// before the move (review, K-06): only a listener that answers there counts. A socket file that nothing
+/// listens on is no kithd, and a missing file is none either.
+fn older_kithd_serves(old: &std::path::Path, new: &std::path::Path) -> bool {
+    old != new && std::os::unix::net::UnixStream::connect(old).is_ok()
+}
+
+#[cfg(test)]
+mod older_socket_tests {
+    use super::older_kithd_serves;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+
+    fn dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kithd-older-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn older_socket_with_a_live_listener_refuses() {
+        let dir = dir("live");
+        let (old, new) = (dir.join("old.sock"), dir.join("new.sock"));
+        let _listener = UnixListener::bind(&old).unwrap();
+        assert!(
+            older_kithd_serves(&old, &new),
+            "a live listener at the old path did not refuse"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_socket_file_with_no_listener_starts() {
+        let dir = dir("stale");
+        let (old, new) = (dir.join("old.sock"), dir.join("new.sock"));
+        // Bound and dropped: the file stays, and nothing listens on it.
+        drop(UnixListener::bind(&old).unwrap());
+        assert!(old.exists());
+        assert!(
+            !older_kithd_serves(&old, &new),
+            "a socket file with no listener refused the start"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_socket_missing_file_starts() {
+        let dir = dir("missing");
+        let (old, new) = (dir.join("old.sock"), dir.join("new.sock"));
+        assert!(!old.exists());
+        assert!(
+            !older_kithd_serves(&old, &new),
+            "a missing old socket refused the start"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

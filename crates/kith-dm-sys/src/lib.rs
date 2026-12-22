@@ -2665,6 +2665,25 @@ mod tests {
         assert_eq!(got.unwrap(), vec![7; FORKED_MOST]);
     }
 
+    /// T-1466: a child that someone else reaped before `collect` is ECHILD, and `collect` says so at
+    /// once, not at its deadline. The test waits on the exact pid, so no other test's child is touched.
+    #[test]
+    fn forked_collect_says_echild_when_the_child_was_reaped_before() {
+        let _children = children();
+        let child = fork_start(|| vec![1]).unwrap();
+        let mut status = 0;
+        // SAFETY: waitpid on this process's own child, the pid `fork_start` returned above.
+        assert_eq!(unsafe { libc::waitpid(child.pid, &mut status, 0) }, child.pid);
+        let started = std::time::Instant::now();
+        let err = child.collect(Duration::from_secs(30)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECHILD), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited {:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn forked_gives_nothing_where_the_child_panicked() {
         let _children = children();
