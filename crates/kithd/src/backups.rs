@@ -955,6 +955,20 @@ pub(crate) fn patch_failed_fields(why: &str, now: u64, was_oversize: bool) -> Va
     fields
 }
 
+/// Writes the status of a Backup whose own Patch was refused or failed, through `submit`: first with the
+/// fields of [`patch_failed_fields`]; when that is refused and it named `oversize` (a leader built before
+/// the field refuses the whole Patch), with `message` and `tried` alone, which every build takes. `false`
+/// when neither landed.
+async fn write_failed<T, E, Fut>(why: &str, now: u64, was_oversize: bool, mut submit: impl FnMut(Value) -> Fut) -> bool
+where
+    Fut: Future<Output = std::result::Result<T, E>>,
+{
+    if submit(patch_failed_fields(why, now, was_oversize)).await.is_ok() {
+        return true;
+    }
+    was_oversize && submit(patch_failed_fields(why, now, false)).await.is_ok()
+}
+
 /// Sends the archive `blob` of `size` bytes as `object` in one PUT, unless it is over `limit`:
 /// refused before any PUT is sent.
 async fn upload(
@@ -1111,6 +1125,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
         let mut expired = Vec::new();
         while let Some((mut job, made)) = work.next().await {
             let mut remove = Vec::new();
+            let refusal = made.as_ref().err().map(|e| e.why.clone());
             let fields = match made {
                 Ok(new) => {
                     let keep = job.spec.keep.map_or(KEEP, |keep| keep as usize);
@@ -1133,10 +1148,15 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             if let Err(e) = shared.submit(Command::Patch { statuses }).await {
                 eprintln!("kithd: backup {}: its status was not written: {e}", job.key);
                 // (Refused whole, as a worker's that names a blob another node made is: said
-                // on it and tried again later, not made anew each round.)
-                let failed = patch_failed_fields(&e.to_string(), now, job.oversize);
-                let statuses = vec![(job.key.clone(), failed.as_object().expect("an object").clone())];
-                if shared.submit(Command::Patch { statuses }).await.is_err() {
+                // on it and tried again later, not made anew each round. The reason said is the
+                // archive's own when it was not made, not the refusal of the status.)
+                let why = refusal.unwrap_or_else(|| e.to_string());
+                let written = write_failed(&why, now, job.oversize, |fields| {
+                    let statuses = vec![(job.key.clone(), fields.as_object().expect("an object").clone())];
+                    shared.submit(Command::Patch { statuses })
+                })
+                .await;
+                if !written {
                     checked = 0;
                 }
             } else if !remove.is_empty() {
@@ -1713,6 +1733,40 @@ mod tests {
         let ats: Vec<u64> = now_kept.iter().map(|e| e["at"].as_u64().unwrap()).collect();
         assert_eq!(ats, [1, 3]);
         assert!(gone.is_empty(), "the good copy is let go: {gone:?}");
+    }
+
+    /// An older leader refuses a whole Patch that names `oversize` (the field it does not know). When the
+    /// mark was set, the failed-status write must still land: first with `oversize` cleared, then with
+    /// `message` and `tried` alone, which every build takes. Otherwise `tried` is never stored and the
+    /// archive is made again each round (T-1762 review, K-14).
+    #[tokio::test]
+    async fn a_failed_backup_status_lands_past_an_older_leader_that_refuses_oversize() {
+        let sent = std::sync::Mutex::new(Vec::new());
+        let landed = write_failed("the archive is too big", 2000, true, |fields: Value| {
+            let older_leader_refuses = fields.get("oversize").is_some();
+            sent.lock().unwrap().push(fields);
+            async move { if older_leader_refuses { Err("refused") } else { Ok(()) } }
+        })
+        .await;
+        let sent = sent.into_inner().unwrap();
+        assert!(landed, "{sent:?}");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1], json!({ "message": "the archive is too big", "tried": 2000 }));
+    }
+
+    #[tokio::test]
+    async fn a_failed_backup_status_is_written_once_when_the_leader_takes_it() {
+        let sent = std::sync::Mutex::new(Vec::new());
+        let landed = write_failed("the archive is too big", 2000, false, |fields: Value| {
+            sent.lock().unwrap().push(fields);
+            async { Ok::<(), &str>(()) }
+        })
+        .await;
+        assert!(landed);
+        assert_eq!(
+            sent.into_inner().unwrap(),
+            vec![json!({ "message": "the archive is too big", "tried": 2000 })]
+        );
     }
 
     #[tokio::test]
