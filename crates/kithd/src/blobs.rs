@@ -453,10 +453,18 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let mut scrub = Scrub::default();
     // The blobs a Blob has named since this kithd started.
     let mut named_once: BTreeSet<String> = BTreeSet::new();
+    // The copies a round started, which run beside the rounds: one at a time, and ended when this
+    // node stops.
+    let mut fetching: Option<tokio::task::JoinHandle<String>> = None;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(ROUND) => {}
-            _ = stopping.changed() => return,
+            _ = stopping.changed() => {
+                if let Some(task) = fetching.take() {
+                    task.abort();
+                }
+                return;
+            }
         }
         let (wants, addresses, workers) = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -496,10 +504,24 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         for name in removes {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        let mut saying = match &shared.cluster {
-            Some(cluster) => fetch_many(&cluster.client, &dir, &addresses, fetches).await,
+        // (A copy that is still going says nothing new: what it says comes when it ends. Its
+        // round does not wait for it, so what this node holds is said at each round meanwhile.)
+        let mut saying = match fetching.take() {
+            Some(task) if task.is_finished() => task.await.unwrap_or_else(|e| e.to_string()),
+            Some(task) => {
+                fetching = Some(task);
+                said.clone()
+            }
             None => String::new(),
         };
+        if fetching.is_none()
+            && let Some(cluster) = &shared.cluster
+        {
+            let (client, copies_dir, addresses) = (cluster.client.clone(), dir.clone(), addresses.clone());
+            fetching = Some(tokio::spawn(async move {
+                fetch_many(&client, &copies_dir, &addresses, fetches).await
+            }));
+        }
         // Read again, and nothing awaited from here to the removals: a Blob put while this
         // node was fetching is seen, and so is what the others said meanwhile.
         let wants = self::wants(&shared.store.lock().expect("a handler panicked holding the store").store);
@@ -1433,5 +1455,26 @@ mod tests {
             "the later caller did not ask again"
         );
         let _ = std::fs::remove_dir_all(dir(&shared));
+    }
+
+    /// A copy that stalls does not hold up the node's round: the round ends with the node's stop
+    /// while the copy waits on its second half, where the round used to wait for the copy itself.
+    #[tokio::test]
+    async fn a_slow_copy_does_not_hold_up_stopping_the_node() {
+        let (shared, first, holder) = copier("copy-stop-meanwhile").await;
+        let dir = dir(&shared);
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), stopping));
+        tokio::time::timeout(Duration::from_secs(30), holder.started.notified())
+            .await
+            .expect("the copy of the first blob began");
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), looping)
+            .await
+            .expect("the round ends with the node's stop, not with the copy")
+            .unwrap();
+        assert!(!dir.join(&first).exists(), "the slow copy has not ended");
+        holder.gate.send_replace(true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
