@@ -421,6 +421,26 @@ impl Resource {
                 ));
             }
         }
+        // The refusals a new resource alone meets, kept out of `check`, which replay runs again:
+        // a stored one an older binary logged is applied as it was, and the readers are safe for it.
+        match self.kind.as_str() {
+            "Device" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::DeviceSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            "Cluster" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::ClusterSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            "KindDefinition" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::KindDefinitionSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            _ => {}
+        }
         self.metadata
             .namespace
             .as_deref()

@@ -1728,6 +1728,31 @@ pub fn ntp_server(word: &str) -> Option<std::net::SocketAddr> {
         .filter(|server: &SocketAddr| server.port() != 0)
 }
 
+impl ClusterSpec {
+    /// What a new Cluster must meet beyond its shape (`Resource::submitted`, not `check`: replay
+    /// runs `check` again and takes a stored one as it was). The LAN CA signs for these names in
+    /// every phone's trust, so a public domain must not be one: a single label is a whole
+    /// top-level domain, and a public suffix is many sites.
+    pub fn submitted(&self) -> Result<(), String> {
+        for domain in &self.lan_domains {
+            let domain = domain.to_ascii_lowercase();
+            if !domain.contains('.') && !LAN_DOMAINS.contains(&domain.as_str()) {
+                return Err(format!(
+                    "spec.lanDomains: `{domain}` is a single label, which would let the LAN CA sign for a whole \
+                     public top-level domain: name a domain you own, like `home.example` (or one of {LAN_DOMAINS:?})"
+                ));
+            }
+            if PUBLIC_SUFFIXES.contains(&domain.as_str()) {
+                return Err(format!(
+                    "spec.lanDomains: `{domain}` is a public suffix, under which the LAN CA would sign for \
+                     every site: name a domain you own, like `home.example`"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Spec for ClusterSpec {
     fn check(&self) -> Result<(), String> {
         if let Some(ntp) = self.ntp.as_deref().filter(|ntp| ntp_server(ntp).is_none()) {
@@ -1748,20 +1773,6 @@ impl Spec for ClusterSpec {
             if let Some(zone) = RESERVED_ZONES.iter().find(|zone| under_zone(&domain, zone)) {
                 return Err(format!(
                     "spec.lanDomains: `{domain}` is under `{zone}`, a zone of the cluster's own"
-                ));
-            }
-            // The LAN CA signs for these names in every phone's trust, so a public domain must not
-            // be one: a single label is a whole top-level domain, and a public suffix is many sites.
-            if !domain.contains('.') && !LAN_DOMAINS.contains(&domain.as_str()) {
-                return Err(format!(
-                    "spec.lanDomains: `{domain}` is a single label, which would let the LAN CA sign for a whole \
-                     public top-level domain: name a domain you own, like `home.example` (or one of {LAN_DOMAINS:?})"
-                ));
-            }
-            if PUBLIC_SUFFIXES.contains(&domain.as_str()) {
-                return Err(format!(
-                    "spec.lanDomains: `{domain}` is a public suffix, under which the LAN CA would sign for \
-                     every site: name a domain you own, like `home.example`"
                 ));
             }
         }
@@ -2142,18 +2153,31 @@ impl Spec for BackupSpec {
     }
 }
 
+impl KindDefinitionSpec {
+    /// What a new KindDefinition must meet beyond its shape (`Resource::submitted`, not `check`:
+    /// replay runs `check` again, and an older binary logged one of these). A kind named as a
+    /// pseudo-right would be granted that right by a role, so none may take one.
+    pub fn submitted(&self) -> Result<(), String> {
+        match RESERVED_RIGHTS
+            .iter()
+            .find(|right| right.eq_ignore_ascii_case(&self.kind))
+        {
+            Some(right) => Err(format!("kind: `{}` is reserved for the `{right}` right", self.kind)),
+            None => Ok(()),
+        }
+    }
+}
+
 impl Spec for KindDefinitionSpec {
     fn check(&self) -> Result<(), String> {
         kind_name(&self.kind).map_err(|e| format!("kind: {e}"))?;
         if let Some(own) = crate::kind(&self.kind) {
             return Err(format!("kind: `{}` is one of kith's own kinds", own.kind));
         }
-        // The pseudo-rights a role grants by name: a kind of one of their names would be granted them.
-        if let Some(right) = RESERVED_RIGHTS
-            .iter()
-            .find(|right| right.eq_ignore_ascii_case(&self.kind))
-        {
-            return Err(format!("kind: `{}` is reserved for the `{right}` right", self.kind));
+        // The role resource `Audit` is what lets a role read the audit log: a kind of that
+        // name would be granted it.
+        if self.kind.eq_ignore_ascii_case("Audit") {
+            return Err(format!("kind: `{}` is reserved for the audit log", self.kind));
         }
         let own = self.group == "kith.dev" || self.group.ends_with(".kith.dev");
         if own || !self.group.contains('.') || !dns_name(&self.group) || self.group != self.group.to_ascii_lowercase() {
@@ -3072,11 +3096,24 @@ pub const AUDIT: &str = "Audit";
 /// The right to run a container with its seccomp filter off, by the pseudo-kind `Unconfined`.
 pub const UNCONFINED: &str = "Unconfined";
 
-/// The domains a Cluster's `spec.lanDomains` names, lower case; [`LAN_DOMAINS`] where it names none.
+/// Whether a `spec.lanDomains` entry (lower case) is one the LAN CA must never sign for: a single
+/// label that is no LAN domain, or a public suffix. [`ClusterSpec::submitted`] refuses it; replay
+/// may hold one an older binary logged, so the readers leave it out ([`lan_domains`]).
+pub fn public_domain(domain: &str) -> bool {
+    (!domain.contains('.') && !LAN_DOMAINS.contains(&domain)) || PUBLIC_SUFFIXES.contains(&domain)
+}
+
+/// The domains a Cluster's `spec.lanDomains` names, lower case, without any public one (a stored
+/// one is not read); [`LAN_DOMAINS`] where it names none, or only public ones.
 pub fn lan_domains(named: &[String]) -> Vec<String> {
-    match named.is_empty() {
+    let kept: Vec<String> = named
+        .iter()
+        .map(|d| d.to_ascii_lowercase())
+        .filter(|d| !public_domain(d))
+        .collect();
+    match kept.is_empty() {
         true => LAN_DOMAINS.iter().map(|d| d.to_string()).collect(),
-        false => named.iter().map(|d| d.to_ascii_lowercase()).collect(),
+        false => kept,
     }
 }
 
@@ -3277,18 +3314,31 @@ pub fn pci_address(path: &str) -> Option<&str> {
     shaped.then_some(address)
 }
 
+impl DeviceSpec {
+    /// What a new device must meet beyond its shape (`Resource::submitted`, not `check`: replay
+    /// runs `check` again, and takes a stored one as it was). A pci device is the sysfs directory
+    /// of a PCI device, and has no device node.
+    pub fn submitted(&self) -> Result<(), String> {
+        if self.class != DeviceClass::Pci {
+            return Ok(());
+        }
+        if !self.nodes.is_empty() {
+            return Err("spec.nodes: a pci device has no device node".into());
+        }
+        match self.path.as_deref().map(pci_address) {
+            Some(Some(_)) => Ok(()),
+            _ => {
+                Err("spec.path: expected a PCI device's sysfs directory, like /sys/bus/pci/devices/0000:01:00.0".into())
+            }
+        }
+    }
+}
+
 impl Spec for DeviceSpec {
     fn check(&self) -> Result<(), String> {
+        // (A pci device's path is no /dev path: `submitted` says what it is.)
         if self.class == DeviceClass::Pci {
-            if !self.nodes.is_empty() {
-                return Err("spec.nodes: a pci device has no device node".into());
-            }
-            return match self.path.as_deref().map(pci_address) {
-                Some(Some(_)) => Ok(()),
-                _ => Err(
-                    "spec.path: expected a PCI device's sysfs directory, like /sys/bus/pci/devices/0000:01:00.0".into(),
-                ),
-            };
+            return Ok(());
         }
         if self.path.as_deref().is_some_and(|path| !device_path(path)) {
             return Err("spec.path: expected a plain path under /dev/".into());
