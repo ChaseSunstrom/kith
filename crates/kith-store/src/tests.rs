@@ -2404,19 +2404,40 @@ fn every_command_has_a_format() {
         "{} is not checked in",
         fixture.display()
     );
+    // A mark is what raises the format of an empty store (found by that, so that one added is held to
+    // this unasked). It brings its own format, and all below it with it: every lower mark run after it
+    // changes nothing. (Format 7's mark, once it is in, fails this until MarkHooks runs it.)
+    let raised = |mark: &Command| {
+        let mut store = Store::default();
+        let _ = run(&mut store, mark.clone());
+        store
+    };
+    let marks: Vec<&Command> = samples.iter().filter(|c| crate::format_of(&raised(c)) > 1).collect();
+    let formats_marked: Vec<u32> = marks.iter().map(|mark| came_in(mark)).collect();
+    let wanted: std::collections::BTreeSet<u32> = samples.iter().map(came_in).filter(|format| *format > 1).collect();
+    assert_eq!(
+        formats_marked,
+        wanted.into_iter().collect::<Vec<_>>(),
+        "each format has its one mark, in order"
+    );
+    for (at, mark) in marks.iter().enumerate() {
+        let store = raised(mark);
+        assert_eq!(crate::format_of(&store), came_in(mark), "{mark:?}");
+        for lower in &marks[..at] {
+            let mut again = store.clone();
+            run(&mut again, (*lower).clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&again).unwrap(),
+                serde_json::to_value(&store).unwrap(),
+                "{mark:?} does not bring in what {lower:?} does: it must run the mark before it"
+            );
+        }
+        // (And no two marks leave the same store: a replica that lost one is not taken for the same.)
+        assert!(marks[..at].iter().all(|lower| raised(lower) != store), "{mark:?}");
+    }
     // The log's own mark for each of the marks says the same format.
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
-    for mark in samples.iter().filter(|c| {
-        matches!(
-            c,
-            Command::Mark
-                | Command::MarkSigned
-                | Command::MarkChecked
-                | Command::MarkTimed
-                | Command::MarkGuarded
-                | Command::MarkHooks
-        )
-    }) {
+    for mark in marks {
         let scratch = Scratch::new();
         std::fs::write(scratch.0.join("snapshot.json"), r#"{"format":1}"#).unwrap();
         let log = Log::open(&scratch.0.join("log.redb")).unwrap();
