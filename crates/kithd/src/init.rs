@@ -856,6 +856,7 @@ impl Boot {
                 self.name.clone(),
                 got(self.dns, false, index),
                 way_of(index, false),
+                move || held().holds_way(index),
                 |_| Ok(()),
                 move || let_go_of_way(index),
             );
@@ -1035,13 +1036,10 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
         // late card's way out gives way to it: the one the kernel was given is the one kept, and
         // what this card did not set is not held.)
         let gave = Has {
-            way: lease.router.is_some() && (late || held.way_for(index, false)),
+            way: way_from_lease(&mut held, index, late, lease.router.is_some()),
             dns: !servers.is_empty(),
             ntp: !lease.ntp.is_empty() || lease.router.is_some(),
         };
-        if gave.way && !late {
-            held.take_from_late(index);
-        }
         if may.ntp {
             crate::clock::learn(&lease.ntp, lease.router.filter(|_| may.way && gave.way));
         }
@@ -1185,6 +1183,49 @@ fn way_of(index: u32, late: bool) -> impl Fn() -> bool + Send + 'static {
     move || held().way_for(index, late)
 }
 
+/// Whether a lease of card `index` with a router sets the way out, recorded in the held table: the
+/// way out where the card may have it (see [`Held::way_for`]). A boot card's takes it from the late
+/// cards that held it.
+fn way_from_lease(held: &mut Held, index: u32, late: bool, router: bool) -> bool {
+    let way = router && held.way_for(index, late);
+    if way && !late {
+        held.take_from_late(index);
+    }
+    way
+}
+
+/// The cards that hold the way out but have had no carrier for two scans in a row, and so let it go
+/// (`missed` counts each card's scans without one). The card of the command line keeps its gateway.
+fn cards_to_let_go(
+    held: &Held,
+    cards: &[kith_mesh::Card],
+    fixed: Option<[u8; 6]>,
+    carrier: impl Fn(&str) -> bool,
+    missed: &mut std::collections::BTreeMap<u32, u32>,
+) -> Vec<u32> {
+    // (A card that is gone, or has its carrier, or holds nothing, starts again from none.)
+    missed.retain(|index, _| cards.iter().any(|card| card.index == *index));
+    let mut due = Vec::new();
+    for card in cards {
+        let holder = held.holds_way(card.index) && Some(card.mac) != fixed;
+        if !holder || carrier(&card.name) {
+            missed.remove(&card.index);
+            continue;
+        }
+        let scans = missed.entry(card.index).or_insert(0);
+        *scans += 1;
+        if *scans >= NO_CARRIER_SCANS {
+            missed.remove(&card.index);
+            due.push(card.index);
+        }
+    }
+    due
+}
+
+/// How many scans in a row a card holding the way out must have no carrier before it lets go of it:
+/// a cable that flaps for a scan is not a reason to move the route.
+const NO_CARRIER_SCANS: u32 = 2;
+
 /// A card gave up the way out it held (its lease ran out, or its cable went, the card in place):
 /// another card may have it now, and asks for its lease at once, not at its renewal.
 fn let_go_of_way(index: u32) {
@@ -1298,6 +1339,8 @@ async fn rescan(
 ) {
     // (Said once each: a card that cannot come up, or a listing that fails, is tried every scan.)
     let (mut cannot, mut listing) = (std::collections::HashSet::<u32>::new(), false);
+    // (The scans in a row each card has had no carrier, while it holds the way out.)
+    let mut missed = std::collections::BTreeMap::<u32, u32>::new();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         name_pending();
@@ -1332,11 +1375,9 @@ async fn rescan(
         // run on for a day, and the cards that were not let have it would wait for it. The card
         // of the command line keeps its gateway.
         let fixed_mac = fixed.as_ref().map(|fixed| fixed.mac);
-        for card in found
-            .iter()
-            .filter(|card| Some(card.mac) != fixed_mac && !has_carrier(&card.name))
-        {
-            let_go_of_way(card.index);
+        let due = cards_to_let_go(&held(), &found, fixed_mac, has_carrier, &mut missed);
+        for index in due {
+            let_go_of_way(index);
         }
         cannot.retain(|index| found.iter().any(|card| card.index == *index));
         for card in late(&seen, &found, physical) {
@@ -1376,6 +1417,7 @@ async fn rescan(
                 name.clone(),
                 got(dns, true, index),
                 way_of(index, true),
+                move || held().holds_way(index),
                 admit,
                 move || let_go_of_way(index),
             );
@@ -2257,6 +2299,181 @@ mod tests {
             !fixed_gave(gateway, false, false).way,
             "a refused address's gateway is not the way out"
         );
+    }
+
+    /// A DHCP card as the held table and the carrier check see it.
+    fn dhcp_card(index: u32) -> kith_mesh::Card {
+        kith_mesh::Card {
+            index,
+            name: format!("card{index}"),
+            mac: [index as u8; 6],
+        }
+    }
+
+    /// A lease with `router` (the card's address is not what the way out is about).
+    fn lease_of(router: Option<Ipv4Addr>) -> crate::dhcp::Lease {
+        crate::dhcp::Lease {
+            address: Ipv4Addr::new(10, 0, 0, 9),
+            bits: 24,
+            router,
+            dns: Vec::new(),
+            ntp: Vec::new(),
+            server: Ipv4Addr::new(10, 0, 0, 1),
+            secs: 3600,
+        }
+    }
+
+    /// One answer of card `index` as `keep` and `got` make it: told when `answer_tells` says so, and
+    /// then the way out the held table records for the card. Whether it was told.
+    fn answer(
+        held: &mut Held,
+        index: u32,
+        late: bool,
+        had: &mut Option<crate::dhcp::Lease>,
+        lease: &crate::dhcp::Lease,
+    ) -> bool {
+        let way = held.way_for(index, late);
+        let holds = held.holds_way(index);
+        let told = crate::dhcp::answer_tells(had.as_ref(), lease, way, holds);
+        *had = Some(lease.clone());
+        if told {
+            let way = way_from_lease(held, index, late, lease.router.is_some());
+            held.add(index, Has { way, ..Has::default() });
+        }
+        told
+    }
+
+    /// How a card loses the way out it held: two scans without its carrier (`rescan`'s), or its lease
+    /// running out (`keep`'s `lost`).
+    #[derive(Clone, Copy, Debug)]
+    enum Gone {
+        Carrier,
+        Expiry,
+    }
+
+    fn let_go(
+        held: &mut Held,
+        missed: &mut std::collections::BTreeMap<u32, u32>,
+        cards: &[kith_mesh::Card],
+        gone: Gone,
+        index: u32,
+    ) {
+        match gone {
+            Gone::Expiry => {
+                held.release_way(index);
+            }
+            Gone::Carrier => {
+                for _ in 0..2 {
+                    let without = format!("card{index}");
+                    let due = cards_to_let_go(held, cards, None, |name: &str| name != without, missed);
+                    for due in due {
+                        held.release_way(due);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn init_a_card_without_carrier_lets_go_of_the_way_out_on_the_second_scan_in_a_row() {
+        let mut held = Held::default();
+        held.add(
+            2,
+            Has {
+                way: true,
+                ..Has::default()
+            },
+        );
+        let cards = [dhcp_card(2)];
+        let mut missed = std::collections::BTreeMap::new();
+        let (none, some) = (|_: &str| false, |_: &str| true);
+        assert!(
+            cards_to_let_go(&held, &cards, None, none, &mut missed).is_empty(),
+            "one scan is not enough"
+        );
+        assert!(cards_to_let_go(&held, &cards, None, some, &mut missed).is_empty());
+        // (A flap of one scan does not count: the count starts again.)
+        assert!(cards_to_let_go(&held, &cards, None, none, &mut missed).is_empty());
+        assert_eq!(cards_to_let_go(&held, &cards, None, none, &mut missed), vec![2]);
+        // The card of the command line keeps its gateway, whatever its carrier.
+        let mut missed = std::collections::BTreeMap::new();
+        for _ in 0..3 {
+            assert!(cards_to_let_go(&held, &cards, Some([2; 6]), none, &mut missed).is_empty());
+        }
+        // A card that does not hold the way out is never let go of it.
+        let none_held = Held::default();
+        for _ in 0..3 {
+            assert!(cards_to_let_go(&none_held, &cards, None, none, &mut missed).is_empty());
+        }
+    }
+
+    #[test]
+    fn init_a_card_that_lost_its_way_out_is_told_back_only_where_nobody_holds_it() {
+        let gateway = Ipv4Addr::new(10, 0, 0, 1);
+        for gone in [Gone::Carrier, Gone::Expiry] {
+            // One card: it loses the way out and gets it back with the same lease.
+            let (mut held, mut missed, mut had) = (Held::default(), std::collections::BTreeMap::new(), None);
+            let lease = lease_of(Some(gateway));
+            assert!(answer(&mut held, 2, false, &mut had, &lease));
+            let_go(&mut held, &mut missed, &[dhcp_card(2)], gone, 2);
+            assert!(!held.holds_way(2), "{gone:?}: let go");
+            assert!(answer(&mut held, 2, false, &mut had, &lease), "{gone:?}: told again");
+            assert!(held.holds_way(2), "{gone:?}: recorded as the holder again");
+
+            // Two boot cards: 2 holds the way out, 3 is refused it. When 2 lets go, 3 takes it, and
+            // 2 coming back with the same lease is refused.
+            let (mut held, mut missed) = (Held::default(), std::collections::BTreeMap::new());
+            let cards = [dhcp_card(2), dhcp_card(3)];
+            let (mut had2, mut had3) = (None, None);
+            answer(&mut held, 2, false, &mut had2, &lease);
+            answer(&mut held, 3, false, &mut had3, &lease);
+            assert!(!held.holds_way(3), "{gone:?}: a second boot card is refused");
+            let_go(&mut held, &mut missed, &cards, gone, 2);
+            assert!(
+                answer(&mut held, 3, false, &mut had3, &lease),
+                "{gone:?}: the other card asks at once"
+            );
+            assert!(held.holds_way(3) && !held.holds_way(2));
+            assert!(
+                !answer(&mut held, 2, false, &mut had2, &lease),
+                "{gone:?}: 2 back is not told"
+            );
+            assert!(!held.holds_way(2), "{gone:?}: 2 back does not take it from 3");
+
+            // A boot card and a late card: the late card is refused while the boot card holds it;
+            // when the boot card lets go, the late card has it; the boot card's return takes it back.
+            let (mut held, mut missed) = (Held::default(), std::collections::BTreeMap::new());
+            let cards = [dhcp_card(2), dhcp_card(9)];
+            let (mut had2, mut had9) = (None, None);
+            answer(&mut held, 2, false, &mut had2, &lease);
+            answer(&mut held, 9, true, &mut had9, &lease);
+            assert!(!held.holds_way(9), "{gone:?}: a late card is refused");
+            let_go(&mut held, &mut missed, &cards, gone, 2);
+            assert!(
+                answer(&mut held, 9, true, &mut had9, &lease),
+                "{gone:?}: the late card has it"
+            );
+            assert!(held.holds_way(9));
+            assert!(
+                answer(&mut held, 2, false, &mut had2, &lease),
+                "{gone:?}: the boot card is told back"
+            );
+            assert!(
+                held.holds_way(2) && !held.holds_way(9),
+                "{gone:?}: the late card no longer holds it"
+            );
+        }
+    }
+
+    #[test]
+    fn init_a_late_card_that_holds_the_way_out_gives_it_to_a_boot_card_that_leases_a_router() {
+        let gateway = Ipv4Addr::new(10, 0, 0, 1);
+        let lease = lease_of(Some(gateway));
+        let (mut held, mut had9, mut had2) = (Held::default(), None, None);
+        assert!(answer(&mut held, 9, true, &mut had9, &lease));
+        assert!(held.holds_way(9));
+        assert!(answer(&mut held, 2, false, &mut had2, &lease));
+        assert!(held.holds_way(2) && !held.holds_way(9));
     }
 
     #[test]
