@@ -627,9 +627,12 @@ impl Copies {
     fn set_round(&mut self, list: Vec<(String, Vec<String>)>) {
         self.list = list;
         self.done.clear();
-        // (In name order: see `refill`.)
-        let wanted = |name: &String| self.list.binary_search_by(|(other, _)| other.cmp(name)).is_ok();
-        self.failed.retain(|name, _| wanted(name));
+    }
+
+    /// Forgets the failures of the names that are not `missing` here any more. (A name can be missing and
+    /// not be in a round's list, while none of its holders can be asked: its failure is not new after.)
+    fn forget_but(&mut self, missing: impl Fn(&str) -> bool) {
+        self.failed.retain(|name, _| missing(name));
     }
 
     /// The failures since this was last asked, as one line. One that goes on is said once, until its
@@ -691,11 +694,14 @@ impl Copies {
                 None => {
                     self.failed.remove(&name);
                 }
-                Some(why) if self.failed.get(&name) != Some(why) => {
-                    self.failed.insert(name.clone(), why.clone());
-                    self.unsaid.push(why.clone());
+                Some(why) => {
+                    // (Without its numbers: how far a slow copy got is another each time.)
+                    let reason: String = why.chars().filter(|c| !c.is_ascii_digit()).collect();
+                    if self.failed.get(&name) != Some(&reason) {
+                        self.failed.insert(name.clone(), reason);
+                        self.unsaid.push(why.clone());
+                    }
                 }
-                Some(_) => {}
             }
             self.done.insert(name);
         }
@@ -736,13 +742,15 @@ fn start_copies(copies: &mut Copies, shared: &Shared, dir: &Path, peers: &BTreeM
 
 /// The fetches with the holders that are `silent` taken out; a fetch with none left is not made.
 fn without_silent(fetches: Vec<(String, Vec<String>)>, silent: &[&str]) -> Vec<(String, Vec<String>)> {
+    asked_of(fetches, |node| !silent.contains(&node))
+}
+
+/// The fetches with only the holders that `may` be asked; a fetch with none left is not made.
+fn asked_of(fetches: Vec<(String, Vec<String>)>, may: impl Fn(&str) -> bool) -> Vec<(String, Vec<String>)> {
     fetches
         .into_iter()
         .filter_map(|(name, from)| {
-            let from: Vec<String> = from
-                .into_iter()
-                .filter(|node| !silent.contains(&node.as_str()))
-                .collect();
+            let from: Vec<String> = from.into_iter().filter(|node| may(node)).collect();
             (!from.is_empty()).then_some((name, from))
         })
         .collect()
@@ -821,8 +829,8 @@ async fn wake(copies: &mut Copies, round_at: tokio::time::Instant, stopping: &mu
     }
 }
 
-/// When the next round is due: `ROUND` after the last one began, or after it ended where it took longer
-/// than that (a write waits for a leader, say), so that there is a pause between any two.
+/// When the next round is due: `ROUND` after the last one began, so two begin at least that far apart;
+/// one that took longer (its write waited for a leader, say) is followed by a whole `ROUND` of pause.
 struct Rounds {
     due: tokio::time::Instant,
     /// A round was given out, and what it did is over when the next wait begins.
@@ -901,6 +909,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         {
             eprintln!("kithd: checking a stored blob: {e}");
         }
+        copies.forget_but(|name| wants.contains_key(name) && !have.contains(name));
         if wants.is_empty() && have.is_empty() && others.is_empty() {
             // (Nothing is wanted: the copies still in flight are not refilled from a list no Blob names.)
             copies.set_round(Vec::new());
@@ -919,7 +928,8 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
             .map(String::as_str)
             .filter(|node: &&str| shared.members.lost_for(node, now).is_some_and(|gone| gone >= AWAY))
             .collect();
-        let fetches = without_silent(fetches, &silent);
+        // (Nor one with no address known: a copy nobody was asked for would end as if it had been made.)
+        let fetches = asked_of(without_silent(fetches, &silent), |node| addresses.contains_key(node));
         // (Let go of at once: what the nodes said of themselves is as fresh as it gets.)
         for name in removes {
             let _ = std::fs::remove_file(dir.join(name));
@@ -2354,12 +2364,56 @@ mod tests {
         }
         let d = || Some("d has no live holder".to_string());
         assert_eq!(said, [d(), None, None, d()]);
-        // (Several at once are one line, and one no longer wanted is new when it is wanted again.)
-        copies.round(Vec::new(), &mut start);
-        copies.round(round_of(&["d"]), &mut start);
-        let ended = copies.tasks.join_next_with_id().await.unwrap();
-        copies.ended(ended);
-        assert_eq!(copies.news(), d());
+        // A round in which nobody can be asked for it does not make it new; one no longer wanted is.
+        for (missing, wanted) in [(true, None), (false, d())] {
+            copies.round(Vec::new(), &mut start);
+            copies.forget_but(|name| missing && name == "d");
+            copies.round(round_of(&["d"]), &mut start);
+            let ended = copies.tasks.join_next_with_id().await.unwrap();
+            copies.ended(ended);
+            assert_eq!(copies.news(), wanted, "still missing: {missing}");
+        }
+    }
+
+    /// A slow copy that is given up again and again is one failure, though it got further each time;
+    /// another reason is another failure.
+    #[tokio::test]
+    async fn a_failure_whose_numbers_change_is_said_once() {
+        let mut copies = Copies::default();
+        let tries = std::cell::Cell::new(0);
+        let mut start = |tasks: &mut tokio::task::JoinSet<CopyEnd>, _name: String, _from: Vec<String>| {
+            tries.set(tries.get() + 1);
+            let why = match tries.get() {
+                tries @ 1..=3 => format!("moved {tries}000 bytes in 300 s (copies at once: {tries})"),
+                _ => "connection refused".to_string(),
+            };
+            tasks.spawn(async move { Err(why) }).id()
+        };
+        let mut said = Vec::new();
+        for _ in 0..5 {
+            copies.round(round_of(&["d"]), &mut start);
+            let ended = copies.tasks.join_next_with_id().await.unwrap();
+            copies.ended(ended);
+            said.extend(copies.news());
+        }
+        assert_eq!(
+            said,
+            ["moved 1000 bytes in 300 s (copies at once: 1)", "connection refused"]
+        );
+    }
+
+    /// A blob whose holder has no address is not fetched at all: a copy that asked nobody would end as
+    /// one that was made.
+    #[test]
+    fn a_fetch_is_not_offered_to_a_holder_with_no_address() {
+        let fetches = vec![
+            ("a".to_string(), vec!["known".to_string(), "unknown".to_string()]),
+            ("b".to_string(), vec!["unknown".to_string()]),
+        ];
+        assert_eq!(
+            asked_of(fetches, |node| node == "known"),
+            [("a".to_string(), vec!["known".to_string()])]
+        );
     }
 
     /// A round that took longer than ROUND (its write waited for a leader) is followed by a whole
