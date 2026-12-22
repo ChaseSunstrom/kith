@@ -604,8 +604,9 @@ async fn download(bucket: &Bucket, object: &str, blobs: &Path, cap: u64) -> Resu
 }
 
 /// The backup in `file` restored into `dir` (see [`unpack`]), to at most `cap` bytes: `base` is the
-/// whole copy it was made against, if it was; with each, whether it was made encrypted. What is made on the way is in `blobs`, and it and the
-/// downloads are gone when the unpack is done or refused.
+/// whole copy it was made against, if it was; with each, whether it was made encrypted. What is
+/// made on the way is in `blobs`, and it and the downloads are gone when the unpack is done or
+/// refused.
 async fn put_back(
     (file, base): ((Held, bool), Option<(Held, bool)>),
     passphrases: Vec<String>,
@@ -1305,9 +1306,11 @@ fn against(backups: &[Value], spec: &BackupSpec) -> Option<u64> {
 }
 
 /// What the list of the pieces of the archive made `at` is kept under: with the Secret it was
-/// encrypted with, since a restore needs one passphrase for both files or has to have kept the other.
-fn pieces_name(at: u64, under: &str) -> String {
-    format!("{at} {under}")
+/// encrypted with (`under`), since a restore needs one passphrase for both files or has to have
+/// kept the other; and with the bucket it went to, since a restore looks for both files in one.
+fn pieces_name(at: u64, under: &str, spec: &BackupSpec) -> String {
+    let bucket = spec.s3.as_ref().map(|s3| (&s3.endpoint, &s3.bucket));
+    format!("{at} {under} {bucket:?}")
 }
 
 /// Removes the lists of the Backups that are not incremental here any more.
@@ -1356,13 +1359,14 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     // (Not of an encrypted Volume: the list, hashes of what is in it, is on this node's own disk.)
     let list = state.join(PIECES).join(&job.namespace).join(&job.name);
     let incremental = job.spec.incremental == Some(true) && !job.dir.encrypted;
+    let spec = job.spec.clone();
     let archived = tokio::task::spawn_blocking(move || {
-        let since = incremental.then(|| crate::delta::recall(&list, &pieces_name(base?, &under)));
+        let since = incremental.then(|| crate::delta::recall(&list, &pieces_name(base?, &under, &spec)));
         let made = file::make(from.held(), &into, secrets.first().map(String::as_str), since)?;
         // (Before the store lists the archive: one it never lists is no archive to make another against.)
         if incremental && !made.partial {
             let kept = std::fs::create_dir_all(list.parent().expect("a namespace's"))
-                .and_then(|()| crate::delta::remember(&list, &pieces_name(at, &under), &made.pieces));
+                .and_then(|()| crate::delta::remember(&list, &pieces_name(at, &under, &spec), &made.pieces));
             if let Err(e) = kept {
                 eprintln!("kithd: {}: the next backup will be whole: {e}", list.display());
             }
@@ -3445,6 +3449,29 @@ mod tests {
         let (all, under) = said(json!({ "a": "other", "passphrase-old": "short", "passphrase": long })).unwrap();
         assert_eq!(all, [long, "short"]);
         assert_ne!(under, said(json!({ "passphrase": long })).unwrap().1);
+    }
+
+    /// Changes are made against a whole copy a restore finds: under one passphrase, in one bucket.
+    #[test]
+    fn a_backup_sent_to_another_bucket_or_under_another_secret_is_made_whole() {
+        let spec = |s3: Value| -> BackupSpec {
+            serde_json::from_value(json!({ "volume": "data", "every": "1h", "s3": s3 })).unwrap()
+        };
+        let to = |endpoint: &str, bucket: &str, prefix: &str| {
+            spec(json!({ "endpoint": endpoint, "bucket": bucket, "prefix": prefix, "secret": "keys" }))
+        };
+        let first = pieces_name(7, "s 1", &to("https://a.example", "one", "x/"));
+        // (An entry has its object's whole name, so another prefix is no other place.)
+        assert_eq!(first, pieces_name(7, "s 1", &to("https://a.example", "one", "y/")));
+        for other in [
+            pieces_name(8, "s 1", &to("https://a.example", "one", "x/")),
+            pieces_name(7, "s 2", &to("https://a.example", "one", "x/")),
+            pieces_name(7, "s 1", &to("https://b.example", "one", "x/")),
+            pieces_name(7, "s 1", &to("https://a.example", "two", "x/")),
+            pieces_name(7, "s 1", &spec(Value::Null)),
+        ] {
+            assert_ne!(first, other);
+        }
     }
 
     /// A whole copy goes once no kept one was made against it, and not before.

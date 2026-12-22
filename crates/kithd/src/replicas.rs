@@ -851,10 +851,15 @@ async fn sync(
     let mut whole = None;
     if let Some(base) = have.and_then(|have| crate::delta::recall(&listed, have)) {
         let asked = client.post(&url).body(crate::delta::hashes(&base));
-        match taken(asked, &temp, most).await? {
-            Taken::Same => return Ok(have.unwrap_or_default().to_string()),
-            Taken::No => {}
-            Taken::Came(delta) => {
+        match taken(asked, &temp, most).await {
+            // (It may have room for the archive and not for the changes beside it.)
+            Err(e) => eprintln!(
+                "kithd: volume {}/{} is asked for whole: what changed: {e}",
+                dir.namespace, dir.name
+            ),
+            Ok(Taken::Same) => return Ok(have.unwrap_or_default().to_string()),
+            Ok(Taken::No) => {}
+            Ok(Taken::Came(delta)) => {
                 let (state, volume, temp) = (state.to_path_buf(), dir.clone(), temp.clone());
                 let made = tokio::task::spawn_blocking(move || {
                     let from = crate::root_part::open(&state, &volume)?;

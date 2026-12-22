@@ -101,8 +101,10 @@ pub fn share(s: &Share, backend: &Backend) -> Result<ExitCode, String> {
         let until = r.spec["expose"]["link"]["until"].as_u64();
         r.metadata.labels.contains_key(SHARES) && until.is_some_and(|until| until <= now)
     };
+    // (The link is made and shown: who may not list the others is told nothing of them.)
     let ended: Vec<String> = backend
-        .list(Some("Service"))?
+        .list(Some("Service"))
+        .unwrap_or_default()
         .iter()
         .filter(|r| ended(r))
         .map(Resource::key)

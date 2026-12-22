@@ -1171,8 +1171,8 @@ kith logs Workload/home-dns -n home-dns     # what it added and removed, or why 
   has another record in the server is left as it is, and the log says so. If that Volume is lost,
   what it made before counts as yours: remove by hand what should go.
 - **Nothing is removed** when the cluster cannot be read, when no node that serves ingress has a LAN
-  address, or when more than half of what it made (`shrink: 50`) would go at once. If that is meant,
-  set `shrink=100` until they are gone.
+  address, or when more than three names and more than half of what it made (`shrink: 50`) would go
+  at once. If that is meant, set `shrink=100` until they are gone.
 - **UniFi:** `url` is the gateway's `https://` address, and `pin` the SHA-256 of its certificate
   (`openssl s_client -connect 192.0.2.1:443 </dev/null | openssl x509 -outform der | sha256sum`, once,
   from a network you trust): the key can do all that its maker may, so it is sent to that certificate

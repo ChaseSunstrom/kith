@@ -552,7 +552,7 @@ spec:
   `localhost:5000/default/hello:1` is not started, and says why. Writing an Image takes leave to
   read its Volume, including when a Release or controller creates the Image.
 - Not yet: `docker push` into this registry (it takes nothing from outside kithd), or a registry other
-  machines can reach. A Dockerfile is built as below.
+  machines can reach. A Dockerfile is built as below. Not tested: a pull on another node.
 
 **From a Dockerfile, to a registry of your own.** kith has no builder: a Job runs
 [buildah](https://buildah.io), as a plain user in a user namespace of its own, and pushes what it made.

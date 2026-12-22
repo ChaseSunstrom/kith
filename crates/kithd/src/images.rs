@@ -1,9 +1,10 @@
 //! Images made in the cluster, and the registry that serves them.
 //!
-//! An `Image` names a Volume. The volume's node packs its directory as the layer of an OCI image
-//! (the only one, or the one on top of those of the Image it is `from`) (when the Job the Image names, if any, has succeeded) and keeps the layer, the
-//! image's config and its manifest as Blobs, which other nodes hold too. Nothing runs to
-//! build: the steps of a build are the containers of an ordinary Job that fill the volume.
+//! An `Image` names a Volume. When the Job it names, if any, has succeeded, the volume's node
+//! packs its directory as a layer of an OCI image: the only one, or the one on top of those of
+//! the Image it is `from`. The layer, the image's config and its manifest are kept as Blobs, which
+//! other nodes hold too. Nothing runs to build: the steps of a build are the containers of an
+//! ordinary Job that fill the volume.
 //!
 //! Every node serves the cluster's Images to itself, as a registry that can only be read:
 //! `localhost:PORT/NAMESPACE/NAME:TAG` is the Image `NAME` of `NAMESPACE`, on any node.
@@ -11,9 +12,9 @@
 //! and every process and container of the node can reach its loopback (see [`Door`]).
 //
 // ponytail: one layer an Image, and one under it is an Image of the namespace, not a registry's;
-// made once for a spec and what is under it (a new tag is a new image: nodes keep a tag they have pulled); nothing is pushed
-// with the registry protocol; the Blobs of an Image that is deleted are let go of by the leader
-// ten minutes after nothing lists them (see [`released`]).
+// made once for a spec and what is under it (a new tag is a new image: nodes keep a tag they have
+// pulled); nothing is pushed with the registry protocol; the Blobs of an Image that is deleted are
+// let go of by the leader ten minutes after nothing lists them (see [`released`]).
 
 use crate::Shared;
 use crate::blobs::Incoming;

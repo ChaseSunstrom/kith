@@ -190,8 +190,8 @@ pub fn read(from: &std::fs::File, base: &[Piece], most: u64) -> Result<Delta> {
                 at += 9;
             }
             b"+" => {
-                if new.len() >= PIECES {
-                    return Err(wrong("has too many parts"));
+                if new.len() >= PIECES || first as usize > MOST {
+                    return Err(wrong("has too many parts, or one too long"));
                 }
                 new.push((at + 5, first, to));
                 to += u64::from(first);
@@ -413,6 +413,7 @@ mod tests {
             (headed(some, b"?0000"), u64::MAX, "no known kind"),
             (headed(some + 1, &run(0, 1)), u64::MAX, "cut short"),
             (headed(4, b"+\x04\0\0\0abc"), u64::MAX, "cut short"),
+            (headed(4, b"+\xff\xff\xff\xffabc"), u64::MAX, "too long"),
         ] {
             let said = refused(&text, most);
             assert!(said.contains(why), "{why}: {said}");
