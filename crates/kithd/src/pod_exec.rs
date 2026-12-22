@@ -617,7 +617,18 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     exited: &mut watch::Receiver<bool>,
     limit: Duration,
 ) -> Result<(), Broken> {
-    let mut link = to.lock().await;
+    // (Once the command has ended, the wait for the lock is bounded like the write: the one holding it may
+    // be a write to a client that has stopped, not yet cut short.)
+    // (The select only decides; the bounded wait is awaited after it, so no guard of `exited` is held over it.)
+    let won = tokio::select! {
+        biased;
+        link = to.lock() => Ok(link),
+        _ = exited.wait_for(|done| *done) => Err(()),
+    };
+    let mut link = match won {
+        Ok(link) => link,
+        Err(()) => tokio::time::timeout(limit, to.lock()).await.map_err(|_| Broken)?,
+    };
     if link.broken {
         return Err(Broken);
     }
@@ -655,11 +666,28 @@ async fn farewell<W: AsyncWrite + Unpin>(
     closed: impl Future<Output = ()>,
     exited: &mut watch::Receiver<bool>,
 ) {
-    if write_frame(to, &said, exited, FAREWELL).await.is_err() {
+    // (The client's side is read while the Status is written: the lock the Status waits for may be held by
+    // `listen`, writing a pong that waits on this client, and only a reading that goes on frees it.)
+    tokio::pin!(closed);
+    let mut closed_done = false;
+    let wrote = {
+        let write = write_frame(to, &said, exited, FAREWELL);
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                biased;
+                wrote = &mut write => break wrote,
+                _ = &mut closed, if !closed_done => closed_done = true,
+            }
+        }
+    };
+    if wrote.is_err() {
         return;
     }
     let _ = tokio::time::timeout(FAREWELL, async {
-        closed.await;
+        if !closed_done {
+            closed.await;
+        }
         let mut link = to.lock().await;
         if !link.broken {
             let _ = link.io.shutdown().await;
@@ -861,6 +889,10 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             done = &mut drain => {
                 // A stream cut short (or a client that went): the command goes with it, the rest is not sent.
                 if done.is_err() {
+                    if tty {
+                        run.hangup();
+                        let _ = tokio::time::timeout(HANGUP, &mut wait).await;
+                    }
                     run.kill();
                     return None;
                 }
@@ -1477,6 +1509,141 @@ spec: {role: rooter, subjects: [dana]}
 
         let (status, why) = signed().await;
         assert_eq!(status, 422, "given back: the hop goes on again ({why})");
+    }
+
+    /// The last frame of a command that has ended waits on a client that does not read; a ping arrives
+    /// meanwhile, and its pong queues on the lock behind that frame. When the client reads on, the Status
+    /// and the close arrive and the session ends: the farewell must keep reading the client while it waits
+    /// for the lock (a `listen` that holds the lock, unpolled, would hold the Status back for ever).
+    #[tokio::test]
+    async fn exec_status_arrives_when_a_ping_queues_behind_the_last_frame() {
+        // One frame: the only one is the last, and the pong queues behind it on the lock.
+        const SIZE: usize = 16 << 10;
+        let argv = format!("head -c {SIZE} /dev/zero | tr '\\0' a");
+        let run = Entered::on_host(&["sh", "-c", &argv], None).expect("a process on the host");
+        let (from, mut client_in) = tokio::io::duplex(64);
+        let (server, mut client) = tokio::io::duplex(64);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        // The command has ended, and its first frame waits on the client.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        client_in
+            .write_all(&websocket::encode(Op::Ping, b"ping", Some([1, 2, 3, 4])))
+            .await
+            .unwrap();
+        // The pong queues on the lock behind that frame.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (mut buf, mut output, mut status) = (Vec::new(), Vec::new(), None);
+        let read = async {
+            let mut closed = false;
+            while !closed {
+                let f = frame(&mut client, &mut buf).await;
+                match (f.op, f.payload.split_first()) {
+                    (Op::Binary, Some((1, rest))) => output.extend_from_slice(rest),
+                    (Op::Binary, Some((3, rest))) => status = Some(rest.to_vec()),
+                    (Op::Close, _) => closed = true,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .expect("the Status and the close arrive");
+        tokio::time::timeout(Duration::from_secs(20), pumped)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        assert_eq!(output.len(), SIZE, "every byte the command wrote arrives");
+        let status: Value = serde_json::from_slice(&status.expect("a Status before the close")).unwrap();
+        assert_eq!(status["status"], "Success", "{status}");
+    }
+
+    /// The pong to a ping is blocked half-way on a client with almost no room, holding the lock, and the
+    /// command ends meanwhile: the Status waits on that lock. The session reads the client while it waits,
+    /// so when the client reads, the pong, the Status and the close all arrive and the session ends.
+    #[tokio::test]
+    async fn exec_status_arrives_when_the_pong_is_blocked_half_way_as_the_command_ends() {
+        let run = Entered::on_host(&["sh", "-c", "sleep 1"], None).expect("a process on the host");
+        let (from, mut client_in) = tokio::io::duplex(64);
+        let (server, mut client) = tokio::io::duplex(8);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let payload = [7u8; 64];
+        client_in
+            .write_all(&websocket::encode(Op::Ping, &payload, Some([1, 2, 3, 4])))
+            .await
+            .unwrap();
+        // The command ends while the pong waits; the client reads only after that.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (mut buf, mut pongs, mut status) = (Vec::new(), Vec::new(), None);
+        let read = async {
+            let mut closed = false;
+            while !closed {
+                let f = frame(&mut client, &mut buf).await;
+                match (f.op, f.payload.split_first()) {
+                    (Op::Pong, _) => pongs.push(f.payload.clone()),
+                    (Op::Binary, Some((3, rest))) => status = Some(rest.to_vec()),
+                    (Op::Close, _) => closed = true,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .expect("the pong, the Status and the close arrive");
+        tokio::time::timeout(Duration::from_secs(20), pumped)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        assert_eq!(pongs, vec![payload.to_vec()], "the pong arrives whole");
+        let status: Value = serde_json::from_slice(&status.expect("a Status before the close")).unwrap();
+        assert_eq!(status["status"], "Success", "{status}");
+    }
+
+    /// The client goes while the last frame of a command that has ended is waiting on it: the session ends
+    /// (its place is given back with its task), and the command is not left running.
+    #[tokio::test]
+    async fn exec_ends_and_gives_its_place_back_when_the_client_goes_mid_output() {
+        const SIZE: usize = 60 << 10;
+        let argv = format!("head -c {SIZE} /dev/zero | tr '\\0' a");
+        let run = Entered::on_host(&["sh", "-c", &argv], None).expect("a process on the host");
+        let (from, client_in) = tokio::io::duplex(64);
+        let (server, client) = tokio::io::duplex(64);
+        drop(client);
+        drop(client_in);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        tokio::time::timeout(Duration::from_secs(15), pumped)
+            .await
+            .expect("the session ends once the client is gone")
+            .unwrap();
+    }
+
+    /// A terminal whose client fails is hung up on, and given the grace of a hangup before it is killed: the
+    /// shell's HUP trap runs (it leaves a mark), where a kill would leave none (review: the write error
+    /// killed at once).
+    #[tokio::test]
+    async fn exec_tty_whose_client_fails_is_hung_up_on_before_it_is_killed() {
+        let mark = std::env::temp_dir().join(format!("kith-tty-hup-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let script = format!(
+            "trap 'echo hup > {}; exit 0' HUP; while true; do echo x; sleep 0.05; done",
+            mark.display()
+        );
+        let run = Entered::on_host(&["sh", "-c", &script], Some(WINDOW)).expect("a process on a pty");
+        let (from, _client_in) = tokio::io::duplex(64);
+        let (server, client) = tokio::io::duplex(64);
+        drop(client);
+        let (_stop_tx, stop) = watch::channel(false);
+        let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        tokio::time::timeout(Duration::from_secs(20), pumped)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        let said = std::fs::read_to_string(&mark).unwrap_or_default();
+        let _ = std::fs::remove_file(&mark);
+        assert_eq!(said.trim(), "hup", "the shell was hung up on before it was killed");
     }
 
     /// Once the command has ended, a client that takes none of a frame for `STALL` cuts the stream short, and
