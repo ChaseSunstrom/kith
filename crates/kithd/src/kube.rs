@@ -2775,12 +2775,28 @@ async fn write(
                 if bare {
                     set(&mut before, "/metadata/annotations", json!({}));
                 }
+                let served = before.clone();
                 let mut patched = json_patch(&before, &body).map_err(invalid)?;
                 let empty = patched.pointer("/metadata/annotations").and_then(Value::as_object);
                 if bare && empty.is_some_and(|annotations| annotations.is_empty()) {
                     patched["metadata"]
                         .as_object_mut()
                         .map(|meta| meta.remove("annotations"));
+                }
+                // What kith gives (a Service's mesh address, a claim's volume) is served as kubectl reads it,
+                // and is left out of what is sent back unless the object holds that value itself (a headless
+                // Service's `None`): kith-kube refuses an address it gives, and a `None` it was not given
+                // would make a Service headless.
+                let held = live.and_then(raw).map(|(_, object)| object);
+                for at in ["/spec/clusterIP", "/spec/clusterIPs", "/spec/volumeName"] {
+                    let given = patched.pointer(at).is_some() && patched.pointer(at) == served.pointer(at);
+                    if given && patched.pointer(at) != held.as_ref().and_then(|held| held.pointer(at)) {
+                        if let Some((parent, field)) = at.rsplit_once('/') {
+                            if let Some(map) = patched.pointer_mut(parent).and_then(Value::as_object_mut) {
+                                map.remove(field);
+                            }
+                        }
+                    }
                 }
                 patched
             }
@@ -3780,6 +3796,106 @@ spec: {role: rooter, subjects: [dana]}
         let headless = service_served("headless: true,", empty);
         assert_eq!(headless.pointer("/spec/clusterIP"), Some(&json!("None")));
         assert_eq!(headless.pointer("/spec/clusterIPs"), Some(&json!(["None"])));
+    }
+
+    const SERVICES: &str = "namespaces/default/services";
+    const CLAIMS: &str = "namespaces/default/persistentvolumeclaims";
+
+    /// Makes Service `name` (with `cluster_ip` as sent, if given), and has the mesh give it
+    /// `address` when one is given: its status, as the services controller writes it.
+    async fn served_service(shared: &Arc<crate::Shared>, name: &str, cluster_ip: Option<&str>, address: Option<&str>) {
+        let mut spec = json!({ "selector": { "app": name }, "ports": [{ "port": 80 }] });
+        if let Some(ip) = cluster_ip {
+            spec["clusterIP"] = json!(ip);
+        }
+        let body = json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": name }, "spec": spec });
+        let made = sent_as(shared, "POST", "application/json", SERVICES, &[], body).await;
+        assert_eq!(made.0, StatusCode::CREATED, "{}", made.1);
+        if let Some(address) = address {
+            set_status(
+                shared,
+                &format!("Service/default/{name}"),
+                json!({ "address": address }),
+            );
+        }
+    }
+
+    /// Gives the resource at `key` a status, as its controller would.
+    fn set_status(shared: &Arc<crate::Shared>, key: &str, status: Value) {
+        let mut state = shared.store.lock().unwrap();
+        let mut held = state.store.get(key).unwrap().clone();
+        held.status = Some(status);
+        state.store.put(held);
+    }
+
+    /// A JSON patch is laid over the Service as kubectl reads it, which has the address the mesh
+    /// gave it as its clusterIP. That address is kith's to give, so it is not written back (kith-kube
+    /// refuses it, a 422). A Service with no address yet reads `None`, and a patch of it must not make
+    /// it headless; a headless Service keeps its `None`.
+    #[tokio::test]
+    async fn a_json_patch_of_a_service_does_not_write_back_the_address_kith_gave_it() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-svc-patch-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "mesh", None, Some("fd00::7")).await;
+        served_service(&shared, "pending", None, None).await;
+        served_service(&shared, "headless", Some("None"), None).await;
+        let ops = json!([{ "op": "replace", "path": "/spec/ports/0/port", "value": 81 }]);
+        for (name, served, held) in [
+            ("mesh", json!("fd00::7"), None),
+            ("pending", json!("None"), None),
+            // (A headless Service is held as `headless: true`, not as a clusterIP of its own.)
+            ("headless", json!("None"), None),
+        ] {
+            let rest = format!("{SERVICES}/{name}");
+            let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], ops.clone()).await;
+            assert_eq!(code, StatusCode::OK, "{name}: {done}");
+            assert_eq!(done["spec"]["ports"][0]["port"], 81, "{name}: {done}");
+            assert_eq!(done["spec"]["clusterIP"], served, "{name}: {done}");
+            let stored = shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get(&format!("Service/default/{name}"))
+                .unwrap()
+                .spec
+                .clone();
+            assert_eq!(
+                stored.get("clusterIP").cloned(),
+                held,
+                "{name}: what is held is {stored}"
+            );
+        }
+    }
+
+    /// The same for a bound claim: the volume the claim is bound to is served as its `volumeName`,
+    /// and a patch of the claim does not write that name back.
+    #[tokio::test]
+    async fn a_json_patch_of_a_bound_claim_does_not_write_back_its_volume() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-pvc-patch-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let claim = json!({
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": { "name": "data" },
+            "spec": { "accessModes": ["ReadWriteOnce"], "resources": { "requests": { "storage": "1Gi" } } },
+        });
+        let made = sent_as(&shared, "POST", "application/json", CLAIMS, &[], claim).await;
+        assert_eq!(made.0, StatusCode::CREATED, "{}", made.1);
+        set_status(&shared, "VolumeClaim/default/data", json!({ "volume": "pvc-1" }));
+        let ops = json!([{ "op": "add", "path": "/metadata/labels", "value": { "tier": "front" } }]);
+        let rest = format!("{CLAIMS}/data");
+        let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], ops).await;
+        assert_eq!(code, StatusCode::OK, "{done}");
+        assert_eq!(done["spec"]["volumeName"], "pvc-1", "{done}");
+        let stored = shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .get("VolumeClaim/default/data")
+            .unwrap()
+            .spec
+            .clone();
+        assert!(stored.get("volumeName").is_none(), "what is held is {stored}");
     }
 
     /// A Service as the Kubernetes API serves it: what was sent (`extra` merged into its
