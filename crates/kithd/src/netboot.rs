@@ -1008,6 +1008,15 @@ fn pick(cards: Vec<(String, Ipv4Addr)>, card: Option<&str>) -> Result<Vec<(Strin
     Ok(chosen)
 }
 
+/// What the installer on each machine is told: the disk to take (its name, or `only`), whether
+/// the state on it is encrypted, and whether the node starts with `--mesh`.
+#[derive(Clone, Copy)]
+pub struct Install<'a> {
+    pub disk: &'a str,
+    pub encrypt: bool,
+    pub mesh: bool,
+}
+
 /// Turn it on: `image` is the network boot file, `machines` the cards' addresses with a
 /// join token each. Says what is on, as `status` does.
 ///
@@ -1019,12 +1028,11 @@ pub async fn on(
     image: Vec<u8>,
     machines: Vec<Mac>,
     minutes: u64,
-    disk: &str,
-    encrypt: bool,
-    mesh: bool,
+    install: Install<'_>,
     card: Option<&str>,
     token: impl Fn() -> Result<String, String>,
 ) -> Result<serde_json::Value, String> {
+    let Install { disk, encrypt, mesh } = install;
     let places = image.windows(MARKER.len()).filter(|window| *window == MARKER);
     if places.count() != 1 {
         return Err("that is not kith's network boot file (os/build.sh makes kith-netboot.efi)".into());
@@ -1216,6 +1224,13 @@ pub fn status() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first disk, not encrypted, no mesh.
+    const PLAIN: Install = Install {
+        disk: "only",
+        encrypt: false,
+        mesh: false,
+    };
 
     const CARD: Mac = [0x52, 0x54, 0, 0xaa, 0xbb, 0xcc];
     /// A machine asked for in small blocks.
@@ -1560,29 +1575,35 @@ mod tests {
         // boot file, or a card that is not one, costs no token.
         let token = || Ok("kith1.ab.cd".to_string()); // (made up) pragma: allowlist secret
         let none = || -> Result<String, String> { panic!("a token for a refusal") };
+        assert!(on(vec![0; 64], vec![CARD], 5, PLAIN, None, none).await.is_err());
         assert!(
-            on(vec![0; 64], vec![CARD], 5, "only", false, false, None, none)
-                .await
-                .is_err()
-        );
-        assert!(
-            on(image.clone(), vec![CARD], 5, "../x", false, false, None, none)
-                .await
-                .is_err()
+            on(
+                image.clone(),
+                vec![CARD],
+                5,
+                Install { disk: "../x", ..PLAIN },
+                None,
+                none
+            )
+            .await
+            .is_err()
         );
         // A boot file with its marker at its very end has no room for the answers.
         let no_room = [vec![0; 64], MARKER.to_vec()].concat();
-        assert!(
-            on(no_room, vec![CARD], 5, "only", false, false, None, none)
-                .await
-                .is_err()
-        );
-        if on(image.clone(), vec![CARD], 5, "only", true, false, None, token)
-            .await
-            .is_ok()
+        assert!(on(no_room, vec![CARD], 5, PLAIN, None, none).await.is_err());
+        if on(
+            image.clone(),
+            vec![CARD],
+            5,
+            Install { encrypt: true, ..PLAIN },
+            None,
+            token,
+        )
+        .await
+        .is_ok()
         {
             assert_eq!(
-                on(image, vec![CARD], 5, "only", true, false, None, token)
+                on(image, vec![CARD], 5, Install { encrypt: true, ..PLAIN }, None, token)
                     .await
                     .unwrap()["on"],
                 true
@@ -2113,7 +2134,7 @@ mod tests {
         image.extend(vec![0; ROOM]);
         let none = || -> Result<String, String> { panic!("a token for a refusal") };
         for minutes in [0, MINUTES + 1, 60] {
-            let refused = on(image.clone(), vec![CARD], minutes, "only", false, false, None, none).await;
+            let refused = on(image.clone(), vec![CARD], minutes, PLAIN, None, none).await;
             let why = refused.expect_err(&format!("{minutes} minutes"));
             assert!(why.contains("1 to 30 minutes"), "{minutes} minutes: {why}");
         }
@@ -2163,21 +2184,20 @@ mod tests {
             until: Deadline::after(Duration::from_secs(MINUTES * 30)),
             tasks: vec![],
         });
+        assert!(on(image.clone(), vec![CARD], 0, PLAIN, None, none).await.is_err());
         assert!(
-            on(image.clone(), vec![CARD], 0, "only", false, false, None, none)
-                .await
-                .is_err()
+            on(
+                image.clone(),
+                vec![CARD],
+                5,
+                Install { disk: "../x", ..PLAIN },
+                None,
+                none
+            )
+            .await
+            .is_err()
         );
-        assert!(
-            on(image.clone(), vec![CARD], 5, "../x", false, false, None, none)
-                .await
-                .is_err()
-        );
-        assert!(
-            on(vec![0; 64], vec![CARD], 5, "only", false, false, None, none)
-                .await
-                .is_err()
-        );
+        assert!(on(vec![0; 64], vec![CARD], 5, PLAIN, None, none).await.is_err());
         assert_eq!(status()["on"], true);
         assert!(
             active()
@@ -2210,18 +2230,9 @@ mod tests {
             until: Deadline::after(Duration::from_secs(MINUTES * 30)),
             tasks: vec![],
         });
-        let why = on(
-            image.clone(),
-            vec![CARD],
-            5,
-            "only",
-            false,
-            false,
-            Some("no-such-card"),
-            none,
-        )
-        .await
-        .expect_err("a card this node lacks");
+        let why = on(image.clone(), vec![CARD], 5, PLAIN, Some("no-such-card"), none)
+            .await
+            .expect_err("a card this node lacks");
         assert!(why.contains("no-such-card"), "{why}");
         assert_eq!(status()["on"], true);
         assert!(
@@ -2300,7 +2311,7 @@ mod tests {
         assert_eq!(acknowledged_left(&server).unwrap(), 0);
 
         // The reset: the machine closes with SO_LINGER 0, which sends a reset.
-        let (client, mut server) = pair().await;
+        let (client, server) = pair().await;
         setsockopt(
             &client,
             sockopt::Linger,

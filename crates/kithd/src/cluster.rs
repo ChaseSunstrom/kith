@@ -1300,7 +1300,8 @@ pub async fn netboot(
             // (`card=` names the one card netboot answers on; without it, every card with an address does.
             // An empty name is no card: netboot refuses it, rather than answering on all of them.)
             let card = asked.get("card").map(String::as_str);
-            netboot::on(image.to_vec(), machines, minutes, disk, encrypt, mesh, card, || {
+            let install = netboot::Install { disk, encrypt, mesh };
+            netboot::on(image.to_vec(), machines, minutes, install, card, || {
                 cluster.tokens.mint(&ca.cert, Some(&cluster.me), pki::Lets::Control)
             })
             .await
