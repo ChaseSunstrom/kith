@@ -377,23 +377,58 @@ pub(crate) fn unanswered(up: SocketAddr, wait: Duration, why: Option<io::Error>)
 /// The zone's answer with what the upstreams say for its CNAME's target (one question, over TCP
 /// when the client used it, or when the UDP answer came back truncated); the CNAME alone when
 /// they say nothing useful.
+/// Asks every upstream at once, until `deadline`: a silent one must not hold back the one that answers
+/// in time. The first answer, and the upstream that gave it; SERVFAIL, with none, when none did.
+async fn ask_together(
+    query: &[u8],
+    upstreams: &[SocketAddr],
+    tcp: bool,
+    deadline: tokio::time::Instant,
+) -> (Vec<u8>, Option<SocketAddr>) {
+    let mut asks = tokio::task::JoinSet::new();
+    for &up in upstreams {
+        let Some(sent) = wire::for_upstream(query, random_id()) else {
+            break;
+        };
+        asks.spawn(async move {
+            let reply = match tcp {
+                true => ask_tcp(&sent, up).await,
+                false => ask_udp(&sent, up).await,
+            };
+            (up, reply)
+        });
+    }
+    while let Ok(Some(done)) = tokio::time::timeout_at(deadline, asks.join_next()).await {
+        match done {
+            Ok((up, Ok(mut reply))) => {
+                reply[..2].copy_from_slice(&query[..2]);
+                return (reply, Some(up));
+            }
+            Ok((up, failed)) if SILENT.ready(Instant::now()) => {
+                eprintln!("{}", unanswered(up, CHASE_TIMEOUT, failed.err()));
+            }
+            _ => {}
+        }
+    }
+    (servfail(query), None)
+}
+
 async fn chase(c: &Chase, upstreams: &[SocketAddr], tcp: bool) -> Vec<u8> {
     let ask = c.ask();
-    // (Each upstream gets its share of the chase's time: a silent first one must not take all of it.)
-    let wait = CHASE_TIMEOUT / upstreams.len().max(1) as u32;
-    // (The CNAME is ours to give: it does not wait on every upstream's full patience.)
-    let Ok((reply, answered)) = timeout(CHASE_TIMEOUT, forward(&ask, upstreams, tcp, wait)).await else {
+    // (One deadline for the whole chase: the answer and a TCP retry share it. The CNAME is ours to give:
+    // it does not wait on every upstream's full patience.)
+    let deadline = tokio::time::Instant::now() + CHASE_TIMEOUT;
+    let (reply, answered) = ask_together(&ask, upstreams, tcp, deadline).await;
+    let Some(up) = answered else {
         return c.plain();
     };
     // TC: the rest did not fit in a datagram. It is asked again over TCP of the upstream that answered,
-    // with its own time; if that does not answer, what UDP gave stays.
+    // with the time that is left; if that does not answer, what UDP gave stays.
     if !tcp && reply[2] & 0x02 != 0 {
-        if let Some(up) = answered {
-            if let Ok((whole, _)) = timeout(CHASE_TIMEOUT, forward(&ask, &[up], true, CHASE_TIMEOUT)).await {
-                if u16::from(whole[3] & 0xF) != wire::SERVFAIL {
-                    return c.finish(&whole);
-                }
-            }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (whole, _) = forward(&ask, &[up], true, left).await;
+        if u16::from(whole[3] & 0xF) != wire::SERVFAIL {
+            return c.finish(&whole);
         }
     }
     c.finish(&reply)

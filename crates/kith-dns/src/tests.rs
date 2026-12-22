@@ -1905,6 +1905,38 @@ async fn a_chase_whose_tcp_retry_does_not_answer_keeps_the_udp_answer() {
     assert_eq!(address.as_deref(), Some(&[9, 9, 9, 9][..]), "{} records", r.an.len());
 }
 
+/// An upstream that answers `records` for `delay` after each question (a slow link, not a dead one).
+async fn delayed_upstream(delay: Duration, records: Vec<u8>) -> SocketAddr {
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = udp.local_addr().unwrap();
+    let udp = std::sync::Arc::new(udp);
+    tokio::spawn(async move {
+        let mut buf = [0; 512];
+        loop {
+            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+            let r = reply_with(&buf[..n], 0x8180, 1, &records);
+            let udp = udp.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                udp.send_to(&r, from).await.unwrap();
+            });
+        }
+    });
+    addr
+}
+
+/// A chase whose first upstream is silent and whose second answers in 600 ms: the second fits in the
+/// chase's one second, and its answer is the address (the silent one does not take the time).
+#[tokio::test]
+async fn a_chase_asks_the_upstreams_together_so_a_slow_second_one_still_answers() {
+    let silent = silent_upstream().await;
+    let slow = delayed_upstream(Duration::from_millis(600), rr("example.com", A, 300, &[9, 9, 9, 9])).await;
+    let (u, _t, _tx) = start(zones(), vec![silent, slow]).await;
+    let r = udp_ask(u, &query(0x59, "out.kith", A, None)).await;
+    let address = r.an.iter().find(|x| x.ty == A).map(|x| r.data(x).to_vec());
+    assert_eq!(address.as_deref(), Some(&[9, 9, 9, 9][..]), "{} records", r.an.len());
+}
+
 /// The line names the wait that was used: a chase gives each upstream a share of its second.
 #[test]
 fn a_silent_upstream_is_named_with_the_wait_that_was_used() {
