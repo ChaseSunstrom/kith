@@ -1127,6 +1127,17 @@ pub fn guard(store: &Store, command: &Command, signed: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// A room of one MiB, held: what a relayed request keeps in [`Relay`].
+#[cfg(test)]
+pub(super) fn test_room() -> Room {
+    let all = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap();
+    Room {
+        all,
+        node: None,
+        pages: 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,16 +1169,6 @@ mod tests {
             method: "POST",
             path: "/v1/logs/Workload/default/web?follow=true",
             body: b"abc",
-        }
-    }
-
-    /// A room of one MiB, held: what a relayed request keeps in [`Relay`].
-    fn test_room() -> Room {
-        let all = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap();
-        Room {
-            all,
-            node: None,
-            pages: 1,
         }
     }
 
