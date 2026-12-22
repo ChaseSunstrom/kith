@@ -115,6 +115,10 @@ enum Command {
         /// Revision to go back to, from `kith history`
         #[arg(long, value_name = "REVISION")]
         to: u64,
+        /// Go back only if the head is still this revision (from `kith get`): a change made since is
+        /// refused, not undone. It is sent as an apply, which is signed like any other apply.
+        #[arg(long, value_name = "REVISION")]
+        base: Option<u64>,
     },
     /// Give an exclusive DeviceClaim to a workload: its current holder is stopped and this one started
     Switch {
@@ -770,18 +774,20 @@ fn is_format(c: char) -> bool {
         | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
+/// `text` as a terminal shows it: a control or format character (a newline, an escape, a bidi
+/// override, all of which a caller may send) is a `?`. Every table and line a node's text reaches
+/// goes through this, so that a refused caller's text cannot forge a row or change the screen.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() || is_format(c) { '?' } else { c })
+        .collect()
+}
+
 /// What `kith image scan` says of the answer: how many packages were looked at, and a row for each
 /// advisory id of each package OSV has any for, with the id's osv.dev link. (Package names and ids
 /// come out of an image: what is not printable is a `?`, whatever a node sent.)
 fn scan_said(said: &serde_json::Value) -> String {
-    let text = |value: &serde_json::Value| -> String {
-        value
-            .as_str()
-            .unwrap_or("?")
-            .chars()
-            .map(|c| if c.is_control() || is_format(c) { '?' } else { c })
-            .collect()
-    };
+    let text = |value: &serde_json::Value| shown(value.as_str().unwrap_or("?"));
     let hits = said["vulnerable"].as_array().cloned().unwrap_or_default();
     let mut out = format!(
         "{} on {}: {} packages ({}), {} with advisories in OSV\n",
@@ -837,7 +843,7 @@ fn scan_said(said: &serde_json::Value) -> String {
 
 /// What `kith node disk list` says of the answer's `known` and `unknown`.
 fn disks_said(said: &serde_json::Value) -> String {
-    let text = |one: &serde_json::Value, key: &str| one[key].as_str().unwrap_or("").to_string();
+    let text = |one: &serde_json::Value, key: &str| shown(one[key].as_str().unwrap_or(""));
     let mut out = String::new();
     for (title, none, key) in [
         ("data disks:", "no data disks", "known"),
@@ -851,11 +857,17 @@ fn disks_said(said: &serde_json::Value) -> String {
         out.push_str(&format!("{title}\n"));
         for one in all {
             let who = match (one["disk"].as_str(), one["serial"].as_str()) {
-                (Some(disk), _) => disk.to_string(),
-                (None, serial) => format!("serial {}", serial.unwrap_or("?")),
+                (Some(disk), _) => shown(disk),
+                (None, serial) => format!("serial {}", shown(serial.unwrap_or("?"))),
             };
-            let id = one["id"].as_str().map(|id| format!("  id {id}")).unwrap_or_default();
-            let why = one["why"].as_str().map(|why| format!(": {why}")).unwrap_or_default();
+            let id = one["id"]
+                .as_str()
+                .map(|id| format!("  id {}", shown(id)))
+                .unwrap_or_default();
+            let why = one["why"]
+                .as_str()
+                .map(|why| format!(": {}", shown(why)))
+                .unwrap_or_default();
             out.push_str(&format!("  {who}  {}{why}{id}\n", text(&one, "state")));
         }
     }
@@ -1179,14 +1191,22 @@ fn typed_on(tty: &std::fs::File, prompt: &str, twice: bool) -> Result<String, St
     Ok(first)
 }
 
-/// The next line of `input`, without its line end.
+/// The next line of `input`, without its line end. Nothing to read (the end of input) is no
+/// passphrase at all: it is refused, not taken for an empty one that would sign with a key anyone
+/// can derive from the cluster id.
 fn one_line(input: &mut impl std::io::BufRead) -> Result<String, String> {
     let mut line = String::new();
-    input
+    let read = input
         .read_line(&mut line)
         .or_else(|e| fail(format!("reading the passphrase: {e}")))?;
+    if read == 0 {
+        return fail(NO_PASSPHRASE);
+    }
     Ok(line.trim().to_string())
 }
+
+/// What is said when no passphrase was typed or read, or it was left empty.
+const NO_PASSPHRASE: &str = "no passphrase was given: type one, or give one line on stdin";
 
 /// kithd, open: its socket, or a node over TLS.
 fn connect(kithd: &Kithd) -> Result<Wire, String> {
@@ -1473,17 +1493,33 @@ fn sign_before_serving(backend: &Backend) -> Result<(), String> {
         match request::<serde_json::Value>(kithd, "GET", "/v1/cluster", b"") {
             Err(e) => eprintln!("kith: kithd does not answer yet ({e}): serving; calls fail until it does"),
             Ok(_) => {
-                signed(kithd, "POST", "/v1/apply", b"")?;
-                if PASSPHRASE.get().is_some_and(String::is_empty) {
-                    return fail(
-                        "this cluster requires the admin's signature (spec.signing: required): give the passphrase at a terminal or as one line on stdin, as kith docker serve asks for it once, before it serves",
-                    );
+                if let Err(e) = signed(kithd, "POST", "/v1/apply", b"") {
+                    // (`fail` puts its `error: ` in front of what it is given: the same text, as `signed` says it.)
+                    return fail(if e == format!("error: {NO_PASSPHRASE}") {
+                        "this cluster requires the admin's signature (spec.signing: required): give the passphrase at a terminal or as one line on stdin, as kith docker serve asks for it once, before it serves".to_string()
+                    } else {
+                        e
+                    });
                 }
             }
         }
     }
     NO_PROMPT.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
+}
+
+/// The Cluster's `spec.adminKey` as kithd holds it, if it holds one.
+fn stored_admin_key(kithd: &Kithd) -> Result<Option<String>, String> {
+    let clusters: Vec<serde_json::Value> = request(kithd, "GET", "/v1/resources?kind=Cluster", b"")?;
+    Ok(clusters
+        .iter()
+        .find_map(|one| one["spec"]["adminKey"].as_str().map(String::from)))
+}
+
+/// Whether `stored` is the admin key an empty passphrase makes for `cluster`: what `kith admin key`
+/// could set before it refused an empty passphrase.
+fn made_of_empty(stored: Option<&str>, cluster: &str) -> bool {
+    stored == Some(signing::public(&signing::key("", cluster)).as_str())
 }
 
 /// The admin's key from it, for the cluster kithd named: one cluster per run.
@@ -1517,6 +1553,11 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
                     );
                 }
                 let typed = admin_passphrase("The admin's passphrase, which signs this change: ", false)?;
+                // (An empty one signs only a cluster whose key an older kith made of it, so that cluster keeps
+                // its writes until its owner sets a real key. `kith admin key` makes no new empty one.)
+                if typed.is_empty() && !made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster) {
+                    return fail(NO_PASSPHRASE);
+                }
                 let _ = PASSPHRASE.set(typed);
             }
             KEY.get_or_init(|| signing::key(PASSPHRASE.get().map_or("", String::as_str), cluster))
@@ -1859,9 +1900,26 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             });
             print_table(["REVISION", "APPLIED"], rows.collect());
         }
-        Command::Rollback { target, to } => {
+        Command::Rollback { target, to, base } => {
             let key = target.key(&backend)?;
-            let change = backend()?.rollback(&key, to)?;
+            let change = match base {
+                None => backend()?.rollback(&key, to)?,
+                Some(base) => {
+                    // (The revision `to` as it was, laid over the head that was read: the store refuses it if that moved.)
+                    let backend = backend()?;
+                    let was = backend
+                        .history(&key)?
+                        .into_iter()
+                        .find(|was| was.resource.metadata.revision == Some(to))
+                        .ok_or_else(|| format!("{key} has no revision {to}"))?;
+                    let mut resource = was.resource;
+                    resource.metadata.revision = Some(base);
+                    backend
+                        .apply(vec![resource], false)?
+                        .pop()
+                        .ok_or_else(|| format!("error: kithd gave no change for {key}"))?
+                }
+            };
             match change.action {
                 Action::Unchanged => println!("{key} already matches revision {to}"),
                 _ => println!(
@@ -2488,6 +2546,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return fail("kithd gave no cluster id to derive the key with: update kithd");
             };
             let passphrase = admin_passphrase("A passphrase for the admin's key: ", true)?;
+            if passphrase.is_empty() {
+                return fail(NO_PASSPHRASE);
+            }
             let public = signing::public(&signing::key(&passphrase, cluster_id));
             // (The write below is signed with this same passphrase: the key it sets, if it is the one there.)
             let _ = PASSPHRASE.set(passphrase);
@@ -3261,6 +3322,11 @@ fn print_table<const N: usize>(header: [&str; N], rows: Vec<[String; N]>) {
 }
 
 fn print_rows(header: &[&str], rows: &[Vec<String>]) {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| shown(cell)).collect())
+        .collect();
+    let rows = rows.as_slice();
     let mut widths: Vec<usize> = header.iter().map(|title| title.chars().count()).collect();
     for row in rows {
         for (w, cell) in widths.iter_mut().zip(row) {
@@ -3661,6 +3727,31 @@ mod drain_tests {
         assert!(features_spec(&node(json!({ "state": "ready" }))).is_err());
         // A name that is not a feature name is refused, so none can add a feature to the spec.
         assert!(features_spec(&node(json!({ "os": { "wants": ["a, gpu"] } }))).is_err());
+    }
+
+    #[test]
+    fn an_empty_passphrase_signs_only_a_cluster_whose_key_it_made() {
+        let made = super::signing::public(&super::signing::key("", "c-1"));
+        assert!(super::made_of_empty(Some(&made), "c-1"));
+        // (A key is the cluster's own: another cluster's, or one from a passphrase, is not an empty one's.)
+        assert!(!super::made_of_empty(Some(&made), "c-2"));
+        let typed = super::signing::public(&super::signing::key("x", "c-1"));
+        assert!(!super::made_of_empty(Some(&typed), "c-1"));
+        assert!(!super::made_of_empty(None, "c-1"));
+    }
+
+    #[test]
+    fn disks_said_prints_nothing_a_node_sent_raw() {
+        let said = json!({
+            "known": [{ "disk": "sda\n[2J", "serial": "S1\u{202e}", "state": "ok\u{1b}", "id": "ab\nforged", "why": "x\ny" }],
+            "unknown": [],
+        });
+        let out = super::disks_said(&said);
+        // (The title and the row, then the line for the disks left alone: a row cannot be split in two.)
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out:?}");
+        assert!(lines[1].starts_with("  sda?[2J  ok?"), "{out:?}");
+        assert!(!out.chars().any(|c| c == '\u{1b}' || c == '\u{202e}'), "{out:?}");
     }
 
     #[test]

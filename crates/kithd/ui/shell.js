@@ -245,12 +245,14 @@ export function shellPart({ h, api, ask, toast, socket, blob, save }) {
             h('td', { class: 'num' }, entry.kind === 'file' ? sizeText(entry.size) : ''),
             h('td', { class: 'dim' }, new Date(entry.mtime * 1000).toLocaleString()));
         });
-        shown.replaceChildren(
+        // (The browser's replaceChildren writes a `false` as the word false: what is not shown is filtered out first.)
+        shown.replaceChildren(...[
           dir && h('button', { type: 'button', class: 'small', onclick: () => go(above(dir)) }, 'Up'),
           h('table', {}, h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Name'), h('th', { scope: 'col', class: 'num' }, 'Size'), h('th', { scope: 'col' }, 'Modified'))),
             h('tbody', {}, rows)),
           !rows.length && h('p', { class: 'dim' }, 'Empty.'),
-          listed.truncated && h('p', { class: 'dim' }, 'Only the first of them are shown.'));
+          listed.truncated && h('p', { class: 'dim' }, 'Only the first of them are shown.'),
+        ].filter(Boolean));
       } catch (error) {
         shown.replaceChildren(h('p', { class: 'bad' }, error.message));
       }

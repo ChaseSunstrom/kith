@@ -3077,7 +3077,7 @@
             "string",
             "null"
           ],
-          "description": "Rotate this node's WireGuard key: a name of the rotation (any text, up to 64\ncharacters), made once for each new one. The node makes a new key, the nodes it is\nconnected to take it, and the old key stays in force until they have shaken hands on\nthe new one; none that do, and it stays. The node's status says the last one made\n(`status.mesh.rotated`)."
+          "description": "Rotate this node's WireGuard key: a name of the rotation (any text, up to 64\ncharacters), made once for each new one. The node makes a new key, the nodes it is\nconnected to take it, and the old key stays in force until they have shaken hands on\nthe new one; none that do, and it stays. The node's status says the last one made\n(`status.mesh.rotated`). Two nodes named in one apply do not both switch: the one\nnamed first goes on, the other waits and then goes on under its own name."
         }
       }
     },

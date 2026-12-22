@@ -391,6 +391,13 @@ pub fn said(key: Option<&kith_mesh::Key>, port: u16, endpoint: Option<&str>) -> 
     }
 }
 
+/// Whether a failure to take away what an earlier start left is said. Not when the kernel refuses
+/// it for want of the right (EPERM, a root without CAP_NET_ADMIN): a start without the right could
+/// not have made the table either (T-1409).
+fn left_is_said(error: &std::io::Error) -> bool {
+    error.kind() != std::io::ErrorKind::PermissionDenied
+}
+
 /// The people's device (see `up`), until stopped, then taken away with its table; `people` said in
 /// this node's status while it is up. Without a port, what an earlier start left is taken away
 /// now, and what this node said of it is taken back.
@@ -406,6 +413,7 @@ pub async fn device(
         // (Only root can take the device and table away: a start without root has nothing to say.)
         if nix::unistd::getuid().is_root()
             && let Err(e) = kith_mesh::people::remove()
+            && left_is_said(&e)
         {
             eprintln!("kithd: people: taking away what an earlier start left: {e}");
         }
@@ -713,6 +721,25 @@ async fn added(
             body.name
         );
         return Err(refuse(StatusCode::CONFLICT, why));
+    }
+    // A name the plan would refuse whatever its key is (a draw taken or at the range's end, or an
+    // address another peer holds) is refused before a key's token is spent on it (T-1556). The
+    // stand-in key is no peer's (it is not base64), and the plan with the real key is still the check.
+    let mut trial: Vec<Asked> = asked
+        .iter()
+        .map(|peer| Asked {
+            name: peer.name.clone(),
+            key: peer.key.clone(),
+            held: peer.held,
+        })
+        .collect();
+    trial.push(Asked {
+        name: body.name.clone(),
+        key: format!("pending {}", body.name),
+        held: existing.as_ref().and_then(held),
+    });
+    if let Some(Said::Refused(why, _)) = plan(&trial, people64).remove(&body.name) {
+        return Err(refuse(StatusCode::CONFLICT, format!("{}: {why}", body.name)));
     }
     let token = cluster
         .keys
@@ -1830,6 +1857,26 @@ spec: {role: peers, subjects: [bob]}
         assert!(why.contains("squatter") && why.contains("name it otherwise"), "{why}");
         assert!(answer.get("config").is_none());
         assert!(shared.store.lock().unwrap().store.get("RemotePeer/phone").is_none());
+        // Asked again and again, the refused name is refused each time and takes no key's token
+        // (T-1556): the bucket holds five, so a sixth refusal that took one would be told to wait.
+        for _ in 0..6 {
+            let (status, _, answer) = ask(&shared, Caller::Admin, "phone", "n1", "family").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        }
+    }
+
+    /// What a start says of an earlier start's table it cannot take away: nothing when the kernel
+    /// refuses it for want of the right (EPERM, as a root without CAP_NET_ADMIN), what it is when
+    /// it is any other failure, the kind kept from the netlink reply (T-1409).
+    #[test]
+    fn a_left_table_refused_for_want_of_the_right_is_not_said() {
+        let eperm = std::io::Error::from_raw_os_error(nix::errno::Errno::EPERM as i32);
+        assert_eq!(eperm.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!left_is_said(&eperm), "EPERM is expected without the right");
+        assert!(left_is_said(&std::io::Error::other("the netlink reply is torn")));
+        assert!(left_is_said(&std::io::Error::from_raw_os_error(
+            nix::errno::Errno::EIO as i32
+        )));
     }
 
     /// The kernel's own public key (RFC 7748, 6.1: Alice's), through a link made for the one

@@ -6,7 +6,7 @@
 //! GET    /v1/resources/<key>                     -> Resource
 //! DELETE /v1/resources/<key>                     -> Resource
 //! GET    /v1/history/<key>                       -> [Revision]
-//! POST   /v1/rollback/<key>?to=N                 -> Change
+//! POST   /v1/rollback/<key>?to=N[&base=R]        -> Change (a signed one names no base)
 //! GET    /v1/logs/<key>[?unit=&replica=&stderr=true&previous=true&offset=N|tail=LINES]
 //!                                                -> {data, next, more}
 //! GET    /v1/scan/<node>?image=REF               -> {node, image, ecosystem, packages, vulnerable} (`scan.rs`)
@@ -555,9 +555,8 @@ pub(crate) async fn plan(
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let put = crate::blobs::put_first(&state.store, &resources);
         put.and_then(|()| crate::releases::claims(&state.store, &resources))
-            .and_then(|()| crate::exits::admitted(&state.store, &resources))
-            .and_then(|()| crate::ingress::lan_admitted(&state.store, &resources))
-            .and_then(|()| crate::pods::unshared(&state.store, &resources))
+            .and_then(|()| api_asks(&state.store, &resources))
+            .and_then(|()| admissible(&state.store, &resources, cluster_prefix(shared)))
     };
     claimed.map_err(|why| ApiError::Store(Error::Invalid(why)))?;
     // (Admission is asked as it would be: a dry run that passes where the apply is refused says nothing.)
@@ -573,6 +572,45 @@ pub(crate) async fn plan(
     changes
         .map(|changes| veiled(shared, caller, changes))
         .map_err(ApiError::Store)
+}
+
+/// What the API asks of an apply before it is written (`applied`): the kube hijack guard and the
+/// control node that must stay. `plan` asks these too, so a dry run says what the apply says. They
+/// are not in `admissible`: an internal write (a controller's, a node's own) is not asked them.
+fn api_asks(store: &Store, resources: &[Resource]) -> Result<(), String> {
+    crate::kube::hijacks(store, resources)?;
+    let nodes: Vec<_> = resources
+        .iter()
+        .filter(|resource| resource.kind == "Node")
+        .map(|node| (node.metadata.name.as_str(), Some(&node.spec)))
+        .collect();
+    access::control_stays(store, &nodes)
+}
+
+/// What every write of `resources` is asked, whichever way it comes in: a dry run (`plan`) and the
+/// write itself (`submit_as`) both ask it, so a dry run refuses what the apply refuses, in the same
+/// words (`prefix`: this cluster's, the one its Services' addresses are drawn from).
+pub(crate) fn admissible(
+    store: &Store,
+    resources: &[Resource],
+    prefix: Option<std::net::Ipv6Addr>,
+) -> Result<(), String> {
+    crate::exits::admitted(store, resources)?;
+    crate::ingress::lan_admitted(store, resources)?;
+    crate::pods::unshared(store, resources)?;
+    crate::access::runs_as(store, resources)?;
+    match prefix {
+        Some(prefix) => crate::services::unclaimed(store, prefix, resources),
+        None => Ok(()),
+    }
+}
+
+/// The prefix this cluster's Services take their addresses from, once it is a cluster.
+pub(crate) fn cluster_prefix(shared: &Shared) -> Option<std::net::Ipv6Addr> {
+    shared
+        .cluster
+        .as_ref()
+        .map(|cluster| crate::mesh::prefix(&cluster.me.ca))
 }
 
 /// `changes` as `caller` may know them: what a resource was before is for those who may
@@ -615,6 +653,19 @@ pub(crate) async fn applied(
     caller: &Caller,
     resources: Vec<Resource>,
 ) -> Result<Vec<Change>, ApiError> {
+    let keys: Vec<String> = resources.iter().map(Resource::key).collect();
+    applied_as(shared, caller, resources, "apply", keys).await
+}
+
+/// [`applied`], audited as `verb` on `what`: a rollback that goes through the apply path is a
+/// rollback in the audit log, what it went back to, and a refusal of it is that too (T-1726).
+async fn applied_as(
+    shared: &Arc<Shared>,
+    caller: &Caller,
+    resources: Vec<Resource>,
+    verb: &'static str,
+    what: Vec<String>,
+) -> Result<Vec<Change>, ApiError> {
     kith_runtime::timeline::mark("api");
     submitted(&resources)?;
     let resources = stamped_by(shared, caller, resources);
@@ -625,7 +676,6 @@ pub(crate) async fn applied(
         let state = shared.store.lock().expect("a handler panicked holding the store");
         crate::kube::hijacks(&state.store, &resources).map_err(|why| ApiError::Store(Error::Invalid(why)))?;
     }
-    let keys: Vec<String> = resources.iter().map(Resource::key).collect();
     let claimed = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let nodes = resources.iter().filter(|resource| resource.kind == "Node");
@@ -637,11 +687,11 @@ pub(crate) async fn applied(
         stays.and_then(|()| crate::releases::claims(&state.store, &resources))
     };
     if let Err(why) = claimed {
-        shared.audit.record(caller, "apply", keys, Err(why.clone()));
+        shared.audit.record(caller, verb, what.clone(), Err(why.clone()));
         return Err(ApiError::Store(Error::Invalid(why)));
     }
     let at = kith_api::store::now();
-    let changed = change(shared, caller, "apply", keys, Command::Apply { resources, at }).await?;
+    let changed = change(shared, caller, verb, what, Command::Apply { resources, at }).await?;
     kith_runtime::timeline::mark("stored");
     match changed {
         Done::Changes(changes) => Ok(veiled(shared, caller, changes)),
@@ -923,6 +973,9 @@ async fn history(
 #[derive(Deserialize)]
 struct RollbackOptions {
     to: u64,
+    /// The revision of the head the caller read: the undo is refused as a conflict if it moved.
+    #[serde(default)]
+    base: Option<u64>,
 }
 
 async fn rollback(
@@ -931,7 +984,15 @@ async fn rollback(
     Path(key): Path<String>,
     Query(options): Query<RollbackOptions>,
 ) -> Reply<Change> {
-    rolled_back(&shared, &caller, key, options.to, None).await.map(Json)
+    // (A signed rollback is derived from its `to` alone, so its signature cannot cover a base: the
+    // signer sends the apply of that revision instead, which is signed as it is.)
+    if options.base.is_some() && crate::access_sign::current().is_some() {
+        let why = "a signed rollback names no base: send the apply of that revision (kith rollback --base)";
+        return Err(ApiError::Store(Error::Invalid(why.into())));
+    }
+    rolled_back(&shared, &caller, key, options.to, options.base)
+        .await
+        .map(Json)
 }
 
 /// Going back to revision `to` of `key`, with every check the route makes: what applying that
@@ -974,7 +1035,8 @@ pub(crate) async fn rolled_back(
             was.metadata.revision = base;
             Ok(was)
         })?;
-        let mut changes = applied(shared, caller, vec![was]).await?;
+        let what = vec![format!("{key} to revision {to}")];
+        let mut changes = applied_as(shared, caller, vec![was], "rollback", what).await?;
         return changes.pop().ok_or_else(odd);
     }
     if let Some(node) = key.strip_prefix("Node/") {
@@ -1132,6 +1194,17 @@ pub(crate) async fn restart_replica(
             .store
             .get(key)
             .ok_or_else(|| ApiError::Store(Error::NotFound(key.to_string())))?;
+        // (Only a replica with a unit can be restarted: with none, the restart would be queued and
+        // answered as done while nothing stops. `status.nodes` may be absent on a daemon with no
+        // cluster, where "" is both its name and a replica's missing node, so it cannot say this.)
+        let runs = resource
+            .status
+            .as_ref()
+            .and_then(|status| status["containers"].as_array())
+            .is_some_and(|units| units.iter().any(|unit| unit["replica"] == replica));
+        if !runs {
+            return Err(ApiError::Store(Error::NotFound(format!("{key} replica {replica}"))));
+        }
         let node = resource
             .status
             .as_ref()
@@ -1526,6 +1599,130 @@ spec: {size: 1Gi}
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A rollback that goes through the apply path (a base, or a Release, Source, KindDefinition
+    /// or Package) is audited as the rollback it is, what it went back to and a refusal too; a
+    /// plain apply is still audited as an apply (T-1726).
+    #[tokio::test]
+    async fn a_rollback_sent_as_an_apply_is_audited_as_a_rollback() {
+        let dir = std::env::temp_dir().join(format!("kithd-rollback-audit-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let key = "ConfigMap/default/c";
+        let put = |value: &str| {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: c}}\nspec: {{data: {{v: \"{value}\"}}}}\n"
+            );
+            kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap()
+        };
+        for value in ["1", "2", "3", "4"] {
+            applied(&shared, &Caller::Admin, vec![put(value)]).await.ok().unwrap();
+        }
+        let newest = |shared: &Arc<Shared>| shared.audit.tail(1).unwrap().remove(0);
+        let to = format!("{key} to revision 1");
+        // A base read at 3 with the head at 4: refused, and audited as the rollback refused.
+        assert!(
+            rolled_back(&shared, &Caller::Admin, key.into(), 1, Some(3))
+                .await
+                .is_err()
+        );
+        let refused = newest(&shared);
+        assert_eq!(
+            (refused["verb"].as_str(), refused["ok"].as_bool()),
+            (Some("rollback"), Some(false))
+        );
+        assert_eq!(refused["what"], serde_json::json!([to.clone()]));
+        // A current base goes back, and is audited as a rollback too.
+        rolled_back(&shared, &Caller::Admin, key.into(), 1, Some(4))
+            .await
+            .ok()
+            .unwrap();
+        let done = newest(&shared);
+        assert_eq!(
+            (done["verb"].as_str(), done["ok"].as_bool()),
+            (Some("rollback"), Some(true))
+        );
+        assert_eq!(done["what"], serde_json::json!([to]));
+        // A plain apply is still an apply.
+        applied(&shared, &Caller::Admin, vec![put("6")]).await.ok().unwrap();
+        assert_eq!(newest(&shared)["verb"].as_str(), Some("apply"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `POST /v1/rollback` with a `base` goes back only over the head it read: a head that
+    /// moved is a conflict and nothing changes. A signed rollback names no base, since its
+    /// signature cannot cover one (the signed derivation makes a plain rollback), so it is refused
+    /// (T-1547).
+    #[tokio::test]
+    async fn a_rollback_with_a_base_is_guarded_and_refused_when_signed() {
+        let dir = std::env::temp_dir().join(format!("kithd-rollback-route-base-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let key = "ConfigMap/default/c";
+        let put = |value: &str| {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: c}}\nspec: {{data: {{v: \"{value}\"}}}}\n"
+            );
+            kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap()
+        };
+        for value in ["1", "2", "3", "4"] {
+            applied(&shared, &Caller::Admin, vec![put(value)]).await.ok().unwrap();
+        }
+        let head = |shared: &Arc<Shared>| shared.store.lock().unwrap().store.get(key).cloned().unwrap();
+        let before = head(&shared);
+        let via = |base: u64| {
+            rollback(
+                State(shared.clone()),
+                Extension(Caller::Admin),
+                Path(key.to_string()),
+                Query(RollbackOptions {
+                    to: 1,
+                    base: Some(base),
+                }),
+            )
+        };
+        assert!(matches!(via(3).await, Err(ApiError::Store(Error::Conflict(_)))));
+        assert_eq!(head(&shared), before, "a refused undo changes nothing");
+        let Json(done) = via(4).await.ok().unwrap();
+        assert_eq!(done.after.metadata.revision, Some(5));
+        let signed = crate::access_sign::Signed {
+            header: "signed".into(),
+            who: Caller::Admin,
+            relay: None,
+        };
+        let refused = crate::access_sign::within(Some(signed), via(5)).await;
+        assert!(matches!(refused, Err(ApiError::Store(Error::Invalid(_)))));
+        assert_eq!(
+            head(&shared).metadata.revision,
+            Some(5),
+            "a signed rollback with a base changes nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dry run refuses what the apply refuses, with the same words: a Workload whose identity
+    /// does not exist is refused by both (plan asked fewer checks than the apply does).
+    #[tokio::test]
+    async fn a_dry_run_refuses_what_the_apply_refuses_with_the_same_words() {
+        let dir = std::env::temp_dir().join(format!("kithd-dry-run-parity-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let text = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {name: w, namespace: default}\n\
+                    spec: {identity: nobody, template: {containers: [{name: c, image: i}]}}\n";
+        let resources = || {
+            Resource::from_source(text)
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let why = |result: Result<Vec<Change>, ApiError>| match result {
+            Err(ApiError::Store(Error::Invalid(why))) => why,
+            _ => panic!("a refusal is expected"),
+        };
+        let planned = why(plan(&shared, &Caller::Admin, resources()).await);
+        let applied_ = why(applied(&shared, &Caller::Admin, resources()).await);
+        assert_eq!(planned, applied_);
+        assert!(planned.contains("nobody"), "{planned}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Role rule that lists `names` (the right to ConfigMaps called `canary`): apply, get,
     /// history, delete and going back reach that one and no other; list and watch show only it;
     /// and a refusal reads the same for a name that is there and one that is not (no oracle).
@@ -1891,7 +2088,7 @@ spec: {}
             State(shared.clone()),
             Extension(bob.clone()),
             Path("Release/shop/r".to_string()),
-            Query(RollbackOptions { to: 1 }),
+            Query(RollbackOptions { to: 1, base: None }),
         );
         let Json(back) = tokio::time::timeout(within, back).await.unwrap().ok().unwrap();
         // (Revision 1 written down as bob's is revision 2: nothing changes.)
@@ -1953,7 +2150,7 @@ spec: {}
                 State(shared.clone()),
                 Extension(bob.clone()),
                 Path(key.to_string()),
-                Query(RollbackOptions { to: 1 }),
+                Query(RollbackOptions { to: 1, base: None }),
             );
             let Json(back) = tokio::time::timeout(within, back).await.unwrap().ok().unwrap();
             assert_eq!(back.after.metadata.revision, Some(3), "{key}");
@@ -2412,6 +2609,40 @@ spec: {role: reader, subjects: [gateway]}
         assert_eq!(changes[0].action, kith_api::store::Action::Created);
         assert_eq!(shared.dry_runs.available_permits(), 1);
         assert!(shared.store.lock().unwrap().store.get("ConfigMap/default/c").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restarting_a_replica_that_runs_nothing_is_not_found_on_a_daemon_with_no_cluster() {
+        let dir = std::env::temp_dir().join(format!("kithd-restart-none-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let source = "
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: {name: web, namespace: default}
+spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
+";
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(source).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+            // One unit, of replica 0: the only replica this daemon runs.
+            let running = serde_json::json!({ "containers": [{ "name": "c", "replica": 0, "state": "running" }] });
+            state.store.set_status("Workload/default/web", Some(running)).unwrap();
+        }
+        let key = "Workload/default/web";
+        // Replica 999 runs nowhere. It must be refused, not queued and answered as restarting.
+        let refused = restart_replica(&shared, &Caller::Admin, key, 999, false).await;
+        let answered_ok = refused.is_ok();
+        assert!(
+            matches!(refused, Err(ApiError::Store(Error::NotFound(_)))),
+            "answered ok: {answered_ok}"
+        );
+        assert!(shared.restarts.lock().unwrap().is_empty());
+        // Replica 0 runs here, so it is still restarted.
+        assert!(restart_replica(&shared, &Caller::Admin, key, 0, false).await.is_ok());
+        assert!(shared.restarts.lock().unwrap().contains(&(key.to_string(), 0)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

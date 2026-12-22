@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::Sandbox;
+use common::{Sandbox, kith_command};
 
 /// Make `path` an executable holding `text`, without this process ever opening it for
 /// writing: while it does, another test thread that forks keeps a copy of the descriptor
@@ -31,9 +31,8 @@ impl Sandbox {
 
     /// Run `kith` in the sandbox; returns (exit code, stdout, stderr).
     fn kith(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+        let out = kith_command(self.path())
             .args(args)
-            .current_dir(self.path())
             .env("KITH_STORE", self.path().join("store/store.json"))
             .output()
             .unwrap();
@@ -61,9 +60,8 @@ fn controller_set_refuses_a_concurrent_edit() {
     // The command reads the module after listing definitions. Hold it there until the second edit lands.
     let fifo = sb.path().join("module");
     assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kith"))
+    let mut child = kith_command(sb.path())
         .args(["controller", "set", "GameServer", "--controller", "module"])
-        .current_dir(sb.path())
         .env("KITH_STORE", sb.path().join("store/store.json"))
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -779,6 +777,18 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     // An empty node is refused: the Volume would begin nowhere.
     let (code, _, _) = render_dev(&sandbox, package, "dev", &["node="]);
     assert_ne!(code, 0, "a render with an empty node must fail");
+    // The package's own node is a placeholder that no node has. It renders (`package lint` renders
+    // the defaults and must stay clean), but the notes say the Volume begins on no node; a node
+    // named does not say so.
+    let (code, _, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "--set", "image=x:1"]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(
+        notes.contains("WARNING: node is still the placeholder your-node"),
+        "{notes}"
+    );
+    let (code, _, notes) = render_dev(&sandbox, package, "dev", &[]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(!notes.contains("your-node"), "{notes}");
     // By default the Volume is one plain copy (no token is spread to other disks) and the pod
     // asks for the node's /dev/kvm claim, ci-kvm-NODE, as ci/remote.sh names it.
     let (code, out, err) = render_dev(&sandbox, package, "dev", &[]);
@@ -809,6 +819,13 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         notes.contains("Volume dev-kith-dev-work (encrypted, \"20Gi\") is mounted"),
         "{notes}"
     );
+    // An encrypted Volume starts as a file system of 8Mi at least: apply refuses less (kith-api's
+    // rule), so the render does too, and 8Mi renders.
+    let (code, _, err) = render_dev(&sandbox, package, "dev", &["encrypted=true", "size=4Mi"]);
+    assert_ne!(code, 0, "an encrypted Volume under 8Mi must fail the render");
+    assert!(err.contains("at least 8Mi"), "{err}");
+    let (code, _, err) = render_dev(&sandbox, package, "dev", &["encrypted=true", "size=8Mi"]);
+    assert_eq!(code, 0, "{err}");
     // A value with control bytes reaches neither the notes nor the manifests as them.
     sandbox.write("bell.yaml", "node: n1\nimage: \"x\\x07\\x1b[2J:1\"\n");
     let (code, out, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "bell.yaml"]);
@@ -816,6 +833,12 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert!(!notes.contains('\x07') && !notes.contains('\x1b'), "{notes:?}");
     assert!(notes.contains("x\\u0007\\u001b[2J:1"), "{notes}");
     assert!(!out.contains('\x07') && !out.contains('\x1b'), "{out:?}");
+    // The C1 control U+009B starts a sequence on an 8-bit terminal: it is escaped the same way.
+    sandbox.write("csi.yaml", "node: n1\nimage: \"x\\u009b31m:1\"\n");
+    let (code, out, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "csi.yaml"]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(!notes.contains('\u{9b}') && !out.contains('\u{9b}'), "{notes:?}");
+    assert!(notes.contains("x\\u009b31m:1"), "{notes}");
     // No claims is said with an empty list.
     sandbox.write("none.yaml", "node: n1\nimage: x:1\ndeviceClaims: []\n");
     let (code, out, err) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "none.yaml"]);
@@ -994,6 +1017,10 @@ fn the_selkies_package_is_a_pod_behind_a_password_from_a_secret() {
     let (code, out, notes) = sandbox.kith(&["package", "render", selkies, "--name", "desk", "-n", "home"]);
     assert_eq!(code, 0, "{notes}");
     assert!(out.contains("    pod: true\n") && out.contains("port: 8080"), "{out}");
+    // The desktop's resources are its memory alone: a container's cpu would be both its scheduler
+    // request and its hard cpu.max, and a desktop with no Seat has no CPUs set aside.
+    assert!(out.contains("resources:\n          memory: 1Gi\n"), "{out}");
+    assert!(!out.contains("cpu"), "{out}");
     for name in ["SELKIES_BASIC_AUTH_PASSWORD", "PASSWD"] {
         let from = format!(
             "name: {name}\n            secret:\n              name: selkies-password\n              key: password"
@@ -1453,7 +1480,7 @@ fn fake_kithd(
             let mut words = head.split(' ');
             let (method, path) = (words.next().unwrap(), words.next().unwrap());
             let reply = match path {
-                "/v1/cluster" => r#"{"signing":"open"}"#.to_string(),
+                "/v1/cluster" => r#"{"signing":"open","clusterId":"c-test"}"#.to_string(),
                 _ => {
                     kept.lock().unwrap().push(format!("{method} {path} {body}"));
                     answer(method, path, &body)
@@ -1528,6 +1555,102 @@ fn node_lock_escapes_the_name_on_the_wire() {
             "{request}"
         );
     }
+}
+
+/// `kith admin key` derives the admin's key from the passphrase it is given. An empty one, a blank
+/// line or nothing at all on stdin, is refused before anything is derived or written. (Run under
+/// `setsid`: no controlling terminal, so a run from a terminal does not wait for typing.)
+#[test]
+fn admin_key_refuses_an_empty_passphrase_and_writes_nothing() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let sb = Sandbox::short("admin-key");
+    let cluster = r#"[{"apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"c"},"spec":{}}]"#;
+    let (socket, seen) = fake_kithd(&sb, move |method, _, _| match method {
+        "GET" => cluster.into(),
+        _ => "{}".into(),
+    });
+    for input in [None, Some("\n")] {
+        // Isolated as kith_command isolates it: no caller's KITH_CONTEXT or home config reaches it.
+        let mut child = Command::new("setsid")
+            .args(["-w", env!("CARGO_BIN_EXE_kith"), "admin", "key"])
+            .current_dir(sb.path())
+            .env("HOME", sb.path())
+            .env("XDG_CONFIG_HOME", sb.path().join("config"))
+            .env_remove("KITH_CONTEXT")
+            .env("KITH_SOCKET", &*socket)
+            .env_remove("KITH_STORE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(text) = input {
+            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{input:?}: an empty passphrase must be refused: {err}"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{input:?}: nothing is written: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+}
+
+/// `kith rollback --base REV` sends revision `to` as an apply laid over REV, the head it read: the
+/// store refuses that if the head moved, so the undo is decided on what the user saw (T-1547).
+#[test]
+fn rollback_base_sends_the_old_revision_as_an_apply_over_the_head_read() {
+    let sb = Sandbox::short("rollback-base");
+    let revision = |n: u64, v: &str| {
+        format!(
+            r#"{{"at":{n},"resource":{{"apiVersion":"kith.dev/v1","kind":"ConfigMap","metadata":{{"name":"c","namespace":"default","revision":{n}}},"spec":{{"data":{{"v":"{v}"}}}}}}}}"#
+        )
+    };
+    let history = format!("[{},{}]", revision(1, "1"), revision(2, "2"));
+    let change = r#"[{"action":"updated","after":{"apiVersion":"kith.dev/v1","kind":"ConfigMap","metadata":{"name":"c","namespace":"default","revision":4},"spec":{"data":{"v":"1"}}}}]"#;
+    let (socket, seen) = fake_kithd(&sb, move |method, path, _| {
+        if method == "GET" && path.starts_with("/v1/history/") {
+            history.clone()
+        } else {
+            change.into()
+        }
+    });
+    let (code, out, err) = kith_at(&socket.0, &["rollback", "ConfigMap/c", "--to", "1", "--base", "3"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("rolled back to revision 1"), "{out}");
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "a history read and one apply, no rollback: {requests:?}"
+    );
+    assert!(requests[0].starts_with("GET /v1/history/"), "{requests:?}");
+    assert!(requests[1].starts_with("POST /v1/apply "), "{requests:?}");
+    assert!(
+        requests[1].contains(r#""revision":3"#) && requests[1].contains(r#""v":"1""#),
+        "{requests:?}"
+    );
+}
+
+/// `kith audit` prints one row per entry, whatever a refused caller sent: a kind or name with a
+/// newline or an escape sequence is shown with `?` in its place, not as text the terminal obeys.
+#[test]
+fn audit_prints_one_row_per_entry_whatever_a_caller_sent() {
+    let sb = Sandbox::short("audit-rows");
+    let entries = r#"[{"at":1,"who":"mallory","verb":"apply","what":["ConfigMap/x\nDID  ok\u001b[2J"],"ok":false,"error":"refused\nforged"}]"#;
+    let (socket, _) = fake_kithd(&sb, move |_, _, _| entries.into());
+    let (code, out, err) = kith_at(&socket.0, &["audit"]);
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "a header and one row: {out:?}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(lines[1].contains("ConfigMap/x?DID  ok?[2J"), "{out:?}");
 }
 
 fn bare(

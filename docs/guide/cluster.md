@@ -156,9 +156,10 @@ know:
 
 - One node rotates at a time in a cluster, and only with a peer reached; a node with none is
   refused (it would have nothing to prove the new key with). A node waits while another's rotation
-  is under way (it says a `next`), two minutes at most. Name the rotation on one Node at a time:
-  two that start in the same moment can each switch with no key to call the other by, and both
-  revert after two minutes and say `failed` (no node is left without a key).
+  is under way (it says a `next`), two minutes at most. Two rotations named in the same apply do not
+  both switch: the one named first goes on, and the other takes its new key away and waits for it,
+  then starts again under its own name. On the first passes after a kithd start, a rotation waits
+  for its peers' handshakes for two minutes before it is given up.
 - Every peer that is reached has to take the new key. One on an older kithd, which does not, makes
   the rotation revert after two minutes: update the cluster's kithd first. A peer that says a
   `next` and never finishes holds the others back for two minutes, no longer.
@@ -285,7 +286,10 @@ A Service also has an IPv4 address, `status.addressV4`, for a client with no IPv
 it the first free address of the Service range (`--service-range ADDRESS/BITS` or
 `KITH_SERVICE_RANGE`, default `100.87.0.0/16`; give every node the same one), and the Service's name
 answers it as an A record beside the AAAA. kithd holds it on the loopback as a /32 and relays a
-connection to it as it does one to the mesh address. The range is
+connection to it as it does one to the mesh address. On a node with `--ingress`, ports 80 and 443
+of that address are the ingress's (as those of the mesh address are): a connection to them is
+relayed to the Service from a mesh peer, a pod, or a client on the node's own loopback or a Service
+address; a connection from any other address is closed. The range is
 refused if it overlaps the pod range, the people ranges or a network a link of the node holds (a
 default that overlaps is dropped with a warning: that node serves no IPv4 for Services and answers
 no A record, the others do). The default `100.87.0.0/16` is inside `100.64.0.0/10`, the shared
