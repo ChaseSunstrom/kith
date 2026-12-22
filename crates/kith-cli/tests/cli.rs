@@ -1749,11 +1749,11 @@ fn admin_key_refuses_an_empty_passphrase_and_writes_nothing() {
             !out.status.success(),
             "{input:?}: an empty passphrase must be refused: {err}"
         );
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "{input:?}: nothing is written: {:?}",
-            seen.lock().unwrap()
-        );
+        assert!(err.contains("no passphrase was given"), "{input:?}: {err}");
+        // A read checks whether the existing key needs replacing. Both
+        // forms of empty input must stop there.
+        let calls = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(calls, ["GET /v1/resources?kind=Cluster "], "{input:?}");
     }
 }
 
@@ -2308,7 +2308,9 @@ fn backup_now_waits_for_the_requested_archive() {
 
 #[test]
 fn backup_now_reports_a_failed_try_and_times_out_without_a_second_request() {
-    for (tag, tried, expected) in [("failed", 100, "archive failed"), ("waiting", 98, "timeout")] {
+    // Only the still-waiting case needs a short deadline. A busy host may
+    // take over a second to serve even the first reply.
+    for (tag, tried, timeout, expected) in [("failed", 100, "30", "archive failed"), ("waiting", 98, "1", "timeout")] {
         let sb = Sandbox::short(tag);
         let (socket, seen) = fake_kithd(&sb, move |method, _, _| {
             if method == "POST" {
@@ -2316,7 +2318,7 @@ fn backup_now_reports_a_failed_try_and_times_out_without_a_second_request() {
             }
             serde_json::json!({"status":{"tried":tried,"message":"archive failed"}}).to_string()
         });
-        let (code, _, err) = kith_at(&socket.0, &["backup", "now", "nightly", "--timeout", "1"]);
+        let (code, _, err) = kith_at(&socket.0, &["backup", "now", "nightly", "--timeout", timeout]);
         assert_ne!(code, 0);
         assert!(err.contains(expected), "{err}");
         let calls = seen.lock().unwrap();
