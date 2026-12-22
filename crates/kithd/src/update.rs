@@ -113,8 +113,8 @@ fn let_go(name: &str, cordoned: &mut Vec<String>, held: &mut Held, cordon: &mut 
 }
 
 /// Lets go of each node the plan is draining but `keep` does not name: it left the selector, the
-/// release is gone, or the plan stopped or no longer drains. And each node that is updating and
-/// `left` (it no longer matches the selector): it is not the plan's to hold any longer.
+/// release is gone, or the plan stopped or no longer drains. An updating node is not let go of here:
+/// it is settled by its outcome (`step_among`), as it may be restarting.
 fn let_go_draining(
     states: &mut BTreeMap<String, String>,
     since: &mut BTreeMap<String, u64>,
@@ -122,11 +122,10 @@ fn let_go_draining(
     held: &mut Held,
     cordon: &mut Vec<(String, bool)>,
     keep: impl Fn(&str) -> bool,
-    left: impl Fn(&str) -> bool,
 ) {
     let gone: Vec<String> = states
         .iter()
-        .filter(|(name, state)| (*state == "draining" && !keep(name)) || (*state == "updating" && left(name)))
+        .filter(|(name, state)| *state == "draining" && !keep(name))
         .map(|(name, _)| name.clone())
         .collect();
     for name in gone {
@@ -361,15 +360,7 @@ pub fn step_among(
         let why = format!("there is no OSRelease {}", spec["release"].as_str().unwrap_or_default());
         // (Nothing is being drained for a release that is not there.)
         // (Nothing is let go of but a drain: an updating node waits for its release to return.)
-        let_go_draining(
-            &mut states,
-            &mut since,
-            &mut cordoned,
-            &mut held,
-            &mut cordon,
-            |_| false,
-            |_| false,
-        );
+        let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, |_| false);
         return done("Waiting", why, states, since, cordoned, cordon, held);
     };
     // Another release than the one this status is about, or that one changed (signed
@@ -417,15 +408,64 @@ pub fn step_among(
         }
         states.insert(node.name.clone(), next.into());
     }
+    // An updating node the selector no longer names is settled by its outcome, as K-16's `settle_unselected`
+    // does: done once it is on the release, failed once it failed it or is later than PATIENCE, and left as
+    // it is otherwise, as it may be restarting. Its record, cordon and drain stay until it is settled.
+    let unselected: Vec<String> = states
+        .iter()
+        .filter(|(name, state)| *state == "updating" && !targets.iter().any(|node| node.name == ***name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in unselected {
+        let Some(node) = nodes.iter().find(|node| node.name == name) else {
+            // (A node that is gone is dropped, whatever the release.)
+            states.remove(&name);
+            since.remove(&name);
+            let_go(&name, &mut cordoned, &mut held, &mut cordon);
+            continue;
+        };
+        let failed = node.failed.as_ref().filter(|(version, _)| version == target);
+        let late = since.get(&name).is_some_and(|at| now.saturating_sub(*at) > PATIENCE);
+        let (next, why) = if node.version.as_deref() == Some(target) {
+            ("done", None)
+        } else if let Some((_, why)) = failed {
+            ("failed", Some(why.clone()))
+        } else if late {
+            ("failed", Some("it did not come back as the new version".to_string()))
+        } else {
+            continue;
+        };
+        if let Some(why) = why {
+            reason = format!("{name} did not take {target}: {why}");
+        }
+        since.remove(&name);
+        let_go(&name, &mut cordoned, &mut held, &mut cordon);
+        states.insert(name, next.into());
+    }
+    // A cordon the plan put on that the Node does not show (its write was lost, or the leader changed before
+    // it was made) is put on again, for a node still draining or updating.
+    let lost: Vec<String> = states
+        .iter()
+        .filter(|(name, state)| (*state == "draining" || *state == "updating") && cordoned.contains(*name))
+        .filter(|(name, _)| {
+            nodes
+                .iter()
+                .any(|node| node.name == ***name && node.cordon_by.as_deref() != Some(plan_name))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in lost {
+        if !cordon.iter().any(|(on, _)| *on == name) {
+            cordon.push((name, true));
+        }
+    }
     let count = |state: &str, states: &BTreeMap<String, String>| states.values().filter(|s| *s == state).count();
     let paused = spec["paused"].as_bool() == Some(true);
     // A plan that stops, or that no longer drains, lets go of the nodes it was draining, as does
     // a node that left the selector: each goes again when the plan does.
     let stops = paused || count("failed", &states) > 0 || spec["drain"].as_bool() != Some(true);
     let keep = |name: &str| !stops && targets.iter().any(|node| node.name == name);
-    // (An updating node that no longer matches the selector is let go of too, cordon and drain.)
-    let left = |name: &str| !targets.iter().any(|node| node.name == name);
-    let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, keep, left);
+    let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, keep);
     if count("failed", &states) > 0 {
         return done("Paused", reason, states, since, cordoned, cordon, held);
     }
@@ -3282,6 +3322,8 @@ mod tests {
         // It runs elsewhere (or a replica that stays does not count: `waits` has only movers):
         // the node is told to restart, still drained.
         nodes[0].waits.clear();
+        // (The cordon the first step asked for is on the Node by now.)
+        nodes[0].cordon_by = Some("p".into());
         let told_now = step(&plan(spec.clone(), Some(&waiting)), Some(("2", "next@1")), &nodes, 90);
         assert_eq!(told(&told_now), ["a"]);
         assert_eq!(
@@ -3409,6 +3451,7 @@ mod tests {
             let mut nodes = vec![node("a", "1", false)];
             nodes[0].drained = true;
             nodes[0].drain_by = Some("p".into());
+            nodes[0].cordon_by = Some("p".into());
             nodes[0].stale = true;
             let picked = step(&plan(json!({ "drain": true }), None), Some(("2", "next@1")), &nodes, 0);
             assert_eq!(picked.drain, [("a".to_string(), true)]);
@@ -3505,6 +3548,7 @@ mod tests {
         // drain on nor takes it off.
         nodes[0].drained = true;
         nodes[0].drain_by = Some("p".into());
+        nodes[0].cordon_by = Some("p".into());
         let first = step(&plan(spec.clone(), None), Some(("2", "next@1")), &nodes, 0);
         assert_eq!(states(&first), [("a".to_string(), "draining".to_string())]);
         assert!(first.drain.is_empty(), "{:?}", first.drain);
@@ -3571,6 +3615,7 @@ mod tests {
         // (The drain is on the Node now, as the first step asked.)
         nodes[0].drained = true;
         nodes[0].drain_by = Some("p".into());
+        nodes[0].cordon_by = Some("p".into());
         nodes[0].waits = vec![WEB.into()];
         let off = vec![("a".to_string(), false)];
         let none = |decided: &Decided| {
@@ -3612,6 +3657,7 @@ mod tests {
         assert_eq!(again.status["undraining"], json!(["a"]));
         moved[0].drained = false;
         moved[0].drain_by = None;
+        moved[0].cordon_by = None;
         let after = go(&spec, Some(&again), None, &moved, 70);
         assert!(after.drain.is_empty(), "{:?}", after.drain);
         assert_eq!(after.status["undraining"], json!([]));
@@ -3671,15 +3717,16 @@ mod tests {
 
     #[test]
     fn update_a_cordon_lift_that_was_decided_is_recorded_and_asked_again() {
-        // A node that was updating and left the selector: its cordon is lifted, and the lift is kept
-        // until the Node shows no cordon of this plan's (a write lost to a conflict or a leader change).
+        // A node that was updating and is on the release, and left the selector: settled, its cordon is lifted,
+        // and the lift is kept until the Node shows no cordon of this plan's (a write lost to a conflict or a
+        // leader change).
         let spec = json!({ "drain": true, "selector": { "pool": "web" } });
         let status = json!({
             "phase": "Updating", "nodes": { "a": "updating" }, "since": { "a": 0 }, "cordoned": ["a"],
             "drained": [], "undraining": [], "of": "next@1", "release": "2",
         });
         let rel = Some(("2", "next@1"));
-        let mut a = node("a", "1", false);
+        let mut a = node("a", "2", false);
         a.cordon_by = Some("p".into());
         let first = step(&with_status(spec.clone(), status), rel, std::slice::from_ref(&a), 60);
         assert_eq!(first.cordon, [("a".to_string(), false)]);
@@ -3692,8 +3739,10 @@ mod tests {
         assert_eq!(third.status["uncordoning"], json!([]));
     }
 
+    /// An updating node the selector no longer names keeps its record, cordon and drain until it is settled:
+    /// done once it is on the release, failed once it failed it or is later than PATIENCE (K-16's rule).
     #[test]
-    fn update_an_updating_node_that_leaves_the_selector_loses_its_cordon_and_drain() {
+    fn update_an_updating_node_the_selector_no_longer_names_keeps_its_record_until_settled() {
         let spec = json!({ "drain": true, "selector": { "pool": "web" } });
         let status = json!({
             "phase": "Updating", "nodes": { "a": "updating" }, "since": { "a": 0 }, "cordoned": ["a"],
@@ -3705,10 +3754,36 @@ mod tests {
         a.drained = true;
         a.drain_by = Some("p".into());
         a.cordon_by = Some("p".into());
-        let out = step(&with_status(spec, status), rel, std::slice::from_ref(&a), 60);
-        assert_eq!(out.cordon, [("a".to_string(), false)]);
-        assert_eq!(out.drain, [("a".to_string(), false)]);
-        assert_eq!(out.status["nodes"], json!({}));
+        // Still on its way, and not late: kept, and nothing is let go of.
+        let kept = step(&with_status(spec.clone(), status.clone()), rel, std::slice::from_ref(&a), 60);
+        assert_eq!(kept.status["nodes"], json!({ "a": "updating" }), "{:?}", kept.status);
+        assert!(kept.cordon.is_empty() && kept.drain.is_empty(), "{:?} {:?}", kept.cordon, kept.drain);
+        // Back on the release: done, and its cordon and drain are let go.
+        let mut arrived = a.clone();
+        arrived.version = Some("2".into());
+        let done = step(&with_status(spec.clone(), status.clone()), rel, std::slice::from_ref(&arrived), 60);
+        assert_eq!(done.status["nodes"], json!({ "a": "done" }), "{:?}", done.status);
+        assert_eq!(done.cordon, [("a".to_string(), false)]);
+        assert_eq!(done.drain, [("a".to_string(), false)]);
+        // Later than PATIENCE and not on the release: failed, and let go.
+        let late = step(&with_status(spec, status), rel, std::slice::from_ref(&a), 1000);
+        assert_eq!(late.status["nodes"], json!({ "a": "failed" }), "{:?}", late.status);
+        assert_eq!(late.cordon, [("a".to_string(), false)]);
+    }
+
+    /// A cordon the plan put on, that the Node does not show (its write was lost), is put on again while the
+    /// node is still draining.
+    #[test]
+    fn update_a_cordon_lost_before_the_node_showed_it_is_put_on_again() {
+        let spec = json!({ "drain": true, "selector": { "pool": "web" } });
+        let status = json!({
+            "phase": "Draining", "nodes": { "a": "draining" }, "since": { "a": 0 }, "cordoned": ["a"],
+            "drained": [], "undraining": [], "of": "next@1", "release": "2",
+        });
+        let mut a = node("a", "1", false);
+        a.labels.insert("pool".into(), "web".into());
+        let out = step(&with_status(spec, status), Some(("2", "next@1")), std::slice::from_ref(&a), 60);
+        assert!(out.cordon.contains(&("a".to_string(), true)), "{:?}", out.cordon);
     }
 
     #[test]
