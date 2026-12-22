@@ -421,6 +421,15 @@ impl Resource {
                 ));
             }
         }
+        // A schema kith cannot check is refused as it is first given. Not in `check`: that runs
+        // again when the log is replayed, and an older kithd's definition must still apply.
+        if let Some(shape) = self.spec.get("schema").filter(|_| self.kind == "KindDefinition") {
+            let mut found = Vec::new();
+            schema::malformed(shape, "spec.schema", &mut found);
+            if let Some(first) = found.into_iter().next() {
+                return Err(first);
+            }
+        }
         self.metadata
             .namespace
             .as_deref()

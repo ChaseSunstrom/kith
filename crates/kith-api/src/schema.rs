@@ -56,6 +56,59 @@ pub fn unknown_keywords(schema: &Value, at: &str, found: &mut Vec<String>) {
     }
 }
 
+/// The shapes in `schema` that [`check`] cannot read, refused when a schema is first given (not
+/// when it is read back: a schema an older kithd took stays in force).
+pub fn malformed(schema: &Value, at: &str, found: &mut Vec<String>) {
+    /// The `type` names [`is`] knows.
+    const TYPES: [&str; 7] = ["object", "array", "string", "boolean", "null", "number", "integer"];
+    match schema {
+        Value::Bool(true) => {}
+        // (`check` does not enforce a `false`: it is refused, not passed.)
+        Value::Bool(false) => found.push(format!("{at}: `false` is not checked: say what the value must be")),
+        Value::Object(keywords) => {
+            for (keyword, inside) in keywords {
+                match (keyword.as_str(), inside) {
+                    ("type", inside) => {
+                        let names: Vec<&Value> = match inside {
+                            Value::Array(list) => list.iter().collect(),
+                            other => vec![other],
+                        };
+                        for name in names {
+                            match name.as_str() {
+                                Some(kind) if TYPES.contains(&kind) => {}
+                                Some(kind) => {
+                                    found.push(format!("{at}: type `{kind}` is not one of {}", TYPES.join(", ")))
+                                }
+                                None => found.push(format!("{at}: type `{name}` is not a name")),
+                            }
+                        }
+                    }
+                    ("required", Value::Array(names)) => {
+                        for name in names.iter().filter(|name| !name.is_string()) {
+                            found.push(format!("{at}: required `{name}` is not a field name"));
+                        }
+                    }
+                    ("required", other) => found.push(format!("{at}: required must be a list, not {other}")),
+                    ("properties", Value::Object(properties)) => {
+                        for (name, property) in properties {
+                            malformed(property, &format!("{at}.{name}"), found);
+                        }
+                    }
+                    ("properties", other) => found.push(format!("{at}: properties must be a mapping, not {other}")),
+                    ("items", inside) => malformed(inside, &format!("{at}[]"), found),
+                    // (`false` forbids the fields not named, which `check` does enforce.)
+                    ("additionalProperties", Value::Bool(_)) => {}
+                    ("additionalProperties", inside) => malformed(inside, &format!("{at}.*"), found),
+                    _ => {}
+                }
+            }
+        }
+        other => found.push(format!(
+            "{at}: must be a schema (a mapping, true or false), not {other}"
+        )),
+    }
+}
+
 fn is(kind: &str, value: &Value) -> bool {
     match kind {
         "object" => value.is_object(),
@@ -148,4 +201,28 @@ fn unknown_keyword_under_additional_properties() {
     assert_eq!(errors.len(), 2);
     assert!(errors.iter().any(|s| s.starts_with("spec.mapping.*:")), "{errors:?}");
     assert!(errors.iter().any(|s| s.starts_with("spec.array[]:")), "{errors:?}");
+}
+
+/// A schema whose shape [`check`] does not read is refused where it is given; `true` stays legal.
+#[test]
+fn schema_a_shape_kith_does_not_check_is_refused_when_given() {
+    for schema in [
+        serde_json::json!({"items": [{"type": "string"}]}),
+        serde_json::json!({"items": false}),
+        serde_json::json!({"properties": {"a": false}}),
+        serde_json::json!({"additionalProperties": "no"}),
+        serde_json::json!({"type": "int"}),
+        serde_json::json!({"required": [1]}),
+    ] {
+        let mut found = Vec::new();
+        malformed(&schema, "schema", &mut found);
+        assert!(!found.is_empty(), "{schema} is passed over: {found:?}");
+    }
+    let mut found = Vec::new();
+    malformed(
+        &serde_json::json!({"items": true, "properties": {"a": true}}),
+        "schema",
+        &mut found,
+    );
+    assert!(found.is_empty(), "{found:?}");
 }
