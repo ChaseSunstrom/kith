@@ -1264,6 +1264,115 @@ mod tests {
         assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
     }
 
+    /// A sync as it goes between two nodes, by the routes a node has: the first copy whole, then what
+    /// changed and that alone; the whole again from a primary of an older kithd, which has no such
+    /// route, and from one that cannot make the list. (Were the route lost, every sync would send all
+    /// there is and say nothing.)
+    #[tokio::test]
+    async fn a_sync_asks_for_what_changed_and_takes_the_whole_where_it_cannot_have_that() {
+        use crate::cluster::pinned_peer::{at, node, shared_of};
+        use crate::cluster::{Cluster, Peer};
+        use axum::response::IntoResponse;
+        let ca = crate::pki::Ca::create().unwrap();
+        let (a, b) = (node(&ca, "a"), node(&ca, "b"));
+        let print = |id: &crate::pki::Identity| Some(crate::pki::print_of(&id.cert).unwrap());
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = crate::cluster::listen(tcp, crate::pki::server_config(&a).unwrap()).unwrap();
+        let (there, here) = (at("a", &address, print(&a)), at("b", "", print(&b)));
+        let primary = shared_of("sync-primary", Cluster::new(a, None).unwrap(), &[here]).await;
+        let replica = shared_of("sync-replica", Cluster::new(b, None).unwrap(), &[]).await;
+        let volume = json!({ "apiVersion": "kith.dev/v1", "kind": "Volume", "metadata": { "name": "data", "namespace": "default" },
+                             "spec": { "node": "a", "path": "d", "replicas": 2 } });
+        let status = json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-1" });
+        let dir = |shared: &Shared| {
+            let mut held = shared.store.lock().unwrap();
+            held.store.put(serde_json::from_value(volume.clone()).unwrap());
+            held.store.set_status(KEY, Some(status.clone())).unwrap();
+            crate::volumes::replicated(&held.store).remove(0).1
+        };
+        let (from, to) = (dir(&primary), dir(&replica));
+        let state = |shared: &Shared| shared.logs.parent().unwrap().to_path_buf();
+        // What the primary was asked, and how long its answer was; and what is to be answered instead.
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let instead = Arc::new(std::sync::Mutex::new(None::<StatusCode>));
+        let (noted, answers) = (asked.clone(), instead.clone());
+        let note = move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let (noted, answers) = (noted.clone(), answers.clone());
+            async move {
+                let method = request.method().to_string();
+                let refused = answers.lock().unwrap().filter(|_| method == "POST");
+                let answer = match refused {
+                    Some(status) => status.into_response(),
+                    None => next.run(request).await,
+                };
+                let length = answer
+                    .headers()
+                    .get("content-length")
+                    .and_then(|n| n.to_str().ok()?.parse::<u64>().ok());
+                noted
+                    .lock()
+                    .unwrap()
+                    .push((method, answer.status().as_u16(), length.unwrap_or(0)));
+                answer
+            }
+        };
+        let app = crate::cluster::node_router(primary.clone()).layer(axum::middleware::from_fn(note));
+        let app = app.into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let client = replica.cluster.as_ref().unwrap().to(&there).unwrap();
+        let synced = async || {
+            sync(&replica, &client, &address, &state(&replica), &to, 9)
+                .await
+                .unwrap();
+            let read = |shared: &Shared, dir: &Dir| {
+                let held = crate::root_part::volume(&state(shared), dir).unwrap();
+                (
+                    std::fs::read(held.held().join("big")).unwrap(),
+                    std::fs::read(held.held().join("note")).unwrap(),
+                )
+            };
+            assert!(read(&primary, &from) == read(&replica, &to));
+            std::mem::take(&mut *asked.lock().unwrap())
+        };
+        let mut noise = vec![0; 12 << 20];
+        blake3::Hasher::new().finalize_xof().fill(&mut noise);
+        let files = crate::root_part::volume(&state(&primary), &from).unwrap();
+        std::fs::write(files.held().join("big"), &noise).unwrap();
+        let mut change = |note: &str| {
+            noise[6 << 20] ^= 1;
+            std::fs::write(files.held().join("big"), &noise).unwrap();
+            std::fs::write(files.held().join("note"), note).unwrap();
+        };
+        change("first");
+        let first = synced().await;
+        assert!(
+            matches!(&first[..], [(how, 200, size)] if how == "GET" && *size > 12 << 20),
+            "{first:?}"
+        );
+        change("second");
+        let second = synced().await;
+        assert!(
+            matches!(&second[..], [(how, 200, size)] if how == "POST" && *size < 9 << 20),
+            "{second:?}"
+        );
+        let same = synced().await;
+        assert!(matches!(&same[..], [(how, 304, _)] if how == "POST"), "{same:?}");
+        for refused in [StatusCode::METHOD_NOT_ALLOWED, StatusCode::INTERNAL_SERVER_ERROR] {
+            *instead.lock().unwrap() = Some(refused);
+            change(refused.as_str());
+            let whole = synced().await;
+            assert!(
+                matches!(&whole[..], [(ask, no, _), (how, 200, size)]
+                    if ask == "POST" && *no == refused.as_u16() && how == "GET" && *size > 12 << 20),
+                "{whole:?}"
+            );
+        }
+        // (The other route that a node writes by and that is quietly done without when it is not there.)
+        let put = client.put(format!("https://{address}/v1/blob-copy/x")).body("x").send();
+        assert_ne!(put.await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
     /// A marker is replaced as a whole: its text is the new one, and no temp file is left beside it.
     #[test]
     fn a_marker_is_replaced_whole_with_no_temp_file_left_beside_it() {
