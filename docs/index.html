@@ -86,8 +86,8 @@
 </section>
 
 <section class="strip" data-see aria-label="kith in four numbers">
-  <div class="stat"><b><span data-n="kithd.size" data-count>12</span><small>MB</small></b><p><code>kithd</code>: the store, the scheduler and the runtime in one static binary</p></div>
-  <div class="stat"><b><span data-n="kithd.idle" data-count>4.71</span><small>MB</small></b><p>of memory held by <code>kithd</code> with nothing to do, its binary read from disk</p></div>
+  <div class="stat"><b><span data-n="kithd.size" data-count>12</span><small>MB</small> <em class="when" data-when="kithd.size">older, measured 2026-11-17</em></b><p><code>kithd</code>: the store, the scheduler and the runtime in one static binary</p></div>
+  <div class="stat"><b><span data-n="kithd.idle" data-count>4.71</span><small>MB</small> <em class="when" data-when="kithd.idle"></em></b><p>of memory held by <code>kithd</code> with nothing to do, its binary read from disk</p></div>
   <div class="stat"><b><span data-n="os.update" data-count>32.1</span><small>MB</small></b><p>a whole kith OS update: kernel, root and its hash tree</p></div>
   <div class="stat"><b><span data-n="kinds" data-count>38</span></b><p>built-in kinds of resource, all in one strict schema</p></div>
 </section>
@@ -266,8 +266,8 @@
       </ol>
     </figure>
     <figure class="panel took">
-      <figcaption>On a kith OS mini PC with 16 CPUs</figcaption>
-      <p class="big"><b><span data-n="remote.tests" data-count>218</span><small>s</small></b></p>
+      <figcaption>On three kith OS nodes (16, 8 and 12 threads), measured <span class="nowrap" data-n="remote.on">2026-12</span></figcaption>
+      <p class="big"><b><span data-n="remote.tests" data-count>376</span><small>s</small></b></p>
       <div class="bars"><div class="row cap" style="--v:1"><p>every test</p><div class="track"><i></i></div></div></div>
       <p class="fine">The whole workspace, from a fresh clone. One test, <code>node_policy_refuses_what_the_node_turned_off</code>, timed out in the pod: it differs there.</p>
     </figure>
@@ -281,11 +281,11 @@
     <p>Four budgets are measured by <code>ci/budgets.py</code>, and a build that goes over one fails. Every figure on this page is measured the same way and written here by a script: none is typed in.</p>
   </div>
   <div class="panel bars">
-    <div class="row" data-v="kith.size" data-of="kith.size.budget"><p><code>kith</code>, the command</p><div class="track"><i></i></div><b><span data-n="kith.size">2.92</span> MB <small>of <span data-n="kith.size.budget">3</span></small></b></div>
-    <div class="row" data-v="kithd.size" data-of="kithd.size.budget"><p><code>kithd</code>, everything else</p><div class="track"><i></i></div><b><span data-n="kithd.size">12</span> MB <small>of <span data-n="kithd.size.budget">13</span></small></b></div>
-    <div class="row" data-v="kithd.idle" data-of="kithd.idle.budget"><p><code>kithd</code> idle, memory</p><div class="track"><i></i></div><b><span data-n="kithd.idle">4.71</span> MB <small>of <span data-n="kithd.idle.budget">9</span></small></b></div>
-    <div class="row" data-v="apply.peak" data-of="apply.peak.budget"><p><code>kith apply</code>, peak memory</p><div class="track"><i></i></div><b><span data-n="apply.peak">2.71</span> MB <small>of <span data-n="apply.peak.budget">4</span></small></b></div>
-    <p class="fine">Static binaries for x86-64. The line at the right of each bar is its budget.</p>
+    <div class="row" data-v="kith.size" data-older="2026-11-17" data-of="kith.size.budget"><p><code>kith</code>, the command</p><div class="track"><i></i></div><b><span data-n="kith.size">2.92</span> MB <small>of <span data-n="kith.size.budget">3.2</span></small> <em class="when" data-when="kith.size">older, measured 2026-11-17</em></b></div>
+    <div class="row" data-v="kithd.size" data-older="2026-11-17" data-of="kithd.size.budget"><p><code>kithd</code>, everything else</p><div class="track"><i></i></div><b><span data-n="kithd.size">12</span> MB <small>of <span data-n="kithd.size.budget">14.35</span></small> <em class="when" data-when="kithd.size">older, measured 2026-11-17</em></b></div>
+    <div class="row" data-v="kithd.idle" data-of="kithd.idle.budget"><p><code>kithd</code> idle, memory</p><div class="track"><i></i></div><b><span data-n="kithd.idle">4.71</span> MB <small>of <span data-n="kithd.idle.budget">9</span></small> <em class="when" data-when="kithd.idle"></em></b></div>
+    <div class="row" data-v="apply.peak" data-of="apply.peak.budget"><p><code>kith apply</code>, peak memory</p><div class="track"><i></i></div><b><span data-n="apply.peak">2.71</span> MB <small>of <span data-n="apply.peak.budget">4</span></small> <em class="when" data-when="apply.peak"></em></b></div>
+    <p class="fine">Static binaries for x86-64. The line at the right of each bar is its budget. A bar marked older was measured against an earlier budget: it shows no fill and no budget line.</p>
   </div>
 
   <div class="versus" id="versus" hidden>
@@ -301,10 +301,10 @@
   </div>
 
   <div class="counts">
-    <div><b data-n="tests" data-count>1071</b><p>tests in the tree</p></div>
-    <div><b data-n="vm_tests" data-count>23</b><p>more that boot whole machines in QEMU</p></div>
-    <div><b data-n="rust_lines" data-count>114407</b><p>lines of Rust, with <code>unsafe</code> forbidden outside one small crate</p></div>
-    <div><b data-n="crates" data-count>14</b><p>crates in one workspace</p></div>
+    <div><b data-n="tests" data-count>2868</b><p>tests in the tree</p></div>
+    <div><b data-n="vm_tests" data-count>41</b><p>more that boot whole machines in QEMU</p></div>
+    <div><b data-n="rust_lines" data-count>229380</b><p>lines of Rust, with <code>unsafe</code> forbidden outside one small crate</p></div>
+    <div><b data-n="crates" data-count>15</b><p>crates in one workspace</p></div>
   </div>
 </section>
 
@@ -423,10 +423,10 @@
     <a href="https://github.com/ChaseSunstrom/kith/blob/main/SECURITY.md">Security</a>
     <a href="https://github.com/ChaseSunstrom/kith">GitHub</a>
   </nav>
-  <p class="dim">Numbers measured on <span data-n="measured">2026-11-17</span> by <code>ci/site_numbers.py</code>. This page loads nothing from anywhere else.</p>
+  <p class="dim">Sizes, memory and timings measured on <span data-n="measured">2026-11-17</span>; counts and limits read from the sources on <span data-n="counted">2026-12-21</span>; by <code>ci/site_numbers.py</code>. This page loads nothing from anywhere else.</p>
 </footer>
 
-<script id="measured" type="application/json">{"apply.peak": 2.71, "apply.peak.budget": 4, "by_crate": {"kithd": [74366, 709], "kith-cli": [4833, 50], "kith-api": [6253, 47], "kith-lsp": [898, 1], "kith-yaml": [1163, 11], "kith-packages": [1025, 12], "kith-sched": [975, 21], "kith-runtime": [9349, 80], "kith-dns": [3394, 56], "kith-lang": [2674, 17], "kith-kube": [3781, 15], "kith-mesh": [2519, 15], "kith-store": [2118, 19], "kith-dm-sys": [1059, 18]}, "cmp.k3s.apply": 0.5, "cmp.k3s.before": 233, "cmp.k3s.burst": 4.29, "cmp.k3s.control": 1030, "cmp.k3s.cpu": 11.2, "cmp.k3s.cpu2": 5.1, "cmp.k3s.crash": 0.69, "cmp.k3s.disk": 1261, "cmp.k3s.each": 11.9, "cmp.k3s.job": 2.92, "cmp.k3s.kept": 24081, "cmp.k3s.login": 24.7, "cmp.k3s.lost": 350, "cmp.k3s.lost60": 57, "cmp.k3s.p50": 3, "cmp.k3s.p99": 9, "cmp.k3s.ready": 30.8, "cmp.k3s.roll": 1.33, "cmp.k3s.rps": 6988, "cmp.k3s.scale": 2.72, "cmp.k3s.version": "v1.37.2", "cmp.k3s.worker": 474, "cmp.kith.apply": 0.03, "cmp.kith.boot": 2.5, "cmp.kith.burst": 0.16, "cmp.kith.control": 66, "cmp.kith.cpu": 0.8, "cmp.kith.cpu2": 0.8, "cmp.kith.crash": 0.01, "cmp.kith.disk": 248, "cmp.kith.each": 0.4, "cmp.kith.job": 0.07, "cmp.kith.kept": 26004, "cmp.kith.lost": 300, "cmp.kith.lost60": 60, "cmp.kith.p50": 2, "cmp.kith.p99": 8, "cmp.kith.ready": 2.6, "cmp.kith.roll": 0.14, "cmp.kith.rps": 7367, "cmp.kith.scale": 0.17, "cmp.kith.worker": 65, "cmp.runs": 3, "crates": 14, "kinds": 38, "kith.size": 2.92, "kith.size.budget": 3, "kithd.idle": 4.71, "kithd.idle.budget": 9, "kithd.size": 12, "kithd.size.budget": 13, "measured": "2026-11-17", "os.image": 282, "os.root": 6.2, "os.update": 32.1, "refused": 40, "refused.names": ["mount", "umount2", "pivot_root", "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick", "mount_setattr", "open_by_handle_at", "unshare", "setns", "clone", "clone3", "init_module", "finit_module", "delete_module", "kexec_load", "kexec_file_load", "reboot", "swapon", "swapoff", "acct", "settimeofday", "clock_settime", "bpf", "perf_event_open", "userfaultfd", "io_uring_setup", "io_uring_enter", "io_uring_register", "add_key", "request_key", "keyctl", "ptrace", "process_vm_readv", "process_vm_writev", "kcmp", "pidfd_getfd"], "remote.tests": 218, "rust_lines": 114407, "tests": 1071, "version": "1.0.0", "vm_tests": 23}</script>
+<script id="measured" type="application/json">{"apply.peak": 2.71, "apply.peak.against": 4, "apply.peak.budget": 4, "by_crate": {"kithd": [160370, 2086], "kith-cli": [13268, 161], "kith-api": [8441, 83], "kith-lsp": [898, 1], "kith-yaml": [1185, 12], "kith-packages": [1219, 15], "kith-sched": [976, 21], "kith-runtime": [15403, 167], "kith-dns": [3574, 58], "kith-lang": [2962, 25], "kith-kube": [4359, 24], "kith-mesh": [4981, 48], "kith-store": [2912, 30], "kith-docker": [5411, 76], "kith-dm-sys": [3421, 61]}, "cmp.k3s.apply": 0.5, "cmp.k3s.before": 233, "cmp.k3s.burst": 4.29, "cmp.k3s.control": 1030, "cmp.k3s.cpu": 11.2, "cmp.k3s.cpu2": 5.1, "cmp.k3s.crash": 0.69, "cmp.k3s.disk": 1261, "cmp.k3s.each": 11.9, "cmp.k3s.job": 2.92, "cmp.k3s.kept": 24081, "cmp.k3s.login": 24.7, "cmp.k3s.lost": 350, "cmp.k3s.lost60": 57, "cmp.k3s.p50": 3, "cmp.k3s.p99": 9, "cmp.k3s.ready": 30.8, "cmp.k3s.roll": 1.33, "cmp.k3s.rps": 6988, "cmp.k3s.scale": 2.72, "cmp.k3s.version": "v1.37.2", "cmp.k3s.worker": 474, "cmp.kith.apply": 0.03, "cmp.kith.boot": 2.5, "cmp.kith.burst": 0.16, "cmp.kith.control": 66, "cmp.kith.cpu": 0.8, "cmp.kith.cpu2": 0.8, "cmp.kith.crash": 0.01, "cmp.kith.disk": 248, "cmp.kith.each": 0.4, "cmp.kith.job": 0.07, "cmp.kith.kept": 26004, "cmp.kith.lost": 300, "cmp.kith.lost60": 60, "cmp.kith.p50": 2, "cmp.kith.p99": 8, "cmp.kith.ready": 2.6, "cmp.kith.roll": 0.14, "cmp.kith.rps": 7367, "cmp.kith.scale": 0.17, "cmp.kith.worker": 65, "cmp.runs": 3, "counted": "2026-12-21", "crates": 15, "kinds": 38, "kith.size": 2.92, "kith.size.against": 3, "kith.size.budget": 3.2, "kithd.idle": 4.71, "kithd.idle.against": 9, "kithd.idle.budget": 9, "kithd.size": 12, "kithd.size.against": 13, "kithd.size.budget": 14.35, "measured": "2026-11-17", "os.image": 282, "os.root": 6.2, "os.update": 32.1, "refused": 40, "refused.names": ["mount", "umount2", "pivot_root", "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick", "mount_setattr", "open_by_handle_at", "unshare", "setns", "clone", "clone3", "init_module", "finit_module", "delete_module", "kexec_load", "kexec_file_load", "reboot", "swapon", "swapoff", "acct", "settimeofday", "clock_settime", "bpf", "perf_event_open", "userfaultfd", "io_uring_setup", "io_uring_enter", "io_uring_register", "add_key", "request_key", "keyctl", "ptrace", "process_vm_readv", "process_vm_writev", "kcmp", "pidfd_getfd"], "remote.on": "2026-12", "remote.tests": 376, "rust_lines": 229380, "tests": 2868, "version": "1.0.0", "vm_tests": 41}</script>
 <script src="chart.js"></script>
 <script src="site.js"></script>
 </body>

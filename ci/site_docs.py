@@ -460,6 +460,8 @@ def build():
         text = p.doc.body
         if p.src == NUMBERS:  # the bars are drawn in the browser (docs/chart.js) from the numbers this page embeds
             nums = json.loads((ROOT / "docs/numbers.json").read_text(encoding="utf-8"))
+            # The two dates of docs/numbers.json: the comparison's timings (measured), and the counts and limits (counted).
+            text = text.replace("{{measured}}", nums["measured"]).replace("{{counted}}", nums["counted"])
             text = text.replace('<h2 id="what-each-row-is">', DRAWN + "\n" + drawn_table(nums) + '\n<h2 id="what-each-row-is">', 1)
             assert DRAWN in text, f"{NUMBERS} has lost the heading the drawn numbers go before"
             text += '\n<script id="measured" type="application/json">' + embedded_numbers(nums) + "</script>"

@@ -1,62 +1,67 @@
 {
  "apply.peak": 2.71,
+ "apply.peak.against": 4,
  "apply.peak.budget": 4,
  "by_crate": {
   "kithd": [
-   74366,
-   709
+   160370,
+   2086
   ],
   "kith-cli": [
-   4833,
-   50
+   13268,
+   161
   ],
   "kith-api": [
-   6253,
-   47
+   8441,
+   83
   ],
   "kith-lsp": [
    898,
    1
   ],
   "kith-yaml": [
-   1163,
-   11
-  ],
-  "kith-packages": [
-   1025,
+   1185,
    12
   ],
+  "kith-packages": [
+   1219,
+   15
+  ],
   "kith-sched": [
-   975,
+   976,
    21
   ],
   "kith-runtime": [
-   9349,
-   80
+   15403,
+   167
   ],
   "kith-dns": [
-   3394,
-   56
+   3574,
+   58
   ],
   "kith-lang": [
-   2674,
-   17
+   2962,
+   25
   ],
   "kith-kube": [
-   3781,
-   15
+   4359,
+   24
   ],
   "kith-mesh": [
-   2519,
-   15
+   4981,
+   48
   ],
   "kith-store": [
-   2118,
-   19
+   2912,
+   30
+  ],
+  "kith-docker": [
+   5411,
+   76
   ],
   "kith-dm-sys": [
-   1059,
-   18
+   3421,
+   61
   ]
  },
  "cmp.k3s.apply": 0.5,
@@ -102,14 +107,18 @@
  "cmp.kith.scale": 0.17,
  "cmp.kith.worker": 65,
  "cmp.runs": 3,
- "crates": 14,
+ "counted": "2026-12-21",
+ "crates": 15,
  "kinds": 38,
  "kith.size": 2.92,
- "kith.size.budget": 3,
+ "kith.size.against": 3,
+ "kith.size.budget": 3.2,
  "kithd.idle": 4.71,
+ "kithd.idle.against": 9,
  "kithd.idle.budget": 9,
  "kithd.size": 12,
- "kithd.size.budget": 13,
+ "kithd.size.against": 13,
+ "kithd.size.budget": 14.35,
  "measured": "2026-11-17",
  "os.image": 282,
  "os.root": 6.2,
@@ -157,9 +166,10 @@
   "kcmp",
   "pidfd_getfd"
  ],
- "remote.tests": 218,
- "rust_lines": 114407,
- "tests": 1071,
+ "remote.on": "2026-12",
+ "remote.tests": 376,
+ "rust_lines": 229380,
+ "tests": 2868,
  "version": "1.0.0",
- "vm_tests": 23
+ "vm_tests": 41
 }

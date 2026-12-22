@@ -34,6 +34,9 @@ jobs:
       # steps, so a failure of those does not skip it.
       - name: The guide's pages are what its markdown makes
         run: python3 ci/site_docs.py --self-test && python3 ci/site_docs.py --check
+      # Each ci/test_*.py runs its own cases offline (the numbers' checks, the stress adapter's exits and stall clock).
+      - name: The Python tests (ci/test_*.py)
+        run: for t in ci/test_*.py; do python3 "$t" || exit 1; done
       # ci/vm.sh's own selftests: sh, mktemp and python3 only, no KVM (the VM tests themselves run elsewhere).
       - name: ci/vm.sh selftests
         run: |
