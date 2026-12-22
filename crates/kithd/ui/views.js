@@ -1,5 +1,5 @@
 // Read-only views of the resources the caller can already see. Values go through h as text.
-import { at, keyOf } from './forms.js';
+import { at, keyOf, own, short } from './forms.js';
 
 const empty = (h) => h('p', { class: 'dim' }, 'Nothing reported yet.');
 const table = (h, title, headings, rows) => h('table', { class: 'records', 'aria-label': title },
@@ -63,33 +63,52 @@ export function rolloutView({ h, plan }) {
 // installs, and anybody else applies one. Its `data` is text: `title`, `kind`, and `columns`, a line
 // for each, `Heading = path.in.the.resource`.
 const PANEL = 'kith.dev/panel';
+const PANELS = 24;
 const PANEL_COLUMNS = 8;
 const PANEL_ROWS = 50;
+const HEADING = 60;
 
-/** The panels of what the caller sees, by name. Each shows the resources of its own namespace (and
- *  those of a kind in none). A Secret's are not put on a screen that nobody opened one on. */
-export function panelsView({ h, resources }) {
-  const panels = resources.filter((r) => r.kind === 'ConfigMap' && r.metadata.labels?.[PANEL] === 'true');
-  return panels.sort((a, b) => keyOf(a).localeCompare(keyOf(b))).map((panel) => {
-    const { title, kind = '', columns = '' } = panel.spec?.data ?? {};
-    const { name, namespace } = panel.metadata;
-    const heading = title || name;
-    const lines = columns.split('\n').map((line) => line.split('=').map((part) => part.trim()));
-    const wanted = lines.filter(([, path]) => path).slice(0, PANEL_COLUMNS);
-    const here = (r) => r.kind === kind && (!r.metadata.namespace || r.metadata.namespace === namespace);
-    const found = kind === 'Secret' ? [] : resources.filter(here);
-    const text = (value) => value == null ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value);
-    const rows = found.slice(0, PANEL_ROWS).map((r) => [
-      h('a', { href: '#/' + keyOf(r).split('/').map(encodeURIComponent).join('/') }, r.metadata.name),
-      ...wanted.map(([, path]) => text(at(r, path)))]);
-    const left = found.length - rows.length;
-    return h('section', { class: 'panel', 'aria-label': heading },
-      h('h2', {}, heading, ' ', h('span', { class: 'dim' }, namespace)),
-      kind === 'Secret' ? h('p', { class: 'dim' }, 'A panel does not show Secrets.')
-        : rows.length ? table(h, heading, ['Name', ...wanted.map(([label]) => label)], rows)
-          : h('p', { class: 'dim' }, kind ? `No ${kind} here yet.` : 'It names no kind.'),
-      left > 0 && h('p', { class: 'dim' }, `and ${left} more`));
+/** One panel: the resources of its own namespace (and those of a kind in none). */
+function panelView({ h, resources, panel }) {
+  const { name, namespace } = panel.metadata;
+  const data = panel.spec?.data;
+  const [title, kind, columns] = ['title', 'kind', 'columns'].map((key) => own(data, key) ?? '');
+  const heading = short(title || name, HEADING);
+  const lines = columns.slice(0, 4096).split('\n').map((line) => {
+    const cut = line.indexOf('=');
+    return [line.slice(0, Math.max(cut, 0)).trim(), line.slice(cut + 1).trim()];
   });
+  const wanted = lines.filter(([label, path]) => label && path).slice(0, PANEL_COLUMNS);
+  const here = (r) => r.kind === kind && (!r.metadata.namespace || r.metadata.namespace === namespace);
+  const found = kind === 'Secret' ? [] : resources.filter(here);
+  const cell = (value) => value == null ? '—' : short(value);
+  const rows = found.slice(0, PANEL_ROWS).map((r) => [
+    h('a', { href: '#/' + keyOf(r).split('/').map(encodeURIComponent).join('/') }, r.metadata.name),
+    ...wanted.map(([, path]) => cell(at(r, path)))]);
+  const left = found.length - rows.length;
+  return h('section', { class: 'panel', 'aria-label': heading },
+    h('h2', {}, heading, ' ', h('span', { class: 'dim' }, namespace)),
+    kind === 'Secret' ? h('p', { class: 'dim' }, 'A panel does not show Secrets.')
+      : rows.length ? table(h, heading, ['Name', ...wanted.map(([label]) => short(label, HEADING))], rows)
+        : h('p', { class: 'dim' }, kind ? `No ${short(kind, HEADING)} here yet.` : 'It names no kind.'),
+    left > 0 && h('p', { class: 'dim' }, `and ${left} more`));
+}
+
+/** The panels of what the caller sees, by name. A Secret's values are not put on a screen that nobody
+ *  opened one on. What is wrong with one is said in its own place: it takes no other down. */
+export function panelsView({ h, resources }) {
+  const panels = resources.filter((r) => r.kind === 'ConfigMap' && own(r.metadata.labels, PANEL) === 'true');
+  panels.sort((a, b) => keyOf(a).localeCompare(keyOf(b)));
+  const views = panels.slice(0, PANELS).map((panel) => {
+    try {
+      return panelView({ h, resources, panel });
+    } catch (error) {
+      return h('section', { class: 'panel' }, h('h2', {}, short(keyOf(panel))),
+        h('p', { class: 'warning' }, `This panel cannot be shown: ${short(String(error?.message ?? error))}`));
+    }
+  });
+  if (panels.length > PANELS) views.push(h('p', { class: 'dim' }, `and ${panels.length - PANELS} more panels`));
+  return views;
 }
 
 /** The parts of the Overview to show, in order: those `layout` (words of text) names of `parts`, and

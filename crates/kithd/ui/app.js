@@ -4,7 +4,7 @@
 //
 // What is shown is other people's text (names, messages, logs): it goes into the page as
 // text nodes only, and the page's policy allows no script or style but its own files.
-import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, removed, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
+import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, removed, resourceOf, scanPane, secretValue, shape, short, summary, vanished, written } from './forms.js';
 import { installPart } from './install.js';
 import { overviewParts, packagesView, panelsView, versionsView, rolloutView } from './views.js';
 import { dashPart } from './dash.js';
@@ -204,7 +204,10 @@ const PARTS = { tiles: 'tiles', pulse: 'pulse-part', charts: 'charts', activity:
 function drawPanels() {
   if (state.view !== 'dash') return;
   const views = panelsView({ h, resources: state.resources });
-  $('panels').replaceChildren(...views);
+  // (Drawn again only when they say something else: a link in them keeps its focus.)
+  const drawn = views.map((view) => view.outerHTML).join('');
+  if (drawn !== drawPanels.drawn) $('panels').replaceChildren(...views);
+  drawPanels.drawn = drawn;
   const layout = state.resources.find((r) => keyOf(r) === 'ConfigMap/kith-system/kith-ui')?.spec?.data?.overview;
   const shown = overviewParts(layout, Object.keys(PARTS));
   for (const [part, id] of Object.entries(PARTS)) {
@@ -348,7 +351,7 @@ function drawTable() {
     const moved = !first && drawnRevisions.get(key) !== resource.metadata.revision;
     const cell = (column) => {
       const value = column.path ? at(resource, column.path) : summary(resource);
-      return value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+      return value == null ? '' : short(value);
     };
     return h('tr', { class: [key === state.key && 'current', moved && 'flash'].filter(Boolean).join(' ') || null },
       kind.namespaced && h('td', { class: 'dim' }, resource.metadata.namespace ?? ''),
@@ -480,7 +483,8 @@ function control(node, root, value, change, { required = false, id, label, secre
 
 /** The fields of an object: a labelled control each; what holds more fields folds away. */
 function fields(schema, root, value, change, skip = []) {
-  const held = { ...(value ?? {}) };
+  // (With nothing of its own: a field may be called `constructor` or `__proto__`.)
+  const held = Object.assign(Object.create(null), value);
   const required = schema.required ?? [];
   const set = (key) => (next) => {
     if (next === undefined) delete held[key];

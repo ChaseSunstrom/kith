@@ -5,7 +5,7 @@
 //    (the Rust test `ui_forms` writes that file from the real schemas and runs this).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, prune, question, remembered, removed, resolve, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
+import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, own, prune, question, remembered, removed, resolve, resourceOf, scanPane, secretValue, shape, short, summary, vanished, written } from './forms.js';
 import { installPart } from './install.js';
 import { MOST, draw as drawCode, qr } from './qr.js';
 import { PANELS, RANGES, busiest, dashPart, format, hues, line, rangeOf, scale, tiles, times } from './dash.js';
@@ -48,6 +48,27 @@ const findTags = (node, tag) => [
   assert.ok(content(empty).includes('No Nothing here yet.'));
   assert.equal(findTags(crowd, 'tr').length, 51);
   assert.ok(content(crowd).includes('and 10 more'));
+
+  // What every object has is no field of a resource, and one bad panel takes no other down.
+  const odd = [
+    map('proto', 'play', { kind: 'GameServer', columns: ['constructor', '__proto__', 'spec.constructor.name',
+      'spec.maps.map', 'metadata.name.length', 'x.'.repeat(40) + 'x', 'y'.repeat(300)].map((path, i) => `c${i} = ${path}`).join('\n') }),
+    map('broken', 'play', { kind: 'GameServer', columns: 7 }),
+    map('nothing', 'play', null),
+    map('wide', 'play', { title: 't'.repeat(500), kind: 'Big', columns: Array.from({ length: 30 }, (_, i) => `c${i} = spec`).join('\n') }),
+    { kind: 'Big', metadata: { name: 'big', namespace: 'play' }, spec: { files: { a: 'x'.repeat(1e6) } } },
+    game('one', 'play', 4), map('after', 'play', panel),
+  ];
+  const [after, broken, nothing, proto, wide] = panelsView({ h: element, resources: odd });
+  assert.ok(content(after).includes('one ready'), 'the others go on');
+  assert.ok(content(broken).includes('ConfigMap/play/broken') && content(broken).includes('cannot be shown'));
+  assert.ok(content(nothing).includes('It names no kind.'));
+  assert.deepEqual(findTags(proto, 'td').map(content), ['one', '—', '—', '—', '—', '—', '—', '—']);
+  assert.equal(findTags(wide, 'th').length, 9);
+  assert.ok(content(findTags(wide, 'h2')[0]).length < 80);
+  assert.ok(findTags(wide, 'td').every((cell) => content(cell).length <= 201), 'a big value is cut');
+  const crowded = Array.from({ length: 30 }, (_, i) => map('p' + i, 'play', panel));
+  assert.ok(content(panelsView({ h: element, resources: crowded }).at(-1)).includes('6 more panels'));
 
   const parts = ['tiles', 'pulse', 'panels'];
   assert.deepEqual(overviewParts('panels, tiles\npanels nonsense', parts), ['panels', 'tiles']);
@@ -709,6 +730,17 @@ assert.equal(keyOf(live), 'Workload/shop/web');
 assert.equal(keyOf({ kind: 'Node', metadata: { name: 'a' } }), 'Node/a');
 assert.equal(at(live, 'spec.replicas'), 2);
 assert.equal(at(live, 'spec.none.deeper'), undefined);
+// Names somebody else wrote reach only what is there: not what every object has.
+for (const path of ['constructor', '__proto__', 'spec.__proto__', 'spec.toString', 'kind.length', 'a.'.repeat(16) + 'a', '']) {
+  assert.equal(at(live, path), undefined, path);
+}
+assert.equal(at(JSON.parse('{"__proto__":{"a":1}}'), '__proto__.a'), 1, 'a field that is really called so is one');
+assert.equal(own([5], '0'), 5);
+assert.deepEqual(prune({ constructor: {} }, {}), undefined);
+assert.deepEqual(resolve({ $ref: '#/$defs/constructor' }, { $defs: {} }).schema, {});
+assert.equal(short({ a: [1, 'b', null], c: true }), '{"a":[1,"b",null],"c":true}');
+assert.equal(short('plain'), 'plain');
+assert.equal(short({ a: 'x'.repeat(1e6) }, 10).length, 11);
 assert.equal(summary(live), '1/2 ready: no image');
 assert.equal(health(live), 'wait');
 assert.deepEqual(lamps(live), [{ state: 'ok' }, { state: 'bad' }]);

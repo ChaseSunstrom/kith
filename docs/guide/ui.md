@@ -76,8 +76,9 @@ spec:
 ```
 
 It lists the first 50 resources of that kind in the ConfigMap's own namespace (and those of a kind
-in none), each a link, with what you may see and nothing more. It is text: a panel brings no code
-and no markup to the page.
+in none), each a link, with what you may see and nothing more. It is text, cut at 200 letters a
+cell: a panel brings no code and no markup to the page. A panel that cannot be drawn says so in its
+own place. The page shows 24 panels at most.
 
 The ConfigMap `kith-ui` in `kith-system` lays the Overview out for everybody who may read it. Its
 `overview` names the parts to show, in order: `tiles`, `pulse`, `charts`, `activity` (the busiest
