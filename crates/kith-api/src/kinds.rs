@@ -720,6 +720,11 @@ spec! {
         /// Of a `scratch`: keep it in memory (it counts against the container's).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub memory: Option<bool>,
+        /// Of a `scratch`: the container's user's alone (that user's, with mode `0700`), as a
+        /// home directory is. The user is the one the container runs as, by `runAsUser` or its
+        /// image. Containers that share it each say so, and each the same `runAsUser`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub private: Option<bool>,
     }
 
     /// A container's system calls go through a filter that refuses the ones in
@@ -2432,6 +2437,9 @@ impl VolumeMount {
         if self.memory.is_some() && self.scratch.is_none() {
             return Err("`memory` is a `scratch`'s".into());
         }
+        if self.private.is_some() && self.scratch.is_none() {
+            return Err("`private` is a `scratch`'s".into());
+        }
         // (A scratch's name is a directory's, under the replica's own.)
         if let Some(scratch) = &self.scratch
             && (scratch.contains('/') || inside("scratch", scratch).is_err())
@@ -2659,6 +2667,35 @@ impl Template {
                 mount
                     .check()
                     .map_err(|e| format!("{at}, mount at `{}`: {e}", mount.path))?;
+            }
+        }
+        // (A private scratch is one user's: a container of another user would take it from those it
+        // shares it with, and one that does not say it is private would open it to anyone.)
+        let mut scratches: BTreeMap<(&str, bool), (&Container, bool)> = BTreeMap::new();
+        for c in self.containers() {
+            for mount in &c.volume_mounts {
+                let Some(name) = mount.scratch.as_deref() else {
+                    continue;
+                };
+                let private = mount.private == Some(true);
+                let (first, was) = *scratches
+                    .entry((name, mount.memory == Some(true)))
+                    .or_insert((c, private));
+                let why = if private != was {
+                    "is private in one mount and not in another"
+                } else if private
+                    && first.name != c.name
+                    && (c.run_as_user.is_none() || first.run_as_user != c.run_as_user)
+                {
+                    // (What their images say is not known here: two that say nothing may be two users.)
+                    "is private, so each has to say the same `runAsUser`"
+                } else {
+                    continue;
+                };
+                return Err(format!(
+                    "{at}, containers `{}` and `{}`: scratch `{name}` {why}",
+                    first.name, c.name
+                ));
             }
         }
         for c in self.containers() {

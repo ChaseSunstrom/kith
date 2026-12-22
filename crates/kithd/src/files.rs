@@ -56,12 +56,22 @@ pub fn of(base: &Path, replica: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// An empty directory any user of the replica's containers may write, made if it is not there.
-pub fn scratch(base: &Path, replica: &str, name: &str) -> io::Result<PathBuf> {
+/// An empty directory of the replica's own, made if it is not there: one that any user of its
+/// containers may write, or (`private`) its container's user's alone, whose the runtime makes it
+/// before the container starts ([`kith_runtime::Mount::private`]).
+pub fn scratch(base: &Path, replica: &str, name: &str, private: bool) -> io::Result<PathBuf> {
     let dir = of(base, replica)?.join("scratch").join(name);
     std::fs::create_dir_all(&dir)?;
     // (Whoever its containers are: nobody else reaches it, under directories that are kithd's alone.)
-    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o1777))?;
+    let mode = if private { 0o700 } else { 0o1777 };
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(mode))?;
+    // (One that was private is kithd's again: nobody else's to change, and given whole if it is made
+    // private once more.)
+    let (me, has) = (nix::unistd::geteuid().as_raw(), std::fs::metadata(&dir)?);
+    if !private && has.uid() != me {
+        let group = nix::unistd::getegid().as_raw();
+        std::os::unix::fs::chown(&dir, Some(me), Some(group))?;
+    }
     Ok(dir)
 }
 
@@ -246,7 +256,7 @@ mod tests {
                 let base = crate::scratch::Scratch::new("kith-files-deep");
                 let _ = crate::controller::storage::remove_tree(&base, &|| false);
                 for replica in ["w_default_web_0", "w_default_web_1"] {
-                    let made = scratch(&base, replica, "cache").unwrap();
+                    let made = scratch(&base, replica, "cache", false).unwrap();
                     crate::controller::storage::tests::chain(&made, 2000);
                 }
                 sweep(&[&base], &BTreeSet::from(["w_default_web_1".to_string()]));
@@ -273,7 +283,7 @@ mod tests {
         let base = crate::scratch::Scratch::new("kith-files-aside");
         let _ = crate::controller::storage::remove_tree(&base, &|| false);
         for replica in ["w_default_web_0", "w_default_web_1"] {
-            let made = scratch(&base, replica, "cache").unwrap();
+            let made = scratch(&base, replica, "cache", false).unwrap();
             std::fs::write(made.join("file"), "x").unwrap();
         }
         sweep(&[&base], &BTreeSet::from(["w_default_web_1".to_string()]));
@@ -371,10 +381,21 @@ mod tests {
 
         // A scratch is anyone's to write, under directories that are kithd's alone; and
         // all of a replica's goes with it.
-        let made = scratch(&base, "w_default_web_0", "cache").unwrap();
+        let made = scratch(&base, "w_default_web_0", "cache", false).unwrap();
         assert_eq!(std::fs::metadata(&made).unwrap().mode() & 0o7777, 0o1777);
         assert_eq!(std::fs::metadata(base.join(REPLICAS)).unwrap().mode() & 0o777, 0o700);
-        scratch(&base, "w_default_web_1", "cache").unwrap();
+        // A private one is its owner's alone. It is opened to anyone, and closed again, as the
+        // template says, and what is in it stays.
+        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().mode() & 0o7777;
+        let home = scratch(&base, "w_default_web_0", "home", true).unwrap();
+        assert_eq!(mode(&home), 0o700);
+        std::fs::write(home.join("kept"), "x").unwrap();
+        for (private, wanted) in [(true, 0o700), (false, 0o1777), (true, 0o700)] {
+            assert_eq!(scratch(&base, "w_default_web_0", "home", private).unwrap(), home);
+            assert_eq!(mode(&home), wanted, "private: {private}");
+        }
+        assert!(home.join("kept").exists());
+        scratch(&base, "w_default_web_1", "cache", false).unwrap();
         sweep(&[&base], &BTreeSet::from(["w_default_web_1".to_string()]));
         assert!(
             !base.join(REPLICAS).join("w_default_web_0").exists()

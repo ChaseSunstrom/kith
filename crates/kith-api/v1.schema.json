@@ -4694,6 +4694,13 @@
             "null"
           ],
           "description": "Of a `scratch`: keep it in memory (it counts against the container's)."
+        },
+        "private": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Of a `scratch`: the container's user's alone (that user's, with mode `0700`), as a\nhome directory is. The user is the one the container runs as, by `runAsUser` or its\nimage. Containers that share it each say so, and each the same `runAsUser`."
         }
       },
       "required": [

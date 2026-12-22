@@ -2333,6 +2333,8 @@ fn a_template_says_what_a_pod_says() {
         "secret: tls, path: /etc/tls/key.pem, subPath: tls.key, mode: 400",
         "scratch: cache, path: /cache",
         "scratch: cache, path: /cache, memory: true",
+        "scratch: home, path: /home/w, private: true",
+        "scratch: home, path: /home/w, private: true, memory: true",
         "volume: data, path: /var/lib/postgresql/data, subPath: pg/15",
         "scratch: cache, path: /cache, subPath: a",
     ] {
@@ -2350,6 +2352,7 @@ fn a_template_says_what_a_pod_says() {
         ),
         ("scratch: s, path: /d, mode: 0400", "`items` and `mode` are"),
         ("volume: data, path: /d, memory: true", "`memory` is a `scratch`'s"),
+        ("volume: data, path: /d, private: true", "`private` is a `scratch`'s"),
         (
             "configMap: c, path: /d, items: { a: ../b }",
             "items: `../b` is not a path inside it",
@@ -2458,6 +2461,52 @@ fn a_template_says_what_a_pod_says() {
     ] {
         let refused = job(bad, "command: [a]").unwrap_err();
         assert!(refused.contains(why), "{bad}: {refused}");
+    }
+    // A private scratch is one user's: the containers that share it say so, and the same user.
+    let share = |first: &str, second: &str| {
+        let first = format!("initContainers: [{{ name: first, image: i, {first} }}]");
+        job(&first, second)
+    };
+    let home = "volumeMounts: [{ scratch: h, path: /h, private: true }]";
+    let open = "volumeMounts: [{ scratch: h, path: /h }]";
+    let kept = "volumeMounts: [{ scratch: h, path: /h, memory: true }]";
+    job("restartPolicy: never", home).unwrap();
+    share(&format!("{home}, runAsUser: 7"), &format!("{home}, runAsUser: 7")).unwrap();
+    // (Of one name, and in memory: another directory.)
+    share(home, kept).unwrap();
+    for (first, second, why) in [
+        (
+            home.to_string(),
+            open.to_string(),
+            "is private in one mount and not in another",
+        ),
+        (
+            open.to_string(),
+            home.to_string(),
+            "is private in one mount and not in another",
+        ),
+        (
+            format!("{home}, runAsUser: 7"),
+            format!("{home}, runAsUser: 8"),
+            "each has to say the same `runAsUser`",
+        ),
+        (
+            format!("{home}, runAsUser: 7"),
+            home.to_string(),
+            "each has to say the same `runAsUser`",
+        ),
+        // (Their images may name two users, which is not known where this is checked.)
+        (
+            home.to_string(),
+            home.to_string(),
+            "each has to say the same `runAsUser`",
+        ),
+    ] {
+        let refused = share(&first, &second).unwrap_err();
+        assert!(
+            refused.contains("containers `first` and `c`: scratch `h`") && refused.contains(why),
+            "{refused}"
+        );
     }
     let alone = "apiVersion: kith.dev/v1\nkind: Job\nmetadata: { name: j }\nspec:\n  template:\n    initContainers: [{ name: first, image: i }]\n    exec: [{ name: e, command: [a] }]\n";
     let refused = Resource::from_source(alone).and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>());

@@ -3755,6 +3755,25 @@ fn part_of(run: &Run, at: &str) -> Option<String> {
     mount.sub_path.clone()
 }
 
+/// What `mount`, which is of no Volume, is of a container: `host`, what kithd made for it.
+fn made_mount(mount: &kith_api::kinds::VolumeMount, host: PathBuf) -> kith_runtime::Mount {
+    let private = mount.scratch.is_some() && mount.private == Some(true);
+    kith_runtime::Mount {
+        host,
+        held: None,
+        container: mount.path.clone(),
+        // (A map's files are kithd's to write, never the container's.)
+        read_only: mount.read_only == Some(true) || mount.scratch.is_none(),
+        // A scratch is anyone's as it is made, unless it is private; a map's files are made the
+        // container's user's, who may be the only one its mode lets read them.
+        give: mount.scratch.is_none() || private,
+        private,
+        // (A map's one file is kithd's, found above; a scratch's part is the runtime's
+        // to open beneath it.)
+        part: mount.scratch.as_ref().and(mount.sub_path.clone()),
+    }
+}
+
 /// What a unit says while it runs: how its handle runs differently from what it asked, then why it
 /// was replaced for what it wrote, each said once.
 fn running_said(note: Option<&str>, replaced: Option<String>) -> Option<String> {
@@ -3856,6 +3875,7 @@ fn mount_input(state: &Path, sys: &Path, id: &str, slot: &mut Slot, unit: &mut U
         container: "/run/udev".into(),
         read_only: true,
         give: false,
+        private: false,
         held: None,
         part: None,
     });
@@ -3970,6 +3990,7 @@ async fn prepare(
             // (Not a directory of the host's that an admin named: that one is theirs. Nor
             // what it only reads: another workload's user may be who writes it.)
             give: dir.namespace != crate::volumes::SYSTEM && !*read_only,
+            private: false,
             part: part_of(&slot.run, at),
         });
     }
@@ -3991,23 +4012,12 @@ async fn prepare(
                     Some(true) => crate::files::memory()?,
                     _ => state.to_path_buf(),
                 };
-                crate::files::scratch(&base, &pod_of(&slot.owner, slot.replica), name).map_err(why)?
+                let private = mount.private == Some(true);
+                crate::files::scratch(&base, &pod_of(&slot.owner, slot.replica), name, private).map_err(why)?
             } else {
                 continue;
             };
-            unit.mounts.push(kith_runtime::Mount {
-                host,
-                held: None,
-                container: mount.path.clone(),
-                // (A map's files are kithd's to write, never the container's.)
-                read_only: mount.read_only == Some(true) || mount.scratch.is_none(),
-                // A scratch is anyone's as it is made; a map's files are made the container's
-                // user's, who may be the only one its mode lets read them.
-                give: mount.scratch.is_none(),
-                // (A map's one file is kithd's, found above; a scratch's part is the runtime's
-                // to open beneath it.)
-                part: mount.scratch.as_ref().and(mount.sub_path.clone()),
-            });
+            unit.mounts.push(made_mount(mount, host));
         }
     }
     // A Workload that runs as an Identity: its pod's certificate and key, in memory, the files
@@ -4030,6 +4040,7 @@ async fn prepare(
                 read_only: true,
                 // (Made the container's user's: its mode lets nobody else read them.)
                 give: true,
+                private: false,
                 part: None,
             });
         }
@@ -4047,6 +4058,7 @@ async fn prepare(
             container: "/run/seat".into(),
             read_only: *client,
             give: !*client,
+            private: false,
             part: None,
         });
     }
@@ -4093,6 +4105,7 @@ async fn prepare(
                     container: at.into(),
                     read_only: true,
                     give: false,
+                    private: false,
                     part: None,
                 });
             }
@@ -5948,6 +5961,7 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
             container: container.into(),
             read_only: false,
             give: false,
+            private: false,
             part: None,
             held: None,
         };
@@ -5966,6 +5980,30 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         assert_eq!(hides_resolv(&[]), None);
     }
 
+    /// A private scratch is given to its container's user, and any other is not; a map's files are, as
+    /// they were.
+    #[test]
+    fn a_private_scratch_is_mounted_to_be_given_to_its_containers_user() {
+        let of = |mount: Value| {
+            let made = made_mount(&serde_json::from_value(mount).unwrap(), "/h".into());
+            (made.container, made.read_only, made.give, made.private)
+        };
+        assert_eq!(
+            of(json!({ "scratch": "home", "path": "/home/w", "private": true })),
+            ("/home/w".into(), false, true, true)
+        );
+        for open in [
+            json!({ "scratch": "work", "path": "/work" }),
+            json!({ "scratch": "work", "path": "/work", "private": false }),
+        ] {
+            assert_eq!(of(open), ("/work".into(), false, false, false));
+        }
+        assert_eq!(
+            of(json!({ "secret": "tls", "path": "/etc/tls" })),
+            ("/etc/tls".into(), true, true, false)
+        );
+    }
+
     /// A mount over a directory hides the mounts made under it that come before it: the runtime
     /// binds parents first, whatever order a template lists its mounts in.
     #[test]
@@ -5975,6 +6013,7 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
             container: container.into(),
             read_only: false,
             give: false,
+            private: false,
             part: None,
             held: None,
         };

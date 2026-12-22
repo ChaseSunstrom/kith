@@ -565,6 +565,11 @@ pub struct Mount {
     /// container's user is not, it is made that user's, with all that is in it, unless it
     /// is theirs already.
     pub give: bool,
+    /// With `give`: a folder that is the container's user's alone (a private scratch). It is given
+    /// to a user who is root too: a folder another user had is closed to a root that has not the
+    /// capabilities to pass a mode by, as a container of the node's own users has not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
     /// Only this part of `host` (a subPath: `data`, `a/b`), made if it is not there. `host`
     /// is the container's to write, links included, so the part is opened beneath it with no
     /// link followed and mounted as opened ([`kith_dm_sys::beneath`]): only where the
@@ -1074,7 +1079,7 @@ impl Runtime {
         let spec = spec_shifted(id, image, unit, &cgroup, &bundle, (uid, gid), shift).ctx(&what)?;
         // (The spec names a user only where kithd is root: see `spec_shifted`.)
         let user = spec.process().as_ref().map(|process| process.user());
-        if let Some(user) = user.filter(|user| user.uid() != 0 || shift.is_some()) {
+        if let Some(user) = user.filter(|user| uid.is_root() || user.uid() != 0 || shift.is_some()) {
             // Its output is its own: an image that writes its log to /dev/stdout by name
             // opens the file again, and may only if it is its user's (the node's id of it).
             let base = shift.unwrap_or(0);
@@ -1083,7 +1088,11 @@ impl Runtime {
             }
             // (A volume is its user's on disk as it is in the container: an id-mapped mount
             // shows its owners as they are. A new one is root's until given.)
-            for volume in unit.mounts.iter().filter(|volume| volume.give && user.uid() != 0) {
+            for volume in unit
+                .mounts
+                .iter()
+                .filter(|volume| gives(volume, user.uid(), uid.is_root()))
+            {
                 let left = give_volume(volume, &unit.namespace, user.uid(), user.gid()).ctx(format!(
                     "{what}: giving {} to user {}",
                     volume.host.display(),
@@ -1091,8 +1100,8 @@ impl Runtime {
                 ))?;
                 if left > 0 {
                     eprintln!(
-                        "kith: container `{id}`: {left} files of {} have another name too and were not given to user {}: \
-                         the workload may find them not its own",
+                        "kith: container `{id}`: {left} files of {} have another name or changed while given, and were \
+                         not given to user {}: no later start gives them, and the workload may find them not its own",
                         volume.host.display(),
                         user.uid()
                     );
@@ -1639,6 +1648,16 @@ pub struct Options {
     /// Root of the container's own user namespace, not its init's user. Refused where that root
     /// would be the node's (see [`own_root`]).
     pub root: bool,
+    /// How long to wait, at most, for the container's init to exec its program, where that is
+    /// shorter than the 10 s it is given ([`EXEC_WAIT`]). It bounds that wait alone: the helper that
+    /// enters the container has [`HELPER_DEADLINE`], and waits its turn to fork before that.
+    pub wait: Option<std::time::Duration>,
+}
+
+impl Options {
+    fn exec_wait(&self) -> std::time::Duration {
+        self.wait.map_or(EXEC_WAIT, |wait| wait.min(EXEC_WAIT))
+    }
 }
 
 /// The node's id of the user the container's uid 0 is, if that is neither the node's root nor the
@@ -1705,17 +1724,17 @@ fn ends(tty: Option<(u16, u16)>) -> io::Result<Ends> {
 /// How long `enter` waits for an init to exec its program (see [`await_exec`]).
 const EXEC_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Waits, for at most `wait`, until the init at `pid` (which started at `started`, as [`start_time`]
+/// Waits, for at most `wait`, until the init at `pid` (which started at `start`, as [`started`]
 /// read it) has exec'd its program. Until then the init is not dumpable: its exe and namespace files
 /// are refused to this process (EACCES, and not for a root kithd), so a refusal is "not yet". Its exe
 /// is this binary's until it execs (libcontainer's init is a fork of it), and the program's file after.
 /// Gone, or another process now, is an error, as is a wait that runs out.
-fn await_exec(pid: i32, started: u64, wait: std::time::Duration) -> std::result::Result<(), String> {
+fn await_exec(pid: i32, start: u64, wait: std::time::Duration) -> std::result::Result<(), String> {
     let own = fs::metadata("/proc/self/exe").map_err(|e| format!("this binary cannot be read: {e}"))?;
     let own = (own.dev(), own.ino());
     let until = std::time::Instant::now() + wait;
     loop {
-        if start_time(pid) != Some(started) {
+        if started(Pid::from_raw(pid)) != Some(start) {
             return Err("it is not running".into());
         }
         match fs::metadata(format!("/proc/{pid}/exe")) {
@@ -1729,13 +1748,6 @@ fn await_exec(pid: i32, started: u64, wait: std::time::Duration) -> std::result:
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-}
-
-/// When the process `pid` started, in clock ticks since boot (field 22 of /proc/PID/stat), if it is there.
-fn start_time(pid: i32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // (After the command name, which is in parentheses and may hold spaces: field 22 is the 20th after it.)
-    stat.rsplit_once(") ")?.1.split(' ').nth(19)?.parse().ok()
 }
 
 /// [`enter`] with `options`.
@@ -1841,11 +1853,11 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         .pid()
         .ok_or(crate::Error(format!("{what}: it is not running")))?;
     // (Read before the wait, so that it is the process the pid named then: the state keeps no start time.)
-    let started = start_time(init.as_raw()).ok_or(crate::Error(format!("{what}: it is not running")))?;
-    await_exec(init.as_raw(), started, EXEC_WAIT).map_err(|why| crate::Error(format!("{what}: {why}")))?;
+    let start = started(init).ok_or(crate::Error(format!("{what}: it is not running")))?;
+    await_exec(init.as_raw(), start, options.exec_wait()).map_err(|why| crate::Error(format!("{what}: {why}")))?;
     let pidns = File::open(format!("/proc/{init}/ns/pid")).ctx(&what)?;
     // (Once the namespaces are open: a pid reused since its start time was read is another process.)
-    if start_time(init.as_raw()) != Some(started) {
+    if started(init) != Some(start) {
         return err(format!("{what}: it is not running"));
     }
     // (Refused by name when the kernel will not say: entering without its user namespace is no fallback.)
@@ -3094,13 +3106,19 @@ impl Executor for Entry {
     }
 }
 
+/// Whether a mount is made the container's user's before it starts: one kith made for it, for a user
+/// who is not root (who can write what is anyone's), or for whoever it is where it is private.
+fn gives(volume: &Mount, uid: u32, root: bool) -> bool {
+    volume.give && (uid != 0 || (volume.private && root))
+}
+
 /// Gives a volume to a user: all of it, when its directory is not theirs already (a new
 /// volume, one written by root before containers had users, one restored, one whose
 /// workload changed its user).
 ///
 /// Each directory is opened as an entry of the one that holds it and never through a link, and
-/// each other entry is given by `fchownat` with no link followed, under the descriptor of the
-/// directory that holds it: a program writing the volume meanwhile cannot have something
+/// each other entry is opened as one, with no link followed, and given by that descriptor once it is
+/// seen what it is: a program writing the volume meanwhile cannot have something
 /// outside it given away. A volume that is held ([`Mount::held`]) starts from its descriptor,
 /// and its path is never named; one that is not, from its path.
 //
@@ -3163,7 +3181,9 @@ const GIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// is the bound on the whole walk, which the entries already right cross too (so a walk of a tree that
 /// is right already, or of one that holds its namespace's slots, cannot run without limit); `entries` is
 /// how many entries it may change. Past any of them the give fails, and the walk (idempotent) is done
-/// again by the next start, which goes on from where the last got to: each try makes its first change.
+/// again by the next start, which goes on from where the last got to: each try makes its first change,
+/// unless looking at the entries before it takes all of `crossing`. No start gets further then, and the
+/// give says so (see [`Budget::crossed`]).
 #[derive(Clone, Copy)]
 struct GiveLimit {
     time: std::time::Duration,
@@ -3372,8 +3392,13 @@ fn give_path(dir: &Path, namespace: &str, uid: u32, gid: u32) -> io::Result<u32>
 ///
 /// A file with another name too is not given, in this directory or in one outside it (a volume is
 /// one file system, so a link a program made to a file of the node's is one of these): what is
-/// written beside it must not change its owner. The workload may then find such a file not its
-/// own, and the count is what the caller says of it.
+/// written beside it must not change its owner. Nor is one that a program put another in the place of
+/// while it was being given. The workload may then find such a file not its own, and the count is what
+/// the caller says of it. An entry that is gone by then is not counted.
+///
+/// While entries are being changed the top directory belongs to nobody a container runs as (see
+/// [`Budget::mark`]), so a give that was cut short, whoever it was for, is walked again by the next
+/// start: finished, or undone when the user was set back.
 fn give_fd(top: File, namespace: &str, uid: u32, gid: u32) -> io::Result<u32> {
     give_fd_in(give_slots(), GIVE_WAIT, namespace, top, uid, gid)
 }
@@ -3402,9 +3427,77 @@ fn give_fd_with(
 ) -> io::Result<u32> {
     use nix::dir::Dir;
     use nix::fcntl::OFlag;
-    use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
+    use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
     use nix::unistd::{Gid, Uid, fchownat};
+    use std::ffi::CStr;
+    use std::os::fd::RawFd;
     use std::os::unix::fs::MetadataExt;
+    fn kind(seen: &FileStat) -> SFlag {
+        SFlag::from_bits_truncate(seen.st_mode) & SFlag::S_IFMT
+    }
+    /// Whether a file has no name but the one it was looked at by, or is a link (which is given as the
+    /// link it is, whatever other names it has).
+    fn alone(seen: &FileStat) -> bool {
+        kind(seen) == SFlag::S_IFLNK || seen.st_nlink <= 1
+    }
+    /// What the entry `name` of the directory `at` is, and, for one to change, itself: a descriptor of the
+    /// very file that is looked at, which is what is then given. It is opened, and its names are counted,
+    /// between two looks at the entry that found that same file there with no other name: a file with a
+    /// name outside the volume, which a program puts in the entry's place and takes away again, is not
+    /// taken for one of the volume's alone. `None`: another file was there at every look.
+    fn look(at: RawFd, name: &CStr, to: (u32, u32)) -> io::Result<Option<(FileStat, Option<OwnedFd>)>> {
+        const LOOKS: usize = 8;
+        let named = || fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW);
+        for _ in 0..LOOKS {
+            let seen = named()?;
+            if kind(&seen) == SFlag::S_IFDIR || (seen.st_uid, seen.st_gid) == to || !alone(&seen) {
+                return Ok(Some((seen, None)));
+            }
+            let file = kith_dm_sys::open_entry(at, name)?;
+            let (held, again) = (fstat(file.as_raw_fd())?, named()?);
+            let same = |other: &FileStat| (other.st_dev, other.st_ino) == (held.st_dev, held.st_ino);
+            if same(&seen) && same(&again) && alone(&held) && alone(&again) {
+                return Ok(Some((held, Some(file))));
+            }
+        }
+        Ok(None)
+    }
+    const DIRECTORY: OFlag = OFlag::O_RDONLY
+        .union(OFlag::O_DIRECTORY)
+        .union(OFlag::O_NOFOLLOW)
+        .union(OFlag::O_CLOEXEC);
+    /// An error for a tree more than `deeper` directories deep. It reads the listings alone, whose entries
+    /// say which are directories, so it looks at no file and changes nothing.
+    fn shallow(mut dir: Dir, to: (u32, u32), deeper: u32, budget: &mut Budget) -> io::Result<()> {
+        let at = dir.as_raw_fd();
+        for entry in dir.iter() {
+            let Some(entry) = there(entry)? else { break };
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            budget.visit()?;
+            let directory = match entry.file_type() {
+                Some(listed) => listed == nix::dir::Type::Directory,
+                // (A file system that does not say it in its listing.)
+                None => there(fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW))?
+                    .is_some_and(|seen| kind(&seen) == SFlag::S_IFDIR),
+            };
+            if !directory {
+                continue;
+            }
+            if deeper == 0 {
+                return Err(too_deep(to));
+            }
+            match Dir::openat(Some(at), name, DIRECTORY, Mode::empty()) {
+                Ok(sub) => shallow(sub, to, deeper - 1, budget)?,
+                // (Gone, or something else by now: the walk sees what it is.)
+                Err(nix::errno::Errno::ENOENT | nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
     /// One directory, streamed: each entry is given (or its directory entered) as it is read, with
     /// nothing of the listing kept, so a directory of any width costs a walk no memory of its own.
     /// The directory's descriptor is its listing too (`fdopendir`), so a walk holds one
@@ -3421,36 +3514,53 @@ fn give_fd_with(
     ) -> io::Result<()> {
         let at = dir.as_raw_fd();
         for entry in dir.iter() {
-            let entry = entry?;
+            // (The directory itself was removed, and so holds nothing more.)
+            let Some(entry) = there(entry)? else { break };
             let name = entry.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
             budget.visit()?;
             // (Its type now, from the directory that holds it: what a program swapped it for
-            // since it was listed is what is seen.)
-            let seen = fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
-            let kind = SFlag::from_bits_truncate(seen.st_mode) & SFlag::S_IFMT;
+            // since it was listed is what is seen. One that is gone by now is nobody's to give.)
+            let Some(looked) = there(look(at, name, (uid, gid)))? else {
+                continue;
+            };
+            let Some((seen, file)) = looked else {
+                *skipped += 1;
+                continue;
+            };
+            let kind = kind(&seen);
             if kind == SFlag::S_IFDIR {
                 if deeper == 0 {
-                    return Err(io::Error::other(format!("directories more than {GIVE_DEEP} deep")));
+                    return Err(too_deep((uid, gid)));
                 }
                 // (Opened as an entry of this directory and never through a link.)
-                let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-                let sub = Dir::openat(Some(at), name, flags, Mode::empty())?;
-                walk(sub, (uid, gid), deeper - 1, skipped, budget)?;
-            } else if kind == SFlag::S_IFLNK || seen.st_nlink <= 1 {
+                if let Some(sub) = there(Dir::openat(Some(at), name, DIRECTORY, Mode::empty()))? {
+                    walk(sub, (uid, gid), deeper - 1, skipped, budget)?;
+                }
+            } else if alone(&seen) {
                 // (A link is given as the link it is, and no more. One owned as it is wanted already
                 // is only looked at.)
-                if (seen.st_uid, seen.st_gid) != (uid, gid) {
+                if let Some(file) = file {
                     budget.change()?;
-                    fchownat(
-                        Some(at),
-                        name,
-                        Some(Uid::from_raw(uid)),
-                        Some(Gid::from_raw(gid)),
-                        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-                    )?;
+                    let own = |uid, gid| {
+                        let (uid, gid) = (Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)));
+                        fchownat(Some(file.as_raw_fd()), "", uid, gid, nix::fcntl::AtFlags::AT_EMPTY_PATH)
+                    };
+                    own(uid, gid)?;
+                    // (A rename over a file takes a link off it before the entry is another's, so one with
+                    // a name outside can look alone for that moment. The change waited for such a rename
+                    // to end: what the entry is now says it, and the file is given back.)
+                    if !fstatat(Some(at), name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
+                        .is_ok_and(|now| alone(&now) && (now.st_dev, now.st_ino) == (seen.st_dev, seen.st_ino))
+                    {
+                        own(seen.st_uid, seen.st_gid)?;
+                        // (One that has no name left at all is gone, and not left.)
+                        if fstat(file.as_raw_fd())?.st_nlink > 0 {
+                            *skipped += 1;
+                        }
+                    }
                 }
             } else {
                 // (A hard link is left as it is, and costs nothing.)
@@ -3467,31 +3577,66 @@ fn give_fd_with(
         Ok(())
     }
     let has = top.metadata()?;
-    if (has.uid(), has.gid()) == (uid, gid) {
+    // (One wanted by the very owner that marks a give under way says nothing by its top: it is always
+    // walked. Only a folder private to an image's `0:65534` is.)
+    if (has.uid(), has.gid()) == (uid, gid) && (uid, gid) != MARK {
         return Ok(0);
     }
     // (Taken before the walk opens a directory of its own, given back when it is done.)
     let _held = slots.take(namespace, wait)?;
     let mut skipped = 0;
+    let dir = Dir::from(top)?;
     let mut budget = Budget {
+        top: dir.as_raw_fd(),
+        to: (uid, gid),
         until: None,
         time: limit.time,
         crossing: std::time::Instant::now() + limit.crossing,
+        bound: limit.crossing,
         entries: limit.entries,
         visits: 0,
     };
     budget.crossed()?;
-    walk(Dir::from(top)?, (uid, gid), GIVE_DEEP, &mut skipped, &mut budget)?;
+    // (Its depth before anything is changed: a tree too deep stays the user's it is, who can go on with
+    // it. The listing is one descriptor more than the top's, and closed before the walk opens a file.)
+    let listing = Dir::openat(Some(dir.as_raw_fd()), ".", DIRECTORY, Mode::empty())?;
+    shallow(listing, (uid, gid), GIVE_DEEP, &mut budget)?;
+    walk(dir, (uid, gid), GIVE_DEEP, &mut skipped, &mut budget)?;
     Ok(skipped)
+}
+
+/// Who the top directory of a volume is while it is being given (see [`Budget::mark`]).
+const MARK: (u32, u32) = (0, NOBODY);
+
+/// What an entry or a directory gave, or `None` for one that is gone: a program removed it since it was
+/// listed, and nothing of it is left to give.
+fn there<T, E: Into<io::Error>>(found: std::result::Result<T, E>) -> io::Result<Option<T>> {
+    match found.map_err(Into::into) {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn too_deep(to: (u32, u32)) -> io::Error {
+    io::Error::other(format!(
+        "directories more than {GIVE_DEEP} deep: no start gives it, {}",
+        by_hand(to)
+    ))
 }
 
 /// What one walk may still spend (see [`GiveLimit`]). The time of its changes starts with the first one
 /// (which is always made), and the bound on the whole walk is checked at the start, at each change, and
 /// every 256 entries looked at, so a tree of entries already right stops at it too.
 struct Budget {
+    /// The top directory (open for as long as the walk is), and who the volume is given to.
+    top: std::os::fd::RawFd,
+    to: (u32, u32),
     until: Option<std::time::Instant>,
     time: std::time::Duration,
     crossing: std::time::Instant,
+    /// How long after the start `crossing` is, to say it.
+    bound: std::time::Duration,
     entries: u64,
     visits: u64,
 }
@@ -3500,6 +3645,11 @@ fn past_its_budget(what: &str) -> io::Error {
     io::Error::other(format!(
         "the walk is past its budget ({what}): the next start walks it again"
     ))
+}
+
+/// What an admin does with a volume that no start can give.
+fn by_hand((uid, gid): (u32, u32)) -> String {
+    format!("so change the owner of all of it to {uid}:{gid} by hand, its top directory last")
 }
 
 impl Budget {
@@ -3512,12 +3662,37 @@ impl Budget {
         }
     }
 
-    /// The bound on the whole walk: what crossing the entries already right is held to.
+    /// The bound on the whole walk: what crossing the entries already right is held to. Where it passes
+    /// before the first change, the next start would come no further, so none is promised.
     fn crossed(&self) -> io::Result<()> {
-        match std::time::Instant::now() >= self.crossing {
-            true => Err(past_its_budget("its time, crossing the entries already right")),
-            false => Ok(()),
+        if std::time::Instant::now() < self.crossing {
+            return Ok(());
         }
+        if self.until.is_some() {
+            return Err(past_its_budget("its time, crossing the entries already right"));
+        }
+        Err(io::Error::other(format!(
+            "the walk is past its budget ({} s went by with nothing to change found yet): no later start gets \
+             further, {}",
+            self.bound.as_secs(),
+            by_hand(self.to)
+        )))
+    }
+
+    /// Makes the top directory root's, with the group `nobody`, before the first change below it. It is
+    /// given last and is what the next start looks at, so a walk that is cut short is then never taken
+    /// for one that was done, nor for one not begun, whoever that start is for ([`MARK`] is no user's a
+    /// volume is given to, and a folder private to that very user is always walked).
+    //
+    // An owner, and not an attribute beside it: every file system a volume is on keeps one, no program
+    // in a container can take it off, and a kithd from before this reads it right (as not given yet).
+    fn mark(&self) -> io::Result<()> {
+        // (Only root gives a volume to another user. Where kithd is not root, all is its own user's.)
+        if !nix::unistd::geteuid().is_root() {
+            return Ok(());
+        }
+        nix::unistd::fchown(self.top, Some(MARK.0.into()), Some(MARK.1.into()))?;
+        Ok(())
     }
 
     /// A change: the time of the changes (from the first one, which is always made), then one of the
@@ -3525,13 +3700,15 @@ impl Budget {
     fn change(&mut self) -> io::Result<()> {
         self.crossed()?;
         let now = std::time::Instant::now();
-        match self.until {
-            None => self.until = Some(now + self.time),
-            Some(until) if now >= until => return Err(past_its_budget("its time for changes")),
-            Some(_) => {}
+        if self.until.is_some_and(|until| now >= until) {
+            return Err(past_its_budget("its time for changes"));
         }
         if self.entries == 0 {
             return Err(past_its_budget("its entries"));
+        }
+        if self.until.is_none() {
+            self.mark()?;
+            self.until = Some(now + self.time);
         }
         self.entries -= 1;
         Ok(())
@@ -4943,6 +5120,7 @@ mod tests {
             container: at.into(),
             read_only,
             give: false,
+            private: false,
             part: None,
             held: None,
         }
@@ -5192,6 +5370,7 @@ mod tests {
             .unwrap();
         Mount {
             give: true,
+            private: false,
             held: Some(Held::new(OwnedFd::from(file))),
             ..bind(dir.to_str().unwrap(), at, false)
         }
@@ -5711,6 +5890,361 @@ mod tests {
         }
         assert_eq!(*served.lock().unwrap(), vec![0, 1, 2]);
         assert_eq!(slots.held.lock().unwrap().all, 0);
+    }
+
+    /// Whether this process is root over a range of users, as a kithd that is root is, so that it can
+    /// give to one user and to another. Where it is not, the test `name` is run again in a user
+    /// namespace where it is, and must pass there; `false` in the run that is not.
+    fn as_root(name: &str) -> bool {
+        if nix::unistd::getuid().is_root() {
+            return true;
+        }
+        let unshare = |program: &OsStr, args: &[&str]| {
+            let mut command = Command::new("unshare");
+            command.args(["-Ur", "--map-auto"]).arg(program).args(args);
+            command.output()
+        };
+        if !unshare(OsStr::new("true"), &[]).is_ok_and(|ran| ran.status.success()) {
+            report_skip("skipped: no user namespace with a range of users here (unshare -Ur --map-auto)");
+            return false;
+        }
+        let me = std::env::current_exe().unwrap();
+        let ran = unshare(me.as_os_str(), &["--exact", &this_test(name)]).unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            ran.status.success() && said.contains("1 passed"),
+            "{name} failed as root of a user namespace: {said}"
+        );
+        false
+    }
+
+    /// Everything in `dir` and itself, with who owns it.
+    fn owners(dir: &Path) -> Vec<(String, u32, u32)> {
+        let mut all: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+        all.push(dir.to_path_buf());
+        all.sort();
+        all.iter()
+            .map(|path| (path.display().to_string(), fs::symlink_metadata(path).unwrap()))
+            .map(|(path, has)| (path, has.uid(), has.gid()))
+            .collect()
+    }
+
+    /// A give that is cut short leaves the volume neither user's, so the next start gives all of it,
+    /// whoever that start is for: the user it was being taken from (the change was undone), the one it
+    /// was being given to, and root (a private folder's).
+    #[test]
+    fn give_that_was_cut_short_is_undone_or_finished_by_the_next_start() {
+        if !as_root("give_that_was_cut_short_is_undone_or_finished_by_the_next_start") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kith-give-cut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        let slots = GiveSlots::new(GIVE_COST);
+        let give = |entries: u64, uid: u32| {
+            let limit = GiveLimit { entries, ..GIVE_LIMIT };
+            let open = fs::OpenOptions::new().read(true).open(&dir).unwrap();
+            give_fd_with(&slots, std::time::Duration::from_millis(100), limit, "", open, uid, uid)
+        };
+        let all = |uid: u32| owners(&dir).iter().all(|(_, u, g)| (*u, *g) == (uid, uid));
+        assert_eq!(give(u64::MAX, 1000).unwrap(), 0);
+        for (from, to, next) in [
+            (1000, 2000, 1000),
+            (1000, 2000, 2000),
+            (2000, 0, 2000),
+            (2000, 0, 0),
+            (0, 1000, 0),
+        ] {
+            assert!(all(from), "{:?}", owners(&dir));
+            let said = give(2, to).unwrap_err().to_string();
+            assert!(said.contains("past its budget"), "{said}");
+            assert_eq!(give(u64::MAX, next).unwrap(), 0);
+            assert!(
+                all(next),
+                "{from} to {to}, cut short, then given to {next}: {:?}",
+                owners(&dir)
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tree too deep to be given is found so before anything of it is changed: it stays the user's it
+    /// was, whose next start goes on with it as if nothing had been asked.
+    #[test]
+    fn give_of_a_tree_too_deep_changes_nothing_and_the_old_user_still_starts() {
+        if !as_root("give_of_a_tree_too_deep_changes_nothing_and_the_old_user_still_starts") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kith-give-toodeep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // (Files made before the directory and after it: the listing has some of them before it, whether
+        // it gives the newest first, as a tmpfs does, or the oldest.)
+        for n in 0..64 {
+            if n == 32 {
+                fs::create_dir(dir.join("d")).unwrap();
+            }
+            fs::write(dir.join(format!("file{n}")), "x").unwrap();
+        }
+        give_path(&dir, "", 1000, 1000).unwrap();
+        fs::create_dir_all(dir.join(vec!["d"; 129].join("/"))).unwrap();
+        let before = owners(&dir);
+        let said = give_path(&dir, "", 2000, 2000).unwrap_err().to_string();
+        assert!(
+            said.contains("128 deep") && said.contains("2000:2000 by hand"),
+            "{said}"
+        );
+        assert_eq!(owners(&dir), before);
+        assert_eq!(
+            give_path(&dir, "", 1000, 1000).unwrap(),
+            0,
+            "the old user does not start"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder private to the very owner that marks a give under way is walked at each start: its top
+    /// says nothing of whether the give before was done.
+    #[test]
+    fn give_to_the_owner_that_is_the_mark_is_finished_by_the_next_start() {
+        if !as_root("give_to_the_owner_that_is_the_mark_is_finished_by_the_next_start") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kith-give-mark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        let slots = GiveSlots::new(GIVE_COST);
+        let short = std::time::Duration::from_millis(100);
+        // (Cut short on its way to that owner, and on its way to another.)
+        for (uid, gid) in [MARK, (2000, 2000)] {
+            give_path(&dir, "", 1000, 1000).unwrap();
+            let open = fs::OpenOptions::new().read(true).open(&dir).unwrap();
+            let few = GiveLimit {
+                entries: 2,
+                ..GIVE_LIMIT
+            };
+            assert!(give_fd_with(&slots, short, few, "", open, uid, gid).is_err());
+            assert_eq!(give_path(&dir, "", MARK.0, MARK.1).unwrap(), 0);
+            let all = owners(&dir);
+            assert!(all.iter().all(|(_, u, g)| (*u, *g) == MARK), "{all:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Files and directories that a program makes and removes while the volume is given do not fail the
+    /// give: what is gone when it is looked at is nobody's to give.
+    #[test]
+    fn give_nofollow_passes_over_what_is_removed_meanwhile() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some((uid, gid, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-gone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stop = AtomicBool::new(false);
+        let failed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for n in 0..16 {
+                        fs::write(dir.join(format!("file{n}")), "x").unwrap();
+                        fs::create_dir_all(dir.join(format!("dir{n}/sub"))).unwrap();
+                    }
+                    for n in 0..16 {
+                        fs::remove_file(dir.join(format!("file{n}"))).unwrap();
+                        fs::remove_dir(dir.join(format!("dir{n}/sub"))).unwrap();
+                        fs::remove_dir(dir.join(format!("dir{n}"))).unwrap();
+                    }
+                }
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut failed = None;
+            while std::time::Instant::now() < until && failed.is_none() {
+                nix::unistd::chown(&dir, None, Some(gid.into())).unwrap();
+                failed = give_path(&dir, "", uid, other).err();
+            }
+            stop.store(true, Ordering::Relaxed);
+            failed
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(failed.is_none(), "{failed:?}");
+    }
+
+    /// A walk that found nothing to change in all the time it has is one no later start gets further
+    /// with: the error says that, and what to do, and does not promise the next start. One that changed
+    /// something says the next start goes on.
+    #[test]
+    fn give_that_no_start_can_finish_says_so_and_what_to_do() {
+        let budget = |until| Budget {
+            top: -1,
+            to: (1000, 1001),
+            until,
+            time: std::time::Duration::from_secs(300),
+            crossing: std::time::Instant::now(),
+            bound: std::time::Duration::from_secs(900),
+            entries: 1,
+            visits: 0,
+        };
+        let stuck = budget(None).change().unwrap_err().to_string();
+        assert!(
+            stuck.contains("900 s") && stuck.contains("no later start gets further"),
+            "{stuck}"
+        );
+        assert!(stuck.contains("1000:1001 by hand, its top directory last"), "{stuck}");
+        assert!(!stuck.contains("the next start walks it again"), "{stuck}");
+        let later = budget(Some(std::time::Instant::now()));
+        let later = later.crossed().unwrap_err().to_string();
+        assert!(later.contains("the next start walks it again"), "{later}");
+        assert!(!later.contains("by hand"), "{later}");
+    }
+
+    /// The bound on the walk is looked at every 256 entries that are right already, not only at a change.
+    #[test]
+    fn give_looks_at_the_crossing_bound_every_256_entries() {
+        let mut crossing = Budget {
+            top: -1,
+            to: (1000, 1000),
+            until: None,
+            time: std::time::Duration::from_secs(300),
+            crossing: std::time::Instant::now(),
+            bound: std::time::Duration::from_secs(900),
+            entries: 1,
+            visits: 0,
+        };
+        for entry in 1..256 {
+            assert!(crossing.visit().is_ok(), "entry {entry}");
+        }
+        assert!(crossing.visit().is_err(), "the 256th entry");
+    }
+
+    /// The file whose names are counted is the file that is given: one with a name outside the volume,
+    /// put in an entry's place between the look and the change, is not. In each round a program moves its
+    /// one name for such a file over the entry, and then another file over that, somewhere in a give. (The
+    /// name is made anew only between rounds: nothing in a volume can make one for a file outside it.)
+    #[test]
+    fn give_nofollow_a_linked_file_renamed_over_an_entry_is_not_given() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some((uid, gid, other)) = second_group() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kith-give-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (volume, outside) = (dir.join("volume"), dir.join("outside"));
+        let (linked, fresh, entry) = (dir.join("linked"), dir.join("fresh"), volume.join("entry"));
+        fs::create_dir_all(&volume).unwrap();
+        fs::write(&outside, "the node's").unwrap();
+        let (stop, turn) = (AtomicBool::new(false), std::sync::Barrier::new(2));
+        let (mut rounds, mut given) = (0, false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 0_u32.. {
+                    turn.wait();
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    for _ in 0..(round % 64) * 16 {
+                        std::hint::spin_loop();
+                    }
+                    fs::rename(&linked, &entry).unwrap();
+                    fs::rename(&fresh, &entry).unwrap();
+                    turn.wait();
+                }
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < until && !given {
+                fs::hard_link(&outside, &linked).unwrap();
+                for file in [&fresh, &entry] {
+                    let _ = fs::remove_file(file);
+                    fs::write(file, "x").unwrap();
+                }
+                nix::unistd::chown(&volume, None, Some(gid.into())).unwrap();
+                turn.wait();
+                let gave = give_path(&volume, "", uid, other);
+                turn.wait();
+                gave.unwrap();
+                rounds += 1;
+                given = fs::metadata(&outside).unwrap().gid() == other;
+            }
+            stop.store(true, Ordering::Relaxed);
+            turn.wait();
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !given,
+            "a file with a name outside the volume was given (round {rounds})"
+        );
+    }
+
+    /// What is made the container's user's: what kith made for it, where that user is not root; and a
+    /// private folder whoever the user is, where kithd is root and can.
+    #[test]
+    fn a_private_folder_is_given_to_a_root_user_too() {
+        for (give, private, uid, root, wanted) in [
+            (true, false, 1000, true, true),
+            (true, false, 0, true, false),
+            (true, true, 1000, true, true),
+            (true, true, 0, true, true),
+            (true, true, 0, false, false),
+            (false, false, 1000, true, false),
+        ] {
+            let mount = Mount {
+                give,
+                private,
+                ..bind("/tmp", "/home/w", false)
+            };
+            let said = gives(&mount, uid, root);
+            assert_eq!(said, wanted, "give {give}, private {private}, user {uid}, root {root}");
+        }
+    }
+
+    /// `enter` waits for a container's program no longer than its caller has: here one that is made and
+    /// never started, whose init is still this binary.
+    #[test]
+    fn enter_waits_for_the_program_no_longer_than_its_caller_has() {
+        if !delegated_or_skip() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("kith-enter-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let runtime = Runtime::new(root.join("runtime")).unwrap();
+        host_rootfs(&root.join("rootfs"), &["sleep", "true"]);
+        let image = Image {
+            rootfs: root.join("rootfs"),
+            entrypoint: vec!["/bin/sleep".into(), "300".into()],
+            ..Image::default()
+        };
+        let (out, err) = (
+            File::create(root.join("out")).unwrap(),
+            File::create(root.join("err")).unwrap(),
+        );
+        let mut handle = match runtime.create("enterwait1", &image, &Unit::default(), out, err) {
+            Err(e) if cgroup_skip(&e.to_string()).is_some() => {
+                let _ = fs::remove_dir_all(&root);
+                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
+            }
+            made => made.unwrap(),
+        };
+        let options = Options {
+            wait: Some(std::time::Duration::from_secs(1)),
+            ..Options::default()
+        };
+        let begun = std::time::Instant::now();
+        let said = enter_with(&root.join("runtime"), "enterwait1", &["/bin/true".into()], options)
+            .err()
+            .map(|e| e.to_string());
+        let took = begun.elapsed();
+        let _ = handle.kill();
+        let _ = handle.delete();
+        let _ = fs::remove_dir_all(&root);
+        let said = said.expect("a container that was never started was entered");
+        assert!(said.contains("not started after 1 seconds"), "{said}");
+        assert!(took < std::time::Duration::from_secs(8), "{took:?}");
     }
 
     /// A tree whose entries are right already still stops at the bound on the whole walk: a bound that
@@ -7188,14 +7722,14 @@ mod tests {
         let own = fs::metadata("/proc/self/exe").unwrap();
         let mut child = await_child("await_exec_holds_until_the_child_has_exec_d_its_program", "hold");
         let pid = child.id() as i32;
-        let started = start_time(pid).unwrap();
+        let start = started(Pid::from_raw(pid)).unwrap();
         let mut gate = child.stdin.take().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
             fs::metadata(format!("/proc/{pid}/exe")).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
             "a non-dumpable child refuses its exe to this process"
         );
-        let waiter = std::thread::spawn(move || await_exec(pid, started, std::time::Duration::from_secs(10)));
+        let waiter = std::thread::spawn(move || await_exec(pid, start, std::time::Duration::from_secs(10)));
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!waiter.is_finished(), "it held on while the child was not dumpable");
         io::Write::write_all(&mut gate, b"x").unwrap();
@@ -7216,11 +7750,11 @@ mod tests {
         }
         let mut child = await_child("await_exec_says_when_the_init_has_exited_or_is_another_process", "exit");
         let pid = child.id() as i32;
-        let started = start_time(pid).unwrap();
+        let start = started(Pid::from_raw(pid)).unwrap();
         let at = std::time::Instant::now();
-        let ended = await_exec(pid, started, std::time::Duration::from_secs(5));
+        let ended = await_exec(pid, start, std::time::Duration::from_secs(5));
         assert_eq!(ended, Err("it is not running".to_string()));
-        let other = await_exec(pid, started.wrapping_add(1), std::time::Duration::from_secs(5));
+        let other = await_exec(pid, start.wrapping_add(1), std::time::Duration::from_secs(5));
         assert_eq!(other, Err("it is not running".to_string()));
         assert!(
             at.elapsed() < std::time::Duration::from_secs(4),
@@ -7241,9 +7775,9 @@ mod tests {
             "stall",
         );
         let pid = child.id() as i32;
-        let started = start_time(pid).unwrap();
+        let start = started(Pid::from_raw(pid)).unwrap();
         let at = std::time::Instant::now();
-        let gave_up = await_exec(pid, started, std::time::Duration::from_secs(1));
+        let gave_up = await_exec(pid, start, std::time::Duration::from_secs(1));
         assert_eq!(gave_up, Err("its program has not started after 1 seconds".to_string()));
         assert!(at.elapsed() >= std::time::Duration::from_secs(1), "{:?}", at.elapsed());
         let _ = child.kill();

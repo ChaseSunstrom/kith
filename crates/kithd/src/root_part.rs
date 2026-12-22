@@ -2622,6 +2622,7 @@ mod tests {
             container: container.into(),
             read_only: false,
             give: false,
+            private: false,
             part: None,
             held: None,
         }
@@ -2706,6 +2707,20 @@ mod tests {
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&sent).unwrap(), want);
         let back: Unit = serde_json::from_slice(&sent).unwrap();
         assert_eq!(serde_json::to_value(&back).unwrap(), want);
+    }
+
+    /// A private mount says so on the wire, and any other says nothing of it: a unit without one is
+    /// written as it was before there were any, and one from before reads as not private.
+    #[test]
+    fn a_private_mount_is_said_on_the_wire_and_no_other_is_changed() {
+        let old = full_unit_json();
+        assert!(old["mounts"][0].get("private").is_none());
+        let mut unit: Unit = serde_json::from_value(old).unwrap();
+        assert!(!unit.mounts[0].private);
+        unit.mounts[0].private = true;
+        let sent = serde_json::to_value(&unit).unwrap();
+        assert_eq!(sent["mounts"][0]["private"], true);
+        assert!(serde_json::from_value::<Unit>(sent).unwrap().mounts[0].private);
     }
 
     #[test]
@@ -3547,6 +3562,7 @@ mod tests {
         let mounted = Unit {
             mounts: vec![Mount {
                 give: true,
+                private: false,
                 ..mount(Path::new("/etc"), "/etc")
             }],
             ..plain()
