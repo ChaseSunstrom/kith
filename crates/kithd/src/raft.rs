@@ -948,8 +948,18 @@ pub async fn as_node<F: std::future::Future>(work: F) -> F::Output {
     OWN.scope((), work).await
 }
 
-fn unavailable(why: impl std::fmt::Display) -> Error {
-    Error::Io(format!("the store cannot take changes now: {why}"))
+/// What an unavailable store says first (see [`unavailable`]).
+const UNAVAILABLE: &str = "the store cannot take changes now";
+
+/// An answer that the store cannot take a change now (no majority, or no leader to ask): the change may be
+/// tried again.
+pub(crate) fn unavailable(why: impl std::fmt::Display) -> Error {
+    Error::Io(format!("{UNAVAILABLE}: {why}"))
+}
+
+/// Is `error` an [`unavailable`] answer.
+pub(crate) fn is_unavailable(error: &Error) -> bool {
+    matches!(error, Error::Io(why) if why.starts_with(UNAVAILABLE))
 }
 
 impl Shared {
