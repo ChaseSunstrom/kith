@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 /// On how many nodes, when the Blob does not say.
-const COPIES: usize = 2;
+pub(crate) const COPIES: usize = 2;
 /// How often a node looks at what it should hold.
 const ROUND: Duration = Duration::from_secs(3);
 /// A node not heard from for this long is not given blobs to hold.

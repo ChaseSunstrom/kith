@@ -758,6 +758,37 @@ mod tests {
         super::edge(shared, name, command)
     }
 
+    /// A control node's own write raises a Blob's copies by the rule a worker's does: where its
+    /// Backup of a Volume on this node asks for them, and by no more than it asks.
+    #[test]
+    fn a_control_node_raises_a_blobs_copies_where_its_backup_asks() {
+        let source = "apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: a }\nspec: {}\n---\n\
+            apiVersion: kith.dev/v1\nkind: Volume\nmetadata: { name: there }\nspec: { node: a, path: there }\n---\n\
+            apiVersion: kith.dev/v1\nkind: Backup\nmetadata: { name: theirs }\nspec: { volume: there, every: 1d }\n";
+        let mut store = Store::default();
+        for resource in Resource::from_source(source).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        let name = "ef".repeat(31);
+        let blob = |copies: u64| -> Resource {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "kith.dev/v1", "kind": "Blob",
+                "metadata": { "name": name, "namespace": "default", "annotations": { crate::blobs::MADE_BY: crate::blobs::BACKUP } },
+                "spec": { "size": 9, "copies": copies },
+            }))
+            .unwrap()
+        };
+        store.apply(blob(1)).unwrap();
+        let apply = |resource: Resource| Command::Apply {
+            resources: vec![resource],
+            at: 0,
+        };
+        let held = |_: &str| false;
+        // The Backup asks for the default two: two is raised to, three is asked for by no one.
+        assert!(super::checked(&store, None, &held, "a", apply(blob(2))).is_ok());
+        assert!(super::checked(&store, None, &held, "a", apply(blob(3))).is_err());
+    }
+
     /// Each kind kith knows is classified once: a new kind fails here until it is.
     #[test]
     fn every_kind_is_classified() {

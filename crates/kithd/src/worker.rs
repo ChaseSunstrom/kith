@@ -51,6 +51,33 @@ fn has_volume(store: &Store, namespace: &str, volume: &str, node: &str) -> bool 
     crate::volumes::dir(store, namespace, volume).is_some_and(|dir| dir.node == node)
 }
 
+/// The copies `resource` raises the Blob `held` of its key to: where it changes nothing but a
+/// higher `copies` (an absent count is the default, as a Blob's is), and `None` where it does not.
+fn raised_copies(held: &Resource, resource: &Resource) -> Option<u64> {
+    let asked = resource.spec["copies"].as_u64()?;
+    let holds = held.spec["copies"].as_u64().unwrap_or(crate::blobs::COPIES as u64);
+    let rest = |spec: &Value| {
+        let mut spec = spec.clone();
+        spec.as_object_mut()?.remove("copies");
+        Some(spec)
+    };
+    let same = rest(&resource.spec)? == rest(&held.spec)?
+        && resource.metadata.labels == held.metadata.labels
+        && resource.metadata.annotations == held.metadata.annotations;
+    (asked > holds && same).then_some(asked)
+}
+
+/// Does an Image or Backup (as `by` names its maker) of `namespace` on `node` ask for at least
+/// `copies` of its Blobs? An absent count is the default.
+fn asks_for(store: &Store, namespace: &str, by: &str, node: &str, copies: u64) -> bool {
+    let kind = if by == crate::blobs::IMAGE { "Image" } else { "Backup" };
+    store.list(Some(kind)).any(|of| {
+        self::namespace(of) == namespace
+            && of_its_volume(store, of, node)
+            && of.spec["copies"].as_u64().unwrap_or(crate::blobs::COPIES as u64) >= copies
+    })
+}
+
 /// Is `resource` an Image or a Backup of a Volume that is on `node`?
 pub(crate) fn of_its_volume(store: &Store, resource: &Resource, node: &str) -> bool {
     let volume = resource.spec["volume"].as_str();
@@ -803,6 +830,22 @@ pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource) -> Res
                     &key,
                     "no Image or Backup of that namespace is of a Volume on this node",
                 ));
+            }
+            // The Blob of this key, there already: only its copies may go up, where a maker of this
+            // node asks for them. (Its marks stay as they are, and nothing else is written.)
+            if let Some(held) = live {
+                let Some(copies) = raised_copies(held, resource) else {
+                    return Err(refused(
+                        &key,
+                        "a blob of that name is there already, and only its copies may go up",
+                    ));
+                };
+                let by = resource.metadata.annotations.get(MADE_BY).map_or("", String::as_str);
+                if !asks_for(store, &namespace, by, node, copies) {
+                    let why = format!("no Image or Backup of its Volume on this node asks for {copies} copies of it");
+                    return Err(refused(&key, why));
+                }
+                return Ok(());
             }
             // The same bytes are one blob under one name everywhere: a Blob for a name a
             // worker has only heard of would be a way to be sent those bytes.
@@ -2031,6 +2074,62 @@ spec: { volume: there, every: 1d }
             )
             .is_err()
         );
+    }
+
+    /// A Blob of a worker's own Backup gets more copies, where that Backup asks for at least that
+    /// many: the same Blob with only a higher count. A lower count, a changed size or mark, a count
+    /// nobody asks for and another node are refused.
+    #[test]
+    fn a_blob_gets_more_copies_where_its_backup_asks_for_them() {
+        let mut store = store();
+        let mut held = blob("default", OWN, Some("w"));
+        held.spec["copies"] = 1.into();
+        store.apply(held.clone()).unwrap();
+        let raised = |held: &Resource, copies: u64| {
+            let mut next = held.clone();
+            next.spec["copies"] = copies.into();
+            next
+        };
+        let apply = |blob: Resource| Command::Apply {
+            resources: vec![blob],
+            at: 0,
+        };
+        // The Backup asks for the default two: three is asked for by no one.
+        let why = try_as(&store, "w", apply(raised(&held, 3))).unwrap_err();
+        assert!(why.contains("copies"), "{why}");
+        // Two is asked for: it is the Blob it was, with its marks as they were.
+        let Command::Apply { resources, .. } = try_as(&store, "w", apply(raised(&held, 2))).unwrap() else {
+            panic!("an apply")
+        };
+        assert_eq!(resources[0].metadata.annotations, held.metadata.annotations);
+        assert_eq!(resources[0].spec["copies"], 2);
+        store.apply(raised(&held, 2)).unwrap();
+        held = raised(&held, 2);
+        // The Backup asks for three now.
+        let backup = Resource::from_source(
+            "apiVersion: kith.dev/v1\nkind: Backup\nmetadata: { name: nightly }\nspec: { volume: here, every: 1d, copies: 3 }\n",
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        store.apply(backup).unwrap();
+        assert!(try_as(&store, "w", apply(raised(&held, 3))).is_ok());
+        store.apply(raised(&held, 3)).unwrap();
+        held = raised(&held, 3);
+        // Lower than it holds, a changed size, a changed label, a dropped mark: all refused.
+        assert!(try_as(&store, "w", apply(raised(&held, 2))).is_err());
+        let mut bigger = raised(&held, 4);
+        bigger.spec["size"] = 10.into();
+        assert!(try_as(&store, "w", apply(bigger)).is_err());
+        let mut labelled = raised(&held, 4);
+        labelled.metadata.labels.insert("kith.dev/x".into(), "y".into());
+        assert!(try_as(&store, "w", apply(labelled)).is_err());
+        let mut unmarked = raised(&held, 4);
+        unmarked.metadata.annotations.remove(MADE_ON);
+        assert!(try_as(&store, "w", apply(unmarked)).is_err());
+        // Four, which the Backup does not ask for; and the same count on a node that has no such Backup.
+        assert!(try_as(&store, "w", apply(raised(&held, 4))).is_err());
+        assert!(try_as(&store, "w-b", apply(raised(&held, 4))).is_err());
     }
 
     #[test]
