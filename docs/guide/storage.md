@@ -157,7 +157,12 @@ spec:
   fetches the directory from the node that has the volume (`status.primary`) over the cluster's
   mutual TLS and replaces its own copy; `status.synced-NODE` says when (each replica writes its
   own, so two syncing at once never put the other's time back; `status.synced` is what an older
-  kithd wrote, still read).
+  kithd wrote, still read). A replica skips the download only when its sync record still
+  matches the current primary and the contents are unchanged. Without a matching record,
+  it fetches the whole Volume and saves any existing copy as `.PATH.was-TIME`.
+- Before upgrading, allow space for another full copy. Earlier versions could leave a
+  saved directory after every sync. Check the hidden `.PATH.was-TIME` directories for
+  local writes before deleting them or enabling automatic removal with `spec.keepPrevious`.
 - When the primary is not heard from for `--lost-after`, the replica that synced last becomes
   primary and workloads that mount the volume are placed there. A node that comes back is not
   given the volume back automatically. Its old directory is kept beside the replica under the
@@ -168,7 +173,7 @@ spec:
   workloads can move, then asks `alpha` for a final sync. The command reports success only once
   `alpha` is primary. A failed sync leaves the old primary in place. If the command times out,
   check `status.primary`, `status.move` and `status.move-error` before retrying.
-- Previous primaries' directories are kept until you delete them by default. To remove them
+- Saved directories stay on disk by default. To remove them
   automatically, set `spec.keepPrevious` on the Volume, for example `keepPrevious: 30d`.
   After each successful sync, the replica removes saved directories older than this age.
 - A [drain](cluster.md#restarting-a-node-on-purpose) of the primary's node hands the volume over
