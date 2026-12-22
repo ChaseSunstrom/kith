@@ -1484,7 +1484,12 @@ impl Shared {
     /// may still be sending AppendEntries to the dead endpoint. Try the
     /// last known leader first, then the other pinned control nodes.
     /// The ordinary write route answers null on a non-leader.
-    pub(crate) async fn report_endpoint(&self, field: &str, at: std::net::SocketAddr) -> Result<(), Error> {
+    pub(crate) async fn report_endpoint(
+        &self,
+        field: &str,
+        at: std::net::SocketAddr,
+        round: usize,
+    ) -> Result<(), Error> {
         let cluster = self.cluster.as_ref().ok_or_else(|| unavailable("no cluster"))?;
         let metrics = self.raft.metrics().borrow().clone();
         let leader = metrics.current_leader;
@@ -1500,7 +1505,11 @@ impl Shared {
             });
             controls.collect::<Vec<_>>()
         };
-        peers.sort_unstable_by_key(|(id, _)| Some(*id) != leader);
+        peers.sort_unstable_by_key(|(id, _)| (Some(*id) != leader, *id));
+        if !peers.is_empty() {
+            let offset = round % peers.len();
+            peers.rotate_left(offset);
+        }
         let local = leader == Some(metrics.id);
         let targets = local.then_some(None).into_iter().chain(peers.into_iter().map(Some));
         let mut reason = unavailable("no control node reported itself as leader");
@@ -1513,21 +1522,7 @@ impl Shared {
                     statuses: vec![(format!("Node/{}", cluster.me.name), patch)],
                 };
                 let result = if let Some((id, peer)) = &target {
-                    let checking = self
-                        .store
-                        .lock()
-                        .expect("nothing panics holding the store")
-                        .store
-                        .checking();
-                    let entry = if checking {
-                        pki::fingerprint(&cluster.me.ca)
-                            .ok()
-                            .and_then(|id| crate::own_writes::sign(&cluster.me, &id, &command))
-                            .ok_or_else(|| unavailable("this node cannot sign its endpoint"))?
-                    } else {
-                        command
-                    };
-                    match self.forward(*id, peer, &entry, None).await {
+                    match self.send_endpoint(cluster, *id, peer, &command).await {
                         Forward::Done(reply, _) => reply.map(drop),
                         Forward::Failed(e) => {
                             reason = e;
@@ -1550,12 +1545,55 @@ impl Shared {
         Err(reason)
     }
 
+    async fn send_endpoint(
+        &self,
+        cluster: &crate::cluster::Cluster,
+        id: NodeId,
+        peer: &BasicNode,
+        command: &Command,
+    ) -> Forward {
+        let checking = self
+            .store
+            .lock()
+            .expect("nothing panics holding the store")
+            .store
+            .checking();
+        if checking {
+            let Some(entry) = pki::fingerprint(&cluster.me.ca)
+                .ok()
+                .and_then(|ca| crate::own_writes::sign(&cluster.me, &ca, command))
+            else {
+                return Forward::Failed(unavailable("this node cannot sign its endpoint"));
+            };
+            let answer = self.forward_to(id, peer, &entry, None, false).await;
+            if !matches!(&answer, Forward::Done(Err(e),_) if crate::cluster::endpoint_clock(e))
+                || kith_store::required(&self.store.lock().expect("nothing panics holding the store").store)
+            {
+                return answer;
+            }
+        }
+        // Only an open-signing clock refusal permits a retry without
+        // the entry signature. The leader still checks the TLS member.
+        self.forward_to(id, peer, command, None, false).await
+    }
+
     /// The change, sent to the leader the store says is node `id`.
     //
     // The change may hold a Secret: it goes to the node the leader is by its Node, and to no
     // other at that address. A leader no Node names is not sent it; asking again waits for
     // the store to say.
     async fn forward(&self, id: NodeId, leader: &BasicNode, command: &Command, who: Option<&Caller>) -> Forward {
+        self.forward_to(id, leader, command, who, true).await
+    }
+
+    async fn forward_to(
+        &self,
+        id: NodeId,
+        leader: &BasicNode,
+        command: &Command,
+        who: Option<&Caller>,
+        wait_for_apply: bool,
+    ) -> Forward {
         let named = {
             let state = self.store.lock().expect("a handler panicked holding the store");
             let node = state.store.list(Some("Node")).find(|node| {
@@ -1633,7 +1671,7 @@ impl Shared {
                 let status = reply.status();
                 let said = reply.text().await.unwrap_or_default();
                 let answer = answered(status, &said, at);
-                if let Forward::Done(_, index) = &answer {
+                if wait_for_apply && let Forward::Done(_, index) = &answer {
                     // What a client writes through this node, it can read from this node.
                     let caught_up = self.raft.wait(Some(PATIENCE));
                     let _ = caught_up.applied_index_at_least(Some(*index), "own write").await;

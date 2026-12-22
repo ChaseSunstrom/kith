@@ -146,6 +146,14 @@ pub fn leases() -> tokio::sync::watch::Receiver<Vec<Lease>> {
     held().changes()
 }
 
+/// The same first-lease grace as the boot address choice. Serialize
+/// with got() so a card cannot disappear from WAITING before its lease
+/// is visible. Call before borrowing the lease watch.
+pub fn awaiting_boot_lease() -> bool {
+    let _cards = held();
+    boot_asking(&waiting(), std::time::Instant::now(), has_carrier)
+}
+
 /// What a node's `config` partition says (the installer wrote it): more of the kernel
 /// command line, as its `kith.` words and kithd's own arguments. Of the first only a
 /// name and addresses: which slot runs, and whether to install, is the image's to say.
