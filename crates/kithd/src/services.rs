@@ -1559,7 +1559,7 @@ where
     F: Fn(u16, String, Option<u32>) -> Fut,
     Fut: Future<Output = Option<TcpStream>>,
 {
-    // (A node with no links: one that says `link` is hung up on, as a line it does not know.)
+    // No link handler here. The normal handshake acknowledges a link before this closure runs.
     let link = |_, _, _| async { None };
     admit_or_link(relaying, spares, caller, from, find, link).await
 }
@@ -3564,6 +3564,19 @@ spec:
         (at, had)
     }
 
+    #[tokio::test]
+    async fn old_peer_hangs_up_on_a_link_before_answering_but_takes_a_kept_connection() {
+        let (node, connections, _) = other_node(replica().await.0).await;
+        let mut client = TcpStream::connect(node).await.unwrap();
+        client.write_all(b"link\n").await.unwrap();
+        let mut reply = Vec::new();
+        within(client.read_to_end(&mut reply)).await.unwrap();
+        assert!(reply.is_empty(), "an older node sent {reply:?} for an unknown line");
+        let proxy = proxy_to_b("old-peer", json!({ "port": 1, "kept": true }), node).await;
+        assert!(matches!(proxy.reach(&on_b(AT_B), b"").await, Ok(Reached::Kept(..))));
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+    }
+
     /// Another node's kithd for the tests: what it is asked ([`taken`]) it passes to
     /// `replica`, except for the Workload `shut`. Where it listens, how many connections
     /// it has had, and every replica it was asked for.
@@ -3578,10 +3591,20 @@ spec:
         let asked = Arc::new(Mutex::new(Vec::new()));
         let (count, lines) = (had.clone(), asked.clone());
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
                 count.fetch_add(1, Ordering::Relaxed);
                 let lines = lines.clone();
                 tokio::spawn(async move {
+                    // An older node understands a port or "kept", but closes on "link"
+                    // without sending the acknowledgement that taken sends today.
+                    let mut first = [0u8; 1];
+                    if !matches!(within(stream.peek(&mut first)).await, Ok(1)) {
+                        return None;
+                    }
+                    if first[0] == b'l' {
+                        let _ = within(stream.read_exact(&mut [0; 5])).await;
+                        return None;
+                    }
                     let (relaying, spares) = (Limits::new(1, 1), Limits::new(1, 1));
                     let local = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
                     admit(
