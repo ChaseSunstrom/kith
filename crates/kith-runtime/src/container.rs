@@ -1631,6 +1631,15 @@ pub struct Options {
     /// Root of the container's own user namespace, not its init's user. Refused where that root
     /// would be the node's (see [`own_root`]).
     pub root: bool,
+    /// How long to wait, at most, for the container's init to exec its program, where that is
+    /// shorter than the 10 s it is given ([`EXEC_WAIT`]): what a caller with a deadline has left.
+    pub wait: Option<std::time::Duration>,
+}
+
+impl Options {
+    fn exec_wait(&self) -> std::time::Duration {
+        self.wait.map_or(EXEC_WAIT, |wait| wait.min(EXEC_WAIT))
+    }
 }
 
 /// The node's id of the user the container's uid 0 is, if that is neither the node's root nor the
@@ -1697,17 +1706,17 @@ fn ends(tty: Option<(u16, u16)>) -> io::Result<Ends> {
 /// How long `enter` waits for an init to exec its program (see [`await_exec`]).
 const EXEC_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Waits, for at most `wait`, until the init at `pid` (which started at `started`, as [`start_time`]
+/// Waits, for at most `wait`, until the init at `pid` (which started at `start`, as [`started`]
 /// read it) has exec'd its program. Until then the init is not dumpable: its exe and namespace files
 /// are refused to this process (EACCES, and not for a root kithd), so a refusal is "not yet". Its exe
 /// is this binary's until it execs (libcontainer's init is a fork of it), and the program's file after.
 /// Gone, or another process now, is an error, as is a wait that runs out.
-fn await_exec(pid: i32, started: u64, wait: std::time::Duration) -> std::result::Result<(), String> {
+fn await_exec(pid: i32, start: u64, wait: std::time::Duration) -> std::result::Result<(), String> {
     let own = fs::metadata("/proc/self/exe").map_err(|e| format!("this binary cannot be read: {e}"))?;
     let own = (own.dev(), own.ino());
     let until = std::time::Instant::now() + wait;
     loop {
-        if start_time(pid) != Some(started) {
+        if started(Pid::from_raw(pid)) != Some(start) {
             return Err("it is not running".into());
         }
         match fs::metadata(format!("/proc/{pid}/exe")) {
@@ -1721,13 +1730,6 @@ fn await_exec(pid: i32, started: u64, wait: std::time::Duration) -> std::result:
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-}
-
-/// When the process `pid` started, in clock ticks since boot (field 22 of /proc/PID/stat), if it is there.
-fn start_time(pid: i32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // (After the command name, which is in parentheses and may hold spaces: field 22 is the 20th after it.)
-    stat.rsplit_once(") ")?.1.split(' ').nth(19)?.parse().ok()
 }
 
 /// [`enter`] with `options`.
@@ -1833,11 +1835,11 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         .pid()
         .ok_or(crate::Error(format!("{what}: it is not running")))?;
     // (Read before the wait, so that it is the process the pid named then: the state keeps no start time.)
-    let started = start_time(init.as_raw()).ok_or(crate::Error(format!("{what}: it is not running")))?;
-    await_exec(init.as_raw(), started, EXEC_WAIT).map_err(|why| crate::Error(format!("{what}: {why}")))?;
+    let start = started(init).ok_or(crate::Error(format!("{what}: it is not running")))?;
+    await_exec(init.as_raw(), start, options.exec_wait()).map_err(|why| crate::Error(format!("{what}: {why}")))?;
     let pidns = File::open(format!("/proc/{init}/ns/pid")).ctx(&what)?;
     // (Once the namespaces are open: a pid reused since its start time was read is another process.)
-    if start_time(init.as_raw()) != Some(started) {
+    if started(init) != Some(start) {
         return err(format!("{what}: it is not running"));
     }
     // (Refused by name when the kernel will not say: entering without its user namespace is no fallback.)
@@ -5791,6 +5793,50 @@ mod tests {
         );
     }
 
+    /// `enter` waits for a container's program no longer than its caller has: here one that is made and
+    /// never started, whose init is still this binary.
+    #[test]
+    fn enter_waits_for_the_program_no_longer_than_its_caller_has() {
+        if !delegated_or_skip() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("kith-enter-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let runtime = Runtime::new(root.join("runtime")).unwrap();
+        host_rootfs(&root.join("rootfs"), &["sleep", "true"]);
+        let image = Image {
+            rootfs: root.join("rootfs"),
+            entrypoint: vec!["/bin/sleep".into(), "300".into()],
+            ..Image::default()
+        };
+        let (out, err) = (
+            File::create(root.join("out")).unwrap(),
+            File::create(root.join("err")).unwrap(),
+        );
+        let mut handle = match runtime.create("enterwait1", &image, &Unit::default(), out, err) {
+            Err(e) if cgroup_skip(&e.to_string()).is_some() => {
+                let _ = fs::remove_dir_all(&root);
+                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
+            }
+            made => made.unwrap(),
+        };
+        let options = Options {
+            wait: Some(std::time::Duration::from_secs(1)),
+            ..Options::default()
+        };
+        let begun = std::time::Instant::now();
+        let said = enter_with(&root.join("runtime"), "enterwait1", &["/bin/true".into()], options)
+            .err()
+            .map(|e| e.to_string());
+        let took = begun.elapsed();
+        let _ = handle.kill();
+        let _ = handle.delete();
+        let _ = fs::remove_dir_all(&root);
+        let said = said.expect("a container that was never started was entered");
+        assert!(said.contains("not started after 1 seconds"), "{said}");
+        assert!(took < std::time::Duration::from_secs(8), "{took:?}");
+    }
+
     /// A tree whose entries are right already still stops at the bound on the whole walk: a bound that
     /// has passed stops it at once (its top is wrong, so the walk is made), and with the bound it has the
     /// same tree is given.
@@ -7167,14 +7213,14 @@ mod tests {
         let own = fs::metadata("/proc/self/exe").unwrap();
         let mut child = await_child("await_exec_holds_until_the_child_has_exec_d_its_program", "hold");
         let pid = child.id() as i32;
-        let started = start_time(pid).unwrap();
+        let start = started(Pid::from_raw(pid)).unwrap();
         let mut gate = child.stdin.take().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
             fs::metadata(format!("/proc/{pid}/exe")).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
             "a non-dumpable child refuses its exe to this process"
         );
-        let waiter = std::thread::spawn(move || await_exec(pid, started, std::time::Duration::from_secs(10)));
+        let waiter = std::thread::spawn(move || await_exec(pid, start, std::time::Duration::from_secs(10)));
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!waiter.is_finished(), "it held on while the child was not dumpable");
         io::Write::write_all(&mut gate, b"x").unwrap();
@@ -7195,11 +7241,11 @@ mod tests {
         }
         let mut child = await_child("await_exec_says_when_the_init_has_exited_or_is_another_process", "exit");
         let pid = child.id() as i32;
-        let started = start_time(pid).unwrap();
+        let start = started(Pid::from_raw(pid)).unwrap();
         let at = std::time::Instant::now();
-        let ended = await_exec(pid, started, std::time::Duration::from_secs(5));
+        let ended = await_exec(pid, start, std::time::Duration::from_secs(5));
         assert_eq!(ended, Err("it is not running".to_string()));
-        let other = await_exec(pid, started.wrapping_add(1), std::time::Duration::from_secs(5));
+        let other = await_exec(pid, start.wrapping_add(1), std::time::Duration::from_secs(5));
         assert_eq!(other, Err("it is not running".to_string()));
         assert!(
             at.elapsed() < std::time::Duration::from_secs(4),
@@ -7220,9 +7266,9 @@ mod tests {
             "stall",
         );
         let pid = child.id() as i32;
-        let started = start_time(pid).unwrap();
+        let start = started(Pid::from_raw(pid)).unwrap();
         let at = std::time::Instant::now();
-        let gave_up = await_exec(pid, started, std::time::Duration::from_secs(1));
+        let gave_up = await_exec(pid, start, std::time::Duration::from_secs(1));
         assert_eq!(gave_up, Err("its program has not started after 1 seconds".to_string()));
         assert!(at.elapsed() >= std::time::Duration::from_secs(1), "{:?}", at.elapsed());
         let _ = child.kill();

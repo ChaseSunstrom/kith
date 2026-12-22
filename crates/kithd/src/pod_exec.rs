@@ -278,6 +278,7 @@ async fn enter(id: String, ask: &Ask) -> Result<Entered, Failed> {
     let options = kith_runtime::Options {
         tty: ask.tty.then_some(WINDOW),
         root: ask.root,
+        wait: None,
     };
     let command = ask.command.clone();
     let entered = tokio::task::spawn_blocking(move || crate::root_part::enter(&id, &command, options)).await;

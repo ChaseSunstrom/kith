@@ -162,7 +162,12 @@ pub fn held(health: Health) -> (Probes, watch::Sender<Health>) {
 fn enter_unit(unit: String, why: Arc<Mutex<Option<String>>>, poke: Arc<Notify>) -> Exec {
     Arc::new(move |argv, timeout| {
         let begun = std::time::Instant::now();
-        let entered = crate::root_part::enter(&unit, argv, Default::default());
+        // (No longer than the probe has: this thread is the only one of it, and the next tick needs it.)
+        let options = kith_runtime::Options {
+            wait: Some(timeout),
+            ..Default::default()
+        };
+        let entered = crate::root_part::enter(&unit, argv, options);
         let said = entered
             .as_ref()
             .err()
