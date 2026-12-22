@@ -33,6 +33,9 @@ spec:
   delete the claim and apply it again.
 - `provision: true` on a claim with no Volume makes one of its name and size on the ready node
   with the fewest Volumes. Whoever applies such a claim must be allowed to apply a Volume.
+- Once every node runs store format 6, `kith delete Volume/NS/NAME` (and `docker volume rm`) is refused with 409 while a
+  Workload, Job or CronJob in that namespace mounts the Volume, and the refusal is decided in the log, so a mount
+  made at the same time cannot be left without its Volume. Below format 6 the delete is as before.
 - Deleting a claim that provisioned its Volume deletes the Volume and its data on its node
   (only the directory kithd made for it; a link inside that points elsewhere is removed, not
   followed), as Kubernetes does by default. To keep the data, put the annotation

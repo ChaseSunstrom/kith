@@ -261,7 +261,11 @@ Today it answers `docker version`, `docker info` and these container calls, each
 - `docker run -v NAME:PATH[:ro] -p HOST:PORT`: the named volume is mounted at PATH, and each
   published port is a port of a Service named as the container that selects it, so
   `kith get service NAME -n docker` shows it. Publishing on one address (not every address), a port
-  without a host port, and other protocols than tcp and udp are 501.
+  without a host port, and other protocols than tcp and udp are 501. `docker ps`, `docker port` and
+  `docker inspect` do not show a published port yet: their `Ports` are empty, and `kith get service`
+  shows it. `docker ps -l` and `-n N` answer the newest containers, stopped ones too.
+- `docker kill -s` stops a container with KILL, TERM, INT or QUIT (with or without `SIG`, or by number).
+  Any other signal, such as HUP for a reload, is 501: kithd has no signal call, and the container keeps running.
 
 With the socket selected in `DOCKER_HOST`, try an image-based Compose project
 with a named volume. Use `--node NAME` on the bridge for volume creation.
