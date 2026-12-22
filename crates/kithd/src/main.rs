@@ -86,6 +86,7 @@ mod share;
 mod sources;
 mod spdy;
 mod split;
+mod terms;
 mod tpm;
 mod udev;
 mod ui;
@@ -1002,6 +1003,13 @@ async fn replica(
         #[cfg(test)]
         scratch: std::sync::OnceLock::new(),
     });
+    let term = shared
+        .raft
+        .with_raft_state(|raft| raft.vote_ref().leader_id().term)
+        .await;
+    if let Some(why) = term.ok().and_then(terms::stored) {
+        eprintln!("kithd: {why}");
+    }
     // (Raft's links look a voter's Node up in the store; the state holds Raft, so by a weak hold.)
     let _ = reach.set(Arc::downgrade(&shared));
     // An older version logged a KindDefinition named as a pseudo-right, and replay keeps it: say so,

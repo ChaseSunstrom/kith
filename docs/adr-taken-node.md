@@ -395,6 +395,84 @@ These checks establish the effects of the records the receiver can verify.
 They cannot establish that the sender included an unseen final revocation.
 See [What stays open](#what-stays-open).
 
+## Raft's terms
+
+An election is held at a term, a number one higher than the last. Raft takes any higher term it is told of
+and keeps it on disk. A voter that is taken or faulty could send the last one there is (2^64 - 1), once, in
+an append, a request for a vote, a snapshot or its answer to one of those. Nothing can follow it: openraft
+adds one to it, and kithd stops, at every start. The cluster stays down with that voter gone.
+
+**A node takes no term above a ceiling that rises with the time** (T-1825, crates/kithd/src/terms.rs), in
+those three messages and in the answers to them. The ceiling is 2^64 - 1 - 2^60 + 2^24 for each second since
+1970. Elections are a second apart, so none get near it, and whatever a taken voter pushes the others to is
+under it again a second later, with room for the next election. It does not end before the year 3058.
+
+What was looked at and left:
+
+- **A fixed highest term.** A taken voter sends that one. The next election needs the one after it, which
+  every node refuses, for good.
+- **A bound on the jump past a node's own term.** The taken voter pushes one honest voter ahead by several
+  steps and leaves the other. Each is then out of the other's bound, and neither is ever elected. Without
+  any bound the two find each other again at once. A bound that stops this has to be the same for all
+  nodes, so that what one takes the others do.
+
+**Nor does a node take a log position of a later term than its sender's**, in an append (its entries, the
+position before them, the commit) or a snapshot (its last entry, its membership's). No leader's log has one.
+Log positions are ordered by term first: an entry of the last term, sent at an ordinary one and said to be
+committed, is ahead of all that later leaders write, and nothing is committed again. An entry this node's
+log holds already is let through, so that a cluster that took one before, not committed, goes on. A voter
+that is behind there and does not hold it is refused it until a snapshot is past it. A cluster that has
+committed one does not go on, with this or without.
+
+**A cluster that is above the ceiling already**, from before there was one, goes on only while its voters are
+within 128 elections of each other: each takes the next 128 above its own term. A voter alone holds one every
+second or two, so one that was cut off for some minutes stays out, and with a third voter gone the two may
+part for good. A new node, at a low term, cannot join it at all. A node says at its start if its stored term
+is above the ceiling. A refused message has a line in the log, one a minute for each sender, with the node whose certificate it came
+with.
+
+The two honest voters of three, over the real routes and certificates, after the third sent its messages and
+was gone:
+
+| what the third voter sent | no bound (before) | a bound on the jump, 2^28 | the ceiling |
+|---|---|---|---|
+| the last term, in all three messages, to both | no leader in 60 s, 3 of 3 | refused, went on | refused, went on |
+| one voter pushed ahead in four steps of 2^28 | 3.1 to 3.9 s | no leader in 60 s, 3 of 3 | 3.1 to 3.9 s |
+| the highest term the ceiling takes, to one | not run | not run | 3.4 to 4.1 s |
+| the same, to both | not run | not run | 3.4 to 4.2 s |
+
+The times are until a new leader took a write. Each is of three runs, on one busy PC, built with a release
+build's settings for assertions and overflow: they show that it recovers, not how fast a real cluster does.
+
+After an entry of the last term, sent at an ordinary one and said to be committed, to both: no leader could
+commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
+
+**What this does not hold:**
+
+- **A taken voter that says it leads can still stop the cluster for good.** It tells two honest voters that
+  different entries are committed at the same place, or leaves one behind and gives it a later entry of its
+  own. The two then hold different logs that both count, and neither can follow the other: no write in 60 s,
+  3 of 3, for each. One of them may also take a write for committed that the other does not hold. No bound on
+  a number stops this. Raft trusts who leads and has no defence against it.
+- A taken voter that is still connected can call one election after the other, and so keep the others from
+  going on. That was so before. It ends when the machine is shut out or switched off.
+- The ceiling is read from each node's clock. A voter whose clock is far ahead during the attack can be pushed
+  past what the others take, for as long as their clocks are behind. Setting its clock right does not help: the
+  term it took stays. **On kith OS a taken leader can bring this about**: a node follows the time of a leader
+  that says a time server set its own clock, by any step, over the operator's server too (crates/kithd/src/clock.rs).
+  Limiting a leader's word on a clock that is set is T-1838.
+- A node whose clock is wrong and behind, with no time server, cannot join a cluster whose terms were pushed
+  near the ceiling: it takes no message of the leader, so it does not learn who leads, whom it would ask for
+  the time. Set its clock or name a server (`kith.ntp`). One that starts in 1970 cannot join any cluster before
+  its clock is set, as before: the certificates are good from 1975.
+- A voter whose kithd is older takes every term, and is lost to the attack as before. With three voters, one
+  of them taken, both others need the update.
+
+**The way back, where the voters are parted for good**, is the store of before on a majority of them, each its
+own copy of one time. Where kithd runs on a system one can log in to, that is done by hand
+([Restoring a whole cluster](guide/os.md#what-an-update-keeps-the-format-of-the-store)). **On kith OS there is no
+way to put a store back yet**: what is left is to set the machines up anew.
+
 ## Rolling updates
 
 Update one member at a time. Format 3 (`MarkSigned`) introduced storage for signed

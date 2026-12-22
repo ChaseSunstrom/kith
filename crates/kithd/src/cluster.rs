@@ -949,7 +949,7 @@ async fn members_only(
             {
                 refuse(status, why).into_response()
             } else {
-                next.run(request).await
+                crate::terms::SENDER.scope(name.clone(), next.run(request)).await
             };
             answer.headers_mut().insert(crate::raft::READS, reads.into());
             return answer;
