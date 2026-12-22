@@ -565,8 +565,10 @@ impl ImageStore {
                         return err(format!("layer {digest} is not a regular file"));
                     }
                     if u64::try_from(layer.size).map_or(true, |size| meta.len() > size) {
+                        // Not the layer its digest names, as a damaged one is: the pull let it go.
                         return err(format!(
-                            "layer {digest} is larger than the {} bytes it is said to be",
+                            "{} (its file is larger than the {} bytes it is said to be)",
+                            not_what_it_names(digest),
                             layer.size
                         ));
                     }
@@ -2139,6 +2141,44 @@ mod tests {
         let marker: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.join("image/config.json")).unwrap()).unwrap();
         assert_eq!(marker["unpack"].as_u64(), Some(u64::from(UNPACK_VERSION)), "{marker}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stored layer with bytes past its descriptor's size is not the layer its digest names: the
+    /// pull that finds it let it go, as it does a damaged one, and the next pull fetches it again.
+    #[tokio::test]
+    async fn a_stored_layer_longer_than_its_descriptor_is_let_go() {
+        let (dir, _) = sandbox("longer-layer");
+        let body = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let registry = Layers::start();
+        registry.publish("1", &[(&body, 0)], &[]);
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
+        let image = store.pull(&reference, PullPolicy::Always).await.unwrap();
+        let blob = dir.join("store/blobs/sha256").join(sha256_hex(&sha(&body)).unwrap());
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&blob)
+            .unwrap()
+            .write_all(b"trailing bytes")
+            .unwrap();
+        fs::remove_dir_all(image.rootfs.parent().unwrap()).unwrap();
+        let why = store
+            .pull(&reference, PullPolicy::Always)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains(&not_what_it_names(&sha(&body))), "{why}");
+        assert!(!blob.exists(), "the longer layer is still stored");
+        let again = store.pull(&reference, PullPolicy::Always).await.unwrap();
+        assert!(again.rootfs.join("bin/hello").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

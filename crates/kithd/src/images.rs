@@ -219,26 +219,24 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
     let (blobs, spec) = (crate::blobs::dir(shared), job.spec.clone());
     let packed = tokio::task::spawn_blocking(move || pack(from.held(), &blobs, &spec)).await;
     let pieces = packed.map_err(|e| e.to_string())??;
-    let mut resources = Vec::new();
-    for (_, blob, size) in &pieces {
-        let state = shared.store.lock().expect("a handler panicked holding the store");
-        // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
-        // raised to what this Image asks.)
-        let wanted = crate::blobs::wanted(
-            &state.store,
-            &job.namespace,
-            blob,
-            *size,
-            crate::blobs::IMAGE,
-            job.spec.copies,
-        )?;
-        resources.extend(wanted);
-    }
-    if !resources.is_empty() {
-        let at = kith_api::store::now();
-        let applied = crate::raft::as_node(shared.write(Command::Apply { resources, at })).await;
-        applied.map_err(|e| e.to_string())?;
-    }
+    // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
+    // raised to what this Image asks where this node may raise it.)
+    crate::blobs::write_wanted(shared, |store| {
+        let mut resources = Vec::new();
+        for (_, blob, size) in &pieces {
+            resources.extend(crate::blobs::wanted(
+                store,
+                job.dir.node.as_str(),
+                &job.namespace,
+                blob,
+                *size,
+                crate::blobs::IMAGE,
+                job.spec.copies,
+            )?);
+        }
+        Ok(resources)
+    })
+    .await?;
     let [layer, config, manifest] = &pieces;
     let named: serde_json::Map<String, Value> = pieces
         .iter()

@@ -879,26 +879,21 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     let (blob, size) = archived.map_err(|e| e.to_string())??;
     let Some(bucket) = bucket else {
         // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
-        // raised to what this Backup asks.)
-        let wanted = {
-            let state = shared.store.lock().expect("a handler panicked holding the store");
-            crate::blobs::wanted(
-                &state.store,
+        // raised to what this Backup asks where this node may raise it.)
+        let node = job.dir.node.as_str();
+        crate::blobs::write_wanted(shared, |store| {
+            let wanted = crate::blobs::wanted(
+                store,
+                node,
                 &job.namespace,
                 &blob,
                 size,
                 crate::blobs::BACKUP,
                 job.spec.copies,
-            )?
-        };
-        if let Some(resource) = wanted {
-            let applied = crate::raft::as_node(shared.write(Command::Apply {
-                resources: vec![resource],
-                at: kith_api::store::now(),
-            }))
-            .await;
-            applied.map_err(|e| e.to_string())?;
-        }
+            )?;
+            Ok(wanted.into_iter().collect())
+        })
+        .await?;
         return Ok(json!({ "at": at, "size": size, "blob": blob }));
     };
     // (The file is no Blob's: the blob store removes it in ten minutes.)

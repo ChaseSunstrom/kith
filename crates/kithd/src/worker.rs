@@ -67,15 +67,58 @@ fn raised_copies(held: &Resource, resource: &Resource) -> Option<u64> {
     (asked > holds && same).then_some(asked)
 }
 
-/// Does an Image or Backup (as `by` names its maker) of `namespace` on `node` ask for at least
-/// `copies` of its Blobs? An absent count is the default.
-fn asks_for(store: &Store, namespace: &str, by: &str, node: &str, copies: u64) -> bool {
-    let kind = if by == crate::blobs::IMAGE { "Image" } else { "Backup" };
-    store.list(Some(kind)).any(|of| {
+/// Does an Image or a Backup of `namespace` on `node` ask for at least `copies` of its Blobs?
+/// Either kind may ask for any Blob of its Volume (the same bytes are one Blob for both). An
+/// absent count is the default.
+fn asks_for(store: &Store, namespace: &str, node: &str, copies: u64) -> bool {
+    store.list(Some("Image")).chain(store.list(Some("Backup"))).any(|of| {
         self::namespace(of) == namespace
             && of_its_volume(store, of, node)
             && of.spec["copies"].as_u64().unwrap_or(crate::blobs::COPIES as u64) >= copies
     })
+}
+
+/// Does an Image or a Backup of a Volume on `node` in `namespace` list the Blob `name` in its status?
+fn lists(store: &Store, namespace: &str, node: &str, name: &str) -> bool {
+    store.list(Some("Image")).chain(store.list(Some("Backup"))).any(|of| {
+        let named = of.status.as_ref().is_some_and(|status| {
+            status["blobs"]
+                .as_object()
+                .is_some_and(|blobs| blobs.values().any(|blob| blob == name))
+                || status["backups"]
+                    .as_array()
+                    .is_some_and(|backups| backups.iter().any(|backup| backup["blob"] == name))
+        });
+        self::namespace(of) == namespace && of_its_volume(store, of, node) && named
+    })
+}
+
+/// Why `node` may not raise the Blob `held` to `copies` (`None`: it may). Only a Blob with its
+/// maker's mark is raised; the node that made it, or an Image or Backup of its Volume on this node
+/// that lists it, may raise it; and an Image or Backup of its Volume on this node must ask for
+/// that many copies.
+pub(crate) fn raise_refused(store: &Store, node: &str, held: &Resource, copies: u64) -> Option<String> {
+    let made_by_a_maker = held
+        .metadata
+        .annotations
+        .get(MADE_BY)
+        .is_some_and(|by| by == BACKUP || by == crate::blobs::IMAGE);
+    if !made_by_a_maker {
+        return Some("it was not made by an Image or a Backup, so its copies stay as they are".into());
+    }
+    let (namespace, name) = (self::namespace(held), held.metadata.name.as_str());
+    let made_here = held.metadata.annotations.get(MADE_ON).is_some_and(|on| on == node);
+    if !made_here && !lists(store, namespace, node, name) {
+        return Some(
+            "only the node that made it, or an Image or Backup of its Volume here that lists it, may raise it".into(),
+        );
+    }
+    if !asks_for(store, namespace, node, copies) {
+        return Some(format!(
+            "no Image or Backup of its Volume on this node asks for {copies} copies of it"
+        ));
+    }
+    None
 }
 
 /// Is `resource` an Image or a Backup of a Volume that is on `node`?
@@ -840,9 +883,7 @@ pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource) -> Res
                         "a blob of that name is there already, and only its copies may go up",
                     ));
                 };
-                let by = resource.metadata.annotations.get(MADE_BY).map_or("", String::as_str);
-                if !asks_for(store, &namespace, by, node, copies) {
-                    let why = format!("no Image or Backup of its Volume on this node asks for {copies} copies of it");
+                if let Some(why) = raise_refused(store, node, held, copies) {
                     return Err(refused(&key, why));
                 }
                 return Ok(());
@@ -2130,6 +2171,97 @@ spec: { volume: there, every: 1d }
         // Four, which the Backup does not ask for; and the same count on a node that has no such Backup.
         assert!(try_as(&store, "w", apply(raised(&held, 4))).is_err());
         assert!(try_as(&store, "w-b", apply(raised(&held, 4))).is_err());
+    }
+
+    /// A Blob is raised for an Image or a Backup of its Volume on this node that asks for the
+    /// copies, whichever kind made the Blob: all four pairs of maker and asker are admitted.
+    #[test]
+    fn a_blob_is_raised_for_an_image_or_a_backup_whichever_kind_made_it() {
+        let askers = [
+            (
+                "Image",
+                "kind: Image\nmetadata: { name: packed }\nspec: { volume: here, copies: 3 }\n",
+            ),
+            (
+                "Backup",
+                "kind: Backup\nmetadata: { name: nightly }\nspec: { volume: here, every: 1d, copies: 3 }\n",
+            ),
+        ];
+        for (n, maker) in [IMAGE, BACKUP].into_iter().enumerate() {
+            for (asker, source) in askers {
+                let mut store = store();
+                let name = format!("{:062x}", 0x40 + n);
+                let mut held = blob("default", &name, Some("w"));
+                held.metadata.annotations.insert(MADE_BY.into(), maker.into());
+                held.spec["copies"] = 1.into();
+                store.apply(held.clone()).unwrap();
+                let asking = Resource::from_source(&format!("apiVersion: kith.dev/v1\n{source}"))
+                    .unwrap()
+                    .remove(0)
+                    .unwrap();
+                store.apply(asking).unwrap();
+                let mut raised = held.clone();
+                raised.spec["copies"] = 3.into();
+                let admitted = try_as(
+                    &store,
+                    "w",
+                    Command::Apply {
+                        resources: vec![raised],
+                        at: 0,
+                    },
+                );
+                assert!(
+                    admitted.is_ok(),
+                    "made by {maker}, asked for by {asker}: {:?}",
+                    admitted.as_ref().err()
+                );
+            }
+        }
+    }
+
+    /// A raise is for the node that made the Blob, or an Image or Backup of a Volume on this node
+    /// that lists it. Another node's Blob that nothing here lists is not raised, though a Backup
+    /// here asks for the copies: a Blob listed only by another node's Volume is not this node's.
+    #[test]
+    fn a_blob_is_raised_only_by_the_node_that_made_it_or_a_listing_here() {
+        let mut store = store();
+        let name = format!("{:062x}", 0x50);
+        let mut held = blob("default", &name, Some("w-b"));
+        held.spec["copies"] = 1.into();
+        store.apply(held.clone()).unwrap();
+        let raised = |held: &Resource| {
+            let mut next = held.clone();
+            next.spec["copies"] = 3.into();
+            next
+        };
+        let apply = |blob: Resource| Command::Apply {
+            resources: vec![blob],
+            at: 0,
+        };
+        let asking = Resource::from_source(
+            "apiVersion: kith.dev/v1\nkind: Backup\nmetadata: { name: nightly }\nspec: { volume: here, every: 1d, copies: 3 }\n",
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        store.apply(asking).unwrap();
+        assert!(
+            try_as(&store, "w", apply(raised(&held))).is_err(),
+            "nothing here lists it"
+        );
+        // An Image of this node's Volume lists it: raised.
+        store
+            .set_status("Image/default/packed", Some(json!({ "blobs": { "0": name } })))
+            .unwrap();
+        assert!(try_as(&store, "w", apply(raised(&held))).is_ok());
+        // Listed only by a Backup of another node's Volume (`theirs` lists OTHERS): not raised here.
+        let mut others = blob("default", OTHERS, Some("w-b"));
+        others.spec["copies"] = 1.into();
+        store.apply(others.clone()).unwrap();
+        assert!(
+            try_as(&store, "w", apply(raised(&others))).is_err(),
+            "listed by another node's Volume"
+        );
     }
 
     #[test]
