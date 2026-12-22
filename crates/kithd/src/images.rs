@@ -1919,7 +1919,7 @@ mod tests {
     #[test]
     fn an_image_from_itself_or_on_a_worker_says_so_and_is_not_made() {
         let image = |name: &str, from: &str| {
-            json!({ "apiVersion": "kith.dev/v1", "kind": "Image", "metadata": { "name": name },
+            json!({ "apiVersion": "kith.dev/v1", "kind": "Image", "metadata": { "name": name, "namespace": "default" },
                     "spec": { "volume": "out", "from": from }, "status": { "digest": "sha256:aa", "blobs": {} } })
         };
         let mut store = store(json!([
@@ -2162,6 +2162,7 @@ mod tests {
         let blobs = [(&*own, IMAGE), (&*theirs, BACKUP), (&*hand, "mine")];
         let (shared, _dir) = crate::blobs::shared_with_blobs("image-forget", &blobs).await;
         let job = Job {
+            base: None,
             failures: 0,
             key: "Image/default/hello".into(),
             namespace: "default".into(),

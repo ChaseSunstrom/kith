@@ -787,7 +787,7 @@ enum Taken {
     Same,
     /// It is an older kithd, which does not know the question.
     No,
-    Came(Incoming),
+    Came(Box<Incoming>),
 }
 
 /// Asks a primary for a copy or for what changed, and takes in what it sends: no more than `most`.
@@ -803,7 +803,7 @@ async fn taken(asked: reqwest::RequestBuilder, temp: &Path, most: u64) -> Result
     let mut answer = answer.error_for_status().map_err(|e| crate::cluster::why(&e))?;
     let mut incoming = Incoming::new(temp).map_err(|e| e.to_string())?;
     crate::backups::receive(&mut answer, &mut incoming, QUIET, most).await?;
-    Ok(Taken::Came(incoming))
+    Ok(Taken::Came(Box::new(incoming)))
 }
 
 /// Brings this node's copy of `dir` up to date from the node at `address`. The hash of what
@@ -871,7 +871,7 @@ async fn sync(
     let incoming = match whole {
         Some(whole) => whole,
         None => match taken(client.get(&url), &temp, most).await? {
-            Taken::Came(whole) => whole,
+            Taken::Came(whole) => *whole,
             Taken::Same => return Ok(have.unwrap_or_default().to_string()),
             Taken::No => return Err("the node that has it sends no copies".to_string()),
         },
@@ -899,7 +899,7 @@ async fn sync(
         flushed.map_err(|e| format!("{}: {e}", target.display()))?;
         // (Under the epoch the sync began in: a primary change since then makes it set the copy aside.)
         let wrote = std::fs::create_dir_all(marker.parent().unwrap_or(&state))
-            .and_then(|()| write_synced(&marker, &format!("{epoch}\n{hash}")));
+            .and_then(|()| write_synced(&marker, format!("{epoch}\n{hash}")));
         wrote.map_err(|e| format!("{}: {e}", marker.display()))?;
         if let Err(e) = cut.and_then(|cut| crate::delta::remember(&listed, &hash, &cut)) {
             eprintln!("kithd: {}: {e}", listed.display());

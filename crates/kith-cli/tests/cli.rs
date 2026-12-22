@@ -2258,7 +2258,7 @@ fn share_prints_a_link_and_leaves_the_service_as_it_is() {
         ),
         (
             ["share", "web", "--host", "x_y.example.org", "--for", "2h"],
-            "not a domain name",
+            "no certificate authority issues for it",
         ),
     ] {
         let (code, _, err) = sb.kith(&args);

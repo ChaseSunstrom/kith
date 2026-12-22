@@ -93,8 +93,8 @@ fn scrypt(passphrase: &[u8], salt: &[u8], cost: u32, r: usize) -> Zeroizing<[u8;
         mix(&block, &mut mixed);
         std::mem::swap(&mut *block, &mut *mixed);
     }
-    for (bytes, word) in bytes.chunks_exact_mut(4).zip(block.iter()) {
-        bytes.copy_from_slice(&word.to_le_bytes());
+    for (bytes, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(block.iter()) {
+        *bytes = word.to_le_bytes();
     }
     let mut key = Zeroizing::new([0; 32]);
     pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, once, &bytes, passphrase, &mut *key);
@@ -167,7 +167,7 @@ impl<W: Write> Sealing<W> {
         header.extend(format!(" {}\n", BASE64.encode(proof)).bytes());
         out.write_all(&header)?;
         out.write_all(start)?;
-        let key = cipher(&*derived(file, start, b"payload"));
+        let key = cipher(&derived(file, start, b"payload"));
         let piece = Vec::with_capacity(PIECE + TAG);
         Ok(Self { out, key, piece, at: 0 })
     }
@@ -283,7 +283,7 @@ impl<R: Read> Opened<R> {
         let mut start = [0; 16];
         from.read_exact(&mut start).map_err(|_| wrong("ends in its header"))?;
         Ok(Self {
-            key: cipher(&*derived(&file, &start, b"payload")),
+            key: cipher(&derived(&file, &start, b"payload")),
             from,
             piece: Vec::with_capacity(PIECE + TAG + 1),
             clear: 0..0,

@@ -77,7 +77,7 @@ pub fn make(
 /// A file that can be read as it is: the one it was, or what was encrypted in it.
 enum Clear<'a> {
     AsItWas(&'a Path),
-    Opened(Incoming),
+    Opened(Box<Incoming>),
 }
 
 impl Clear<'_> {
@@ -112,7 +112,7 @@ fn clear<'a>((file, encrypted): (&'a Path, bool), passphrases: &[String], temp: 
             Ok(mut opened) => {
                 let mut into = Incoming::new(temp)?;
                 std::io::copy(&mut opened, &mut into)?;
-                return Ok(Clear::Opened(into));
+                return Ok(Clear::Opened(Box::new(into)));
             }
             Err(e) => refused = e,
         }
@@ -202,10 +202,11 @@ mod tests {
             // (Not on another copy, nor alone.)
             assert!(restore(Some(&changed.blob), &secrets).is_err());
             assert!(restore(None, &secrets).is_err());
-            for blob in [&whole.blob, &changed.blob] {
+            // (The line did not change: it is in the whole copy only, and there only in the clear.)
+            for (blob, there) in [(&whole.blob, passphrase.is_none()), (&changed.blob, false)] {
                 let bytes = std::fs::read(blobs.join(blob)).unwrap();
                 let shown = bytes.windows(18).any(|at| at == b"a line to look for");
-                assert_eq!(shown, passphrase.is_none(), "{blob}");
+                assert_eq!(shown, there, "{blob}");
             }
             if passphrase.is_some() {
                 let said = restore(Some(&whole.blob), &secrets[..1]).unwrap_err();

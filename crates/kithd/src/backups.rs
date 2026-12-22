@@ -580,7 +580,7 @@ enum Held {
     /// A blob of this node's.
     Blob(PathBuf),
     /// A download, gone once this is dropped: it is not a blob of the store.
-    Download(Incoming),
+    Download(Box<Incoming>),
 }
 
 impl Held {
@@ -600,7 +600,7 @@ async fn download(bucket: &Bucket, object: &str, blobs: &Path, cap: u64) -> Resu
     receive(&mut answer, &mut incoming, QUIET, download_cap(cap))
         .await
         .map_err(said)?;
-    Ok(Held::Download(incoming))
+    Ok(Held::Download(Box::new(incoming)))
 }
 
 /// The backup in `file` restored into `dir` (see [`unpack`]), to at most `cap` bytes: `base` is the

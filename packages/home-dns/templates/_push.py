@@ -451,7 +451,7 @@ def main(env):
             if last is not None or failures:
                 say("in step again")
             failures, last = 0, None
-        except (Failed, KeyError, TypeError, ValueError) as e:
+        except (Failed, AttributeError, KeyError, TypeError, ValueError) as e:
             failures += 1
             why = str(e) if isinstance(e, Failed) else f"an answer of another shape than it knows: {e!r}"
             if why != last:
