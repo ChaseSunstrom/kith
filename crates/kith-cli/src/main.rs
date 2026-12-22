@@ -2017,24 +2017,6 @@ fn signature_hint(why: &str) -> &'static str {
     }
 }
 
-/// Is it a change of a Cluster, by a verb that signs?
-fn of_a_cluster(method: &str, path: &str, body: &[u8]) -> bool {
-    let is_cluster = |kind: &str| kind.eq_ignore_ascii_case("Cluster");
-    let named = |prefix: &str| {
-        let kind = path.strip_prefix(prefix).and_then(|key| key.split('/').next());
-        kind.is_some_and(is_cluster)
-    };
-    match method {
-        "POST" if path == "/v1/apply" => {
-            let all: Vec<serde_json::Value> = serde_json::from_slice(body).unwrap_or_default();
-            all.iter().any(|r| r["kind"].as_str().is_some_and(is_cluster))
-        }
-        "POST" => named("/v1/rollback/"),
-        "DELETE" => named("/v1/resources/"),
-        _ => false,
-    }
-}
-
 /// What a rollback of a Cluster (`path`) goes back to, as kithd's history has it: its name, and its spec
 /// then (none: the history does not show that revision). None: it is no such request.
 fn rolled_back_to(kithd: &Kithd, path: &str) -> Option<(String, Option<serde_json::Value>)> {
@@ -2392,9 +2374,12 @@ fn raw_status(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<(u
     let wants_it = |status: u16, why: &str| match restore {
         true => status == 403 || why.contains("an unsigned caller passed on by node"),
         // (What was not to be seen from here: that the change is one of who signs. An Identity with no Role
-        // for it is told that first, and the admin's signature needs none.)
+        // for the Cluster is told that first, and the admin's signature needs none. A Role that is wanting for
+        // something else in the file is no word of the Cluster, and does not have it all signed.)
         false => {
-            let no_role = why.contains("no Role bound to it") && of_a_cluster(method, path, body);
+            let the_cluster = ["apply Cluster ", "apply Cluster:", "delete Cluster ", "delete Cluster:"];
+            let no_role = why.contains("no Role bound to it")
+                && the_cluster.iter().any(|what| why.contains(&format!("may not {what}")));
             bare && (no_role || why.contains(ADMINS_ALONE))
         }
     };

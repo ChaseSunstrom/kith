@@ -570,6 +570,10 @@ fn start_refusing(
                     listed = true;
                     (403, r#"{"error":"laptop may not list Cluster"}"#.into())
                 }
+                "/v1/apply" if String::from_utf8_lossy(&body).contains("example/no-role") => (
+                    403,
+                    r#"{"error":"laptop may not apply Workload default/w: no Role bound to it allows that"}"#.into(),
+                ),
                 "/v1/apply" if value("x-kith-signed").is_none() && says_required(&body) => {
                     // (An Identity with no Role for it is told that, one with a Role what kithd says of all.)
                     let first = std::mem::replace(&mut roles, false);
@@ -794,6 +798,30 @@ fn remote_tls_signs_the_turn_to_required() {
         !done && err.contains("no passphrase was given") && changes.len() == 1,
         "{err} {changes:?}"
     );
+    // The Cluster as it is, and beside it something the Identity has no Role for: that refusal is about the
+    // other, and does not get the whole file signed.
+    let more = "---\napiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: w }\nspec: { template: { containers: [{ name: m, image: example/no-role }] } }\n";
+    let (cluster_alone, both) = (std::fs::read_to_string(&file).unwrap(), identity.join("both.yaml"));
+    std::fs::write(
+        &both,
+        cluster_alone.replace("signing: required", "signing: open") + more,
+    )
+    .unwrap();
+    asked.lock().unwrap().clear();
+    let apply_both = ["apply", "-f", both.to_str().unwrap()];
+    let err = refused(&kith_typed(&identity, server, &apply_both, &format!("{PASSPHRASE}\n")));
+    let changes = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|got| got.0 == "POST")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        err.contains("may not apply Workload") && !err.contains("signature"),
+        "{err}"
+    );
+    assert!(matches!(&changes[..], [(_, _, None, _)]), "{changes:?}");
     // A kithd from before it looked at signatures here refuses it as if there were none.
     let (server, _) = start_refusing(
         &cluster,

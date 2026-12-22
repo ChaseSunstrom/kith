@@ -1239,19 +1239,26 @@ spec: {{adminKey: '{}', signing: required}}
         // Each that did not hold has its line here, under alice, and those that did have theirs.
         let of = |ok: bool| {
             let lines = world.a.audit.tail(50).unwrap();
-            let what = json!(["GET /v1/logs/Workload/default/web at node b"]);
-            let signed = |line: &&serde_json::Value| line["verb"] == "signed" && line["who"] == "alice";
-            let lines = lines.iter().filter(signed);
-            lines.filter(|line| line["ok"] == ok && line["what"] == what).count()
+            let lines = lines
+                .into_iter()
+                .filter(|line| line["verb"] == "signed" && line["who"] == "alice");
+            let whats = lines.filter(|line| line["ok"] == ok).map(|line| line["what"].clone());
+            whats.collect::<Vec<_>>()
         };
-        assert_eq!((of(true), of(false)), (2, 7));
+        let what = "GET /v1/logs/Workload/default/web at node b";
+        let held = ["local socket", "alice"].map(|who| json!([format!("{what}, signed by {who}")]));
+        assert_eq!((of(true), of(false)), (held.to_vec(), vec![json!([what]); 7]));
         // One that held is not written down again in the same minute, as those of a followed log would be.
         for nonce in 9..13 {
             let (status, said) = ask(&alice, Some(sign("b", &here, nonce))).await;
             assert_eq!(status, 200, "{said}");
         }
-        // (A line of the next minute counts those before it, and is another.)
-        assert_eq!(of(true), 2);
+        // (A line of the next minute, if that has begun, says how many came before it.)
+        assert!(
+            of(true).iter().filter(|what| what[1].is_null()).eq(&held),
+            "{:?}",
+            of(true)
+        );
         // The signature gives carol, who may not read the Workload here, nothing.
         let (status, said) = ask(&carol, Some(sign("b", &here, 5))).await;
         assert!(

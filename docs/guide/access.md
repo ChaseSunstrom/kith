@@ -196,9 +196,11 @@ node's things are still refused there: call that node. On an open cluster `kith 
 a change of [who signs](#signed-writes-specsigning-required-and-open).
 
 The node needs this version too: an older one never asks for the signature, and the change is refused as
-unsigned (`kith` says so). The audit log has a `signed` line for each signature (of the ones `kith logs` sends for
-another node, each that does not hold, and one a minute of those that do, with how many came since), with the identity it
-came under and whether it held. While the cluster is `open`, one that does not hold counts for nothing:
+unsigned (`kith` says so). The audit log has a `signed` line for each signature with the identity it
+came under and whether it held. Of the ones `kith logs` sends for another node, each that does not hold has
+its line, and those that do have one a minute for each identity, unit and signer, with how many came since
+the last. An identity that reads more than 32 units in a minute has one line for the rest, and past 256 in
+all the rest share one under `several callers`. While the cluster is `open`, one that does not hold counts for nothing:
 the Roles decide.
 
 ### Contexts: a name for a cluster
