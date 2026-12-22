@@ -1322,6 +1322,16 @@ async fn logs(
     output(&shared, &caller, &key, &options).await
 }
 
+/// Which of `ids` has the log file of `logs` written to last, on either stream; none when none has a file.
+fn last_written(logs: &std::path::Path, ids: [String; 2]) -> Option<String> {
+    let at = |id: &String| {
+        let file = |stream| std::fs::metadata(logs.join(format!("{id}.{stream}"))).and_then(|file| file.modified());
+        [file("out"), file("err")].into_iter().flatten().max()
+    };
+    let written = ids.into_iter().filter_map(|id| at(&id).map(|at| (at, id)));
+    written.max().map(|(_, id)| id)
+}
+
 /// A chunk of what a unit of the resource at `key` wrote, from whichever node it runs on.
 /// (Whether `caller` may read it is asked before, and by the other node of the one it is passed to.)
 pub(crate) async fn output(
@@ -1372,7 +1382,14 @@ pub(crate) async fn output(
     // `more` is read before the file: when it says the unit is done, the file is complete.
     let Json((id, more)) = read(shared, |store| {
         let resource = store.get(key).ok_or(Error::NotFound(key.to_string()))?;
-        crate::controller::log_of(resource, options.unit.as_deref(), options.replica)
+        let (unit, replica) = (options.unit.as_deref(), options.replica);
+        crate::controller::log_of(resource, unit, replica).or_else(|refused| {
+            // (A stopped Workload has no replica, and its last one's output is still here to read. Only
+            // where it is here: an empty answer for another node's would say it wrote nothing.)
+            let ids = crate::controller::stopped_log_of(resource, unit, replica);
+            let last = ids.and_then(|ids| last_written(&shared.logs, ids));
+            last.map(|id| (id, false)).ok_or(refused)
+        })
     })?;
     let stream = if options.stderr { "err" } else { "out" };
     let old = if options.previous { ".1" } else { "" };
@@ -3437,6 +3454,70 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
         std::fs::write(&path, [b'a', 0xC3]).unwrap();
         assert_eq!(chunk(None, None), ("a".into(), 1));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// What a Workload's replica wrote is read after it is stopped (`replicas: 0`, which `docker stop` of a
+    /// `--restart always` container is), as `docker logs` of a stopped container is: from the file of the
+    /// generation that wrote last. A replica that left no file here is still said not to be there, and so is
+    /// one past the last of a Workload that runs.
+    #[tokio::test]
+    async fn the_log_of_a_stopped_workload_is_read_while_its_file_is_there() {
+        let dir = crate::scratch::Scratch::new("kithd-stopped-log");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        let web = |replicas: u32| {
+            format!(
+                "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{name: web}}\nspec: {{replicas: {replicas}, template: {{containers: [{{name: main, image: img}}]}}}}\n"
+            )
+        };
+        std::fs::create_dir_all(&shared.logs).unwrap();
+        let file = |name: &str| shared.logs.join(name);
+        std::fs::write(file("w_default_web_0_main.out"), "one\n").unwrap();
+        let asked = async |replica: u32| {
+            let options = LogOptions {
+                replica,
+                ..LogOptions::default()
+            };
+            output(&shared, &Caller::Admin, "Workload/default/web", &options).await
+        };
+        let said = |reply: Reply<serde_json::Value>| {
+            let Ok(Json(chunk)) = reply else {
+                panic!("its output is refused")
+            };
+            (chunk["data"].as_str().unwrap().to_string(), chunk["more"] == true)
+        };
+        put(&shared, &web(1)).await;
+        assert_eq!(said(asked(0).await).0, "one\n");
+        assert!(asked(1).await.is_err(), "it runs, and has no replica 1");
+
+        put(&shared, &web(0)).await;
+        assert_eq!(
+            said(asked(0).await),
+            ("one\n".into(), false),
+            "stopped: nothing more comes"
+        );
+        assert!(asked(1).await.is_err(), "a replica that left nothing is not there");
+
+        // A rolling update had replaced it: its second generation wrote last, and that is what is read.
+        std::fs::write(file("w_default_web_0b_main.err"), "two\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let second = std::fs::File::options()
+            .write(true)
+            .open(file("w_default_web_0b_main.err"))
+            .unwrap();
+        second.set_modified(later).unwrap();
+        assert_eq!(
+            said(asked(0).await).0,
+            "",
+            "the second generation's stdout, which has none"
+        );
+        let errors = LogOptions {
+            stderr: true,
+            ..LogOptions::default()
+        };
+        let reply = output(&shared, &Caller::Admin, "Workload/default/web", &errors).await;
+        assert_eq!(said(reply).0, "two\n");
     }
 
     /// A drain is an apply of the Node: who may not apply Nodes drains none, who may only
