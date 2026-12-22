@@ -206,7 +206,9 @@ and the 4 MiB one of a 16 MiB seed got `ENOSPC` in the VM. The grow is at the mo
 **Removing**, `kith node disk remove ID`: unmount (refused while in use), `crypt::remove`
 (`lib.rs:321`), then **the header's 4 KiB is zeroed** (the disk is then plainly unknown again, and
 `--quick` is not needed to start it over), the key's bytes overwritten and `disks/<id>/key`
-removed. A `disk add --wipe` makes it a new one.
+removed. Before the key is zeroed the entry is renamed to `entry.erasing`, so the disk is out of use
+first; a cut after that is finished by the next start, or by a second remove of the id (the reply's
+`finished_erase` says so). A `disk add --wipe` makes it a new one.
 
 **What remove is, and is not.** It is not a full cryptographic erase. The state is ext4 on a
 mapped partition: **the old `key` file can survive** in the file system's journal, in blocks the

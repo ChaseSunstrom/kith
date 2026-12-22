@@ -308,8 +308,19 @@ fn dir_of(state: &Path, id: &Id) -> PathBuf {
 }
 
 fn read_entry(dir: &Path) -> Option<Entry> {
+    read_entry_named(dir, "entry")
+}
+
+/// The entry a remove reads: the `entry`, or the [`ERASING`] one of an erase a cut left. A remove of that id
+/// finishes the erase, so it reads the erasing entry as the entry (second review).
+fn read_entry_or_erasing(dir: &Path) -> Option<Entry> {
+    read_entry(dir).or_else(|| read_entry_named(dir, ERASING))
+}
+
+/// The entry kept under `name` in a disk directory, or none.
+fn read_entry_named(dir: &Path, name: &str) -> Option<Entry> {
     let mut text = String::new();
-    File::open(dir.join("entry"))
+    File::open(dir.join(name))
         .ok()?
         .take(1024)
         .read_to_string(&mut text)
@@ -366,7 +377,8 @@ const ERASING: &str = "entry.erasing";
 /// Erase the disk `id`'s directory: the mount point first (a busy one stops before anything is changed),
 /// then the entry is renamed to [`ERASING`], so no listing finds the disk as pending or ready before any
 /// key is zeroed (review 1). Every file is then overwritten with zeros, synced and removed, the erasing
-/// entry last. A cut after the rename leaves a whole key beside `ERASING`, which [`finish_erasures`] finishes;
+/// entry last. A cut after the rename leaves a whole key beside `ERASING`: the next add, the next start (boot), or a
+/// remove of the id finishes it ([`finish_erasures`], and [`read_entry_or_erasing`] for the remove);
 /// a zeroed key is never read as one (`read_key`).
 fn forget(state: &Path, id: &Id) -> io::Result<()> {
     let dir = dir_of(state, id);
@@ -397,7 +409,7 @@ fn forget(state: &Path, id: &Id) -> io::Result<()> {
 }
 
 /// Finish the erasures a cut left: a disk directory with [`ERASING`] is forgotten again. Run by `add`
-/// first, so a leftover is gone before any disk is taken.
+/// before anything, and once at each start (`boot::run`), so a leftover is gone before any disk is taken.
 fn finish_erasures(state: &Path) -> io::Result<()> {
     let found = match std::fs::read_dir(state.join("disks")) {
         Ok(found) => found,
@@ -629,7 +641,7 @@ fn entries_of(state: &Path, serial: &str, ready: bool) -> Vec<Id> {
 /// written, and a second call finishes a cut one (a zero header, an entry still there). As for
 /// [`add`], the caller (the verbs) matches `serial` with the disk's own; here it is the entry's.
 pub fn remove<D: Dev>(state: &Path, disk: &D, id: &Id, serial: &str, mapper: &mut impl Mapper) -> Result<(), String> {
-    let entry = read_entry(&dir_of(state, id)).ok_or("this node has no such disk")?;
+    let entry = read_entry_or_erasing(&dir_of(state, id)).ok_or("this node has no such disk")?;
     if entry.serial != serial {
         return Err("that is not the serial this disk was added by".into());
     }
@@ -1635,6 +1647,21 @@ mod remove {
         assert_eq!(room(&disk), header);
         assert_eq!(read_key(&dir_of(&state, &id)).unwrap()[..], key[..]);
         assert_eq!(standing(&state, &header), Standing::Ours(id));
+    }
+
+    /// Review (second): a remove cut after its entry was renamed to `ERASING` is finished by the next remove of
+    /// the id: the key is zeroed and the directory is gone.
+    #[test]
+    fn remove_finishes_an_erase_a_cut_left() {
+        let (_dir, disk, state, id) = added("remove-erasing");
+        let dir = dir_of(&state, &id);
+        let kept = File::open(dir.join("key")).unwrap();
+        std::fs::rename(dir.join("entry"), dir.join("entry.erasing")).unwrap();
+        remove(&state, &disk, &id, "SER1", &mut Map::new(&disk)).unwrap();
+        let mut zeros = [0xffu8; 64];
+        kept.read_exact_at(&mut zeros, 0).unwrap();
+        assert_eq!(zeros, [0u8; 64], "the key was not zeroed");
+        assert!(!dir.exists(), "the folder is still there");
     }
 
     /// A remove cut after the header was zeroed (or after the key was) is finished by the next:
