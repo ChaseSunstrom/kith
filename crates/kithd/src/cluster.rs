@@ -1536,11 +1536,27 @@ fn taken_raft_id(shared: &Shared, name: &str) -> Option<String> {
     member.then(|| format!("the node `{name}` that was deleted has not left the cluster yet: try again in a moment"))
 }
 
+/// Whether `node` is one a join was cut off after: its status has no raft id and no certificate
+/// (a join writes the Node, then `register` gives it those), and its spec is `spec`, the one this
+/// join writes. Such a Node holds nothing a join would not write again.
+fn cut_off(node: &kith_api::Resource, spec: &serde_json::Value) -> bool {
+    let has = |key: &str| node.status.as_ref().is_some_and(|status| !status[key].is_null());
+    !has("raftId") && !has("certificate") && node.spec == *spec
+}
+
 async fn join(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     Json(request): Json<JoinRequest>,
 ) -> Result<Json<Joined>, Refusal> {
+    // On a task of its own, as the writes are (raft.rs): a joiner that hangs up between the writes
+    // below (its own timeout) does not leave its Node without a certificate.
+    let done = tokio::spawn(join_admitted(shared, peer, request));
+    done.await
+        .unwrap_or_else(|_| Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "the join was cut off")))
+}
+
+async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) -> Result<Json<Joined>, Refusal> {
     let cluster = cluster(&shared)?;
     let Some(ca) = &cluster.ca else {
         return Err(refuse(
@@ -1579,13 +1595,32 @@ async fn join(
         return Err(refuse(StatusCode::CONFLICT, why));
     }
     pki::valid_name(&request.name).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    // The spec of the Node this join writes first (below).
+    let mut spec = match request.mesh {
+        Some(_) => serde_json::json!({ "roaming": true }),
+        None => serde_json::json!({}),
+    };
+    // (Its token's maker says so, not the node.)
+    if worker {
+        spec["trust"] = "worker".into();
+    }
+    if ingress {
+        spec["ingress"] = true.into();
+    }
+    // A Node a join was cut off after (no raft id and no certificate in its status, and the spec
+    // this join writes) is this join's to finish: it is written again below, with the same name.
+    // Any other Node of the name is taken.
     let taken = {
         let store = shared.store.lock().expect("a handler panicked holding the store");
-        store.store.get(&node_key(&request.name)).is_some()
+        store
+            .store
+            .get(&node_key(&request.name))
+            .is_some_and(|node| !cut_off(node, &spec))
     };
     if taken {
         let why = format!(
-            "a node named `{0}` is already in the cluster: pick another --name, or `kith delete node/{0}` first",
+            "a node named `{0}` is already in the cluster: pick another --name, or `kith delete node/{0}` first \
+             (and a join whose reply was lost has spent its token: then ask for a new one)",
             request.name
         );
         return Err(refuse(StatusCode::CONFLICT, why));
@@ -1609,12 +1644,13 @@ async fn join(
     if let Some(why) = taken_raft_id(&shared, &request.name) {
         return Err(refuse(StatusCode::CONFLICT, why));
     }
-    // Mesh addresses come from names: two names with the same ones cannot both be nodes.
+    // Mesh addresses come from names: two names with the same ones cannot both be nodes (the
+    // name's own cut-off Node, which this join finishes, is not another one).
     let net = |name: &str| kith_mesh::node_net(crate::mesh::prefix(&cluster.me.ca), name);
     let clash = {
         let store = shared.store.lock().expect("a handler panicked holding the store");
         let mut names = store.store.list(Some("Node")).map(|node| node.metadata.name.clone());
-        names.find(|name| net(name) == net(&request.name))
+        names.find(|name| *name != request.name && net(name) == net(&request.name))
     };
     if let Some(other) = clash {
         let why = format!(
@@ -1666,17 +1702,6 @@ async fn join(
     // was there (`unheard`). The Node admits nobody until `register` gives it a status.
     let unavailable = |e| refuse(StatusCode::SERVICE_UNAVAILABLE, e);
     let failed = |e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
-    let mut spec = match request.mesh {
-        Some(_) => serde_json::json!({ "roaming": true }),
-        None => serde_json::json!({}),
-    };
-    // (Its token's maker says so, not the node.)
-    if worker {
-        spec["trust"] = "worker".into();
-    }
-    if ingress {
-        spec["ingress"] = true.into();
-    }
     let node = serde_json::json!({
         "apiVersion": kith_api::API_VERSION, "kind": "Node",
         "metadata": { "name": request.name }, "spec": spec,
@@ -2154,6 +2179,65 @@ pub(crate) mod pinned_peer {
         );
         let store = shared.store.lock().unwrap();
         assert!(store.store.get("Node/w-gpu").is_none() && store.store.get("Device/w-gpu-card0").is_some());
+    }
+
+    /// A join cut off after its Node was written (no status) is finished by the same name with a
+    /// good token: the Node is written again and gets its certificate. A joined name is still taken
+    /// (409, the token unspent), and so is a cut-off Node whose spec is not the one this join writes.
+    #[tokio::test]
+    async fn a_join_cut_off_after_its_node_is_finished_under_the_same_name() {
+        let ca = pki::Ca::create().unwrap();
+        let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let mint = |lets| cluster.tokens.mint(&cluster.me.ca, Some(&cluster.me), lets).unwrap();
+        let (token, other) = (mint(pki::Lets::Control), mint(pki::Lets::Control));
+        let shared = shared_of("join-cut-off", cluster, &[]).await;
+        let peer = Peer {
+            addr: "127.0.0.1:2".parse().unwrap(),
+            subject: None,
+        };
+        let apply = |text: &str| {
+            let resource = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+            shared.store.lock().unwrap().store.apply(resource).unwrap();
+        };
+        // What a join cut off after its first write leaves: a Node with the spec a join writes, no status.
+        apply("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: x}\nspec: {}\n");
+        let join = |token: &str, name: &str| {
+            let request = JoinRequest {
+                token: token.into(),
+                name: name.into(),
+                port: 7000,
+                mesh: None,
+                view: false,
+                ingress: false,
+            };
+            join(State(shared.clone()), ConnectInfo(peer.clone()), Json(request))
+        };
+        let refusal = |said: Result<Json<Joined>, Refusal>| {
+            let (status, Json(said)) = said.err().expect("refused");
+            assert_eq!(status, StatusCode::CONFLICT);
+            said["error"].as_str().unwrap().to_string()
+        };
+
+        // The same name finishes the join: its certificate and raft id are in its status.
+        let _ = join(&token, "x")
+            .await
+            .map_err(|(_, Json(said))| said)
+            .expect("a cut-off join is finished under the same name");
+        let node = shared.store.lock().unwrap().store.get("Node/x").cloned().unwrap();
+        let status = node.status.as_ref().unwrap();
+        assert!(status["certificate"].is_string() && status["raftId"].is_string(), "{status}");
+        assert!(shared.cluster.as_ref().unwrap().tokens.good(&token, false).is_none(), "the token is spent");
+
+        // A joined name is taken, and its refusal does not spend the token.
+        let said = refusal(join(&other, "x").await);
+        assert!(said.contains("already in the cluster"), "{said}");
+        assert!(shared.cluster.as_ref().unwrap().tokens.good(&other, false).is_some());
+
+        // A cut-off Node with another spec (a worker's) is taken too: it is not this join's Node.
+        apply("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: y}\nspec: {trust: worker}\n");
+        let said = refusal(join(&other, "y").await);
+        assert!(said.contains("already in the cluster"), "{said}");
+        assert!(shared.cluster.as_ref().unwrap().tokens.good(&other, false).is_some());
     }
 
     /// A machine that joins over IPv4 to a socket that takes both is seen as `::ffff:a.b.c.d`:
@@ -3280,6 +3364,9 @@ mod tests {
             status("dana", put, &[("minutes", "soon")]).await,
             StatusCode::BAD_REQUEST
         );
+        // The Role holder's reads and its netboot off are let through as well (netboot is off already).
+        assert_eq!(status("dana", axum::http::Method::GET, &[]).await, StatusCode::OK);
+        assert_eq!(status("dana", delete, &[]).await, StatusCode::OK);
     }
 
     /// A new recovery key, read as the web UI reads it (the answer of `POST /v1/lock/NAME/recovery`

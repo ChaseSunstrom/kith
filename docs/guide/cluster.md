@@ -634,8 +634,11 @@ under `NS/NAME` for the first node by name and `NS/NAME@NODE` for each other.
 - When only a ConfigMap or Secret changes an environment value, each node rolls its own
   replicas independently. A NodeWorkload still updates all at once.
 - A change whose answer was lost with the leader may or may not have happened: `kith get`.
-- Joining needs an empty `--state`; a node that changes address, or a join that died halfway,
-  needs `kith delete node/NAME` and a new token. Only the first node admits, and its tokens do
+- Joining needs an empty `--state`; a node that changes address needs `kith delete node/NAME`
+  and a new token. A join that failed before it finished (no leader, a refusal, kithd stopped)
+  has not spent its token: the same name and token join again while the token lasts (an hour).
+  A join that finished but whose reply was lost has spent it, and its node needs
+  `kith delete node/NAME` and a new token. Only the first node admits, and its tokens do
   not survive its restart (use `KITH_TOKEN`: `--token` shows in `ps`).
 - Certificates last ten years and are not renewed (a node's is dropped with its Node, an
   Identity's with the Identity). `kith` talks only to the kithd on its own machine.
