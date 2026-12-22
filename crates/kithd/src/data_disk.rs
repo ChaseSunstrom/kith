@@ -123,7 +123,7 @@ pub trait Dev {
 /// functions here makes one, each on the witness of its own write (T-1497): a [`Clear`] for the header, a
 /// wipeable refusal for a wipe, a header that is `id`'s for [`remove`]'s zeroing.
 pub mod permit {
-    use super::{Clear, Dev, Id, Refused, parse, ROOM};
+    use super::{Clear, Dev, Id, ROOM, Refused, parse};
 
     /// The one write over a disk's first 4 KiB that its permit allows.
     #[derive(Debug)]
@@ -332,7 +332,8 @@ fn entry_text(serial: &str, ready: bool) -> String {
     )
 }
 
-/// The kept key, when it is whole.
+/// The kept key, when it is whole and not all zeros: `forget` writes zeros over a key it erases, so zeros
+/// are an erase cut short, never a key (review 1; an older build may have left one).
 fn read_key(dir: &Path) -> Option<Zeroizing<[u8; 64]>> {
     let mut bytes = Zeroizing::new(Vec::new());
     File::open(dir.join("key"))
@@ -340,7 +341,8 @@ fn read_key(dir: &Path) -> Option<Zeroizing<[u8; 64]>> {
         .take(65)
         .read_to_end(&mut bytes)
         .ok()?;
-    Some(Zeroizing::new(bytes.as_slice().try_into().ok()?))
+    let key: [u8; 64] = bytes.as_slice().try_into().ok()?;
+    key.iter().any(|&byte| byte != 0).then(|| Zeroizing::new(key))
 }
 
 /// `dir/name` holds `bytes` whole or as it was, and the directory entry is synced.
@@ -358,30 +360,70 @@ fn put_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-/// Every file in `dir` has its bytes overwritten with zeros, synced and removed, the `entry`
-/// LAST (the key, and a key left in a cut write's `.key.tmp`, go first: a cut in between leaves
-/// an entry that a second remove still finds and finishes), then the `data` mount point and
-/// the directory.
+/// The name an entry has while `forget` erases its disk: no listing finds a disk by it.
+const ERASING: &str = "entry.erasing";
+
+/// Erase the disk `id`'s directory: the mount point first (a busy one stops before anything is changed),
+/// then the entry is renamed to [`ERASING`], so no listing finds the disk as pending or ready before any
+/// key is zeroed (review 1). Every file is then overwritten with zeros, synced and removed, the erasing
+/// entry last. A cut after the rename leaves a whole key beside `ERASING`, which [`finish_erasures`] finishes;
+/// a zeroed key is never read as one (`read_key`).
 fn forget(state: &Path, id: &Id) -> io::Result<()> {
     let dir = dir_of(state, id);
-    let mut paths = Vec::new();
     for item in std::fs::read_dir(&dir)? {
-        paths.push(item?.path());
-    }
-    // The mount point first (a busy one stops before any key is erased), the entry last.
-    paths.sort_by_key(|path| (!path.is_dir(), path.file_name().is_some_and(|name| name == "entry")));
-    for path in paths {
+        let path = item?.path();
         if path.is_dir() {
             std::fs::remove_dir(&path)?;
-        } else {
-            let file = std::fs::OpenOptions::new().write(true).open(&path)?;
-            file.write_all_at(&vec![0; file.metadata()?.len() as usize], 0)?;
-            file.sync_all()?;
-            std::fs::remove_file(&path)?;
         }
+    }
+    match std::fs::rename(dir.join("entry"), dir.join(ERASING)) {
+        Ok(()) => File::open(&dir)?.sync_all()?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut files = Vec::new();
+    for item in std::fs::read_dir(&dir)? {
+        files.push(item?.path());
+    }
+    files.sort_by_key(|path| path.file_name().is_some_and(|name| name == ERASING));
+    for path in files {
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.write_all_at(&vec![0; file.metadata()?.len() as usize], 0)?;
+        file.sync_all()?;
+        std::fs::remove_file(&path)?;
     }
     std::fs::remove_dir(&dir)?;
     File::open(dir.parent().unwrap_or(state))?.sync_all()
+}
+
+/// Finish the erasures a cut left: a disk directory with [`ERASING`] is forgotten again. Run by `add`
+/// first, so a leftover is gone before any disk is taken.
+fn finish_erasures(state: &Path) -> io::Result<()> {
+    let found = match std::fs::read_dir(state.join("disks")) {
+        Ok(found) => found,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for item in found {
+        let item = item?;
+        let Some(id) = item.file_name().to_str().and_then(hex_id) else {
+            continue;
+        };
+        if item.path().join(ERASING).is_file() {
+            forget(state, &id)?;
+        }
+    }
+    Ok(())
+}
+
+/// The other `pending` entries of `serial` are leftovers of adds that no header followed: each is forgotten,
+/// its key with it, so none stays in the state (T-1502). Fresh and resume both take them before the
+/// entry is marked `ready` (review 4).
+fn forget_leftovers(state: &Path, serial: &str, id: &Id) -> io::Result<()> {
+    for other in entries_of(state, serial, false).into_iter().filter(|other| other != id) {
+        forget(state, &other)?;
+    }
+    Ok(())
 }
 
 /// The points of an add, each reached just before its step: a cut is a stop at one of them.
@@ -438,6 +480,9 @@ pub fn add<D: Dev>(
     (wipe, quick): (bool, bool),
     mapper: &mut impl Mapper,
 ) -> Result<Id, AddError> {
+    if let Err(e) = finish_erasures(state) {
+        eprintln!("kithd: finishing an erasure a cut left: {e}");
+    }
     add_with(state, disk, root, serial, (wipe, quick), mapper, &mut |_| Ok(()))
 }
 
@@ -511,9 +556,10 @@ fn resume_mapped(
     if !mapper.answers()? {
         return Err(AddError::Half("its file system does not answer".into()));
     }
+    let entry = read_entry(&dir).ok_or_else(|| AddError::Half("its entry is not read".into()))?;
+    forget_leftovers(state, &entry.serial, id)?;
     hit(Point::Ready)?;
-    let serial = read_entry(&dir).map(|entry| entry.serial).unwrap_or_default();
-    Ok(put_file(&dir, "entry", entry_text(&serial, true).as_bytes())?)
+    Ok(put_file(&dir, "entry", entry_text(&entry.serial, true).as_bytes())?)
 }
 
 fn fresh<D: Dev>(
@@ -548,11 +594,7 @@ fn fresh<D: Dev>(
     mapper.seed()?;
     hit(Point::Header)?;
     write_header(clear, &id)?;
-    // The other pending entries of this serial are leftovers of adds that no header followed: their
-    // keys go with this disk's, so none stays in the state (T-1502).
-    for other in entries_of(state, serial, false).into_iter().filter(|other| *other != id) {
-        forget(state, &other)?;
-    }
+    forget_leftovers(state, serial, &id)?;
     hit(Point::Ready)?;
     put_file(&dir, "entry", entry_text(serial, true).as_bytes())?;
     Ok(id)
@@ -1194,9 +1236,90 @@ mod order {
         assert_eq!(ids(&state), want);
         assert_eq!(
             read_entry(&dir_of(&state, &other)),
-            Some(Entry { serial: "OTHER".into(), ready: false })
+            Some(Entry {
+                serial: "OTHER".into(),
+                ready: false
+            })
         );
-        assert_eq!(read_entry(&dir_of(&state, &id)), Some(Entry { serial: "SER1".into(), ready: true }));
+        assert_eq!(
+            read_entry(&dir_of(&state, &id)),
+            Some(Entry {
+                serial: "SER1".into(),
+                ready: true
+            })
+        );
+    }
+
+    /// Review 1: a key of zeros is an erase cut short, never a key. `read_key` refuses it.
+    #[test]
+    fn read_key_refuses_an_all_zero_key() {
+        let (_dir, _disk, state) = rig("zero-key-read");
+        let dir = dir_of(&state, &new_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key"), [0u8; 64]).unwrap();
+        assert!(read_key(&dir).is_none(), "an all-zero key was read as good");
+        std::fs::write(dir.join("key"), [1u8; 64]).unwrap();
+        assert!(read_key(&dir).is_some());
+    }
+
+    /// Review 1: a pending entry left with a zeroed key (by an older build, or a cut erase) gets a new
+    /// key from the add that takes it, so the disk is never encrypted under zeros.
+    #[test]
+    fn pending_zero_key_is_not_used_for_a_new_disk() {
+        let (_dir, disk, state) = rig("zero-key-add");
+        let id = new_id();
+        let dir = dir_of(&state, &id);
+        std::fs::create_dir_all(&dir).unwrap();
+        put_file(&dir, "entry", entry_text("SER1", false).as_bytes()).unwrap();
+        std::fs::write(dir.join("key"), [0u8; 64]).unwrap();
+        let got = add(&state, &disk, Some(&sda()), "SER1", NO, &mut Map::new(&disk)).unwrap();
+        assert_eq!(got, id);
+        let key = std::fs::read(dir.join("key")).unwrap();
+        assert!(key.iter().any(|&byte| byte != 0), "the disk was given an all-zero key");
+    }
+
+    /// Review 1: forget takes the entry out of use before it zeroes the key. A cut after that leaves
+    /// `entry.erasing` beside a whole key, and the next add finishes the erase: the key is zeroed and
+    /// the directory is gone.
+    #[test]
+    fn add_finishes_an_erasure_a_cut_left() {
+        let (_dir, disk, state) = rig("erasing-left");
+        let id = new_id();
+        let dir = dir_of(&state, &id);
+        std::fs::create_dir_all(&dir).unwrap();
+        put_file(&dir, "entry.erasing", entry_text("OLD", false).as_bytes()).unwrap();
+        put_file(&dir, "key", &[0x44; 64]).unwrap();
+        let kept = File::open(dir.join("key")).unwrap();
+        add(&state, &disk, Some(&sda()), "SER1", NO, &mut Map::new(&disk)).unwrap();
+        assert!(!dir.exists(), "the erasure a cut left was not finished");
+        let mut zeros = [0xffu8; 64];
+        kept.read_exact_at(&mut zeros, 0).unwrap();
+        assert_eq!(zeros, [0u8; 64]);
+    }
+
+    /// Review 4: the resume path forgets the other pending entries of its serial as the fresh path
+    /// does, before the entry is marked ready. The one the header names is resumed, not the leftover.
+    #[test]
+    fn order_a_resume_forgets_the_other_pending_entries_of_its_serial() {
+        let (_dir, disk, state) = rig("order-resume-others");
+        add_cut(&state, &disk, &mut Map::new(&disk), Some(Point::Ready)).unwrap_err();
+        let id = entry_of(&state, "SER1", false).unwrap();
+        let other = new_id();
+        let dir = dir_of(&state, &other);
+        std::fs::create_dir_all(&dir).unwrap();
+        put_file(&dir, "entry", entry_text("SER1", false).as_bytes()).unwrap();
+        put_file(&dir, "key", &[0x22; 64]).unwrap();
+        let kept = File::open(dir.join("key")).unwrap();
+        let mut map = Map::new(&disk);
+        assert_eq!(add(&state, &disk, Some(&sda()), "SER1", NO, &mut map), Ok(id));
+        assert_eq!(
+            ids(&state),
+            vec![crate::pki::hex(&id)],
+            "the other pending entry was left behind"
+        );
+        let mut zeros = [0xffu8; 64];
+        kept.read_exact_at(&mut zeros, 0).unwrap();
+        assert_eq!(zeros, [0u8; 64]);
     }
 
     /// A step that fails (not a cut) takes the mapping away and leaves the entry `pending`, to be
@@ -1519,7 +1642,8 @@ mod remove {
     #[test]
     fn remove_finishes_a_cut_remove() {
         let (_dir, disk, state, id) = added("remove-cut");
-        disk.write_first(&[0; ROOM], permit::removed(&room_of(&id), &id).unwrap()).unwrap();
+        disk.write_first(&[0; ROOM], permit::removed(&room_of(&id), &id).unwrap())
+            .unwrap();
         let dir = dir_of(&state, &id);
         std::fs::write(dir.join(".key.tmp"), [7u8; 64]).unwrap();
         std::fs::create_dir(dir.join("data")).unwrap();
