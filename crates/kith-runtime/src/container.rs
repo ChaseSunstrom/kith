@@ -2512,8 +2512,8 @@ const GIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// holds its namespace's share as long as it is walked, and starts of that namespace past it wait
 /// (30 s, then fail, and the volume is walked again by the next start: the walk is idempotent).
 /// If that ever bites, give the slots back between directories and take them again. The 30 s wait
-/// is a sync Condvar wait run inside the controller's async start: when T-0811/T-0812 add
-/// concurrent gives, run create under `spawn_blocking` (T-1126).
+/// is a sync Condvar wait, and it runs on the blocking pool (kithd's `blocking_create`, T-1274),
+/// not inside the controller's async start.
 struct GiveSlots {
     total: usize,
     /// The descriptors held, all together and for each namespace.
