@@ -1537,6 +1537,20 @@
             }
           ],
           "description": "Send them to an S3-compatible bucket instead of the cluster's blob store."
+        },
+        "incremental": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Keep only what changed since the last whole copy, where that is half of it or less [default: false: each is whole]."
+        },
+        "encryptedWith": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Encrypt them with the `passphrase` of this Secret, in this namespace, as `age` does."
         }
       },
       "required": [

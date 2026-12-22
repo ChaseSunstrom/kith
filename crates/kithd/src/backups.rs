@@ -5,7 +5,9 @@
 //! A `Backup` names a Volume, how often (`every: 24h`) and how many to keep. The node the
 //! volume is on makes a tar of its directory when one is due and keeps it as a blob (so
 //! other nodes hold it too: [`crate::blobs`]), or sends it to the S3 bucket the Backup
-//! names. `status.backups` lists them, oldest first: `{at, size, blob | object}`.
+//! names. `status.backups` lists them, oldest first: `{at, size, blob | object}`, and `since` for
+//! one that holds only what changed since the whole one made at that time, `encrypted: true` for one
+//! made with a passphrase. What is in those files is `backups/file.rs`'s to say.
 //!
 //! The archive is of the directory as it is while it is read: what a crash at that moment
 //! would have left. (A snapshot first needs a filesystem that has them.)
@@ -27,6 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+
+mod file;
 
 /// How often a node looks for a backup that is due.
 const ROUND: Duration = Duration::from_secs(10);
@@ -79,10 +83,11 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
             .and_then(|last| last["at"].as_u64());
         // (A newest copy whose Blob is gone is made again, as images are: at once, unless a try
         // failed in the last AGAIN.)
-        let gone = backups
-            .and_then(|entries| entries.last())
-            .and_then(|last| last["blob"].as_str())
-            .is_some_and(|blob| store.get(&format!("Blob/{namespace}/{blob}")).is_none());
+        // (Nor can one be restored when the whole copy it was made against is gone.)
+        let gone = backups.is_some_and(|entries| {
+            let last = entries.last();
+            last.is_some_and(|last| !can_restore(store, &namespace, entries, last))
+        });
         let tried = status["tried"].as_u64();
         let oversize = status["oversize"] == true;
         let since = tried.max(last);
@@ -141,14 +146,37 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
 }
 
 /// `backups` with `new` at its end and no more than `keep` of them: (kept, let go). One let
-/// go whose blob a kept one has too (nothing changed between them) is not in the second.
+/// go whose blob a kept one has too (nothing changed between them) is not in the second. A whole
+/// copy that a kept one was made against stays, however many that makes.
 fn kept(mut backups: Vec<Value>, new: Value, keep: usize) -> (Vec<Value>, Vec<Value>) {
     backups.push(new);
     let over = backups.len().saturating_sub(keep.max(1));
-    let kept = backups.split_off(over);
+    let last = backups.split_off(over);
+    let wanted = |old: &Value| {
+        let mut since = last.iter().filter_map(made_since);
+        since.any(|at| old["at"].as_u64() == Some(at))
+    };
+    let (mut kept, mut gone): (Vec<_>, Vec<_>) = backups.into_iter().partition(wanted);
+    kept.extend(last);
     let held = |old: &Value| !old["blob"].is_null() && kept.iter().any(|kept| kept["blob"] == old["blob"]);
-    backups.retain(|old| !held(old));
-    (kept, backups)
+    gone.retain(|old| !held(old));
+    (kept, gone)
+}
+
+/// When the whole copy was made that the entry `backup` holds the changes since; none if it is whole.
+fn made_since(backup: &Value) -> Option<u64> {
+    backup["since"].as_u64()
+}
+
+/// Whether what the entry `backup` of `backups` needs for a restore is there, as far as the store
+/// knows: its Blob, and that of the whole copy it was made against. (What is in a bucket is not known.)
+fn can_restore(store: &Store, namespace: &str, backups: &[Value], backup: &Value) -> bool {
+    let there = |entry: &Value| {
+        let blob = entry["blob"].as_str();
+        blob.is_none_or(|blob| store.get(&format!("Blob/{namespace}/{blob}")).is_some())
+    };
+    let whole = |at: u64| backups.iter().find(|entry| entry["at"].as_u64() == Some(at));
+    there(backup) && made_since(backup).is_none_or(|at| whole(at).is_some_and(there))
 }
 
 /// `dir` as a tar in the blob store at `blobs`: the blob's name and size.
@@ -161,13 +189,6 @@ fn kept(mut backups: Vec<Value>, new: Value, keep: usize) -> (Vec<Value>, Vec<Va
 pub(crate) fn archive(dir: &Path, blobs: &Path) -> Result<(String, u64), String> {
     let failed = |e: std::io::Error| format!("archiving {}: {e}", dir.display());
     let packed = Incoming::new(blobs).and_then(|blob| stream(dir, blob));
-    packed.map_err(failed)?.keep(None)
-}
-
-/// [`archive`], with the holes of its files left out: a Backup's own, which only a restore reads.
-fn archive_sparse(dir: &Path, blobs: &Path) -> Result<(String, u64), String> {
-    let failed = |e: std::io::Error| format!("archiving {}: {e}", dir.display());
-    let packed = Incoming::new(blobs).and_then(|blob| stream_as(dir, blob, true));
     packed.map_err(failed)?.keep(None)
 }
 
@@ -554,26 +575,58 @@ fn into_place(beside: &Path, dir: &Destination) -> Result<(), String> {
     moved
 }
 
-/// The object `object` of `bucket` restored into `dir` (see [`unpack`]), to at most `cap`
-/// bytes. It is downloaded into `blobs` and unpacked from there, and the download is
-/// removed when the unpack is done or refused: it is not a blob of the store.
-async fn from_bucket(
-    bucket: &Bucket,
-    object: &str,
-    blobs: &Path,
-    dir: Destination,
-    cap: u64,
-    replace: bool,
-) -> Result<(), String> {
+/// Where a backup's file is while it is restored.
+enum Held {
+    /// A blob of this node's.
+    Blob(PathBuf),
+    /// A download, gone once this is dropped: it is not a blob of the store.
+    Download(Incoming),
+}
+
+impl Held {
+    fn path(&self) -> &Path {
+        match self {
+            Held::Blob(path) => path,
+            Held::Download(file) => file.path(),
+        }
+    }
+}
+
+/// The object `object` of `bucket` downloaded into `blobs`: of a volume of at most `cap` bytes.
+async fn download(bucket: &Bucket, object: &str, blobs: &Path, cap: u64) -> Result<Held, String> {
     let mut answer = s3(bucket, reqwest::Method::GET, object, None).await?;
     let mut incoming = Incoming::new(blobs).map_err(|e| e.to_string())?;
     let said = |e: String| format!("the bucket: {e}");
     receive(&mut answer, &mut incoming, QUIET, download_cap(cap))
         .await
         .map_err(said)?;
-    // (`incoming` goes with the closure, when the unpack ends however it ends: its file with it.)
-    let unpacked = tokio::task::spawn_blocking(move || unpack(incoming.path(), &dir, cap, replace)).await;
-    unpacked.map_err(|e| e.to_string())?
+    Ok(Held::Download(incoming))
+}
+
+/// The backup in `file` restored into `dir` (see [`unpack`]), to at most `cap` bytes: `base` is the
+/// whole copy it was made against, if it was; with each, whether it was made encrypted. What is made on the way is in `blobs`, and it and the
+/// downloads are gone when the unpack is done or refused.
+async fn put_back(
+    (file, base): ((Held, bool), Option<(Held, bool)>),
+    passphrases: Vec<String>,
+    blobs: &Path,
+    dir: Destination,
+    cap: u64,
+    replace: bool,
+) -> Result<(), String> {
+    let blobs = blobs.to_path_buf();
+    let unpacked = tokio::task::spawn_blocking(move || {
+        let base = base.as_ref().map(|(base, encrypted)| (base.path(), *encrypted));
+        file::read(
+            (file.0.path(), file.1),
+            base,
+            &passphrases,
+            &blobs,
+            download_cap(cap),
+            |archive| unpack(archive, &dir, cap, replace),
+        )
+    });
+    unpacked.await.map_err(|e| e.to_string())?
 }
 
 /// What a file, a directory or a link takes of a disk at least, and the unit an unpack counts in.
@@ -1195,16 +1248,11 @@ async fn upload(
     Ok(())
 }
 
-/// `backups` without the entries whose Blob the store no longer has: they cannot be restored,
-/// so they must not take a place from one that can.
+/// `backups` without the entries that cannot be restored, as the store no longer has a Blob they
+/// need: they must not take a place from one that can.
 fn restorable(store: &Store, namespace: &str, backups: Vec<Value>) -> Vec<Value> {
-    backups
-        .into_iter()
-        .filter(|entry| match entry["blob"].as_str() {
-            Some(blob) => store.get(&format!("Blob/{namespace}/{blob}")).is_some(),
-            None => true,
-        })
-        .collect()
+    let can = |entry: &&Value| can_restore(store, namespace, &backups, entry);
+    backups.iter().filter(can).cloned().collect()
 }
 
 /// Why an archive of `size` bytes is not sent to S3 in one PUT of at most `limit`, if it is not.
@@ -1213,6 +1261,78 @@ fn too_big_for_one_put(size: u64, limit: Option<u64>) -> Option<String> {
     (size > limit).then(|| {
         format!("the archive is {size} bytes, and one PUT to S3 takes at most {limit} bytes: a multipart upload is not made yet")
     })
+}
+
+/// The passphrases in the Secret that `encryptedWith` names: `passphrase`, which new backups are
+/// made with, first; then every other key that starts so, which open what was made before it
+/// changed. With them, the Secret and its revision: another one is another passphrase.
+fn passphrases(store: &Store, namespace: &str, spec: &BackupSpec) -> Result<(Vec<String>, String), String> {
+    let Some(name) = &spec.encrypted_with else {
+        return Ok((Vec::new(), String::new()));
+    };
+    let key = format!("Secret/{namespace}/{name}");
+    let there = store.get(&key).ok_or(format!("{key} is not there"))?;
+    let secret: SecretSpec = serde_json::from_value(there.spec.clone()).map_err(|e| e.to_string())?;
+    let first = secret
+        .data
+        .get("passphrase")
+        .ok_or(format!("{key} has no passphrase"))?;
+    if first.chars().count() < crate::age::SHORTEST {
+        return Err(format!(
+            "{key}: a passphrase has {} characters or more: whoever has the archive can try as many as they like",
+            crate::age::SHORTEST
+        ));
+    }
+    let older = secret
+        .data
+        .iter()
+        .filter(|(key, _)| key.starts_with("passphrase") && *key != "passphrase");
+    let all = std::iter::once(first).chain(older.map(|(_, value)| value));
+    let said = format!("{key} {}", there.metadata.revision.unwrap_or_default());
+    Ok((all.cloned().collect(), said))
+}
+
+/// Where this node keeps the pieces of the last whole archive of each incremental Backup.
+const PIECES: &str = "backup-pieces";
+
+/// The archive that the changes of `job` are kept against: the last whole one, if it went where
+/// this one goes. (`backups`: those that can be restored.)
+fn against(backups: &[Value], spec: &BackupSpec) -> Option<u64> {
+    let whole = backups.iter().rev().find(|entry| made_since(entry).is_none())?;
+    whole["at"]
+        .as_u64()
+        .filter(|_| whole["object"].is_string() == spec.s3.is_some())
+}
+
+/// What the list of the pieces of the archive made `at` is kept under: with the Secret it was
+/// encrypted with, since a restore needs one passphrase for both files or has to have kept the other.
+fn pieces_name(at: u64, under: &str) -> String {
+    format!("{at} {under}")
+}
+
+/// Removes the lists of the Backups that are not incremental here any more.
+fn settle(state: &Path, kept: &std::collections::BTreeSet<PathBuf>) {
+    for namespace in std::fs::read_dir(state.join(PIECES)).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(namespace.path()).into_iter().flatten().flatten() {
+            if !kept.contains(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // (Only if it is empty now.)
+        let _ = std::fs::remove_dir(namespace.path());
+    }
+}
+
+/// The lists [`settle`] keeps: of the incremental Backups of volumes on `me`.
+fn pieces_kept(store: &Store, state: &Path, me: &str) -> std::collections::BTreeSet<PathBuf> {
+    let path = |backup: &kith_api::Resource| {
+        let namespace = backup.metadata.namespace.as_deref().unwrap_or("default");
+        let volume = backup.spec["volume"].as_str()?;
+        let here = crate::volumes::dir(store, namespace, volume)?.node == me;
+        let wanted = here && backup.spec["incremental"] == true;
+        wanted.then(|| state.join(PIECES).join(namespace).join(&backup.metadata.name))
+    };
+    store.list(Some("Backup")).filter_map(path).collect()
 }
 
 /// One backup of `job`: what `status.backups` says of it.
@@ -1224,11 +1344,43 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
         .as_ref()
         .map(|s3| bucket(shared, &job.namespace, s3))
         .transpose()?;
+    let (secrets, under, base) = {
+        let held = shared.store.lock().expect("a handler panicked holding the store");
+        let (secrets, under) = passphrases(&held.store, &job.namespace, &job.spec)?;
+        let there = restorable(&held.store, &job.namespace, job.backups.clone());
+        (secrets, under, against(&there, &job.spec))
+    };
     let from = crate::root_part::volume(state, &job.dir)?;
     let blobs = crate::blobs::dir(shared);
     let into = blobs.clone();
-    let archived = tokio::task::spawn_blocking(move || archive_sparse(from.held(), &into)).await;
-    let (blob, size) = archived.map_err(|e| e.to_string())??;
+    // (Not of an encrypted Volume: the list, hashes of what is in it, is on this node's own disk.)
+    let list = state.join(PIECES).join(&job.namespace).join(&job.name);
+    let incremental = job.spec.incremental == Some(true) && !job.dir.encrypted;
+    let archived = tokio::task::spawn_blocking(move || {
+        let since = incremental.then(|| crate::delta::recall(&list, &pieces_name(base?, &under)));
+        let made = file::make(from.held(), &into, secrets.first().map(String::as_str), since)?;
+        // (Before the store lists the archive: one it never lists is no archive to make another against.)
+        if incremental && !made.partial {
+            let kept = std::fs::create_dir_all(list.parent().expect("a namespace's"))
+                .and_then(|()| crate::delta::remember(&list, &pieces_name(at, &under), &made.pieces));
+            if let Err(e) = kept {
+                eprintln!("kithd: {}: the next backup will be whole: {e}", list.display());
+            }
+        }
+        Ok::<_, String>(made)
+    });
+    let made = archived.await.map_err(|e| e.to_string())??;
+    let (blob, size) = (made.blob, made.size);
+    let since = base.filter(|_| made.partial);
+    let said = |mut entry: Value| {
+        if let Some(since) = since {
+            entry["since"] = since.into();
+        }
+        if job.spec.encrypted_with.is_some() {
+            entry["encrypted"] = true.into();
+        }
+        entry
+    };
     let Some(bucket) = bucket else {
         // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
         // raised to what this Backup asks where this node may raise it.)
@@ -1246,17 +1398,25 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
             Ok(vec![wanted])
         })
         .await?;
-        let mut entry = json!({ "at": at, "size": size, "blob": blob });
+        let mut entry = said(json!({ "at": at, "size": size, "blob": blob }));
         if !refused.is_empty() {
             entry["message"] = crate::blobs::copies_message(&refused);
         }
         return Ok(entry);
     };
     // (The file is no Blob's: the blob store removes it in ten minutes.)
-    let object = format!("{}{}/{}-{}.tar", bucket.prefix, job.namespace, job.name, stamp(at));
+    let object = format!(
+        "{}{}/{}-{}.tar{}{}",
+        bucket.prefix,
+        job.namespace,
+        job.name,
+        stamp(at),
+        if since.is_some() { ".changes" } else { "" },
+        if job.spec.encrypted_with.is_some() { ".age" } else { "" }
+    );
     let limit = single_put_limit(&bucket.endpoint);
     upload(&bucket, &blobs, &blob, &object, size, limit).await?;
-    Ok(json!({ "at": at, "size": size, "object": object }))
+    Ok(said(json!({ "at": at, "size": size, "object": object })))
 }
 
 /// Does a Backup or an Image of `namespace` other than `but` still list `blob`? (The same
@@ -1319,10 +1479,16 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             _ = stopping.changed() => return,
         }
         let now = kith_api::store::now();
-        let jobs = {
-            let state = shared.store.lock().expect("a handler panicked holding the store");
-            due_after(&state.store, &me, checked, now)
+        let (jobs, lists) = {
+            let held = shared.store.lock().expect("a handler panicked holding the store");
+            let jobs = due_after(&held.store, &me, checked, now);
+            // (Looked at when there is something to do, and at the start.)
+            let look = checked == 0 || !jobs.is_empty();
+            (jobs, look.then(|| pieces_kept(&held.store, &state, &me)))
         };
+        if let Some(lists) = lists {
+            settle(&state, &lists);
+        }
         checked = now;
         let work = parallel(jobs.into_iter().map(|job| async {
             let made = make(&shared, &state, &job, now).await;
@@ -1455,7 +1621,7 @@ pub async fn restore(
     let invalid = |why: String| ApiError::Store(Error::Invalid(why));
     let io = |why: String| ApiError::Store(Error::Io(why));
     let me = shared.members.me();
-    let (spec, dir, entry, address, cap) = {
+    let (spec, dir, entry, whole, secrets, address, cap) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let backup = state
             .store
@@ -1464,17 +1630,22 @@ pub async fn restore(
         let spec: BackupSpec = serde_json::from_value(backup.spec.clone()).map_err(|e| invalid(e.to_string()))?;
         let (dir, cap) = which.target(&state.store, &namespace, &spec.volume).map_err(invalid)?;
         let backups = backup.status.as_ref().and_then(|status| status["backups"].as_array());
-        let mut backups = backups.into_iter().flatten();
-        let entry = match which.at {
-            Some(at) => backups.find(|entry| entry["at"].as_u64() == Some(at)),
-            None => backups.next_back(),
+        let made = |at: u64| {
+            let mut backups = backups.into_iter().flatten();
+            backups.find(|entry| entry["at"].as_u64() == Some(at)).cloned()
         };
-        let entry = entry
-            .cloned()
-            .ok_or_else(|| invalid(format!("{key} has no such backup")))?;
+        let entry = match which.at {
+            Some(at) => made(at),
+            None => backups.and_then(|backups| backups.last()).cloned(),
+        };
+        let entry = entry.ok_or_else(|| invalid(format!("{key} has no such backup")))?;
+        // (The whole copy it was made against, if it was; an error when that is not listed.)
+        let whole = made_since(&entry)
+            .map(|at| made(at).ok_or_else(|| format!("the whole copy made at {at}, which it needs, is gone")));
+        let secrets = passphrases(&state.store, &namespace, &spec);
         let there = state.store.get(&format!("Node/{}", dir.node));
         let address = there.and_then(crate::view::Upstream::of);
-        (spec, dir, entry, address, cap)
+        (spec, dir, entry, whole, secrets, address, cap)
     };
     let what = vec![format!("{key} at {} into Volume/{namespace}/{}", entry["at"], dir.name)];
     // (Asked by a node, it was sent here as the node that has the volume: never sent on again.)
@@ -1543,18 +1714,38 @@ pub async fn restore(
         let state = shared.logs.parent().ok_or("kithd has no state directory")?;
         let into = crate::root_part::restore(state, &dir)?;
         let into = Destination::for_volume(&into)?;
-        match (entry["blob"].as_str(), entry["object"].as_str(), &spec.s3) {
-            (Some(blob), _, _) => {
-                let archive = crate::blobs::here(&shared, &format!("Blob/{namespace}/{blob}")).await?;
-                let unpacked = tokio::task::spawn_blocking(move || unpack(&archive, &into, cap, which.replace)).await;
-                unpacked.map_err(|e| e.to_string())?
+        let blobs = crate::blobs::dir(&shared);
+        let fetch = |entry: Value| {
+            let (shared, namespace, spec, blobs) = (&shared, &namespace, &spec, &blobs);
+            async move {
+                let file = match (entry["blob"].as_str(), entry["object"].as_str(), &spec.s3) {
+                    (Some(blob), _, _) => {
+                        let blob = crate::blobs::here(shared, &format!("Blob/{namespace}/{blob}")).await?;
+                        Held::Blob(blob)
+                    }
+                    (None, Some(object), Some(s3_spec)) => {
+                        download(&bucket(shared, namespace, s3_spec)?, object, blobs, cap).await?
+                    }
+                    _ => return Err("the backup says neither which blob nor which object it is".to_string()),
+                };
+                Ok((file, entry["encrypted"] == true))
             }
-            (None, Some(object), Some(s3_spec)) => {
-                let bucket = bucket(&shared, &namespace, s3_spec)?;
-                from_bucket(&bucket, object, &crate::blobs::dir(&shared), into, cap, which.replace).await
-            }
-            _ => Err("the backup says neither which blob nor which object it is".to_string()),
-        }
+        };
+        let base = match &whole {
+            Some(whole) => Some(fetch(whole.clone()?).await?),
+            None => None,
+        };
+        let files = (fetch(entry.clone()).await?, base);
+        let (secrets, lacking) = match secrets {
+            Ok((secrets, _)) => (secrets, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        put_back(files, secrets, &blobs, into, cap, which.replace)
+            .await
+            .map_err(|e| match lacking {
+                Some(why) => format!("{e} ({why})"),
+                None => e,
+            })
     };
     let restored: Result<(), String> = restored.await;
     shared.audit.record(&caller, "restore", what, restored.clone());
@@ -1574,6 +1765,24 @@ mod tests {
     fn unpack(archive: &Path, dir: &Path, cap: u64) -> Result<(), String> {
         let target = Destination::open(dir).map_err(|e| e.to_string())?;
         super::unpack(archive, &target, cap, false)
+    }
+
+    /// `dir` as a Backup archives it, with no passphrase and nothing to compare it with.
+    fn archive_sparse(dir: &Path, blobs: &Path) -> Result<(String, u64), String> {
+        file::make(dir, blobs, None, None).map(|made| (made.blob, made.size))
+    }
+
+    /// The object `object` of `bucket` restored, as a restore does with one that is whole.
+    async fn from_bucket(
+        bucket: &Bucket,
+        object: &str,
+        blobs: &Path,
+        dir: Destination,
+        cap: u64,
+        replace: bool,
+    ) -> Result<(), String> {
+        let file = download(bucket, object, blobs, cap).await?;
+        put_back(((file, false), None), Vec::new(), blobs, dir, cap, replace).await
     }
 
     fn temp(name: &str) -> crate::scratch::Scratch {
@@ -3060,6 +3269,199 @@ mod tests {
         // A tar's own overhead is let through: the size, doubled and a megabyte.
         assert_eq!(download_cap(100), 1_048_776);
         assert_eq!(download_cap(u64::MAX), u64::MAX);
+    }
+
+    /// The whole way, as a node goes it: a whole copy, two of what changed, one after the passphrase
+    /// changed (whole again), each listed in the status, and each restored from what the store lists.
+    #[tokio::test]
+    async fn an_incremental_encrypted_backup_is_made_listed_and_restored() {
+        let (shared, _dir) = crate::blobs::shared_with_blobs("backup-incremental", &[]).await;
+        let state = shared.logs.parent().unwrap().to_path_buf();
+        let me = shared.members.me().to_string();
+        let applied = |resources: Value| {
+            let resources = serde_json::from_value(resources).unwrap();
+            shared.submit(Command::Apply { resources, at: 1 })
+        };
+        let resource = |kind: &str, name: &str, spec: Value| {
+            json!({ "apiVersion": "kith.dev/v1", "kind": kind,
+                    "metadata": { "name": name, "namespace": "default" }, "spec": spec })
+        };
+        let secret = |data: Value| resource("Secret", "sealed", json!({ "data": data }));
+        applied(json!([
+            resource("Volume", "data", json!({ "node": me, "path": "data" })),
+            resource("Volume", "spare", json!({ "node": me, "path": "spare" })),
+            secret(json!({ "passphrase": "the first passphrase of them" })),
+            resource(
+                "Backup",
+                "nightly",
+                json!({ "volume": "data", "every": "24h", "keep": 2, "incremental": true, "encryptedWith": "sealed" })
+            ),
+        ]))
+        .await
+        .unwrap();
+        let key = "Backup/default/nightly";
+        let listed = || {
+            let held = shared.store.lock().unwrap();
+            let status = held.store.get(key).unwrap().status.clone();
+            status.map_or(vec![], |status| {
+                status["backups"].as_array().cloned().unwrap_or_default()
+            })
+        };
+        let volume = {
+            let held = shared.store.lock().unwrap();
+            crate::volumes::dir(&held.store, "default", "data").unwrap()
+        };
+        let files = crate::root_part::volume(&state, &volume).unwrap();
+        let mut noise = vec![0; 8 << 20];
+        blake3::Hasher::new().finalize_xof().fill(&mut noise);
+        std::fs::write(files.held().join("big"), &noise).unwrap();
+        // One round of `run` at `at`, after `note` was written.
+        let round = async |at: u64| {
+            std::fs::write(files.held().join("note"), at.to_string()).unwrap();
+            let mut jobs = {
+                let held = shared.store.lock().unwrap();
+                due_after(&held.store, &me, 0, at)
+            };
+            let job = jobs.pop().expect("one is due");
+            assert!(jobs.is_empty());
+            let new = make(&shared, &state, &job, at).await.unwrap();
+            let there = restorable(&shared.store.lock().unwrap().store, "default", job.backups.clone());
+            let (kept, gone) = kept(there, new, job.spec.keep.unwrap() as usize);
+            let fields = made_fields(kept, false).as_object().unwrap().clone();
+            let statuses = vec![(key.to_string(), fields)];
+            shared.submit(Command::Patch { statuses }).await.unwrap();
+            for old in &gone {
+                forget(&shared, &job, old).await.unwrap();
+            }
+        };
+        let day = 86_400;
+        for at in [day, 2 * day, 3 * day] {
+            round(at).await;
+        }
+        let entries = listed();
+        let since: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry["at"].as_u64(), made_since(entry)))
+            .collect();
+        // (Two are kept, and the whole one both of them need.)
+        assert_eq!(
+            since,
+            [
+                (Some(day), None),
+                (Some(2 * day), Some(day)),
+                (Some(3 * day), Some(day))
+            ]
+        );
+        let sizes: Vec<_> = entries.iter().map(|entry| entry["size"].as_u64().unwrap()).collect();
+        assert!(
+            sizes[0] > 8 << 20 && sizes[1] < 5 << 20 && sizes[2] < 5 << 20,
+            "{sizes:?}"
+        );
+        // Another passphrase: a whole one, since a restore of the changes would need both.
+        applied(json!([secret(
+            json!({ "passphrase": "the second passphrase of them" })
+        )]))
+        .await
+        .unwrap();
+        round(4 * day).await;
+        let entries = listed();
+        assert_eq!(made_since(entries.last().unwrap()), None);
+        assert_eq!(entries.len(), 3, "the third day's, the whole one it needs, and today's");
+        let restore = |at: Option<u64>| {
+            let path = RestorePath {
+                namespace: "default".into(),
+                name: "nightly".into(),
+                into: Some("spare".into()),
+            };
+            let which = Restore {
+                at,
+                replace: true,
+                into: None,
+            };
+            super::restore(
+                State(shared.clone()),
+                Extension(Caller::Admin),
+                UrlPath(path),
+                Query(which),
+            )
+        };
+        let spare = {
+            let held = shared.store.lock().unwrap();
+            crate::volumes::dir(&held.store, "default", "spare").unwrap()
+        };
+        let read = |name: &str| {
+            let there = crate::root_part::volume(&state, &spare).unwrap();
+            std::fs::read(there.held().join(name)).unwrap()
+        };
+        assert!(restore(None).await.is_ok());
+        assert!(read("note") == (4 * day).to_string().into_bytes() && read("big") == noise);
+        // What the first passphrase closed opens once it is there under another name.
+        assert!(restore(Some(3 * day)).await.is_err());
+        let both =
+            json!({ "passphrase": "the second passphrase of them", "passphrase-1": "the first passphrase of them" });
+        applied(json!([secret(both)])).await.unwrap();
+        assert!(restore(Some(3 * day)).await.is_ok());
+        assert!(read("note") == (3 * day).to_string().into_bytes() && read("big") == noise);
+        // The whole copy's Blob is gone: neither can be restored, so neither takes a place.
+        let blob = entries[0]["blob"].as_str().unwrap();
+        let key = format!("Blob/default/{blob}");
+        shared.submit_node(Command::Delete { key }).await.unwrap();
+        let live = restorable(&shared.store.lock().unwrap().store, "default", entries);
+        assert_eq!(live.len(), 1);
+        assert!(restore(Some(3 * day)).await.is_err());
+        // The list of pieces is this Backup's, for as long as it is an incremental one here.
+        let lists = pieces_kept(&shared.store.lock().unwrap().store, &state, &me);
+        settle(&state, &lists);
+        assert!(lists.len() == 1 && lists.iter().all(|list| list.is_file()));
+        settle(&state, &Default::default());
+        assert!(!state.join(PIECES).join("default").exists());
+    }
+
+    /// A passphrase short enough to try them all is refused, and so is a Secret with none.
+    #[test]
+    fn a_backups_passphrase_is_long_and_older_ones_come_after_it() {
+        let mut store = store(json!({}));
+        let spec: BackupSpec =
+            serde_json::from_value(json!({ "volume": "data", "every": "1h", "encryptedWith": "sealed" })).unwrap();
+        assert!(
+            passphrases(&store, "default", &spec)
+                .unwrap_err()
+                .contains("is not there")
+        );
+        let mut said = |data: Value| {
+            let secret = json!({ "apiVersion": "kith.dev/v1", "kind": "Secret", "metadata": { "name": "sealed" },
+                                 "spec": { "data": data } });
+            let resources = vec![serde_json::from_value(secret).unwrap()];
+            kith_store::run(&mut store, Command::Apply { resources, at: 0 }).unwrap();
+            passphrases(&store, "default", &spec)
+        };
+        assert!(said(json!({ "key": "x" })).unwrap_err().contains("has no passphrase"));
+        assert!(
+            said(json!({ "passphrase": "short" }))
+                .unwrap_err()
+                .contains("20 characters")
+        );
+        let long = "correct horse battery staple";
+        let (all, under) = said(json!({ "a": "other", "passphrase-old": "short", "passphrase": long })).unwrap();
+        assert_eq!(all, [long, "short"]);
+        assert_ne!(under, said(json!({ "passphrase": long })).unwrap().1);
+    }
+
+    /// A whole copy goes once no kept one was made against it, and not before.
+    #[test]
+    fn a_whole_copy_stays_as_long_as_a_kept_one_needs_it() {
+        let entry = |at: u64, since: Option<u64>| json!({ "at": at, "blob": format!("b{at}"), "since": since });
+        let ats = |entries: &[Value]| entries.iter().map(|e| e["at"].as_u64().unwrap()).collect::<Vec<_>>();
+        let there = vec![entry(1, None), entry(2, Some(1)), entry(3, Some(1))];
+        let (now, gone) = kept(there, entry(4, None), 2);
+        assert_eq!((ats(&now), ats(&gone)), (vec![1, 3, 4], vec![2]));
+        let (now, gone) = kept(now, entry(5, Some(4)), 2);
+        assert_eq!((ats(&now), ats(&gone)), (vec![4, 5], vec![1, 3]));
+        // And one is due at once when the newest needs a whole copy that is gone.
+        let status = json!({ "backups": [{ "at": 100, "blob": "gone" }, { "at": 200, "blob": "x", "since": 100 }] });
+        assert_eq!(due(&store(status), "a", 300).len(), 1);
+        let status = json!({ "backups": [{ "at": 100, "blob": "x" }, { "at": 200, "blob": "x", "since": 100 }] });
+        assert_eq!(due(&store(status), "a", 300).len(), 0);
     }
 
     #[tokio::test]

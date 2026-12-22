@@ -1161,6 +1161,13 @@ spec! {
         /// Send them to an S3-compatible bucket instead of the cluster's blob store.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub s3: Option<S3>,
+        /// Keep only what changed since the last whole copy, where that is half of it or less
+        /// [default: false: each is whole].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub incremental: Option<bool>,
+        /// Encrypt them with the `passphrase` of this Secret, in this namespace, as `age` does.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub encrypted_with: Option<String>,
     }
 
     pub struct S3 {
@@ -2212,6 +2219,9 @@ impl Spec for BackupSpec {
                 crate::cron::Schedule::parse(schedule).map_err(|e| format!("schedule: {e}"))?;
             }
             _ => return Err("give exactly one of every or schedule".into()),
+        }
+        if let Some(secret) = &self.encrypted_with {
+            crate::check_name(secret).map_err(|e| format!("encryptedWith: {e}"))?;
         }
         let Some(s3) = &self.s3 else { return Ok(()) };
         // (What is in a URL's path as it is written, and signed as it is written.)

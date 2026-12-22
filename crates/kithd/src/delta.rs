@@ -101,11 +101,10 @@ pub fn pieces(mut from: impl Read) -> Result<Vec<Piece>> {
     Ok(found)
 }
 
-/// `archive`, whose blob name is `name`, written to `out` as a delta against the archive whose
-/// pieces have the hashes `base`.
-pub fn write<W: Write>(base: &[Hash], archive: &std::fs::File, name: &str, mut out: W) -> Result<W> {
+/// `archive`, whose blob name is `name` and whose pieces are `pieces`, written to `out` as a delta
+/// against the archive whose pieces have the hashes `base`.
+pub fn write<W: Write>(base: &[Hash], archive: &std::fs::File, pieces: &[Piece], name: &str, mut out: W) -> Result<W> {
     let known: std::collections::HashMap<&Hash, u32> = base.iter().zip(0..).collect();
-    let pieces = pieces(Whole(archive, 0))?;
     let size: u64 = pieces.iter().map(|piece| u64::from(piece.len)).sum();
     writeln!(out, "{MAGIC} {name} {size}")?;
     let mut run: Option<(u32, u32)> = None;
@@ -118,7 +117,7 @@ pub fn write<W: Write>(base: &[Hash], archive: &std::fs::File, name: &str, mut o
         None => Ok(()),
     };
     let (mut at, mut bytes) = (0u64, Vec::new());
-    for piece in &pieces {
+    for piece in pieces {
         match (known.get(&piece.hash), &mut run) {
             (Some(index), Some((first, count))) if *first + *count == *index => *count += 1,
             (Some(index), run) => say(&mut out, run.replace((*index, 1)))?,
@@ -135,17 +134,6 @@ pub fn write<W: Write>(base: &[Hash], archive: &std::fs::File, name: &str, mut o
     }
     say(&mut out, run)?;
     Ok(out)
-}
-
-/// A file read from its start, wherever else it is being read.
-struct Whole<'a>(&'a std::fs::File, u64);
-
-impl Read for Whole<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let got = self.0.read_at(buf, self.1)?;
-        self.1 += got as u64;
-        Ok(got)
-    }
 }
 
 /// A delta that was read: what it makes, and from what.
@@ -348,7 +336,7 @@ mod tests {
         let base = pieces(old).unwrap();
         let (archive, name) = kept(dir, new);
         let sent = hashes_in(&hashes(&base)).unwrap();
-        let made = write(&sent, &archive, &name, Vec::new()).unwrap();
+        let made = write(&sent, &archive, &pieces(new).unwrap(), &name, Vec::new()).unwrap();
         (kept(dir, &made).0, base, name)
     }
 

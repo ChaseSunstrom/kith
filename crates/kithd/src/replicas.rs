@@ -615,7 +615,8 @@ fn packed(
         return Ok(None);
     }
     let Some(base) = base else { return Ok(Some(file)) };
-    let changed = Incoming::new(temp).and_then(|out| crate::delta::write(base, &file, &hash, out));
+    let changed = crate::delta::pieces(&file)
+        .and_then(|pieces| crate::delta::write(base, &file, &pieces, &hash, Incoming::new(temp)?));
     let (changed, _) = changed.map_err(|e| format!("what changed: {e}"))?.keep(None)?;
     take(&changed).map(Some)
 }
@@ -1235,11 +1236,7 @@ mod tests {
         let base = crate::delta::pieces(std::fs::File::open(first.path()).unwrap()).unwrap();
         let hashes = crate::delta::hashes_in(&crate::delta::hashes(&base)).unwrap();
         let have = install(first);
-        assert!(
-            packed(&primary, &temp, Some(&have), Some(&hashes))
-                .unwrap()
-                .is_none()
-        );
+        assert!(packed(&primary, &temp, Some(&have), Some(&hashes)).unwrap().is_none());
         // A file more before the big one, one byte in the big one, and one file gone.
         std::fs::write(primary.join("a-new"), "new").unwrap();
         noise[6 << 20] ^= 1;

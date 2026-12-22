@@ -9,6 +9,7 @@
 mod access;
 mod access_sign;
 mod acme;
+mod age;
 mod api;
 mod audit;
 mod backups;

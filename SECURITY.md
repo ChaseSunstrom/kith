@@ -568,7 +568,7 @@ Only the newest version is fixed. There are no security releases of older ones.
   file, directory and link at the blocks it takes (4 KiB at least, so a Volume of very many
   small files counts as more than the sum of their lengths, and one that takes more than its
   `size` this way cannot be restored from its own Backup), a GNU sparse entry at the whole
-  length it says (what the next archive of the Volume reads; the tar crate gives it as its
+  length it says (what a program in the Volume may fill; the tar crate gives it as its
   size and unpacks it as a hole), and the unpack stops, with the Volume empty (or a
   replica's old copy as it was) and nothing beside it, at the entry that passes it. What is
   downloaded from a bucket or a primary stops at twice the `size` and 1 MiB, before any of
@@ -577,8 +577,15 @@ Only the newest version is fixed. There are no security releases of older ones.
   as a Backup packs, so what a restore takes is backed up again); an entry's headers (its name, and a long name, PAX header or sparse map the tar crate
   reads whole) are refused past 256 KiB, and an archive that ends inside an entry is
   refused: its memory does not grow with the archive. A sparse entry with a map in blocks
-  after its header is refused by name before the tar crate adds the map up (it does so
-  unchecked, and kith's own Backups write no sparse entry): such archives are not restored.
+  after its header is refused by name when its data is longer than the archive, before the
+  tar crate adds the map up (it does so unchecked, and such a sum could wrap); its maps
+  count as headers, so they end at the same 256 KiB. What changed since an earlier archive
+  (a sync, an incremental Backup) is a list of pieces of that one and of new bytes: each
+  number in it is checked against the pieces there are and the length allowed before
+  anything is built, and what is built has to have the hash the list names. Whoever writes
+  the bucket can still give a restore an archive of their own, unless the Backup is
+  `encryptedWith` a passphrase: then a file that it does not open, or that is not
+  encrypted where the status says it was made so, is refused.
   An unpack that fails opens what
   it unpacked to its owner and removes it, holding open only the directories it is
   inside of, through no link, and one that finds such a leftover beside the Volume does

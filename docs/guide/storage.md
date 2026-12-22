@@ -445,8 +445,35 @@ spec:
   left out. A volume more than 128 directories deep, or with a file kithd cannot read, is not
   archived: the Backup's status says which.
 - Not yet: the archive is of the directory as it is while read, not a snapshot: stop what writes
-  to it for an exact backup, and the workloads that use a volume before restoring it. Each
-  backup is whole, and not encrypted beyond TLS. Deleting a Backup leaves what it made.
+  to it for an exact backup, and the workloads that use a volume before restoring it. Deleting a
+  Backup leaves what it made.
+
+**Smaller, and encrypted.** Once every node runs this version (an older one makes no copy of a
+Backup that says either):
+
+```yaml
+spec:
+  volume: data
+  schedule: "0 3 * * *"
+  incremental: true              # only what changed since the last whole copy
+  encryptedWith: backup-key      # a Secret here with `passphrase`: 20 characters or more
+```
+
+- `incremental: true` keeps what changed since the last whole copy (`since` in `status.backups` says
+  which), in pieces of about 1.3 MiB. A copy that would be more than half the whole is made whole, and
+  so is the first on a node, one after the passphrase changed, one that goes to another place than
+  the last, and every one of an encrypted Volume (what is compared is a list on the node's own disk).
+  A whole copy stays for as long as a kept one needs it, so there can be one or more over `keep`. If it
+  is lost, so are those: raise `copies`, or leave `incremental` out where each copy must stand alone.
+  The node reads the whole volume every time, and needs room for the archive beside it.
+- `encryptedWith` encrypts each copy before it leaves the node, in the cluster's blob store or the
+  bucket. It is an [age](https://age-encryption.org) file: **keep the passphrase somewhere outside the
+  cluster**, and with it `age -d nightly-….tar.age | tar x` opens a whole copy with no kith at all.
+  Without it nobody opens one. (One of only what changed takes kith to put together.)
+- To change the passphrase, set `passphrase` to the new one and keep the old one in the same Secret
+  under a name that starts so (`passphrase-2025`), until no copy made with it is kept.
+- A restore opens the copy on the volume's node, and the archive is in kithd's state directory in the
+  clear while it is unpacked.
 
 ### Images made in the cluster
 

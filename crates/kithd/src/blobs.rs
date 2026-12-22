@@ -103,10 +103,7 @@ impl Incoming {
     }
 
     /// The bytes `fill` puts in the file, in whatever order it has them.
-    pub(crate) fn filled(
-        &mut self,
-        fill: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
+    pub(crate) fn filled(&mut self, fill: impl FnOnce(&std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
         fill(&self.file)?;
         let mut file = std::fs::File::open(&self.path)?;
         self.hasher.reset();
