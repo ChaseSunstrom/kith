@@ -519,6 +519,11 @@ fn fresh<D: Dev>(
     mapper.seed()?;
     hit(Point::Header)?;
     write_header(clear, &id)?;
+    // The other pending entries of this serial are leftovers of adds that no header followed: their
+    // keys go with this disk's, so none stays in the state (T-1502).
+    for other in entries_of(state, serial, false).into_iter().filter(|other| *other != id) {
+        forget(state, &other)?;
+    }
     hit(Point::Ready)?;
     put_file(&dir, "entry", entry_text(serial, true).as_bytes())?;
     Ok(id)
@@ -527,8 +532,15 @@ fn fresh<D: Dev>(
 /// The id of an entry of `serial` that is `ready` or, if not, `pending`: the first by id when there
 /// are several.
 fn entry_of(state: &Path, serial: &str, ready: bool) -> Option<Id> {
+    entries_of(state, serial, ready).first().copied()
+}
+
+/// The ids of every entry of `serial` that is `ready` or, if not, `pending`, sorted by id.
+fn entries_of(state: &Path, serial: &str, ready: bool) -> Vec<Id> {
     let mut found: Vec<Id> = std::fs::read_dir(state.join("disks"))
-        .ok()?
+        .ok()
+        .into_iter()
+        .flatten()
         .filter_map(|item| {
             let item = item.ok()?;
             let id = hex_id(item.file_name().to_str()?)?;
@@ -537,7 +549,7 @@ fn entry_of(state: &Path, serial: &str, ready: bool) -> Option<Id> {
         })
         .collect();
     found.sort();
-    found.first().copied()
+    found
 }
 
 /// Remove the data disk `id` (`disk` is the disk typed as `serial`): unmapped first (refused
@@ -1119,6 +1131,42 @@ mod order {
         assert_eq!(r, Err(AddError::Refused(Refused::Signature("a kith-disk header"))));
         assert!(map.calls.is_empty());
         assert_eq!(room(&disk), before);
+    }
+
+    /// T-1502: an add that makes a disk ready forgets the other `pending` entries of its serial, with
+    /// their keys (zeroed, so a handle opened before still reads zeros), and keeps an entry of another
+    /// serial. Two leftovers of `SER1` are planted, so one of them is the add's own and the other goes.
+    #[test]
+    fn order_a_fresh_add_forgets_the_other_pending_entries_of_its_serial() {
+        let (_dir, disk, state) = rig("order-others");
+        let leftover = |serial: &str, key: u8| {
+            let id = new_id();
+            let dir = dir_of(&state, &id);
+            std::fs::create_dir_all(&dir).unwrap();
+            put_file(&dir, "entry", entry_text(serial, false).as_bytes()).unwrap();
+            put_file(&dir, "key", &[key; 64]).unwrap();
+            id
+        };
+        let (first, second) = (leftover("SER1", 0x11), leftover("SER1", 0x22));
+        let other = leftover("OTHER", 0x33);
+        let kept: Vec<File> = [first, second]
+            .iter()
+            .map(|id| File::open(dir_of(&state, id).join("key")).unwrap())
+            .collect();
+        let id = add(&state, &disk, Some(&sda()), "SER1", NO, &mut Map::new(&disk)).unwrap();
+        assert!(id == first || id == second);
+        let gone = if id == first { 1 } else { 0 };
+        let mut zeros = [0xffu8; 64];
+        kept[gone].read_exact_at(&mut zeros, 0).unwrap();
+        assert_eq!(zeros, [0u8; 64], "the other entry's key was not zeroed");
+        let mut want = vec![crate::pki::hex(&id), crate::pki::hex(&other)];
+        want.sort();
+        assert_eq!(ids(&state), want);
+        assert_eq!(
+            read_entry(&dir_of(&state, &other)),
+            Some(Entry { serial: "OTHER".into(), ready: false })
+        );
+        assert_eq!(read_entry(&dir_of(&state, &id)), Some(Entry { serial: "SER1".into(), ready: true }));
     }
 
     /// A step that fails (not a cut) takes the mapping away and leaves the entry `pending`, to be
