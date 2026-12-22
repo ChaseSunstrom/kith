@@ -652,6 +652,17 @@ fn control_nodes(shared: &Shared, me: &str) -> Vec<Upstream> {
 
 const OLDER: &str = "this control node is older than workers: update it";
 
+/// Whether a control node's refusal `why` is to be said now: it is, unless that node's last said
+/// refusal (`said`, by node name) is the same. A node that alternates with another is then said
+/// once per reason, not on each turn; a new reason is said, and recorded.
+fn said_now(said: &mut BTreeMap<String, String>, node: &str, why: &str) -> bool {
+    if said.get(node).map(String::as_str) == Some(why) {
+        return false;
+    }
+    said.insert(node.to_string(), why.to_string());
+    true
+}
+
 /// The line said when a view that failed (and was said so, `said`, by node name) is taken again:
 /// once, and that node's entry is cleared, so a failure that comes back is said again.
 fn back(said: &mut BTreeMap<String, String>, node: &str, address: &str) -> Option<String> {
@@ -781,11 +792,8 @@ pub async fn follow(shared: Arc<Shared>, state: PathBuf, ingress: bool, mut stop
                 Err(why) => {
                     turn += 1;
                     let why = format!("node {} ({}) sends no view: {why}", upstream.name, upstream.address);
-                    // (Printed once per node and reason: a node that answers 503 alternates with
-                    // another, and each of them is said once, not on each turn.)
-                    if follower.said.get(&upstream.name) != Some(&why) {
+                    if said_now(&mut follower.said, &upstream.name, &why) {
                         eprintln!("kithd: {why}");
-                        follower.said.insert(upstream.name.clone(), why);
                     }
                 }
             }
@@ -1609,13 +1617,22 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
     fn alone_a_view_that_comes_back_is_said_once() {
         let mut said = BTreeMap::new();
         assert!(back(&mut said, "n1", "10.9.0.1:7443").is_none());
-        said.insert("n1".to_string(), "node n1 (10.9.0.1:7443) sends no view: Host is unreachable".to_string());
-        said.insert("n2".to_string(), "node n2 (10.9.0.2:7443) sends no view: Host is unreachable".to_string());
+        said.insert(
+            "n1".to_string(),
+            "node n1 (10.9.0.1:7443) sends no view: Host is unreachable".to_string(),
+        );
+        said.insert(
+            "n2".to_string(),
+            "node n2 (10.9.0.2:7443) sends no view: Host is unreachable".to_string(),
+        );
         assert_eq!(
             back(&mut said, "n1", "10.9.0.1:7443").as_deref(),
             Some("kithd: node n1 (10.9.0.1:7443) sends its view again")
         );
-        assert!(!said.contains_key("n1") && said.contains_key("n2"), "the other node is still said");
+        assert!(
+            !said.contains_key("n1") && said.contains_key("n2"),
+            "the other node is still said"
+        );
         assert!(back(&mut said, "n1", "10.9.0.1:7443").is_none());
     }
 
@@ -1624,15 +1641,23 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
     #[test]
     fn a_node_is_said_once_per_reason_not_once_per_turn() {
         let mut said: BTreeMap<String, String> = BTreeMap::new();
-        let mut printed = 0;
-        let turns = [("a", "503"), ("b", "503"), ("a", "503"), ("b", "503"), ("a", "reset"), ("b", "503")];
-        for (node, why) in turns {
-            if said.get(node).map(String::as_str) != Some(why) {
-                printed += 1;
-                said.insert(node.to_string(), why.to_string());
-            }
-        }
-        assert_eq!(printed, 3, "a, b, then a's reason changes; b's repeats are not said");
+        let turns = [
+            ("a", "503"),
+            ("b", "503"),
+            ("a", "503"),
+            ("b", "503"),
+            ("a", "reset"),
+            ("b", "503"),
+        ];
+        let printed: Vec<bool> = turns
+            .into_iter()
+            .map(|(node, why)| said_now(&mut said, node, why))
+            .collect();
+        assert_eq!(
+            printed,
+            [true, true, false, false, true, false],
+            "a, b, then a's reason changes; b's repeats are not said"
+        );
     }
 
     /// A control node cut off from its majority ends its view once that has lasted SILENT, and not
@@ -1677,7 +1702,11 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
             subject: Some(pki::Subject::Node("w".into(), vec![1; 32], None)),
         };
         let view = serve(State(shared.clone()), ConnectInfo(from_worker())).await;
-        assert_eq!(view.status(), StatusCode::OK, "a control node with its majority sends the view");
+        assert_eq!(
+            view.status(),
+            StatusCode::OK,
+            "a control node with its majority sends the view"
+        );
         // Cut off, the view that was sent is ended, not held on: its stream ends by itself.
         shared.lost_majority.store(true, Ordering::SeqCst);
         let ended = tokio::time::timeout(
@@ -1685,7 +1714,10 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
             axum::body::to_bytes(view.into_body(), usize::MAX),
         )
         .await;
-        assert!(ended.is_ok(), "the view of a control node cut off from its majority did not end");
+        assert!(
+            ended.is_ok(),
+            "the view of a control node cut off from its majority did not end"
+        );
         // A new view asked of it is refused, so the worker calls another control node.
         let refused = serve(State(shared.clone()), ConnectInfo(from_worker())).await;
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
