@@ -1995,3 +1995,17 @@ fn a_silent_upstream_is_named_with_the_wait_that_was_used() {
     let shared = crate::server::unanswered(up, Duration::from_millis(500), None);
     assert!(shared.contains("no answer in 500 ms"), "{shared}");
 }
+
+/// With no upstream to ask, a chase answers at once: it does not wait out the one second for nobody.
+#[tokio::test]
+async fn a_chase_with_no_upstream_answers_at_once() {
+    let (u, _t, _tx) = start(zones(), vec![]).await;
+    let started = std::time::Instant::now();
+    let r = udp_ask(u, &query(0x5f, "out.kith", A, None)).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!((r.rcode(), r.an.len(), r.an[0].ty), (0, 1, CNAME));
+}

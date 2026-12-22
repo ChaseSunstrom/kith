@@ -463,6 +463,10 @@ async fn ask_together(
     let mut next = 0;
     let mut next_at = tokio::time::Instant::now();
     while tokio::time::Instant::now() < deadline {
+        // Nothing left to ask and nothing in flight: no reason to wait out the deadline.
+        if next == upstreams.len() && asks.is_empty() {
+            break;
+        }
         let now = tokio::time::Instant::now();
         if next < upstreams.len() && now >= next_at {
             let Some(sent) = wire::for_upstream(query, random_id()) else {
