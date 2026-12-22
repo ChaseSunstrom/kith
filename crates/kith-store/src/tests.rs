@@ -2003,3 +2003,45 @@ fn a_delete_of_a_release_with_delete_hooks_below_the_guarded_format_removes_it()
     assert_eq!(gone.status.as_ref().unwrap()["deleteHooks"], true);
     assert!(store.get(key).is_none(), "removed, as it was before the hooks");
 }
+
+/// A Source's prune of a Release with delete hooks sends the same Delete a person's does, which the log
+/// applies as any other: below the format that runs the hooks it removes the Release at once.
+/// (A stand-in for the prune's path: a live Source is not run here.)
+#[test]
+fn a_source_prune_of_a_release_with_delete_hooks_below_the_format_removes_it() {
+    let mut store = Store::default();
+    release_with(&mut store, serde_json::json!({ "deleteHooks": true }));
+    run(
+        &mut store,
+        Command::Delete {
+            key: "Release/shop/mine".into(),
+        },
+    )
+    .unwrap();
+    assert!(store.get("Release/shop/mine").is_none());
+}
+
+/// The same log, replayed on two replicas below the guarded format, leaves the same store: a
+/// half-updated cluster decides alike.
+#[test]
+fn the_same_log_replayed_below_the_guarded_format_leaves_the_same_store() {
+    let log = |store: &mut Store| {
+        release_with(store, serde_json::json!({ "deleteHooks": true }));
+        run(
+            store,
+            Command::Delete {
+                key: "Release/shop/mine".into(),
+            },
+        )
+        .unwrap();
+    };
+    let (mut first, mut second) = (Store::default(), Store::default());
+    log(&mut first);
+    log(&mut second);
+    assert_eq!(crate::guarded(&first), crate::guarded(&second));
+    assert_eq!(
+        first.get("Release/shop/mine").is_none(),
+        second.get("Release/shop/mine").is_none()
+    );
+    assert_eq!(first.list(None).count(), second.list(None).count());
+}

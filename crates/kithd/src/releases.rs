@@ -1221,14 +1221,14 @@ fn plan_deletion(
                     }
                 }
             };
-            if let Some(why) = why {
-                if let Some(why) = passed_over(pre, &at, why, &mut events, &mut done) {
-                    return (
-                        Vec::new(),
-                        Vec::new(),
-                        Some(held_status(&why, &at, &done, &events, &started)),
-                    );
-                }
+            if let Some(why) = why
+                && let Some(why) = passed_over(pre, &at, why, &mut events, &mut done)
+            {
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    Some(held_status(&why, &at, &done, &events, &started)),
+                );
             }
         }
         if let Some(at) = waiting {
