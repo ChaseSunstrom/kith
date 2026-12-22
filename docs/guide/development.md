@@ -243,8 +243,15 @@ render refuses it: quote it for YAML, `--set 'node="2"'`. `scratch` is not `moun
 it (the render refuses it): it is the part kept off the Volume.
 
 To take it away, delete the Workload **and** the Volume (`kith delete workload/dev-kith-dev` and
-`kith delete volume/dev-kith-dev-work`, in its namespace): the Workload alone leaves the Volume, and with `replicas` 2 or more its copies keep syncing to other
-nodes every `sync`, with the home's files, any login token among them.
+`kith delete volume/dev-kith-dev-work`, in its namespace): the Workload alone leaves the Volume,
+and with `replicas` 2 or more its copies keep syncing to other nodes every `sync`, with the
+home's files, any login token among them.
+
+Deleting the Volume does not delete its data. kithd removes a Volume's data only when a claim
+made it, and this one was applied by hand, so its directory `<state>/volumes/<namespace>/dev-kith-dev-work`
+stays on its node and on each copy's node until you remove it there, login token and all. An
+encrypted Volume is the exception: its node unlinks the file a day after the Volume is gone, so
+reapply it within that day to keep it ([storage](storage.md#encrypted-volumes)).
 
 - **/dev/kvm.** Unset, the claim is `ci-kvm-NODE` for the node you name (as above). Apply the
   Device and the DeviceClaim `ci-kvm-NODE` yourself, in the pod's namespace, as

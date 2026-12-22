@@ -20,7 +20,7 @@ mod emit;
 mod parse;
 
 pub use de::{from_json, from_node, from_str};
-pub use emit::to_string;
+pub use emit::{escape_c1, to_string};
 pub use parse::{Key, Node, Value, parse};
 
 /// 1-based line and column.

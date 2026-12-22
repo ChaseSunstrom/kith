@@ -1,11 +1,14 @@
 //! `kith import compose`: a docker-compose file as kith resources, and every key it
 //! does not carry said by path.
 
+use common::Sandbox;
 use kith_api::Resource;
 use kith_kube::{compose, documents};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[allow(dead_code)]
+mod common;
 
 const FIXTURE: &str = include_str!("fixtures/media-stack.yml");
 
@@ -268,21 +271,12 @@ fn compose_two_networks_are_refused_for_a_namespace_is_one() {
     said(&report, "services.a.networks", "one network");
 }
 
-struct Sandbox(PathBuf);
-
 impl Sandbox {
-    fn new(name: &str) -> Sandbox {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Sandbox(dir)
-    }
-
     fn kith(&self, args: &[&str]) -> (i32, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_kith"))
             .args(args)
-            .current_dir(&self.0)
-            .env("KITH_STORE", self.0.join("store/store.json"))
+            .current_dir(self.path())
+            .env("KITH_STORE", self.path().join("store/store.json"))
             .output()
             .unwrap();
         let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
@@ -293,7 +287,7 @@ impl Sandbox {
 #[test]
 fn compose_import_prints_yaml_that_lints_and_exits_one_for_what_was_left_out() {
     let sb = Sandbox::new("compose-import");
-    std::fs::write(sb.0.join("compose.yml"), FIXTURE).unwrap();
+    std::fs::write(sb.path().join("compose.yml"), FIXTURE).unwrap();
     let (code, out, err) = sb.kith(&[
         "import",
         "compose",
@@ -309,13 +303,13 @@ fn compose_import_prints_yaml_that_lints_and_exits_one_for_what_was_left_out() {
         "{err}"
     );
     assert!(err.contains("26 resources"), "{err}");
-    std::fs::write(sb.0.join("out.yml"), &out).unwrap();
+    std::fs::write(sb.path().join("out.yml"), &out).unwrap();
     let (code, out, err) = sb.kith(&["lint", "--file", "out.yml"]);
     assert_eq!((code, out.trim()), (0, "26 resources ok"), "{err}");
 
     // A compose file that translates whole exits 0.
     std::fs::write(
-        sb.0.join("small.yml"),
+        sb.path().join("small.yml"),
         "services:\n  web:\n    image: example/web:1\n    expose: [80]\n",
     )
     .unwrap();
@@ -328,7 +322,7 @@ fn compose_import_prints_yaml_that_lints_and_exits_one_for_what_was_left_out() {
 fn compose_anchors_must_be_written_out() {
     let sb = Sandbox::new("compose-anchors");
     std::fs::write(
-        sb.0.join("compose.yml"),
+        sb.path().join("compose.yml"),
         "x-common: &common\n  restart: always\nservices:\n  a:\n    <<: *common\n    image: x/a:1\n",
     )
     .unwrap();
@@ -424,7 +418,7 @@ fn compose_vm_stack_imports_clean() {
 fn compose_two_documents_are_not_one_stack() {
     let sb = Sandbox::new("compose-two");
     std::fs::write(
-        sb.0.join("compose.yml"),
+        sb.path().join("compose.yml"),
         "services:\n  a:\n    image: x/a:1\n---\nservices:\n  b:\n    image: x/b:1\n",
     )
     .unwrap();

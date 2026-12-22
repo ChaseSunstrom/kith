@@ -779,6 +779,15 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     // An empty node is refused: the Volume would begin nowhere.
     let (code, _, _) = render_dev(&sandbox, package, "dev", &["node="]);
     assert_ne!(code, 0, "a render with an empty node must fail");
+    // The package's own node is a placeholder that no node has. It renders (`package lint` renders
+    // the defaults and must stay clean), but the notes say the Volume begins on no node; a node
+    // named does not say so.
+    let (code, _, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "--set", "image=x:1"]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(notes.contains("WARNING: node is still the placeholder your-node"), "{notes}");
+    let (code, _, notes) = render_dev(&sandbox, package, "dev", &[]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(!notes.contains("your-node"), "{notes}");
     // By default the Volume is one plain copy (no token is spread to other disks) and the pod
     // asks for the node's /dev/kvm claim, ci-kvm-NODE, as ci/remote.sh names it.
     let (code, out, err) = render_dev(&sandbox, package, "dev", &[]);
@@ -809,6 +818,13 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
         notes.contains("Volume dev-kith-dev-work (encrypted, \"20Gi\") is mounted"),
         "{notes}"
     );
+    // An encrypted Volume starts as a file system of 8Mi at least: apply refuses less (kith-api's
+    // rule), so the render does too, and 8Mi renders.
+    let (code, _, err) = render_dev(&sandbox, package, "dev", &["encrypted=true", "size=4Mi"]);
+    assert_ne!(code, 0, "an encrypted Volume under 8Mi must fail the render");
+    assert!(err.contains("at least 8Mi"), "{err}");
+    let (code, _, err) = render_dev(&sandbox, package, "dev", &["encrypted=true", "size=8Mi"]);
+    assert_eq!(code, 0, "{err}");
     // A value with control bytes reaches neither the notes nor the manifests as them.
     sandbox.write("bell.yaml", "node: n1\nimage: \"x\\x07\\x1b[2J:1\"\n");
     let (code, out, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "bell.yaml"]);
@@ -816,6 +832,12 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert!(!notes.contains('\x07') && !notes.contains('\x1b'), "{notes:?}");
     assert!(notes.contains("x\\u0007\\u001b[2J:1"), "{notes}");
     assert!(!out.contains('\x07') && !out.contains('\x1b'), "{out:?}");
+    // The C1 control U+009B starts a sequence on an 8-bit terminal: it is escaped the same way.
+    sandbox.write("csi.yaml", "node: n1\nimage: \"x\\u009b31m:1\"\n");
+    let (code, out, notes) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "csi.yaml"]);
+    assert_eq!(code, 0, "{notes}");
+    assert!(!notes.contains('\u{9b}') && !out.contains('\u{9b}'), "{notes:?}");
+    assert!(notes.contains("x\\u009b31m:1"), "{notes}");
     // No claims is said with an empty list.
     sandbox.write("none.yaml", "node: n1\nimage: x:1\ndeviceClaims: []\n");
     let (code, out, err) = sandbox.kith(&["package", "render", package, "--name", "dev", "-f", "none.yaml"]);
