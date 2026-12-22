@@ -1673,6 +1673,8 @@ pub async fn run(
         .moved
         .clone();
     let mut probed = BTreeMap::new();
+    // (The Services kithd has left to its proxy for a table's sake, each said of once.)
+    let mut left_out = BTreeSet::new();
     // (With no mesh: the Services' addresses on the loopback; and the listeners that could not bind, said once.)
     // (The Services' IPv4 addresses are on the loopback with a mesh too: the mesh holds none.)
     let mut on_loopback = Loopback::default();
@@ -1760,7 +1762,14 @@ pub async fn run(
         // again) is taken from the kernel, and only then are the new ones asked. (Taken only:
         // what is added waits for this round's table, with the ports to kithd in it.)
         let asked = where_asked(&shared, &plans);
-        let mut kept = kernel_entries(&plans, &mut probed, &asked, &mut Table::new());
+        let mut kept = kernel_table(
+            &plans,
+            &mut probed,
+            &asked,
+            &mut Table::new(),
+            (prefix, services),
+            &mut left_out,
+        );
         kept.retain(|entry| matches!(&kernel, Kernel::Has(last, _) if last.contains(entry)));
         install(&mut kernel, kept, &listening);
         let metrics = shared.raft.metrics().borrow().clone();
@@ -1778,7 +1787,14 @@ pub async fn run(
         }
         // The pods asked again, with nothing that waits from here to the program: a pod let
         // go while its replica was asked, its address maybe another's now, is not passed to.
-        let entries = kernel_entries(&plans, &mut probed, &where_asked(&shared, &plans), &mut wanted);
+        let entries = kernel_table(
+            &plans,
+            &mut probed,
+            &where_asked(&shared, &plans),
+            &mut wanted,
+            (prefix, services),
+            &mut left_out,
+        );
         // The relay, and one listener for each Service port; one whose address is not on
         // the interface yet (the mesh puts it there) is tried again shortly.
         let mut keys: BTreeSet<(IpAddr, u16)> = wanted.keys().copied().collect();
@@ -2143,6 +2159,41 @@ struct Plan {
 /// past): the rest are for kithd's proxy.
 const MOST_KERNEL_ENTRIES: usize = crate::root_part::MOST_SERVICE_ENTRIES;
 
+/// The round's table for the kernel: [`kernel_entries`] with each entry the root part would refuse
+/// left out (`told`: the cluster's Service prefix and this node's IPv4 range), and the entries kept
+/// bounded by their size on the wire as well as by their count. What is left out stays with kithd's
+/// own proxy, and each Service is said of once (`left_out`).
+fn kernel_table(
+    plans: &[Plan],
+    probed: &mut Probed,
+    asked: &BTreeMap<(bool, Backend), Vec<IpAddr>>,
+    wanted: &mut Table,
+    told: (Ipv6Addr, Option<Range>),
+    left_out: &mut BTreeSet<(IpAddr, u16)>,
+) -> Vec<connect::Entry> {
+    let mut bytes = 0;
+    kernel_entries_by(plans, probed, asked, wanted, &mut |entry: &connect::Entry| {
+        let why = match crate::root_part::entry_refusal(told.0, told.1, entry) {
+            Some(why) => why,
+            None => {
+                let size = serde_json::to_vec(entry).map_or(usize::MAX, |json| json.len() + 1);
+                if bytes + size <= crate::root_part::MOST_TABLE_BYTES {
+                    bytes += size;
+                    return true;
+                }
+                "the table is full: its entries are more bytes than one request holds".to_string()
+            }
+        };
+        if left_out.insert(entry.service) {
+            eprintln!(
+                "kithd: services: {}:{} is left to kithd's proxy: {why}",
+                entry.service.0, entry.service.1
+            );
+        }
+        false
+    })
+}
+
 /// The most replicas here of one Service port the kernel's program picks between (each
 /// is a few instructions, and a jump over them has to fit).
 const MOST_HERE: usize = 256;
@@ -2272,6 +2323,18 @@ fn kernel_entries(
     asked: &BTreeMap<(bool, Backend), Vec<IpAddr>>,
     wanted: &mut Table,
 ) -> Vec<connect::Entry> {
+    kernel_entries_by(plans, probed, asked, wanted, &mut |_| true)
+}
+
+/// [`kernel_entries`] with `keep` asked of each entry that is otherwise kept, in order, and entries it
+/// refuses left out.
+fn kernel_entries_by(
+    plans: &[Plan],
+    probed: &mut Probed,
+    asked: &BTreeMap<(bool, Backend), Vec<IpAddr>>,
+    wanted: &mut Table,
+    keep: &mut impl FnMut(&connect::Entry) -> bool,
+) -> Vec<connect::Entry> {
     probed.retain(|backend, (at, _)| asked.get(backend) == Some(at));
     let mut entries = Vec::new();
     for plan in plans {
@@ -2292,12 +2355,15 @@ fn kernel_entries(
             continue;
         }
         let all = (plan.here.len() + plan.others.len()) as u32;
-        entries.push(connect::Entry {
+        let entry = connect::Entry {
             service: plan.service,
             here,
             all,
             elsewhere: plan.elsewhere,
-        });
+        };
+        if keep(&entry) {
+            entries.push(entry);
+        }
     }
     entries
 }
@@ -4358,6 +4424,120 @@ spec:
         };
         assert!(!retry_due(&later), "a retry a minute on is not asked for at this round");
         assert!(planned(&Kernel::Stuck, &store, &table, "a").is_empty());
+    }
+
+    /// A table is made from the round's plans as the round makes it: a Workload without `pod: true` has
+    /// a loopback backend (`reachable`), and its entry is one the root part takes; a Service the root
+    /// part would refuse is left out alone, and the rest of the table goes on.
+    #[test]
+    fn a_pod_less_workloads_entry_is_taken_and_a_refused_service_is_left_alone() {
+        let mut store = Store::default();
+        for resource in Resource::from_source(HOME).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        let unit =
+            |replica: u32, node: &str| json!({ "name": "main", "replica": replica, "node": node, "ready": true });
+        store
+            .set_status("Workload/default/web", Some(json!({ "containers": [unit(0, "a")] })))
+            .unwrap();
+        let prefix = kith_mesh::prefix(b"test");
+        let table = table(&store, prefix, None);
+        let mut plans = kernel_plan(&store, &table, "a");
+        assert!(
+            plans
+                .iter()
+                .all(|plan| plan.here.iter().all(|backend| backend.3.is_none()))
+        );
+        // The replica answers on the loopback, as `reachable` says of a backend without a pod.
+        let mut asked = BTreeMap::new();
+        let mut probed = Probed::new();
+        for plan in &plans {
+            for backend in &plan.here {
+                let at = reachable(None, Vec::new(), false);
+                let port = backend.1;
+                asked.insert((false, backend.clone()), at.clone());
+                probed.insert(
+                    (false, backend.clone()),
+                    (at, SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)),
+                );
+            }
+        }
+        // A Service of another range is one the root part refuses: it is left to the proxy alone.
+        plans.push(Plan {
+            service: (IpAddr::V4(std::net::Ipv4Addr::new(100, 88, 0, 1)), 80),
+            here: Vec::new(),
+            others: Vec::new(),
+            elsewhere: None,
+        });
+        let mut left_out = BTreeSet::new();
+        let entries = kernel_table(
+            &plans,
+            &mut probed,
+            &asked,
+            &mut Table::new(),
+            (prefix, None),
+            &mut left_out,
+        );
+        assert_eq!(entries.len(), plans.len() - 1, "{entries:?}");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| crate::root_part::entry_refusal(prefix, None, entry).is_none())
+        );
+        assert!(entries[0].here.iter().all(|at| at.ip().is_loopback()), "{entries:?}");
+        assert_eq!(
+            left_out,
+            BTreeSet::from([(IpAddr::V4(std::net::Ipv4Addr::new(100, 88, 0, 1)), 80)])
+        );
+    }
+
+    /// The table is bounded by its size on the wire as well as its entries: what would not fit one
+    /// request is left to kithd's proxy, and the table kept is one the root part takes whole.
+    #[test]
+    fn a_table_is_bounded_by_its_bytes_as_well_as_its_entries() {
+        let prefix = kith_mesh::prefix(b"test");
+        let backend = |port: u16| ("a".to_string(), port, "Workload/default/w".to_string(), None);
+        let at = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let mut plans = Vec::new();
+        let mut asked = BTreeMap::new();
+        let mut probed = Probed::new();
+        // (120 of 200 backends is some 400 KB of JSON: more than one request holds.)
+        for n in 0..120u16 {
+            let service = (
+                IpAddr::V6(kith_mesh::service_address(prefix, "default", &format!("s{n}"))),
+                80,
+            );
+            let here: Vec<Backend> = (0..200u16).map(|j| backend(10000 + j)).collect();
+            for b in &here {
+                asked.insert((false, b.clone()), vec![at]);
+                probed.insert((false, b.clone()), (vec![at], SocketAddr::new(at, b.1)));
+            }
+            plans.push(Plan {
+                service,
+                here,
+                others: Vec::new(),
+                elsewhere: None,
+            });
+        }
+        let mut left_out = BTreeSet::new();
+        let entries = kernel_table(
+            &plans,
+            &mut probed,
+            &asked,
+            &mut Table::new(),
+            (prefix, None),
+            &mut left_out,
+        );
+        let bytes: usize = entries
+            .iter()
+            .map(|entry| serde_json::to_vec(entry).unwrap().len() + 1)
+            .sum();
+        assert!(bytes <= crate::root_part::MOST_TABLE_BYTES, "{bytes} bytes");
+        assert!(
+            entries.len() < plans.len() && !left_out.is_empty(),
+            "some are left to the proxy"
+        );
+        assert_eq!(entries.len() + left_out.len(), plans.len());
     }
 
     #[test]
