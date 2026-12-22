@@ -261,12 +261,6 @@ fn stray_key(at: SocketAddrV6) -> (IpAddr, u16) {
     }
 }
 
-/// Whether a connection the ingress handed over from `from` is served: from the mesh, or from
-/// this node's own IPv4 client (on the loopback, which a Service's IPv4 address is held on).
-fn stray_from(prefix: Ipv6Addr, from: Ipv6Addr) -> bool {
-    kith_mesh::in_mesh(prefix, from) || from.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-}
-
 /// The port of `workload` a connection to the Service port `port` goes to.
 fn target_of(port: &kith_api::kinds::ServicePort, workload: &Resource) -> Option<u16> {
     match &port.target_port {
@@ -877,6 +871,23 @@ impl Proxy {
                 (IpAddr::V4(_), _) => None,
             },
             _ => self.serving.take(from),
+        }
+    }
+
+    /// Whether a connection the ingress handed over from `from` (an IPv4-mapped one, for a host's
+    /// or a pod's IPv4 client) is served: a source `is_ours` takes, as the listeners' own check does.
+    fn stray_source_ours(&self, from: Ipv6Addr) -> bool {
+        self.is_ours(IpAddr::V6(from).to_canonical())
+    }
+
+    /// A connection the ingress handed over for a Service address on this node: served for the
+    /// Service it is to, when its source is ours (`stray_source_ours`), and closed otherwise.
+    async fn stray(&self, stream: TcpStream) {
+        let (Ok(SocketAddr::V6(at)), Ok(SocketAddr::V6(from))) = (stream.local_addr(), stream.peer_addr()) else {
+            return;
+        };
+        if self.stray_source_ours(*from.ip()) {
+            self.serve(stray_key(at), stream).await;
         }
     }
 
@@ -1600,14 +1611,8 @@ pub async fn run(
         let (proxy, elsewhere) = (proxy.clone(), elsewhere.clone());
         tokio::spawn(async move {
             while let Some(stream) = strays.recv().await {
-                let (Ok(SocketAddr::V6(at)), Ok(SocketAddr::V6(from))) = (stream.local_addr(), stream.peer_addr())
-                else {
-                    continue;
-                };
-                if stray_from(prefix, *from.ip()) {
-                    let proxy = proxy.clone();
-                    tokio::spawn(async move { proxy.serve(stray_key(at), stream).await });
-                }
+                let proxy = proxy.clone();
+                tokio::spawn(async move { proxy.stray(stream).await });
             }
             elsewhere.store(false, Ordering::Relaxed);
         })
@@ -2339,28 +2344,86 @@ mod tests {
     }
 
     /// A connection the ingress hands over for an IPv4 Service address comes under its IPv4 key, and
-    /// is served for a mesh peer and for this node's own IPv4 client (the loopback), never for others.
-    #[test]
-    fn a_handed_over_connection_is_for_the_v4_key_and_served_from_the_mesh_or_loopback() {
-        let prefix = kith_mesh::prefix(b"ca");
+    /// is served from a source this node takes (`is_ours`): a mesh peer, a Service address held here,
+    /// the loopback. Never from an outside address (T-1759).
+    #[tokio::test]
+    async fn a_handed_over_connection_is_for_the_v4_key_and_served_from_our_sources_only() {
+        let proxy = proxy_of(
+            state_with_web("handed-over-v4").await,
+            8080,
+            "Workload/default/web",
+            None,
+        );
         let mapped = |text: &str| SocketAddrV6::new(text.parse::<Ipv4Addr>().unwrap().to_ipv6_mapped(), 443, 0, 0);
         assert_eq!(
             stray_key(mapped("100.87.0.5")),
             (IpAddr::V4("100.87.0.5".parse().unwrap()), 443)
         );
-        let mesh = kith_mesh::node_address(prefix, "node-a");
+        let mesh = kith_mesh::node_address(proxy.prefix, "node-a");
         assert_eq!(stray_key(SocketAddrV6::new(mesh, 443, 0, 0)), (IpAddr::V6(mesh), 443));
 
-        let peer = kith_mesh::node_address(prefix, "node-b");
-        assert!(stray_from(prefix, peer), "a mesh peer is served");
-        let loopback = "127.0.0.1".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped();
-        assert!(stray_from(prefix, loopback), "this node's own IPv4 client is served");
-        let outside = "203.0.113.7".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped();
-        assert!(!stray_from(prefix, outside), "an outside IPv4 client is not");
+        let held: Ipv4Addr = "100.87.0.5".parse().unwrap();
+        let backend = proxy.table.lock().unwrap().values().next().unwrap().clone();
+        proxy.table.lock().unwrap().insert((IpAddr::V4(held), 443), backend);
         assert!(
-            !stray_from(prefix, "2001:db8::7".parse().unwrap()),
+            proxy.stray_source_ours(held.to_ipv6_mapped()),
+            "a Service address held here is a source"
+        );
+        let peer = kith_mesh::node_address(proxy.prefix, "node-b");
+        assert!(proxy.stray_source_ours(peer), "a mesh peer is");
+        let loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        assert!(proxy.stray_source_ours(loopback), "this node's own IPv4 client is");
+        let outside = "203.0.113.7".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped();
+        assert!(!proxy.stray_source_ours(outside), "an outside IPv4 client is not");
+        assert!(
+            !proxy.stray_source_ours("2001:db8::7".parse().unwrap()),
             "an outside IPv6 client is not"
         );
+    }
+
+    /// A real IPv4 connection to a Service on port P, through the listener that takes both families
+    /// (the ingress's `[::]`), reaches its replica: what `stray` makes of the connection the ingress
+    /// hands over. Node b is an old one, which takes the line, says a byte and then answers (T-1759).
+    #[tokio::test]
+    async fn a_real_ipv4_connection_to_a_service_is_served_through_the_dual_stack_listener() {
+        let replica = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = replica.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut relay, _) = replica.accept().await.unwrap();
+            while relay.read_u8().await.unwrap() != b'\n' {}
+            relay.write_all(b"k").await.unwrap();
+            // (Answers once the client has said all, as a replica does.)
+            let mut said = Vec::new();
+            relay.read_to_end(&mut said).await.unwrap();
+            relay.write_all(b"answer").await.unwrap();
+            relay.shutdown().await.unwrap();
+        });
+        let proxy = proxy_to_b("dual-stack-v4", json!({ "port": 1 }), at).await;
+        let listener = TcpListener::bind("[::]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // (Node b's replica, the one the fake relay answers for: not this node's own 8080.)
+        proxy
+            .table
+            .lock()
+            .unwrap()
+            .insert((IpAddr::V4(Ipv4Addr::LOCALHOST), port), vec![on_b(AT_B)]);
+        let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let asking = async {
+            client.write_all(b"ping").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut heard = String::new();
+            client.read_to_string(&mut heard).await.unwrap();
+            heard
+        };
+        let (_, heard) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(proxy.stray(stream), asking)
+        })
+        .await
+        .expect("the connection ends");
+        assert_eq!(heard, "answer");
     }
 
     /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
