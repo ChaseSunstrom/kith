@@ -766,6 +766,31 @@ fn expose_host_is_a_domain_name() {
 /// none, and a dotted one would name another replica: `db-0.db-replicas` is replica 0 of `db` under
 /// `db-replicas`). Refused when submitted, not parsed: see `replay_takes_a_dotted_service...`.
 /// Other kinds keep their dots.
+/// A kept object is as deep as it is sent; a resource is refused past `MAX_DEPTH` levels, the
+/// deepest the Raft log can read back once it wraps the resource, and the limit is the same at
+/// every submission (the API, the Kubernetes API, Releases).
+#[test]
+fn a_resource_nested_past_the_limit_is_not_submitted() {
+    let kept = |levels: usize| {
+        let mut object = json!(0);
+        for _ in 0..levels {
+            object = json!({ "x": object });
+        }
+        let object = json!({ "kind": "ServiceAccount", "deep": object });
+        serde_json::from_value::<Resource>(json!({
+            "apiVersion": "kith.dev/v1", "kind": "KubeObject",
+            "metadata": { "name": "sa", "namespace": "default" }, "spec": { "object": object },
+        }))
+        .unwrap()
+    };
+    let deepest = (0usize..)
+        .find(|&levels| nesting(&serde_json::to_value(kept(levels)).unwrap(), MAX_DEPTH + 1) > MAX_DEPTH)
+        .unwrap();
+    kept(deepest - 1).submitted().unwrap();
+    let why = kept(deepest).submitted().unwrap_err();
+    assert!(why.contains("nests past"), "{why}");
+}
+
 #[test]
 fn a_new_service_or_namespace_name_is_one_dns_label() {
     let read = |kind: &str, meta: &str, spec: &str| -> Result<Resource, String> {

@@ -70,6 +70,42 @@ fn config(name: &str, value: &str) -> kith_api::Resource {
     .unwrap()
 }
 
+/// A resource at the deepest kith submits must read back from the log it is written to: the Raft
+/// log wraps it in some levels of its own, and serde_json reads at most 127 (`log.rs` reads with
+/// `from_slice`). Past the limit it is written and then fails to read, at every restart.
+#[test]
+fn a_resource_at_the_depth_limit_reads_back_from_the_log() {
+    use kith_api::{MAX_DEPTH, nesting};
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    use serde_json::json;
+    let kept = |levels: usize| {
+        let mut object = json!(0);
+        for _ in 0..levels {
+            object = json!({ "x": object });
+        }
+        let object = json!({ "kind": "ServiceAccount", "deep": object });
+        serde_json::from_value::<kith_api::Resource>(json!({
+            "apiVersion": "kith.dev/v1", "kind": "KubeObject",
+            "metadata": { "name": "sa", "namespace": "default" }, "spec": { "object": object },
+        }))
+        .unwrap()
+    };
+    let deepest = (0usize..)
+        .find(|&levels| nesting(&serde_json::to_value(kept(levels)).unwrap(), MAX_DEPTH + 1) > MAX_DEPTH)
+        .unwrap()
+        - 1;
+    let entry = Entry::<TypeConfig> {
+        log_id: LogId::new(CommittedLeaderId::new(1, 1), 2),
+        payload: EntryPayload::Normal(Command::Apply {
+            resources: vec![kept(deepest)],
+            at: 1,
+        }),
+    };
+    let bytes = serde_json::to_vec(&entry).unwrap();
+    let back: Entry<TypeConfig> = serde_json::from_slice(&bytes).expect("an entry at the limit reads back");
+    assert_eq!(serde_json::to_vec(&back).unwrap(), bytes);
+}
+
 #[test]
 fn commands_replay_to_the_same_store() {
     let commands = [

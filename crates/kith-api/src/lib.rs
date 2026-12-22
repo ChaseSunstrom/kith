@@ -15,6 +15,30 @@ use std::collections::BTreeMap;
 
 pub const API_VERSION: &str = "kith.dev/v1";
 pub const DEFAULT_NAMESPACE: &str = "default";
+/// How many levels a submitted resource may nest, counted from the resource itself. The Raft log
+/// wraps a resource in about seven more levels and reads an entry back with serde_json, which
+/// reads at most 127: a deeper resource is written but could not be read back.
+pub const MAX_DEPTH: usize = 64;
+
+/// How many levels `value` nests below itself, walked without recursion and no further than
+/// `cap`, so that the walk of a value is bounded as the value is.
+pub fn nesting(value: &Value, cap: usize) -> usize {
+    let (mut deepest, mut stack) = (0, vec![(value, 0)]);
+    while let Some((value, level)) = stack.pop() {
+        if level > deepest {
+            deepest = level;
+            if deepest > cap {
+                break;
+            }
+        }
+        match value {
+            Value::Object(map) => stack.extend(map.values().map(|child| (child, level + 1))),
+            Value::Array(items) => stack.extend(items.iter().map(|child| (child, level + 1))),
+            _ => {}
+        }
+    }
+    deepest
+}
 
 /// Allow two keys to be plugged in, then four touches. Each outer request gets
 /// another 30 seconds so the inner request can report its own timeout first.
@@ -403,6 +427,10 @@ impl Resource {
     /// and custom controllers. Keep replay compatible with older logs containing dotted
     /// names by leaving this check outside `validated`.
     pub fn submitted(&self) -> Result<(), String> {
+        // (Every route that submits a resource comes here: the API, the Kubernetes API, Releases.)
+        if nesting(&serde_json::to_value(self).expect("resources serialize to JSON"), MAX_DEPTH) > MAX_DEPTH {
+            return Err(format!("{}/{}: nests past {MAX_DEPTH} levels", self.kind, self.metadata.name));
+        }
         let one_label = |what: &str, name: &str| match name.contains('.') {
             true => Err(format!("{what} names are one DNS label: no `.` in `{name}`")),
             false => Ok(()),

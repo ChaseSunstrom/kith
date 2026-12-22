@@ -39,7 +39,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use kith_api::kinds::Verb;
 use kith_api::store::{Action, Error, Store, now, rfc3339};
-use kith_api::{Metadata, Resource};
+use kith_api::{MAX_DEPTH, Metadata, Resource, nesting};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -1632,36 +1632,13 @@ fn merged(have: &mut Value, items: Vec<Value>, by: &str, ssa: bool) {
 // ponytail: one budget for the whole patch; per-copy limits if a real patch ever meets these.
 const PATCH_OPS: usize = 256;
 const PATCH_COPY_BYTES: usize = 16 << 20;
-/// How many levels a patch's value may nest from the root: serde_json's parse limit, which the
-/// recursive walks of a value elsewhere (to_string, clone, drop) are safe at.
-const PATCH_DEPTH: usize = 128;
-
-/// How many levels `value` nests below itself, walked without recursion and no further than
-/// `cap`, so the walk of a value is bounded as the value is.
-fn nesting(value: &Value, cap: usize) -> usize {
-    let (mut deepest, mut stack) = (0, vec![(value, 0)]);
-    while let Some((value, level)) = stack.pop() {
-        if level > deepest {
-            deepest = level;
-            if deepest > cap {
-                break;
-            }
-        }
-        match value {
-            Value::Object(map) => stack.extend(map.values().map(|child| (child, level + 1))),
-            Value::Array(items) => stack.extend(items.iter().map(|child| (child, level + 1))),
-            _ => {}
-        }
-    }
-    deepest
-}
-
-/// Refuses `value` put at `pointer` if it would nest past [`PATCH_DEPTH`] levels from the root,
-/// before it is built, copied or dropped.
+/// Refuses `value` put at `pointer` if it would nest past [`MAX_DEPTH`] levels from the root,
+/// before it is built, copied or dropped (each of which recurses). The limit is the one a
+/// submitted resource has, so a document a patch builds is one that can be submitted.
 fn too_deep(pointer: &str, value: &Value) -> Result<(), String> {
     let steps = pointer.matches('/').count();
-    if steps + nesting(value, PATCH_DEPTH) > PATCH_DEPTH {
-        return Err(format!("{pointer}: the value would nest past {PATCH_DEPTH} levels"));
+    if steps + nesting(value, MAX_DEPTH) > MAX_DEPTH {
+        return Err(format!("{pointer}: the value would nest past {MAX_DEPTH} levels"));
     }
     Ok(())
 }
@@ -4190,7 +4167,7 @@ spec: {role: writer, subjects: [carol]}
     }
 
     /// Each operation adds one small level under the last, so no value is near serde's parse
-    /// limit, but the document nests one level deeper each time: past [`PATCH_DEPTH`] the patch is
+    /// limit, but the document nests one level deeper each time: past [`MAX_DEPTH`] the patch is
     /// refused, before anything deeper is built, copied or dropped (each of which recurses).
     #[test]
     fn json_patch_bounds_how_deep_its_values_nest() {
@@ -4203,7 +4180,7 @@ spec: {role: writer, subjects: [carol]}
         let got = json_patch(&json!({}), &Value::Array(ops.clone()));
         assert!(got.as_ref().is_err_and(|e| e.contains("levels")), "{got:?}");
         // The first operations, not yet past the bound, are fine.
-        let ok = json_patch(&json!({}), &Value::Array(ops[..100].to_vec()));
+        let ok = json_patch(&json!({}), &Value::Array(ops[..50].to_vec()));
         assert!(ok.is_ok(), "{ok:?}");
     }
 
