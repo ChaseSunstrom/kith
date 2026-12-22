@@ -897,6 +897,7 @@ async fn write(
                 | Command::MarkRegistration
                 | Command::MarkDrain
                 | Command::MarkMoves
+                | Command::MarkFiles
                     if format < kith_store::came_in(&command) =>
                 {
                     Some("the store's format: only the leader changes it")
@@ -1171,6 +1172,10 @@ impl Shared {
                         .and_then(|()| crate::kube::hijacks(&state.store, resources))
                 })
             }
+            Command::Delete { key } => {
+                let state = self.store.lock().expect("a handler panicked holding the store");
+                crate::blobs::deletable(&state.store, key)
+            }
             _ => Ok(()),
         };
         if let Err(why) = asked {
@@ -1190,7 +1195,6 @@ impl Shared {
         resources: &[kith_api::Resource],
     ) -> Result<(), String> {
         crate::blobs::put_first(store, resources)
-            .and_then(|()| crate::blobs::references_kept(store, resources))
             .and_then(|()| crate::api::admissible(store, resources, crate::api::cluster_prefix(self)))
     }
 
@@ -1374,6 +1378,7 @@ impl Shared {
             Command::Apply { resources, .. } | Command::Install { resources, .. } => {
                 resources.iter().any(custom) && resources.iter().all(|resource| resource.metadata.revision.is_none())
             }
+            Command::Rollback { key, .. } => kith_api::kind(key.split('/').next().unwrap_or_default()).is_none(),
             _ => false,
         };
         for _ in 0..if again { JUDGED_AGAIN } else { 0 } {
@@ -1419,10 +1424,16 @@ impl Shared {
                     record,
                 }
             }
-            Command::Rollback { key, to, at } => {
-                self.restorable(&key, to).await?;
-                Command::Rollback { key, to, at }
-            }
+            // (An entry that goes back names no revision it is judged over: what a module was asked about
+            // goes in as the apply of that revision, which does.)
+            Command::Rollback { key, to, at } => match self.restorable(&key, to, held).await? {
+                Some(was) => {
+                    *judged = true;
+                    let resources = vec![was];
+                    Command::Apply { resources, at }
+                }
+                None => Command::Rollback { key, to, at },
+            },
             other => other,
         };
         // A worker that runs from a view has no Raft: the control node it follows is asked.
@@ -1883,6 +1894,7 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::MarkRegistration
         | Command::MarkDrain
         | Command::MarkMoves
+        | Command::MarkFiles
         | Command::Register { .. } => false,
     }
 }
@@ -2106,6 +2118,7 @@ fn mark_for(wanted: u32) -> Option<Command> {
         Command::MarkRegistration,
         Command::MarkDrain,
         Command::MarkMoves,
+        Command::MarkFiles,
     ]
     .into_iter()
     .find(|mark| kith_store::came_in(mark) == wanted)
@@ -4465,6 +4478,7 @@ mod tests {
             (9, Some(Command::MarkRegistration)),
             (10, Some(Command::MarkDrain)),
             (11, Some(Command::MarkMoves)),
+            (12, Some(Command::MarkFiles)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
@@ -4496,6 +4510,7 @@ mod tests {
                     (9, Command::MarkRegistration),
                     (10, Command::MarkDrain),
                     (11, Command::MarkMoves),
+                    (12, Command::MarkFiles),
                 ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {

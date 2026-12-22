@@ -715,7 +715,8 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         | Command::MarkHooks
         | Command::MarkRegistration
         | Command::MarkDrain
-        | Command::MarkMoves => return Ok(()),
+        | Command::MarkMoves
+        | Command::MarkFiles => return Ok(()),
     };
     // (The command first: the scan of the store for `required` only runs for such a write.)
     match store.checking() && required(store) {
@@ -751,7 +752,8 @@ fn targets(command: &Command) -> Vec<String> {
         | Command::MarkHooks
         | Command::MarkRegistration
         | Command::MarkDrain
-        | Command::MarkMoves => Vec::new(),
+        | Command::MarkMoves
+        | Command::MarkFiles => Vec::new(),
         Command::Register { node, .. } => vec![node.key()],
     }
 }
@@ -1375,6 +1377,7 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::MarkRegistration
         | Command::MarkDrain
         | Command::MarkMoves
+        | Command::MarkFiles
         | Command::Register { .. } => return Ok(None),
     }
     Ok(Some(after))

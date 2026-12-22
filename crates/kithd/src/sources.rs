@@ -965,9 +965,10 @@ where
 }
 
 /// In the repository in `dir`, is the commit `revision` (or the commit that tag is of) signed by
-/// one of the Source's `signers`, if it asks for that?
+/// one of the Source's `signers`, if it asks for that? (One that lists signers does, unless it says
+/// `verifySignedCommits: false`.)
 async fn verified(dir: &Path, local: bool, git_source: &GitSource, revision: &str) -> Fallible<()> {
-    if git_source.verify_signed_commits != Some(true) {
+    if !git_source.verify_signed_commits.unwrap_or(git_source.signers.is_some()) {
         return Ok(());
     }
     let commit = git(DISK_LIMIT, dir, local, &[], &["cat-file", "commit", revision]).await?;
@@ -2343,7 +2344,10 @@ mod tests {
             "{signed:?}"
         );
         let nobody = fetch(git(json!({ "verifySignedCommits": true }))).await.unwrap_err();
-        assert!(nobody.contains("spec.git.signers"), "{nobody}");
+        assert!(
+            nobody.contains("spec.git.signers") && nobody.contains("after every node is updated"),
+            "{nobody}"
+        );
 
         // A commit on top of it that nobody signed; and one, tagged, is read as its commit is.
         let more = "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x && \
@@ -2352,10 +2356,100 @@ mod tests {
         let unsigned = fetch(git(asked.clone())).await.unwrap_err();
         assert!(unsigned.contains("the commit is not signed"), "{unsigned}");
         assert!(fetch(git(json!({}))).await.is_ok(), "not asked for");
+        // (Signers alone ask for it; only a plain no does not.)
+        let listed = fetch(git(json!({ "signers": [SIGNER] }))).await;
+        assert!(listed.is_err_and(|why| why.contains("the commit is not signed")));
+        let no = json!({ "signers": [SIGNER], "verifySignedCommits": false });
+        assert!(fetch(git(no)).await.is_ok());
         let mut tagged = asked;
         tagged["rev"] = "v1".into();
         let tagged = fetch(git(tagged)).await;
         assert!(tagged.is_ok(), "{tagged:?}");
+    }
+
+    /// A private repository is read with the login of the Source's Secret and with no other, by the
+    /// node's git from a server that is one (git's own, behind a door that asks who it is).
+    #[tokio::test]
+    async fn a_private_repository_is_fetched_with_the_login() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, Method, StatusCode, Uri};
+        use axum::response::{IntoResponse, Response};
+        use tokio::io::AsyncWriteExt;
+        async fn serve(
+            State(root): State<PathBuf>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> Response {
+            let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let ann = crate::registry::basic(&("ann".into(), "s3cret".into())); // pragma: allowlist secret
+            if header("authorization") != ann {
+                let ask = [("www-authenticate", "Basic realm=\"git\"")];
+                return (StatusCode::UNAUTHORIZED, ask).into_response();
+            }
+            let mut backend = tokio::process::Command::new("git")
+                .arg("http-backend")
+                .env("GIT_PROJECT_ROOT", root)
+                .env("GIT_HTTP_EXPORT_ALL", "1")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("REQUEST_METHOD", method.as_str())
+                .env("PATH_INFO", uri.path())
+                .env("QUERY_STRING", uri.query().unwrap_or_default())
+                .env("CONTENT_TYPE", header("content-type"))
+                .env("CONTENT_LENGTH", body.len().to_string())
+                .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
+                .env("HTTP_GIT_PROTOCOL", header("git-protocol"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            backend.stdin.take().unwrap().write_all(&body).await.unwrap();
+            let said = backend.wait_with_output().await.unwrap().stdout;
+            let end = said.windows(4).position(|four| four == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&said[..end]).to_string();
+            let mut answer = Response::new(axum::body::Body::from(said[end + 4..].to_vec()));
+            for (name, value) in head.lines().filter_map(|line| line.split_once(": ")) {
+                match name {
+                    "Status" => *answer.status_mut() = value[..3].parse().unwrap(),
+                    _ => drop(answer.headers_mut().insert(
+                        axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        value.parse().unwrap(),
+                    )),
+                }
+            }
+            answer
+        }
+        let root = crate::scratch::Scratch::new("kith-private-git");
+        let origin = root.join("team/repo.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::write(origin.join("a.yaml"), "kind: Node\nmetadata: {name: a}\nspec: {}\n").unwrap();
+        sh(
+            &origin,
+            "git init -q . && git add . && git -c user.name=t -c user.email=t@t commit -qm x",
+        );
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let router = axum::Router::new().fallback(serve).with_state(root.to_path_buf());
+        tokio::spawn(async move { axum::serve(tcp, router).await });
+
+        let git = json!({ "url": format!("http://127.0.0.1:{port}/team/repo.git") });
+        let named = json!({ "namespace": "default", "secret": "login" });
+        let state = root.join("state");
+        let mut wrong = due(json!({ "git": git, "credentials": named }));
+        wrong.login = Ok(Some(("ann".into(), "other".into()))); // pragma: allowlist secret
+        for refused in [due(json!({ "git": git })), wrong] {
+            let got = fetch_one(state.clone(), true, refused).await.2;
+            assert!(got.is_err(), "{got:?}");
+        }
+        let got = fetch_one(state, true, due(json!({ "git": git, "credentials": named })))
+            .await
+            .2;
+        assert!(
+            got.as_ref().is_ok_and(|got| got.files.contains_key("a.yaml")),
+            "{got:?}"
+        );
     }
 
     /// A private repository is asked with what the Source's Secret says, and only there: where the

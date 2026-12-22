@@ -168,6 +168,10 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     moves: bool,
+    /// Every member reads a Package's file kept as a blob after the format 12 mark.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    kept_files: bool,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -190,6 +194,7 @@ impl PartialEq for Store {
                     store.registration,
                     store.signed_drain,
                     store.moves,
+                    store.kept_files,
                 )
             };
             if self.signers != other.signers || marks(self) != marks(other) {
@@ -495,6 +500,16 @@ impl Store {
     }
 
     #[cfg(feature = "signing")]
+    pub fn mark_files(&mut self) {
+        self.kept_files = true;
+    }
+
+    #[cfg(feature = "signing")]
+    pub fn kept_files(&self) -> bool {
+        self.kept_files
+    }
+
+    #[cfg(feature = "signing")]
     pub fn mark_moves(&mut self) {
         self.moves = true;
     }
@@ -527,6 +542,7 @@ impl Store {
         self.registration = from.registration;
         self.signed_drain = from.signed_drain;
         self.moves = from.moves;
+        self.kept_files = from.kept_files;
     }
 
     /// From the format 7 mark on, keep the signed requests with the replicated state.
@@ -822,20 +838,25 @@ impl Store {
             ));
         };
         let text = |field: &str| definition.spec[field].as_str().unwrap_or_default();
-        let version = format!("{}/{}", text("group"), text("version"));
-        if resource.api_version != version {
+        let named = |version: &str| format!("{}/{version}", text("group"));
+        let others = definition.spec["versions"].as_array().into_iter().flatten();
+        let mut versions = vec![(named(text("version")), &definition.spec["schema"])];
+        versions.extend(others.map(|other| (named(other["version"].as_str().unwrap_or_default()), &other["schema"])));
+        let Some((_, schema)) = versions.iter().find(|(version, _)| *version == resource.api_version) else {
+            let versions: Vec<String> = versions.iter().map(|(version, _)| format!("`{version}`")).collect();
             return invalid(format!(
-                "apiVersion: {kind} is `{version}`, not `{}`",
+                "apiVersion: {kind} is {}, not `{}`",
+                versions.join(" or "),
                 resource.api_version
             ));
-        }
+        };
         match (&resource.metadata.namespace, definition.spec["namespaced"] != false) {
             (Some(_), false) => return invalid(format!("{kind} is cluster-scoped and takes no namespace")),
             (None, true) => resource.metadata.namespace = Some(crate::DEFAULT_NAMESPACE.into()),
             _ => {}
         }
         let mut wrong = Vec::new();
-        crate::schema::check(&definition.spec["schema"], &resource.spec, "spec", &mut wrong);
+        crate::schema::check(schema, &resource.spec, "spec", &mut wrong);
         match wrong.is_empty() {
             true => Ok(()),
             false => invalid(wrong.join("; ")),

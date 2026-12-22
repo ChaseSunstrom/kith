@@ -43,7 +43,11 @@ fn public(line: &str) -> Result<Vec<u8>, String> {
 pub fn signed(commit: &[u8], signers: &[String]) -> Result<(), String> {
     let signers: Vec<Vec<u8>> = signers.iter().map(|line| public(line)).collect::<Result<_, _>>()?;
     if signers.is_empty() {
-        return Err("spec.git.verifySignedCommits needs spec.git.signers: the public keys that may sign".into());
+        return Err(
+            "spec.git.verifySignedCommits needs spec.git.signers, the public keys that may sign: add them after \
+             every node is updated (what was applied stays until then)"
+                .into(),
+        );
     }
     // The signature is a header of the commit (its later lines start with a space), and what is
     // signed is the commit without it.

@@ -4,7 +4,7 @@
 //
 // What is shown is other people's text (names, messages, logs): it goes into the page as
 // text nodes only, and the page's policy allows no script or style but its own files.
-import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, removed, resourceOf, scanPane, secretValue, shape, short, summary, vanished, written } from './forms.js';
+import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, own, question, remembered, removed, resourceOf, scanPane, secretValue, shape, short, summary, vanished, written } from './forms.js';
 import { installPart } from './install.js';
 import { overviewParts, packagesView, panelsView, versionsView, rolloutView } from './views.js';
 import { dashPart } from './dash.js';
@@ -520,8 +520,10 @@ function fields(schema, root, value, change, skip = []) {
 /** The resource being edited, as a form drawn from its kind's schema. */
 function formPane() {
   const kind = kindNamed(state.kind);
-  const [root, draft] = [kind.schema, state.draft];
+  const draft = state.draft;
   const doc = draft.doc;
+  // (A kind of several versions: the schema of the one this resource says it is of.)
+  const root = own(kind.versions, doc.apiVersion) ?? kind.schema;
   // A reader normally opens YAML directly. For a Secret, start on the masked rows too.
   if (state.kind === 'Secret' && !may('apply')) {
     return h('div', { class: 'items' }, Object.entries(doc.spec.data ?? {}).map(([key, value]) =>

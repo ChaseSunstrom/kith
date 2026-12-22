@@ -1507,6 +1507,10 @@ spec! {
         /// carried out.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub status_schema: Option<serde_json::Value>,
+        /// Other versions its resources may be of, side by side with `version`: each says which it
+        /// is in its `apiVersion` and is held to that one's schema. Nothing is converted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub versions: Vec<KindVersion>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub columns: Vec<Column>,
         /// Run by kithd for each resource of the kind: says what should exist because
@@ -1517,6 +1521,12 @@ spec! {
         /// it or refuses it.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub admission: Option<WasmModule>,
+    }
+
+    pub struct KindVersion {
+        pub version: String,
+        /// JSON Schema of the `spec` in this version.
+        pub schema: serde_json::Value,
     }
 
     pub struct WasmModule {
@@ -2274,12 +2284,25 @@ impl Spec for KindDefinitionSpec {
                 self.group
             ));
         }
-        let digits = self.version.strip_prefix('v').unwrap_or_default();
-        let (number, stage) = digits.split_at(digits.bytes().take_while(u8::is_ascii_digit).count());
-        if number.is_empty() || !stage.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-            return Err(format!("version: `{}` must be like v1 or v1beta1", self.version));
+        let mut seen = std::collections::BTreeSet::new();
+        for version in std::iter::once(&self.version).chain(self.versions.iter().map(|other| &other.version)) {
+            let digits = version.strip_prefix('v').unwrap_or_default();
+            let (number, stage) = digits.split_at(digits.bytes().take_while(u8::is_ascii_digit).count());
+            if number.is_empty() || !stage.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+                return Err(format!("version: `{version}` must be like v1 or v1beta1"));
+            }
+            if !seen.insert(version) {
+                return Err(format!("versions: `{version}` is there twice"));
+            }
         }
         let mut wrong = Vec::new();
+        for (n, other) in self.versions.iter().enumerate() {
+            let at = format!("versions[{n}].schema");
+            if !other.schema.is_object() {
+                wrong.push(format!("{at}: must be a mapping"));
+            }
+            crate::schema::unknown_keywords(&other.schema, &at, &mut wrong);
+        }
         if !self.schema.is_object() {
             wrong.push("schema: must be a mapping".to_string());
         }

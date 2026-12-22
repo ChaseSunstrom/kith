@@ -181,7 +181,7 @@ async fn held(url: &reqwest::Url) -> Fallible<reqwest::Client> {
 
 /// GET `url` as `web` does: with its client, or, `outward`, hop by hop through [`held`]
 /// ones (five at most, never from https to less, the `token`, an `Authorization` header's
-/// value (a Bearer or a Basic one), only to the first host).
+/// value (a Bearer or a Basic one), only to the first origin).
 async fn get(web: &Web, url: &str, accept: &str, token: Option<&str>) -> Fallible<reqwest::Response> {
     let authorized = |request: reqwest::RequestBuilder, token: Option<&str>| match token {
         Some(token) => request.header("accept", accept).header("authorization", token),
@@ -205,7 +205,7 @@ async fn get(web: &Web, url: &str, accept: &str, token: Option<&str>) -> Fallibl
         if url.scheme() == "https" && to.scheme() != "https" {
             return Err(format!("a redirect from https to {to}"));
         }
-        if to.host_str() != url.host_str() {
+        if to.origin() != url.origin() {
             token = None;
         }
         url = to;
@@ -1527,6 +1527,32 @@ mod tests {
         assert_eq!(blob.as_slice(), BLOB);
         let reached = reached.lock().unwrap().clone();
         assert!(reached.is_empty(), "the login was sent to another realm: {reached:?}");
+    }
+
+    /// What a registry is told is told to its own origin: a redirect to another port of the same host is
+    /// followed without it.
+    #[tokio::test]
+    async fn a_redirect_to_another_port_gets_no_login() {
+        crate::sources::LOOPBACK_IS_OUTSIDE.set(true);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let manifest = manifest(0);
+        let (other, _) = headed(move |_, _, authorization| {
+            log.lock().unwrap().push(authorization.to_string());
+            (200, vec![], BLOB.to_vec())
+        })
+        .await;
+        let (port, _) = headed(move |_, path, authorization| match path {
+            _ if authorization != basic(&ann()) => (401, vec!["www-authenticate: Basic realm=\"fake\"".into()], vec![]),
+            _ if path.contains("/manifests/") => (200, vec![], manifest.clone()),
+            _ => (307, vec![format!("location: http://127.0.0.1:{other}/blob")], vec![]),
+        })
+        .await;
+        let (blob, _) = pull_as(&url(port), "pkg", "1.0.0", true, Some(&ann())).await.unwrap();
+        assert_eq!(
+            (blob.as_slice(), seen.lock().unwrap().as_slice()),
+            (BLOB, &[String::new()][..])
+        );
     }
 
     /// A push with a login gives it to the registry's own token service, or to the registry where

@@ -1211,8 +1211,12 @@ impl Backend {
         url: &str,
         mut asked: serde_json::Value,
     ) -> Result<T, String> {
-        if let (Backend::Daemon(_), Some(login)) = (self, logins::login(url)) {
-            asked["login"] = serde_json::json!(login);
+        if let Backend::Daemon(kithd) = self {
+            // (This machine's own registry is another one on the node that is asked.)
+            let there = matches!(kithd.route, Route::Node { .. }) && logins::on_this_machine(url);
+            if let Some(login) = (!there).then(|| logins::login(url)).flatten() {
+                asked["login"] = serde_json::json!(login);
+            }
         }
         match self {
             Backend::Local(_) => fail("a registry is reached through kithd: not with --store"),

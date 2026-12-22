@@ -41,8 +41,15 @@ use std::sync::{Arc, Mutex};
 /// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], 5 after
 /// [`Command::MarkTimed`], 6 after [`Command::MarkGuarded`], 7 after [`Command::MarkWitnessed`],
 /// 8 after [`Command::MarkHooks`], 9 after [`Command::MarkRegistration`],
-/// 10 after [`Command::MarkDrain`] and 11 after [`Command::MarkMoves`].
-pub const FORMAT: u32 = 11;
+/// 10 after [`Command::MarkDrain`], 11 after [`Command::MarkMoves`] and 12 after
+/// [`Command::MarkFiles`].
+pub const FORMAT: u32 = 12;
+
+/// The first format in which a Package's file may be a blob (`kith_packages::kept`), and in which the
+/// fields that came with it are taken: a Source's `credentials` and `git.signers`, a KindDefinition's
+/// `statusSchema` and `versions`. A build before it renders the one as text and refuses the others at
+/// apply, so its store would part from the rest.
+pub const KEPT_FILES: u32 = 12;
 
 /// The first format in which a node says how far a VM's move is (`migrations` of a Workload), and
 /// whether it can keep a guest's memory encrypted (`confidential` of its Node).
@@ -64,7 +71,8 @@ pub const HOOKS_FORMAT: u32 = 8;
 /// The format that brings the rules of format 6 into force ([`Command::MarkGuarded`]).
 pub const GUARDED: u32 = 6;
 
-/// The format `store` is written in: 11 once nodes say how VMs move,
+/// The format `store` is written in: 12 once a Package's file may be a blob,
+/// 11 once nodes say how VMs move,
 /// 10 once it verifies signed drains,
 /// 9 once it admits roaming Nodes in one write,
 /// 8 once it runs a Release's delete hooks ([`Command::MarkHooks`]),
@@ -77,6 +85,9 @@ pub const GUARDED: u32 = 6;
 /// 2 once it keeps when each resource was first made (an older build would drop that, and
 /// order by what is left), 1 before.
 pub fn format_of(store: &Store) -> u32 {
+    if store.kept_files() {
+        return KEPT_FILES;
+    }
     if store.moves() {
         return MOVES;
     }
@@ -276,6 +287,8 @@ pub enum Command {
     MarkRegistration,
     /// Format 11. A node may say how far a VM's move is, once every member takes that word.
     MarkMoves,
+    /// Format 12. A Package's big file may be a blob, once every member reads one kept so.
+    MarkFiles,
     /// Admit signed drains once all members know the operation.
     MarkDrain,
     /// A new roaming Node with its initial status and public key print.
@@ -393,6 +406,7 @@ pub fn came_in(command: &Command) -> u32 {
         Command::MarkRegistration | Command::Register { .. } => REGISTRATION,
         Command::MarkDrain => SIGNED_DRAIN,
         Command::MarkMoves => MOVES,
+        Command::MarkFiles => KEPT_FILES,
     }
 }
 
@@ -690,6 +704,11 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
         }
         Command::Register { node, at } => register(store, *node, at),
+        Command::MarkFiles => {
+            run(store, Command::MarkMoves)?;
+            store.mark_files();
+            Ok(Done::Nothing)
+        }
         Command::MarkMoves => {
             run(store, Command::MarkDrain)?;
             store.mark_moves();
@@ -898,6 +917,7 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
         | Command::MarkRegistration
         | Command::MarkDrain
         | Command::MarkMoves
+        | Command::MarkFiles
         | Command::Register { .. }
         | Command::DeleteNow { .. }
         | Command::DeleteVolume { .. } => Vec::new(),

@@ -153,8 +153,19 @@ pub fn holders<'a>(name: &str, nodes: &[&'a str], copies: usize) -> Vec<&'a str>
 
 /// A new Blob comes of putting its bytes, never of an apply: whoever could write one for
 /// a name it has only heard of could read, through it, bytes put in a namespace it may
-/// not read.
+/// not read. And no apply says whether a Blob is a Package's: only [`spill`] does.
 pub fn put_first(store: &kith_api::store::Store, resources: &[kith_api::Resource]) -> Result<(), String> {
+    let marked = |blob: &kith_api::Resource| blob.metadata.annotations.contains_key(SPILLED);
+    let blobs = || resources.iter().filter(|resource| resource.kind == "Blob");
+    // (One that no Package keeps any more, and that is not swept yet, may become its writer's.)
+    let turned = |blob: &&kith_api::Resource| match store.get(&blob.key()).is_some_and(marked) {
+        true => !marked(blob) && kept_for(store, &blob.key()).is_some(),
+        false => marked(blob),
+    };
+    if let Some(blob) = blobs().find(turned) {
+        let key = blob.key();
+        return Err(format!("{key}: the annotation {SPILLED} is kithd's: leave it as it is"));
+    }
     let new = |resource: &&kith_api::Resource| resource.kind == "Blob" && store.get(&resource.key()).is_none();
     match resources.iter().find(new) {
         Some(blob) => Err(format!(
@@ -171,13 +182,44 @@ const SPILL_MIN: usize = 64 << 10;
 const SYSTEM: &str = "kith-system";
 /// Marks a Blob [`spill`] made: the ones [`sweep`] takes away.
 const SPILLED: &str = "kith.dev/spilled";
-/// Held for reading while a Package that names blobs goes into the log, and alone by [`sweep`]: it
-/// takes away no blob a Package on its way names.
+/// How long the other voters get to take the files of a Package before its entry is made.
+const HANDED: Duration = Duration::from_secs(5);
+/// Held for reading while a Package that names blobs goes into the log, and alone by [`sweep`], which
+/// takes away no blob a Package on its way names, and by [`put`] in [`SYSTEM`].
 static SPILLING: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-/// The blob a Package's file is kept as, where its text is `blob:NAME`.
+/// The blob a Package's file is kept as, where one stands for its text.
 pub(crate) fn reference(text: &str) -> Option<&str> {
-    text.strip_prefix("blob:").filter(|name| named(name))
+    kith_packages::artifact::kept(text).filter(|name| named(name))
+}
+
+/// Is there a Blob `name` that [`spill`] made? What a Package names is read from no other.
+fn spilled(store: &kith_api::store::Store, name: &str) -> bool {
+    let blob = store.get(&format!("Blob/{SYSTEM}/{name}"));
+    blob.is_some_and(|blob| blob.metadata.annotations.contains_key(SPILLED))
+}
+
+/// The Package that keeps a file as the Blob `key`, in a revision of it kept here.
+fn kept_for(store: &kith_api::store::Store, key: &str) -> Option<String> {
+    let name = key.strip_prefix("Blob/")?.strip_prefix(SYSTEM)?.strip_prefix('/')?;
+    let names = |package: &&kith_api::Resource| {
+        let mut kept = store.history(&package.key()).into_iter().flatten();
+        kept.any(|was| references(&was.resource).any(|(_, kept)| kept == name))
+    };
+    if !spilled(store, name) {
+        return None;
+    }
+    store.list(Some("Package")).find(names).map(kith_api::Resource::key)
+}
+
+/// May the Blob `key` be deleted? Not one that holds a Package's file: that goes with the Package.
+pub fn deletable(store: &kith_api::store::Store, key: &str) -> Result<(), String> {
+    match kept_for(store, key) {
+        Some(package) => Err(format!(
+            "{key} holds a file of {package}, in a revision of it kept here: it goes once none is"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The files of a Package, by path.
@@ -233,14 +275,17 @@ impl Spilled {
 }
 
 /// `command` as the leader puts it in the log: each big file of a Package it applies becomes a blob
-/// on this node, with `blob:NAME` in its place and the Blob in the same entry, so that neither is
-/// ever there without the other. As it came on a node that does not lead (which sends on what it was
-/// given), and also
+/// on this node, with the name of it in its place and the Blob in the same entry, so that neither is
+/// ever there without the other. The entry is made once a majority of the voters has the file
+/// ([`handed`]), as a majority has every other write that was answered. As it came on a node that does
+/// not lead (which sends on what it was given), and also
 ///
 /// - an entry somebody signed: every node holds it to what was signed;
 /// - a Package with an owner ([`spills`]);
 /// - a file whose Blob a user put here, who may take it away;
-/// - all of it, until every member reads the format of the first builds that read a file kept so.
+/// - all of it, while no majority takes the files;
+/// - all of it, until every member reads a file kept so ([`kith_store::KEPT_FILES`]): an older one
+///   that led would stop at it.
 pub(crate) async fn spill(shared: &Shared, command: Command) -> Result<(Command, Spilled), String> {
     let touched = |package: &kith_api::Resource| spills(package) || references(package).next().is_some();
     let leads = {
@@ -254,7 +299,7 @@ pub(crate) async fn spill(shared: &Shared, command: Command) -> Result<(Command,
     let held = SPILLING.read().await;
     let read_by_all = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        crate::own_writes::decided_at(&state.store, kith_store::REGISTRATION)
+        crate::own_writes::decided_at(&state.store, kith_store::KEPT_FILES)
     };
     // Each file kept: its Package's place in `resources`, its path, and its blob's name and size.
     let mut kept: Vec<(usize, String, String, u64)> = Vec::new();
@@ -273,14 +318,28 @@ pub(crate) async fn spill(shared: &Shared, command: Command) -> Result<(Command,
             Ok::<_, String>((resources, kept))
         });
         (resources, kept) = written.await.map_err(|e| e.to_string())??;
+        let names: BTreeSet<&str> = kept.iter().map(|(_, _, name, _)| name.as_str()).collect();
+        if !handed(shared, &names).await {
+            kept.clear();
+        }
     }
+    let copies = shared
+        .raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .count()
+        / 2
+        + 1;
     let mut added = BTreeSet::new();
     let state = shared.store.lock().expect("a handler panicked holding the store");
     let key = |name: &str| format!("Blob/{SYSTEM}/{name}");
     // (`references_kept` was asked before the sweep was held off: the last revision that named the
     // blob may have gone since, and the blob with it.)
     let mut named = resources.iter().flat_map(references);
-    if let Some((path, name)) = named.find(|(_, name)| state.store.get(&key(name)).is_none()) {
+    if let Some((path, name)) = named.find(|(_, name)| !spilled(&state.store, name)) {
         return Err(format!("{path}: the blob {name} is gone: push the file's text"));
     }
     drop(named);
@@ -291,17 +350,88 @@ pub(crate) async fn spill(shared: &Shared, command: Command) -> Result<(Command,
                 let blob = json!({
                     "apiVersion": "kith.dev/v1", "kind": "Blob",
                     "metadata": { "name": name, "namespace": SYSTEM, "annotations": { SPILLED: "true" } },
-                    "spec": { "size": size },
+                    "spec": { "size": size, "copies": copies.max(COPIES) },
                 });
                 resources.push(serde_json::from_value(blob).map_err(|e| e.to_string())?);
             }
             _ => {}
         }
-        resources[place].spec["files"][&path] = format!("blob:{name}").into();
+        resources[place].spec["files"][&path] = kith_packages::artifact::kept_as(&name).into();
     }
     drop(state);
     let held = Some(held);
     Ok((Command::Apply { resources, at }, Spilled { added, _held: held }))
+}
+
+/// Give the files `names`, which are here, to the other voters: has a majority them then, this node
+/// counted? (Of the old voters and of the new while the voters change.) One that holds more than its
+/// share lets go of it once those that should hold it do, as of any blob.
+async fn handed(shared: &Shared, names: &BTreeSet<&str>) -> bool {
+    let metrics = shared.raft.metrics().borrow().clone();
+    let membership = metrics.membership_config.membership();
+    let mut have = BTreeSet::from([metrics.id]);
+    let enough = |have: &BTreeSet<kith_store::NodeId>| {
+        let of = |voters: &BTreeSet<_>| voters.intersection(have).count() > voters.len() / 2;
+        membership.get_joint_config().iter().all(of)
+    };
+    let dir = dir(shared);
+    let others = membership.voter_ids().filter(|id| *id != metrics.id);
+    let mut giving: futures_util::stream::FuturesUnordered<_> = others
+        .map(|id| {
+            let (dir, address) = (&dir, membership.get_node(&id).map(|node| &node.addr));
+            async move {
+                let (client, _) = crate::raft::to_voter(shared, id).ok()?;
+                for name in names {
+                    let bytes = tokio::fs::read(dir.join(name)).await.ok()?;
+                    let url = format!("https://{}/v1/blob-copy/{name}", address?);
+                    let answer = client.put(url).body(bytes).send().await.ok()?;
+                    answer.error_for_status().ok()?;
+                }
+                Some(id)
+            }
+        })
+        .collect();
+    let given = async {
+        while !names.is_empty() && !enough(&have) {
+            match giving.next().await {
+                Some(gave) => have.extend(gave),
+                None => return false,
+            }
+        }
+        true
+    };
+    tokio::time::timeout(HANDED, given).await.unwrap_or(false)
+}
+
+/// `PUT /v1/blob-copy/NAME` (control nodes only): the bytes, kept here under their name. The leader
+/// gives them so ([`handed`]); with no Blob after ten minutes they go as any file no Blob names.
+pub async fn take(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    UrlPath(name): UrlPath<String>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let control = match &peer.subject {
+        Some(crate::pki::Subject::Node(node, ..)) => {
+            let state = shared.store.lock().expect("a handler panicked holding the store");
+            !crate::access::is_worker(&state.store, node)
+        }
+        _ => false,
+    };
+    if !control || !named(&name) {
+        let why = "a control node gives another a blob, by its name";
+        return (StatusCode::FORBIDDEN, why).into_response();
+    }
+    let dir = dir(&shared);
+    let kept = tokio::task::spawn_blocking(move || {
+        let mut incoming = Incoming::new(&dir).map_err(|e| e.to_string())?;
+        incoming.write(&bytes).map_err(|e| e.to_string())?;
+        incoming.keep(Some(&name)).map(drop)
+    });
+    match kept.await.map_err(|e| e.to_string()).and_then(|kept| kept) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(why) => (StatusCode::INTERNAL_SERVER_ERROR, why).into_response(),
+    }
 }
 
 /// The Blobs [`spill`] made that no kept revision of a Package names any more.
@@ -361,7 +491,15 @@ pub async fn sweep(shared: &Shared) {
 pub(crate) async fn read_files(shared: &Shared, files: &mut BTreeMap<String, String>) -> Result<(), String> {
     for (path, text) in files {
         let Some(name) = reference(text) else { continue };
-        let read = match here(shared, &format!("Blob/{SYSTEM}/{name}")).await {
+        let ours = {
+            let state = shared.store.lock().expect("a handler panicked holding the store");
+            spilled(&state.store, name)
+        };
+        let read = match ours {
+            true => here(shared, &format!("Blob/{SYSTEM}/{name}")).await,
+            false => Err(format!("{name} is no blob of a Package's file here")),
+        };
+        let read = match read {
             Ok(file) => tokio::fs::read_to_string(file).await.map_err(|e| e.to_string()),
             Err(why) => Err(why),
         };
@@ -1319,6 +1457,21 @@ pub async fn put(
         {
             return Err(ApiError::Store(full));
         }
+    }
+    // (The same bytes as a Package's file: an apply over its Blob would make it the user's, who may
+    // take it away. Asked with no Package on its way.)
+    let _alone = match namespace == SYSTEM {
+        true => Some(SPILLING.write().await),
+        false => None,
+    };
+    let key = format!("Blob/{namespace}/{}", incoming.name());
+    let package = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        kept_for(&state.store, &key)
+    };
+    if let Some(package) = package {
+        let why = format!("{key} holds a file of {package} already: put these bytes in another namespace");
+        return Err(ApiError::Store(Error::Conflict(why)));
     }
     let kept = tokio::task::spawn_blocking(move || incoming.keep(None)).await;
     let (name, size) = kept.map_err(|e| io(e.to_string()))?.map_err(io)?;
@@ -2753,6 +2906,61 @@ mod tests {
             .collect()
     }
 
+    /// Every member reads a file kept as a blob from format 12 on: before its mark none is made, for a
+    /// build of an earlier format that led would stop at it.
+    #[tokio::test]
+    async fn no_file_is_a_blob_before_every_member_reads_one() {
+        let (shared, _dir) = shared_with_blobs("spill-before", &[]).await;
+        let text = "e".repeat(SPILL_MIN);
+        for mark in [Command::MarkRegistration, Command::MarkDrain, Command::MarkMoves] {
+            shared.write_at(mark).await.unwrap();
+            shared.submit(apply(package("1.0.0", &text))).await.unwrap();
+            assert_eq!(big_of(&shared), text);
+        }
+        shared.write_at(Command::MarkFiles).await.unwrap();
+        shared.submit(apply(package("1.0.0", &text))).await.unwrap();
+        assert!(reference(&big_of(&shared)).is_some());
+    }
+
+    /// The Blob that holds a Package's file is the Package's: nobody deletes it, nor makes it theirs by
+    /// putting the same bytes, while a kept revision names it; and no other blob is read for a file.
+    #[tokio::test]
+    async fn a_blob_of_a_packages_file_is_the_packages() {
+        let (shared, _dir) = shared_with_blobs("spill-held", &[]).await;
+        shared.write_at(Command::MarkFiles).await.unwrap();
+        let text = "h".repeat(SPILL_MIN);
+        shared.submit(apply(package("1.0.0", &text))).await.unwrap();
+        let key = format!("Blob/{SYSTEM}/{}", name_of(text.as_bytes()));
+        {
+            let state = shared.store.lock().unwrap();
+            let blob = state.store.get(&key).unwrap().clone();
+            let mut turned = blob.clone();
+            turned.metadata.annotations.clear();
+            put_first(&state.store, &[blob]).unwrap();
+            assert!(put_first(&state.store, &[turned]).is_err_and(|why| why.contains(SPILLED)));
+        }
+        let delete = |key: &str| Command::Delete { key: key.into() };
+        for who in [None, Some(&Caller::Admin)] {
+            let refused = shared.submit_as(delete(&key), who).await;
+            assert!(
+                matches!(&refused, Err(Error::Invalid(why)) if why.contains("Package/web")),
+                "{refused:?}"
+            );
+        }
+        let refused = upload(&shared, SYSTEM, Body::from(text.clone())).await.unwrap_err();
+        assert!(refused.contains("Package/web"), "{refused}");
+        // (In a namespace of one's own the same bytes are one's own.)
+        upload(&shared, "default", Body::from(text.clone())).await.unwrap();
+        shared.submit(delete("Package/web")).await.unwrap();
+        sweep(&shared).await;
+        assert_eq!(blobs(&shared).len(), 1, "the one in default");
+
+        let other = upload(&shared, SYSTEM, Body::from("a user's")).await.unwrap();
+        let named = kith_packages::artifact::kept_as(other["name"].as_str().unwrap());
+        let refused = read_files(&shared, &mut BTreeMap::from([("big".into(), named)])).await;
+        assert!(refused.is_err_and(|why| why.contains("no blob of a Package's file")));
+    }
+
     /// A Package's big file is a blob once every member reads one kept so, its writer is told of the
     /// Package alone, a render reads the file's text back, and the blob goes with the last kept
     /// revision that names it, not before (T-1022).
@@ -2761,14 +2969,7 @@ mod tests {
         let (shared, _dir) = shared_with_blobs("spill", &[]).await;
         let (first, second) = ("x".repeat(SPILL_MIN), "y".repeat(SPILL_MIN));
         let write = |command| shared.submit_as(command, Some(&Caller::Admin));
-        {
-            let state = shared.store.lock().unwrap();
-            assert!(!crate::own_writes::decided_at(&state.store, kith_store::REGISTRATION));
-        }
-        write(apply(package("0.9.0", &first))).await.unwrap();
-        assert_eq!(big_of(&shared), first, "an older member would render the blob's name");
-
-        shared.write_at(Command::MarkRegistration).await.unwrap();
+        shared.write_at(Command::MarkFiles).await.unwrap();
         let told = write(apply(package("1.0.0", &first))).await.unwrap();
         let kith_store::Done::Changes(changes) = told else {
             panic!("an apply is answered with its changes");
@@ -2776,7 +2977,7 @@ mod tests {
         let keys: Vec<String> = changes.iter().map(|change| change.after.key()).collect();
         assert_eq!(keys, ["Package/web"]);
         let name = name_of(first.as_bytes());
-        assert_eq!(big_of(&shared), format!("blob:{name}"));
+        assert_eq!(big_of(&shared), kith_packages::artifact::kept_as(&name));
         assert_eq!(blobs(&shared), BTreeSet::from([name.clone()]));
 
         let mut read = BTreeMap::from([("big".to_string(), big_of(&shared)), ("small".into(), "small".into())]);
@@ -2787,9 +2988,9 @@ mod tests {
         write(apply(package("1.0.1", &second))).await.unwrap();
         sweep(&shared).await;
         assert_eq!(blobs(&shared).len(), 2);
-        let back = package("1.0.0", &format!("blob:{name}"));
+        let back = package("1.0.0", &kith_packages::artifact::kept_as(&name));
         write(apply(back)).await.unwrap();
-        assert_eq!(big_of(&shared), format!("blob:{name}"));
+        assert_eq!(big_of(&shared), kith_packages::artifact::kept_as(&name));
 
         shared
             .submit(Command::Delete {
@@ -2800,7 +3001,8 @@ mod tests {
         sweep(&shared).await;
         assert_eq!(blobs(&shared), BTreeSet::new(), "nothing names them any more");
         // And a file whose blob is gone says so instead of being rendered as its name.
-        let refused = read_files(&shared, &mut BTreeMap::from([("big".into(), format!("blob:{name}"))])).await;
+        let named = kith_packages::artifact::kept_as(&name);
+        let refused = read_files(&shared, &mut BTreeMap::from([("big".into(), named)])).await;
         assert!(refused.is_err_and(|why| why.contains("cannot be read")));
     }
 
@@ -2809,11 +3011,11 @@ mod tests {
     #[tokio::test]
     async fn a_package_names_no_blob_but_its_own_and_relies_on_none_of_a_users() {
         let (shared, _dir) = shared_with_blobs("spill-own", &[]).await;
-        shared.write_at(Command::MarkRegistration).await.unwrap();
+        shared.write_at(Command::MarkFiles).await.unwrap();
         let text = "z".repeat(SPILL_MIN);
         let put = upload(&shared, SYSTEM, Body::from(text.clone())).await.unwrap();
         let name = put["name"].as_str().unwrap().to_string();
-        let named = package("1.0.0", &format!("blob:{name}"));
+        let named = package("1.0.0", &kith_packages::artifact::kept_as(&name));
         let refused = shared.submit_as(apply(named), Some(&Caller::Admin)).await;
         assert!(
             matches!(&refused, Err(Error::Invalid(why)) if why.contains("names the blob")),
@@ -2832,7 +3034,7 @@ mod tests {
     #[tokio::test]
     async fn a_signed_or_an_owned_package_keeps_its_text() {
         let (shared, _dir) = shared_with_blobs("spill-as-is", &[]).await;
-        shared.write_at(Command::MarkRegistration).await.unwrap();
+        shared.write_at(Command::MarkFiles).await.unwrap();
         let text = "s".repeat(SPILL_MIN);
         let signed = Command::Signed {
             proposed_at: None,

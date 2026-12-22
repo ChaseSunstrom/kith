@@ -574,6 +574,7 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
             && marks.get(&9) == Some(&"MarkRegistration")
             && marks.get(&10) == Some(&"MarkDrain")
             && marks.get(&11) == Some(&"MarkMoves")
+            && marks.get(&12) == Some(&"MarkFiles")
             && marks.keys().copied().eq(2..=kith_store::FORMAT)
     };
     let marked = |node: &Node| running_log_entries(node).is_some_and(|log| complete(&log));
@@ -803,6 +804,83 @@ fn the_store_survives_its_leader() {
     wait_for("alpha to be ready again", || {
         states(&alpha) == ["ready", "ready", "ready"]
     });
+}
+
+/// A Package's big file, pushed at a node that does not lead, is a blob every node knows and most
+/// voters hold when the push is answered: so when the leader dies without a word right then, the
+/// next one renders the file's text, and never the name of the blob (T-1022).
+/// (Not behind KITH_E2E: it pulls nothing.)
+#[test]
+fn a_packages_big_file_outlives_the_leader() {
+    let test = "spill";
+    let mut alpha = Node::start(test, "alpha", &[]);
+    wait_for("alpha to list itself", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let join = |name: &str| {
+        let token = alpha.ok(&["node", "token"]);
+        Node::start(test, name, &["--join", &alpha.address(), "--token", token.trim()])
+    };
+    let (beta, gamma) = (join("beta"), join("gamma"));
+    wait_for("three voters", || {
+        [&alpha, &beta, &gamma].iter().all(|node| {
+            let status = node.kith(&["node", "status"]).1;
+            status.contains("voters:    alpha, beta, gamma") && status.contains("leader:    alpha")
+        })
+    });
+    wait_for("the format of kept files", || {
+        running_log_entries(&alpha).is_some_and(|log| log.contains("\"MarkFiles\""))
+    });
+
+    let package = gamma.dir.join("web");
+    std::fs::create_dir_all(package.join("templates")).unwrap();
+    std::fs::write(package.join("package.yaml"), "name: web\nversion: 1.0.0\n").unwrap();
+    let text = format!(
+        "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: rendered }}\nspec: {{ data: {{ a: '{}' }} }}\n",
+        "x".repeat(70 << 10)
+    );
+    std::fs::write(package.join("templates/big.yaml"), &text).unwrap();
+    gamma.ok(&["package", "push", "web"]);
+    let holders = |nodes: &[&Node]| {
+        let holds = |node: &&&Node| store_blob(node, text.as_bytes());
+        nodes.iter().filter(holds).count()
+    };
+    let held = holders(&[&alpha, &beta, &gamma]);
+    assert!(held >= 2, "{held} of 3 voters hold the file when the push is answered");
+
+    let _ = Command::new("kill")
+        .args(["-9", &alpha.child.id().to_string()])
+        .stderr(Stdio::null())
+        .status();
+    let _ = alpha.child.wait();
+    let named = beta.ok(&["get", "package/web-1.0.0", "-o", "yaml"]);
+    assert!(named.contains("this_text_is_kept_as_a_blob") && !named.contains("xxxxxxxx"));
+    let release = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: r }\nspec: { package: { name: web } }\n";
+    std::fs::write(beta.dir.join("release.yaml"), release).unwrap();
+    wait_for("a leader without alpha", || {
+        beta.kith(&["apply", "-f", "release.yaml"]).0 == 0
+    });
+    wait_for("the file's text rendered", || {
+        gamma
+            .kith(&["get", "configmap/rendered", "-o", "yaml"])
+            .1
+            .contains(&"x".repeat(70 << 10))
+    });
+}
+
+/// Is a file of exactly `bytes` among the blobs of `node`?
+fn store_blob(node: &Node, bytes: &[u8]) -> bool {
+    let mut dirs = vec![node.dir.join("state/blobs")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match entry.path() {
+                path if path.is_dir() => dirs.push(path),
+                path if std::fs::read(&path).is_ok_and(|held| held == bytes) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// A forget of key `id` typed at `at`, signed with `code` (the cluster's duress code): the nonce

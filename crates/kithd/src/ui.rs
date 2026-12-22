@@ -218,7 +218,21 @@ fn kinds(store: &Store, grants: &Grants) -> Vec<Value> {
         if let Some(status) = spec.get("statusSchema") {
             schema["properties"]["status"] = status.clone();
         }
+        // (The form of a resource of another version is drawn from that one's schema.)
+        let others = spec["versions"].as_array().into_iter().flatten().map(|other| {
+            let version = format!(
+                "{}/{}",
+                spec["group"].as_str().unwrap_or_default(),
+                other["version"].as_str().unwrap_or_default()
+            );
+            let mut schema = schema.clone();
+            schema["properties"]["apiVersion"] = json!({ "const": version });
+            schema["properties"]["spec"] = other["schema"].clone();
+            (version, schema)
+        });
+        let others: serde_json::Map<String, Value> = others.collect();
         Some(json!({
+            "versions": others,
             "kind": spec["kind"], "apiVersion": version, "namespaced": spec["namespaced"] != false,
             "about": version, "schema": schema, "columns": spec["columns"].as_array().cloned().unwrap_or_default(),
             "definition": definition.key(), "may": may,
@@ -345,6 +359,21 @@ mod tests {
         assert_eq!(hers[1]["may"], json!(["get", "list", "apply"]));
         // For one with no Role: nothing.
         assert!(kinds(&store, &Grants::of(&Caller::Identity("mallory".into()), &store)).is_empty());
+    }
+
+    /// A kind of several versions gives a form for each, by the apiVersion a resource of it has.
+    #[test]
+    fn ui_schemas_have_each_version_of_a_kind() {
+        let two = format!("{GAME}  versions:\n    - {{ version: v2, schema: {{ type: object, required: [maps] }} }}\n");
+        let store = store(&two);
+        let all = kinds(&store, &Grants::of(&Caller::Admin, &store));
+        let game = all.last().unwrap();
+        assert_eq!(game["schema"]["properties"]["spec"]["required"], json!(["map"]));
+        let other = &game["versions"]["games.example.com/v2"];
+        assert_eq!(other["properties"]["spec"]["required"], json!(["maps"]));
+        assert_eq!(other["properties"]["apiVersion"]["const"], "games.example.com/v2");
+        assert!(other["$defs"]["Metadata"].is_object());
+        assert_eq!(game["versions"].as_object().unwrap().len(), 1);
     }
 
     #[test]

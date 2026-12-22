@@ -679,6 +679,36 @@ fn api_asks(store: &Store, resources: &[Resource]) -> Result<(), String> {
     access::control_stays(store, &nodes)
 }
 
+/// Fields that came with a store format are taken from its mark on: a member that has not been updated
+/// refuses them when it applies the entry, and its store would part from the others'.
+fn understood(store: &Store, resources: &[Resource]) -> Result<(), String> {
+    const NEW: [(&str, &str); 4] = [
+        ("Source", "/credentials"),
+        ("Source", "/git/signers"),
+        ("KindDefinition", "/statusSchema"),
+        ("KindDefinition", "/versions"),
+    ];
+    if crate::own_writes::decided_at(store, kith_store::KEPT_FILES) {
+        return Ok(());
+    }
+    let new = |resource: &Resource, (kind, at): &(&str, &str)| {
+        resource.kind == *kind && resource.spec.pointer(at).is_some_and(|value| !value.is_null())
+    };
+    for resource in resources {
+        if let Some((_, at)) = NEW.iter().find(|field| new(resource, field)) {
+            return Err(format!(
+                "{}: spec{} can be used only after every node is updated: one that is not would refuse it (the store \
+                 is in format {}, and the field comes with format {})",
+                resource.key(),
+                at.replace('/', "."),
+                kith_store::format_of(store),
+                kith_store::KEPT_FILES,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What every write of `resources` is asked, whichever way it comes in: a dry run (`plan`) and the
 /// write itself (`submit_as`) both ask it, so a dry run refuses what the apply refuses, in the same
 /// words (`prefix`: this cluster's, the one its Services' addresses are drawn from).
@@ -687,6 +717,8 @@ pub(crate) fn admissible(
     resources: &[Resource],
     prefix: Option<std::net::Ipv6Addr>,
 ) -> Result<(), String> {
+    understood(store, resources)?;
+    crate::blobs::references_kept(store, resources)?;
     crate::exits::admitted(store, resources)?;
     crate::ingress::lan_admitted(store, resources)?;
     crate::pods::unshared(store, resources)?;
@@ -2043,6 +2075,61 @@ spec: {size: 1Gi}
         assert_eq!(done.after.metadata.revision, Some(5));
         assert_eq!(done.after.spec, first.spec);
         assert_eq!(head(&shared).metadata.revision, Some(5));
+    }
+
+    /// The fields that came with a format are refused until its mark, however they come in and with what
+    /// to wait for: a member that is not updated refuses them at apply, and would keep another store.
+    #[tokio::test]
+    async fn new_fields_wait_for_every_node_to_be_updated() {
+        let dir = crate::scratch::Scratch::new("kithd-new-fields");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        shared.write_at(Command::MarkMoves).await.unwrap();
+        let read = |text: &str| vec![kith_api::Resource::from_source(text).unwrap().remove(0).unwrap()];
+        let source = |more: &str| {
+            let head = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: s }\n";
+            read(&format!(
+                "{head}spec: {{ git: {{ url: 'https://git.example/r', verifySignedCommits: true{more} }} }}\n"
+            ))
+        };
+        let kind = |more: &str| {
+            let head = "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: g }\n";
+            read(&format!(
+                "{head}spec: {{ group: g.example.com, version: v1, kind: G, schema: {{ type: object }}{more} }}\n"
+            ))
+        };
+        let login = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: s }\n\
+                     spec: { git: { url: 'https://git.example/r' }, credentials: { namespace: a, secret: b } }\n";
+        let new = [
+            (source(", signers: [k]"), "spec.git.signers"),
+            (read(login), "spec.credentials"),
+            (kind(", statusSchema: { type: object }"), "spec.statusSchema"),
+            (
+                kind(", versions: [{ version: v2, schema: { type: object } }]"),
+                "spec.versions",
+            ),
+        ];
+        // (What was there before the format is taken all the while.)
+        applied(&shared, &Caller::Admin, [source(""), kind("")].concat())
+            .await
+            .ok()
+            .unwrap();
+        for (resources, field) in &new {
+            let dry = plan(&shared, &Caller::Admin, resources.clone()).await.map(drop);
+            let done = applied(&shared, &Caller::Admin, resources.clone()).await.map(drop);
+            for said in [dry, done] {
+                let Err(ApiError::Store(Error::Invalid(why))) = said else {
+                    panic!("{field} was taken in format 11");
+                };
+                assert!(
+                    why.contains(field) && why.contains("after every node is updated"),
+                    "{why}"
+                );
+            }
+        }
+        shared.write_at(Command::MarkFiles).await.unwrap();
+        for (resources, field) in new {
+            assert!(applied(&shared, &Caller::Admin, resources).await.is_ok(), "{field}");
+        }
     }
 
     /// Below the guarded format a Delete of a Release with delete hooks removes it, as it did before

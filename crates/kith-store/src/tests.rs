@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 mod delete_hooks;
 mod drain;
+mod files;
 mod moves;
 mod register;
 
@@ -2432,6 +2433,7 @@ fn slot(command: &Command) -> usize {
         Command::Register { .. } => 19,
         Command::MarkDrain => 20,
         Command::MarkMoves => 21,
+        Command::MarkFiles => 22,
     }
 }
 
@@ -2443,7 +2445,7 @@ fn every_command_has_a_format() {
     // Raise this with each variant added: `samples` and `pinned` are typed by it, so a sample or
     // a pin missing after the raise is a compile error, and the set check below fails a sample
     // whose slot is not one of 0..VARIANTS.
-    const VARIANTS: usize = 22;
+    const VARIANTS: usize = 23;
     let one = || vec![("Config/default/a".to_string(), None)];
     let samples: [Command; VARIANTS] = [
         Command::Apply {
@@ -2489,6 +2491,7 @@ fn every_command_has_a_format() {
         register::request(),
         Command::MarkDrain,
         Command::MarkMoves,
+        Command::MarkFiles,
     ];
     let slots: std::collections::BTreeSet<usize> = samples.iter().map(slot).collect();
     let all: std::collections::BTreeSet<usize> = (0..VARIANTS).collect();
@@ -2504,7 +2507,7 @@ fn every_command_has_a_format() {
     assert!(samples.iter().all(|command| came_in(command) <= newest));
     // The format each sample came in, written out by hand in the order of `samples`: every
     // variant is held to its own number, not only the marks (a change to `came_in` alone fails).
-    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 8, 8, 9, 9, 10, 11];
+    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 8, 8, 9, 9, 10, 11, 12];
     for (sample, format) in samples.iter().zip(pinned) {
         assert_eq!(came_in(sample), format, "{sample:?} came in at another format");
     }
@@ -2571,7 +2574,7 @@ fn every_command_has_a_format() {
 fn every_command_keeps_its_meaning_in_each_format() {
     use serde_json::{Value, json};
     // (format, the marks that bring the store to it)
-    let states: [(u32, Vec<Command>); 11] = [
+    let states: [(u32, Vec<Command>); 12] = [
         (1, vec![]),
         (2, vec![Command::Mark]),
         (3, vec![Command::MarkSigned]),
@@ -2583,6 +2586,7 @@ fn every_command_keeps_its_meaning_in_each_format() {
         (9, vec![Command::MarkRegistration]),
         (10, vec![Command::MarkDrain]),
         (11, vec![Command::MarkMoves]),
+        (12, vec![Command::MarkFiles]),
     ];
     // Each row: a name, the command, and what it leaves for the store's format `n` (the signed
     // row is refused below 3 and at 5, where its proposal time is missing).

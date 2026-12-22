@@ -162,20 +162,25 @@ impl Shared {
     }
 
     /// May revision `to` of `key` come back? Its kind's admission is asked as for an apply;
-    /// what it would change is not changed (a rollback restores what was), what it refuses is.
-    pub async fn restorable(&self, key: &str, to: u64) -> Result<(), Error> {
+    /// what it would change is not changed (a rollback restores what was), what it refuses is. With
+    /// `held`, and a module that was asked: that revision, naming the one it was judged over, to be
+    /// applied in the rollback's place ([`Shared::judged`]).
+    pub async fn restorable(&self, key: &str, to: u64, held: bool) -> Result<Option<Resource>, Error> {
         let was = {
             let state = self.store.lock().expect("a handler panicked holding the store");
             let history = state.store.history(key).unwrap_or_default();
             let was = history.iter().find(|was| was.resource.metadata.revision == Some(to));
             was.map(|was| was.resource.clone())
         };
-        match was {
-            // (A KindDefinition's own modules ran when they were set: it comes back as it was.)
-            Some(was) if was.kind != "KindDefinition" => self.admitted(vec![was]).await.map(drop),
-            // (No such revision: the store says so.)
-            _ => Ok(()),
-        }
+        // (A KindDefinition's own modules ran when they were set: it comes back as it was. No such
+        // revision: the store says so.)
+        let Some(mut was) = was.filter(|was| was.kind != "KindDefinition") else {
+            return Ok(None);
+        };
+        (was.metadata.revision, was.status) = (None, None);
+        let judged = self.judged(vec![was.clone()], held).await?;
+        was.metadata.revision = judged.first().and_then(|judged| judged.metadata.revision);
+        Ok(was.metadata.revision.is_some().then_some(was))
     }
 }
 
@@ -626,12 +631,32 @@ mod tests {
         let held: Vec<_> = judged.iter().map(|resource| resource.metadata.revision).collect();
         assert_eq!(held, [Some(0), None]);
 
+        // Going back is judged so too: over what is there now, as it was and with nothing changed.
+        let back = shared
+            .restorable("GameServer/play/one", 1, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((back.metadata.revision, &back.spec["map"]), (Some(2), &json!("dust")));
+        write(vec![one("between")]).await.unwrap();
+        assert!(matches!(write(vec![back]).await, Err(Error::Conflict(_))));
+        let rollback = kith_store::Command::Rollback {
+            key: "GameServer/play/one".into(),
+            to: 1,
+            at: kith_api::store::now(),
+        };
+        let kith_store::Done::Changes(changes) = shared.submit(rollback).await.unwrap() else {
+            panic!("a rollback is answered with its change");
+        };
+        assert_eq!((changes.len(), &changes[0].after.spec["map"]), (1, &json!("dust")));
+        assert_eq!(revision(), Some(4));
+
         // Through the one door every write takes, many at once: each is written, none is a conflict.
         let writes = (0..8).map(|n| write(vec![one(&format!("map-{n}"))]));
         for done in futures_util::future::join_all(writes).await {
             done.unwrap();
         }
-        assert_eq!(revision(), Some(10));
+        assert_eq!(revision(), Some(12));
     }
 
     // (As the API writes it for the local socket.)

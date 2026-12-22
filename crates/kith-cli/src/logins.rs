@@ -40,6 +40,16 @@ fn registry(named: &str) -> &str {
     }
 }
 
+/// Is the registry `url` is in one of the machine that asks it?
+pub fn on_this_machine(url: &str) -> bool {
+    let host = registry(url);
+    let host = match host.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((v6, _)) => v6,
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(|ip: std::net::IpAddr| ip.is_loopback())
+}
+
 /// The user name and password that `config` (the file's text) holds for the registry `url` is in.
 fn login_in(config: &str, url: &str) -> Result<Option<(String, String)>, String> {
     let config: Value = serde_json::from_str(config).map_err(|e| e.to_string())?;
@@ -112,6 +122,18 @@ mod tests {
             assert!(said.contains(&format!("docker-credential-{helper}")), "{said}");
         }
         assert_eq!(login_in("{}", "oci://ghcr.example/x"), Ok(None));
+        for own in [
+            "localhost:5000",
+            "127.0.0.1",
+            "127.8.0.1:5000",
+            "[::1]:5000",
+            "LOCALHOST",
+        ] {
+            assert!(on_this_machine(&format!("oci://{own}/x")), "{own}");
+        }
+        for other in ["ghcr.example", "localhost.example", "192.0.2.1:5000", "[2001:db8::1]"] {
+            assert!(!on_this_machine(&format!("oci://{other}/x")), "{other}");
+        }
         assert!(login_in("not json", "oci://ghcr.example/x").is_err());
         for bad in ["YW5u", "a", "****", ""] {
             let config = format!(r#"{{ "auths": {{ "h": {{ "auth": "{bad}" }} }} }}"#);

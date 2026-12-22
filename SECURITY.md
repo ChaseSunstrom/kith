@@ -1563,7 +1563,22 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     no namespace, so a Role that names namespaces does not give it; and it is not on
     one Repository: whoever has it can have kithd ask any Repository there is.
   - A Source's writer is trusted for whatever its repository's authors push, up to the
-    writer's own rights.
+    writer's own rights. With `git.signers` it is trusted for what those keys signed and
+    no more: the commit that is applied is the one checked, by the leader. Who may write
+    the Source may change its signers. An older signed commit is still a signed one: who
+    controls the repository can put it back.
+  - A Source's `credentials` name a Secret that is read with its writer's rights, at each
+    fetch. The login goes to the server of the Source's own address, not to one it
+    redirects to. The node's git has it in its environment, which root there can read,
+    and not in its arguments, which everyone there can.
+  - The login `kith package push --to` and `pull` take from the user's own container tool
+    goes to kithd with that request, over the connection the request has, and from there to
+    the registry (its scheme, host and port) or the token service it names. It is not
+    stored. So the node that is asked sees it, as it sees the Package.
+  - A Package's file of 64 KiB or more is a Blob in `kith-system`: who may `get` Blobs
+    there can read it, without a right on Packages. It is as secret as the Package is, which
+    is not meant to hold any. Nobody can take the Blob away, or make it theirs, while a
+    kept revision of the Package names it.
   - A Package pushed by hand is rendered with no more than its pusher's rights, besides
     its Release's writer's: the API writes the pusher down on the Package as on a Release
     (name and key print, whatever the body said), and each render is asked for as the
