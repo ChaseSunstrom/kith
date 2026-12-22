@@ -531,7 +531,9 @@ pub(crate) fn refused(store: &Store, caller: &Caller, command: &Command) -> Opti
     let asks = match command {
         Command::Apply { resources, .. } => takes(store, resources),
         Command::Rollback { key, to, .. } => back_takes(store, key, *to),
-        Command::Delete { key } | Command::DeleteVolume { key } => vec![right_of(Verb::Delete, key)],
+        Command::Delete { key } | Command::DeleteVolume { key } | Command::DeleteNow { key } => {
+            vec![right_of(Verb::Delete, key)]
+        }
         // Only the request field can be written by an Identity. The
         // archive list and the outcome belong to the controller.
         Command::Patch { statuses }
@@ -777,12 +779,8 @@ async fn applied_as(
     // apply makes it again.
     {
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        let releases = resources.iter().filter(|resource| resource.kind == "Release");
-        let there = releases.filter_map(|resource| state.store.get(&resource.key()));
-        if let Some(live) = there.into_iter().find(|live| crate::releases::deleting(live)) {
-            let why = format!("{} is being deleted: apply it again once it is gone", live.key());
-            return Err(ApiError::Store(Error::Invalid(why)));
-        }
+        let taken = crate::releases::takes_apply(&state.store, &resources);
+        taken.map_err(|why| ApiError::Store(Error::Invalid(why)))?;
     }
     // (After the right is asked: what a refusal says of the store is for whoever may write to it.)
     {
@@ -1057,7 +1055,7 @@ async fn get_one(
 
 #[derive(Deserialize)]
 struct DeleteOptions {
-    /// Skip a Release's delete hooks: its deletion is finished before the Delete is asked.
+    /// Without a Release's delete hooks ([`Command::DeleteNow`]). Nothing for any other kind.
     #[serde(default)]
     now: bool,
 }
@@ -1068,41 +1066,43 @@ async fn delete(
     Path(key): Path<String>,
     Query(options): Query<DeleteOptions>,
 ) -> Reply<Resource> {
-    if options.now && key.starts_with("Release/") {
-        // (Asked as a Delete first: the finish is only set for one who may delete the Release.)
-        permit_key(&shared, &caller, Verb::Delete, &key)?;
-        let fields = serde_json::json!({ "deleting": true, "hooksFinished": true });
-        let statuses = vec![(key.clone(), fields.as_object().cloned().unwrap_or_default())];
-        shared
-            .submit(Command::Patch { statuses })
-            .await
-            .map_err(ApiError::Store)?;
-    }
-    deleted(&shared, &caller, key).await.map(Json)
+    removed(&shared, &caller, key, options.now).await.map(Json)
 }
 
 /// The command that deletes `key`, decided by the store alone (the entry is decided at apply with
 /// the store at its index, so a signed request derives the same command: `access_sign::derived`).
 /// A Volume at format 6 is a `DeleteVolume`, refused while a user mounts it; below format 6, or any
 /// other kind, a plain `Delete`. kithd's own deletes (prune, a claim that is gone, a controller's
-/// cleanup) stay plain `Delete`s, as before format 6: see the notes of K-22.
-pub(crate) fn delete_command(store: &Store, key: String) -> Command {
-    match key.starts_with("Volume/") && crate::own_writes::decided_at(store, kith_store::GUARDED) {
-        true => Command::DeleteVolume { key },
-        false => Command::Delete { key },
+/// cleanup) stay plain `Delete`s, as before format 6: see the notes of K-22. A Release `now` is a
+/// `DeleteNow` at format 8; below it a plain `Delete` runs no delete hooks either.
+pub(crate) fn delete_command(store: &Store, key: String, now: bool) -> Command {
+    let at = |format| crate::own_writes::decided_at(store, format);
+    match key.split('/').next() {
+        Some("Volume") if at(kith_store::GUARDED) => Command::DeleteVolume { key },
+        Some("Release") if now && at(kith_store::HOOKS_FORMAT) => Command::DeleteNow { key },
+        _ => Command::Delete { key },
     }
 }
 
 /// Delete the resource at `key` as `caller`, if it may: what `DELETE /v1/resources` does.
 pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) -> Result<Resource, ApiError> {
+    removed(shared, caller, key, false).await
+}
+
+/// [`deleted`], and with `now` (`?now=true`) a Release without its delete hooks: audited as that.
+async fn removed(shared: &Arc<Shared>, caller: &Caller, key: String, now: bool) -> Result<Resource, ApiError> {
     permit_key(shared, caller, Verb::Delete, &key)?;
     if let Some(node) = key.strip_prefix("Node/") {
         let Json(()) = read(shared, |store| {
             access::control_stays(store, &[(node, None)]).map_err(Error::Invalid)
         })?;
     }
-    let Json(command) = read(shared, |store| Ok::<_, Error>(delete_command(store, key.clone())))?;
-    match change(shared, caller, "delete", vec![key.clone()], command).await? {
+    let Json(command) = read(shared, |store| Ok::<_, Error>(delete_command(store, key.clone(), now)))?;
+    let what = match command {
+        Command::DeleteNow { .. } => format!("{key} --now (without its delete hooks)"),
+        _ => key,
+    };
+    match change(shared, caller, "delete", vec![what], command).await? {
         Done::Deleted(resource) => Ok(*resource),
         _ => Err(odd()),
     }
@@ -1762,14 +1762,17 @@ spec: {size: 1Gi}
         let release = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
         applied(&shared, &Caller::Admin, vec![release]).await.ok().unwrap();
         let key = "Release/shop/mine";
-        let has_hooks = serde_json::json!({ "deleteHooks": true }).as_object().unwrap().clone();
+        let has_hooks = serde_json::json!({ "deleteJobs": [{ "kind": "Job" }] })
+            .as_object()
+            .unwrap()
+            .clone();
         let statuses = vec![(key.to_string(), has_hooks)];
         shared.submit(Command::Patch { statuses }).await.ok().unwrap();
-        assert!(!kith_store::guarded(&shared.store.lock().unwrap().store));
+        assert!(kith_store::format_of(&shared.store.lock().unwrap().store) < kith_store::HOOKS_FORMAT);
         let gone = deleted(&shared, &Caller::Admin, key.into()).await.ok().unwrap();
         assert_eq!(
-            gone.status.as_ref().map(|status| &status["deleteHooks"]),
-            Some(&serde_json::json!(true))
+            gone.status.as_ref().map(|status| &status["deleteJobs"][0]["kind"]),
+            Some(&serde_json::json!("Job"))
         );
         assert!(
             shared.store.lock().unwrap().store.get(key).is_none(),
@@ -1786,7 +1789,10 @@ spec: {size: 1Gi}
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
         let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
         let key = "Release/shop/mine";
-        let with_hooks = serde_json::json!({ "deleteHooks": true }).as_object().unwrap().clone();
+        let with_hooks = serde_json::json!({ "deleteJobs": [{ "kind": "Job" }] })
+            .as_object()
+            .unwrap()
+            .clone();
         let release = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
         applied(&shared, &Caller::Admin, vec![release]).await.ok().unwrap();
         let statuses = vec![(key.to_string(), with_hooks)];
@@ -1806,6 +1812,41 @@ spec: {size: 1Gi}
             "removed below the guarded format"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// At format 8 the DELETE route marks a Release with delete hooks and keeps it, and with `?now=true`
+    /// removes it in one entry that says so, in the log and in the audit log. Who may not delete it may
+    /// not pass its hooks over.
+    #[tokio::test]
+    async fn delete_now_at_format_8_is_one_audited_command() {
+        let dir = crate::scratch::Scratch::new("kithd-release-now-8");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        shared.submit(Command::MarkHooks).await.unwrap();
+        let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
+        let release = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        applied(&shared, &Caller::Admin, vec![release]).await.ok().unwrap();
+        let key = "Release/shop/mine";
+        let hooks = serde_json::json!({ "deleteJobs": [{ "kind": "Job" }] });
+        let statuses = vec![(key.to_string(), hooks.as_object().unwrap().clone())];
+        shared.submit(Command::Patch { statuses }).await.unwrap();
+        let ask = |caller: Caller, now: bool| {
+            let options = Query(DeleteOptions { now });
+            delete(State(shared.clone()), Extension(caller), Path(key.into()), options)
+        };
+        let there = || shared.store.lock().unwrap().store.get(key).is_some();
+        let Json(kept) = ask(Caller::Admin, false).await.ok().unwrap();
+        assert!(crate::releases::deleting(&kept) && there());
+        assert!(ask(Caller::Identity("eve".into()), true).await.is_err());
+        assert!(there());
+        assert!(ask(Caller::Admin, true).await.is_ok());
+        assert!(!there());
+        let entries = shared.audit.tail(10).unwrap();
+        let said = |entry: &&serde_json::Value| {
+            entry["verb"] == "delete"
+                && entry["ok"] == true
+                && entry["what"][0] == "Release/shop/mine --now (without its delete hooks)"
+        };
+        assert_eq!(entries.iter().filter(said).count(), 1, "{entries:?}");
     }
 
     /// A Release being deleted is not applied over: the apply is refused with what to do, and nothing

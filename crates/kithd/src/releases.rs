@@ -52,10 +52,15 @@ const POINTS: [&str; 6] = [
     "pre-delete",
     "post-delete",
 ];
-/// The status field a Release being deleted carries: set by [`crate::api::deleted`] instead of
-/// removing it, so that its hooks run first. An older kithd keeps such a Release as it is (it
-/// does not know the field), until a kithd that does finishes its deletion.
-pub const DELETING: &str = "deleting";
+/// The points of the delete hooks: before a Release's resources go, and after.
+const PRE_DELETE: &str = "pre-delete";
+const POST_DELETE: &str = "post-delete";
+/// The annotation on the Job of a delete hook: the log's entry that marked the Release, a dash, and when
+/// the leader made the Job. No other Job has it, by whatever name, so what a node says of a Job is of
+/// this one only where it says this too (`hookRun` in its status, `controller.rs`).
+pub const HOOK_RUN: &str = "kith.dev/hook-run";
+/// Is a Release being deleted: marked by the log's Delete, and kept until its delete hooks ran?
+pub use kith_store::deleting;
 /// The annotation beside [`WRITER`] when that is an Identity: the print of its `publicKey`
 /// (`pki::key_print`) when it applied. An Identity made again under the name has another
 /// key, so what the old one applied is not acted on as the new one. None for the local socket.
@@ -684,6 +689,10 @@ fn jobs(store: &Store, renders: &Renders, upgrade: Option<&Newer>) -> Vec<(Strin
     let mut jobs = Vec::new();
     for release in store.list(Some("Release")) {
         let key = release.key();
+        // (One being deleted goes by what it recorded, not by a render.)
+        if deleting(release) {
+            continue;
+        }
         // (One that cannot be started says why in `plan`.)
         let built;
         let (inputs, package, layers) = match upgrade {
@@ -989,29 +998,22 @@ fn gate(store: &Store, release: &str, version: &str, hooks: &[&Resource], point:
     Ok(gate)
 }
 
-/// Is `release` marked to be deleted ([`DELETING`])?
-pub fn deleting(release: &Resource) -> bool {
-    release.status.as_ref().is_some_and(|status| status[DELETING] == true)
+/// Is `resource` a hook's Job? (An install refuses any other kind that says it is a hook.)
+pub fn is_hook_job(resource: &Resource) -> bool {
+    resource.kind == "Job" && is_hook(resource)
 }
 
-/// Is `release` one the leader may remove now: marked, its hooks finished (`hooksFinished`), and
-/// nothing it made left in the store? Its Delete is then the leader's own write
-/// ([`crate::own_writes`]).
-pub fn finishing(store: &Store, release: &Resource) -> bool {
-    let finished = release
-        .status
-        .as_ref()
-        .is_some_and(|status| status["hooksFinished"] == true);
-    let key = release.key();
-    deleting(release) && finished && !store.list(None).any(|resource| owner(resource) == Some(key.as_str()))
+/// Is `resource` a hook at `point`?
+fn at_point(resource: &Resource, point: &str) -> bool {
+    resource.metadata.annotations.get(HOOK).is_some_and(|at| at == point)
 }
 
-/// How long a delete hook may run before it is given up on, and held: ten minutes. (A Job with a limit
-/// of its own is ended by its controller at that limit, and is then failed.)
-const HOOK_WAIT: u64 = 600;
+/// Is `resource` a delete hook?
+fn for_delete(resource: &Resource) -> bool {
+    at_point(resource, PRE_DELETE) || at_point(resource, POST_DELETE)
+}
 
-/// Why `resource` may not be a hook, if it may not: a hook is a Job, at one of [`POINTS`]. The one check
-/// install and deletion both make of the hooks a render gives.
+/// Why `resource` may not be a hook, if it may not: a hook is a Job, at one of [`POINTS`].
 fn hook_problem(resource: &Resource) -> Option<String> {
     let point = resource.metadata.annotations.get(HOOK)?;
     (resource.kind != "Job" || !POINTS.contains(&point.as_str())).then(|| {
@@ -1023,235 +1025,265 @@ fn hook_problem(resource: &Resource) -> Option<String> {
     })
 }
 
-/// The delete hook Jobs a version of a Package declares: its resources with a delete point.
-fn delete_hooks_of(output: &Output) -> Vec<Resource> {
-    let at_delete = |resource: &&Resource| {
-        resource
-            .metadata
-            .annotations
-            .get(HOOK)
-            .is_some_and(|at| at == "pre-delete" || at == "post-delete")
-    };
-    output
-        .resources
-        .iter()
-        .filter(|resource| is_hook(resource))
-        .filter(at_delete)
-        .cloned()
-        .collect()
-}
-
-/// The delete hook Jobs a Release being deleted runs. They are the ones recorded at its install
-/// (`deleteJobs`): never the Package as it is now, nor the newest version. A Release installed before
-/// they were recorded is given them once, from the render of its installed version if that is there; if
-/// it is not, the deletion is held. The bool says the caller must record them.
-fn deletion_jobs(release: &Resource, renders: &Renders) -> Result<(Vec<Resource>, bool), String> {
-    let status = release.status.as_ref();
-    if let Some(recorded) = status.and_then(|status| status.get("deleteJobs")) {
-        let jobs = serde_json::from_value::<Vec<Resource>>(recorded.clone());
-        return jobs
-            .map(|jobs| (jobs, false))
-            .map_err(|e| format!("its recorded delete hooks cannot be read: {e}"));
-    }
-    if status.is_none_or(|status| status["deleteHooks"] != true) {
-        return Ok((Vec::new(), false));
-    }
-    let installed = status.and_then(|status| status["version"].as_str()).unwrap_or_default();
-    let render = renders.get(&release.key()).and_then(|(_, output)| output.as_ref().ok());
-    match render.filter(|output| output.version == installed) {
-        Some(output) => Ok((delete_hooks_of(output), true)),
-        None => Err(format!(
-            "no record of its delete hooks (it was installed before they were recorded), and its installed \
-             version {installed} is not rendered now: apply the Release again to record them"
+/// The delete hooks of the version whose resources a Release has, by what its status records
+/// (`deleteJobs`, written with those resources: [`kith_store::Command::Install`]), or why they are not
+/// known. Never what its Package says now: that may be gone, or of a version that was never installed.
+pub fn recorded_hooks(record: Option<&Value>) -> Result<Vec<Resource>, String> {
+    let record = record.ok_or("there is no record of its delete hooks (it was installed before kithd kept one)")?;
+    let hooks = serde_json::from_value::<Vec<Resource>>(record.clone());
+    let hooks = hooks.map_err(|e| format!("the record of its delete hooks cannot be read: {e}"))?;
+    let odd = |hook: &&Resource| hook.kind != "Job" || !for_delete(hook);
+    match hooks.iter().find(odd) {
+        Some(hook) => Err(format!(
+            "the record of its delete hooks names {}, which is none",
+            hook.key()
         )),
+        None => Ok(hooks),
     }
 }
 
-/// A failed or unfinished delete hook: a pre-delete one holds the deletion (the reason is returned); a
-/// post-delete one is passed over, and named in the events.
-fn passed_over(pre: bool, at: &str, why: String, events: &mut Vec<String>, done: &mut Vec<String>) -> Option<String> {
-    if pre {
-        return Some(why);
-    }
-    events.push(format!("{at}: {why}; passed over"));
-    done.push(at.to_string());
-    None
+/// The strings in the list `field` of the status of `release`.
+fn listed(release: &Resource, field: &str) -> Vec<String> {
+    let list = release.status.as_ref().and_then(|status| status[field].as_array());
+    let texts = list.into_iter().flatten().filter_map(Value::as_str);
+    texts.map(String::from).collect()
 }
 
-/// The status of a held deletion: state error, with the reason, the Job that holds it, and the two ways
-/// out (delete the Job to run it again, or `kith delete --now`).
-fn held_status(
-    why: &str,
-    at: &str,
-    done: &[String],
-    events: &[String],
-    started: &Map<String, Value>,
-) -> Map<String, Value> {
-    let message = format!("{why}; held by {at}: delete the Job to run it again, or `kith delete --now`");
-    json!({
-        "state": "error", "deleting": true, "message": message, "hooksDone": done,
-        "hookNotes": events, "hooksStarted": started,
+/// Has every pre-delete hook of `release`, being deleted, ended well in this deletion? Only then does
+/// what it made go. (No record: not known, so no.)
+pub fn cleared(release: &Resource) -> bool {
+    let done = listed(release, "hooksDone");
+    let record = release.status.as_ref().and_then(|status| status.get("deleteJobs"));
+    recorded_hooks(record).is_ok_and(|hooks| {
+        let mut before = hooks.iter().filter(|hook| at_point(hook, PRE_DELETE));
+        before.all(|hook| done.contains(&hook.key()))
     })
-    .as_object()
-    .cloned()
-    .unwrap_or_default()
 }
 
-/// What a Release being deleted does next, from the store alone: its recorded delete hooks, then its
-/// resources go, then the Release is made ready (`hooksFinished`) once no hook Job is left.
+/// Is `release` one the leader may remove now: marked, its hooks over (`hooksFinished`), and
+/// nothing it made left in the store? Its Delete is then the leader's own write
+/// ([`crate::own_writes`]).
+pub fn finishing(store: &Store, release: &Resource) -> bool {
+    let status = release.status.as_ref();
+    let finished = status.is_some_and(|status| status["hooksFinished"] == true);
+    let key = release.key();
+    deleting(release) && finished && !store.list(None).any(|resource| owner(resource) == Some(key.as_str()))
+}
+
+/// May `resources` be applied as far as the Releases among them go? Not one over a Release that is being
+/// deleted: it would go with it. But for one that is held because whoever applied it may not make its
+/// hook's Job (`hold`): the same spec, applied by someone who may, is the way on that keeps the hook.
+pub fn takes_apply(store: &Store, resources: &[Resource]) -> Result<(), String> {
+    for resource in resources.iter().filter(|resource| resource.kind == "Release") {
+        // (Validated: a Release that names no namespace is one of the default one.)
+        let Ok(new) = resource.clone().validated() else {
+            continue;
+        };
+        let key = new.key();
+        let Some(live) = store.get(&key).filter(|live| deleting(live)) else {
+            continue;
+        };
+        let taken_over = live.status.as_ref().is_some_and(|status| status["hold"] == "writer");
+        if !(taken_over && live.spec == new.spec) {
+            return Err(format!(
+                "{key} is being deleted: apply it again once it is gone (its status says what it waits for)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How long a delete hook runs before it is said to be late: ten minutes. A pre-delete hook that is late
+/// holds the deletion until it ends well; a post-delete one is passed over. (A Job with a limit of its
+/// own is ended at that by its controller, and is then failed.)
+const HOOK_WAIT: u64 = 600;
+
+/// What a delete hook has come to in this deletion, as the store says it.
+enum Came {
+    Well,
+    /// There is no Job of it: to be made, or made again after someone deleted it.
+    Wanted(Box<Resource>),
+    /// A Job of its name that this deletion did not make: it goes, and the hook runs.
+    Older,
+    Runs,
+    /// It does not end well by itself: why, what helps besides `--now`, and whether it is a right of
+    /// the Release's writer that is missing.
+    Stuck(String, String, bool),
+}
+
+/// What the delete hook `hook` of `release` has come to. A Job counts only where it is the very one the
+/// leader made for this deletion ([`HOOK_RUN`], made after the mark) and as it was recorded, and a state
+/// only where its node says it of that one: an older Job is never this deletion's, however it ended.
+fn came(store: &Store, release: &Resource, hook: &Resource, now: u64) -> Came {
+    let (key, at) = (release.key(), hook.key());
+    let status = release.status.as_ref();
+    let marked = status.map_or(0, |status| status["deletingEntry"].as_u64().unwrap_or_default());
+    let Some(live) = store.get(&at) else {
+        // (Asked again, at every pass: whoever lost the right has nothing made. Its pusher was asked
+        // before it was recorded.)
+        if let Err(why) = writer_may(store, release, std::slice::from_ref(hook), &[]) {
+            let way = "give that right back, or apply the same Release again as someone who has it, and the hook runs";
+            return Came::Stuck(why, way.into(), true);
+        }
+        let mut hook = hook.clone();
+        let run = format!("{marked}-{now}");
+        hook.metadata.annotations.insert(HOOK_RUN.into(), run);
+        return Came::Wanted(Box::new(hook));
+    };
+    if owner(live) != Some(key.as_str()) {
+        let why = format!("{at}, the name of its hook, is there already and is not {key}'s");
+        return Came::Stuck(why, format!("delete it (`kith delete {at}`), and the hook runs"), false);
+    }
+    let run = live.metadata.annotations.get(HOOK_RUN);
+    let (entry, made) = store.born(&at).unwrap_or_default();
+    let this = run.is_some_and(|run| run.split('-').next() == Some(marked.to_string().as_str())) && entry > marked;
+    if !this || live.spec != hook.spec {
+        return Came::Older;
+    }
+    let status = live
+        .status
+        .as_ref()
+        .filter(|status| status["hookRun"].as_str() == run.map(String::as_str));
+    let again = format!("delete it (`kith delete {at}`) to run it again");
+    match status.and_then(|status| status["state"].as_str()) {
+        Some("succeeded") => Came::Well,
+        Some("failed") => {
+            let said = status.and_then(|status| status["message"].as_str());
+            Came::Stuck(format!("{at} failed: {}", said.unwrap_or("no message")), again, false)
+        }
+        _ if now.saturating_sub(made) >= HOOK_WAIT => {
+            let why = format!("{at} has not ended after {HOOK_WAIT} s");
+            Came::Stuck(why, format!("wait: it goes on once that ends well; or {again}"), false)
+        }
+        _ => Came::Runs,
+    }
+}
+
+/// How a Release goes without its delete hooks, for every word of one that is held.
+fn now_way(key: &str) -> String {
+    format!(
+        "`kith delete {key} --now`, asked of any control node, removes it and what it made without its delete hooks"
+    )
+}
+
+/// The next step of the deletion of `release`, from the store alone: so a leader that comes new to it, or
+/// a kithd that starts again, goes on where it is. In this order: its pre-delete hooks, each made and
+/// waited for; all it made, once every one of them ended well; its post-delete hooks; the hooks' Jobs;
+/// the Release. notes/K-38.md has every state and event as a table, and the tests follow it.
 ///
-/// Data never goes before a pre-delete hook has ended well, unless the owner forced it: a pre-delete
-/// hook that failed, ran past [`HOOK_WAIT`], was refused, is not this Release's, or cannot be applied
-/// HOLDS the deletion (state error, with its Job and the two ways out). A post-delete hook that does not
-/// end well is passed over, with a word in the status. Each hook runs once: `hooksStarted` says when it
-/// was applied, and a finished Job this deletion did not start is deleted and run again.
-fn plan_deletion(
-    store: &Store,
-    release: &Resource,
-    jobs: &[Resource],
-    notes: &[String],
-    now: u64,
-) -> (Vec<Resource>, Vec<String>, Option<Map<String, Value>>) {
+/// What it holds never goes before that: a hook that failed, is late, may not be made or finds its name
+/// taken, and a record that is not there, hold the deletion with nothing removed, and the status says why
+/// and what helps. A post-delete hook has nothing left to keep: one that does not end well is passed over.
+fn plan_deletion(store: &Store, release: &Resource, now: u64) -> Step {
     let key = release.key();
     let live = release.status.as_ref();
-    let strings = |field: &str| -> Vec<String> {
-        live.and_then(|status| status[field].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|at| at.as_str().map(String::from))
-            .collect()
+    let (mut done, mut notes) = (listed(release, "hooksDone"), listed(release, "hookNotes"));
+    let mut step = Step {
+        release: key.clone(),
+        apply: Vec::new(),
+        delete: Vec::new(),
+        status: None,
     };
-    let mut done = strings("hooksDone");
-    let mut events = strings("hookNotes");
-    let mut started = live
-        .and_then(|status| status["hooksStarted"].as_object())
-        .cloned()
-        .unwrap_or_default();
-    let status = |state: &str, message: String, done: &[String], events: &[String], started: &Map<String, Value>| {
-        let mut lines = vec![message];
-        lines.extend(notes.iter().cloned());
-        lines.extend(events.iter().cloned());
-        let message = lines
-            .into_iter()
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join("; ");
-        json!({
-            "state": state, "deleting": true, "message": message, "hooksDone": done,
-            "hookNotes": events, "hooksStarted": started,
-        })
-        .as_object()
-        .cloned()
+    // (Said once: what the status says already is not written again.)
+    let say = |state: &str, message: String, done: &[String], notes: &[String], more: (&str, Value)| {
+        let message: Vec<&str> = std::iter::once(message.as_str())
+            .chain(notes.iter().map(String::as_str))
+            .collect();
+        let status = json!({
+            "state": state, "message": message.join("; "), "hooksDone": done, "hookNotes": notes, "hold": null,
+        });
+        let Value::Object(mut status) = status else {
+            unreachable!("an object")
+        };
+        status.insert(more.0.into(), more.1);
+        (!said(store, &key, &status)).then_some(status)
     };
-    let mut apply = Vec::new();
-    for point in ["pre-delete", "post-delete"] {
-        if point == "post-delete" {
-            // (The resources go between the two points: a pre hook's work is what they hold.)
-            let rest = match reconcile(store, &key, &recorded(release), &[], true) {
-                Ok(rest) => rest,
-                Err(why) => return (Vec::new(), Vec::new(), status("error", why, &done, &events, &started)),
-            };
-            if !rest.delete.is_empty() {
-                let said = status("deleting", "removing its resources".into(), &done, &events, &started);
-                return (Vec::new(), rest.delete, said);
+    let none = || ("hold", Value::Null);
+    let hooks = match recorded_hooks(live.and_then(|live| live.get("deleteJobs"))) {
+        Ok(hooks) => hooks,
+        Err(why) => {
+            let why = format!(
+                "{why}: whether something is to run before what it holds goes is not known, so nothing is removed. \
+                 Once you have what you need of it, {}",
+                now_way(&key)
+            );
+            step.status = say("error", why, &done, &notes, none());
+            return step;
+        }
+    };
+    let made = |of_hooks: bool| -> Vec<String> {
+        let ours = store
+            .list(None)
+            .filter(|resource| owner(resource) == Some(key.as_str()) && is_hook_job(resource) == of_hooks);
+        ours.map(Resource::key).collect()
+    };
+    for point in [PRE_DELETE, POST_DELETE] {
+        let after = point == POST_DELETE;
+        if after {
+            step.delete = made(false);
+            if !step.delete.is_empty() {
+                step.status = say("deleting", "removing what it made".into(), &done, &notes, none());
+                return step;
             }
         }
-        let pre = point == "pre-delete";
-        let mut waiting: Option<String> = None;
-        for job in jobs
-            .iter()
-            .filter(|job| job.metadata.annotations.get(HOOK).map(String::as_str) == Some(point))
-        {
-            let at = job.key();
-            if done.contains(&at) {
-                continue;
-            }
-            if let Some(why) = hook_problem(job) {
-                if let Some(why) = passed_over(pre, &at, why, &mut events, &mut done) {
-                    return (
-                        Vec::new(),
-                        Vec::new(),
-                        Some(held_status(&why, &at, &done, &events, &started)),
-                    );
+        let (mut held, mut waits, mut ended) = (None, None, false);
+        let open = |hook: &&Resource| at_point(hook, point) && !done.contains(&hook.key());
+        for hook in hooks.iter().filter(open).collect::<Vec<_>>() {
+            let at = hook.key();
+            match came(store, release, hook, now) {
+                Came::Well => {
+                    done.push(at);
+                    ended = true;
                 }
-                continue;
-            }
-            let there = store.get(&at);
-            let why = match there {
-                None if started.contains_key(&at) => Some(format!("{at} was deleted while it ran")),
-                // (Its writer must be let apply it: a Job a writer may not apply is refused, as at install.)
-                None => match writer_may(store, release, std::slice::from_ref(job), &[]) {
-                    Err(why) => Some(why),
-                    Ok(()) => {
-                        let mut job = job.clone();
-                        job.metadata.annotations.insert(OWNER.into(), key.clone());
-                        apply.push(job);
-                        started.insert(at.clone(), now.into());
-                        waiting.get_or_insert(at);
-                        continue;
-                    }
-                },
-                Some(there) if owner(there) != Some(key.as_str()) => {
-                    Some(format!("{at} is there and is not this Release's"))
+                Came::Wanted(job) => {
+                    step.apply.push(*job);
+                    waits.get_or_insert(at);
                 }
-                Some(there) => {
-                    let state = there.status.as_ref().and_then(|status| status["state"].as_str());
-                    let since = started.get(&at).and_then(Value::as_u64).unwrap_or(now);
-                    match state {
-                        Some("succeeded") if started.contains_key(&at) => {
-                            done.push(at);
-                            continue;
-                        }
-                        Some("succeeded") => {
-                            // (Finished, but not by this deletion: it is deleted, and run again.)
-                            let said = format!("{at} was not run for this deletion: running it again");
-                            return (Vec::new(), vec![at], status("deleting", said, &done, &events, &started));
-                        }
-                        Some("failed") => {
-                            let said = there.status.as_ref().and_then(|status| status["message"].as_str());
-                            Some(format!("{at} failed: {}", said.unwrap_or("no message")))
-                        }
-                        _ if now.saturating_sub(since) >= HOOK_WAIT => {
-                            Some(format!("{at} did not end in {HOOK_WAIT} s"))
-                        }
-                        _ => {
-                            waiting.get_or_insert(at);
-                            continue;
-                        }
-                    }
+                Came::Older => {
+                    step.delete.push(at.clone());
+                    waits.get_or_insert(at);
                 }
-            };
-            if let Some(why) = why
-                && let Some(why) = passed_over(pre, &at, why, &mut events, &mut done)
-            {
-                return (
-                    Vec::new(),
-                    Vec::new(),
-                    Some(held_status(&why, &at, &done, &events, &started)),
-                );
+                Came::Runs => {
+                    waits.get_or_insert(at);
+                }
+                Came::Stuck(why, ..) if after => {
+                    notes.push(format!("its {point} hook was passed over: {why}"));
+                    done.push(at);
+                    ended = true;
+                }
+                Came::Stuck(why, way, writer) => {
+                    held.get_or_insert((why, way, writer));
+                }
             }
         }
-        if let Some(at) = waiting {
-            let said = status("deleting", format!("waiting for {at}"), &done, &events, &started);
-            return (apply, Vec::new(), said);
+        if let Some((why, way, writer)) = held {
+            let why = format!(
+                "its {point} hook did not end well, so nothing it made is removed: {why}. To go on: {way}. Or {}",
+                now_way(&key)
+            );
+            let hold = if writer { json!("writer") } else { Value::Null };
+            step.status = say("error", why, &done, &notes, ("hold", hold));
+            return step;
+        }
+        if let Some(at) = waits {
+            step.status = say("deleting", format!("waiting for {at}"), &done, &notes, none());
+            return step;
+        }
+        if ended {
+            // (In the store first, alone: nothing goes because of a hook that only this pass saw end.)
+            step.status = say("deleting", format!("its {point} hooks are over"), &done, &notes, none());
+            return step;
         }
     }
-    // (Every hook Job goes before the Release: the signed Delete passes only once nothing it made is left.)
-    let rest = match reconcile(store, &key, &recorded(release), &[], true) {
-        Ok(rest) => rest,
-        Err(why) => return (Vec::new(), Vec::new(), status("error", why, &done, &events, &started)),
-    };
-    if !rest.delete.is_empty() {
-        let said = status("deleting", "removing its hook Jobs".into(), &done, &events, &started);
-        return (Vec::new(), rest.delete, said);
+    step.delete = made(true);
+    if !step.delete.is_empty() || live.is_none_or(|live| live["hooksFinished"] != true) {
+        // (The Release goes in a step of its own: the log takes its Delete only once this is set.)
+        let finished = ("hooksFinished", json!(true));
+        step.status = say("deleting", "removing its hooks' Jobs".into(), &done, &notes, finished);
+        return step;
     }
-    if !live.is_some_and(|status| status["hooksFinished"] == true) {
-        // (Set first, in a step of its own: the store takes the Delete only once it is set.)
-        let mut said = status("deleting", String::new(), &done, &events, &started).unwrap_or_default();
-        said.insert("hooksFinished".into(), true.into());
-        return (Vec::new(), Vec::new(), Some(said));
-    }
-    (Vec::new(), vec![key], None)
+    step.delete = vec![key];
+    step
 }
 
 /// What the store needs done for its Releases, given the renders there are and the upgrades
@@ -1261,40 +1293,7 @@ fn plan(store: &Store, renders: &Renders, upgrades: &Renders, newer: &Newer, now
     for release in store.list(Some("Release")) {
         let key = release.key();
         if deleting(release) {
-            // (Its delete hooks are the ones recorded at its install: see `deletion_jobs`.)
-            let (jobs, record) = match deletion_jobs(release, renders) {
-                Ok(found) => found,
-                Err(why) => {
-                    let said = held_status(&why, "its record", &[], &[], &Map::new());
-                    plan.steps.push(Step {
-                        release: key.clone(),
-                        apply: Vec::new(),
-                        delete: Vec::new(),
-                        status: Some(said),
-                    });
-                    continue;
-                }
-            };
-            let (apply, delete, status) = plan_deletion(store, release, &jobs, &[], now);
-            let mut status = status;
-            if record {
-                let jobs = serde_json::to_value(&jobs).unwrap_or(Value::Null);
-                status.get_or_insert_with(Map::new).insert("deleteJobs".into(), jobs);
-            }
-            let live = release.status.as_ref();
-            let mut step = Step {
-                release: key.clone(),
-                apply,
-                delete,
-                status: None,
-            };
-            if let Some(status) = status
-                && !status
-                    .iter()
-                    .all(|(field, value)| live.is_some_and(|live| &live[field] == value))
-            {
-                step.status = Some(status);
-            }
+            let step = plan_deletion(store, release, now);
             if !step.apply.is_empty() || !step.delete.is_empty() || step.status.is_some() {
                 plan.steps.push(step);
             }
@@ -1308,30 +1307,15 @@ fn plan(store: &Store, renders: &Renders, upgrades: &Renders, newer: &Newer, now
                 _ => continue,
             },
         };
-        // The delete hooks of the version are recorded before its resources are applied: a delete reads
-        // them from the status, never from the Package (see `deletion_jobs`).
-        if let Ok(output) = &output {
-            let hooks = delete_hooks_of(output);
-            let declared = serde_json::to_value(&hooks).unwrap_or(Value::Null);
-            let recorded = release.status.as_ref().and_then(|status| status.get("deleteJobs"));
-            // (A version whose hooks are not all Jobs is not installed: its record is not made either.)
-            let sound = hooks.iter().all(|hook| hook_problem(hook).is_none());
-            if sound && (!hooks.is_empty() || recorded.is_some()) && recorded != Some(&declared) {
-                let said = json!({ "deleteHooks": !hooks.is_empty(), "deleteJobs": declared });
-                plan.steps.push(Step {
-                    release: key.clone(),
-                    apply: Vec::new(),
-                    delete: Vec::new(),
-                    status: said.as_object().cloned(),
-                });
-                continue;
-            }
-        }
         let live = release.status.as_ref();
         let done = output.and_then(|output| {
             let hooks: Vec<&Resource> = output.resources.iter().filter(|r| is_hook(r)).collect();
             if let Some(why) = hooks.iter().find_map(|hook| hook_problem(hook)) {
                 return Err(why);
+            }
+            // (A delete hook the API would not take is refused now, not once the Release is to go.)
+            for hook in hooks.iter().filter(|hook| for_delete(hook)) {
+                hook.submitted_by_node()?;
             }
             let rest: Vec<Resource> = output.resources.iter().filter(|r| !is_hook(r)).cloned().collect();
             let mut done = reconcile(store, &key, &recorded(release), &rest, true)?;
@@ -1416,19 +1400,14 @@ fn plan(store: &Store, renders: &Renders, upgrades: &Renders, newer: &Newer, now
                 let following = release.spec["autoUpgrade"] == true && release.spec["package"]["repo"].is_string();
                 let unlooked = following.then(|| supplied(store, release).err()).flatten();
                 let message = unlooked.map(|why| format!("no newer Package is looked for: {why}"));
-                // (Whether its version declares a delete hook: the log's Delete reads it, so that a
-                // Release with one is kept until its hooks ran, on every node alike.)
-                let deleted_by_hooks = output.resources.iter().any(|r| {
-                    is_hook(r)
-                        && r.metadata
-                            .annotations
-                            .get(HOOK)
-                            .is_some_and(|at| at.ends_with("-delete"))
-                });
+                // (The delete hooks of what is applied here, and only here: both writers were asked, and
+                // `carry_out` writes them in one entry with the resources. The log's Delete reads them,
+                // and a deletion runs them.)
+                let delete_jobs: Vec<&Resource> = output.resources.iter().filter(|r| for_delete(r)).collect();
                 let mut status = json!({
                     "state": "installed", "message": message, "version": output.version,
                     "resources": done.kept, "notes": output.notes, "observedRevision": release.metadata.revision,
-                    "pinned": pinned(store, release).is_some(), "deleteHooks": deleted_by_hooks,
+                    "pinned": pinned(store, release).is_some(), "deleteJobs": delete_jobs,
                 });
                 // (Left out when not known yet or unchanged: the status is written when a field differs.)
                 if let Some(pending) = upgrade_of(store, release, &output, upgrades, newer) {
@@ -1593,8 +1572,15 @@ fn kinds_digest(store: &Store) -> u64 {
     hasher.finish()
 }
 
-/// What a write proposes, with its owner's revision and the KindDefinitions: one digest, one refusal.
-fn inputs_digest(store: &Store, kinds: u64, owner: &str, apply: &[Resource], delete: &[String]) -> u64 {
+/// What a write proposes (and the delete hooks it records, if any), with its owner's revision and the
+/// KindDefinitions: one digest, one refusal.
+fn inputs_digest(
+    store: &Store,
+    kinds: u64,
+    owner: &str,
+    (apply, record): (&[Resource], Option<&Value>),
+    delete: &[String],
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     kinds.hash(&mut hasher);
@@ -1602,7 +1588,15 @@ fn inputs_digest(store: &Store, kinds: u64, owner: &str, apply: &[Resource], del
         .get(owner)
         .and_then(|resource| resource.metadata.revision)
         .hash(&mut hasher);
-    serde_json::to_string(apply).unwrap_or_default().hash(&mut hasher);
+    // (Without the time in a delete hook's mark: the same Job, refused, is not a new one a second later.)
+    let mut apply = std::borrow::Cow::Borrowed(apply);
+    if apply.iter().any(|job| job.metadata.annotations.contains_key(HOOK_RUN)) {
+        for job in apply.to_mut() {
+            job.metadata.annotations.remove(HOOK_RUN);
+        }
+    }
+    serde_json::to_string(&apply).unwrap_or_default().hash(&mut hasher);
+    record.map(Value::to_string).hash(&mut hasher);
     delete.hash(&mut hasher);
     hasher.finish()
 }
@@ -1648,7 +1642,18 @@ fn held(refused: &BTreeMap<String, Refusal>, key: &str, digest: u64) -> Option<M
 
 /// Says on the Release's or Source's status that the store refused its step, and remembers it.
 fn refused_step(shared: &Shared, step: &mut Step, why: &str, digest: Option<u64>, logged: bool) {
-    let Value::Object(status) = failed(why, None) else {
+    let held = {
+        let state = shared.store.lock().expect("nothing panics holding the store");
+        state.store.get(&step.release).is_some_and(deleting)
+    };
+    let why = match held {
+        true => format!(
+            "{why}. It is being deleted, and this is tried again; or {}",
+            now_way(&step.release)
+        ),
+        false => why.to_string(),
+    };
+    let Value::Object(status) = failed(&why, None) else {
         unreachable!("an object")
     };
     let status: Map<String, Value> = status
@@ -1664,6 +1669,49 @@ fn refused_step(shared: &Shared, step: &mut Step, why: &str, digest: Option<u64>
 async fn write(shared: &Shared, command: kith_store::Command) -> (Result<(), kith_api::store::Error>, bool) {
     let (done, logged) = shared.submit_node_logged(command).await;
     (done.map(|_| ()), logged)
+}
+
+/// Puts `resources` in for `release`, with `record` (the delete hooks of the version they are of) if it is
+/// to be written: from format 8 in one entry, so that the hooks a deletion runs are always of the resources
+/// that are there. Below it no delete hook runs, and the record follows at once: before anything is pruned,
+/// so that a prune that is refused does not leave it out.
+async fn install(
+    shared: &Shared,
+    release: &str,
+    resources: Vec<Resource>,
+    record: Option<Map<String, Value>>,
+) -> (Result<(), kith_api::store::Error>, bool) {
+    use kith_store::Command;
+    let at = kith_api::store::now();
+    let hooked = {
+        let state = shared.store.lock().expect("nothing panics holding the store");
+        crate::own_writes::decided_at(&state.store, kith_store::HOOKS_FORMAT)
+    };
+    match record {
+        None => write(shared, Command::Apply { resources, at }).await,
+        Some(record) if hooked => {
+            let release = release.to_string();
+            let install = Command::Install {
+                resources,
+                at,
+                release,
+                record,
+            };
+            write(shared, install).await
+        }
+        Some(record) => {
+            if !resources.is_empty() {
+                let (applied, logged) = write(shared, Command::Apply { resources, at }).await;
+                if applied.is_err() {
+                    return (applied, logged);
+                }
+            }
+            let statuses = vec![(release.to_string(), record)];
+            // (A status, which a node does not sign.)
+            let (done, logged) = shared.submit_as_logged(Command::Patch { statuses }, None).await;
+            (done.map(drop), logged)
+        }
+    }
 }
 
 /// A delete, where what is already gone is done.
@@ -1759,12 +1807,23 @@ fn refuse_access(store: &Store, step: &mut Step) -> bool {
     if !reaches {
         return false;
     }
-    let message = format!(
-        "{} makes or removes one of {}, which only a person signs under spec.signing: required; \
-         apply it signed, or set signing open",
-        step.release,
-        crate::own_writes::never_signed_kinds()
-    );
+    let kinds = crate::own_writes::never_signed_kinds();
+    let theirs = |key: &&String| crate::own_writes::never_signed(&Command::Delete { key: (*key).clone() });
+    let theirs: Vec<&str> = step.delete.iter().filter(theirs).map(String::as_str).collect();
+    let message = match store.get(&step.release).is_some_and(deleting) {
+        // (It cannot be applied again: what helps is to take away what kithd may not.)
+        true => format!(
+            "{} is being deleted, and under spec.signing: required only a person removes one of {kinds}: \
+             delete {} signed (`kith delete`), and the rest goes; or set signing open",
+            step.release,
+            theirs.join(", ")
+        ),
+        false => format!(
+            "{} makes or removes one of {kinds}, which only a person signs under spec.signing: required; \
+             apply it signed, or set signing open",
+            step.release,
+        ),
+    };
     let Value::Object(status) = failed(&message, None) else {
         unreachable!("an object")
     };
@@ -1782,8 +1841,19 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
     use kith_api::store::Error;
     use kith_store::Command;
     // (Decided once, from the store as it stands; every node decides alike again at apply.)
-    let (steps, orphans, digests) = {
+    let (steps, orphans, digests, mut records) = {
         let state = shared.store.lock().expect("nothing panics holding the store");
+        let hooked = crate::own_writes::decided_at(&state.store, kith_store::HOOKS_FORMAT);
+        // (The delete hooks a Release's step records: as they changed, and from format 8 with all it
+        // applies or prunes, for the log refuses that entry, and so the step, once the Release is marked.)
+        let record_of = |step: &Step| -> Option<Map<String, Value>> {
+            let record = step.status.as_ref()?.get("deleteJobs")?;
+            let live = state.store.get(&step.release).and_then(|live| live.status.as_ref());
+            let new = live.is_none_or(|live| live.get("deleteJobs") != Some(record));
+            (new || hooked && !(step.apply.is_empty() && step.delete.is_empty()))
+                .then(|| Map::from_iter([("deleteJobs".to_string(), record.clone())]))
+        };
+        let mut records = BTreeMap::new();
         let mut refused = shared.refused.lock().expect("nothing panics holding the refusals");
         refused.retain(|key, _| {
             state
@@ -1795,18 +1865,20 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
         let writes = !orphans.is_empty()
             || steps
                 .iter()
-                .any(|step| !step.apply.is_empty() || !step.delete.is_empty());
+                .any(|step| !step.apply.is_empty() || !step.delete.is_empty() || record_of(step).is_some());
         let kinds = if writes { kinds_digest(&state.store) } else { 0 };
         let mut digests = BTreeMap::new();
         let mut steps = steps;
         for step in &mut steps {
             refuse_access(&state.store, step);
-            if step.apply.is_empty() && step.delete.is_empty() {
+            let record = record_of(step);
+            if step.apply.is_empty() && step.delete.is_empty() && record.is_none() {
                 continue;
             }
             // (A write the store refused with the same inputs, and not yet due again, is answered as
             // it was: a proposal that reaches the log wakes this loop to make the next.)
-            let digest = inputs_digest(&state.store, kinds, &step.release, &step.apply, &step.delete);
+            let hooks = record.as_ref().and_then(|record| record.get("deleteJobs"));
+            let digest = inputs_digest(&state.store, kinds, &step.release, (&step.apply, hooks), &step.delete);
             match held(&refused, &step.release, digest) {
                 Some(status) => {
                     (step.apply, step.delete) = (Vec::new(), Vec::new());
@@ -1814,6 +1886,7 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
                 }
                 None => {
                     digests.insert(step.release.clone(), digest);
+                    records.extend(record.map(|record| (step.release.clone(), record)));
                 }
             }
         }
@@ -1823,7 +1896,7 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
             .filter(|key| !(blocked && crate::own_writes::never_signed(&Command::Delete { key: key.clone() })))
             .filter(|key| {
                 let memo = format!("{ORPHAN}{key}");
-                let digest = inputs_digest(&state.store, kinds, key, &[], std::slice::from_ref(key));
+                let digest = inputs_digest(&state.store, kinds, key, (&[], None), std::slice::from_ref(key));
                 let is_held = held(&refused, &memo, digest).is_some();
                 if !is_held {
                     digests.insert(memo, digest);
@@ -1831,7 +1904,7 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
                 !is_held
             })
             .collect();
-        (steps, orphans, digests)
+        (steps, orphans, digests, records)
     };
     // (Signed by this node under `spec.signing: required`: every node holds each to what its owner's
     // writer may, `own_writes`.)
@@ -1842,18 +1915,20 @@ pub async fn carry_out(shared: &Shared, steps: Vec<Step>, orphans: Vec<String>) 
         // (A kind is made before what is of it, and unmade after.)
         step.apply.sort_by_key(|resource| resource.kind != "KindDefinition");
         step.delete.sort_by_key(|key| key.starts_with("KindDefinition/"));
-        if !step.apply.is_empty() {
-            let at = kith_api::store::now();
+        let record = records.remove(&step.release);
+        if !step.apply.is_empty() || record.is_some() {
             let resources = std::mem::take(&mut step.apply);
-            let (applied, logged) = write(shared, Command::Apply { resources, at }).await;
+            let (applied, logged) = install(shared, &step.release, resources, record).await;
             match applied {
                 Err(Error::Invalid(why) | Error::Conflict(why)) => {
                     refused_step(shared, &mut step, &why, digest, logged);
                     step.delete.clear();
                 }
                 applied => {
-                    if applied.is_ok() {
-                        forget(shared, &step.release);
+                    match applied.is_ok() {
+                        true => forget(shared, &step.release),
+                        // (Nothing is pruned for what may not have come in.)
+                        false => step.delete.clear(),
                     }
                     done = applied;
                 }
@@ -2035,10 +2110,32 @@ mod tests {
             if plan == Plan::default() {
                 return turn;
             }
+            // (At the format of the delete hooks each write is an entry of its own, as in the log.)
+            let hooked = store.hooked();
             for step in plan.steps {
-                store.apply_all(step.apply).unwrap();
+                let record = step.status.as_ref().and_then(|status| status.get("deleteJobs"));
+                match record.cloned() {
+                    _ if !hooked => drop(store.apply_all(step.apply).unwrap()),
+                    record => {
+                        let (resources, at) = (step.apply, now);
+                        let release = step.release.clone();
+                        let command = match record {
+                            Some(record) => kith_store::Command::Install {
+                                resources,
+                                at,
+                                release,
+                                record: Map::from_iter([("deleteJobs".to_string(), record)]),
+                            },
+                            None => kith_store::Command::Apply { resources, at },
+                        };
+                        log(store, command).unwrap();
+                    }
+                }
                 for key in step.delete.into_iter() {
-                    store.delete(&key).unwrap();
+                    match hooked {
+                        true => drop(log(store, kith_store::Command::Delete { key }).unwrap()),
+                        false => drop(store.delete(&key).unwrap()),
+                    }
                 }
                 // (As `carry_out` writes it.)
                 if let Some(fields) = step.status {
@@ -2047,11 +2144,22 @@ mod tests {
                 }
             }
             for key in plan.orphans {
-                store.delete(&key).unwrap();
+                match hooked {
+                    true => drop(log(store, kith_store::Command::Delete { key }).unwrap()),
+                    false => drop(store.delete(&key).unwrap()),
+                }
             }
         }
         panic!("the releases never settle");
     }
+
+    /// `command`, as the next entry of the log.
+    fn log(store: &mut Store, command: kith_store::Command) -> kith_store::Reply {
+        store.entry(store.entry_index() + 1);
+        kith_store::run(store, command)
+    }
+
+    mod deletion;
 
     /// What an owner once recorded and another has since marked as its own is the
     /// other's: neither takes it back from the other, round after round.
@@ -2202,275 +2310,6 @@ mod tests {
             assert!(refuse_access(&store, &mut again));
             assert_eq!(again.status, None, "{kind}: said once, then silent");
         }
-    }
-
-    /// `hooked`, with a pre-delete and a post-delete hook in place of the install and upgrade ones.
-    fn hooked_for_delete(version: &str) -> Resource {
-        let job = |point: &str| {
-            format!(
-                "---\napiVersion: kith.dev/v1\nkind: Job\nmetadata: {{ name: {{{{ name }}}}-{point}, annotations: {{ 'kith.dev/hook': {point} }} }}\n\
-                 spec: {{ template: {{ exec: [{{ name: run, command: ['{{{{ values.colour }}}}'] }}] }} }}\n"
-            )
-        };
-        let jobs: Vec<String> = ["pre-delete", "post-delete"].map(job).into();
-        package(version, &[("map.yaml", &format!("{MAP}{}", jobs.concat()))])
-    }
-
-    /// What a node writes when a Release is marked to be deleted ([`crate::api::deleted`]).
-    fn mark_deleting(store: &mut Store, key: &str) {
-        let fields = json!({ "deleting": true }).as_object().unwrap().clone();
-        let statuses = vec![(key.to_string(), fields)];
-        kith_store::run(store, kith_store::Command::Patch { statuses }).unwrap();
-    }
-
-    /// A Release with a delete hook before and after its resources: its pre hook runs first, the
-    /// resources go, its post hook runs, and only then is the Release itself removed.
-    #[test]
-    fn hooks_delete_runs_pre_then_removes_the_rest_then_post_then_the_release_goes() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        assert_eq!(maps(&store), 2);
-        // The install says so in the status, where the log's Delete reads it.
-        assert_eq!(status_of(&store)["deleteHooks"], true);
-        mark_deleting(&mut store, "Release/shop/mine");
-        settle(&mut store, &mut renders);
-        // The pre hook runs first, and the Release and what it made are still there.
-        assert_eq!(
-            (jobs(&store), maps(&store)),
-            (vec!["mine-maps-pre-delete".to_string()], 2)
-        );
-        let said = status_of(&store);
-        assert_eq!((&said["state"], &said["deleting"]), (&json!("deleting"), &json!(true)));
-        assert!(
-            said["message"]
-                .as_str()
-                .unwrap()
-                .contains("Job/shop/mine-maps-pre-delete")
-        );
-        end(&mut store, "pre-delete", "running");
-        settle(&mut store, &mut renders);
-        assert_eq!(maps(&store), 2, "a running hook is waited for");
-        end(&mut store, "pre-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        // The rest is removed, the post hook runs, and the Release waits for it.
-        assert_eq!(maps(&store), 0);
-        assert_eq!(jobs(&store), ["mine-maps-post-delete", "mine-maps-pre-delete"]);
-        assert!(store.get("Release/shop/mine").is_some());
-        end(&mut store, "post-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        assert!(store.get("Release/shop/mine").is_none());
-        assert_eq!(jobs(&store), Vec::<String>::new());
-    }
-
-    /// A pre-delete hook that failed HOLDS the deletion: the Release and what it made stay, and its
-    /// status names the Job and the two ways out.
-    #[test]
-    fn hooks_delete_a_failed_pre_hook_holds_the_deletion() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        mark_deleting(&mut store, "Release/shop/mine");
-        settle(&mut store, &mut renders);
-        end(&mut store, "pre-delete", "failed");
-        settle(&mut store, &mut renders);
-        assert_eq!(maps(&store), 2, "the resources stay");
-        let said = status_of(&store);
-        assert_eq!(said["state"], "error");
-        let message = said["message"].as_str().unwrap();
-        assert!(message.contains("mine-maps-pre-delete"), "{message}");
-        assert!(message.contains("kith delete --now"), "{message}");
-        assert_eq!(
-            jobs(&store),
-            vec!["mine-maps-pre-delete".to_string()],
-            "no post hook runs past a hold"
-        );
-        assert!(store.get("Release/shop/mine").is_some());
-    }
-
-    /// A hook runs once per deletion: one that finished is not applied again, though its Job is gone.
-    #[test]
-    fn hooks_delete_a_finished_hook_is_not_run_again() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        mark_deleting(&mut store, "Release/shop/mine");
-        settle(&mut store, &mut renders);
-        end(&mut store, "pre-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        store.delete("Job/shop/mine-maps-pre-delete").unwrap();
-        settle(&mut store, &mut renders);
-        assert_eq!(jobs(&store), vec!["mine-maps-post-delete".to_string()]);
-        end(&mut store, "post-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        assert!(store.get("Release/shop/mine").is_none());
-    }
-
-    /// A hook still running after the ten minutes the leader gives it HOLDS the deletion; nothing is
-    /// removed while it holds.
-    #[test]
-    fn hooks_delete_an_overdue_hook_holds_the_deletion() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        let mut upgrades = Renders::new();
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        mark_deleting(&mut store, "Release/shop/mine");
-        settle_at(&mut store, &mut renders, &mut upgrades, 1000);
-        assert_eq!(jobs(&store), vec!["mine-maps-pre-delete".to_string()]);
-        settle_at(&mut store, &mut renders, &mut upgrades, 1599);
-        assert_eq!(maps(&store), 2, "still within its ten minutes");
-        settle_at(&mut store, &mut renders, &mut upgrades, 1600);
-        assert_eq!(maps(&store), 2, "overdue: held, nothing is removed");
-        assert_eq!(status_of(&store)["state"], "error");
-        assert!(status_of(&store)["message"].as_str().unwrap().contains("did not end"));
-        assert_eq!(
-            jobs(&store),
-            vec!["mine-maps-pre-delete".to_string()],
-            "no post hook past a hold"
-        );
-    }
-    /// A marked Release whose owner is gone is not an orphan: once its deletion says what it waits for, a
-    /// second plan proposes nothing, for the Release or for what it made.
-    #[test]
-    fn hooks_delete_a_marked_orphan_proposes_nothing_twice() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        let mut release = store.get("Release/shop/mine").unwrap().clone();
-        release
-            .metadata
-            .annotations
-            .insert(OWNER.into(), "Source/shop/gone".into());
-        store.apply(release).unwrap();
-        mark_deleting(&mut store, "Release/shop/mine");
-        settle(&mut store, &mut renders);
-        let again = plan(&store, &renders, &Renders::new(), &newers(&store), 1000);
-        assert!(
-            again.steps.is_empty(),
-            "nothing is proposed again: {:?}",
-            again.steps.len()
-        );
-        assert!(
-            again.orphans.is_empty(),
-            "a marked Release is not an orphan: {:?}",
-            again.orphans
-        );
-    }
-
-    /// A deletion does not wait for a render: its recorded hooks say what runs, so a leader with no render
-    /// yet still applies the pre-delete hook.
-    #[test]
-    fn hooks_delete_needs_no_render_its_record_says_what_runs() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        mark_deleting(&mut store, "Release/shop/mine");
-        let first = plan(&store, &Renders::new(), &Renders::new(), &newers(&store), 1000);
-        let applied: Vec<String> = first
-            .steps
-            .iter()
-            .flat_map(|step| step.apply.iter().map(Resource::key))
-            .collect();
-        assert_eq!(applied, vec!["Job/shop/mine-maps-pre-delete".to_string()]);
-    }
-
-    /// With its package gone the recorded hooks still run: the record, not the package, says what a
-    /// deletion does.
-    #[test]
-    fn hooks_delete_with_no_package_still_runs_the_recorded_hooks() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        store.delete("Package/maps-1.0.0").unwrap();
-        mark_deleting(&mut store, "Release/shop/mine");
-        settle(&mut store, &mut renders);
-        assert_eq!(jobs(&store), vec!["mine-maps-pre-delete".to_string()]);
-        end(&mut store, "pre-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        end(&mut store, "post-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        assert!(store.get("Release/shop/mine").is_none());
-        assert_eq!(maps(&store), 0);
-    }
-
-    /// `hooked_for_delete`, with a Secret as its pre-delete hook: a hook must be a Job.
-    fn package_with_a_secret_hook(version: &str) -> Resource {
-        let secret = "---\napiVersion: kith.dev/v1\nkind: Secret\nmetadata: { name: {{ name }}-bad, annotations: { 'kith.dev/hook': pre-delete } }\nspec: { data: {} }\n";
-        package(version, &[("map.yaml", &format!("{MAP}{secret}"))])
-    }
-
-    /// A hook that is no Job is never applied: the deletion runs the hooks the install recorded, so the
-    /// Release waits for its own pre hook, and the newer version's Secret is not made.
-    #[test]
-    fn hooks_delete_a_hook_that_is_no_job_is_never_applied() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        // The upgrade to a version whose pre-delete hook is a Secret is refused by the install.
-        store.apply(package_with_a_secret_hook("2.0.0")).unwrap();
-        settle(&mut store, &mut renders);
-        mark_deleting(&mut store, "Release/shop/mine");
-        settle(&mut store, &mut renders);
-        assert!(
-            store.get("Secret/shop/mine-bad").is_none(),
-            "a hook that is no Job is never applied"
-        );
-        assert_eq!(jobs(&store), vec!["mine-maps-pre-delete".to_string()]);
-        assert!(store.get("Release/shop/mine").is_some(), "held by its own pre hook");
-        end(&mut store, "pre-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        end(&mut store, "post-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        assert!(store.get("Release/shop/mine").is_none());
-    }
-
-    /// A Release whose writer may not apply its hook Jobs holds its deletion: no Job is applied for it,
-    /// and the status says why.
-    #[test]
-    fn hooks_delete_a_writer_without_job_rights_holds_the_deletion() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        // Written by an identity with no roles: it applies what a Release makes, but no Job.
-        let mut release = store.get("Release/shop/mine").unwrap().clone();
-        release.metadata.annotations.insert(WRITER.into(), "bob".into());
-        store.apply(release).unwrap();
-        mark_deleting(&mut store, "Release/shop/mine");
-        settle(&mut store, &mut renders);
-        assert_eq!(jobs(&store), Vec::<String>::new(), "no Job is applied for the writer");
-        assert_eq!(maps(&store), 2, "held: the resources stay");
-        assert_eq!(status_of(&store)["state"], "error");
-        assert!(store.get("Release/shop/mine").is_some());
-    }
-
-    /// A deletion runs the hooks its install recorded: the pusher of the package was asked then, where the
-    /// record was made, so a pusher who has since lost the right does not hold the deletion.
-    #[test]
-    fn hooks_delete_runs_the_recorded_hooks_whoever_pushed_the_package() {
-        let (mut store, mut renders) = (Store::default(), Renders::new());
-        store.apply(hooked_for_delete("1.0.0")).unwrap();
-        apply(&mut store, RELEASE);
-        settle(&mut store, &mut renders);
-        let mut pushed = store.get("Package/maps-1.0.0").unwrap().clone();
-        pushed.metadata.annotations.insert(WRITER.into(), "bob".into());
-        store.apply(pushed).unwrap();
-        mark_deleting(&mut store, "Release/shop/mine");
-        settle(&mut store, &mut renders);
-        assert_eq!(jobs(&store), vec!["mine-maps-pre-delete".to_string()]);
-        end(&mut store, "pre-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        end(&mut store, "post-delete", "succeeded");
-        settle(&mut store, &mut renders);
-        assert!(store.get("Release/shop/mine").is_none());
     }
 
     #[test]

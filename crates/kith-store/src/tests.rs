@@ -226,7 +226,11 @@ fn reported_keeps_the_scheduler_and_the_leaders_fields_pinned() {
     );
     // A status that has none of them keeps none, whatever the node says of them.
     assert_eq!(
-        reported(Some(json!({})), "n1", Some(json!({ "state": "running", "asleep": true, "nodes": ["x"] }))),
+        reported(
+            Some(json!({})),
+            "n1",
+            Some(json!({ "state": "running", "asleep": true, "nodes": ["x"] }))
+        ),
         json!({ "state": "running", "containers": [] }),
         "reported() changed: gate it behind a format first (T-1373)"
     );
@@ -669,7 +673,14 @@ fn mounted_at_5() -> Store {
     let mut store = Store::default();
     run(&mut store, Command::MarkTimed).unwrap();
     let both = vec![volume("scratch"), mounting("runner", "scratch")];
-    run(&mut store, Command::Apply { resources: both, at: 10 }).unwrap();
+    run(
+        &mut store,
+        Command::Apply {
+            resources: both,
+            at: 10,
+        },
+    )
+    .unwrap();
     store
 }
 
@@ -679,7 +690,14 @@ fn mounted_at_5() -> Store {
 fn delete_volume_is_refused_before_format_6() {
     let mut store = Store::default();
     run(&mut store, Command::MarkTimed).unwrap();
-    run(&mut store, Command::Apply { resources: vec![volume("scratch")], at: 10 }).unwrap();
+    run(
+        &mut store,
+        Command::Apply {
+            resources: vec![volume("scratch")],
+            at: 10,
+        },
+    )
+    .unwrap();
     let key = "Volume/default/scratch";
     assert!(run(&mut store, Command::DeleteVolume { key: key.into() }).is_err());
     assert!(store.get(key).is_some(), "a refused volume delete removed it");
@@ -697,7 +715,13 @@ fn delete_volume_keeps_a_mounted_volume_and_deletes_an_unmounted_one() {
     let refused = run(&mut store, Command::DeleteVolume { key: key.into() });
     assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
     assert!(store.get(key).is_some());
-    run(&mut store, Command::Delete { key: "Workload/default/runner".into() }).unwrap();
+    run(
+        &mut store,
+        Command::Delete {
+            key: "Workload/default/runner".into(),
+        },
+    )
+    .unwrap();
     let gone = run(&mut store, Command::DeleteVolume { key: key.into() });
     assert!(matches!(gone, Ok(crate::Done::Deleted(_))), "{gone:?}");
     assert!(store.get(key).is_none());
@@ -712,8 +736,16 @@ fn delete_is_unchanged_by_mounts_at_every_format() {
         if guarded {
             run(&mut store, Command::MarkGuarded).unwrap();
         }
-        let gone = run(&mut store, Command::Delete { key: "Volume/default/scratch".into() });
-        assert!(matches!(gone, Ok(crate::Done::Deleted(_))), "guarded {guarded}: {gone:?}");
+        let gone = run(
+            &mut store,
+            Command::Delete {
+                key: "Volume/default/scratch".into(),
+            },
+        );
+        assert!(
+            matches!(gone, Ok(crate::Done::Deleted(_))),
+            "guarded {guarded}: {gone:?}"
+        );
     }
 }
 
@@ -727,14 +759,26 @@ fn guard_survives_import_and_snapshot() {
     assert_eq!(json["guarded"], true);
     let back: Store = serde_json::from_value(json).unwrap();
     assert_eq!(crate::format_of(&back), 6);
-    run(&mut store, Command::Import { store: Store::default() }).unwrap();
+    run(
+        &mut store,
+        Command::Import {
+            store: Store::default(),
+        },
+    )
+    .unwrap();
     assert_eq!(crate::format_of(&store), 6, "an import dropped the mark");
     let plain: Store = serde_json::from_value(serde_json::to_value(mounted_at_5()).unwrap()).unwrap();
     assert_eq!(crate::format_of(&plain), 5);
 }
 
 /// A resource as the store holds it (no validation: this checks what a name resolves to, not the kinds).
-fn raw(kind: &str, namespace: &str, name: &str, spec: serde_json::Value, status: Option<serde_json::Value>) -> kith_api::Resource {
+fn raw(
+    kind: &str,
+    namespace: &str,
+    name: &str,
+    spec: serde_json::Value,
+    status: Option<serde_json::Value>,
+) -> kith_api::Resource {
     serde_json::from_value(serde_json::json!({
         "apiVersion": "kith.dev/v1", "kind": kind,
         "metadata": { "name": name, "namespace": namespace },
@@ -758,13 +802,22 @@ fn delete_volume_refuses_every_way_a_name_resolves_to_it() {
         json!({"template": {"containers": [{"name": "run", "image": "img",
             "volumeMounts": [{"volume": volume, "path": "/d", "perReplica": true}]}]}})
     };
-    let vms = |volume: &str| {
-        json!({"template": {"vms": [{"name": "vm", "disks": [{"volume": volume, "size": "1Gi"}]}]}})
-    };
+    let vms =
+        |volume: &str| json!({"template": {"vms": [{"name": "vm", "disks": [{"volume": volume, "size": "1Gi"}]}]}});
     // (what it is, the Volume deleted, the resources beside it, whether that is refused)
     let cases: Vec<(&str, &str, Vec<kith_api::Resource>, bool)> = vec![
-        ("its own name", "fast", vec![raw("Workload", "default", "web", mount("fast"), None)], true),
-        ("a per-replica mount", "data-1", vec![raw("Workload", "default", "web", each("data"), None)], true),
+        (
+            "its own name",
+            "fast",
+            vec![raw("Workload", "default", "web", mount("fast"), None)],
+            true,
+        ),
+        (
+            "a per-replica mount",
+            "data-1",
+            vec![raw("Workload", "default", "web", each("data"), None)],
+            true,
+        ),
         (
             "a plain mount does not reach a numbered name",
             "data-1",
@@ -774,13 +827,25 @@ fn delete_volume_refuses_every_way_a_name_resolves_to_it() {
         (
             "a Job that is over holds nothing",
             "fast",
-            vec![raw("Job", "default", "once", mount("fast"), Some(json!({"state": "succeeded"})))],
+            vec![raw(
+                "Job",
+                "default",
+                "once",
+                mount("fast"),
+                Some(json!({"state": "succeeded"})),
+            )],
             false,
         ),
         (
             "a Job that runs holds its Volume",
             "fast",
-            vec![raw("Job", "default", "once", mount("fast"), Some(json!({"state": "running"})))],
+            vec![raw(
+                "Job",
+                "default",
+                "once",
+                mount("fast"),
+                Some(json!({"state": "running"})),
+            )],
             true,
         ),
         (
@@ -788,7 +853,13 @@ fn delete_volume_refuses_every_way_a_name_resolves_to_it() {
             "fast",
             vec![
                 raw("Workload", "default", "web", mount("db"), None),
-                raw("VolumeClaim", "default", "db", json!({}), Some(json!({"volume": "fast"}))),
+                raw(
+                    "VolumeClaim",
+                    "default",
+                    "db",
+                    json!({}),
+                    Some(json!({"volume": "fast"})),
+                ),
             ],
             true,
         ),
@@ -818,7 +889,13 @@ fn delete_volume_refuses_every_way_a_name_resolves_to_it() {
             "fast",
             vec![
                 raw("Workload", "default", "web", mount("db"), None),
-                raw("VolumeClaim", "default", "db", json!({}), Some(json!({"volume": "other"}))),
+                raw(
+                    "VolumeClaim",
+                    "default",
+                    "db",
+                    json!({}),
+                    Some(json!({"volume": "other"})),
+                ),
             ],
             false,
         ),
@@ -839,14 +916,24 @@ fn delete_volume_refuses_every_way_a_name_resolves_to_it() {
         let mut store = Store::default();
         run(&mut store, Command::MarkTimed).unwrap();
         run(&mut store, Command::MarkGuarded).unwrap();
-        store.put(raw("Volume", "default", target, json!({"node": "n1", "path": "/v"}), None));
+        store.put(raw(
+            "Volume",
+            "default",
+            target,
+            json!({"node": "n1", "path": "/v"}),
+            None,
+        ));
         for resource in beside {
             store.put(resource);
         }
         let key = format!("Volume/default/{target}");
         let answer = run(&mut store, Command::DeleteVolume { key: key.clone() });
         assert_eq!(answer.is_err(), refused, "{what}: {answer:?}");
-        assert_eq!(store.get(&key).is_some(), refused, "{what}: the Volume is still there, or not");
+        assert_eq!(
+            store.get(&key).is_some(),
+            refused,
+            "{what}: the Volume is still there, or not"
+        );
     }
 }
 
@@ -860,17 +947,47 @@ fn the_refusal_names_the_claim_a_mount_goes_through() {
     let mut store = Store::default();
     run(&mut store, Command::MarkTimed).unwrap();
     run(&mut store, Command::MarkGuarded).unwrap();
-    store.put(raw("Volume", "default", "fast", json!({"node": "n1", "path": "/v"}), None));
+    store.put(raw(
+        "Volume",
+        "default",
+        "fast",
+        json!({"node": "n1", "path": "/v"}),
+        None,
+    ));
     store.put(raw("Workload", "default", "web", mount.clone(), None));
     store.put(raw("VolumeClaim", "default", "db", json!({}), None));
-    let refused = run(&mut store, Command::DeleteVolume { key: "Volume/default/fast".into() }).unwrap_err();
+    let refused = run(
+        &mut store,
+        Command::DeleteVolume {
+            key: "Volume/default/fast".into(),
+        },
+    )
+    .unwrap_err();
     let said = refused.to_string();
-    assert!(said.contains("Workload/default/web through VolumeClaim/default/db"), "{said}");
+    assert!(
+        said.contains("Workload/default/web through VolumeClaim/default/db"),
+        "{said}"
+    );
     assert!(said.contains("not bound yet"), "{said}");
-    store.put(raw("VolumeClaim", "default", "db", json!({}), Some(json!({"volume": "fast"}))));
-    let refused = run(&mut store, Command::DeleteVolume { key: "Volume/default/fast".into() }).unwrap_err();
+    store.put(raw(
+        "VolumeClaim",
+        "default",
+        "db",
+        json!({}),
+        Some(json!({"volume": "fast"})),
+    ));
+    let refused = run(
+        &mut store,
+        Command::DeleteVolume {
+            key: "Volume/default/fast".into(),
+        },
+    )
+    .unwrap_err();
     let said = refused.to_string();
-    assert!(said.contains("VolumeClaim/default/db") && !said.contains("not bound"), "{said}");
+    assert!(
+        said.contains("VolumeClaim/default/db") && !said.contains("not bound"),
+        "{said}"
+    );
 }
 
 /// A build that knows only format 5 is given a snapshot stamped 6 by a sender: it refuses the snapshot,
@@ -883,7 +1000,10 @@ fn a_build_that_knows_five_refuses_a_snapshot_stamped_six() {
     run(&mut six.store, Command::MarkTimed).unwrap();
     run(&mut six.store, Command::MarkGuarded).unwrap();
     let refused = crate::machine::newer_than(&six, file, 5).expect("a build that knows 5 refuses 6");
-    assert!(refused.contains("format 6") && refused.contains("up to format 5"), "{refused}");
+    assert!(
+        refused.contains("format 6") && refused.contains("up to format 5"),
+        "{refused}"
+    );
     assert!(crate::machine::newer_than(&six, file, 6).is_none());
     let mut five = crate::State::default();
     run(&mut five.store, Command::MarkTimed).unwrap();
@@ -898,7 +1018,10 @@ fn a_build_that_knows_five_refuses_a_snapshot_stamped_six() {
 fn a_build_that_knows_five_refuses_six() {
     let file = std::path::Path::new("snapshot.json");
     let refused = crate::refuse_newer(file, 6, 5).unwrap_err();
-    assert!(refused.contains("format 6") && refused.contains("up to format 5"), "{refused}");
+    assert!(
+        refused.contains("format 6") && refused.contains("up to format 5"),
+        "{refused}"
+    );
     assert!(crate::refuse_newer(file, 5, 5).is_ok());
 }
 
@@ -2195,6 +2318,9 @@ fn slot(command: &Command) -> usize {
         Command::MarkTimed => 11,
         Command::MarkGuarded => 12,
         Command::DeleteVolume { .. } => 13,
+        Command::MarkHooks => 14,
+        Command::Install { .. } => 15,
+        Command::DeleteNow { .. } => 16,
     }
 }
 
@@ -2206,7 +2332,7 @@ fn every_command_has_a_format() {
     // Raise this with each variant added: `samples` and `pinned` are typed by it, so a sample or
     // a pin missing after the raise is a compile error, and the set check below fails a sample
     // whose slot is not one of 0..VARIANTS.
-    const VARIANTS: usize = 14;
+    const VARIANTS: usize = 17;
     let one = || vec![("Config/default/a".to_string(), None)];
     let samples: [Command; VARIANTS] = [
         Command::Apply {
@@ -2237,19 +2363,38 @@ fn every_command_has_a_format() {
         Command::DeleteVolume {
             key: "Volume/default/k".into(),
         },
+        Command::MarkHooks,
+        Command::Install {
+            resources: vec![],
+            at: 1,
+            release: "Release/default/k".into(),
+            record: serde_json::Map::new(),
+        },
+        Command::DeleteNow {
+            key: "Release/default/k".into(),
+        },
     ];
     let slots: std::collections::BTreeSet<usize> = samples.iter().map(slot).collect();
     let all: std::collections::BTreeSet<usize> = (0..VARIANTS).collect();
     assert_eq!(slots, all, "a Command variant has no sample (or `slot` skips a number)");
-    let newest = samples.iter().map(came_in).max().unwrap();
+    // (Up to the first format nothing came in at: a build must know every format it says it reads.
+    // Format 8 is here before format 7, T-1675's: once 7 is, this asks for FORMAT 8 and its fixture,
+    // and MarkHooks must bring 7's mark in first.)
+    let known = |format: &u32| *format == 1 || samples.iter().any(|sample| came_in(sample) == *format);
+    let newest = (1..).take_while(known).last().unwrap();
     assert_eq!(
         newest,
         crate::FORMAT,
         "a variant came in at a format other than FORMAT: raise FORMAT"
     );
+    let ahead: Vec<u32> = samples.iter().map(came_in).filter(|format| *format > newest).collect();
+    assert!(
+        ahead.iter().all(|format| *format == crate::HOOKS_FORMAT),
+        "only the delete hooks wait for the format before theirs: {ahead:?}"
+    );
     // The format each sample came in, written out by hand in the order of `samples`: every
     // variant is held to its own number, not only the marks (a change to `came_in` alone fails).
-    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6];
+    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6, 8, 8, 8];
     for (sample, format) in samples.iter().zip(pinned) {
         assert_eq!(came_in(sample), format, "{sample:?} came in at another format");
     }
@@ -2264,7 +2409,12 @@ fn every_command_has_a_format() {
     for mark in samples.iter().filter(|c| {
         matches!(
             c,
-            Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded
+            Command::Mark
+                | Command::MarkSigned
+                | Command::MarkChecked
+                | Command::MarkTimed
+                | Command::MarkGuarded
+                | Command::MarkHooks
         )
     }) {
         let scratch = Scratch::new();
@@ -2290,13 +2440,14 @@ fn every_command_has_a_format() {
 fn every_command_keeps_its_meaning_in_each_format() {
     use serde_json::{Value, json};
     // (format, the marks that bring the store to it)
-    let states: [(u32, Vec<Command>); 6] = [
+    let states: [(u32, Vec<Command>); 7] = [
         (1, vec![]),
         (2, vec![Command::Mark]),
         (3, vec![Command::MarkSigned]),
         (4, vec![Command::MarkChecked]),
         (5, vec![Command::MarkTimed]),
         (6, vec![Command::MarkTimed, Command::MarkGuarded]),
+        (8, vec![Command::MarkHooks]),
     ];
     // Each row: a name, the command, and what it leaves for the store's format `n` (the signed
     // row is refused below 3 and at 5, where its proposal time is missing).
@@ -2365,6 +2516,21 @@ fn every_command_keeps_its_meaning_in_each_format() {
         (
             "delete volume: a key that is no Volume is refused at every format",
             Command::DeleteVolume { key: a.clone() },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "delete now: a key that is no Release is refused at every format",
+            Command::DeleteNow { key: a.clone() },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "install: for a Release there is not",
+            Command::Install {
+                resources: vec![config("b", "3")],
+                at: 1,
+                release: "Release/default/missing".into(),
+                record: serde_json::Map::new(),
+            },
             |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
         ),
         (
@@ -2447,101 +2613,6 @@ fn import_over_a_key_scrubs_the_log() {
         drop(replica);
         assert!(!holds(&dir.0, WRAPPED).await);
     });
-}
-
-/// A Release applied, with the status its install gives it, to be deleted or kept.
-fn release_with(store: &mut Store, status: serde_json::Value) {
-    let source = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
-    let release = kith_api::Resource::from_source(source).unwrap().remove(0).unwrap();
-    run(
-        store,
-        Command::Apply {
-            resources: vec![release],
-            at: 0,
-        },
-    )
-    .unwrap();
-    let fields = status.as_object().unwrap().clone();
-    run(
-        store,
-        Command::Patch {
-            statuses: vec![("Release/shop/mine".into(), fields)],
-        },
-    )
-    .unwrap();
-}
-
-/// A Release with no delete hooks goes at once on a Delete, as it always did.
-#[test]
-fn a_delete_of_a_release_without_delete_hooks_removes_it() {
-    let mut store = Store::default();
-    release_with(&mut store, serde_json::json!({ "deleteHooks": false }));
-    run(
-        &mut store,
-        Command::Delete {
-            key: "Release/shop/mine".into(),
-        },
-    )
-    .unwrap();
-    assert!(store.get("Release/shop/mine").is_none());
-}
-
-/// Below the guarded format a Release with delete hooks is removed by its Delete, as it was before
-/// the hooks: an older node removes it, so none may keep it. Its hooks run once every node is
-/// updated. (The same log at the guarded format is tested with K-22's mark.)
-#[test]
-fn a_delete_of_a_release_with_delete_hooks_below_the_guarded_format_removes_it() {
-    let mut store = Store::default();
-    release_with(&mut store, serde_json::json!({ "deleteHooks": true }));
-    let key = "Release/shop/mine";
-    assert!(!crate::guarded(&store), "the store is below the guarded format");
-    let Done::Deleted(gone) = run(&mut store, Command::Delete { key: key.into() }).unwrap() else {
-        panic!("a Delete answers as one");
-    };
-    assert_eq!(gone.status.as_ref().unwrap()["deleteHooks"], true);
-    assert!(store.get(key).is_none(), "removed, as it was before the hooks");
-}
-
-/// A Source's prune of a Release with delete hooks sends the same Delete a person's does, which the log
-/// applies as any other: below the format that runs the hooks it removes the Release at once.
-/// (A stand-in for the prune's path: a live Source is not run here.)
-#[test]
-fn a_source_prune_of_a_release_with_delete_hooks_below_the_format_removes_it() {
-    let mut store = Store::default();
-    release_with(&mut store, serde_json::json!({ "deleteHooks": true }));
-    run(
-        &mut store,
-        Command::Delete {
-            key: "Release/shop/mine".into(),
-        },
-    )
-    .unwrap();
-    assert!(store.get("Release/shop/mine").is_none());
-}
-
-/// The same log, replayed on two replicas below the guarded format, leaves the same store: a
-/// half-updated cluster decides alike.
-#[test]
-fn the_same_log_replayed_below_the_guarded_format_leaves_the_same_store() {
-    let log = |store: &mut Store| {
-        release_with(store, serde_json::json!({ "deleteHooks": true }));
-        run(
-            store,
-            Command::Delete {
-                key: "Release/shop/mine".into(),
-            },
-        )
-        .unwrap();
-    };
-    let (mut first, mut second) = (Store::default(), Store::default());
-    log(&mut first);
-    log(&mut second);
-    assert_eq!(crate::guarded(&first), crate::guarded(&second));
-    assert_eq!(
-        first.get("Release/shop/mine").is_none(),
-        second.get("Release/shop/mine").is_none()
-    );
-    assert_eq!(first.list(None).count(), second.list(None).count());
 }
 
 /// A resource of the kind a kube object is kept as (`KubeObject`, the object under `spec.object`), whose

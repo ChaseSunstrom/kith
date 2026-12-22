@@ -148,6 +148,10 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     guarded: bool,
+    /// Whether the rules of format 8 run ([`Store::hook`]). Not written while false, as `guarded`.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    hooks: bool,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -344,6 +348,11 @@ impl Store {
         self.entry = index;
     }
 
+    /// The log's entry that changes are of now ([`Store::entry`]; 0 outside the log).
+    pub fn entry_index(&self) -> u64 {
+        self.entry
+    }
+
     /// Keep from here on when each resource is first made; of those there are, the time of
     /// the oldest revision kept (all that is left to say it). Done once: again, nothing.
     pub fn mark(&mut self) {
@@ -432,6 +441,18 @@ impl Store {
         self.guarded
     }
 
+    /// From here on the rules of format 8 run: a Release's delete hooks (the mark is once).
+    #[cfg(feature = "signing")]
+    pub fn hook(&mut self) {
+        self.hooks = true;
+    }
+
+    /// Whether [`Store::hook`] was done.
+    #[cfg(feature = "signing")]
+    pub fn hooked(&self) -> bool {
+        self.hooks
+    }
+
     /// Keep the signers' books, format and entry time of `from`: what an
     /// import brings in is a store, not the cluster's record of what was signed.
     #[cfg(feature = "signing")]
@@ -440,6 +461,7 @@ impl Store {
         self.checked = from.checked;
         self.entry_time = from.entry_time;
         self.guarded = from.guarded;
+        self.hooks = from.hooks;
     }
 
     /// Would [`Store::nonce`] take `nonce`? The same refusals, nothing changed.

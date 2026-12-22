@@ -766,6 +766,7 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
                 "containers",
                 "message",
                 "notes",
+                "hookRun",
             ],
         )?,
         // (Not `asleep`: the leader's word (T-1210), which a report keeps as the store has it.)
@@ -1031,10 +1032,16 @@ pub fn checked(store: &Store, who: &Worker, command: Command) -> Result<Command,
         Command::Delete { key } => delete(store, who, &key).map(|()| Command::Delete { key }),
         Command::Rollback { key, .. } => Err(refused(key, "a rollback is asked of a control node")),
         Command::Import { .. } => Err(refused("a whole store", "only a control node brings one in")),
-        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded => {
-            Err(refused("the store's format", "only the leader changes it"))
-        }
+        Command::Mark
+        | Command::MarkSigned
+        | Command::MarkChecked
+        | Command::MarkTimed
+        | Command::MarkGuarded
+        | Command::MarkHooks => Err(refused("the store's format", "only the leader changes it")),
         Command::DeleteVolume { key } => Err(refused(key, "a worker does not delete a volume")),
+        Command::Install { release: key, .. } | Command::DeleteNow { key } => {
+            Err(refused(key, "a worker neither installs nor removes a Release"))
+        }
         Command::Signed { .. } => Err(refused("a signed entry", "no worker writes one")),
     }
 }
@@ -1752,6 +1759,9 @@ spec: { volume: there, every: 1d }
         // notes: the node that runs it must be able to send them with the rest.
         let store = store();
         let said = json!({ "state": "running", "succeeded": 0, "failed": 0, "containers": [], "notes": ["restartPolicy is ignored"] });
+        assert!(try_as(&store, "a", report_of("a", "Job/default/once", said)).is_ok());
+        // And which run of a delete hook it is, where it is one: what it came to counts only with that.
+        let said = json!({ "state": "succeeded", "succeeded": 1, "failed": 0, "containers": [], "hookRun": "9-100" });
         assert!(try_as(&store, "a", report_of("a", "Job/default/once", said)).is_ok());
     }
 

@@ -38,12 +38,21 @@ use std::sync::{Arc, Mutex};
 /// older kithd reads, and going back is possible until every member has the newer. Format 3
 /// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], 5 after
 /// [`Command::MarkTimed`], and 6 after [`Command::MarkGuarded`].
+///
+/// [`HOOKS_FORMAT`] (8) is in this build and asleep: format 7 is another batch's (T-1675) and is not. A
+/// build that said it reads 8 would be sent entries of 7. So this is the newest format up to which every
+/// one is known: once 7 is in, it is 8 (`every_command_has_a_format` holds it to that).
 pub const FORMAT: u32 = 6;
+
+/// The format of a Release's delete hooks ([`Command::MarkHooks`], K-38): what a Delete of a Release does at
+/// apply, [`Command::Install`] and [`Command::DeleteNow`]. Below it every member decides as before them.
+pub const HOOKS_FORMAT: u32 = 8;
 
 /// The format that brings the rules of format 6 into force ([`Command::MarkGuarded`]).
 pub const GUARDED: u32 = 6;
 
-/// The format `store` is written in: 6 once it runs the rules of format 6 ([`Command::MarkGuarded`]),
+/// The format `store` is written in: 8 once it runs a Release's delete hooks ([`Command::MarkHooks`]),
+/// 6 once it runs the rules of format 6 ([`Command::MarkGuarded`]),
 /// 5 once it keeps leader proposal times,
 /// 4 once every node checks signed entries (a format 3
 /// build refuses every one, and would part from the others on the first: T-0783), 3 once it
@@ -51,6 +60,9 @@ pub const GUARDED: u32 = 6;
 /// 2 once it keeps when each resource was first made (an older build would drop that, and
 /// order by what is left), 1 before.
 pub fn format_of(store: &Store) -> u32 {
+    if store.hooked() {
+        return HOOKS_FORMAT;
+    }
     if store.guarded() {
         return GUARDED;
     }
@@ -222,7 +234,26 @@ pub enum Command {
     /// removal racing from two clients end in one of the two, never a mount without its Volume.
     /// Format 6 only. [`Command::Delete`] is unchanged, and kithd's own deletes (a prune, a claim that
     /// is gone, a controller's cleanup) stay plain Deletes, as before format 6.
-    DeleteVolume { key: String },
+    DeleteVolume {
+        key: String,
+    },
+    /// From here on the rules of format 8 run (a Release's delete hooks). Once, after the marks before it.
+    MarkHooks,
+    /// What the leader puts in for the Release `release`, all or nothing, and in the same entry the
+    /// delete hooks of the version it is of (`record`, fields of the Release's status): so what a
+    /// deletion runs first is always of the version whose resources are there. Refused where the
+    /// Release is gone or being deleted: nothing more is made for it. Format 8 only.
+    Install {
+        resources: Vec<Resource>,
+        at: u64,
+        release: String,
+        record: serde_json::Map<String, serde_json::Value>,
+    },
+    /// Delete a Release without its delete hooks (`kith delete --now`): the owner's word that what it
+    /// holds may go without them, said in the log. Format 8 only.
+    DeleteNow {
+        key: String,
+    },
 }
 
 /// The deepest an object a command stores may nest, in levels of its JSON (a resource's own JSON, its
@@ -264,6 +295,15 @@ impl Command {
         };
         match self {
             Command::Apply { resources, .. } => resources.iter().try_for_each(resource),
+            Command::Install {
+                resources,
+                release,
+                record,
+                ..
+            } => {
+                over(format!("the status of {release}"), map_depth(record))?;
+                resources.iter().try_for_each(resource)
+            }
             Command::Import { store } => store.list(None).try_for_each(resource),
             Command::Status { statuses } | Command::Report { statuses, .. } => {
                 statuses.iter().try_for_each(|(name, value)| match value {
@@ -303,6 +343,7 @@ pub fn came_in(command: &Command) -> u32 {
         Command::MarkTimed => 5,
         Command::MarkChecked => 4,
         Command::MarkGuarded | Command::DeleteVolume { .. } => 6,
+        Command::MarkHooks | Command::Install { .. } | Command::DeleteNow { .. } => HOOKS_FORMAT,
     }
 }
 
@@ -325,44 +366,91 @@ openraft::declare_raft_types!(
 pub type Raft = openraft::Raft<TypeConfig>;
 pub type NodeId = u64;
 
-/// The format of the rules that decide at apply what an older build decides otherwise (K-38): a Release's
-/// delete hooks, and the signed removal of a spilled blob. Below it every such rule decides as it did
-/// before; the mark that raises the store to it is K-22's (notes/K-22.md).
-pub const HOOKS_FORMAT: u32 = 8;
-
-/// Does `store` reach [`HOOKS_FORMAT`]? The one question each new rule that changes what apply decides or
-/// stores asks, so that a half-updated cluster decides alike until the mark.
-pub fn guarded(store: &Store) -> bool {
-    format_of(store) >= HOOKS_FORMAT
+/// Is `release` being deleted: marked by a Delete, and kept until its delete hooks ran?
+pub fn deleting(release: &Resource) -> bool {
+    release.status.as_ref().is_some_and(|status| status["deleting"] == true)
 }
 
-/// What a Delete does where the log applies it. A Release whose install says it has delete hooks
-/// (`deleteHooks`) is kept and marked `deleting`, and a Delete of it again changes nothing: it goes
-/// when the leader has set `hooksFinished`. Anything else is removed, as it always was. Below
-/// [`HOOKS_FORMAT`] every Delete removes, as it did before the hooks.
-fn delete_or_mark(store: &mut Store, key: &str) -> Result<Resource, Error> {
-    if !guarded(store) {
-        return store.delete(key);
+/// May the Release `release` go at once, as one that has no delete hooks? Only two things say so: the
+/// record of the version that is installed (`deleteJobs`, by [`Command::Install`]) names none, or nothing
+/// was ever installed. No record beside something installed is not known, and not known is not none.
+fn hookless(store: &Store, release: &Resource) -> bool {
+    let status = release.status.as_ref();
+    if let Some(record) = status.and_then(|status| status.get("deleteJobs")) {
+        return record.as_array().is_some_and(Vec::is_empty);
     }
-    let release = store.get(key).filter(|resource| resource.kind == "Release").cloned();
-    let Some(release) = release else {
+    // (A hook Job of an install that was refused is no part of a version, and goes with the Release.)
+    let key = release.key();
+    let made = |resource: &Resource| {
+        let notes = &resource.metadata.annotations;
+        notes.get("kith.dev/owned-by") == Some(&key) && !notes.contains_key("kith.dev/hook")
+    };
+    status.is_none_or(|status| status["version"].is_null()) && !store.list(None).any(made)
+}
+
+/// What a Delete does where the log applies it. At [`HOOKS_FORMAT`] a Release that is not [`hookless`] is
+/// marked and kept, for the leader to run its hooks (kithd's `releases::plan_deletion`), and a Delete of
+/// one so marked changes nothing until the leader has said that nothing but the Release is left
+/// (`hooksFinished`). The mark says at which entry it was made: what is older is not of this deletion.
+/// All else, and everything below that format, is removed.
+fn delete_or_mark(store: &mut Store, key: &str) -> Result<Resource, Error> {
+    let release = store.get(key).filter(|resource| resource.kind == "Release");
+    let Some(release) = release.filter(|_| format_of(store) >= HOOKS_FORMAT) else {
         return store.delete(key);
     };
-    let flag = |name: &str| release.status.as_ref().is_some_and(|status| status[name] == true);
-    if flag("deleting") {
-        return if flag("hooksFinished") {
-            store.delete(key)
-        } else {
-            Ok(release)
+    let status = release.status.as_ref();
+    if deleting(release) {
+        return match status.is_some_and(|status| status["hooksFinished"] == true) {
+            true => store.delete(key),
+            false => Ok(release.clone()),
         };
     }
-    if !flag("deleteHooks") {
+    if hookless(store, release) {
         return store.delete(key);
     }
-    let mut status = release.status.clone().unwrap_or_else(|| serde_json::json!({}));
-    status["deleting"] = true.into();
-    store.set_status(key, Some(status))?;
+    let mut status = status
+        .and_then(|status| status.as_object().cloned())
+        .unwrap_or_default();
+    status.insert("deleting".into(), true.into());
+    status.insert("deletingEntry".into(), store.entry_index().into());
+    for field in ["hooksDone", "hookNotes", "hooksFinished", "hold"] {
+        status.remove(field);
+    }
+    store.set_status(key, Some(status.into()))?;
     store.get(key).cloned().ok_or_else(|| Error::NotFound(key.into()))
+}
+
+/// [`Command::Install`]: `resources` made at `at` for `release`, and `record` in its status.
+fn install(
+    store: &mut Store,
+    release: &str,
+    (resources, at): (Vec<Resource>, u64),
+    record: serde_json::Map<String, serde_json::Value>,
+) -> Reply {
+    if format_of(store) < HOOKS_FORMAT {
+        return Err(Error::Invalid("an install before the store is in format 8".into()));
+    }
+    let live = store.get(release).filter(|live| live.kind == "Release");
+    if deleting(live.ok_or_else(|| Error::NotFound(release.into()))?) {
+        let why = format!("{release} is being deleted: nothing more is made for it");
+        return Err(Error::Conflict(why));
+    }
+    store.at(Some(at));
+    let changes = store.apply_all(resources);
+    store.at(None);
+    let changes = changes?;
+    patch(store, release, record);
+    Ok(Done::Changes(changes))
+}
+
+/// Set `fields` of the status of `key` and leave the others. A key that is gone is skipped.
+fn patch(store: &mut Store, key: &str, fields: serde_json::Map<String, serde_json::Value>) {
+    let mut status = match store.get(key).and_then(|r| r.status.clone()) {
+        Some(serde_json::Value::Object(status)) => status,
+        _ => serde_json::Map::new(),
+    };
+    status.extend(fields);
+    let _ = store.set_status(key, Some(status.into()));
 }
 
 /// Run `command` against `store`. Deterministic: the same store and command give the
@@ -390,12 +478,7 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
         }
         Command::Patch { statuses } => {
             for (key, fields) in statuses {
-                let mut status = match store.get(&key).and_then(|r| r.status.clone()) {
-                    Some(serde_json::Value::Object(status)) => status,
-                    _ => serde_json::Map::new(),
-                };
-                status.extend(fields);
-                let _ = store.set_status(&key, Some(status.into()));
+                patch(store, &key, fields);
             }
             Ok(Done::Nothing)
         }
@@ -451,6 +534,29 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             }
             store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
         }
+        Command::MarkHooks => {
+            // (The mark before it: the one of format 7 (T-1675) instead, once it is in. See FORMAT.)
+            run(store, Command::MarkGuarded)?;
+            store.hook();
+            Ok(Done::Nothing)
+        }
+        Command::Install {
+            resources,
+            at,
+            release,
+            record,
+        } => install(store, &release, (resources, at), record),
+        Command::DeleteNow { key } => {
+            if format_of(store) < HOOKS_FORMAT {
+                let why = "a delete without its hooks before the store is in format 8";
+                return Err(Error::Invalid(why.into()));
+            }
+            if !key.starts_with("Release/") {
+                let why = format!("{key} is no Release: it has no delete hooks to go without");
+                return Err(Error::Invalid(why));
+            }
+            store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
+        }
         Command::Signed {
             header,
             command,
@@ -501,7 +607,10 @@ fn mounted_by(store: &Store, key: &str) -> Result<Option<String>, Error> {
             if reaches(name, &used) {
                 return Ok(Some(user.key()));
             }
-            for claim in store.list(Some("VolumeClaim")).filter(|c| &c.metadata.namespace == namespace) {
+            for claim in store
+                .list(Some("VolumeClaim"))
+                .filter(|c| &c.metadata.namespace == namespace)
+            {
                 let bound = claim.status.as_ref().and_then(|status| status["volume"].as_str());
                 if reaches(&claim.metadata.name, &used) && bound.is_none_or(|bound| bound == name) {
                     // (The answer names the claim the match goes through, and says when it is not bound.)
@@ -552,7 +661,10 @@ fn uses(spec: &serde_json::Value) -> Vec<Used> {
                         for item in value.as_array().into_iter().flatten() {
                             if let Some(name) = item["volume"].as_str() {
                                 let each = each && item["perReplica"] == true;
-                                found.push(Used { name: name.to_string(), each });
+                                found.push(Used {
+                                    name: name.to_string(),
+                                    each,
+                                });
                             }
                         }
                     }
@@ -574,7 +686,9 @@ fn reaches(name: &str, used: &Used) -> bool {
     if name == used.name {
         return true;
     }
-    let number = name.strip_prefix(used.name.as_str()).and_then(|rest| rest.strip_prefix('-'));
+    let number = name
+        .strip_prefix(used.name.as_str())
+        .and_then(|rest| rest.strip_prefix('-'));
     used.each && number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -598,6 +712,8 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
             named(&mut statuses.iter().map(|(key, _)| key))
         }
         Command::Patch { statuses } => named(&mut statuses.iter().map(|(key, _)| key)),
+        // (What it makes is in its answer, as an Apply's is.)
+        Command::Install { release, .. } => vec![release.clone()],
         // (The mark: what there is keeps the order it had, by its oldest kept revision.)
         Command::Apply { .. }
         | Command::Delete { .. }
@@ -607,6 +723,8 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
         | Command::MarkChecked
         | Command::MarkTimed
         | Command::MarkGuarded
+        | Command::MarkHooks
+        | Command::DeleteNow { .. }
         | Command::DeleteVolume { .. } => Vec::new(),
     })
 }
@@ -632,7 +750,9 @@ pub fn wrapped(key: &Resource) -> Option<&str> {
 fn carried(command: &Command) -> Vec<(String, String)> {
     let pair = |key: &Resource| wrapped(key).map(|wrapped| (key.key(), wrapped.to_string()));
     match inner(command) {
-        Command::Apply { resources, .. } => resources.iter().filter_map(pair).collect(),
+        Command::Apply { resources, .. } | Command::Install { resources, .. } => {
+            resources.iter().filter_map(pair).collect()
+        }
         Command::Import { store } => store
             .list(Some("NodeKey"))
             .flat_map(|live| store.history(&live.key()).unwrap_or_default())

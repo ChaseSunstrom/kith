@@ -101,6 +101,9 @@ impl Log {
                     openraft::EntryPayload::Normal(crate::Command::MarkGuarded) => 6,
                     // (A command of format 6 raises the file too: a file that holds it is read by no build below 6.)
                     openraft::EntryPayload::Normal(crate::Command::DeleteVolume { .. }) => 6,
+                    openraft::EntryPayload::Normal(
+                        crate::Command::MarkHooks | crate::Command::Install { .. } | crate::Command::DeleteNow { .. },
+                    ) => crate::HOOKS_FORMAT,
                     _ => 0,
                 };
                 if format > 1 {

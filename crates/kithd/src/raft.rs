@@ -770,9 +770,14 @@ async fn write(
                 | Command::MarkChecked
                 | Command::MarkTimed
                 | Command::MarkGuarded
+                | Command::MarkHooks
                     if format < kith_store::came_in(&command) =>
                 {
                     Some("the store's format: only the leader changes it")
+                }
+                // (Nor these below format 8. An Install is the leader's own: `own_writes` refuses another's.)
+                Command::Install { .. } | Command::DeleteNow { .. } if format < kith_store::came_in(&command) => {
+                    Some("a Release's delete hooks need every member on format 8")
                 }
                 // (A volume delete is a format 6 entry: no member below 6 can read it.)
                 Command::DeleteVolume { .. } if format < kith_store::came_in(&command) => {
@@ -988,7 +993,7 @@ impl Shared {
         // What every writer is asked, a Release's, a Source's and a controller's too: these
         // are not rules of the API alone. (Asked of this node's store: of two writes at once
         // both can pass, and then each node's own rule decides, `pods::chosen`.)
-        if let Command::Apply { resources, .. } = &command {
+        if let Command::Apply { resources, .. } | Command::Install { resources, .. } = &command {
             let state = self.store.lock().expect("a handler panicked holding the store");
             let asked = crate::blobs::put_first(&state.store, resources)
                 .and_then(|()| crate::api::admissible(&state.store, resources, crate::api::cluster_prefix(self)));
@@ -1112,6 +1117,17 @@ impl Shared {
                 let resources = self.admitted(resources).await?;
                 Command::Apply { resources, at }
             }
+            Command::Install {
+                resources,
+                at,
+                release,
+                record,
+            } => Command::Install {
+                resources: self.admitted(resources).await?,
+                at,
+                release,
+                record,
+            },
             Command::Rollback { key, to, at } => {
                 self.restorable(&key, to).await?;
                 Command::Rollback { key, to, at }
@@ -1237,7 +1253,7 @@ impl Shared {
         {
             let url = format!("https://{at}{}", relay.path);
             let call = match command {
-                Command::Delete { .. } | Command::DeleteVolume { .. } => client.delete(url),
+                Command::Delete { .. } | Command::DeleteVolume { .. } | Command::DeleteNow { .. } => client.delete(url),
                 _ => client.post(url),
             }
             .header(access::FOR, relay.who.to_string())
@@ -1384,8 +1400,13 @@ pub(crate) fn changes_access(command: &Command) -> bool {
     };
     let keyed = |key: &str| access(key.split('/').next().unwrap_or_default());
     match command {
-        Command::Apply { resources, .. } => resources.iter().any(|resource| access(&resource.kind)),
-        Command::Delete { key } | Command::DeleteVolume { key } | Command::Rollback { key, .. } => keyed(key),
+        Command::Apply { resources, .. } | Command::Install { resources, .. } => {
+            resources.iter().any(|resource| access(&resource.kind))
+        }
+        Command::Delete { key }
+        | Command::DeleteVolume { key }
+        | Command::DeleteNow { key }
+        | Command::Rollback { key, .. } => keyed(key),
         Command::Import { .. } => true,
         Command::Signed { command, .. } => changes_access(command),
         Command::Status { .. }
@@ -1395,7 +1416,8 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::MarkSigned
         | Command::MarkChecked
         | Command::MarkTimed
-        | Command::MarkGuarded => false,
+        | Command::MarkGuarded
+        | Command::MarkHooks => false,
     }
 }
 
@@ -1600,6 +1622,7 @@ fn mark_for(wanted: u32) -> Option<Command> {
         Command::MarkChecked,
         Command::MarkTimed,
         Command::MarkGuarded,
+        Command::MarkHooks,
     ]
     .into_iter()
     .find(|mark| kith_store::came_in(mark) == wanted)
@@ -1672,7 +1695,8 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             3 => "the nonces of signed entries",
             4 => "signed requests as signed entries, every node checking them",
             5 => "leader proposal times on signed entries",
-            _ => "the rules that guard a store's volumes and a node's own signed writes",
+            6 => "the rules that guard a store's volumes and a node's own signed writes",
+            _ => "a Release's delete hooks, run before what it holds goes",
         };
         let marked = shared.submit(command).await;
         marked.map_err(|e| format!("moving the store to format {wanted}: {e}"))?;
@@ -3492,6 +3516,7 @@ mod tests {
             (4, Some(Command::MarkChecked)),
             (5, Some(Command::MarkTimed)),
             (6, Some(Command::MarkGuarded)),
+            (8, Some(Command::MarkHooks)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
@@ -3518,6 +3543,7 @@ mod tests {
                     (4, Command::MarkChecked),
                     (5, Command::MarkTimed),
                     (6, Command::MarkGuarded),
+                    (8, Command::MarkHooks),
                 ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {

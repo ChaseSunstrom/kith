@@ -100,7 +100,9 @@ pub(crate) fn never_signed_kinds() -> String {
 fn reaches_network(command: &Command) -> bool {
     let network = |kind: &str| NETWORK_KINDS.iter().any(|of| of.eq_ignore_ascii_case(kind));
     match command {
-        Command::Apply { resources, .. } => resources.iter().any(|resource| network(&resource.kind)),
+        Command::Apply { resources, .. } | Command::Install { resources, .. } => {
+            resources.iter().any(|resource| network(&resource.kind))
+        }
         Command::Delete { key } => network(kind_of(key)),
         _ => false,
     }
@@ -337,7 +339,12 @@ fn rules(
         // an older follower's relayed write ends with, a no-op, and taken (this build's is an
         // empty Patch). A signed entry is the leader's to write from the request it checked:
         // never another node's own write.
-        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded => {
+        Command::Mark
+        | Command::MarkSigned
+        | Command::MarkChecked
+        | Command::MarkTimed
+        | Command::MarkGuarded
+        | Command::MarkHooks => {
             let made = kith_store::came_in(&command);
             match kith_store::format_of(store) >= made {
                 true => Ok(command),
@@ -345,6 +352,10 @@ fn rules(
             }
         }
         Command::DeleteVolume { key } => Err(refused(key, "a control node does not delete a volume")),
+        // (Only the leader installs, and its own write is signed or local: [`signed`]. That a Release goes
+        // without its delete hooks is a person's word alone.)
+        Command::Install { release: key, .. } => Err(refused(key, "only the leader installs a Release")),
+        Command::DeleteNow { key } => Err(refused(key, "only a person passes over a Release's delete hooks")),
         Command::Signed { .. } => Err(refused("a signed change", "only the leader writes them")),
     }
 }
@@ -472,6 +483,12 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
                 return Ok(());
             }
         }
+        Command::Install {
+            resources,
+            release,
+            record,
+            ..
+        } => return installs(store, by.1, (release, resources), record),
         Command::Delete { key } => {
             if let Some(decided) = takes_away(store, by.1, key) {
                 return decided;
@@ -483,6 +500,38 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
         _ => {}
     }
     rules(store, Some(prefix), &|_| false, by.0, command.clone()).map(drop)
+}
+
+/// May the leader install `resources` for `release`, with the delete hooks `record` names? Each resource is
+/// the Release's and held as in an Apply ([`owned`]); the record says the hooks and nothing else of the
+/// status, each a Job its writer may make: what a deletion runs later was asked for here.
+fn installs(
+    store: &Store,
+    leads: bool,
+    (release, resources): (&str, &[Resource]),
+    record: &Fields,
+) -> Result<(), String> {
+    if !leads {
+        return Err(not_made(release, "only the leader installs a Release"));
+    }
+    within_limit(store, resources)?;
+    if let Some(other) = resources.iter().find(|r| crate::releases::owner(r) != Some(release)) {
+        return Err(not_made(other.key(), format!("it is not {release}'s")));
+    }
+    for resource in resources {
+        owned(store, leads, release, resource)?;
+    }
+    let hooks = crate::releases::recorded_hooks(record.get("deleteJobs")).map_err(|why| not_made(release, why))?;
+    if record.len() != 1 {
+        return Err(not_made(
+            release,
+            "an install records its delete hooks and nothing else",
+        ));
+    }
+    for hook in &hooks {
+        within(store, release, hook).map_err(|why| not_made(hook.key(), why))?;
+    }
+    crate::releases::writer_may(store, writer_of(store, release)?, &hooks, &[])
 }
 
 /// The most resources one owner may take in one node's Apply at format 6: a render's limit as it stood
@@ -711,9 +760,27 @@ fn takes_away(store: &Store, leads: bool, key: &str) -> Option<Result<(), String
     let of = crate::releases::owner(held);
     let for_claim = held.kind == "Volume" && held.metadata.annotations.contains_key(crate::volumes::MADE_FOR_CLAIM);
     let decided: Result<(), String> = match of {
-        // (The last step of a Release's deletion: its hooks finished and nothing it made is left.)
-        // (Accepted only from the format that decides it: below it a Release is removed by its Delete.)
-        _ if held.kind == "Release" && kith_store::guarded(store) && crate::releases::finishing(store, held) => Ok(()),
+        // (The last step of a Release's deletion: its hooks are over and nothing it made is left. From
+        // format 8 alone, as the next: below it a Release is removed by the Delete of whoever asked.)
+        _ if held.kind == "Release"
+            && decided_at(store, kith_store::HOOKS_FORMAT)
+            && crate::releases::finishing(store, held) =>
+        {
+            Ok(())
+        }
+        // (What a Release being deleted made: whoever deleted the Release was asked, not its writer, who
+        // may be gone. A hook's Job at any time, all else once the pre-delete hooks ended well.)
+        Some(of)
+            if decided_at(store, kith_store::HOOKS_FORMAT) && store.get(of).is_some_and(crate::releases::deleting) =>
+        {
+            let cleared = store.get(of).is_some_and(crate::releases::cleared);
+            match cleared || crate::releases::is_hook_job(held) {
+                true => Ok(()),
+                false => Err(format!(
+                    "{of} is being deleted, and its pre-delete hooks have not ended well"
+                )),
+            }
+        }
         _ if for_claim => match store.get(&key.replacen("Volume", "VolumeClaim", 1)) {
             None => Ok(()),
             Some(_) => Err("its claim is there".into()),
@@ -1659,6 +1726,15 @@ mod tests {
         (store, nodes)
     }
 
+    /// `entry` as the leader proposes it: with its time, which every node asks for from format 5.
+    fn proposed(entry: Option<Command>) -> Command {
+        let mut entry = entry.unwrap();
+        if let Command::Signed { proposed_at, .. } = &mut entry {
+            *proposed_at = Some(kith_api::store::now());
+        }
+        entry
+    }
+
     fn apply(resources: Vec<kith_api::Resource>) -> Command {
         Command::Apply { resources, at: 0 }
     }
@@ -2212,7 +2288,7 @@ mod tests {
             .apply(kith_api::Resource::from_source(text).unwrap().remove(0).unwrap())
             .unwrap();
         let delete = |store: &kith_api::store::Store| {
-            let entry = sign(&nodes[0], &id, &Command::Delete { key: key.into() }).unwrap();
+            let entry = proposed(sign(&nodes[0], &id, &Command::Delete { key: key.into() }));
             crate::access_sign::admit(store, &id, &entry, leader)
         };
         let status = |store: &mut kith_api::store::Store, fields: serde_json::Value| {
@@ -2234,9 +2310,144 @@ mod tests {
             "finished, but what it made is still there: refused"
         );
         store.delete("ConfigMap/shop/c").unwrap();
-        // (Below the format that decides it, the leader's Delete is refused as it always was: the signed
-        // accept of a finished Release is tested at HOOKS_FORMAT, once the store can reach it.)
+        // Below the format that decides it, the leader's Delete is refused as it always was.
         assert!(delete(&store).is_err(), "below the format that accepts it");
+        kith_store::run(&mut store, Command::MarkHooks).unwrap();
+        assert_eq!(delete(&store), Ok(()));
+    }
+
+    /// What a Release being deleted made is the leader's to take away at format 8, though nobody is left
+    /// whose right it is: a hook's Job at any time, all else only once its pre-delete hooks ended well.
+    #[test]
+    fn own_writes_signed_deletes_of_what_a_deleted_release_made_wait_for_its_hooks() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b"]);
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let release = "Release/shop/mine";
+        let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
+        store
+            .apply(kith_api::Resource::from_source(text).unwrap().remove(0).unwrap())
+            .unwrap();
+        let made = |kind: &str, note: serde_json::Value, spec: serde_json::Value| {
+            let mut notes = serde_json::json!({ "kith.dev/owned-by": release });
+            notes.as_object_mut().unwrap().extend(note.as_object().unwrap().clone());
+            resource(serde_json::json!({
+                "apiVersion": kith_api::API_VERSION, "kind": kind,
+                "metadata": { "name": "x", "namespace": "shop", "annotations": notes }, "spec": spec,
+            }))
+        };
+        let exec = serde_json::json!({ "template": { "exec": [{ "name": "a", "command": ["true"] }] } });
+        let hook = made("Job", serde_json::json!({ "kith.dev/hook": "pre-delete" }), exec);
+        let data = made("ConfigMap", serde_json::json!({}), serde_json::json!({ "data": {} }));
+        store.apply_all(vec![hook.clone(), data.clone()]).unwrap();
+        let takes = |store: &Store, by: usize, key: String| {
+            let entry = proposed(sign(&nodes[by], &id, &Command::Delete { key }));
+            crate::access_sign::admit(store, &id, &entry, kith_store::node_id("a"))
+        };
+        let status =
+            |done: serde_json::Value| serde_json::json!({ "deleting": true, "deleteJobs": [hook], "hooksDone": done });
+        store
+            .set_status(release, Some(status(serde_json::json!([hook.key()]))))
+            .unwrap();
+        assert!(
+            takes(&store, 0, data.key()).is_err(),
+            "below format 8 its writer is asked, and there is none"
+        );
+        kith_store::run(&mut store, Command::MarkHooks).unwrap();
+        assert_eq!(takes(&store, 0, data.key()), Ok(()));
+        assert!(takes(&store, 1, data.key()).is_err(), "only the leader");
+        for (row, status) in [
+            ("not ended", status(serde_json::json!([]))),
+            (
+                "no record",
+                serde_json::json!({ "deleting": true, "hooksDone": [hook.key()] }),
+            ),
+        ] {
+            store.set_status(release, Some(status)).unwrap();
+            let why = takes(&store, 0, data.key()).unwrap_err();
+            assert!(why.contains("pre-delete hooks have not ended well"), "{row}: {why}");
+            assert_eq!(takes(&store, 0, hook.key()), Ok(()), "{row}");
+        }
+    }
+
+    /// An Install is the leader's, of what the Release's writer may make, with the delete hooks of it and
+    /// nothing else of its status; a node never says that a Release goes without its hooks.
+    #[test]
+    fn own_writes_signed_an_install_is_held_to_its_release_and_its_writer() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b"]);
+        kith_store::run(&mut store, Command::MarkHooks).unwrap();
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let access = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: { name: shop }\n\
+                      spec: { rules: [{ kinds: [ConfigMap], verbs: [apply, delete], namespaces: [shop] }] }\n---\n\
+                      apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: { name: bob-shop }\nspec: { role: shop, subjects: [bob] }\n";
+        for made in kith_api::Resource::from_source(access).unwrap() {
+            store.apply(made.unwrap()).unwrap();
+        }
+        crate::releases::bob_is(&mut store, 0);
+        let release = |name: &str, notes: &str| {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: Release\nmetadata: {{ name: {name}, namespace: shop, {notes} }}\nspec: {{ package: {{ name: maps }} }}\n"
+            );
+            kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap()
+        };
+        let admins = "annotations: { 'kith.dev/written-by': 'local socket' }";
+        store.apply(release("mine", admins)).unwrap();
+        store.apply(release("bobs", &crate::releases::bobs_note(0))).unwrap();
+        let made = |kind: &str, of: &str, spec: serde_json::Value| {
+            resource(serde_json::json!({
+                "apiVersion": kith_api::API_VERSION, "kind": kind, "spec": spec, "metadata": { "name": "x", "namespace": "shop",
+                    "annotations": { "kith.dev/owned-by": of, "kith.dev/hook": "pre-delete" } },
+            }))
+        };
+        let map = |of: &str| {
+            let mut map = made("ConfigMap", of, serde_json::json!({ "data": {} }));
+            map.metadata.annotations.remove("kith.dev/hook");
+            map
+        };
+        let exec = serde_json::json!({ "template": { "exec": [{ "name": "a", "command": ["true"] }] } });
+        let install = |by: usize, of: &str, resources: Vec<kith_api::Resource>, record: serde_json::Value| {
+            let command = Command::Install {
+                resources,
+                at: 1,
+                release: of.into(),
+                record: record.as_object().unwrap().clone(),
+            };
+            let entry = proposed(sign(&nodes[by], &id, &command));
+            crate::access_sign::admit(&store, &id, &entry, kith_store::node_id("a"))
+        };
+        let (mine, bobs) = ("Release/shop/mine", "Release/shop/bobs");
+        let hooks = |of: &str| serde_json::json!({ "deleteJobs": [made("Job", of, exec.clone())] });
+        let none = || serde_json::json!({ "deleteJobs": [] });
+        assert_eq!(install(0, mine, vec![map(mine)], hooks(mine)), Ok(()));
+        assert_eq!(install(0, bobs, vec![map(bobs)], none()), Ok(()));
+        let refused = |said: Result<(), String>, why: &str| {
+            let said = said.expect_err(why);
+            assert!(said.contains(why), "{said}");
+        };
+        refused(install(1, mine, vec![map(mine)], none()), "only the leader");
+        refused(
+            install(0, mine, vec![map(bobs)], none()),
+            "it is not Release/shop/mine's",
+        );
+        refused(install(0, bobs, vec![], hooks(bobs)), "bob may not apply Job");
+        refused(
+            install(0, mine, vec![], serde_json::json!({ "deleteJobs": [map(mine)] })),
+            "which is none",
+        );
+        refused(
+            install(
+                0,
+                mine,
+                vec![],
+                serde_json::json!({ "deleteJobs": [], "hooksDone": [] }),
+            ),
+            "nothing else",
+        );
+        refused(install(0, mine, vec![], serde_json::json!({})), "no record");
+        let forced = proposed(sign(&nodes[0], &id, &Command::DeleteNow { key: mine.into() }));
+        let forced = crate::access_sign::admit(&store, &id, &forced, kith_store::node_id("a"));
+        refused(forced, "only a person");
     }
 
     /// A try again of a write whose answer was lost (`raft.rs` `write_as` signs at each try) is

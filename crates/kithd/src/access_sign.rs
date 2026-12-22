@@ -368,6 +368,8 @@ struct Options {
     #[serde(default)]
     dry_run: bool,
     to: Option<u64>,
+    #[serde(default)]
+    now: bool,
 }
 
 /// The change `method` on `path` with `body` makes of `store` for `signer`, as `api.rs`'s apply,
@@ -395,7 +397,7 @@ fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]
             applied(read?)
         }
         "DELETE" if let Some(key) = route.strip_prefix("/v1/resources/") => {
-            Ok(crate::api::delete_command(store, unescaped(key)?))
+            Ok(crate::api::delete_command(store, unescaped(key)?, options.now))
         }
         "POST" if let Some(key) = route.strip_prefix("/v1/rollback/") => {
             let (key, to) = (unescaped(key)?, options.to.ok_or("a rollback names no revision (to)")?);
@@ -446,9 +448,11 @@ fn same(store: &Store, derived: Command, carried: &Command) -> Result<(), String
             (ours == *theirs).then_some(()).ok_or_else(differs)
         }
         // (A delete is the DELETE route's: a Volume's is a DeleteVolume from format 6, decided by the
-        // same store that decided the derived command, so a signed request meets the one it makes.)
+        // same store that decided the derived command, so a signed request meets the one it makes. So is a
+        // Release's `?now=true` a DeleteNow from format 8: it is signed as what it is.)
         (Command::Delete { key }, Command::Delete { key: theirs })
         | (Command::DeleteVolume { key }, Command::DeleteVolume { key: theirs })
+        | (Command::DeleteNow { key }, Command::DeleteNow { key: theirs })
             if key == *theirs =>
         {
             Ok(())
@@ -592,9 +596,12 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         ids(live.status.as_ref()) != ids(new.as_ref())
     };
     let what = match command {
-        Command::Apply { .. } | Command::Delete { .. } | Command::DeleteVolume { .. } | Command::Rollback { .. } => {
-            "writes a spec"
-        }
+        Command::Apply { .. }
+        | Command::Install { .. }
+        | Command::Delete { .. }
+        | Command::DeleteVolume { .. }
+        | Command::DeleteNow { .. }
+        | Command::Rollback { .. } => "writes a spec",
         Command::Import { .. } => "imports a store",
         Command::Patch { statuses } if statuses.iter().any(node) => "sets a Node's certificate or raft id",
         Command::Status { statuses } if statuses.iter().any(|(key, said)| moves(key, said.clone())) => {
@@ -617,7 +624,8 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         | Command::MarkSigned
         | Command::MarkChecked
         | Command::MarkTimed
-        | Command::MarkGuarded => return Ok(()),
+        | Command::MarkGuarded
+        | Command::MarkHooks => return Ok(()),
     };
     // (The command first: the scan of the store for `required` only runs for such a write.)
     match store.checking() && required(store) {
@@ -631,8 +639,13 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
 /// What a command touches, for the audit log: its resources' keys (an import: the whole store).
 fn targets(command: &Command) -> Vec<String> {
     match command {
-        Command::Apply { resources, .. } => resources.iter().map(|resource| resource.key()).collect(),
-        Command::Delete { key } | Command::DeleteVolume { key } | Command::Rollback { key, .. } => vec![key.clone()],
+        Command::Apply { resources, .. } | Command::Install { resources, .. } => {
+            resources.iter().map(|resource| resource.key()).collect()
+        }
+        Command::Delete { key }
+        | Command::DeleteVolume { key }
+        | Command::DeleteNow { key }
+        | Command::Rollback { key, .. } => vec![key.clone()],
         Command::Import { .. } => vec!["(the whole store)".into()],
         // (Every variant is listed, so the next one is asked here by the compiler.)
         Command::Status { .. }
@@ -643,7 +656,8 @@ fn targets(command: &Command) -> Vec<String> {
         | Command::MarkSigned
         | Command::MarkChecked
         | Command::MarkTimed
-        | Command::MarkGuarded => Vec::new(),
+        | Command::MarkGuarded
+        | Command::MarkHooks => Vec::new(),
     }
 }
 
@@ -789,7 +803,7 @@ impl Relay {
             Command::Apply { .. } => {
                 self.method == "POST" && (route == "/v1/apply" || route.starts_with("/v1/rollback/"))
             }
-            Command::Delete { .. } | Command::DeleteVolume { .. } => {
+            Command::Delete { .. } | Command::DeleteVolume { .. } | Command::DeleteNow { .. } => {
                 self.method == "DELETE" && route.starts_with("/v1/resources/")
             }
             Command::Rollback { .. } => self.method == "POST" && route.starts_with("/v1/rollback/"),
@@ -1088,7 +1102,7 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
     };
     let mut after = specs(store);
     match command {
-        Command::Apply { resources, .. } => {
+        Command::Apply { resources, .. } | Command::Install { resources, .. } => {
             let touched: Vec<&Resource> = resources.iter().filter(|resource| is_cluster(&resource.kind)).collect();
             if touched.is_empty() {
                 return Ok(None);
@@ -1097,7 +1111,7 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
                 after.insert(cluster.metadata.name.clone(), cluster.spec.clone());
             }
         }
-        Command::Delete { key } | Command::DeleteVolume { key } => match named(key) {
+        Command::Delete { key } | Command::DeleteVolume { key } | Command::DeleteNow { key } => match named(key) {
             Some(name) => drop(after.remove(&name)),
             None => return Ok(None),
         },
@@ -1121,7 +1135,8 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::MarkSigned
         | Command::MarkChecked
         | Command::MarkTimed
-        | Command::MarkGuarded => return Ok(None),
+        | Command::MarkGuarded
+        | Command::MarkHooks => return Ok(None),
     }
     Ok(Some(after))
 }
@@ -2047,6 +2062,15 @@ mod tests {
             .map(|of| applies(vec![map("a"), kind(of)]))
             .collect();
         writes.push(Command::Delete { key: "Role/x".into() });
+        writes.push(Command::DeleteNow {
+            key: "Release/default/x".into(),
+        });
+        writes.push(Command::Install {
+            resources: vec![map("a")],
+            at: 7,
+            release: "Release/default/x".into(),
+            record: serde_json::Map::new(),
+        });
         writes.push(Command::DeleteVolume {
             key: "Volume/default/x".into(),
         });
@@ -2491,6 +2515,47 @@ mod tests {
         assert!(!relay("GET", "/v1/identities/alice/certificate").signs(&identity));
         let apply = relay("POST", "/v1/apply");
         assert!(apply.signs(&applies(vec![map("a")])) && apply.carries(&applies(vec![map("a")])));
+    }
+
+    /// `kith delete --now` of a Release, signed or passed on by a control node that does not lead, is the
+    /// DELETE route's with `?now=true`: at format 8 a DeleteNow and nothing else, so that a plain delete
+    /// is never taken for one, nor one for a plain delete. Below it, and of another kind, it is a Delete.
+    #[test]
+    fn a_signed_delete_now_is_decided_by_its_query_and_the_store_format() {
+        let key = || "Release/shop/mine".to_string();
+        let path = |now: &str| format!("/v1/resources/Release/shop/mine{now}");
+        let relay = Relay {
+            method: "DELETE".into(),
+            path: path("?now=true"),
+            body: axum::body::Bytes::new(),
+            who: Caller::Admin,
+            room: Arc::new(test_room()),
+        };
+        let (plain, forced) = (Command::Delete { key: key() }, Command::DeleteNow { key: key() });
+        assert!(relay.signs(&forced) && relay.carries(&forced));
+        let mut before = Store::default();
+        kith_store::run(&mut before, Command::MarkGuarded).unwrap();
+        let mut hooked = before.clone();
+        kith_store::run(&mut hooked, Command::MarkHooks).unwrap();
+        let takes = |store: &Store, now: &str, carried: &Command| {
+            let decided = derived(store, &Caller::Admin, "DELETE", &path(now), b"").unwrap();
+            same(store, decided, carried).is_ok()
+        };
+        assert!(takes(&hooked, "?now=true", &forced) && !takes(&hooked, "?now=true", &plain));
+        assert!(takes(&hooked, "", &plain) && !takes(&hooked, "", &forced));
+        assert!(takes(&before, "?now=true", &plain) && !takes(&before, "?now=true", &forced));
+        let other = derived(
+            &hooked,
+            &Caller::Admin,
+            "DELETE",
+            "/v1/resources/Job/shop/x?now=true",
+            b"",
+        )
+        .unwrap();
+        assert!(matches!(other, Command::Delete { .. }));
+        // (Whoever asks is asked for the right to delete it, again where it is put in the log.)
+        let eve = Caller::Identity("eve".into());
+        assert!(crate::api::refused(&hooked, &eve, &forced).is_some());
     }
 
     /// A signed volume delete is the DELETE route's: the request signs and carries either command,
