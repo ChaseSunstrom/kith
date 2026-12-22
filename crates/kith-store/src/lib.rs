@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 /// [`Command::MarkFiles`].
 pub const FORMAT: u32 = 12;
 
-/// The first format in which a Package's file may be a blob (`kith_packages::kept`), and in which the
+/// The first format in which a Package's file may be a blob (`kith_packages::artifact::kept`), and in which the
 /// fields that came with it are taken: a Source's `credentials` and `git.signers`, a KindDefinition's
 /// `statusSchema` and `versions`. A build before it renders the one as text and refuses the others at
 /// apply, so its store would part from the rest.
