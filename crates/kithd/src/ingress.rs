@@ -61,6 +61,8 @@ pub(crate) const THUMBPRINT: &str = "kith-system/acme";
 pub(crate) const LAN_CA: &str = "ConfigMap/kith-system/mdns-ca";
 /// The `keep_lan` memo key for a LAN root that cannot be read (said once, not on each pass).
 const NO_LAN_CA: &str = "no LAN CA";
+/// The key in `tried` of the day the LAN root's near end was last said (not a host: it has spaces).
+const NEAR_END_WARNING: &str = "the LAN root ends soon";
 /// A host is asked a certificate for once in this many seconds at most, so that a setup
 /// that cannot work does not use up what the authority allows.
 const BETWEEN_ORDERS: u64 = 3600;
@@ -437,6 +439,43 @@ fn secret(store: &Store, key: &str) -> BTreeMap<String, String> {
 
 pub(crate) fn tls_secret(host: &str, exposed: &Exposed) -> String {
     format!("Secret/{}/tls-{host}", exposed.namespace)
+}
+
+/// Whether the certificate `der` was signed by the LAN CA that signs `issuer: cluster` hosts: its
+/// issuer's Name is that CA's common name alone (`pki::LAN_CA_CN`).
+fn lan_issued(der: &[u8]) -> bool {
+    issuer_name(der).is_some_and(|issuer| issuer == common_name_der(crate::pki::LAN_CA_CN).as_slice())
+}
+
+/// The issuer Name of the certificate `der`, as DER (its tag and contents).
+fn issuer_name(der: &[u8]) -> Option<&[u8]> {
+    let (tag, cert, _) = element(der)?;
+    let (tag_tbs, tbs, _) = element(cert)?;
+    if tag != 0x30 || tag_tbs != 0x30 {
+        return None;
+    }
+    // (The version, when there is one, then the serial and the signature's algorithm, then the issuer.)
+    let mut rest = tbs;
+    if rest.first() == Some(&0xa0) {
+        rest = element(rest)?.2;
+    }
+    rest = element(rest)?.2;
+    rest = element(rest)?.2;
+    let (tag_issuer, _, after) = element(rest)?;
+    (tag_issuer == 0x30).then(|| &rest[..rest.len() - after.len()])
+}
+
+/// The DER of a Name with the one common name `cn` (a UTF8String), as an issuer's is written.
+fn common_name_der(cn: &str) -> Vec<u8> {
+    let mut value = vec![0x0c, cn.len() as u8];
+    value.extend(cn.bytes());
+    let mut attribute = vec![0x30, 5 + value.len() as u8, 0x06, 0x03, 0x55, 0x04, 0x03];
+    attribute.extend(value);
+    let mut set = vec![0x31, attribute.len() as u8];
+    set.extend(attribute);
+    let mut name = vec![0x30, set.len() as u8];
+    name.extend(set);
+    name
 }
 
 /// One DER element at the start of `der`: its tag, what is in it, and what follows it.
@@ -1085,7 +1124,16 @@ fn look_at(store: &Store, prefix: Ipv6Addr, web: &Web, view: bool, at: u64) -> L
         });
         let read = read.and_then(|(chain, key)| crate::pki::certified(chain, key, host).ok());
         let good = read.as_ref().and_then(|read| validity(read.cert.first()?));
-        if good.is_none_or(|(from, until)| due(from, until, at)) {
+        // (A host an authority is to certify whose Secret still holds the LAN CA's certificate, from
+        // when it was `issuer: cluster`, is wanted now. Its old certificate is served until the order
+        // succeeds, as `certificates` below keeps it.)
+        let from_lan = !exposed.cluster
+            && !host.ends_with(LAN_SUFFIX)
+            && read
+                .as_ref()
+                .and_then(|read| read.cert.first())
+                .is_some_and(|leaf| lan_issued(leaf));
+        if good.is_none_or(|(from, until)| due(from, until, at)) || from_lan {
             // (A LAN name is no authority's to certify: the node that holds the LAN CA makes it.)
             if !host.ends_with(LAN_SUFFIX) {
                 wanting.push((host.clone(), exposed.clone()));
@@ -1148,9 +1196,23 @@ async fn put(shared: &Shared, key: &str, data: Value) -> Result<(), String> {
 /// ingress nodes serve it from its Secret as any other: `look`). A host is tried once in half a
 /// minute (`tried`): one the store refuses is not made again at every change of it.
 async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried: &mut BTreeMap<String, u64>) {
-    let (named, kept, held) = {
+    let (named, kept, held, released) = {
         let state = shared.store.lock().expect("nothing panics holding the store");
         let hosts = exposed(&state.store, prefix).0;
+        // The Secrets under a LAN name that no exposed host has (`released`, with their chain): the
+        // leaf of a name a Service no longer names is taken away (T-1706), once the root vouches for it.
+        let named_secrets: std::collections::BTreeSet<String> =
+            hosts.iter().map(|(host, of)| tls_secret(host, of)).collect();
+        let released: Vec<(String, String, String)> = state
+            .store
+            .list(Some("Secret"))
+            .filter_map(|secret| {
+                let key = secret.key();
+                let host = secret.metadata.name.strip_prefix("tls-")?.to_string();
+                let chain = secret.spec["data"]["tls.crt"].as_str()?.to_string();
+                (host.ends_with(LAN_SUFFIX) && !named_secrets.contains(&key)).then_some((key, host, chain))
+            })
+            .collect();
         let hosts: Vec<(&String, &Exposed)> = hosts.iter().filter(|(host, _)| host.ends_with(LAN_SUFFIX)).collect();
         let at = now();
         // (Each with its held chain when it is fresh by its time: the root below checks it is still
@@ -1173,10 +1235,11 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
             .get(LAN_CA)
             .and_then(|map| map.spec["data"]["ca.crt"].as_str())
             .map(str::to_owned);
-        (!hosts.is_empty(), kept, held)
+        (!hosts.is_empty(), kept, held, released)
     };
-    // (The root is made only once a Service has a LAN name: a CA node with none makes no key.)
-    if !named {
+    // (The root is made only once a Service has a LAN name, or a leaf is to be taken away: a CA node
+    // with neither makes no key.)
+    if !named && released.is_empty() {
         return;
     }
     // (Said once, the first time: each pass asks for the root again, and a failure would be said on each.)
@@ -1193,8 +1256,33 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
             return;
         }
     };
+    // (Said at each start, and once a day after: a root that ends soon is said again, not only once.)
+    if lan.near_end() && warn_due(tried, NEAR_END_WARNING, now()) {
+        eprintln!(
+            "kithd: ingress: the LAN root's certificate ends within 180 days: a new root is made when it cannot cover a leaf, and every client that trusts it must be given the new one"
+        );
+    }
     let lately =
         |tried: &BTreeMap<String, u64>, what: &str| tried.get(what).is_some_and(|at| now().saturating_sub(*at) < 30);
+    // (Only a leaf the held root signed is taken away: a Secret under a LAN name that the owner applied
+    // itself is not, and is kept. The CA holder's own write, which `own_writes` admits while no exposed
+    // Service names the name.)
+    for (key, host, chain) in &released {
+        if lately(tried, key) || !crate::pki::lan::verified_under(&lan.cert, chain, host) {
+            continue;
+        }
+        tried.insert(key.clone(), now());
+        match shared
+            .submit_node(kith_store::Command::Delete { key: key.clone() })
+            .await
+        {
+            Ok(_) => eprintln!("kithd: ingress: took away the LAN certificate of {host}: no Service names it"),
+            Err(e) => eprintln!("kithd: ingress: no LAN certificate of {host} taken away: {e}"),
+        }
+    }
+    if !named {
+        return;
+    }
     // A root made again (its `lan.key` and `lan.crt` removed, T-1213) signs none of the leaves
     // held: each is made again under it, fresh or not, or a client that trusts the new root would
     // be told a certificate it does not verify under.
@@ -1346,21 +1434,30 @@ async fn issue_cluster(
     at: u64,
     retry: &mut BTreeMap<String, u64>,
 ) {
-    let (domains, failed) = {
+    let key_of = tls_secret(host, of);
+    let (domains, failed, held_fresh) = {
         let state = shared.store.lock().expect("nothing panics holding the store");
         let status = state.store.get(&of.service).and_then(|service| service.status.clone());
         let tls = status.map(|status| status["tls"].clone()).unwrap_or_default();
         let failed = (tls["state"] == "error").then(|| (tls["at"].as_u64(), tls["message"].as_str().map(String::from)));
-        (lan_domains(&state.store), failed)
+        // (A certificate that is good and not yet due is held: one made a minute ago is not made again.)
+        let held = secret(&state.store, &key_of);
+        let held_fresh = held
+            .get("tls.crt")
+            .zip(held.get("tls.key"))
+            .is_some_and(|(chain, key)| fresh(chain, key, host, at));
+        (lan_domains(&state.store), failed, held_fresh)
     };
+    if held_fresh {
+        return;
+    }
     let (failed_at, failed_with) = failed.unwrap_or_default();
     if asked_lately(retry.get(host).copied(), failed_at, at, BETWEEN_ORDERS) {
         return;
     }
     retry.insert(host.to_string(), at);
     let me = shared.members.me();
-    let secret = tls_secret(host, of);
-    let made = tls_resource(&secret, json!({}))
+    let made = tls_resource(&key_of, json!({}))
         .map_err(|e| format!("the host's Secret cannot be named: {e}"))
         .and_then(|_| ca.lan(&domains))
         .and_then(|lan| lan.issue_host(host, at, life))
@@ -1369,11 +1466,15 @@ async fn issue_cluster(
             false => Err("the LAN CA's certificate is not good now".into()),
         });
     let kept = match made {
-        Ok((chain, key)) => put(shared, &secret, json!({ "tls.crt": chain, "tls.key": key })).await,
+        Ok((chain, key)) => put(shared, &key_of, json!({ "tls.crt": chain, "tls.key": key })).await,
         Err(e) => Err(e),
     };
     let tls = match kept {
-        Ok(()) => json!({ "state": "ready", "secret": secret, "source": "cluster", "by": me, "at": at }),
+        Ok(()) => {
+            // (The pause is for failures: a certificate made is not held back by it, whatever comes next.)
+            retry.remove(host);
+            json!({ "state": "ready", "secret": key_of, "source": "cluster", "by": me, "at": at })
+        }
         Err(e) => {
             let e: String = e.chars().take(500).collect();
             eprintln!("kithd: ingress: no certificate from the LAN CA for {host}: {e}");
@@ -1388,6 +1489,27 @@ async fn issue_cluster(
     say(shared, &of.service, tls).await;
 }
 
+/// The ConfigMap of [`THUMBPRINT`] that holds the ACME account's thumbprint, as a control node writes it.
+pub(crate) fn thumbprint_map(thumbprint: &str) -> Result<Resource, String> {
+    let (namespace, name) = THUMBPRINT.split_once('/').expect("namespace/name");
+    let map = json!({
+        "apiVersion": "kith.dev/v1", "kind": "ConfigMap",
+        "metadata": { "name": name, "namespace": namespace }, "spec": { "data": { "thumbprint": thumbprint } },
+    });
+    serde_json::from_value::<Resource>(map)
+        .map_err(|e| e.to_string())
+        .and_then(|map| map.validated())
+}
+
+/// Whether a warning kept under `what` in `tried` is said at `at`: once a day, and not again within it.
+fn warn_due(tried: &mut BTreeMap<String, u64>, what: &str, at: u64) -> bool {
+    let due = tried.get(what).is_none_or(|said| at.saturating_sub(*said) >= 86_400);
+    if due {
+        tried.insert(what.to_string(), at);
+    }
+    due
+}
+
 /// Write down the account's thumbprint for the workers that serve ingress (they answer the
 /// authority's challenges with it, and have nothing else of the account), unless the store
 /// has it already.
@@ -1397,20 +1519,14 @@ async fn tell_thumbprint(shared: &Shared, account: &acme::Account) {
     if kept.as_deref() == Some(thumbprint.as_str()) {
         return;
     }
-    let (namespace, name) = THUMBPRINT.split_once('/').expect("namespace/name");
-    let map = json!({
-        "apiVersion": "kith.dev/v1", "kind": "ConfigMap",
-        "metadata": { "name": name, "namespace": namespace }, "spec": { "data": { "thumbprint": thumbprint } },
+    let command = thumbprint_map(&thumbprint).map(|map| kith_store::Command::Apply {
+        resources: vec![map],
+        at: now(),
     });
-    let map = serde_json::from_value::<Resource>(map).map_err(|e| e.to_string());
-    let command = map
-        .and_then(|map| map.validated())
-        .map(|map| kith_store::Command::Apply {
-            resources: vec![map],
-            at: now(),
-        });
+    // (A control node's own write: signed by its key where the cluster requires signing, as its
+    // Node's word and not a caller's, `own_writes`.)
     let told = match command {
-        Ok(command) => shared.submit(command).await.map(drop).map_err(|e| e.to_string()),
+        Ok(command) => shared.submit_node(command).await.map(drop).map_err(|e| e.to_string()),
         Err(e) => Err(e),
     };
     if let Err(e) = told {
@@ -1443,6 +1559,103 @@ fn to_say(store: &Store, me: &str, holds: Option<&str>) -> Option<String> {
     holds.filter(|holds| says != Some(*holds)).map(str::to_string)
 }
 
+/// What the order batches of `run` keep between them: the hosts asked and when, the waits on workers,
+/// and the term whose first order read the store (`ensure_linearizable`).
+#[derive(Default)]
+struct Batch {
+    tried: BTreeMap<String, u64>,
+    since: Option<u64>,
+    hurried: std::collections::BTreeSet<String>,
+    waited: Vec<String>,
+    read_term: Option<u64>,
+}
+
+/// One batch of orders: the account made first where there is none, else the certificates `wanting`
+/// asks for, one after another, from the authority at `directory`. It runs off the loop (`run`), so the
+/// loop keeps looking at the store while an authority takes its time (ten minutes a host at most), and
+/// returns `batch` as it stands when it ends.
+async fn order_batch(
+    shared: Arc<Shared>,
+    directory: String,
+    account: Option<acme::Account>,
+    wanting: Vec<(String, Exposed)>,
+    leading: bool,
+    term: u64,
+    mut batch: Batch,
+) -> Batch {
+    let shared: &Shared = &shared;
+    let Some(account) = account else {
+        let made = acme::Account::generate().map(|key| json!({ "key": BASE64.encode(key) }));
+        let put = match made {
+            Ok(data) => put(shared, ACCOUNT, data).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = put {
+            eprintln!("kithd: ingress: keeping an ACME account key: {e}");
+        }
+        return batch;
+    };
+    // A worker answers a challenge with the thumbprint its view holds: none is asked for until each that
+    // serves ingress says it has it (its view may be any while behind). The store's change when one says
+    // it wakes this again.
+    let print = account.thumbprint();
+    let waits = unanswered(
+        &shared.store.lock().expect("nothing panics holding the store").store,
+        &print,
+    );
+    if holds_up(&mut batch.since, &waits, now()) {
+        if waits != batch.waited {
+            eprintln!(
+                "kithd: ingress: no certificate is asked for until each ingress worker's view holds the ACME account's thumbprint (ten minutes at most); waiting on: {}",
+                waits.join(", ")
+            );
+        }
+        batch.waited = waits;
+        return batch;
+    }
+    // Waited long enough on one that never said: asked anyway, and a host that fails so is asked again in
+    // fifteen minutes, not an hour.
+    let past = !waits.is_empty();
+    if past && waits != batch.waited {
+        eprintln!(
+            "kithd: ingress: certificates are asked for without waiting longer on {}, whose view has not said it holds the ACME account's thumbprint for ten minutes (a challenge there may fail)",
+            waits.join(", ")
+        );
+    }
+    batch.waited = waits;
+    // The leader's first order of a term follows a linearizable read: the store has then applied what the
+    // old leader committed, its `tls.at` for each Service, which an empty `tried` cannot tell. A read that
+    // fails or is late orders nothing this round.
+    if leading && batch.read_term != Some(term) {
+        let read = tokio::time::timeout(READ_AT_MOST, shared.raft.ensure_linearizable());
+        match read.await {
+            Ok(Ok(_)) => batch.read_term = Some(term),
+            Ok(Err(e)) => {
+                eprintln!("kithd: ingress: no certificate is asked for yet, the store is not read: {e}");
+                return batch;
+            }
+            Err(_) => {
+                eprintln!("kithd: ingress: no certificate is asked for yet, the store is not read in time");
+                return batch;
+            }
+        }
+    }
+    for (host, of) in &wanting {
+        let before = batch.tried.get(host).copied();
+        let pause = between(batch.hurried.contains(host));
+        order(shared, &directory, &account, host, of, &mut batch.tried, pause).await;
+        // (What the pause after an order is: set by how that order was asked.)
+        if batch.tried.get(host).copied() != before {
+            if past {
+                batch.hurried.insert(host.clone());
+            } else {
+                batch.hurried.remove(host);
+            }
+        }
+    }
+    batch
+}
+
 /// Until told to stop: with `strays` (`--ingress`), serve ports 443 and 80 from what the store
 /// (or this worker's view of it) holds; on a control node with `acme` (a directory URL), order
 /// the certificates that are missing, where it serves ingress itself or, as the leader, while
@@ -1457,28 +1670,27 @@ pub async fn run(
     let Some(cluster) = &shared.cluster else { return };
     let prefix = crate::mesh::prefix(&cluster.me.ca);
     let web = Arc::new(Web::default());
+    // (Where the ports cannot be had, the loop goes on without serving: the orders, the cluster's
+    // certificates and the LAN names' are still made and kept here, and the proxy takes the ports as
+    // it does. `listen` says why.)
     let served = match strays {
-        Some(strays) => match listen(&shared, prefix, &web, strays).await {
-            Some(tasks) => Some(tasks),
-            None => return,
-        },
+        Some(strays) => listen(&shared, prefix, &web, strays).await,
         None => None,
     };
     let me = shared.members.me().to_string();
     // (reqwest's TLS wants to be told once which crypto to use.)
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut generation = shared.generation.subscribe();
-    let mut tried = BTreeMap::new();
     let mut issued = BTreeMap::new();
     let mut lan_tried = BTreeMap::new();
-    // (The term whose first order followed a linearizable read: a new leader's store may lag the old leader's.)
-    let mut read_term: Option<u64> = None;
-    // (Since when orders wait on a worker; the hosts last ordered without waiting on one.)
-    let (mut since, mut hurried) = (None, std::collections::BTreeSet::<String>::new());
     let mut said = false;
-    // (What this worker last said its view holds, and when; the workers the last order waited on.)
+    // (What this worker last said its view holds, and when.)
     let mut saying: Option<(String, Instant)> = None;
-    let mut waited = Vec::new();
+    // (The order batch's state while none runs; while one does, it is with the task, `ordering`.)
+    let mut batch = Some(Batch::default());
+    let mut ordering: Option<tokio::task::JoinHandle<Batch>> = None;
+    // (Told when a batch ends, so that the next one is started at once, not at the next change or minute.)
+    let ended = Arc::new(tokio::sync::Notify::new());
     loop {
         let (leading, term) = {
             let metrics = shared.raft.metrics().borrow().clone();
@@ -1545,97 +1757,58 @@ pub async fn run(
                 }
             }
         }
-        if let Some(directory) = acme.as_deref().filter(|_| orders && !wanting.is_empty()) {
-            let orders = async {
-                match account {
-                    // (Made now, used from the next look on: by then every node has it,
-                    // or another node's, if two made one at once.)
-                    None => {
-                        let made = acme::Account::generate().map(|key| json!({ "key": BASE64.encode(key) }));
-                        let put = match made {
-                            Ok(data) => put(&shared, ACCOUNT, data).await,
-                            Err(e) => Err(e),
-                        };
-                        if let Err(e) = put {
-                            eprintln!("kithd: ingress: keeping an ACME account key: {e}");
-                        }
+        // A batch that ended hands its state back. One batch runs at a time, off the loop, so the loop
+        // keeps looking at the store while an authority takes its time (ten minutes a host at most).
+        if ordering.as_ref().is_some_and(|task| task.is_finished()) {
+            if let Some(task) = ordering.take() {
+                batch = Some(match task.await {
+                    Ok(back) => back,
+                    Err(e) => {
+                        eprintln!("kithd: ingress: an order batch ended without its state: {e}");
+                        Batch::default()
                     }
-                    Some(account) => {
-                        // A worker answers a challenge with the thumbprint its view holds: none is
-                        // asked for until each that serves ingress says it has it (its view may be
-                        // any while behind). The store's change when one says it wakes this again.
-                        let print = account.thumbprint();
-                        let waits = unanswered(
-                            &shared.store.lock().expect("nothing panics holding the store").store,
-                            &print,
-                        );
-                        if holds_up(&mut since, &waits, now()) {
-                            if waits != waited {
-                                eprintln!(
-                                    "kithd: ingress: no certificate is asked for until each ingress worker's view holds the ACME account's thumbprint (ten minutes at most); waiting on: {}",
-                                    waits.join(", ")
-                                );
-                            }
-                            waited = waits;
-                            return;
-                        }
-                        // Waited long enough on one that never said: asked anyway, and a host that
-                        // fails so is asked again in fifteen minutes, not an hour.
-                        let past = !waits.is_empty();
-                        if past && waits != waited {
-                            eprintln!(
-                                "kithd: ingress: certificates are asked for without waiting longer on {}, whose view has not said it holds the ACME account's thumbprint for ten minutes (a challenge there may fail)",
-                                waits.join(", ")
-                            );
-                        }
-                        waited = waits;
-                        // The leader's first order of a term follows a linearizable read: the store has then
-                        // applied what the old leader committed, its `tls.at` for each Service, which an empty
-                        // `tried` cannot tell. A read that fails or is late orders nothing this round.
-                        if leading && read_term != Some(term) {
-                            let read = tokio::time::timeout(READ_AT_MOST, shared.raft.ensure_linearizable());
-                            match read.await {
-                                Ok(Ok(_)) => read_term = Some(term),
-                                Ok(Err(e)) => {
-                                    eprintln!(
-                                        "kithd: ingress: no certificate is asked for yet, the store is not read: {e}"
-                                    );
-                                    return;
-                                }
-                                Err(_) => {
-                                    eprintln!(
-                                        "kithd: ingress: no certificate is asked for yet, the store is not read in time"
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                        for (host, of) in &wanting {
-                            let before = tried.get(host).copied();
-                            let pause = between(hurried.contains(host));
-                            order(&shared, directory, &account, host, of, &mut tried, pause).await;
-                            // (What the pause after an order is: set by how that order was asked.)
-                            if tried.get(host).copied() != before {
-                                if past {
-                                    hurried.insert(host.clone());
-                                } else {
-                                    hurried.remove(host);
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            tokio::select! {
-                () = orders => {}
-                _ = stopping.changed() => break,
+                });
             }
+        }
+        match acme.as_deref() {
+            // (Not ordering any more: the batch in hand stops, and the next one starts from nothing.)
+            _ if !orders => {
+                if let Some(task) = ordering.take() {
+                    task.abort();
+                    batch = Some(Batch::default());
+                }
+            }
+            Some(directory) if !wanting.is_empty() => {
+                if let Some(state) = batch.take() {
+                    let task = order_batch(
+                        shared.clone(),
+                        directory.to_string(),
+                        account,
+                        wanting,
+                        leading,
+                        term,
+                        state,
+                    );
+                    let told = ended.clone();
+                    let task = async move {
+                        let back = task.await;
+                        told.notify_one();
+                        back
+                    };
+                    ordering = Some(tokio::spawn(task));
+                }
+            }
+            _ => {}
         }
         tokio::select! {
             _ = generation.changed() => {}
             () = tokio::time::sleep(Duration::from_secs(60)) => {}
+            () = ended.notified() => {}
             _ = stopping.changed() => break,
         }
+    }
+    if let Some(task) = ordering.take() {
+        task.abort();
     }
     if let Some((secure, plain)) = served {
         secure.abort();
@@ -3719,5 +3892,336 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         let (hosts, refused) = exposed(&store.borrow(), prefix);
         assert_eq!(hosts.keys().collect::<Vec<_>>(), ["shop.example.net"]);
         assert!(refused["Service/a/ok"].contains("LAN domains"), "{refused:?}");
+    }
+
+    /// A leaf names the LAN CA as its issuer only where the LAN CA signed it: a node's certificate or an
+    /// authority's is not that CA's (the check of a host moved to `issuer: acme`, audit).
+    #[test]
+    fn a_leaf_names_the_lan_ca_as_its_issuer_only_where_the_lan_ca_signed_it() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let lan = ca.lan(&["home.lan".to_string()]).unwrap();
+        let (chain, key) = lan.issue_host("nas.home.lan", now(), Duration::from_secs(600)).unwrap();
+        let signed = crate::pki::certified(&chain, &key, "nas.home.lan").unwrap();
+        assert!(lan_issued(signed.cert[0].as_ref()), "the LAN CA's own leaf");
+        let (node, node_key) = ca.issue("edge").unwrap();
+        let by_cluster = crate::pki::certified(&node, &node_key, "edge.node.kith").unwrap();
+        assert!(!lan_issued(by_cluster.cert[0].as_ref()), "the cluster CA's leaf");
+        assert!(!lan_issued(&[]), "nothing");
+    }
+
+    /// The near-end warning of the LAN root is said once a day, not at every pass (T-1351).
+    #[test]
+    fn a_near_end_warning_is_said_once_a_day() {
+        let mut tried = BTreeMap::new();
+        assert!(warn_due(&mut tried, NEAR_END_WARNING, 1000));
+        assert!(!warn_due(&mut tried, NEAR_END_WARNING, 1000 + 60));
+        assert!(!warn_due(&mut tried, NEAR_END_WARNING, 1000 + 86_399));
+        assert!(warn_due(&mut tried, NEAR_END_WARNING, 1000 + 86_400));
+    }
+
+    /// The thumbprint map a control node writes is the ConfigMap of [`THUMBPRINT`] holding the account's
+    /// thumbprint and nothing else.
+    #[test]
+    fn the_thumbprint_map_holds_the_thumbprint_alone() {
+        let map = thumbprint_map("abc").unwrap();
+        assert_eq!(map.key(), format!("ConfigMap/{THUMBPRINT}"));
+        assert_eq!(map.spec["data"], json!({ "thumbprint": "abc" }));
+    }
+
+    /// A host its owner moves from `issuer: cluster` to `issuer: acme` is wanted from the authority at
+    /// once: the LAN CA's certificate the Secret still holds is not the authority's, however fresh
+    /// (audit, `look_at`). Until the order succeeds the old certificate stays in use.
+    #[test]
+    fn a_host_moved_from_the_lan_ca_to_acme_is_wanted_while_its_certificate_is_the_lan_cas() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let lan = ca.lan(&["home.lan".to_string()]).unwrap();
+        let at = now();
+        let life = Duration::from_secs(30 * 86_400);
+        let (chain, key) = lan.issue_host("nas.home.lan", at, life).unwrap();
+        let mut store = Store::default();
+        let service = Resource::from_source(
+            "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: nas, namespace: shop }\n\
+             spec: { selector: { app: nas }, ports: [{ port: 80 }], expose: { host: nas.home.lan, via: edge, issuer: acme } }\n",
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        store.apply(service).unwrap();
+        let held: Resource = serde_json::from_value(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Secret",
+            "metadata": { "name": "tls-nas.home.lan", "namespace": "shop" },
+            "spec": { "data": { "tls.crt": chain, "tls.key": key } },
+        }))
+        .unwrap();
+        store.apply(held).unwrap();
+        let prefix = kith_mesh::prefix(b"ca");
+        assert!(exposed(&store, prefix).0.contains_key("nas.home.lan"));
+        let (wanting, _, _) = look_at(&store, prefix, &Web::default(), false, at);
+        assert!(
+            wanting.iter().any(|(host, _)| host.as_str() == "nas.home.lan"),
+            "the LAN CA's certificate is not the ACME authority's: {:?}",
+            wanting.iter().map(|(host, _)| host).collect::<Vec<_>>()
+        );
+    }
+
+    /// A cluster-issued certificate whose Secret is deleted is made again at once: a host signed a
+    /// minute ago is not held back by the hour's pause meant for failures (audit, `issue_cluster`).
+    #[tokio::test]
+    async fn a_cluster_certificate_whose_secret_is_deleted_is_made_again_at_once() {
+        use crate::cluster::{Cluster, pinned_peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of("cluster-remade", control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: nas, namespace: shop }\n\
+                      spec: { selector: { app: nas }, ports: [{ port: 80 }], expose: { host: nas.home.lan, via: edge, issuer: cluster } }\n";
+        let resources = Resource::from_source(source).unwrap().into_iter().map(Result::unwrap);
+        let apply = kith_store::Command::Apply {
+            resources: resources.collect(),
+            at: now(),
+        };
+        shared.submit(apply).await.unwrap();
+        let prefix = kith_mesh::prefix(b"ca");
+        let held = shared.cluster.as_ref().unwrap().ca.as_ref().unwrap();
+        let (host, of) = {
+            let state = shared.store.lock().unwrap();
+            let (hosts, _) = exposed(&state.store, prefix);
+            ("nas.home.lan".to_string(), hosts["nas.home.lan"].clone())
+        };
+        let key = format!("Secret/shop/tls-{host}");
+        let held_now = |shared: &Shared| secret(&shared.store.lock().unwrap().store, &key);
+        let t0 = now();
+        let mut retry = BTreeMap::new();
+        issue_cluster(&shared, held, &host, &of, Duration::from_secs(600), t0, &mut retry).await;
+        assert!(held_now(&shared).contains_key("tls.crt"));
+        shared
+            .submit(kith_store::Command::Delete { key: key.clone() })
+            .await
+            .unwrap();
+        assert!(!held_now(&shared).contains_key("tls.crt"));
+        issue_cluster(&shared, held, &host, &of, Duration::from_secs(600), t0 + 60, &mut retry).await;
+        assert!(held_now(&shared).contains_key("tls.crt"), "made again a minute on");
+    }
+
+    /// The LAN leaf of a name no exposed Service names any more is taken away by the CA holder, and a
+    /// Secret under a LAN name that the LAN root does not vouch for (the owner's own) is kept (T-1706).
+    #[tokio::test]
+    async fn keep_lan_takes_away_the_leaf_of_a_lan_name_no_service_names() {
+        use crate::cluster::{Cluster, pinned_peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of("keep-lan-released", control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web, namespace: shop }\n\
+                      spec: { selector: { app: web }, ports: [{ port: 80 }], lan: {} }\n---\n";
+        let resources = Resource::from_source(source).unwrap().into_iter().map(Result::unwrap);
+        let apply = kith_store::Command::Apply {
+            resources: resources.collect(),
+            at: now(),
+        };
+        shared.submit(apply).await.unwrap();
+        let prefix = kith_mesh::prefix(b"ca");
+        let held = shared.cluster.as_ref().unwrap().ca.as_ref().unwrap();
+        let mut tried = BTreeMap::new();
+        keep_lan(&shared, held, prefix, &mut tried).await;
+        let leaf = "Secret/shop/tls-web.kith.local";
+        let has = |shared: &Shared, key: &str| secret(&shared.store.lock().unwrap().store, key).contains_key("tls.crt");
+        assert!(has(&shared, leaf));
+        let owned: Resource = serde_json::from_value(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Secret",
+            "metadata": { "name": "tls-manual.kith.local", "namespace": "shop" },
+            "spec": { "data": { "tls.crt": "not a certificate", "tls.key": "not a key" } },
+        }))
+        .unwrap();
+        let put = kith_store::Command::Apply {
+            resources: vec![owned],
+            at: now(),
+        };
+        shared.submit(put).await.unwrap();
+        shared
+            .submit(kith_store::Command::Delete {
+                key: "Service/shop/web".into(),
+            })
+            .await
+            .unwrap();
+        keep_lan(&shared, held, prefix, &mut tried).await;
+        assert!(!has(&shared, leaf), "the leaf of a name no Service names is taken away");
+        assert!(
+            shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get("Secret/shop/tls-manual.kith.local")
+                .is_some(),
+            "a Secret the root does not vouch for is kept"
+        );
+    }
+
+    /// An authority that never answers holds up one order batch, not the loop: a host whose good
+    /// certificate is applied while another host's order hangs is named in its Service's status at once
+    /// (audit, `run`: the orders used to be awaited inside the loop, for up to ten minutes a host).
+    #[tokio::test]
+    async fn a_hung_order_holds_up_no_other_host_in_the_loop() {
+        use crate::cluster::{Cluster, pinned_peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of("hung-order", control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        // A node that serves ingress (it is not the one that runs the test: the leader orders for it).
+        let edge = Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: edge }\nspec: {}\n")
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        shared
+            .submit(kith_store::Command::Apply {
+                resources: vec![edge],
+                at: now(),
+            })
+            .await
+            .unwrap();
+        let serves = kith_store::Command::Patch {
+            statuses: vec![(
+                "Node/edge".to_string(),
+                serde_json::Map::from_iter([("serves".to_string(), json!({ "ingress": true }))]),
+            )],
+        };
+        shared.submit(serves).await.unwrap();
+        let service = |name: &str, host: &str| {
+            format!(
+                "apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: {name}, namespace: shop }}\n\
+                 spec: {{ selector: {{ app: {name} }}, ports: [{{ port: 80 }}], expose: {{ host: {host}, via: edge }} }}\n"
+            )
+        };
+        let apply = service("slow", "a-slow.example.org") + "---\n" + &service("quick", "quick.example.org");
+        let resources = Resource::from_source(&apply).unwrap().into_iter().map(Result::unwrap);
+        let apply = kith_store::Command::Apply {
+            resources: resources.collect(),
+            at: now(),
+        };
+        shared.submit(apply).await.unwrap();
+        // An authority that accepts and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory = format!("http://127.0.0.1:{}/directory", silent.local_addr().unwrap().port());
+        let hold = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = silent.accept().await {
+                open.push(socket);
+            }
+        });
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), Some(directory), None, stopping));
+        let tls_of = |service: &str| {
+            let state = shared.store.lock().unwrap();
+            state
+                .store
+                .get(&format!("Service/shop/{service}"))
+                .and_then(|service| service.status.clone())
+                .map(|status| status["tls"].clone())
+                .unwrap_or_default()
+        };
+        // (Holds `done` within twenty seconds, or says `what`.)
+        async fn settles(what: &str, done: impl Fn() -> bool) {
+            let wait = async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(20), wait).await.is_err() {
+                panic!("{what}");
+            }
+        }
+        settles("the order for slow is under way", || {
+            tls_of("slow")["state"] == "ordering"
+        })
+        .await;
+        // The order hangs; a certificate applied by hand for quick is named while it does.
+        let mut params = rcgen::CertificateParams::new(vec!["quick.example.org".to_string()]).unwrap();
+        params.not_after = rcgen::date_time_ymd(2099, 1, 1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let held: Resource = serde_json::from_value(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Secret",
+            "metadata": { "name": "tls-quick.example.org", "namespace": "shop" },
+            "spec": { "data": { "tls.crt": cert.pem(), "tls.key": key.serialize_pem() } },
+        }))
+        .unwrap();
+        let put = kith_store::Command::Apply {
+            resources: vec![held],
+            at: now(),
+        };
+        shared.submit(put).await.unwrap();
+        settles("quick's certificate is named while slow's order hangs", || {
+            tls_of("quick")["secret"] == "Secret/shop/tls-quick.example.org"
+        })
+        .await;
+        stop.send(true).unwrap();
+        looping.await.unwrap();
+        hold.abort();
+    }
+
+    /// A control node whose ingress cannot have ports 443 and 80 (another process holds them) still makes
+    /// the certificate of a host `expose.issuer: cluster` names: the loop goes on without serving, where
+    /// it used to return and make nothing (audit, `run`). Where this process cannot bind 443 at all, the
+    /// bind fails the same way.
+    #[tokio::test]
+    async fn a_busy_port_leaves_the_cluster_certificates_to_be_made() {
+        use crate::cluster::{Cluster, pinned_peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of("busy-port-run", control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: nas, namespace: shop }\n\
+                      spec: { selector: { app: nas }, ports: [{ port: 80 }], expose: { host: nas.home.lan, via: edge, issuer: cluster } }\n";
+        let resources = Resource::from_source(source).unwrap().into_iter().map(Result::unwrap);
+        let apply = kith_store::Command::Apply {
+            resources: resources.collect(),
+            at: now(),
+        };
+        shared.submit(apply).await.unwrap();
+        // Held by another process, where this one may hold it at all.
+        let _busy = tokio::net::TcpListener::bind("[::]:443").await.ok();
+        let (strays, _taken) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), None, Some(strays), stopping));
+        let key = "Secret/shop/tls-nas.home.lan";
+        let made = async {
+            loop {
+                let held = secret(&shared.store.lock().unwrap().store, key);
+                if held.contains_key("tls.crt") {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), made)
+            .await
+            .expect("the cluster certificate is made though the ports are busy");
+        stop.send(true).unwrap();
+        looping.await.unwrap();
     }
 }
