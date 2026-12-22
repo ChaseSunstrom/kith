@@ -84,7 +84,7 @@ fn p256_point(public: &[u8]) -> Fallible<&[u8]> {
     point.ok_or("the key is not a P-256 public key".into())
 }
 
-const TOKEN_LIFE: Duration = Duration::from_secs(3600);
+pub(crate) const TOKEN_LIFE: Duration = Duration::from_secs(3600);
 
 type Fallible<T> = Result<T, String>;
 

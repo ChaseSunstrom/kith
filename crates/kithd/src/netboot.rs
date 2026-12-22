@@ -40,8 +40,10 @@ pub type Mac = [u8; 6];
 /// Where the boot file keeps room for a machine's answers, and how much (os/build.sh).
 const MARKER: &[u8] = b"#kith-netboot-answers#";
 const ROOM: usize = 4096;
-/// A join token's life (pki.rs): netboot is not on for longer.
-const MINUTES: u64 = 60;
+/// The longest netboot is on: a join token lasts `pki::TOKEN_LIFE`, and a machine served in the last
+/// minute still needs this long of it for its install (download, disk, restart, join).
+const INSTALL_MINUTES: u64 = 30;
+const MINUTES: u64 = crate::pki::TOKEN_LIFE.as_secs() / 60 - INSTALL_MINUTES;
 /// Live TFTP transfers at once: a machine has one, and a few more may be asked for.
 const TFTP_TRANSFERS: usize = 8;
 
@@ -793,6 +795,35 @@ async fn within<T>(secs: u64, what: impl std::future::Future<Output = std::io::R
         .map_err(|_| std::io::Error::other("the machine is too slow"))?
 }
 
+/// Bytes sent on `stream` that its peer has not acknowledged: the send queue of the stream's row in
+/// /proc/net/tcp, which is what SIOCOUTQ reports (the kernel's written sequence less the one
+/// acknowledged; a FIN sent by `shutdown` is one of them). Read by the socket's inode, so no ioctl
+/// is needed: the crate forbids `unsafe`.
+fn unacked(stream: &tokio::net::TcpStream) -> std::io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let missing = |what: &str| std::io::Error::new(std::io::ErrorKind::NotFound, format!("no {what} for the stream"));
+    let link = std::fs::read_link(format!("/proc/self/fd/{}", stream.as_raw_fd()))?;
+    let inode = link
+        .to_str()
+        .and_then(|link| link.strip_prefix("socket:["))
+        .and_then(|link| link.strip_suffix(']'))
+        .ok_or_else(|| missing("socket inode"))?;
+    let table = std::fs::read_to_string("/proc/net/tcp")?;
+    // (Columns: sl, local, remote, state, tx_queue:rx_queue, timers, retrnsmt, uid, timeout, inode.)
+    for line in table.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.get(9) != Some(&inode) {
+            continue;
+        }
+        let queue = cols
+            .get(4)
+            .and_then(|queue| queue.split(':').next())
+            .ok_or_else(|| missing("tx queue"))?;
+        return u64::from_str_radix(queue, 16).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+    }
+    Err(missing("row in /proc/net/tcp"))
+}
+
 async fn http_connection(mut stream: tokio::net::TcpStream, mut slot: Slot) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let head = |status: &str, len: usize| {
@@ -840,15 +871,25 @@ async fn http_connection(mut stream: tokio::net::TcpStream, mut slot: Slot) -> s
     }
     stream.shutdown().await?;
     if method == "GET" {
-        // (The machine closes when it has it all; a reset says it did not. One that closes
-        // late has the file all the same.)
-        if let Ok(Err(e)) = tokio::time::timeout(
+        // (The machine closes when it has it all; a reset says it did not. One that closes late
+        // has the file all the same, and so has one that holds the connection open once every byte
+        // is acknowledged: a stall with bytes still unacknowledged has not, and is not served.)
+        match tokio::time::timeout(
             Duration::from_secs(10),
             tokio::io::copy(&mut stream, &mut tokio::io::sink()),
         )
         .await
         {
-            return Err(e);
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(_)) => {}
+            Err(_) => {
+                if unacked(&stream)? > 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the machine stopped short of its file",
+                    ));
+                }
+            }
         }
         served(&wanted.mac);
     }
@@ -888,8 +929,23 @@ fn on_link(peer: Ipv4Addr, networks: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
     })
 }
 
+/// The cards netboot answers on: all of `cards`, or the one `card` names.
+fn pick(cards: Vec<(String, Ipv4Addr)>, card: Option<&str>) -> Result<Vec<(String, Ipv4Addr)>, String> {
+    let Some(name) = card else {
+        return Ok(cards);
+    };
+    let chosen: Vec<_> = cards.into_iter().filter(|(card, _)| card == name).collect();
+    if chosen.is_empty() {
+        return Err(format!("netboot found no card named `{name}` with an IPv4 address"));
+    }
+    Ok(chosen)
+}
+
 /// Turn it on: `image` is the network boot file, `machines` the cards' addresses with a
 /// join token each. Says what is on, as `status` does.
+///
+/// `card` is the one network card to answer on (its name, as `ip link` shows it), or all of
+/// them.
 ///
 /// `token` is asked for one per machine, once nothing else can refuse.
 pub async fn on(
@@ -899,6 +955,7 @@ pub async fn on(
     disk: &str,
     encrypt: bool,
     mesh: bool,
+    card: Option<&str>,
     token: impl Fn() -> Result<String, String>,
 ) -> Result<serde_json::Value, String> {
     let places = image.windows(MARKER.len()).filter(|window| *window == MARKER);
@@ -922,7 +979,8 @@ pub async fn on(
     }
     let releases = releases()?;
     // (Refused before anything is stopped: a netboot that is on stays on for a refused request.)
-    let cards = cards();
+    // (A card named that this node lacks is refused here too, before anything is stopped.)
+    let cards = pick(cards(), card)?;
     if cards.is_empty() {
         return Err("netboot found no card with an IPv4 address to serve HTTP on".into());
     }
@@ -931,20 +989,27 @@ pub async fn on(
         let _ = task.await;
     }
     let failed = |what: &'static str| move |e: std::io::Error| format!("netboot cannot listen on {what}: {e}");
-    let bound = |port: u16| {
-        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
+    let bound = |address: Ipv4Addr, port: u16| {
+        let socket = std::net::UdpSocket::bind((address, port))?;
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket)
     };
     // (Past off() above: a socket that fails from here on leaves netboot off, the ports being the
     // one that was on; what is refused before off() leaves it on.)
-    let (files, asked) = (
-        bound(69).map_err(failed("port 69 (TFTP)"))?,
-        bound(4011).map_err(failed("port 4011"))?,
-    );
-    // HTTP is on each card's own address: the URL the answers give names the address the machine
-    // reaches this node by, which is one of them. Every card with an IPv4 address gets one; which
-    // cards are the PXE network's is not known here (not bound narrower: T-1637's follow-up).
+    let (files, asked) = match card {
+        // One card named: TFTP on its address, and proxy DHCP on that card alone. A socket bound
+        // to the card hears the broadcasts the firmware sends; one bound to an address does not.
+        Some(name) => (
+            bound(cards[0].1, 69).map_err(failed("port 69 (TFTP)"))?,
+            crate::dhcp::socket(name, 4011).map_err(failed("port 4011"))?,
+        ),
+        None => (
+            bound(Ipv4Addr::UNSPECIFIED, 69).map_err(failed("port 69 (TFTP)"))?,
+            bound(Ipv4Addr::UNSPECIFIED, 4011).map_err(failed("port 4011"))?,
+        ),
+    };
+    // HTTP is on each of the cards' own addresses: the URL the answers give names the address the
+    // machine reaches this node by, which is one of them.
     let mut webs = Vec::new();
     for (_, address) in &cards {
         let web = std::net::TcpListener::bind((*address, HTTP_PORT))
@@ -956,10 +1021,12 @@ pub async fn on(
         webs.push(web);
     }
     // (The PXE sockets are opened before anything is spawned: one that fails refuses netboot, rather
-    // than leaving it on for the cards that did answer.)
+    // than leaving it on for the cards that did answer. One card named has one socket: its first
+    // address is the one the answers name.)
+    let answering = if card.is_some() { &cards[..1] } else { &cards[..] };
     let mut pxe = Vec::new();
-    for (card, address) in &cards {
-        let socket = crate::dhcp::socket(card, 67).map_err(|e| format!("netboot cannot answer PXE on {card}: {e}"))?;
+    for (name, address) in answering {
+        let socket = crate::dhcp::socket(name, 67).map_err(|e| format!("netboot cannot answer PXE on {name}: {e}"))?;
         pxe.push((socket, *address));
     }
     let mut held = BTreeMap::new();
@@ -1414,24 +1481,30 @@ mod tests {
         let token = || Ok("kith1.ab.cd".to_string()); // (made up) pragma: allowlist secret
         let none = || -> Result<String, String> { panic!("a token for a refusal") };
         assert!(
-            on(vec![0; 64], vec![CARD], 5, "only", false, false, none)
+            on(vec![0; 64], vec![CARD], 5, "only", false, false, None, none)
                 .await
                 .is_err()
         );
         assert!(
-            on(image.clone(), vec![CARD], 5, "../x", false, false, none)
+            on(image.clone(), vec![CARD], 5, "../x", false, false, None, none)
                 .await
                 .is_err()
         );
         // A boot file with its marker at its very end has no room for the answers.
         let no_room = [vec![0; 64], MARKER.to_vec()].concat();
-        assert!(on(no_room, vec![CARD], 5, "only", false, false, none).await.is_err());
-        if on(image.clone(), vec![CARD], 5, "only", true, false, token)
+        assert!(
+            on(no_room, vec![CARD], 5, "only", false, false, None, none)
+                .await
+                .is_err()
+        );
+        if on(image.clone(), vec![CARD], 5, "only", true, false, None, token)
             .await
             .is_ok()
         {
             assert_eq!(
-                on(image, vec![CARD], 5, "only", true, false, token).await.unwrap()["on"],
+                on(image, vec![CARD], 5, "only", true, false, None, token)
+                    .await
+                    .unwrap()["on"],
                 true
             );
         }
@@ -1943,18 +2016,21 @@ mod tests {
         assert_eq!(status()["on"], false);
     }
 
-    /// Netboot is on for an hour at most, and says how much of that is left: what is out of
-    /// bounds is refused before anything is bound or any token is made.
+    /// Netboot is on for half an hour at most (a join token lasts an hour, and a machine served
+    /// at the last minute still needs the rest of it for its install), and says how much of that
+    /// is left: what is out of bounds is refused before anything is bound or any token is made.
     #[tokio::test]
-    async fn netboot_is_on_for_an_hour_at_most_and_says_what_is_left() {
+    async fn netboot_is_on_for_half_an_hour_at_most_and_says_what_is_left() {
         let _serial = SERIAL.lock().await;
         let _ = PORT.set(7443);
         let mut image = vec![0; 64];
         image.extend(MARKER);
+        image.extend(vec![0; ROOM]);
         let none = || -> Result<String, String> { panic!("a token for a refusal") };
-        for minutes in [0, MINUTES + 1] {
-            let refused = on(image.clone(), vec![CARD], minutes, "only", false, false, none).await;
-            assert!(refused.is_err(), "{minutes} minutes");
+        for minutes in [0, MINUTES + 1, 60] {
+            let refused = on(image.clone(), vec![CARD], minutes, "only", false, false, None, none).await;
+            let why = refused.expect_err(&format!("{minutes} minutes"));
+            assert!(why.contains("1 to 30 minutes"), "{minutes} minutes: {why}");
         }
         assert_eq!(status()["on"], false);
 
@@ -1966,7 +2042,7 @@ mod tests {
             releases: Default::default(),
             mesh: false,
             machines: BTreeMap::new(),
-            until: Deadline::after(Duration::from_secs(MINUTES * 30)),
+            until: Deadline::after(Duration::from_secs(MINUTES * 60)),
             tasks: vec![],
         });
         assert!((1790..=1800).contains(&status()["secondsLeft"].as_u64().unwrap()));
@@ -2001,17 +2077,17 @@ mod tests {
             tasks: vec![],
         });
         assert!(
-            on(image.clone(), vec![CARD], 0, "only", false, false, none)
+            on(image.clone(), vec![CARD], 0, "only", false, false, None, none)
                 .await
                 .is_err()
         );
         assert!(
-            on(image.clone(), vec![CARD], 5, "../x", false, false, none)
+            on(image.clone(), vec![CARD], 5, "../x", false, false, None, none)
                 .await
                 .is_err()
         );
         assert!(
-            on(vec![0; 64], vec![CARD], 5, "only", false, false, none)
+            on(vec![0; 64], vec![CARD], 5, "only", false, false, None, none)
                 .await
                 .is_err()
         );
@@ -2023,6 +2099,180 @@ mod tests {
         );
         assert!(off().is_empty());
         assert_eq!(status()["on"], false);
+    }
+
+    /// A card this node does not have is refused before anything is stopped: a netboot that is on
+    /// stays on, with its machines and its timer, and no token is made for it.
+    #[tokio::test]
+    async fn netboot_a_card_this_node_lacks_is_refused_and_leaves_netboot_on() {
+        let _serial = SERIAL.lock().await;
+        let _ = PORT.set(7443);
+        let mut image = vec![0; 64];
+        image.extend(MARKER);
+        image.extend(vec![0; ROOM]);
+        let none = || -> Result<String, String> { panic!("a token for a refusal") };
+        *active() = Some(Active {
+            image: Arc::new(image.clone()),
+            at: 64,
+            disk: "only".into(),
+            encrypt: false,
+            releases: Default::default(),
+            mesh: false,
+            machines: BTreeMap::from([(CARD, machine(false))]),
+            until: Deadline::after(Duration::from_secs(MINUTES * 30)),
+            tasks: vec![],
+        });
+        let why = on(
+            image.clone(),
+            vec![CARD],
+            5,
+            "only",
+            false,
+            false,
+            Some("no-such-card"),
+            none,
+        )
+        .await
+        .expect_err("a card this node lacks");
+        assert!(why.contains("no-such-card"), "{why}");
+        assert_eq!(status()["on"], true);
+        assert!(
+            active()
+                .as_ref()
+                .is_some_and(|active| active.machines.contains_key(&CARD))
+        );
+        assert!(off().is_empty());
+        assert_eq!(status()["on"], false);
+    }
+
+    /// Bytes a machine has not acknowledged are counted: a peer that reads none of what the server
+    /// sent leaves some unacknowledged, and one that has all of it leaves only the FIN after
+    /// `shutdown` (1) to count, which is what a served file is told by.
+    #[tokio::test]
+    async fn netboot_counts_the_bytes_a_machine_has_not_acknowledged() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (mut client, mut server) = (client.unwrap(), accepted.unwrap().0);
+        let block = vec![7u8; 1 << 16];
+        let mut total = 0;
+        // (Written until the socket is full: the client reads none of it yet.)
+        while total < 64 << 20 {
+            match server.try_write(&block) {
+                Ok(len) => total += len,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(
+            unacked(&server).unwrap() > 1,
+            "a peer that reads nothing has acknowledged {total} bytes"
+        );
+        client.read_exact(&mut vec![0; total]).await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut left = u64::MAX;
+        for _ in 0..100 {
+            left = unacked(&server).unwrap();
+            if left <= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(left <= 1, "a peer that has it all leaves {left} bytes unacknowledged");
+    }
+
+    /// `--card` names the one card netboot answers on, and with none named, all of them. A name this
+    /// node has no card of is refused.
+    #[test]
+    fn netboot_answers_on_the_card_named_and_no_other() {
+        let cards = vec![
+            ("eth0".to_string(), Ipv4Addr::new(10, 0, 0, 2)),
+            ("eth1".to_string(), Ipv4Addr::new(10, 1, 0, 2)),
+        ];
+        assert_eq!(pick(cards.clone(), None).unwrap(), cards);
+        assert_eq!(
+            pick(cards.clone(), Some("eth1")).unwrap(),
+            vec![("eth1".to_string(), Ipv4Addr::new(10, 1, 0, 2))]
+        );
+        assert!(pick(cards.clone(), Some("eth9")).unwrap_err().contains("eth9"));
+    }
+
+    /// A machine that stops reading with the end of its file still unacknowledged is not served
+    /// (the server's send buffer took what its window did not, and the stall after the file is the
+    /// 10 s it is given). One that reads all of its file and holds the connection open is served.
+    #[tokio::test]
+    async fn netboot_http_a_machine_that_stalls_short_of_its_file_is_not_served() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _serial = SERIAL.lock().await;
+        let _ = PORT.set(7443);
+        // (Small: all of it goes into the server's send buffer, and little into a small receive one.)
+        let mut image = vec![7; 1000];
+        image.extend(MARKER);
+        image.extend(vec![0; ROOM]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        *active() = Some(Active {
+            image: Arc::new(image.clone()),
+            at: 1000,
+            disk: "only".into(),
+            encrypt: false,
+            releases: (vec!["c".repeat(64)], true),
+            mesh: false,
+            machines: BTreeMap::from([(CARD, machine(false)), (SMALL, machine(false))]),
+            until: Deadline::after(Duration::from_secs(60)),
+            tasks: vec![tokio::spawn(http(listener, Default::default()))],
+        });
+        let connect = |server: SocketAddr| async move {
+            use nix::sys::socket::{
+                AddressFamily, SockFlag, SockType, SockaddrIn, connect, setsockopt, socket, sockopt,
+            };
+            use std::os::fd::AsRawFd;
+            let SocketAddr::V4(v4) = server else {
+                unreachable!("the server is on IPv4")
+            };
+            let fd = socket(AddressFamily::Inet, SockType::Stream, SockFlag::empty(), None).unwrap();
+            setsockopt(&fd, sockopt::RcvBuf, &2048usize).unwrap();
+            connect(fd.as_raw_fd(), &SockaddrIn::from(v4)).unwrap();
+            let stream = std::net::TcpStream::from(fd);
+            stream.set_nonblocking(true).unwrap();
+            tokio::net::TcpStream::from_std(stream).unwrap()
+        };
+        let ask = |name: String| format!("GET /{name} HTTP/1.1\r\nHost: {server}\r\nUser-Agent: UefiHttpBoot\r\n\r\n");
+
+        let mut stalled = connect(server).await;
+        stalled.write_all(ask(file(&CARD, SECRET)).as_bytes()).await.unwrap();
+        let mut whole = connect(server).await;
+        whole.write_all(ask(file(&SMALL, SECRET)).as_bytes()).await.unwrap();
+        // (The one that reads reads all of it: the head, then the file's bytes.)
+        let mut heard: Vec<u8> = Vec::new();
+        while heard
+            .windows(4)
+            .position(|w: &[u8]| w == b"\r\n\r\n")
+            .is_none_or(|end| heard.len() < end + 4 + image.len())
+        {
+            let mut chunk = [0; 4096];
+            let len = whole.read(&mut chunk).await.unwrap();
+            assert!(len > 0, "the server closed before the file ended");
+            heard.extend(&chunk[..len]);
+        }
+
+        // (Ten seconds after the files went out, the server has given the stalled one up.)
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert_eq!(
+            status()["machines"][0]["served"],
+            false,
+            "a machine that stopped short of its file"
+        );
+        assert_eq!(
+            status()["machines"][1]["served"],
+            true,
+            "a machine that has all of its file"
+        );
+        drop((stalled, whole));
+        for task in off() {
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
     }
 
     /// A read request for `name` with no options, as firmware sends it.
