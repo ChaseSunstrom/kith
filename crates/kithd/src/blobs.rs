@@ -460,15 +460,15 @@ fn start_copy(
     copies: &mut tokio::task::JoinSet<Result<(), String>>,
     client: &reqwest::Client,
     dir: &Path,
-    addresses: &BTreeMap<String, String>,
+    addresses: &BTreeMap<String, Contact>,
     name: String,
     from: Vec<String>,
 ) -> tokio::task::Id {
-    let from: Vec<(String, String)> = from
+    let from: Vec<(String, Contact)> = from
         .into_iter()
         .filter_map(|node| {
-            let address = addresses.get(&node)?;
-            Some((node, address.clone()))
+            let contact = addresses.get(&node)?.clone();
+            Some((node, contact))
         })
         .collect();
     let (client, dir) = (client.clone(), dir.to_path_buf());
