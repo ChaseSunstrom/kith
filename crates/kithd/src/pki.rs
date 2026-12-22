@@ -1139,7 +1139,23 @@ pub fn same_key(pem: &str, der: &[u8]) -> bool {
 /// A token from before (and a claim token) is the first three parts alone. Whoever made it
 /// says what the node it lets in is ([`Lets`]): the node that joins does not.
 #[derive(Default)]
-pub struct Tokens(Mutex<Vec<([u8; 32], Instant, Lets)>>);
+pub struct Tokens(Mutex<Vec<Ticket>>);
+
+struct Ticket {
+    digest: [u8; 32],
+    made: Instant,
+    lets: Lets,
+    pending: Option<PendingJoin>,
+}
+
+// The key belongs to one live token and one exact roaming identity. A
+// late registration can commit after the caller stopped waiting. Discard
+// the key with the ticket on use, expiry or a restart of the issuer.
+struct PendingJoin {
+    name: String,
+    mesh: String,
+    key: Arc<KeyPair>,
+}
 
 /// What a join token's maker said of the node it lets in.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1193,9 +1209,50 @@ impl Tokens {
         filled.map_err(|_| "no random bytes from the system")?;
         let secret = hex(&secret);
         let mut tokens = self.0.lock().expect("nothing panics holding the tokens");
-        tokens.retain(|(_, made, _)| made.elapsed() < TOKEN_LIFE);
-        tokens.push((digest(&secret), Instant::now(), lets));
+        tokens.retain(|ticket| ticket.made.elapsed() < TOKEN_LIFE);
+        tokens.push(Ticket {
+            digest: digest(&secret),
+            made: Instant::now(),
+            lets,
+            pending: None,
+        });
         Ok(format!("kith1.{secret}.{}{maker}", fingerprint(ca)?))
+    }
+
+    /// Called under the issuer's join lock. Check the binding before
+    /// looking at the Node. Allocate a key only after validating the join.
+    pub(crate) fn registration_key(
+        &self,
+        token: &str,
+        name: &str,
+        mesh: Option<&str>,
+        create: bool,
+    ) -> Fallible<Option<Arc<KeyPair>>> {
+        let (secret, ..) = token_parts(token)?;
+        let wanted = digest(secret);
+        let mut tokens = self.0.lock().expect("nothing panics holding the tokens");
+        tokens.retain(|ticket| ticket.made.elapsed() < TOKEN_LIFE);
+        let ticket = tokens
+            .iter_mut()
+            .find(|ticket| ticket.digest == wanted)
+            .ok_or("the join token has expired")?;
+        if let Some(join) = &ticket.pending {
+            if join.name != name || Some(join.mesh.as_str()) != mesh {
+                return Err("retry this token with the original node name and mesh key".into());
+            }
+            return Ok(Some(join.key.clone()));
+        }
+        if !create {
+            return Ok(None);
+        }
+        let mesh = mesh.ok_or("no mesh key on a roaming registration")?;
+        let key = Arc::new(KeyPair::generate().map_err(|e| e.to_string())?);
+        ticket.pending = Some(PendingJoin {
+            name: name.to_owned(),
+            mesh: mesh.to_owned(),
+            key: key.clone(),
+        });
+        Ok(Some(key))
     }
 
     /// Whether `token` is good, and then what its maker said of its node; with `spend`, it is
@@ -1205,9 +1262,9 @@ impl Tokens {
         let (secret, ..) = token_parts(token).ok()?;
         let wanted = digest(secret);
         let mut tokens = self.0.lock().expect("nothing panics holding the tokens");
-        tokens.retain(|(_, made, _)| made.elapsed() < TOKEN_LIFE);
-        let found = tokens.iter().position(|(digest, ..)| *digest == wanted)?;
-        let lets = tokens[found].2;
+        tokens.retain(|ticket| ticket.made.elapsed() < TOKEN_LIFE);
+        let found = tokens.iter().position(|t| t.digest == wanted)?;
+        let lets = tokens[found].lets;
         if spend {
             tokens.remove(found);
         }

@@ -254,7 +254,9 @@ pub enum Command {
     },
     /// From here on the rules of format 8 run (a Release's delete hooks). Once, after the marks before it.
     MarkHooks,
-    /// Enable a single entry for a roaming join after every reader supports it.
+    /// Format 9. Enable CA-signed registration for new roaming Nodes
+    /// once every member reads it. Interrupted earlier joins can still
+    /// finish with a status patch.
     MarkRegistration,
     /// A new roaming Node with its initial status and public key print.
     Register {
@@ -551,10 +553,9 @@ pub fn registration(store: &Store, node: &Resource) -> Result<Option<u64>, Error
         return Err(Error::Conflict(format!("{key} already exists")));
     }
     if store.list(Some("Node")).any(|other| {
-        other
-            .status
-            .as_ref()
-            .is_some_and(|s| s["mesh"]["key"] == mesh["key"] || s["raftId"] == status["raftId"])
+        other.status.as_ref().is_some_and(|s| {
+            s["mesh"]["key"] == mesh["key"] || s["mesh"]["next"] == mesh["key"] || s["raftId"] == status["raftId"]
+        })
     }) {
         return Err(Error::Conflict(format!(
             "{key}: the mesh key or raft id is already in use"

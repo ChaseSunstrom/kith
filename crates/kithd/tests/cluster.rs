@@ -4037,6 +4037,9 @@ fn roaming_node_is_sent_the_store_over_the_mesh() {
     wait_for("alpha to be on the mesh", || {
         alpha.ok(&["get", "node/alpha", "-o", "json"]).contains("\"mesh\"")
     });
+    wait_for("the issuer to mark registration before roaming", || {
+        registration_ready(&alpha)
+    });
     let token = alpha.ok(&["node", "token"]);
     let join = ["--join", &alpha.address(), "--token", token.trim(), "--roaming"];
     let mesh = ["--mesh", &ports.1, "--mesh-interface", "kith-roam"];
@@ -4566,6 +4569,77 @@ fn rig_nat_node_joins_and_meshes() {
     assert!(rig.pings("gamma", "10.0.1.2"));
 }
 
+fn registration_ready(node: &Node) -> bool {
+    running_log_entries(node).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkRegistration"}"#))
+}
+
+#[test]
+fn a_roaming_join_uses_signed_registration_when_the_issuer_follows() {
+    if !in_rig("a_roaming_join_uses_signed_registration_when_the_issuer_follows") {
+        return;
+    }
+    let test = "roaming-follower";
+    let rig = Rig::new(&[("alpha", false), ("beta", false), ("gamma", false), ("laptop", true)]);
+    let mesh = ["--mesh", "51820"];
+    let mut alpha = rig.start(test, "alpha", None, &mesh);
+    wait_for("alpha to serve", || alpha.kith(&["get", "node"]).0 == 0);
+    let beta = rig.start(test, "beta", Some(&alpha), &mesh);
+    let gamma = rig.start(test, "gamma", Some(&alpha), &mesh);
+    let status = |node: &Node| node.kith(&["node", "status"]).1;
+    wait_for("three voting mesh nodes at format nine", || {
+        [&alpha, &beta, &gamma].into_iter().all(|node| {
+            status(node).contains("voters:    alpha, beta, gamma")
+                && registration_ready(node)
+                && node.kith(&["get", "node", "-o", "json"]).1.matches(r#""mesh""#).count() >= 3
+        })
+    });
+    let follows = |node: &Node| {
+        let said = status(node);
+        said.contains("leader:    beta") || said.contains("leader:    gamma")
+    };
+    alpha.stop();
+    wait_for("another voter to lead", || follows(&beta) && follows(&gamma));
+    let public = format!("{}:{RIG_PORT}", rig.addresses("alpha").1);
+    alpha.child = Node::spawn_in(
+        Some("alpha"),
+        &alpha.host,
+        &alpha.dir,
+        "alpha",
+        alpha.port,
+        &["--advertise", &public, "--mesh", "51820"],
+    );
+    wait_for("the issuer to follow", || follows(&alpha));
+    let token = alpha.ok(&["node", "token"]);
+    let laptop = Node::start_in(
+        Some("laptop"),
+        "[::]",
+        RIG_PORT + 1,
+        test,
+        "laptop",
+        &[
+            "--join",
+            &alpha.address(),
+            "--token",
+            token.trim(),
+            "--mesh",
+            "51820",
+            "--roaming",
+        ],
+    );
+    wait_for("the signed registration and store on all four replicas", || {
+        [&alpha, &beta, &gamma, &laptop].into_iter().all(|node| {
+            node.kith(&["get", "node/laptop"]).0 == 0
+                && running_log_entries(node).is_some_and(|text| {
+                    let log: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+                    log.iter().any(|e| {
+                        e["payload"]["Normal"]["Signed"]["command"]["Register"]["node"]["metadata"]["name"] == "laptop"
+                    })
+                })
+        })
+    });
+    assert!(follows(&alpha), "the issuer must still be a follower");
+}
+
 /// A laptop behind a NAT, with nothing let in to it: it joins as a node that roams, is sent
 /// the store through the tunnel it opened, and still is after it moves (another address
 /// behind the NAT, another one in front of it).
@@ -4580,6 +4654,9 @@ fn roaming_laptop_behind_nat_keeps_the_store_when_it_moves() {
     wait_for("alpha to lead", || alpha.kith(&["get", "node"]).0 == 0);
     wait_for("alpha to be on the mesh", || {
         alpha.ok(&["get", "node/alpha", "-o", "json"]).contains("\"mesh\"")
+    });
+    wait_for("the issuer to mark registration before roaming", || {
+        registration_ready(&alpha)
     });
     let token = alpha.ok(&["node", "token"]);
     // (Not the port the rig lets in to a node behind its NAT: nothing reaches this one.)

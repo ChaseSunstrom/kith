@@ -432,7 +432,11 @@ files. So:
 **Format 9** starts at `MarkRegistration`. A new roaming Node, its mesh
 address and its certificate key print enter the store in one write.
 The node that holds the CA signs this write even if another node leads.
-A join interrupted before the mark can finish under the same name.
+A retry under the same live token, name and mesh key keeps the first
+registration index. If a clock correction prevents signing on an open
+cluster, the issuer can use the earlier two writes. A join interrupted
+before the mark can finish under the same name. A joining control node
+must report that it reads the current format.
 When a node leaves, a status patch with `mesh: null` now removes the
 Node’s `mesh` field. Earlier patches keep their original meaning.
 After the mark, use a build that reads format 9 or recover from the

@@ -1,0 +1,74 @@
+[
+  "c9a613e45deabc1aff1cae3ec281c373d9fb0b8be26599b37b810061bc1c1dea",
+  "7c576c317e6b1f0c40435f2a13d64f7c9f00577bb22b0e42a0efdfe7a1e38f72",
+  [
+    {
+      "Signed": {
+        "proposed_at": 1797952073,
+        "header": "v1; who=node:issuer; target=*; expires=1797952373; nonce=bde822d099ac61346885b26638e26746; sig=uwyaXao5XWJ1dt+S2Q2HYQ2Z7XAvOBXL899qv1Niakn5nwX/xEgYHzVB7myTzvtlHoOMk2Rc/IWVs77wlHl7zQ==; key=BEuENwwDuOuZ3/DJIoBXvDVJL7CFYFuarsnOzA+Wx2VDTDu+mn4N8KAFdiEuK5nRUd+528XMBDgDh5+kyX6V7vA=",
+        "method": "POST",
+        "path": "/v1/own",
+        "body": "eyJSZWdpc3RlciI6eyJub2RlIjp7ImFwaVZlcnNpb24iOiJraXRoLmRldi92MSIsImtpbmQiOiJOb2RlIiwibWV0YWRhdGEiOnsibmFtZSI6Im1vdmluZyJ9LCJzcGVjIjp7InJvYW1pbmciOnRydWV9LCJzdGF0dXMiOnsiYWRkcmVzcyI6IltmZDJkOmJmYTA6NjU4Njo2ZTg2OjI5NDA6OjFdOjcwMDAiLCJyYWZ0SWQiOiIxMjcxMjI4Njg4NjgxNDE4MTUxIiwiY2VydGlmaWNhdGUiOiJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiIiwibWVzaCI6eyJhZGRyZXNzIjoiZmQyZDpiZmEwOjY1ODY6NmU4NjoyOTQwOjoxIiwia2V5IjoiY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZCIsInBvcnQiOjcwMDF9fX0sImF0IjoyMTAwfX0=",
+        "command": {
+          "Register": {
+            "node": {
+              "apiVersion": "kith.dev/v1",
+              "kind": "Node",
+              "metadata": {
+                "name": "moving"
+              },
+              "spec": {
+                "roaming": true
+              },
+              "status": {
+                "address": "[fd2d:bfa0:6586:6e86:2940::1]:7000",
+                "raftId": "1271228688681418151",
+                "certificate": "abababababababababababababababababababababababababababababababab",
+                "mesh": {
+                  "address": "fd2d:bfa0:6586:6e86:2940::1",
+                  "key": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                  "port": 7001
+                }
+              }
+            },
+            "at": 2100
+          }
+        }
+      }
+    },
+    {
+      "Signed": {
+        "proposed_at": 1797952073,
+        "header": "v1; who=node:issuer; target=*; expires=1797952373; nonce=937471f239630eec65e5be324c3938d5; sig=tMIXCXpSHhGnxUAZX6R/XtrxUddEDXcxDZrE+hQe0SXv/n0H/yZJANrcWSmZ0oiFMC9RkQHTghvHcJjdAcHBZA==; key=BEuENwwDuOuZ3/DJIoBXvDVJL7CFYFuarsnOzA+Wx2VDTDu+mn4N8KAFdiEuK5nRUd+528XMBDgDh5+kyX6V7vA=",
+        "method": "POST",
+        "path": "/v1/own",
+        "body": "eyJSZWdpc3RlciI6eyJub2RlIjp7ImFwaVZlcnNpb24iOiJraXRoLmRldi92MSIsImtpbmQiOiJOb2RlIiwibWV0YWRhdGEiOnsibmFtZSI6Im1vdmluZyJ9LCJzcGVjIjp7InJvYW1pbmciOnRydWV9LCJzdGF0dXMiOnsiYWRkcmVzcyI6IltmZDJkOmJmYTA6NjU4Njo2ZTg2OjI5NDA6OjFdOjcwMDAiLCJyYWZ0SWQiOiIxMjcxMjI4Njg4NjgxNDE4MTUxIiwiY2VydGlmaWNhdGUiOiJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiIiwibWVzaCI6eyJhZGRyZXNzIjoiZmQyZDpiZmEwOjY1ODY6NmU4NjoyOTQwOjoxIiwia2V5IjoiY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZCIsInBvcnQiOjcwMDF9fX0sImF0IjoyMTAwfX0=",
+        "command": {
+          "Register": {
+            "node": {
+              "apiVersion": "kith.dev/v1",
+              "kind": "Node",
+              "metadata": {
+                "name": "moving"
+              },
+              "spec": {
+                "roaming": true
+              },
+              "status": {
+                "address": "[fd2d:bfa0:6586:6e86:2940::1]:7000",
+                "raftId": "1271228688681418151",
+                "certificate": "abababababababababababababababababababababababababababababababab",
+                "mesh": {
+                  "address": "fd2d:bfa0:6586:6e86:2940::1",
+                  "key": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                  "port": 7001
+                }
+              }
+            },
+            "at": 2100
+          }
+        }
+      }
+    }
+  ]
+]

@@ -1471,6 +1471,9 @@ fn mint(shared: &Shared, lets: pki::Lets) -> Result<Json<serde_json::Value>, Ref
 
 #[derive(Serialize, Deserialize)]
 struct JoinRequest {
+    /// Highest store format this binary can read. Older joiners omit it.
+    #[serde(default)]
+    format: Option<u32>,
     token: String,
     name: String,
     /// The port the new node serves its API on, at the address this request comes from.
@@ -1854,11 +1857,12 @@ fn cut_off(node: &kith_api::Resource, spec: &serde_json::Value) -> bool {
 }
 
 /// The 403 of a join whose token is no good: it is good once, and for an hour.
-const JOIN_TOKEN_WRONG: &str = "the join token is wrong, already used, or older than an hour (a join whose reply was \
-    lost has spent its token: delete its node, then ask for a new one)";
+const JOIN_TOKEN_WRONG: &str = "the join token is wrong, already used, or older than an hour. \
+    If the issuer restarted or a completed join lost its reply, check the Node, delete only \
+    the unfinished join and ask for a new token";
 
-/// How long a joiner waits for its join's reply: the join's two writes, each held to PATIENCE
-/// (`raft.rs`), and a margin. The joiner's own wait is longer than both.
+/// Budget for the join reply, allowing two legacy writes or a retry
+/// of a single registration. Leave time to issue and return the certificate.
 pub const JOIN_WAIT: Duration = Duration::from_secs(45);
 
 async fn join(
@@ -1879,7 +1883,51 @@ async fn join(
         .unwrap_or_else(|_| Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "the join was cut off")))
 }
 
+/// Check the exact clock refusal. Other validation failures must never
+/// select the old two-entry join path.
+fn registration_clock(e: &kith_api::store::Error) -> Option<u64> {
+    let kith_api::store::Error::Invalid(reason) = e else {
+        return None;
+    };
+    let (time, latest) = reason
+        .split_once("entry proposed at ")?
+        .1
+        .split_once(", latest signed entry at ")?;
+    let time = time.parse::<u64>().ok()?;
+    let earliest = latest.parse::<u64>().ok()?.saturating_sub(kith_api::store::SIGNED_SKEW);
+    (time < earliest).then_some(earliest)
+}
+
+/// Every attempt carries the same Node and key. The issuer signs afresh.
+/// A retry after a lost answer returns the original registration index.
+async fn try_registration<F, Fut>(deadline: tokio::time::Instant, mut send: F) -> Result<u64, kith_api::store::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<kith_store::Done, kith_api::store::Error>>,
+{
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(crate::raft::unavailable(
+                "registration may still commit. Retry with the same token, name and mesh key. If the issuer restarted, check the Node, delete the unfinished join and get a new token",
+            ));
+        }
+        let until = deadline.min(now + crate::raft::PATIENCE + Duration::from_secs(1));
+        match tokio::time::timeout_at(until, send()).await {
+            Ok(Ok(kith_store::Done::Registered { born, .. })) => return Ok(born),
+            Ok(Ok(_)) => {
+                return Err(kith_api::store::Error::Invalid(
+                    "no birth returned for the roaming registration".into(),
+                ));
+            }
+            Ok(Err(e)) if !crate::raft::is_unavailable(&e) => return Err(e),
+            _ => tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(200))).await,
+        }
+    }
+}
+
 async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) -> Result<Json<Joined>, Refusal> {
+    let deadline = tokio::time::Instant::now() + JOIN_WAIT - Duration::from_secs(3);
     let cluster = cluster(&shared)?;
     let Some(ca) = &cluster.ca else {
         return Err(refuse(
@@ -1888,7 +1936,14 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
         ));
     };
     // One join at a time: a token is checked here and spent at the end, and is good once.
-    let _one = cluster.joining.lock().await;
+    let _one = tokio::time::timeout_at(deadline, cluster.joining.lock())
+        .await
+        .map_err(|_| {
+            refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "another join is still in progress, retry this join",
+            )
+        })?;
     // The token first: someone without one learns nothing about the cluster.
     let Some(lets) = cluster.tokens.good(&request.token, false) else {
         return Err(refuse(StatusCode::FORBIDDEN, JOIN_TOKEN_WRONG));
@@ -1915,8 +1970,15 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
         return Err(refuse(StatusCode::CONFLICT, why));
     }
     pki::valid_name(&request.name).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let mesh_key = request.mesh.as_ref().map(|mesh| mesh.key.as_str());
+    let pending = cluster
+        .tokens
+        .registration_key(&request.token, &request.name, mesh_key, false)
+        .map_err(|e| refuse(StatusCode::CONFLICT, e))?;
+    let print = |key: &rcgen::KeyPair| pki::key_print(&rcgen::PublicKeyData::subject_public_key_info(key));
+    let pending_print = pending.as_deref().map(print);
     // The spec of the Node this join admits.
-    let mut spec = match request.mesh {
+    let mut spec = match &request.mesh {
         Some(_) => serde_json::json!({ "roaming": true }),
         None => serde_json::json!({}),
     };
@@ -1930,15 +1992,38 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
     // A Node a join was cut off after (see `cut_off`) is this join's to finish: it is there already,
     // so it is not written again (own_writes admits a new name only), and the join goes on with it.
     // Any other Node of the name is taken.
-    let (taken, resumed) = {
+    let (taken, resumed, retry) = {
         let store = shared.store.lock().expect("a handler panicked holding the store");
+        let format = kith_store::format_of(&store.store);
+        if !worker
+            && request
+                .format
+                .map_or(format >= kith_store::REGISTRATION, |reads| reads < format)
+        {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("this control node needs a kithd that reads store format {format}, update it before joining"),
+            ));
+        }
         let there = store.store.get(&node_key(&request.name));
-        (there.is_some_and(|node| !cut_off(node, &spec)), there.is_some())
+        let resumed = there.is_some_and(|node| cut_off(node, &spec));
+        let retry = there.is_some_and(|node| {
+            node.spec == spec
+                && node.status.as_ref().is_some_and(|status| {
+                    pending_print
+                        .as_ref()
+                        .is_some_and(|print| status["certificate"] == *print)
+                        && status["mesh"]["key"].as_str() == mesh_key
+                        && status["raftId"].as_str().and_then(|id| id.parse::<u64>().ok())
+                            == Some(kith_store::node_id(&request.name))
+                })
+        });
+        (there.is_some() && !resumed && !retry, resumed, retry)
     };
     if taken {
         let why = format!(
             "a node named `{0}` is already in the cluster: pick another --name, or `kith delete node/{0}` first \
-             (and a join whose reply was lost has spent its token: then ask for a new one)",
+             (if the issuer restarted or a completed reply was lost, check the Node before deleting it and request a new token)",
             request.name
         );
         return Err(refuse(StatusCode::CONFLICT, why));
@@ -1959,7 +2044,7 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
     }
     // A Raft id comes from a name too: a name whose id a Node or a member already has would be
     // taken for that voter by a link that knows its voter by the id.
-    if let Some(why) = taken_raft_id(&shared, &request.name) {
+    if !retry && let Some(why) = taken_raft_id(&shared, &request.name) {
         return Err(refuse(StatusCode::CONFLICT, why));
     }
     // Mesh addresses come from names: two names with the same ones cannot both be nodes (the
@@ -1989,9 +2074,11 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
         let store = shared.store.lock().expect("a handler panicked holding the store");
         // (Two nodes with one key are both left out of the mesh: a key that is taken is refused.)
         let has = |node: &kith_api::Resource| {
-            node.status
-                .as_ref()
-                .is_some_and(|status| status["mesh"]["key"] == *said.key)
+            !(retry && node.metadata.name == request.name)
+                && node
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status["mesh"]["key"] == said.key || status["mesh"]["next"] == said.key)
         };
         if store.store.list(Some("Node")).any(has) {
             return Err(refuse(
@@ -2051,8 +2138,12 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
     let (cert, key) = if together {
         // Only the public print goes in the entry. The certificate
         // includes the actual log index returned by the state machine.
-        let key = rcgen::KeyPair::generate().map_err(|e| failed(e.to_string()))?;
-        let print = pki::key_print(&rcgen::PublicKeyData::subject_public_key_info(&key));
+        let key = cluster
+            .tokens
+            .registration_key(&request.token, &request.name, mesh_key, true)
+            .map_err(failed)?
+            .ok_or_else(|| failed("no registration key".into()))?;
+        let print = print(&key);
         more.insert("address".into(), address.clone().into());
         more.insert("raftId".into(), id.to_string().into());
         more.insert("certificate".into(), print.into());
@@ -2070,11 +2161,40 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
                 node: Box::new(node),
                 at: kith_api::store::now(),
             };
-            let done = shared.submit_node(command).await.map_err(unavailable)?;
-            let kith_store::Done::Registered { born, .. } = done else {
-                return Err(failed("no birth returned for the roaming registration".into()));
-            };
-            born
+            match try_registration(deadline, || shared.submit_node(command.clone())).await {
+                Ok(born) => born,
+                Err(e) => {
+                    let Some(earliest) = registration_clock(&e) else {
+                        return Err(unavailable(e));
+                    };
+                    let required = {
+                        let state = shared.store.lock().expect("nothing panics holding the store");
+                        kith_store::required(&state.store)
+                    };
+                    if required || retry {
+                        return Err(unavailable(kith_api::store::Error::Io(format!(
+                            "the leader clock must reach Unix time {earliest} before a signed registration, then retry this join"
+                        ))));
+                    }
+                    // Only open signing can take the older Apply and Patch
+                    // path when a previously fast clock blocks a signature.
+                    let Command::Register { mut node, at } = command else {
+                        unreachable!()
+                    };
+                    let initial = node.status.take().expect("the initial status was set above");
+                    let resources = vec![*node];
+                    let (_, born) = crate::raft::as_node(shared.write_at(Command::Apply { resources, at }))
+                        .await
+                        .map_err(unavailable)?;
+                    let fields = initial.as_object().expect("initial fields").clone();
+                    let statuses = vec![(node_key(&request.name), fields)];
+                    shared
+                        .submit_node(Command::Patch { statuses })
+                        .await
+                        .map_err(unavailable)?;
+                    born
+                }
+            }
         };
         let cert = ca.node_for(&request.name, Some(born), &key).map_err(failed)?;
         (cert, key.serialize_pem())
@@ -2167,6 +2287,7 @@ pub async fn request_join(
         ));
     }
     let request = JoinRequest {
+        format: Some(kith_store::FORMAT),
         // What a node that admits checks is the secret and the CA: the form every kithd reads.
         token: format!("kith1.{secret}.{pinned}"),
         name: name.into(),
@@ -2641,6 +2762,7 @@ pub(crate) mod pinned_peer {
         };
         let join = |name: &str| {
             let request = JoinRequest {
+                format: Some(kith_store::FORMAT),
                 token: token.clone(),
                 name: name.into(),
                 port: 7000,
@@ -2704,6 +2826,7 @@ pub(crate) mod pinned_peer {
             subject: None,
         };
         let request = JoinRequest {
+            format: Some(kith_store::FORMAT),
             token: token.clone(),
             name: "w-gpu".into(),
             port: 7000,
@@ -2726,6 +2849,235 @@ pub(crate) mod pinned_peer {
         );
         let store = shared.store.lock().unwrap();
         assert!(store.store.get("Node/w-gpu").is_none() && store.store.get("Device/w-gpu-card0").is_some());
+    }
+
+    #[tokio::test]
+    async fn join_checks_the_control_nodes_reader_before_spending_its_token() {
+        let ca = pki::Ca::create().unwrap();
+        let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let token = cluster
+            .tokens
+            .mint(&cluster.me.ca, Some(&cluster.me), pki::Lets::Control)
+            .unwrap();
+        let shared = shared_of("join-format", cluster, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(15)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        shared.write_at(Command::MarkRegistration).await.unwrap();
+        for version in [None, Some(8)] {
+            let mut body = serde_json::json!({"name":"older","port":7123,"token":token});
+            if let Some(version) = version {
+                body["format"] = version.into();
+            }
+            let peer = Peer {
+                addr: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7123)),
+                subject: None,
+            };
+            let reply = join(
+                State(shared.clone()),
+                ConnectInfo(peer),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+            .await;
+            let Err((code, why)) = reply else {
+                panic!("an old reader was admitted")
+            };
+            assert_eq!(code, StatusCode::CONFLICT);
+            assert!(why.0.to_string().contains("format 9"));
+            assert!(shared.cluster.as_ref().unwrap().tokens.good(&token, false).is_some());
+            assert!(shared.store.lock().unwrap().store.get("Node/older").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn roaming_join_retries_the_issuers_entry_after_a_lost_answer() {
+        let tag = "join-late-reply";
+        let ca = pki::Ca::create().unwrap();
+        let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let token = cluster
+            .tokens
+            .mint(&cluster.me.ca, Some(&cluster.me), pki::Lets::Control)
+            .unwrap();
+        let shared = shared_of(tag, cluster, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7000));
+        let peer = Peer { addr, subject: None };
+        let original =
+            kith_api::Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: a}\nspec: {}\n")
+                .unwrap()
+                .remove(0)
+                .unwrap();
+        {
+            let mut state = shared.store.lock().unwrap();
+            state.store.apply(original).unwrap();
+            let pin = pki::print_of(&shared.cluster.as_ref().unwrap().me.cert).unwrap();
+            let status = serde_json::json!({"address":addr.to_string(), "certificate":pin,"ca":true,
+                "raftId":id.to_string(),"mesh":{"key":"12".repeat(32),"port":7002}});
+            state.store.set_status("Node/a", Some(status)).unwrap();
+        }
+        let (_, before) = shared.write_at(Command::MarkRegistration).await.unwrap();
+        let cluster = shared.cluster.as_ref().unwrap();
+        let mesh = "34".repeat(32);
+        let key = cluster
+            .tokens
+            .registration_key(&token, "moving", Some(&mesh), true)
+            .unwrap()
+            .unwrap();
+        let print = pki::key_print(&rcgen::PublicKeyData::subject_public_key_info(key.as_ref()));
+        let address = kith_mesh::node_address(crate::mesh::prefix(&cluster.me.ca), "moving");
+        let resource = serde_json::json!({
+            "apiVersion":"kith.dev/v1", "kind":"Node", "metadata":{"name":"moving"},"spec":{"roaming":true},
+            "status":{"address":SocketAddr::new(address.into(),7000).to_string(),
+                "certificate":print,"raftId":kith_store::node_id("moving").to_string(),
+                "mesh":{"address":address,"key":mesh,"port":7001}}
+        });
+        let command = Command::Register {
+            node: serde_json::from_value(resource).unwrap(),
+            at: kith_api::store::now(),
+        };
+        let mut n = 0;
+        let born = try_registration(tokio::time::Instant::now() + Duration::from_secs(12), || {
+            n += 1;
+            let first = n == 1;
+            let write = shared.submit_node(command.clone());
+            async move {
+                let applied = write.await?;
+                if first {
+                    Err(crate::raft::unavailable("lost reply after commit"))
+                } else {
+                    Ok(applied)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!((n, born), (2, before + 1));
+        assert!(
+            cluster
+                .tokens
+                .registration_key(&token, "other", Some(&mesh), false)
+                .is_err()
+        );
+        assert!(
+            cluster
+                .tokens
+                .registration_key(&token, "moving", Some("other"), false)
+                .is_err()
+        );
+        // A later HTTP attempt, with the original token still unspent.
+        let request = JoinRequest {
+            format: Some(kith_store::FORMAT),
+            token: token.clone(),
+            name: "moving".into(),
+            port: 7000,
+            mesh: Some(OnMesh {
+                key: mesh.clone(),
+                port: 7001,
+            }),
+            ingress: false,
+            view: true,
+        };
+        let joined = join(State(shared.clone()), ConnectInfo(peer), Json(request))
+            .await
+            .map_err(|(code, _)| code)
+            .unwrap();
+        assert_eq!(pki::print_of(&joined.cert).unwrap(), print);
+        assert!(cluster.tokens.good(&token, false).is_none());
+        assert!(
+            cluster
+                .tokens
+                .registration_key(&token, "moving", Some(&mesh), false)
+                .is_err()
+        );
+        assert_eq!(shared.store.lock().unwrap().store.born("Node/moving").unwrap().0, born);
+    }
+
+    #[tokio::test]
+    async fn roaming_join_uses_the_older_path_only_for_open_signing_after_a_clock_step() {
+        for (tag, required) in [("join-clock", false), ("join-signed-clock", true)] {
+            let ca = pki::Ca::create().unwrap();
+            let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+            let token = cluster
+                .tokens
+                .mint(&cluster.me.ca, Some(&cluster.me), pki::Lets::Control)
+                .unwrap();
+            let shared = shared_of(tag, cluster, &[]).await;
+            let id = shared.raft.metrics().borrow().id;
+            shared
+                .raft
+                .wait(Some(Duration::from_secs(30)))
+                .current_leader(id, "leads")
+                .await
+                .unwrap();
+            let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7000));
+            let peer = Peer { addr, subject: None };
+            let original =
+                kith_api::Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: a}\nspec: {}\n")
+                    .unwrap()
+                    .remove(0)
+                    .unwrap();
+            {
+                let mut state = shared.store.lock().unwrap();
+                state.store.apply(original).unwrap();
+                let pin = pki::print_of(&shared.cluster.as_ref().unwrap().me.cert).unwrap();
+                let status = serde_json::json!({"address":addr.to_string(), "certificate":pin,"ca":true,
+                "raftId":id.to_string(),"mesh":{"key":"12".repeat(32),"port":7002}});
+                state.store.set_status("Node/a", Some(status)).unwrap();
+            }
+            shared.write_at(Command::MarkRegistration).await.unwrap();
+            let ahead = kith_api::store::now() + 3600;
+            {
+                let mut state = shared.store.lock().unwrap();
+                if required {
+                    let cluster = serde_json::json!({"apiVersion":"kith.dev/v1","kind":"Cluster",
+                    "metadata":{"name":"home"},"spec":{"adminKey":"ab".repeat(32),"signing":"required"}});
+                    state.store.apply(serde_json::from_value(cluster).unwrap()).unwrap();
+                }
+                state.store.record_entry_time(ahead);
+            }
+            let request = JoinRequest {
+                format: Some(kith_store::FORMAT),
+                token: token.clone(),
+                name: "moving".into(),
+                port: 7000,
+                mesh: Some(OnMesh {
+                    key: "34".repeat(32),
+                    port: 7001,
+                }),
+                ingress: false,
+                view: true,
+            };
+            let result = join(State(shared.clone()), ConnectInfo(peer), Json(request)).await;
+            if required {
+                let Err((code, why)) = result else {
+                    panic!("required signing was lost")
+                };
+                assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+                assert!(
+                    why.0
+                        .to_string()
+                        .contains(&(ahead - kith_api::store::SIGNED_SKEW).to_string())
+                );
+                assert!(shared.store.lock().unwrap().store.get("Node/moving").is_none());
+                assert!(shared.cluster.as_ref().unwrap().tokens.good(&token, false).is_some());
+            } else {
+                let joined = result.map_err(|(code, _)| code).unwrap();
+                let state = shared.store.lock().unwrap();
+                let status = state.store.get("Node/moving").unwrap().status.as_ref().unwrap();
+                assert_eq!(status["certificate"], pki::print_of(&joined.cert).unwrap());
+                assert_eq!(status["mesh"]["key"], "34".repeat(32));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2774,6 +3126,7 @@ pub(crate) mod pinned_peer {
             }
             let (_, before) = shared.write_at(Command::MarkRegistration).await.unwrap();
             let request = JoinRequest {
+                format: Some(kith_store::FORMAT),
                 token,
                 name: "moving".into(),
                 port: 7000,
@@ -2833,6 +3186,7 @@ pub(crate) mod pinned_peer {
         apply("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: x}\nspec: {}\n");
         let join = |token: &str, name: &str| {
             let request = JoinRequest {
+                format: Some(kith_store::FORMAT),
                 token: token.into(),
                 name: name.into(),
                 port: 7000,
@@ -2900,6 +3254,7 @@ pub(crate) mod pinned_peer {
         };
         for name in ["l", "n"] {
             let request = JoinRequest {
+                format: Some(kith_store::FORMAT),
                 token: token.clone(),
                 name: name.into(),
                 port: 7000,
@@ -2935,6 +3290,7 @@ pub(crate) mod pinned_peer {
             subject: None,
         };
         let request = JoinRequest {
+            format: Some(kith_store::FORMAT),
             token: "kith1.nope.nope".into(),
             name: "w".into(),
             port: 7000,
@@ -2982,6 +3338,7 @@ pub(crate) mod pinned_peer {
             subject: None,
         };
         let request = JoinRequest {
+            format: Some(kith_store::FORMAT),
             token,
             name: "w".into(),
             port: 7000,
@@ -3011,6 +3368,7 @@ pub(crate) mod pinned_peer {
         };
         let join = |token: &str, name: &str, view: bool, ingress: bool| {
             let request = JoinRequest {
+                format: Some(kith_store::FORMAT),
                 token: token.into(),
                 name: name.into(),
                 port: 7000,

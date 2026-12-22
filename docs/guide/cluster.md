@@ -751,13 +751,24 @@ under `NS/NAME` for the first node by name and `NS/NAME@NODE` for each other.
   restart it with `--advertise ADDR:PORT` and its existing state. It must still reach
   the cluster and catch up. On kith OS the address can also follow the registered
   card’s DHCP lease. See [Network cards](os.md).
-  A join that failed before it finished (no leader, a refusal, kithd stopped)
-  has not spent its token: the same name and token join again while the token lasts (an hour).
-  A join that finished but whose reply was lost has spent it, and its node needs
-  `kith delete node/NAME` and a new token. An empty Node made by hand (an empty spec, no labels,
-  no annotations, no status) does not reserve its name: a join under that name finishes it. Only
-  the first node admits, and its tokens do
-  not survive its restart (use `KITH_TOKEN`: `--token` shows in `ps`).
+- After the cluster reaches [format 9](os.md), a joining control node must tell
+  the issuer it can read the current store. Update an older binary before joining.
+  A worker receives a view and does not read the store.
+- If a roaming join times out, check `kith get node/NAME`. A registration may
+  still commit. Retry with the same name, token and state directory so the
+  mesh key stays the same. The issuer keeps the pending key in memory while
+  the token is valid. A retry of the same registration returns the original
+  certificate birth index.
+- Only the first node issues join tokens. They expire after an hour and the
+  issuer loses them on restart. A completed join spends the token even if
+  the reply is lost. If the token is gone, check the Node first. Once you
+  know it belongs to the unfinished join, remove it with `kith delete node/NAME`
+  and ask for a fresh token. An empty Node with no labels, annotations, status
+  or spec fields does not reserve its name. Use `KITH_TOKEN` to keep the token
+  out of the process list.
+- If a leader previously recorded a time too far ahead, a signed registration
+  must wait until the Unix time in the refusal. Where signing is open, a new
+  node can still join through the earlier two writes.
 - Certificates last ten years and are not renewed (a node's is dropped with its Node, an
   Identity's with the Identity). `kith` talks only to the kithd on its own machine.
 

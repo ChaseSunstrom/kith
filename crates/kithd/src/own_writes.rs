@@ -1741,6 +1741,61 @@ mod tests {
         )
     }
 
+    const REGISTRATIONS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../kith-store/fixtures/format-9-registrations.json"
+    );
+
+    /// Generate the public requests once. The disposable private key never leaves this test.
+    #[test]
+    #[ignore = "writes the two signed format 9 registration requests once"]
+    fn write_signed_format_nine_requests() {
+        let ca = pki::Ca::create().unwrap();
+        let issuer = node(&ca, "issuer");
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let print = pki::print_of(&issuer.cert).unwrap();
+        let address = kith_mesh::node_address(crate::mesh::prefix(&ca.cert), "moving");
+        let mut moving = named("Node", "moving", serde_json::json!({"roaming":true}));
+        moving.status = Some(serde_json::json!({
+            "address":format!("[{address}]:7000"),"raftId":kith_store::node_id("moving").to_string(),
+            "certificate":"ab".repeat(32),"mesh":{"address":address,"key":"cd".repeat(32),"port":7001}
+        }));
+        let registration = Command::Register {
+            node: Box::new(moving),
+            at: 2100,
+        };
+        let signed = || proposed(sign(&issuer, &id, &registration));
+        let attempts = [signed(), signed()];
+        let out = std::fs::File::create_new(REGISTRATIONS).unwrap();
+        serde_json::to_writer_pretty(out, &(id, print, attempts)).unwrap();
+    }
+
+    #[test]
+    fn the_format_nine_replay_fixture_carries_the_issuers_signature_both_times() {
+        let (id, print, attempts): (String, String, [Command; 2]) =
+            serde_json::from_slice(&std::fs::read(REGISTRATIONS).unwrap()).unwrap();
+        let mut store = Store::default();
+        store.apply(named("Node", "issuer", serde_json::json!({}))).unwrap();
+        store
+            .set_status("Node/issuer", Some(serde_json::json!({"ca":true,"certificate":print})))
+            .unwrap();
+        store
+            .apply(named(
+                "Cluster",
+                "home",
+                serde_json::json!({"signing":"required","adminKey":"ab".repeat(32)}),
+            ))
+            .unwrap();
+        kith_store::run(&mut store, Command::MarkRegistration).unwrap();
+        let leader = kith_store::node_id("follower-led");
+        for (index, command) in [80, 82].into_iter().zip(attempts) {
+            store.entry(index);
+            crate::access_sign::admit(&store, &id, &command, leader).unwrap();
+            let reply = kith_store::run(&mut store, command).unwrap();
+            assert!(matches!(reply, kith_store::Done::Registered { born: 80, .. }));
+        }
+    }
+
     #[test]
     fn a_follower_holding_the_ca_registers_a_roaming_node_once_after_the_mark() {
         let ca = pki::Ca::create().unwrap();

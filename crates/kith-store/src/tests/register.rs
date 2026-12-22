@@ -65,6 +65,41 @@ fn registration_is_all_or_nothing_and_replay_keeps_the_first_birth() {
     }
 }
 
+#[test]
+fn registration_keeps_another_nodes_next_key_for_rotation() {
+    let mut store = Store::default();
+    run(&mut store, Command::MarkRegistration).unwrap();
+    store.entry(78);
+    let node = json!({"apiVersion":"kith.dev/v1","kind":"Node","metadata":{"name":"rotating"},"spec":{}});
+    store.apply(serde_json::from_value(node).unwrap()).unwrap();
+    store
+        .set_status(
+            "Node/rotating",
+            Some(json!({"mesh":{"key":"ef".repeat(32),"next":"cd".repeat(32)}})),
+        )
+        .unwrap();
+    store.entry(79);
+    let prior = store.clone();
+    assert!(matches!(
+        run(&mut store, request()),
+        Err(kith_api::store::Error::Conflict(_))
+    ));
+    assert_eq!(store, prior);
+}
+
+#[test]
+fn format_nine_replays_signed_registrations() {
+    use openraft::EntryPayload;
+    let count = entries()
+        .into_iter()
+        .filter(|entry| {
+            matches!(&entry.payload,
+        EntryPayload::Normal(Command::Signed {command, ..}) if matches!(&**command,Command::Register{..}))
+        })
+        .count();
+    assert_eq!(count, 2);
+}
+
 fn progress() -> Command {
     Command::Patch {
         statuses: vec![(KEY.into(), serde_json::from_value(json!({"state":"ready"})).unwrap())],
@@ -74,12 +109,24 @@ fn progress() -> Command {
 fn entries() -> Vec<openraft::Entry<crate::TypeConfig>> {
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
     let mut entries = super::fixture_7_entries();
+    let proof = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/format-9-registrations.json");
+    let (_, print, [first, retry]): (String, String, [Command; 2]) =
+        serde_json::from_slice(&std::fs::read(proof).unwrap()).unwrap();
+    let issuer = json!({"apiVersion":"kith.dev/v1","kind":"Node","metadata":{"name":"issuer"},"spec":{}});
+    let fields = json!({"certificate":print,"ca":true});
     for command in [
         Command::MarkHooks,
+        Command::Apply {
+            resources: vec![serde_json::from_value(issuer).unwrap()],
+            at: 1900,
+        },
+        Command::Patch {
+            statuses: vec![("Node/issuer".into(), serde_json::from_value(fields).unwrap())],
+        },
         Command::MarkRegistration,
-        request(),
+        first,
         progress(),
-        request(),
+        retry,
     ] {
         let log_id = LogId::new(CommittedLeaderId::new(7, 7), entries.len() as u64 + 1);
         entries.push(Entry {

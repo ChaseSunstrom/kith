@@ -1896,8 +1896,19 @@ pub async fn tend_format(shared: Arc<Shared>, mut stopping: watch::Receiver<bool
         if format >= kith_store::FORMAT {
             return;
         }
-        if let Err(e) = mark(&shared, &mut said, crate::os::on_trial()).await {
-            eprintln!("kithd: {e}");
+        match mark(&shared, &mut said, crate::os::on_trial()).await {
+            // Each successful proposal has applied and released its turn.
+            // Recheck membership, slot and support for the next format
+            // immediately. Only a stalled upgrade needs the retry timer.
+            Ok(true) => {
+                if stopping.has_changed().unwrap_or(true) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("kithd: {e}"),
         }
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -1909,7 +1920,7 @@ pub async fn tend_format(shared: Arc<Shared>, mut stopping: watch::Receiver<bool
 /// One look: where this node leads, move the store a format on, or say (in `said`, and in
 /// the log when it changes) who is waited for. Not while this node's own slot is `on_trial`:
 /// it may fall back to a kithd that cannot read the new format (T-0222).
-async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result<(), String> {
+async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result<bool, String> {
     // Membership must be decided entirely before or entirely after the mark.
     // Re-read the leadership, members and format only once we have the turn.
     let _turn = tokio::time::timeout(PATIENCE, shared.order.write())
@@ -1917,7 +1928,7 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
         .map_err(|_| "a membership or access change is still being ordered")?;
     let metrics = shared.raft.metrics().borrow().clone();
     if metrics.current_leader != Some(metrics.id) {
-        return Ok(());
+        return Ok(false);
     }
     if on_trial {
         let waiting = vec!["this node's own slot".to_string()];
@@ -1927,7 +1938,7 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             );
             *said = waiting;
         }
-        return Ok(());
+        return Ok(false);
     }
     // The members, and the Nodes about to be: one that joined on an older kithd is waited for.
     let members = metrics.membership_config.membership().nodes().map(|(id, _)| *id);
@@ -1936,7 +1947,7 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
     // A mark may have been applied after tend_format read the previous format.
     if format >= kith_store::FORMAT {
         said.clear();
-        return Ok(());
+        return Ok(false);
     }
     let wanted = format + 1;
     let waiting = {
@@ -1966,10 +1977,10 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             .await
             .map_err(|e| format!("moving the store to format {wanted}: {e}"))?
         {
-            return Ok(());
+            return Ok(false);
         }
         eprintln!("kithd: the store keeps from now on {what} (format {wanted}: an older kithd does not read it)");
-        return Ok(());
+        return Ok(true);
     }
     let named = |id: &NodeId| match voter(shared, *id) {
         Found::One(name, _) => name,
@@ -1983,7 +1994,7 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
         );
         *said = waiting;
     }
-    Ok(())
+    Ok(false)
 }
 
 fn nodes_of_store(shared: &Shared) -> BTreeMap<NodeId, BasicNode> {
@@ -3469,6 +3480,21 @@ mod tests {
         mark(&shared, &mut said, false).await.unwrap();
         assert!(said.is_empty(), "{said:?}");
         assert_eq!(format(&shared), kith_store::FORMAT);
+    }
+
+    #[tokio::test]
+    async fn a_ready_leader_does_not_wait_for_another_timer_between_formats() {
+        let (shared, _ca) = leading("format-immediate", &[]).await;
+        let slot = crate::os::test_slot::hold();
+        slot.set(true, true);
+        let (_stop, stopping) = watch::channel(false);
+        tokio::time::timeout(Duration::from_secs(4), tend_format(shared.clone(), stopping))
+            .await
+            .expect("a ready store still waited between marks");
+        assert_eq!(
+            kith_store::format_of(&shared.store.lock().unwrap().store),
+            kith_store::FORMAT
+        );
     }
 
     /// A leader whose own slot is still on trial does not move the store's format: if the slot
