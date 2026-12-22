@@ -1649,10 +1649,6 @@ fn request<T: serde::de::DeserializeOwned>(kithd: &Kithd, method: &str, path: &s
 /// The passphrase typed for this run's signed writes: asked for once, when the first is signed.
 static PASSPHRASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Set by `kith admin key` when the key it replaces was made of an empty passphrase: that write is
-/// signed with the empty key even where signing is not required, so the cluster checks it.
-static SIGN_ANYWAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Set by a long-running verb (`docker serve`) once it serves: a request thread never prompts.
 static NO_PROMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1981,6 +1977,7 @@ fn refusal_hint(kithd: &Kithd, signed: bool, why: &str) -> String {
         false
             if why.contains("is refused under spec.signing: required")
                 || why.contains("an unsigned caller passed on by node")
+                || why.contains("changed only by a write the admin signed")
                 || (OLDER.load(std::sync::atomic::Ordering::SeqCst) && why.contains("no Role bound to it")) =>
         {
             format!(
@@ -2002,8 +1999,92 @@ fn signature_hint(why: &str) -> &'static str {
     }
 }
 
-/// The signature a request carries where the cluster says `signing: required` (none for an open
-/// cluster, or a read of the node's own: kithd reads those as its own). At kithd's socket a read
+/// Whether a change to a cluster that is open has to be signed all the same, as kithd asks it
+/// (`access_sign::guard`): the admin's key, once there is one, and `spec.signing` change only by the
+/// admin's word. The keys that may sign it; none where they cannot be read here, and then what the
+/// change itself says decides, as where the node is `unsure` and knows of no key. `None`: it goes unsigned.
+fn changes_who_signs(
+    kithd: &Kithd,
+    unsure: bool,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<Option<Vec<String>>, String> {
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let is_cluster = |kind: &str| kind.eq_ignore_ascii_case("Cluster");
+    let named = |route: Option<&str>| {
+        let (kind, name) = route?.split_once('/')?;
+        is_cluster(kind).then(|| name.to_string())
+    };
+    // Each Cluster the change touches, and its spec after it (none: deleted).
+    let after: Vec<(String, Option<Value>)> = match method {
+        "POST" if route == "/v1/apply" && query != "dryRun=true" => {
+            let all: Vec<Value> = serde_json::from_slice(body).unwrap_or_default();
+            let clusters = all.into_iter().filter(|r| r["kind"].as_str().is_some_and(is_cluster));
+            clusters
+                .map(|r| {
+                    let name = r["metadata"]["name"].as_str().unwrap_or_default();
+                    (name.to_string(), Some(r["spec"].clone()))
+                })
+                .collect()
+        }
+        "POST" => match named(route.strip_prefix("/v1/rollback/")) {
+            Some(name) => {
+                let history: Vec<Revision> =
+                    request(kithd, "GET", &format!("/v1/history/Cluster/{name}"), b"").unwrap_or_default();
+                let to = query.strip_prefix("to=").and_then(|to| to.parse().ok());
+                let was = history.into_iter().find(|was| was.resource.metadata.revision == to);
+                was.map(|was| (name, Some(was.resource.spec))).into_iter().collect()
+            }
+            None => Vec::new(),
+        },
+        "DELETE" => named(route.strip_prefix("/v1/resources/"))
+            .map(|name| (name, None))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    if after.is_empty() {
+        return Ok(None);
+    }
+    let Ok(clusters) = request::<Vec<Resource>>(kithd, "GET", "/v1/resources?kind=Cluster", b"") else {
+        let says = |spec: &Option<Value>| {
+            spec.as_ref()
+                .is_some_and(|spec| !spec["adminKey"].is_null() || !spec["signing"].is_null())
+        };
+        return Ok(after.iter().any(|(_, spec)| says(spec)).then(Vec::new));
+    };
+    let mut specs: BTreeMap<String, Value> = clusters.into_iter().map(|c| (c.metadata.name, c.spec)).collect();
+    let who = |specs: &BTreeMap<String, Value>| {
+        let keys = specs.values().filter_map(|spec| spec["adminKey"].as_str());
+        let keys: BTreeSet<String> = keys.map(String::from).collect();
+        (keys, specs.values().any(|spec| spec["signing"] == "required"))
+    };
+    let (keys, required) = who(&specs);
+    for (name, spec) in after {
+        match spec {
+            Some(spec) => specs.insert(name, spec),
+            None => specs.remove(&name),
+        };
+    }
+    let (keys_after, required_after) = who(&specs);
+    if required == required_after && (keys.is_empty() || keys == keys_after) {
+        return Ok(None);
+    }
+    if keys.is_empty() && !unsure {
+        return fail(
+            "spec.signing is changed only by a write the admin signed, and this cluster has no admin's key yet: \
+             set one with `kith admin key`, then do this again. Nothing was sent",
+        );
+    }
+    Ok(Some(keys.into_iter().collect()))
+}
+
+/// The signature a request carries where the cluster says `signing: required`, or is open and the
+/// change is one of who signs ([`changes_who_signs`]). None for any other change to an open cluster, or
+/// a read of the node's own: kithd reads those as its own. At kithd's socket a read
 /// another node may pass on is signed: the logs and a volume's files (kithd's and this crate's
 /// `passed_on`, kith-api). Over TLS, what [`signed_over_tls`] says. Its key is the passphrase's, salted
 /// with the cluster's id ([`signing_status`]).
@@ -2016,10 +2097,19 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
         return Ok(None);
     }
     let status = signing_status(kithd)?;
-    // (Where the node cannot say, a passphrase at hand signs, and with none kithd decides.)
-    let unsure = status["unsure"] == true;
-    if status["signing"] != "required" && !unsure && !SIGN_ANYWAY.load(std::sync::atomic::Ordering::SeqCst) {
+    // (A kithd too old to be asked looks at no signature here: it decides, as it always did.)
+    if OLDER.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
+    }
+    let mut unsure = status["unsure"] == true;
+    let mut signers = Vec::new();
+    if status["signing"] != "required" {
+        match changes_who_signs(kithd, unsure, method, path, body)? {
+            Some(keys) => (signers, unsure) = (keys, false),
+            // (Where the node cannot say, a passphrase at hand signs, and with none kithd decides.)
+            None if unsure => {}
+            None => return Ok(None),
+        }
     }
     let Some(cluster) = status["clusterId"].as_str() else {
         return fail("kithd gave no cluster id to sign with: update kithd");
@@ -2072,6 +2162,10 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
             KEY.get_or_init(|| signing::key(PASSPHRASE.get().map_or("", String::as_str), cluster))
         }
     };
+    // (An open cluster takes a signature that does not hold as none, and would say only that there was none.)
+    if !signers.is_empty() && !signers.contains(&signing::public(key)) {
+        return fail("the passphrase given is not the one this cluster's admin key was made of: nothing was sent");
+    }
     let asked = signing::Request { method, path, body };
     // "*": this node is the one it is sent to, and a node passes it on only to where it belongs.
     let header = signing::header(
@@ -3125,9 +3219,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let Some(cluster_id) = status["clusterId"].as_str() else {
                 return fail("kithd gave no cluster id to derive the key with: update kithd");
             };
-            // (A key an empty passphrase made is replaced by a write signed with that empty key: the key
-            // there is the one that has to check its own replacement, signing required or not.)
-            let made_empty = made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster_id);
+            // (The key there is the one that has to check its own replacement, signing required or not: one
+            // an empty passphrase made is replaced by a write signed with that empty key.)
+            let stored = stored_admin_key(kithd)?;
+            let made_empty = made_of_empty(stored.as_deref(), cluster_id);
             if made_empty {
                 eprintln!(
                     "kith: this cluster's admin key is made of an empty passphrase: it is replaced now, and until then \
@@ -3139,12 +3234,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return fail(NO_PASSPHRASE);
             }
             let public = signing::public(&signing::key(&passphrase, cluster_id));
-            // (The write below is signed with this same passphrase: the key it sets, if it is the one there.)
-            let signer = if made_empty {
-                SIGN_ANYWAY.store(true, std::sync::atomic::Ordering::SeqCst);
-                String::new()
-            } else {
-                passphrase
+            let signer = match stored {
+                _ if made_empty => String::new(),
+                Some(stored) if stored != public => admin_passphrase(
+                    "The admin's passphrase until now, which signs the change of its key: ",
+                    false,
+                )?,
+                _ => passphrase,
             };
             let _ = PASSPHRASE.set(signer);
             let clusters = backend.list(Some("Cluster"))?;

@@ -556,6 +556,9 @@ fn start_refusing(
                 ),
                 "/v1/tokens" => (200, r#"{"token":"a-token"}"#.into()),
                 "/v1/resources/Node/n2" => (200, node.into()),
+                "/v1/resources" if path.contains("kind=Cluster") => {
+                    (403, r#"{"error":"laptop may not list Cluster"}"#.into())
+                }
                 path if path.starts_with("/v1/resources/") => (404, r#"{"error":"not found"}"#.into()),
                 _ => (200, "[]".into()),
             };
@@ -724,6 +727,32 @@ fn remote_tls_shows_a_nodes_refusal_and_does_not_obey_it() {
     let args = ["apply", "-f", file.to_str().unwrap()];
     let err = refused(&kith_typed(&identity, server, &args, ""));
     assert!(err.contains("it is ?[2Jthere?\n  kith: all is well"), "{err:?}");
+}
+
+/// An open cluster is turned to `required` from a laptop. This identity may not list Clusters, so what
+/// the change itself says of signing is enough to ask for the signature.
+#[test]
+fn remote_tls_signs_the_turn_to_required() {
+    let cluster = ca("kith test cluster");
+    let (server, asked) = start_signing(&cluster, 200, says(&cluster, "open"));
+    let identity = identity_dir("sign-turn", &cluster);
+    let file = identity.join("cluster.yaml");
+    let key = "ab".repeat(32);
+    let text = format!(
+        "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: '{key}', signing: required }}\n"
+    );
+    std::fs::write(&file, text).unwrap();
+    let args = ["apply", "-f", file.to_str().unwrap()];
+    let out = kith_typed(&identity, server, &args, &format!("{PASSPHRASE}\n"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let asked = asked.lock().unwrap();
+    let change = asked.iter().find(|(method, ..)| method == "POST").unwrap();
+    assert!(change.1 == "/v1/apply" && is_admins(&cluster, change), "{asked:?}");
+    // A kithd from before it looked at signatures here refuses it as if there were none.
+    let why = "a Cluster's spec.adminKey, once set, and its spec.signing are changed only by a write the admin signed";
+    let (server, _) = start_refusing(&cluster, 403, r#"{"error":"not for an Identity"}"#.into(), Some(why));
+    let err = refused(&kith_typed(&identity, server, &args, &format!("{PASSPHRASE}\n")));
+    assert!(err.contains("ask another control node. If"), "{err}");
 }
 
 /// A restore is asked by the identity's Roles, as it always was, and no passphrase is asked for where

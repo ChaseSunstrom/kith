@@ -193,15 +193,26 @@ fn unbase64(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// The admin's key pair that [`PASSPHRASE`] makes for the cluster `id` (kith's signing.rs), made once.
+/// The `spec.adminKey` that `passphrase` makes for [`CLUSTER`].
+fn admin_key(passphrase: &str) -> String {
+    use ring::signature::KeyPair;
+    hex(pair_of(passphrase, CLUSTER).public_key().as_ref())
+}
+
+/// The admin's key pair that [`PASSPHRASE`] makes for the cluster `id` (kith's signing.rs).
 fn pair(id: &str) -> Arc<ring::signature::Ed25519KeyPair> {
+    pair_of(PASSPHRASE, id)
+}
+
+/// The key pair of `passphrase` for the cluster `id`, made once.
+fn pair_of(passphrase: &str, id: &str) -> Arc<ring::signature::Ed25519KeyPair> {
     static MADE: Mutex<BTreeMap<String, Arc<ring::signature::Ed25519KeyPair>>> = Mutex::new(BTreeMap::new());
     let mut made = MADE.lock().unwrap();
-    let pair = made.entry(id.to_string()).or_insert_with(|| {
+    let pair = made.entry(format!("{id} {passphrase}")).or_insert_with(|| {
         let mut seed = [0u8; 32];
         let rounds = std::num::NonZeroU32::new(600_000).unwrap();
         let sha = ring::pbkdf2::PBKDF2_HMAC_SHA256;
-        ring::pbkdf2::derive(sha, rounds, id.as_bytes(), PASSPHRASE.as_bytes(), &mut seed);
+        ring::pbkdf2::derive(sha, rounds, id.as_bytes(), passphrase.as_bytes(), &mut seed);
         Arc::new(ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap())
     });
     pair.clone()
@@ -220,11 +231,11 @@ const PLANTED: &str = "a certificate the node made up";
 
 /// The resources of the cluster: one of each that a verb above asks for. With `lie`, as a taken node
 /// would have them: something of its own in each, and a Workload more.
-fn resources(lie: bool, note: &str) -> BTreeMap<String, Value> {
+fn resources(lie: bool, note: &str, cluster: Value) -> BTreeMap<String, Value> {
     let image = if lie { LIE } else { "example/m" };
     let containers = json!([{ "name": "main", "image": image, "args": [note] }]);
     let mut all = vec![
-        resource("Cluster", "home", json!({ "signing": "required" })),
+        resource("Cluster", "home", cluster),
         resource("Node", "n1", json!({})),
         resource(
             "KindDefinition",
@@ -356,6 +367,11 @@ fn serve(
 impl Kithd {
     /// At a unix socket.
     fn at_socket(test: &str) -> Kithd {
+        Kithd::with_cluster(test, json!({ "signing": "required" }))
+    }
+
+    /// The same, whose Cluster's spec is `cluster`.
+    fn with_cluster(test: &str, cluster: Value) -> Kithd {
         let dir = files(test);
         // (A unix socket's path is cut at about 100 bytes, and a target directory's is longer.)
         let socket = std::env::temp_dir().join(format!("ksv-{}-{test}.sock", std::process::id()));
@@ -364,9 +380,10 @@ impl Kithd {
         let got = Arc::<Mutex<Vec<Got>>>::default();
         let kept = got.clone();
         std::thread::spawn(move || {
-            let held = resources(false, "");
+            let signing = cluster["signing"].as_str().unwrap_or("open").to_string();
+            let held = resources(false, "", cluster);
             for mut stream in listener.incoming().flatten() {
-                serve(&mut stream, CLUSTER, "required", &held, &kept);
+                serve(&mut stream, CLUSTER, &signing, &held, &kept);
             }
         });
         Kithd {
@@ -403,7 +420,7 @@ impl Kithd {
         let got = Arc::<Mutex<Vec<Got>>>::default();
         let (kept, its) = (got.clone(), id.clone());
         std::thread::spawn(move || {
-            let held = resources(lie, &note);
+            let held = resources(lie, &note, json!({ "signing": "required" }));
             let mut first = first.into_iter();
             for tcp in listener.incoming().flatten() {
                 let conn = rustls::ServerConnection::new(config.clone()).unwrap();
@@ -535,6 +552,11 @@ fn answer(asked: &Got, held: &BTreeMap<String, Value>) -> (u16, Value) {
             Some(mut was) => {
                 let last = was.clone();
                 was["metadata"]["revision"] = 1.into();
+                // (Revision 1 of the Cluster had signing the other way round.)
+                if was["kind"] == "Cluster" {
+                    let required = was["spec"]["signing"] == "required";
+                    was["spec"]["signing"] = if required { "open" } else { "required" }.into();
+                }
                 if was["kind"] == "Secret" {
                     was["spec"]["data"]["tls.crt"] = PLANTED.into();
                 }
@@ -898,6 +920,77 @@ fn an_answer_for_another_resource_is_not_taken() {
         assert!(
             !done && said.contains("that is not taken") && changes.is_empty(),
             "{args:?}: {said} {changes:?}"
+        );
+    }
+}
+
+/// A manifest of the Cluster in `kithd`'s directory, to apply.
+fn cluster_file(kithd: &Kithd, spec: Value) {
+    let cluster =
+        json!({ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" }, "spec": spec });
+    std::fs::write(kithd.dir.join("cluster.yaml"), cluster.to_string()).unwrap();
+}
+
+/// On an open cluster with an admin's key, what changes who signs is signed with that key, by whichever
+/// verb it is made; any other change, of the Cluster too, asks for no passphrase, as before.
+#[test]
+fn turning_signing_on_is_signed_with_the_admins_key() {
+    let key = admin_key(PASSPHRASE);
+    let kithd = Kithd::with_cluster("turn-on", json!({ "adminKey": key }));
+    let typed = format!("{PASSPHRASE}\n");
+    cluster_file(&kithd, json!({ "adminKey": key, "signing": "required" }));
+    for args in [
+        &["apply", "-f", "cluster.yaml"][..],
+        &["rollback", "cluster/home", "--to", "1"],
+        &["delete", "cluster/home"],
+    ] {
+        let (done, said, changes) = kithd.kith(args, &typed);
+        assert!(done && all_signed(&kithd, &changes), "{args:?}: {said} {changes:?}");
+    }
+    let dry = kithd.kith(&["apply", "--dry-run", "-f", "cluster.yaml"], "");
+    cluster_file(&kithd, json!({ "adminKey": key, "lanDomains": ["lan"] }));
+    let same = kithd.kith(&["apply", "-f", "cluster.yaml"], "");
+    let other = kithd.kith(&["apply", "-f", "config.yaml"], "");
+    for (done, said, changes) in [dry, same, other] {
+        assert!(
+            done && matches!(&changes[..], [change] if change.signature.is_none()),
+            "{said} {changes:?}"
+        );
+    }
+}
+
+/// What is missing is said, and nothing is sent: the admin's key, the passphrase, or the right one.
+#[test]
+fn turning_signing_on_says_what_is_missing() {
+    let on = json!({ "adminKey": admin_key(PASSPHRASE), "signing": "required" });
+    let keyed = json!({ "adminKey": admin_key(PASSPHRASE) });
+    for (test, cluster, typed, why) in [
+        ("no-key", json!({}), "x\n", "set one with `kith admin key`"),
+        ("no-passphrase", keyed.clone(), "", "no passphrase was given"),
+        (
+            "wrong",
+            keyed,
+            "another\n",
+            "not the one this cluster's admin key was made of",
+        ),
+    ] {
+        let kithd = Kithd::with_cluster(test, cluster);
+        cluster_file(&kithd, on.clone());
+        let (done, said, changes) = kithd.kith(&["apply", "-f", "cluster.yaml"], typed);
+        assert!(!done && said.contains(why) && changes.is_empty(), "{said} {changes:?}");
+    }
+}
+
+/// The admin's key is replaced by a write the key there signs, so its passphrase is asked for too.
+#[test]
+fn a_new_admin_key_is_signed_for_with_the_one_there() {
+    for signing in ["open", "required"] {
+        let cluster = json!({ "adminKey": admin_key(PASSPHRASE), "signing": signing });
+        let kithd = Kithd::with_cluster(&format!("new-key-{signing}"), cluster);
+        let (done, said, changes) = kithd.kith(&["admin", "key"], &format!("another\n{PASSPHRASE}\n"));
+        assert!(
+            done && all_signed(&kithd, &changes) && changes[0].body.contains(&admin_key("another")),
+            "{said} {changes:?}"
         );
     }
 }
