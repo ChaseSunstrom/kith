@@ -1466,6 +1466,8 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
     // What this layer has written so far. A whiteout applies to the layers below only (OCI),
     // so it spares these, whatever order the tar put them in.
     let mut written = std::collections::BTreeSet::new();
+    // The directories whose opaque marker has been applied in this layer.
+    let mut opaque = std::collections::BTreeSet::new();
     for entry in archive.entries().ctx("reading a layer")? {
         let mut entry = entry.map_err(|e| because("reading a layer", e))?;
         if budget.entries == 0 {
@@ -1479,12 +1481,14 @@ fn unpack_layer_from<'a>(file: impl Read + 'a, media_type: &str, rootfs: &Path, 
         if name == ".wh..wh..opq" {
             // Check the marker's own path, so the directory it sits in is the one verified.
             let marker = inside(rootfs, &path)?;
-            for child in fs::read_dir(marker.parent().unwrap_or(rootfs))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                hide(&child.path(), &written).ctx("applying a whiteout")?;
+            let dir = marker.parent().unwrap_or(rootfs);
+            // The first marker of a directory in this layer clears what the layers below held there,
+            // and what the layer writes after it stays: a later marker of the same directory has
+            // nothing left to clear, so it is not walked again (a layer may repeat one many times).
+            if opaque.insert(dir.to_path_buf()) {
+                for child in fs::read_dir(dir).into_iter().flatten().flatten() {
+                    hide(&child.path(), &written).ctx("applying a whiteout")?;
+                }
             }
             continue;
         }
@@ -2069,6 +2073,44 @@ mod tests {
         assert!(!blob.exists(), "the damaged layer is still stored");
         let again = store.pull(&reference, PullPolicy::Always).await.unwrap();
         assert!(again.rootfs.join("bin/hello").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two opaque markers in one directory of one layer: what the layer wrote between them stays,
+    /// and what the layers below held there goes, as it does under one marker.
+    #[test]
+    fn a_repeated_opaque_marker_keeps_what_its_layer_wrote() {
+        let (dir, rootfs) = sandbox("opaque-twice");
+        let base = [E::Dir("d", 0o755), E::File("d/old", "o")];
+        unpack_layer(&layer(&dir, "1.tar", &base), TAR, &rootfs).unwrap();
+        let top = [
+            E::File("d/.wh..wh..opq", ""),
+            E::File("d/mine", "m"),
+            E::File("d/.wh..wh..opq", ""),
+        ];
+        unpack_layer(&layer(&dir, "2.tar", &top), TAR, &rootfs).unwrap();
+        assert!(!rootfs.join("d/old").exists(), "what the layers below held is deleted");
+        assert_eq!(fs::read_to_string(rootfs.join("d/mine")).unwrap(), "m");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The marker of an unpacked image says which unpack made it, so a later version can tell
+    /// the trees an earlier one left (see `UNPACK_VERSION`).
+    #[test]
+    fn an_unpacked_image_says_which_unpack_made_it() {
+        let (dir, _) = sandbox("unpack-version");
+        let blob = layer(&dir, "1.tar", &[E::File("bin/hello", "hello")]);
+        unpack_image(
+            &[(blob, TAR.to_string())],
+            &dir.join("staging"),
+            &dir.join("image"),
+            None,
+            Budget::IMAGE,
+        )
+        .unwrap();
+        let marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("image/config.json")).unwrap()).unwrap();
+        assert_eq!(marker["unpack"].as_u64(), Some(u64::from(UNPACK_VERSION)), "{marker}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
