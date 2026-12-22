@@ -1196,7 +1196,15 @@ async fn audit(
     Query(options): Query<AuditOptions>,
 ) -> Reply<Vec<serde_json::Value>> {
     permit(&shared, &caller, Verb::Get, |_| vec![("Audit".into(), None)])?;
-    let entries = shared.audit.tail(options.tail.unwrap_or(100));
+    let lines = options.tail.unwrap_or(100);
+    let files = shared
+        .audit
+        .open_tail()
+        .map_err(|e| ApiError::Store(Error::Io(format!("reading the audit log: {e}"))))?;
+    // (Read off this thread: a log is read whole, and the requests that come meanwhile are not held up.)
+    let entries = tokio::task::spawn_blocking(move || files.read(lines))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     entries
         .map(Json)
         .map_err(|e| ApiError::Store(Error::Io(format!("reading the audit log: {e}"))))

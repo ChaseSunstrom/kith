@@ -112,22 +112,50 @@ impl Audit {
     /// The last `lines` entries (at most [`MOST`]), oldest first: from the file moved
     /// aside too, when the one being written is short of them.
     pub fn tail(&self, lines: u64) -> std::io::Result<Vec<serde_json::Value>> {
-        // (Only the path is kept under the lock: reading and parsing the files is not `record`'s to wait for.)
-        let log = self
-            .0
-            .lock()
-            .expect("nothing panics holding the audit log")
-            .path
-            .clone();
+        self.open_tail()?.read(lines)
+    }
+
+    /// The files a tail reads, opened now (see [`TailFiles`]): a tail opened, then read, shows the log as
+    /// it was when it was opened, whatever `record` has done since (a rename does not move an open file).
+    /// Opened under the lock, so no rotation falls between the opens.
+    pub fn open_tail(&self) -> std::io::Result<TailFiles> {
+        let log = self.0.lock().expect("nothing panics holding the audit log");
+        let mut files = vec![open_if_there(&log.path)?];
+        for n in 1..=KEPT {
+            files.push(open_if_there(&numbered(&log.path, n))?);
+        }
+        Ok(TailFiles {
+            path: log.path.clone(),
+            files,
+        })
+    }
+}
+
+/// The files of the audit log that a tail reads: the one being written and the ones moved aside.
+pub struct TailFiles {
+    path: PathBuf,
+    files: Vec<Option<std::fs::File>>,
+}
+
+impl TailFiles {
+    /// The last `lines` entries (at most [`MOST`]), oldest first: from the files moved aside too, when
+    /// the one being written is short of them. Read off the lock: `record` is not kept waiting for it.
+    pub fn read(self, lines: u64) -> std::io::Result<Vec<serde_json::Value>> {
+        use std::io::Read;
+        let log = self.path.clone();
         let lines = lines.min(MOST);
-        let read = |path: &std::path::Path, lines: u64| -> std::io::Result<Vec<serde_json::Value>> {
+        let read = |path: &std::path::Path,
+                    file: Option<std::fs::File>,
+                    lines: u64|
+         -> std::io::Result<Vec<serde_json::Value>> {
             // The whole file is read: an entry can be longer than any window of it. Lines back from the
             // end are taken until `lines` entries are read, so a torn line is passed over, not counted.
-            let text = match std::fs::read(path) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => return Err(e),
+            let Some(mut file) = file else {
+                return Ok(Vec::new());
             };
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             let mut entries: Vec<serde_json::Value> = Vec::new();
             let mut unread = 0;
             for line in text.lines().rev() {
@@ -153,13 +181,14 @@ impl Audit {
             }
             Ok(entries)
         };
-        let mut entries = read(&log, lines)?;
+        let mut files = self.files.into_iter();
+        let mut entries = read(&log, files.next().flatten(), lines)?;
         for n in 1..=KEPT {
             let missing = lines.saturating_sub(entries.len() as u64);
             if missing == 0 {
                 break;
             }
-            let mut older = read(&numbered(&log, n), missing)?;
+            let mut older = read(&numbered(&log, n), files.next().flatten(), missing)?;
             older.append(&mut entries);
             entries = older;
         }
@@ -188,6 +217,15 @@ fn append(path: &std::path::Path, line: &serde_json::Value) -> std::io::Result<(
     }
     text += &format!("{line}\n");
     file.write_all(text.as_bytes())
+}
+
+/// `path` opened, or none when it is not there (nothing written yet, or nothing moved aside).
+fn open_if_there(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The moved-aside file `n` back from `path`: `audit.log.1`, `audit.log.2`…
@@ -289,6 +327,35 @@ mod tests {
         );
         std::fs::remove_file(path.with_extension("log.1")).unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A tail that is opened and read later shows the log as it was when opened: a rotation between the
+    /// two (the file renamed aside, a new one begun) does not repeat or drop an entry.
+    #[test]
+    fn audit_an_opened_tail_is_read_as_it_was_opened() {
+        let path = std::env::temp_dir().join(format!("kith-audit-opened-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("log.1"));
+        let audit = Audit::new(path.clone());
+        let entry = |verb: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"at": 1, "who": "x", "verb": verb, "what": [], "ok": true})
+            )
+        };
+        std::fs::write(&path, format!("{}{}", entry("a"), entry("b"))).unwrap();
+        let files = audit.open_tail().unwrap();
+        std::fs::rename(&path, path.with_extension("log.1")).unwrap();
+        std::fs::write(&path, entry("c")).unwrap();
+        let verbs: Vec<String> = files
+            .read(10)
+            .unwrap()
+            .iter()
+            .map(|e| e["verb"].as_str().unwrap().to_string())
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("log.1"));
+        assert_eq!(verbs, ["a", "b"]);
     }
 
     /// A torn line in the last lines is passed over, and the entries before it are still read: the
