@@ -5,10 +5,9 @@ seat: seat0
 image: registry.example/desktop/kiosk:1
 # Who the session runs as inside the image.
 user: user
-# What the session is promised on its node while it runs. Its CPUs come off the node for it but do
-# not cap the session (a container's cpu is a hard cpu.max); its memory is the session's limit.
+# The session's memory, which is also its limit. The CPUs kept for the session are the Seat's own
+# reserve (docs/guide/hardware.md): a cpu set here is accepted and not used.
 reserve:
-  cpu: "2"
   memory: 4Gi
 # The one program the screen shows, and its arguments.
 command: [cage, --, chromium, --kiosk, "https://example.org"]

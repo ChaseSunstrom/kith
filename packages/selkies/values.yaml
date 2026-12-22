@@ -5,9 +5,9 @@ passwordSecret: selkies-password  # pragma: allowlist secret (a Secret's name)
 # The name to log in with in the browser.
 user: ubuntu
 image: ghcr.io/selkies-project/selkies/desktop:2.2.1-ubuntu26.04
-# What the desktop is promised on its node. Its CPUs come off the node for it but do not cap the
-# desktop (a container's cpu is a hard cpu.max); its memory is the limit. Idle it holds about
-# 200 MB; a browser in it more.
+# What the desktop is promised on its node: its memory, which is also its limit. A reserve cpu is
+# accepted but neither counted by the scheduler nor enforced: a container's cpu is both its request
+# and its hard cpu.max, and the desktop has no CPUs set aside. Idle it holds about 200 MB; a browser
+# in it more.
 reserve:
-  cpu: "1"
   memory: 1Gi

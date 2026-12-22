@@ -1016,8 +1016,8 @@ fn the_selkies_package_is_a_pod_behind_a_password_from_a_secret() {
     let (code, out, notes) = sandbox.kith(&["package", "render", selkies, "--name", "desk", "-n", "home"]);
     assert_eq!(code, 0, "{notes}");
     assert!(out.contains("    pod: true\n") && out.contains("port: 8080"), "{out}");
-    // The desktop's memory is its reserve's; its CPUs are not a cap on it (a container's cpu is a
-    // hard cpu.max), though the node keeps them for it already.
+    // The desktop's resources are its memory alone: a container's cpu would be both its scheduler
+    // request and its hard cpu.max, and a desktop with no Seat has no CPUs set aside.
     assert!(out.contains("resources:\n          memory: 1Gi\n"), "{out}");
     assert!(!out.contains("cpu"), "{out}");
     for name in ["SELKIES_BASIC_AUTH_PASSWORD", "PASSWD"] {
