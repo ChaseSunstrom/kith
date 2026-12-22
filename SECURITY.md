@@ -650,7 +650,9 @@ done as root.
 
 These are how kith is today. Each is a decision or a gap that is known; plan around it.
 
-- **Netboot (`PUT /v1/netboot`) is on for an hour at most, for a named machine's file.** The timer
+- **Netboot (`PUT /v1/netboot`) is on for half an hour at most, for a named machine's file** (a join
+  token lasts an hour, and the rest of it is the install's). With `--card`, only that card answers
+  TFTP, the HTTP file and proxy DHCP; without it, every card with an address does. The timer
   uses elapsed time as well as the wall clock. Moving the clock back cannot extend the elapsed
   time limit. A forward jump or a suspend can bring the wall clock to its deadline first.
   Each file is named with a random per-machine secret, so the MAC alone does not fetch it (HTTP and
