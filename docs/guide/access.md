@@ -325,9 +325,11 @@ that runs `--split` has the socket and no more. Even applied, the serving part s
 network namespace (the host's loopback and abstract `AF_UNIX` sockets stay reachable).
 `docs/adr-privilege.md` says what is done.
 
-`hardened` also stops NodeWorkloads (DaemonSets): turn `host-users` back on to run them. A
-container given a Device, or a mount on a file system that cannot be id-mapped, keeps the node's
-users too, whatever `host-users` says.
+A NodeWorkload (DaemonSet) gets a copy on each matching node whose policy allows its template.
+Its containers keep the node's users, so the scheduler skips `hardened` nodes unless you turn
+`host-users` back on. A container that creates user namespaces also needs `unconfined`.
+A container given a Device, or a mount on a file system that cannot be id-mapped, keeps the
+node's users too, whatever `host-users` says.
 
 What a node refuses is not run there, and the Workload says why. The scheduler reads each Node's
 `status.policy` (`kith get node/NAME -o yaml`): a Workload or Job asking for what a node refuses

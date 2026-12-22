@@ -169,6 +169,10 @@ pub struct Ca {
     root: Mutex<Option<Arc<lan::Lan>>>,
 }
 
+/// The common name of the LAN CA below: the issuer of each certificate it signs (`ingress` tells
+/// them apart from an authority's).
+pub const LAN_CA_CN: &str = "kith LAN CA";
+
 /// The certificate authority for names only a LAN knows (`issuer: cluster`): a key of its own,
 /// that signs no node, Identity or Workload and that no mesh or Workload trusts, and a certificate
 /// that holds it to the cluster's LAN domains (X.509 name constraints). That certificate, and not
@@ -189,7 +193,7 @@ fn lan_ca_params(domains: &[String]) -> CertificateParams {
             .collect()
     };
     let mut params = CertificateParams::default();
-    params.distinguished_name.push(DnType::CommonName, "kith LAN CA");
+    params.distinguished_name.push(DnType::CommonName, LAN_CA_CN);
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     params.not_after = rcgen::date_time_ymd(year_in(10), 1, 1);

@@ -1909,8 +1909,8 @@ pub async fn run(
         // (The ingress has these ports, of the IPv4 and the IPv6 addresses alike: they are not listened on here.)
         let held_by_ingress = ingress_keys(&keys, elsewhere);
         keys.retain(|key| !held_by_ingress.contains(key));
-        // (No thread, and no listener, before there is a Service: a node that has none
-        // has nothing to pass on, and nothing on it waits.)
+        // The first Service starts the proxy. The threads and mesh relay stay available
+        // after the last Service goes away, until this daemon stops.
         if threads.is_empty() && !wanted.is_empty() {
             threads = start();
         }
@@ -5352,6 +5352,52 @@ async fn a_port_a_host_wildcard_listener_holds_is_not_open_to_pods() {
         vec![at(free), (v4, 443), (v6, 443)],
         "not the held port that failed to bind, nor the relay's; the ingress's pairs, IPv6 too, are"
     );
+}
+
+/// A proxy thread lives until the process exits. Count the threads in a fresh process so
+/// other tests that start the proxy cannot affect this one.
+#[tokio::test]
+async fn an_empty_store_starts_no_proxy_threads() {
+    const CHILD: &str = "KITH_TEST_EMPTY_SERVICES";
+    if std::env::var_os(CHILD).is_none() {
+        let test = concat!(module_path!(), "::an_empty_store_starts_no_proxy_threads");
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.split_once("::").unwrap().1])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            ran.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        return;
+    }
+
+    use crate::cluster::pinned_peer::{node, shared_with};
+    let ca = crate::pki::Ca::create().unwrap();
+    let shared = shared_with("empty-services", node(&ca, "a"), &[]).await;
+    // The first pass replaces this sentinel with the actual ports. Wait for that pass
+    // before counting threads, even if the service loop takes a while to start.
+    crate::pods::open_to(&shared, vec![(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)]);
+    let (stop, stopping) = watch::channel(false);
+    let running = tokio::spawn(run(shared.clone(), false, None, stopping));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !crate::pods::open_services(&shared).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first Service pass cleared the port list");
+    let threads = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path().join("comm")).ok())
+        .filter(|name| name.starts_with("kith-proxy"))
+        .count();
+    stop.send(true).unwrap();
+    running.await.unwrap();
+    assert_eq!(threads, 0, "an empty store started the Service proxy");
 }
 
 /// Stopping a run leaves nothing open to the pods: the Service the run held open for the ingress
