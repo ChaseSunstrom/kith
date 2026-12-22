@@ -2677,7 +2677,11 @@ mod tests {
         let started = std::time::Instant::now();
         let err = child.collect(Duration::from_secs(30)).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ECHILD), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(10), "waited {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

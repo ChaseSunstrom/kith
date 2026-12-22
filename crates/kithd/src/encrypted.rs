@@ -687,14 +687,14 @@ fn run_mkfs(mkfs: &Path, device: &Path, limit: std::time::Duration) -> Result<()
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= limit => {
-                let _ = child.kill();
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                stop(child);
                 return Err(format!("mkfs.ext4 took longer than {limit:?}"));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(e) => return Err(format!("mkfs.ext4 could not be waited for: {}", e.kind())),
+            Err(e) => {
+                stop(child);
+                return Err(format!("mkfs.ext4 could not be waited for: {}", e.kind()));
+            }
         }
     };
     if status.success() {
@@ -703,6 +703,23 @@ fn run_mkfs(mkfs: &Path, device: &Path, limit: std::time::Duration) -> Result<()
     let bytes = read.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or_default();
     eprintln!("kithd: mkfs.ext4 said: {}", String::from_utf8_lossy(&bytes).trim());
     Err(format!("mkfs.ext4 failed ({status})"))
+}
+
+/// Kill a mkfs.ext4 and wait a moment for it to go (review 2), so that its mapping can be removed after it.
+/// One that does not go in that moment (stuck in device I/O) is left to a thread that reaps it: the boot
+/// path does not wait for it.
+fn stop(mut child: std::process::Child) {
+    let _ = child.kill();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < until {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// The mkfs.ext4 in the first absolute directory of `path` that has one. A relative or empty element
@@ -743,6 +760,8 @@ fn make(state: &Path, dir: &Dir, key: &[u8], size: u64) -> Result<(), String> {
     // one that has been written under its key, and is never made again.
     let new = parent.join(format!(".{}.new", dir.name));
     let mut written = || {
+        // A mapping of this name that a start left (it holds the blocks of its file) goes first (review 2).
+        clear_stale(&mapping(&dir.namespace, &dir.name))?;
         let file = File::options()
             .write(true)
             .create(true)
@@ -762,15 +781,41 @@ fn make(state: &Path, dir: &Dir, key: &[u8], size: u64) -> Result<(), String> {
         let name = mapping(&dir.namespace, &dir.name);
         let device = map(&new, &name, key)?;
         let wrote = fresh_fs(&device, seed.take(), &mkfs_path(std::env::var_os("PATH")), MKFS_LIMIT);
-        let closed = kith_dm_sys::remove(&name);
-        wrote?;
-        closed.map_err(said)?;
+        let closed = kith_dm_sys::remove(&name).map_err(|e| format!("its mapping could not be removed: {e}"));
+        made_and_unmapped(wrote, closed)?;
         // (Its name on the disk too: what a workload then has written through it is under
         // a file that is still there after a power cut.)
         std::fs::rename(&new, &path).map_err(said)?;
         File::open(parent).and_then(|parent| parent.sync_all()).map_err(said)
     };
     written().inspect_err(|_| drop(std::fs::remove_file(&new)))
+}
+
+/// A mapping of `name` that is not there is no fault; one that is in use is said.
+fn clear_stale(name: &str) -> Result<(), String> {
+    clear_stale_with(name, kith_dm_sys::remove)
+}
+
+/// [`clear_stale`] with its removal given, for the test.
+fn clear_stale_with(name: &str, remove: impl FnOnce(&str) -> std::io::Result<()>) -> Result<(), String> {
+    match remove(name) {
+        Ok(()) => Ok(()),
+        // (No such device: device-mapper's ENXIO or ENOENT.)
+        Err(e) if matches!(e.raw_os_error(), Some(code) if code == nix::errno::Errno::ENXIO as i32 || code == nix::errno::Errno::ENOENT as i32) => {
+            Ok(())
+        }
+        Err(e) => Err(format!("a mapping of its name left by an earlier start is in use: {e}")),
+    }
+}
+
+/// The end of making a volume: mkfs's failure is said first, and a mapping that would not go with it, since
+/// the mapping holds the blocks of the file until it goes (review 2).
+fn made_and_unmapped(made: Result<(), String>, closed: Result<(), String>) -> Result<(), String> {
+    match (made, closed) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(why), Ok(())) | (Ok(()), Err(why)) => Err(why),
+        (Err(why), Err(also)) => Err(format!("{why}; {also}")),
+    }
 }
 
 /// Open the volume's file under `key`, mount it, and grow its file system to the file.
@@ -2049,7 +2094,13 @@ mod tests {
         );
         // A seed, when there is one, is copied and mkfs is not run.
         std::fs::write(state.join("seed"), b"seed fs").unwrap();
-        fresh_fs(&device, File::open(state.join("seed")).ok(), bin.as_os_str(), MKFS_LIMIT).unwrap();
+        fresh_fs(
+            &device,
+            File::open(state.join("seed")).ok(),
+            bin.as_os_str(),
+            MKFS_LIMIT,
+        )
+        .unwrap();
         assert!(std::fs::read(&device).unwrap().starts_with(b"seed fs"));
         let _ = std::fs::remove_dir_all(&state);
     }
@@ -2077,7 +2128,10 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(&device, b"").unwrap();
         let fake = bin.join("mkfs.ext4");
-        std::fs::write(&fake, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        // The script writes its own pid first: exec keeps it, so that pid is the sleep's.
+        let pidfile = state.join("mkfs.pid");
+        let script = format!("#!/bin/sh\necho $$ > {}\nexec /bin/sleep 30\n", pidfile.display());
+        std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let limit = Duration::from_millis(200);
         let started = std::time::Instant::now();
@@ -2091,8 +2145,42 @@ mod tests {
         }
         let why = made.unwrap_err();
         assert!(why.contains("took longer than"), "{why}");
-        assert!(started.elapsed() < Duration::from_secs(10), "waited {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited {:?}",
+            started.elapsed()
+        );
+        // Review 2 and 7: the child is gone when the error comes back, not merely given up on.
+        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None);
+        assert_eq!(
+            alive,
+            Err(nix::errno::Errno::ESRCH),
+            "mkfs (pid {pid}) still runs after its error"
+        );
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Review 2: a stale mapping that is not there is no fault, one in use is said, and a failed
+    /// mkfs with a mapping that will not go reports both.
+    #[test]
+    fn encrypted_make_clears_a_stale_mapping_and_reports_both_failures() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(clear_stale_with("v", |_| Ok(())), Ok(()));
+        assert_eq!(
+            clear_stale_with("v", |_| Err(Error::from_raw_os_error(nix::errno::Errno::ENXIO as i32))),
+            Ok(())
+        );
+        let busy = clear_stale_with("v", |_| Err(Error::from(ErrorKind::ResourceBusy))).unwrap_err();
+        assert!(busy.contains("in use"), "{busy}");
+        assert_eq!(made_and_unmapped(Ok(()), Ok(())), Ok(()));
+        assert_eq!(made_and_unmapped(Ok(()), Err("x".into())), Err("x".into()));
+        let both = made_and_unmapped(
+            Err("mkfs.ext4 failed".into()),
+            Err("its mapping could not be removed: busy".into()),
+        )
+        .unwrap_err();
+        assert!(both.contains("mkfs.ext4 failed") && both.contains("busy"), "{both}");
     }
 
     /// An unset PATH is the usual one, and an empty one stays empty (no directory, so no mkfs.ext4 in it);
