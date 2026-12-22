@@ -754,20 +754,21 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
         return Err(refused(key, "a report is an object"));
     };
     // What a report has today: a Job's is the word of the one node that runs it.
+    // (This list decides a node's signed report at apply too (`own_writes`), so a field it gains is taken
+    // from the format that brought it on: a build from before refuses the whole report.)
+    let job = [
+        "state",
+        "succeeded",
+        "failed",
+        "observedRevision",
+        "containers",
+        "message",
+        "notes",
+        "hookRun",
+    ];
+    let hooked = crate::own_writes::decided_at(store, kith_store::HOOKS_FORMAT);
     match live.kind.as_str() {
-        "Job" => only(
-            key,
-            &said,
-            &[
-                "state",
-                "succeeded",
-                "failed",
-                "observedRevision",
-                "containers",
-                "message",
-                "notes",
-            ],
-        )?,
+        "Job" => only(key, &said, if hooked { &job } else { &job[..7] })?,
         // (Not `asleep`: the leader's word (T-1210), which a report keeps as the store has it.)
         _ => only(key, &said, &["replicas", "containers", "notes"])?,
     }
@@ -1041,8 +1042,12 @@ pub fn checked(store: &Store, who: &Worker, command: Command) -> Result<Command,
         | Command::MarkChecked
         | Command::MarkTimed
         | Command::MarkGuarded
-        | Command::MarkWitnessed => Err(refused("the store's format", "only the leader changes it")),
+        | Command::MarkWitnessed
+        | Command::MarkHooks => Err(refused("the store's format", "only the leader changes it")),
         Command::DeleteVolume { key } => Err(refused(key, "a worker does not delete a volume")),
+        Command::Install { release: key, .. } | Command::DeleteNow { key } => {
+            Err(refused(key, "a worker neither installs nor removes a Release"))
+        }
         Command::Signed { .. } => Err(refused("a signed entry", "no worker writes one")),
     }
 }
@@ -1761,9 +1766,17 @@ spec: { volume: there, every: 1d }
     fn a_job_report_may_carry_the_notes_kithd_writes_of_it() {
         // A Job from `kubectl create job` has a restartPolicy, and the controller says so in its
         // notes: the node that runs it must be able to send them with the rest.
-        let store = store();
+        let mut store = store();
         let said = json!({ "state": "running", "succeeded": 0, "failed": 0, "containers": [], "notes": ["restartPolicy is ignored"] });
         assert!(try_as(&store, "a", report_of("a", "Job/default/once", said)).is_ok());
+        // And from format 8 which run of a delete hook it is: what it came to counts only with that. Below
+        // it no Job is one, and the build before this one refuses the word.
+        let said =
+            || json!({ "state": "succeeded", "succeeded": 1, "failed": 0, "containers": [], "hookRun": "9-100" });
+        let report = || report_of("a", "Job/default/once", said());
+        assert!(try_as(&store, "a", report()).is_err());
+        kith_store::run(&mut store, Command::MarkHooks).unwrap();
+        assert!(try_as(&store, "a", report()).is_ok());
     }
 
     /// `asleep` is the leader's word (T-1210): no report carries it, and none that leaves it out or

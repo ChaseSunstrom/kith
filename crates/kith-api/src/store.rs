@@ -152,19 +152,31 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     witnessed: bool,
+    /// Whether the rules of format 8 run ([`Store::hook`]). Not written while false, as `guarded`.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    hooks: bool,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
 }
 
-/// The same store when it holds the same resources, histories and clock: the change counts are
-/// not compared (a store from a snapshot counts none, and is the same store).
+/// The same store when it holds the same resources, histories, clock and marks (what says its format):
+/// the change counts are not compared (a store from a snapshot counts none, and is the same store).
 /// A new field of `Store` must be added here too, unless it is a count or derived from one.
 impl PartialEq for Store {
     fn eq(&self, other: &Self) -> bool {
         #[cfg(feature = "signing")]
         {
-            let marks = |store: &Store| (store.checked, store.entry_time, store.guarded, store.witnessed);
+            let marks = |store: &Store| {
+                (
+                    store.checked,
+                    store.entry_time,
+                    store.guarded,
+                    store.witnessed,
+                    store.hooks,
+                )
+            };
             if self.signers != other.signers || marks(self) != marks(other) {
                 return false;
             }
@@ -351,6 +363,11 @@ impl Store {
         self.entry = index;
     }
 
+    /// The log's entry that changes are of now ([`Store::entry`]; 0 outside the log).
+    pub fn entry_index(&self) -> u64 {
+        self.entry
+    }
+
     /// Keep from here on when each resource is first made; of those there are, the time of
     /// the oldest revision kept (all that is left to say it). Done once: again, nothing.
     pub fn mark(&mut self) {
@@ -439,6 +456,18 @@ impl Store {
         self.guarded
     }
 
+    /// From here on the rules of format 8 run: a Release's delete hooks (the mark is once).
+    #[cfg(feature = "signing")]
+    pub fn hook(&mut self) {
+        self.hooks = true;
+    }
+
+    /// Whether [`Store::hook`] was done.
+    #[cfg(feature = "signing")]
+    pub fn hooked(&self) -> bool {
+        self.hooks
+    }
+
     /// Keep the signers' books, format and entry time of `from`: what an
     /// import brings in is a store, not the cluster's record of what was signed.
     #[cfg(feature = "signing")]
@@ -448,6 +477,7 @@ impl Store {
         self.entry_time = from.entry_time;
         self.guarded = from.guarded;
         self.witnessed = from.witnessed;
+        self.hooks = from.hooks;
     }
 
     /// From the format 7 mark on, keep the signed requests with the replicated state.

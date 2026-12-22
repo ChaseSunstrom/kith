@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+mod delete_hooks;
+
 /// A directory under the system's temporary one, removed when dropped.
 struct Scratch(PathBuf);
 
@@ -710,6 +712,7 @@ fn store_equality_distinguishes_each_signing_mark() {
         Command::MarkTimed,
         Command::MarkGuarded,
         Command::MarkWitnessed,
+        Command::MarkHooks,
     ] {
         let previous = current.clone();
         run(&mut current, mark.clone()).unwrap();
@@ -2415,6 +2418,9 @@ fn slot(command: &Command) -> usize {
         Command::MarkGuarded => 12,
         Command::DeleteVolume { .. } => 13,
         Command::MarkWitnessed => 14,
+        Command::MarkHooks => 15,
+        Command::Install { .. } => 16,
+        Command::DeleteNow { .. } => 17,
     }
 }
 
@@ -2426,7 +2432,7 @@ fn every_command_has_a_format() {
     // Raise this with each variant added: `samples` and `pinned` are typed by it, so a sample or
     // a pin missing after the raise is a compile error, and the set check below fails a sample
     // whose slot is not one of 0..VARIANTS.
-    const VARIANTS: usize = 15;
+    const VARIANTS: usize = 18;
     let one = || vec![("Config/default/a".to_string(), None)];
     let samples: [Command; VARIANTS] = [
         Command::Apply {
@@ -2458,21 +2464,65 @@ fn every_command_has_a_format() {
             key: "Volume/default/k".into(),
         },
         Command::MarkWitnessed,
+        Command::MarkHooks,
+        Command::Install {
+            resources: vec![],
+            at: 1,
+            release: "Release/default/k".into(),
+            record: serde_json::Map::new(),
+        },
+        Command::DeleteNow {
+            key: "Release/default/k".into(),
+        },
     ];
     let slots: std::collections::BTreeSet<usize> = samples.iter().map(slot).collect();
     let all: std::collections::BTreeSet<usize> = (0..VARIANTS).collect();
     assert_eq!(slots, all, "a Command variant has no sample (or `slot` skips a number)");
-    let newest = samples.iter().map(came_in).max().unwrap();
+    // Every format through FORMAT must be understood, with no gaps.
+    let known = |format: &u32| *format == 1 || samples.iter().any(|sample| came_in(sample) == *format);
+    let newest = (1..).take_while(known).last().unwrap();
     assert_eq!(
         newest,
         crate::FORMAT,
         "a variant came in at a format other than FORMAT: raise FORMAT"
     );
+    assert!(samples.iter().all(|command| came_in(command) <= newest));
     // The format each sample came in, written out by hand in the order of `samples`: every
     // variant is held to its own number, not only the marks (a change to `came_in` alone fails).
-    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7];
+    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 8, 8];
     for (sample, format) in samples.iter().zip(pinned) {
         assert_eq!(came_in(sample), format, "{sample:?} came in at another format");
+    }
+    // A mark is what raises the format of an empty store (found by that, so that one added is held to
+    // this unasked). It brings its own format, and all below it with it: every lower mark run after it
+    // changes nothing.
+    let raised = |mark: &Command| {
+        let mut store = Store::default();
+        let _ = run(&mut store, mark.clone());
+        store
+    };
+    let marks: Vec<&Command> = samples.iter().filter(|c| crate::format_of(&raised(c)) > 1).collect();
+    let formats_marked: Vec<u32> = marks.iter().map(|mark| came_in(mark)).collect();
+    let wanted: std::collections::BTreeSet<u32> = samples.iter().map(came_in).filter(|format| *format > 1).collect();
+    assert_eq!(
+        formats_marked,
+        wanted.into_iter().collect::<Vec<_>>(),
+        "each format has its one mark, in order"
+    );
+    for (at, mark) in marks.iter().enumerate() {
+        let store = raised(mark);
+        assert_eq!(crate::format_of(&store), came_in(mark), "{mark:?}");
+        for lower in &marks[..at] {
+            let mut again = store.clone();
+            run(&mut again, (*lower).clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&again).unwrap(),
+                serde_json::to_value(&store).unwrap(),
+                "{mark:?} does not bring in what {lower:?} does: it must run the mark before it"
+            );
+        }
+        // (And no two marks leave the same store: a replica that lost one is not taken for the same.)
+        assert!(marks[..at].iter().all(|lower| raised(lower) != store), "{mark:?}");
     }
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("fixtures/format-{}", crate::FORMAT));
     assert!(
@@ -2482,17 +2532,7 @@ fn every_command_has_a_format() {
     );
     // The log's own mark for each of the marks says the same format.
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
-    for mark in samples.iter().filter(|c| {
-        matches!(
-            c,
-            Command::Mark
-                | Command::MarkSigned
-                | Command::MarkChecked
-                | Command::MarkTimed
-                | Command::MarkGuarded
-                | Command::MarkWitnessed
-        )
-    }) {
+    for mark in marks {
         let scratch = Scratch::new();
         std::fs::write(scratch.0.join("snapshot.json"), r#"{"format":1}"#).unwrap();
         let log = Log::open(&scratch.0.join("log.redb")).unwrap();
@@ -2516,7 +2556,7 @@ fn every_command_has_a_format() {
 fn every_command_keeps_its_meaning_in_each_format() {
     use serde_json::{Value, json};
     // (format, the marks that bring the store to it)
-    let states: [(u32, Vec<Command>); 7] = [
+    let states: [(u32, Vec<Command>); 8] = [
         (1, vec![]),
         (2, vec![Command::Mark]),
         (3, vec![Command::MarkSigned]),
@@ -2524,6 +2564,7 @@ fn every_command_keeps_its_meaning_in_each_format() {
         (5, vec![Command::MarkTimed]),
         (6, vec![Command::MarkTimed, Command::MarkGuarded]),
         (7, vec![Command::MarkWitnessed]),
+        (8, vec![Command::MarkHooks]),
     ];
     // Each row: a name, the command, and what it leaves for the store's format `n` (the signed
     // row is refused below 3 and at 5, where its proposal time is missing).
@@ -2592,6 +2633,21 @@ fn every_command_keeps_its_meaning_in_each_format() {
         (
             "delete volume: a key that is no Volume is refused at every format",
             Command::DeleteVolume { key: a.clone() },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "delete now: a key that is no Release is refused at every format",
+            Command::DeleteNow { key: a.clone() },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "install: for a Release there is not",
+            Command::Install {
+                resources: vec![config("b", "3")],
+                at: 1,
+                release: "Release/default/missing".into(),
+                record: serde_json::Map::new(),
+            },
             |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
         ),
         (

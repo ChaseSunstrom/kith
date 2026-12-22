@@ -180,6 +180,10 @@ impl Slot {
 struct Progress {
     /// The Job revision this is the progress of: a changed Job runs again.
     revision: Option<u64>,
+    /// Which run of a delete hook the Job is ([`crate::releases::HOOK_RUN`]), said with its outcome. A Job
+    /// deleted and made again under its name has the same revision, and this node may not have seen it
+    /// gone: without this what the earlier one came to would be said of the new one.
+    run: Option<String>,
     succeeded: BTreeSet<u32>,
     failed: u32,
     began: Instant,
@@ -188,6 +192,51 @@ struct Progress {
     /// `succeeded` or `failed`, once it is over.
     outcome: Option<&'static str>,
     message: Option<String>,
+}
+
+impl Progress {
+    /// Of the Job `resource`, that has not run.
+    fn new(resource: &Resource) -> Progress {
+        Progress {
+            revision: resource.metadata.revision,
+            run: hook_run(resource),
+            succeeded: BTreeSet::new(),
+            failed: 0,
+            began: Instant::now(),
+            retry_at: Instant::now(),
+            outcome: None,
+            message: None,
+        }
+    }
+
+    /// Of the Job `resource` as its status says it, after a restart: one that had finished stays finished.
+    fn found(resource: &Resource) -> Progress {
+        let mut job = Progress::new(resource);
+        let status = resource.status.clone().unwrap_or_default();
+        job.outcome = match status["state"].as_str() {
+            _ if status["observedRevision"].as_u64() != job.revision => None,
+            _ if status["hookRun"].as_str() != job.run.as_deref() => None,
+            Some("succeeded") => Some("succeeded"),
+            Some("failed") => Some("failed"),
+            _ => None,
+        };
+        if job.outcome.is_some() {
+            job.succeeded = (0..status["succeeded"].as_u64().unwrap_or(0) as u32).collect();
+            job.failed = status["failed"].as_u64().unwrap_or(0) as u32;
+            job.message = status["message"].as_str().map(String::from);
+        }
+        job
+    }
+
+    /// Is this of the Job `resource` as it is now, and not of an earlier one of its name?
+    fn is_of(&self, resource: &Resource) -> bool {
+        self.revision == resource.metadata.revision && self.run == hook_run(resource)
+    }
+}
+
+/// Which run of a delete hook the Job `resource` is, if it is one.
+fn hook_run(resource: &Resource) -> Option<String> {
+    resource.metadata.annotations.get(crate::releases::HOOK_RUN).cloned()
 }
 
 /// Where each unit started is written down for the next kithd ([`kith_runtime::Runtime::record`]).
@@ -1165,7 +1214,7 @@ fn pulling_from(
     sure: bool,
 ) -> Option<Value> {
     // (What `worker::report` takes of a Job, and of the rest.)
-    const JOB: [&str; 7] = [
+    const JOB: [&str; 8] = [
         "state",
         "succeeded",
         "failed",
@@ -1173,6 +1222,7 @@ fn pulling_from(
         "containers",
         "message",
         "notes",
+        "hookRun",
     ];
     const REST: [&str; 3] = ["replicas", "containers", "notes"];
     let said: &[&str] = if job { &JOB } else { &REST };
@@ -2938,6 +2988,9 @@ impl Controller {
                     if let Some(message) = &job.message {
                         status["message"] = json!(message);
                     }
+                    if let Some(run) = &job.run {
+                        status["hookRun"] = json!(run);
+                    }
                     status
                 }
                 // `ready` is counted in the store, over what every node says (kith_store::reported).
@@ -3007,49 +3060,18 @@ impl Controller {
         units: usize,
     ) -> (Vec<u32>, Instant) {
         let spec: JobSpec = serde_json::from_value(resource.spec.clone()).expect("read once already");
-        let revision = resource.metadata.revision;
-        let job = self.jobs.entry(key.into()).or_insert_with(|| {
-            // After a restart: a Job that had finished stays finished.
-            let status = resource.status.clone().unwrap_or_default();
-            let outcome = match status["state"].as_str() {
-                _ if status["observedRevision"].as_u64() != revision => None,
-                Some("succeeded") => Some("succeeded"),
-                Some("failed") => Some("failed"),
-                _ => None,
-            };
-            let done = outcome.map_or(0, |_| status["succeeded"].as_u64().unwrap_or(0) as u32);
-            Progress {
-                revision,
-                succeeded: (0..done).collect(),
-                failed: outcome.map_or(0, |_| status["failed"].as_u64().unwrap_or(0) as u32),
-                began: Instant::now(),
-                retry_at: Instant::now(),
-                outcome,
-                message: status["message"]
-                    .as_str()
-                    .filter(|_| outcome.is_some())
-                    .map(String::from),
-            }
-        });
+        let job = self.jobs.entry(key.into()).or_insert_with(|| Progress::found(resource));
         let mine = |slots: &BTreeMap<String, Slot>, run: Option<u32>| -> Vec<String> {
             let of_run = |slot: &&Slot| slot.owner == key && run.is_none_or(|run| slot.replica == run);
             let ids = slots.iter().filter(|(_, slot)| of_run(slot)).map(|(id, _)| id.clone());
             ids.collect()
         };
-        if job.revision != revision {
-            // Applied again with changes: it runs again.
+        if !job.is_of(resource) {
+            // Applied again with changes, or another Job of its name: it runs again.
             for id in mine(&self.slots, None) {
                 stop_unit(&mut self.slots, &id, true).await;
             }
-            *job = Progress {
-                revision,
-                succeeded: BTreeSet::new(),
-                failed: 0,
-                began: Instant::now(),
-                retry_at: Instant::now(),
-                outcome: None,
-                message: None,
-            };
+            *job = Progress::new(resource);
         }
         if units == 0 && job.outcome.is_none() {
             (job.outcome, job.message) = (Some("failed"), Some("the template has nothing that can run".into()));
@@ -4287,6 +4309,32 @@ fn signers(rules: &[(String, Vec<String>)], image: &str, template: &[String]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Job of a delete hook that was deleted and made again, seen by a node that never saw it gone:
+    /// same name, same revision, another run. What the first came to is not taken for the second, in
+    /// memory or in a status that was said of the first. (A Job that is no delete hook is as it was.)
+    #[test]
+    fn a_hooks_job_made_again_under_its_name_is_not_the_one_that_ran() {
+        let job = |run: Option<&str>, status: Value| -> Resource {
+            let notes = run.map_or(json!({}), |run| json!({ crate::releases::HOOK_RUN: run }));
+            serde_json::from_value(json!({
+                "apiVersion": kith_api::API_VERSION, "kind": "Job", "status": status,
+                "metadata": { "name": "x", "namespace": "shop", "revision": 1, "annotations": notes },
+                "spec": { "template": { "exec": [{ "name": "a", "command": ["true"] }] } },
+            }))
+            .unwrap()
+        };
+        let ended = |run: Option<&str>| json!({ "state": "succeeded", "succeeded": 1, "failed": 0, "observedRevision": 1, "hookRun": run });
+        let first = Progress::found(&job(Some("9-100"), ended(Some("9-100"))));
+        assert_eq!((first.outcome, first.succeeded.len()), (Some("succeeded"), 1));
+        assert!(first.is_of(&job(Some("9-100"), Value::Null)));
+        assert!(!first.is_of(&job(Some("9-200"), Value::Null)));
+        // The status of the first, on the second: it runs.
+        assert_eq!(Progress::found(&job(Some("9-200"), ended(Some("9-100")))).outcome, None);
+        assert_eq!(Progress::found(&job(Some("9-200"), ended(None))).outcome, None);
+        let plain = Progress::found(&job(None, ended(None)));
+        assert!(plain.outcome == Some("succeeded") && plain.is_of(&job(None, Value::Null)));
+    }
 
     #[tokio::test]
     async fn controller_egress_uses_the_pod_owner_and_the_current_mesh() {

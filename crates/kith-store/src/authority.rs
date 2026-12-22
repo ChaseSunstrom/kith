@@ -108,7 +108,7 @@ pub(crate) fn witness(store: &Store, command: &Command) -> Option<Arc<Command>> 
 
 fn protected(command: &Command) -> Vec<String> {
     match crate::inner(command) {
-        Command::Apply { resources, .. } => resources
+        Command::Apply { resources, .. } | Command::Install { resources, .. } => resources
             .iter()
             .filter(|r| ACCESS_KINDS.contains(&r.kind.as_str()))
             .map(|r| r.key())
@@ -131,7 +131,9 @@ fn protected(command: &Command) -> Vec<String> {
         | Command::MarkChecked
         | Command::MarkTimed
         | Command::MarkGuarded
-        | Command::MarkWitnessed => Vec::new(),
+        | Command::MarkWitnessed
+        | Command::MarkHooks
+        | Command::DeleteNow { .. } => Vec::new(),
     }
 }
 

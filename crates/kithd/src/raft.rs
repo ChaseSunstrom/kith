@@ -824,7 +824,7 @@ async fn write(
             return Json(None::<(Reply, u64)>).into_response();
         }
         // The store's format is the leader's own to change (`tend_format`, where it leads): a
-        // Mark, MarkSigned, MarkChecked, MarkTimed, MarkGuarded or MarkWitnessed sent here is taken only as a no-op,
+        // A format mark sent here is taken only as a no-op,
         // the barrier an older follower's relayed write waits for (T-0779): one whose format is below
         // the one its command came in at (`came_in`) is refused, whatever the mark. A signed entry is the leader's own
         // to write, from a signed request it checked (`Shared::write_as`): never taken from
@@ -841,9 +841,14 @@ async fn write(
                 | Command::MarkTimed
                 | Command::MarkGuarded
                 | Command::MarkWitnessed
+                | Command::MarkHooks
                     if format < kith_store::came_in(&command) =>
                 {
                     Some("the store's format: only the leader changes it")
+                }
+                // (Nor these below format 8. An Install is the leader's own: `own_writes` refuses another's.)
+                Command::Install { .. } | Command::DeleteNow { .. } if format < kith_store::came_in(&command) => {
+                    Some("a Release's delete hooks need every member on format 8")
                 }
                 // (A volume delete is a format 6 entry: no member below 6 can read it.)
                 Command::DeleteVolume { .. } if format < kith_store::came_in(&command) => {
@@ -1082,7 +1087,7 @@ impl Shared {
         // A Rollback is asked of the revision it goes back to: what applying that revision takes, as a
         // plain rollback of a native kind did not ask before.
         let asked = match &command {
-            Command::Apply { resources, .. } => {
+            Command::Apply { resources, .. } | Command::Install { resources, .. } => {
                 let state = self.store.lock().expect("a handler panicked holding the store");
                 self.asked_of(&state.store, resources)
             }
@@ -1264,6 +1269,17 @@ impl Shared {
                 let resources = self.admitted(resources).await?;
                 Command::Apply { resources, at }
             }
+            Command::Install {
+                resources,
+                at,
+                release,
+                record,
+            } => Command::Install {
+                resources: self.admitted(resources).await?,
+                at,
+                release,
+                record,
+            },
             Command::Rollback { key, to, at } => {
                 self.restorable(&key, to).await?;
                 Command::Rollback { key, to, at }
@@ -1395,7 +1411,7 @@ impl Shared {
         {
             let url = format!("https://{at}{}", relay.path);
             let call = match command {
-                Command::Delete { .. } | Command::DeleteVolume { .. } => client.delete(url),
+                Command::Delete { .. } | Command::DeleteVolume { .. } | Command::DeleteNow { .. } => client.delete(url),
                 _ => client.post(url),
             }
             .header(access::FOR, relay.who.to_string())
@@ -1542,8 +1558,13 @@ pub(crate) fn changes_access(command: &Command) -> bool {
     };
     let keyed = |key: &str| access(key.split('/').next().unwrap_or_default());
     match command {
-        Command::Apply { resources, .. } => resources.iter().any(|resource| access(&resource.kind)),
-        Command::Delete { key } | Command::DeleteVolume { key } | Command::Rollback { key, .. } => keyed(key),
+        Command::Apply { resources, .. } | Command::Install { resources, .. } => {
+            resources.iter().any(|resource| access(&resource.kind))
+        }
+        Command::Delete { key }
+        | Command::DeleteVolume { key }
+        | Command::DeleteNow { key }
+        | Command::Rollback { key, .. } => keyed(key),
         Command::Import { .. } => true,
         Command::Signed { command, .. } => changes_access(command),
         Command::Status { .. }
@@ -1554,7 +1575,8 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::MarkChecked
         | Command::MarkTimed
         | Command::MarkGuarded
-        | Command::MarkWitnessed => false,
+        | Command::MarkWitnessed
+        | Command::MarkHooks => false,
     }
 }
 
@@ -1770,6 +1792,7 @@ fn mark_for(wanted: u32) -> Option<Command> {
         Command::MarkTimed,
         Command::MarkGuarded,
         Command::MarkWitnessed,
+        Command::MarkHooks,
     ]
     .into_iter()
     .find(|mark| kith_store::came_in(mark) == wanted)
@@ -1849,6 +1872,7 @@ async fn mark(shared: &Shared, said: &mut Vec<String>, on_trial: bool) -> Result
             5 => "leader proposal times on signed entries",
             6 => "the rules that guard a store's volumes and a node's own signed writes",
             7 => "signed access history and, under required signing, only the admin's signed voter changes",
+            8 => "a Release's delete hooks, run before what it holds goes",
             _ => "the rules for this store version",
         };
         // Stay on this leader. Forwarding to a new one would lose its turn.
@@ -3138,18 +3162,10 @@ mod tests {
         assert_eq!(waits(&[1, 2, 3, 4, 5], 3), set(&[3, 4, 5]));
         // What a store in each format waits for: the next, and nothing once it is in this build's.
         let mut store = kith_api::store::Store::default();
-        assert_eq!(kith_store::format_of(&store) + 1, 2);
-        kith_store::run(&mut store, Command::Mark).unwrap();
-        assert_eq!(kith_store::format_of(&store) + 1, 3);
-        kith_store::run(&mut store, Command::MarkSigned).unwrap();
-        assert_eq!(kith_store::format_of(&store) + 1, 4);
-        kith_store::run(&mut store, Command::MarkChecked).unwrap();
-        assert_eq!(kith_store::format_of(&store) + 1, 5);
-        kith_store::run(&mut store, Command::MarkTimed).unwrap();
-        assert_eq!(kith_store::format_of(&store) + 1, 6);
-        kith_store::run(&mut store, Command::MarkGuarded).unwrap();
-        assert_eq!(kith_store::format_of(&store) + 1, 7);
-        kith_store::run(&mut store, Command::MarkWitnessed).unwrap();
+        for wanted in 2..=kith_store::FORMAT {
+            assert_eq!(kith_store::format_of(&store) + 1, wanted);
+            kith_store::run(&mut store, super::mark_for(wanted).unwrap()).unwrap();
+        }
         assert_eq!(kith_store::format_of(&store), kith_store::FORMAT);
     }
 
@@ -3981,6 +3997,7 @@ mod tests {
             (5, Some(Command::MarkTimed)),
             (6, Some(Command::MarkGuarded)),
             (7, Some(Command::MarkWitnessed)),
+            (8, Some(Command::MarkHooks)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
@@ -4008,6 +4025,7 @@ mod tests {
                     (5, Command::MarkTimed),
                     (6, Command::MarkGuarded),
                     (7, Command::MarkWitnessed),
+                    (8, Command::MarkHooks),
                 ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {

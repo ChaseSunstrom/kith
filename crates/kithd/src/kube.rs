@@ -3605,7 +3605,15 @@ async fn delete(
             write_exposes(call, place, &primary).await?;
         }
         for key in keys {
-            api::deleted(&call.shared, &call.caller, key).await.map_err(refusal)?;
+            let gone = api::deleted(&call.shared, &call.caller, key).await.map_err(refusal)?;
+            // A Release with delete hooks is kept, marked, until they ran: it is not deleted yet.
+            let marked = gone
+                .status
+                .as_ref()
+                .is_some_and(|status| status["deleting"] == true && status["hooksFinished"] != true);
+            if marked {
+                hints.push(format!("{}: being deleted, its delete hooks run first", gone.key()));
+            }
         }
         if ingress {
             write_exposes(call, place, "").await?;
