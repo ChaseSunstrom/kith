@@ -34,22 +34,25 @@ fn entry(ev: &str, key: &str, rel: &str, abs: &str, props: &str) -> String {
     let touch = keys[5] & (1 << 10) != 0; // BTN_TOUCH, 0x14a
     let pen = keys[5] & ((1 << 0) | (1 << 11)) != 0; // BTN_TOOL_PEN, 0x140, and BTN_STYLUS, 0x14b
     let left = keys[4] & (1 << 16) != 0; // BTN_LEFT, 0x110
-    // libinput takes a device only when it is tagged as the kind it is.
-    if absolute && !direct && finger {
-        data.push_str("E:ID_INPUT_TOUCHPAD=1\n");
-    }
-    if absolute && direct && touch {
-        data.push_str("E:ID_INPUT_TOUCHSCREEN=1\n");
-    }
-    if absolute && pen {
-        data.push_str("E:ID_INPUT_TABLET=1\n");
-    }
-    // EV_REL, REL_X and REL_Y, BTN_LEFT (0x110); or an absolute pointer with that button and no
-    // touch or pen tool: a VM's tablet is a mouse.
-    let relative = ev & 4 != 0 && word(rel) & 3 == 3 && left;
-    let absolute_mouse = absolute && !direct && left && !finger && !touch && !pen;
-    if relative || absolute_mouse {
-        data.push_str("E:ID_INPUT_MOUSE=1\n");
+    // One kind of pointer per device, the first of these that holds (libinput takes a device only as
+    // the kind it is tagged): a pen or stylus is a tablet; a finger tool on a pad is a touchpad; an
+    // absolute pointer with a mouse button that is not direct is a mouse (a VM's tablet); touch, or a
+    // direct screen, is a touchscreen. A relative pointer with the left button is a mouse.
+    let kind = if absolute && pen {
+        "TABLET"
+    } else if absolute && !direct && finger {
+        "TOUCHPAD"
+    } else if absolute && !direct && left {
+        "MOUSE"
+    } else if absolute && (touch || direct) {
+        "TOUCHSCREEN"
+    } else if ev & 4 != 0 && word(rel) & 3 == 3 && left {
+        "MOUSE"
+    } else {
+        ""
+    };
+    if !kind.is_empty() {
+        data.push_str(&format!("E:ID_INPUT_{kind}=1\n"));
     }
     data
 }
@@ -156,5 +159,44 @@ mod tests {
     fn udev_entry_for_an_absolute_pointer_with_buttons_is_a_mouse() {
         let tablet = entry("a", "10000 0 0 0 0", "0", "3", "0");
         assert!(tablet.contains("E:ID_INPUT_MOUSE=1\n"), "{tablet}");
+    }
+
+    /// The pointer kinds an entry carries, by name.
+    fn pointer_kinds(entry: &str) -> Vec<&'static str> {
+        ["TOUCHPAD", "TOUCHSCREEN", "TABLET", "MOUSE"]
+            .into_iter()
+            .filter(|kind| entry.contains(&format!("E:ID_INPUT_{kind}=1\n")))
+            .collect()
+    }
+
+    /// A device is one kind of pointer, though its features may be of two: a pen display (touch and a
+    /// pen tool, direct) is a tablet, not a touchscreen as well.
+    #[test]
+    fn udev_entry_gives_a_pen_display_one_kind() {
+        assert_eq!(pointer_kinds(&entry("a", "401 0 0 0 0 0", "0", "3", "2")), ["TABLET"]);
+    }
+
+    /// A pad with a finger tool and a pen tool is a tablet only.
+    #[test]
+    fn udev_entry_gives_a_pad_with_a_pen_one_kind() {
+        assert_eq!(pointer_kinds(&entry("a", "21 0 0 0 0 0", "0", "3", "0")), ["TABLET"]);
+    }
+
+    /// An absolute pointer with mouse buttons and touch (not direct) is a mouse, and only one.
+    #[test]
+    fn udev_entry_gives_an_absolute_pointer_with_buttons_and_touch_one_kind() {
+        assert_eq!(
+            pointer_kinds(&entry("a", "400 10000 0 0 0 0", "0", "3", "0")),
+            ["MOUSE"]
+        );
+    }
+
+    /// An absolute pointer with only touch, not direct, is given a kind: a touchscreen.
+    #[test]
+    fn udev_entry_gives_an_absolute_touch_pointer_a_kind() {
+        assert_eq!(
+            pointer_kinds(&entry("a", "400 0 0 0 0 0", "0", "3", "0")),
+            ["TOUCHSCREEN"]
+        );
     }
 }
