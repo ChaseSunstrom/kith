@@ -39,7 +39,9 @@ signedBy:
 - `log` is an ECDSA P-256 key, the same as Rekor's.
 - `tsa` is optional (a rule stored without it reads as before, and is the same identity with
   the same id). It gives the root certificates, 1 to 4, of the RFC 3161 timestamp authority
-  that timed the signature. Without it a bundle of Rekor v2 (a timestamp, no promise) is
+  that timed the signature. The signatures a timestamp's chain may use are ECDSA (P-256 or
+  P-384) and RSA (PKCS#1 v1.5 with SHA-256 or SHA-384, a key of 2048 to 8192 bits); Fulcio's
+  chain takes ECDSA only. Without it a bundle of Rekor v2 (a timestamp, no promise) is
   refused, naming `tsa`; a bundle with a log's promise is taken as it was. With it,
   `keyless::verify` runs `timestamp` before `check`: every RFC 3161 timestamp in the bundle
   (at most 4) must verify against one of the roots, or the bundle is refused. A Rekor v2
@@ -181,10 +183,10 @@ the hash covering all four fields, the way a key is remembered by its id.
   earliest genTime as the signing time when, for every token, the TSA's signature over the
   signed attributes, their messageDigest, the SHA-256 imprint of the signature, and a chain
   to one of the TSA roots given (EKU timeStamping, valid at genTime) all hold; the signer's
-  certificate must then be valid at that time. The inclusion proof is read only under a rule with `tlog` (below): it must reach a checkpoint that the rule's key signed for its origin, and the entry it proves must be this signature (`keyless::logged`). The rule field that carries the TSA root is
+  certificate must then be valid at that time. The inclusion proof is read only under a rule with `tlog` (below): it must reach a checkpoint that the rule's key signed for its origin, and the entry it proves must be this signature (`keyless::logged`). That entry must be a `dsse` or a `hashedrekord` of apiVersion 0.0.1, the kinds kith reads: another kind is refused, naming it. No real Rekor v2 bundle has been read against this yet. The rule field that carries the TSA root is
   the identity's `tsa`: `keyless::verify` is what calls `timestamp`, per identity, and
   forgets what it found before the next identity is asked. The token is read as DER only, of
-  at most 16 KiB, nested at most 10 deep (not counting what a certificate or an attribute's
+  at most 16 KiB, nested at most `STAMP_DEPTH` (10) deep (not counting what a certificate or an attribute's
   values hold; 10 because the signer's issuer Name, in a real TSA's SignerInfo, reaches
   depth 9), with at most 4 certificates; past a limit, in BER, or with a length written
   longer than DER needs, it is refused naming which. cosign 3 still logs to Rekor v1 by default on the public instance (sigstore
