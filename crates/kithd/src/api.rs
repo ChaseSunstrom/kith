@@ -568,6 +568,17 @@ fn writer(caller: &Caller) -> &Caller {
     }
 }
 
+/// The kinds acted on for their writer: `stamped` writes who applied one, and a rollback of
+/// one is an apply as whoever goes back (`rolled_back`, `access_sign.rs`).
+pub(crate) const WRITER_KINDS: [&str; 5] = ["Release", "Source", "KindDefinition", "Package", "Repository"];
+
+/// Whether `key` is of a [`WRITER_KINDS`] kind.
+pub(crate) fn writer_key(key: &str) -> bool {
+    WRITER_KINDS
+        .iter()
+        .any(|kind| key.strip_prefix(kind).is_some_and(|rest| rest.starts_with('/')))
+}
+
 /// `resources` with each Release, Source, KindDefinition (its controller acts as the writer) and
 /// Package (a Release renders it with no more than its pusher's rights) and Repository (its
 /// credentials Secret is read with no more than its writer's rights) written down as
@@ -580,10 +591,7 @@ pub(crate) fn stamped(store: &Store, caller: &Caller, mut resources: Vec<Resourc
         _ => None,
     };
     for resource in &mut resources {
-        if matches!(
-            resource.kind.as_str(),
-            "Release" | "Source" | "KindDefinition" | "Package" | "Repository"
-        ) {
+        if WRITER_KINDS.contains(&resource.kind.as_str()) {
             let annotations = &mut resource.metadata.annotations;
             annotations.insert(crate::releases::WRITER.into(), who.to_string());
             match &print {
@@ -608,6 +616,7 @@ pub(crate) async fn plan(
     resources: Vec<Resource>,
 ) -> Result<Vec<Change>, ApiError> {
     submitted(&resources)?;
+    asked_node_keys(shared, caller, &resources)?;
     let resources = stamped_by(shared, caller, resources);
     allowed(shared, caller, |store| takes(store, &resources))?;
     // (Never closed.) Waiters queue: the page's checks, one per edit, are each worth an answer.
@@ -695,6 +704,37 @@ fn submitted(resources: &[Resource]) -> Result<(), ApiError> {
     refused.map_err(|why| ApiError::Store(Error::Invalid(why)))
 }
 
+/// Why `caller` may not apply `resources`, for a NodeKey that is not its own node's. A node
+/// writes its own key through its worker (`worker.rs`), not here, and the `kith node` verbs
+/// (`crypt.rs`) decide their writes with their own asking. A person's apply, the local
+/// socket's or another node's would change the key around them (T-1339).
+pub(crate) fn node_key_refused(caller: &Caller, resources: &[Resource]) -> Option<String> {
+    resources
+        .iter()
+        .filter(|resource| resource.kind == "NodeKey")
+        .find(|key| !matches!(caller, Caller::Node(name) if *name == key.metadata.name))
+        .map(|key| {
+            format!(
+                "{caller} may not apply NodeKey/{}: `kith node lock`, `unlock`, `seal`, `wipe` and `duress` change a node's key",
+                key.metadata.name
+            )
+        })
+}
+
+/// [`node_key_refused`] as a refusal, logged as any refusal is.
+fn asked_node_keys(shared: &Shared, caller: &Caller, resources: &[Resource]) -> Result<(), ApiError> {
+    let Some(why) = node_key_refused(caller, resources) else {
+        return Ok(());
+    };
+    let keys = resources
+        .iter()
+        .filter(|resource| resource.kind == "NodeKey")
+        .map(Resource::key)
+        .collect();
+    shared.audit.record(caller, "apply", keys, Err(why.clone()));
+    Err(ApiError::Refused(why))
+}
+
 async fn apply(
     State(shared): State<Arc<Shared>>,
     Extension(caller): Extension<Caller>,
@@ -729,6 +769,7 @@ async fn applied_as(
 ) -> Result<Vec<Change>, ApiError> {
     kith_runtime::timeline::mark("api");
     submitted(&resources)?;
+    asked_node_keys(shared, caller, &resources)?;
     let resources = stamped_by(shared, caller, resources);
     // Each resource of the body is asked about: one that is not allowed refuses them all.
     allowed(shared, caller, |store| takes(store, &resources))?;
@@ -1081,11 +1122,7 @@ pub(crate) async fn rolled_back(
     // is laid over, and every build's store refuses it as a conflict if the head moved since;
     // a Rollback entry names no revision, so it cannot say that (and a new field on it is one
     // an old build would not know).
-    if base.is_some()
-        || ["Release/", "Source/", "KindDefinition/", "Package/"]
-            .iter()
-            .any(|kind| key.starts_with(kind))
-    {
+    if base.is_some() || writer_key(&key) {
         let Json(was) = read(shared, |store| {
             let history = store.history(&key)?;
             let was = history.iter().find(|was| was.resource.metadata.revision == Some(to));
@@ -2176,7 +2213,7 @@ spec: {}
             let mut state = shared.store.lock().unwrap();
             bob_is(&mut state.store, 0);
             let role = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: makers}\n\
-                        spec: {rules: [{kinds: [KindDefinition, Package], verbs: [apply]}]}\n---\n\
+                        spec: {rules: [{kinds: [KindDefinition, Package, Repository], verbs: [apply]}]}\n---\n\
                         apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-makers}\n\
                         spec: {role: makers, subjects: [bob]}\n";
             for resource in kith_api::Resource::from_source(role).unwrap() {
@@ -2201,8 +2238,19 @@ spec: {}
             let by_admin = applied(&shared, &Caller::Admin, made(files, schema));
             tokio::time::timeout(within, by_admin).await.unwrap().ok().unwrap();
         }
+        // (A Repository is acted on for its writer too: its revision 1 and 2 are the admin's.)
+        let hub = |url: &str| -> Vec<Resource> {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: Repository\nmetadata: {{name: hub}}\nspec: {{url: 'oci://{url}'}}\n"
+            );
+            Resource::from_source(&text).unwrap().into_iter().map(Result::unwrap).collect()
+        };
+        for url in ["127.0.0.1:1/a", "127.0.0.1:1/b"] {
+            let by_admin = applied(&shared, &Caller::Admin, hub(url));
+            tokio::time::timeout(within, by_admin).await.unwrap().ok().unwrap();
+        }
         let bob = Caller::Identity("bob".into());
-        for key in ["Package/maps-1.0.0", "KindDefinition/gameserver"] {
+        for key in ["Package/maps-1.0.0", "KindDefinition/gameserver", "Repository/hub"] {
             let was = |key: &str| {
                 let state = shared.store.lock().unwrap();
                 let annotations = state.store.get(key).unwrap().metadata.annotations.clone();
@@ -2220,6 +2268,65 @@ spec: {}
             assert_eq!(was(key), (Some("bob".into()), Some(bobs_key(0).1)), "{key}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A NodeKey is applied by its own node alone: the local socket's admin, a person with a
+    /// Role that allows it, and another node are refused by an apply and by a dry run, and
+    /// each refusal is logged. The `kith node` verbs decide their own writes (`crypt.rs`),
+    /// so they are not an apply here (T-1339).
+    #[tokio::test]
+    async fn a_node_key_is_applied_by_its_own_node_alone() {
+        let dir = crate::scratch::Scratch::new("kithd-node-key-apply");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        {
+            let mut state = shared.store.lock().unwrap();
+            let grant = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: keeper}\n\
+                         spec: {rules: [{kinds: [NodeKey], verbs: [apply, get]}]}\n---\n\
+                         apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-keeper}\n\
+                         spec: {role: keeper, subjects: [bob]}\n---\n\
+                         apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: bob}\nspec: {}\n";
+            for resource in Resource::from_source(grant).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let key = || -> Vec<Resource> {
+            Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n1}\nspec: {id: QUFB}\n")
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap)
+                .collect()
+        };
+        for caller in [Caller::Admin, Caller::Identity("bob".into()), Caller::Node("n2".into())] {
+            match applied(&shared, &caller, key()).await {
+                Err(ApiError::Refused(why)) => assert!(why.contains("kith node lock"), "{caller}: {why}"),
+                Ok(_) => panic!("{caller} applied a NodeKey by hand"),
+                Err(_) => panic!("{caller}: a NodeKey apply failed for another reason"),
+            }
+            match plan(&shared, &caller, key()).await {
+                Err(ApiError::Refused(_)) => {}
+                Ok(_) => panic!("{caller}: a dry run of a NodeKey apply passed"),
+                Err(_) => panic!("{caller}: a dry run of a NodeKey apply failed for another reason"),
+            }
+        }
+        // (A node's own key is written by its worker, which is not this API: a node has no grants here.)
+    }
+
+    /// The admin's DELETE of a NodeKey still passes: it is how a key is forgotten by hand (the VM
+    /// tests) and what `kith node unlock` of a forgotten key sends. Only an apply is refused (T-1339).
+    #[tokio::test]
+    async fn the_admins_delete_of_a_node_key_still_passes() {
+        let dir = crate::scratch::Scratch::new("kithd-node-key-delete");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let key = Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n1}\nspec: {id: QUFB}\n")
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        shared.store.lock().unwrap().store.apply(key).unwrap();
+        deleted(&shared, &Caller::Admin, "NodeKey/n1".into())
+            .await
+            .ok()
+            .expect("the admin's delete of a NodeKey");
+        assert!(shared.store.lock().unwrap().store.get("NodeKey/n1").is_none());
     }
 
     /// The print of the writer Identity's key is written beside its name, whatever the

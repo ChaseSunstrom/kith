@@ -320,7 +320,8 @@ sys.exit(1)
         typed 'Its address, as' ''
         typed 'Join a cluster?' ''
         typed 'Keep its state encrypted' ''
-        typed 'will be erased. Type its name again' vda
+        # (The default answer, empty, is said back as the state NOT encrypted: that is the check.)
+        typed 'will be erased, its state NOT encrypted. Type its name again' vda
         hears install-gamma 'kithd: install: `vda` is not `vdb`: nothing was written'
         cmp -s -n $((64 << 20)) "$work/gamma.disk" /dev/zero || fail "a disk was written to before its name was typed twice"
         hears install-gamma 'kithd: install: once more.'
@@ -353,7 +354,7 @@ sys.exit(1)
         typed 'Its address, as' ''
         typed 'Join a cluster?' ''
         typed 'Keep its state encrypted' yes
-        typed 'will be erased. Type its name again' vdb
+        typed 'will be erased, its state encrypted. Type its name again' vdb
         hears "$console" "kithd: install: the node's state is encrypted"
         shot "$console" key 'kithd: install: kith OS is on'
         mv "$work/$console-key.ppm" "$work/$console-first.ppm"
