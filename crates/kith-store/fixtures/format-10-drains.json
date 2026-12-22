@@ -1,0 +1,67 @@
+[
+  "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+  [
+    {
+      "Signed": {
+        "proposed_at": 1800000000,
+        "header": "v1; who=local socket; target=*; expires=1800000000; nonce=00000000000000000000000000000065; sig=6v2r9rIkAr0r9pepkwywq7vAuu7dtgIxyXyBjC337N8vvyYVvBTcmpDOD5UI4mxr9ehLx2Toa6dDf9mQoLyOCA==",
+        "method": "POST",
+        "path": "/v1/drain/moving?do=drain&revision=1&born=35",
+        "body": "",
+        "command": {
+          "Apply": {
+            "resources": [
+              {
+                "apiVersion": "kith.dev/v1",
+                "kind": "Node",
+                "metadata": {
+                  "name": "moving",
+                  "revision": 1
+                },
+                "spec": {
+                  "roaming": true,
+                  "unschedulable": true,
+                  "taints": [
+                    {
+                      "key": "kith.dev/drain",
+                      "effect": "noExecute"
+                    }
+                  ]
+                }
+              }
+            ],
+            "at": 1800000000
+          }
+        }
+      }
+    },
+    {
+      "Signed": {
+        "proposed_at": 1800000000,
+        "header": "v1; who=local socket; target=*; expires=1800000000; nonce=00000000000000000000000000000066; sig=O2U+yCt/cO2h9LoEjZYVKfxTjO6WG+sdWxeMk5CcSlG9sT4u9du9tEw+d+RpQ3foPH52tjW8Px87h4Tg5oHUCA==",
+        "method": "POST",
+        "path": "/v1/drain/moving?do=undrain&revision=2&born=35",
+        "body": "",
+        "command": {
+          "Apply": {
+            "resources": [
+              {
+                "apiVersion": "kith.dev/v1",
+                "kind": "Node",
+                "metadata": {
+                  "name": "moving",
+                  "revision": 2
+                },
+                "spec": {
+                  "taints": [],
+                  "roaming": true
+                }
+              }
+            ],
+            "at": 1800000000
+          }
+        }
+      }
+    }
+  ]
+]

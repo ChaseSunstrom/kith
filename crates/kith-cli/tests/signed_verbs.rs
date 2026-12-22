@@ -80,8 +80,8 @@ const VERBS: &[(&str, Does)] = &[
     ("node token", Asks(&[], "/v1/tokens")),
     ("node status", Reads),
     ("node features", Reads),
-    ("node drain", Asks(&["n1"], "/v1/drain/")),
-    ("node undrain", Asks(&["n1"], "/v1/drain/")),
+    ("node drain", Signs(&["n1"])),
+    ("node undrain", Signs(&["n1"])),
     ("node netboot", Asks(&["--off"], "/v1/netboot")),
     ("node lock", Asks(&["n1"], "/v1/lock/")),
     ("node unlock", Asks(&["n1"], "/v1/lock/")),
@@ -167,6 +167,7 @@ impl Got {
             "POST" => {
                 self.route() == "/v1/apply"
                     || self.route().starts_with("/v1/rollback/")
+                    || kith_api::drain_request(&self.path).is_some()
                     || (self.route().starts_with("/v1/identities/") && self.route().ends_with("/certificate"))
             }
             "DELETE" => self.route().starts_with("/v1/resources/"),
@@ -575,6 +576,11 @@ fn answer(asked: &Got, held: &BTreeMap<String, Value>) -> (u16, Value) {
             Some(found) => (200, found),
             None => (404, json!({ "error": "not found" })),
         },
+        ("GET", "/v1/drain/old") => (200, json!([])),
+        ("GET", "/v1/drain/n1") if asked.path.contains("?for=") => (
+            200,
+            json!({"plan": [], "version": {"revision": 4, "born": 22}, "spec": LIE}),
+        ),
         ("GET", route) if route.starts_with("/v1/drain/") => (200, json!([])),
         ("POST", "/v1/apply") => {
             let all: Vec<Value> = serde_json::from_str(&asked.body).unwrap();
@@ -679,6 +685,29 @@ fn at_a_socket_every_change_is_signed() {
         };
         (!right).then_some(said)
     });
+}
+
+/// The plan is read with the Identity. Neither operation signs the plan
+/// or the Node returned by a server. The signed request has no body.
+#[cfg(feature = "remote")]
+#[test]
+fn over_tls_a_drain_signs_only_the_requested_operation() {
+    let kithd = Kithd::over_tls("drain", true);
+    let (ok, _, changes) = kithd.kith(&["node", "drain", "n1", "--dry-run"], "");
+    assert!(ok && changes.is_empty());
+    for step in ["drain", "undrain"] {
+        let (ok, why, changes) = kithd.kith(&["node", step, "old"], "");
+        assert!(!ok && why.contains("store format 10") && changes.is_empty());
+        let (ok, _, changes) = kithd.kith(&["node", step, "n1"], &format!("{PASSPHRASE}\n"));
+        assert!(ok);
+        let [change] = changes.as_slice() else {
+            panic!("expected exactly one change for {step}");
+        };
+        assert_eq!(change.method, "POST");
+        assert_eq!(change.path, format!("/v1/drain/n1?do={step}&revision=4&born=22"));
+        assert!(change.body.is_empty());
+        assert!(change.is_signed(&kithd.id));
+    }
 }
 
 /// Over `--server` to a node that lies in all it answers, and no terminal: what was typed is signed and

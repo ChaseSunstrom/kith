@@ -471,23 +471,24 @@ text above, the safe way was taken, and each is said here:
 
 - **A signed change is passed on as it came, or refused.** A signed apply (a Release,
   Source, KindDefinition or Package rollback is an apply as it goes back too), a delete, a
-  rollback and a restore reach the leader, or the node that has the volume, with the same
+  rollback, a drain or undrain from format 10 and a restore reach the leader or the
+  node that has the volume with the same
   method, path (query included), body and `x-kith-signed` header, so the signature holds
-  over what arrives. A signed change on a route the leader does not check the signature
-  of (a drain, for one) is refused at the follower, not sent on as the node's own write:
-  the leader would take it as none. A Mark is the node's own and is not refused. Unsigned,
+  over what arrives. The follower refuses a signed change on a route whose signature
+  the leader cannot check. A Mark is the node's own and is allowed through. Unsigned,
   a restore still names the backup it chose with `at=`, and a write reaches the leader as
   a store command. Where a hop rewrites a signed request (the logs hop's `here=true`, a
   `kith run` spec, a lock's body, a volume file put), the leader refuses the mismatch
   under `required`, so it fails closed. Sign at the node that has the thing, and the
   admin's Cluster changes at the node that leads, until those hops carry as well.
-- **The admin signs over TLS too** (T-1360): `kith --server` signs an apply, a delete and a
-  rollback with the passphrase's key, as at the socket (`who=local socket`, target `*`), and
-  the TLS port takes that signature under the certificate of any Identity
+- **The admin signs over TLS too** (T-1360). With required signing, `kith --server`
+  signs apply, delete and rollback. Format 10 adds drain and undrain. Each uses the
+  same key and target as at the socket (`who=local socket`, target `*`).
+  The TLS port accepts that signature under the certificate of any Identity
   (`access_sign::direct`): the request is then the admin's, relayed and logged as one from a
   socket is, so format 7 can check its access changes in a snapshot. The audit log names the
   Identity it came under, and has a line for one that does not hold too.
-  - **On those three and a restore alone.** The signature is for every node, and on a route
+  - **Only these operations and restore accept a signature.** The signature is for every node, and on a route
     whose nonce no log entry keeps a taken node could send it again to another: a `kith run`,
     and hold what it runs. Any other route refuses it over an Identity's connection, before
     the body is read.
@@ -548,7 +549,17 @@ Slice 2 makes the entry mean something:
 - **The leader writes it.** From format 4, a signed apply, delete or rollback the leader
   applies goes in the log as `Signed`, with the header, method, path (query included) and
   body (base64) it came with, around the command (`Shared::write_as`). Below format 4 it
-  is written bare. Any other signed route (a drain, a `kith run`) stays bare, as before.
+  is written bare. From format 10 a signed drain or undrain also goes in the log as
+  `Signed`. A `kith run` stays bare.
+- **The admin signs the operation on a Node.** After `MarkDrain`, a signed POST
+  to `/v1/drain/NAME?do=drain&revision=R&born=B` has an empty body. Undrain
+  uses `do=undrain` with the same two parameters in that order. The client reads
+  both numbers with the plan. R is the spec revision. B is the creation entry,
+  zero for a Node that predates that record. The follower forwards the request unchanged.
+  The leader and each voter check both numbers and derive one Node apply using the
+  same cordon and taint rules. Changing these rules needs a new format. Other fields must
+  match. The store preserves live status, so a status report does not change the
+  expected command. Older entries retain the rules in effect before the mark.
 - **Every node checks it at apply** (`access_sign::admit`, run under the store's lock by
   the hook main.rs hands the state machine), in this order, from the entry and its store
   only. After the time checks above, the signature holds by the store's keys (`access_sign::signature`: `verify` split,

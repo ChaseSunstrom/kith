@@ -1044,7 +1044,8 @@ pub fn checked(store: &Store, who: &Worker, command: Command) -> Result<Command,
         | Command::MarkGuarded
         | Command::MarkWitnessed
         | Command::MarkHooks
-        | Command::MarkRegistration => Err(refused("the store's format", "only the leader changes it")),
+        | Command::MarkRegistration
+        | Command::MarkDrain => Err(refused("the store's format", "only the leader changes it")),
         Command::Register { node, .. } => Err(refused(node.key(), "a worker cannot admit a Node")),
         Command::DeleteVolume { key } => Err(refused(key, "a worker does not delete a volume")),
         Command::Install { release: key, .. } | Command::DeleteNow { key } => {

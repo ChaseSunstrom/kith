@@ -818,23 +818,39 @@ Job (a drain never stops one), and the plan says why, before anything changes. A
 cannot be brought up to date leaves the Volume and what mounts it where they are.
 
 ```sh
-kith node drain n1 --dry-run   # says what moves and what stays, and why; changes nothing
-kith node drain n1             # cordons n1 and starts the movable replicas elsewhere
-# restart n1 here
-kith node undrain n1           # takes the drain off; replicas that moved are not moved back
+kith node drain n1 --dry-run
+kith node drain n1
+# Wait for the moves, then restart n1.
+kith node undrain n1
 ```
 
 - The plan has one line per Workload, NodeWorkload and Job, saying where it goes or why it stays
   and what happens if the node is lost (waits, or starts over: a hint; the scheduler decides).
-- A drain is an apply of `Node/NAME`: audited, and allowed to whoever may apply Nodes. The plan
-  (`GET /v1/drain/NAME`) shows readers of Nodes the lines they may read. A worker plans no
-  drain.
-- Undrain removes only what the drain added. A cordon from before (take `unschedulable` off the
-  Node) stays; one added during the drain goes with it. An OS update's cordon is recorded as the
-  `kith.dev/update` taint: its end lifts only that cordon, and a drain on the node keeps it
-  cordoned until undrain. A rolling upgrade from an older kithd meets a cordon with no record: a
-  drain that joins it records itself as the owner, so once the update ends, undrain leaves the node
-  cordoned, and `kith node uncordon` lifts it.
+- Under open signing, anyone allowed to apply `Node/NAME` can drain or undrain it.
+  With `spec.signing: required`, wait for store format 10 and use the admin passphrase.
+  A remote client can run `kith --server HOST:PORT --identity DIR node drain NAME` or
+  `node undrain NAME` through a control node, including a follower. The Identity needs
+  `get` on that Node to see the plan before draining and to read the Node version
+  before either signed operation. The admin signs the operation, Node name,
+  spec revision and creation entry. Each voter checks these against its own copy.
+  A replaced Node can have the same name and revision but a different creation entry.
+  If a drain or undrain fails, check `kith get node/NAME` before signing again.
+  If one node reports a failure, compare the printed revision with
+  `kith get node/NAME` at another control node before draining again.
+  A timed-out change may already have taken effect. Review the plan again before
+  retrying a drain. Both changes are audited.
+- The plan (`GET /v1/drain/NAME`) shows readers of Nodes the lines they may read.
+  A dry run changes nothing and needs no admin signature. Ask a control node for
+  the plan or the change.
+- Undrain lets the node take new replicas again. Replicas that moved stay where
+  they are. A cordon you set before the drain stays in effect. A cordon added during
+  the drain ends with it. An OS update records its own cordon with the
+  `kith.dev/update` taint. When the update ends, a separate drain still keeps
+  the node cordoned until you undrain it.
+- An older kithd can leave a cordon without a record. A drain that encounters it
+  treats it as yours. To lift that cordon after the update and drain have ended,
+  remove `spec.unschedulable` from the current Node and apply the change.
+  Preserve the other fields and check that no other maintenance needs the cordon.
 - An `UpdatePlan` with `drain: true` does this for each node it picks (see [what an update
   does](os.md#rolling-a-release-through-the-cluster)): it drains the node, restarts it once each replica the
   plan says moves runs on another node (a replica that stays holds nothing), and lifts the drain
@@ -843,15 +859,15 @@ kith node undrain n1           # takes the drain off; replicas that moved are no
   most). It lifts only a drain it put on: yours, put on first, stays until you undrain. The plan's
   name is in the value of its taints (`plan:NAME`), which is how a deleted plan's drain and cordon
   are found and lifted; a taint without it is never lifted by a plan. A plan that picks a node
-  whose drain a deleted plan left takes that drain over. Three things to know:
+  whose drain a deleted plan left takes that drain over. Keep these rules in mind.
   - The taint values `plan:NAME` and `owner;plan:NAME` are reserved for this; do not set them.
   - The plan's name can be read by anyone who may read Nodes (`Node.spec.taints[].value`).
   - During a rolling upgrade, an older kithd reads only the exact value `owner`, so on a node
-    with `owner;plan:NAME` it may lift a cordon that was an operator's, or leave one stuck until
-    `kith node uncordon`. Finish the upgrade before you run an UpdatePlan with `drain: true`.
-  - A plan lifts only a drain or cordon that carries its own stamp. One an older kithd put on
-    has none, so it stays after the plan ends or is deleted, until `kith node undrain` or
-    `kith node uncordon`.
+    with `owner;plan:NAME` it may lift an operator’s cordon or leave it in place.
+    Finish the upgrade before you run an UpdatePlan with `drain: true`.
+  - A plan lifts only a drain or cordon that carries its own stamp. If an older
+    kithd left an unstamped drain, run `kith node undrain NAME` after the plan ends.
+    Check for a remaining cordon as described above.
 
 ### Checkpointing a long GPU Job
 
