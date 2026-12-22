@@ -30,6 +30,7 @@ use minijinja::{Environment, ErrorKind, UndefinedBehavior};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
 type Fallible<T> = Result<T, String>;
@@ -174,6 +175,27 @@ impl Meta {
     }
 }
 
+fn package_limit() -> String {
+    format!("more than {FILES_LIMIT} files, or more than {PACKAGE_LIMIT} bytes in them")
+}
+
+// File sizes can change. Probe one byte past the tighter limit before decoding the text.
+fn read_package_file(input: impl Read, left: &mut usize) -> Fallible<String> {
+    let mut bytes = Vec::new();
+    input
+        .take(FILE_LIMIT.min(*left as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > FILE_LIMIT as usize {
+        return Err(format!("bigger than {FILE_LIMIT} bytes"));
+    }
+    if bytes.len() > *left {
+        return Err(package_limit());
+    }
+    *left -= bytes.len();
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
 impl Package {
     /// A package from its files, by path from its directory.
     pub fn from_files(mut files: BTreeMap<String, String>) -> Fallible<Package> {
@@ -208,12 +230,20 @@ impl Package {
     /// The package in the directory `dir`.
     pub fn load(dir: &Path) -> Fallible<Package> {
         let mut files = BTreeMap::new();
+        let mut left = PACKAGE_LIMIT;
+        let mut count = 0;
         let mut read = |path: &Path, name: String| -> Fallible<()> {
+            count += 1;
+            if count > FILES_LIMIT {
+                return Err(format!("{}: {}", dir.display(), package_limit()));
+            }
             let failed = |e: std::io::Error| format!("{}: {e}", path.display());
-            if std::fs::metadata(path).map_err(failed)?.len() > FILE_LIMIT {
+            let file = std::fs::File::open(path).map_err(failed)?;
+            if file.metadata().map_err(failed)?.len() > FILE_LIMIT {
                 return Err(format!("{}: bigger than {FILE_LIMIT} bytes", path.display()));
             }
-            files.insert(name, std::fs::read_to_string(path).map_err(failed)?);
+            let text = read_package_file(file, &mut left).map_err(|e| format!("{}: {e}", path.display()))?;
+            files.insert(name, text);
             Ok(())
         };
         // (A file itself, not a link to one: a package does not get to read what is
