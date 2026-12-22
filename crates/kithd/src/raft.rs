@@ -1384,7 +1384,7 @@ fn nodes_of(store: &kith_api::store::Store) -> BTreeMap<NodeId, BasicNode> {
         let id = status["raftId"].as_str()?.parse().ok()?;
         Some((id, BasicNode::new(status["address"].as_str()?)))
     };
-    store.list(Some("Node")).filter_map(member).collect()
+    crate::resource_index(store.list(Some("Node")).filter_map(member))
 }
 
 /// The sender's store format on every snapshot chunk. Until this header was
@@ -1737,7 +1737,7 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
         let paths = shared.mesh.lock().expect("nothing panics holding the mesh").clone();
         let shook = paths.as_array().into_iter().flatten();
         let shook = shook.filter_map(|path| Some((path["node"].as_str()?, path["handshake"].as_u64()?)));
-        let shook: BTreeMap<&str, u64> = shook.collect();
+        let shook = crate::resource_index(shook);
         // (The mesh's own look comes a few seconds after the start: no handshake is not yet a stale one.)
         static LOOKING_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let settled = LOOKING_SINCE.get_or_init(Instant::now).elapsed().as_secs() >= 2 * SHOOK;
@@ -1760,7 +1760,8 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
         }
     }
     let membership = metrics.membership_config.membership();
-    let known: BTreeMap<NodeId, BasicNode> = membership.nodes().map(|(id, node)| (*id, node.clone())).collect();
+    let known: BTreeMap<NodeId, BasicNode> =
+        crate::resource_index(membership.nodes().map(|(id, node)| (*id, node.clone())));
     let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
     // Within a hundred changes of the leader's log counts as having it.
     let last = metrics.last_log_index.unwrap_or(0);

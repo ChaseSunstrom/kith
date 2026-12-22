@@ -492,33 +492,39 @@ fn nexts(store: &Store, me: &str, own: &Key, pending: Option<&Key>) -> BTreeMap<
         let status = node.status.as_ref()?;
         key_of(status["mesh"][field].as_str()?).filter(|key| *key != [0; 32])
     };
-    let mut keys: BTreeSet<Key> = store.list(Some("Node")).filter_map(|node| say(node, "key")).collect();
+    let mut keys = BTreeSet::new();
+    keys.extend(store.list(Some("Node")).filter_map(|node| say(node, "key")));
     keys.extend([*own].into_iter().chain(pending.copied()));
     let said: Vec<(String, Key)> = store
         .list(Some("Node"))
         .filter(|node| node.metadata.name != me)
         .filter_map(|node| Some((node.metadata.name.clone(), say(node, "next")?)))
         .collect();
-    let alone = |key: &Key| said.iter().filter(|(_, other)| other == key).count() == 1;
-    said.iter()
-        .filter(|(_, key)| !keys.contains(key) && alone(key))
-        .cloned()
-        .collect()
+    // Exclude every occurrence of a duplicate, including the first one.
+    let mut seen = BTreeSet::new();
+    for &(_, key) in &said {
+        if !seen.insert(key) {
+            keys.insert(key);
+        }
+    }
+    crate::resource_index(said.into_iter().filter(|(_, key)| !keys.contains(key)))
 }
 
 /// `nexts` without those said for `ROTATE_WAIT` or longer: a node that says a `next` and never
 /// commits it (its own wait gives up by then) is not one this node waits for for ever. `seen`:
 /// when each was first said, kept while it is said. (A node that takes its `next` back and says
 /// one again has the wait start over: that costs this node a wait of its own, once.)
-fn fresh(nexts: BTreeMap<String, Key>, seen: &mut BTreeMap<String, Instant>, now: Instant) -> BTreeMap<String, Key> {
+fn fresh(
+    mut nexts: BTreeMap<String, Key>,
+    seen: &mut BTreeMap<String, Instant>,
+    now: Instant,
+) -> BTreeMap<String, Key> {
     seen.retain(|name, _| nexts.contains_key(name));
     for name in nexts.keys() {
         seen.entry(name.clone()).or_insert(now);
     }
+    nexts.retain(|name, _| now.saturating_duration_since(seen[name]) < ROTATE_WAIT);
     nexts
-        .into_iter()
-        .filter(|(name, _)| now.saturating_duration_since(seen[name]) < ROTATE_WAIT)
-        .collect()
 }
 
 /// The peers with the keys they are to take: each member that has a `next` has it as a peer
@@ -614,11 +620,14 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
             eprintln!("kithd: mesh: reading the peers of {}: {e}", options.interface);
             Vec::new()
         });
-        let shook: BTreeMap<Key, Option<Duration>> = peers.iter().map(|peer| (peer.key, peer.handshake)).collect();
-        let at: BTreeMap<Key, SocketAddr> = peers
-            .iter()
-            .filter_map(|peer| Some((peer.key, peer.endpoint?)))
-            .collect();
+        let mut shook = BTreeMap::new();
+        let mut at = BTreeMap::new();
+        for peer in &peers {
+            shook.insert(peer.key, peer.handshake);
+            if let Some(endpoint) = peer.endpoint {
+                at.insert(peer.key, endpoint);
+            }
+        }
         let (mut members, mine, said, edge, services, home, turns) = {
             let state = shared.store.lock().expect("nothing panics holding the store");
             let own = state.store.get(&node);
@@ -696,11 +705,12 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
         // The key replacement goes a step on (the next pass, at once, says it). It waits while another
         // node's is under way (it says a `next`), for `ROTATE_WAIT` of it at most.
         let waiting = !nexts.is_empty();
-        let shook_by_name: BTreeMap<String, Duration> = members
-            .iter()
-            .filter(|member| member.name != me)
-            .filter_map(|member| Some((member.name.clone(), shook.get(&member.key).copied().flatten()?)))
-            .collect();
+        let shook_by_name: BTreeMap<String, Duration> = crate::resource_index(
+            members
+                .iter()
+                .filter(|member| member.name != me)
+                .filter_map(|member| Some((member.name.clone(), shook.get(&member.key).copied().flatten()?))),
+        );
         let step = |step| crate::root_part::mesh_key_step(&root, &options.interface, step);
         // A rotation given up is kept (a failure to keep it is said: it may be tried again after a restart).
         let give_up = |id: &str, done: Option<&String>| {
@@ -1534,6 +1544,13 @@ mod tests {
         store.set_status("Node/a", Some(status(1, Some(10)))).unwrap();
         assert_eq!(nexts(&store, "h", &[9; 32], None).len(), 1);
         assert!(nexts(&store, "h", &[9; 32], Some(&[10; 32])).is_empty());
+        // All three peers offering the same value must be excluded. Removing
+        // the second offer and keeping the third would let the last peer win.
+        store.set_status("Node/g", Some(status(7, Some(11)))).unwrap();
+        assert_eq!(nexts(&store, "h", &[9; 32], None), got);
+        store.set_status("Node/b", Some(status(2, None))).unwrap();
+        store.set_status("Node/c", Some(status(3, None))).unwrap();
+        assert_eq!(nexts(&store, "h", &[9; 32], None).get("g"), Some(&[11; 32]));
     }
 
     /// A peer that is to change keys has the new key beside the old, with no addresses (and no
