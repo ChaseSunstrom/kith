@@ -1863,28 +1863,46 @@ fn item_key(by: &str, item: &Value) -> String {
     Value::Object(key).to_string()
 }
 
-/// Whether two item keys name one item: equal, or one holds the other's fields. A port's key from
-/// before ports had protocols (`{"port":53}`) names the port that now says TCP, as it did.
-fn same_item_key(a: &str, b: &str) -> bool {
-    let (Ok(Value::Object(a)), Ok(Value::Object(b))) = (serde_json::from_str(a), serde_json::from_str(b)) else {
-        return a == b;
-    };
-    let within = |x: &serde_json::Map<String, Value>, y: &serde_json::Map<String, Value>| {
-        x.iter().all(|(field, value)| y.get(field) == Some(value))
-    };
-    within(&a, &b) || within(&b, &a)
+/// A field path as this build writes it. A port's key from before ports had protocols names it by
+/// its number alone (`k:{"port":53}`): it is given the protocol of the live port with that number
+/// (TCP when it has none), so an owner's paths and the paths a config sets compare exactly.
+fn renamed(object: &Value, at: &Path) -> Path {
+    let mut here = object;
+    let mut out = Path::with_capacity(at.len());
+    for step in at {
+        if let Some(field) = step.strip_prefix("f:") {
+            here = here.get(field).unwrap_or(&Value::Null);
+            out.push(step.clone());
+            continue;
+        }
+        let key = step.strip_prefix("k:").and_then(|key| serde_json::from_str::<Value>(key).ok());
+        let Some(Value::Object(mut key)) = key else {
+            here = &Value::Null;
+            out.push(step.clone());
+            continue;
+        };
+        let items: &[Value] = here.as_array().map_or(&[][..], Vec::as_slice);
+        if !key.contains_key("protocol")
+            && let Some(by) = ["port", "containerPort"].into_iter().find(|by| key.contains_key(*by))
+        {
+            let protocol = items.iter().find(|item| item[by] == key[by]).map_or("TCP", protocol);
+            key.insert("protocol".into(), protocol.into());
+        }
+        let key = Value::Object(key);
+        here = items.iter().find(|item| matches_key(item, &key)).unwrap_or(&Value::Null);
+        out.push(format!("k:{key}"));
+    }
+    out
 }
 
-/// Whether two field paths name one field: each step the same, an item's key by [`same_item_key`].
-fn same_path(a: &[String], b: &[String]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x == y
-                || match (x.strip_prefix("k:"), y.strip_prefix("k:")) {
-                    (Some(x), Some(y)) => same_item_key(x, y),
-                    _ => false,
-                }
+/// Whether an item has the fields of a key; an item with no protocol is TCP, as a port is.
+fn matches_key(item: &Value, key: &Value) -> bool {
+    key.as_object().is_some_and(|key| {
+        key.iter().all(|(field, want)| match item.get(field) {
+            Some(have) => have == want,
+            None => field.as_str() == "protocol" && want.as_str() == Some("TCP"),
         })
+    })
 }
 
 /// The fields `value` sets, each by its path: a field with a value of its own (a scalar, an
@@ -1961,8 +1979,9 @@ fn managers(object: &Value) -> Vec<Manager> {
     let entries = object.pointer("/metadata/managedFields").and_then(Value::as_array);
     let entry = |entry: &Value| {
         let text = |field: &str| entry[field].as_str().unwrap_or_default().to_string();
-        let mut fields = BTreeSet::new();
-        owned(&entry["fieldsV1"], &mut Vec::new(), &mut fields);
+        let mut paths = BTreeSet::new();
+        owned(&entry["fieldsV1"], &mut Vec::new(), &mut paths);
+        let fields: BTreeSet<Path> = paths.iter().map(|at| renamed(object, at)).collect();
         let (name, version, time) = (entry["manager"].as_str()?.to_string(), text("apiVersion"), text("time"));
         Some(Manager {
             name,
@@ -2060,14 +2079,7 @@ fn unset(value: &mut Value, path: &[String]) -> bool {
         (Value::Array(items), Some(("k", key))) => {
             let key: Value = serde_json::from_str(key).unwrap_or_default();
             // (A port with no protocol is TCP, as its key says.)
-            let named = |item: &Value| {
-                key.as_object().is_some_and(|key| {
-                    key.iter().all(|(by, is)| match item.get(by) {
-                        Some(have) => have == is,
-                        None => by == "protocol" && is.as_str() == Some("TCP"),
-                    })
-                })
-            };
+            let named = |item: &Value| matches_key(item, &key);
             if let Some(at) = items.iter().position(named)
                 && unset(&mut items[at], rest)
             {
@@ -2096,21 +2108,31 @@ fn shielded(at: &Path, others: &[&Manager]) -> bool {
 
 /// The items of a list that go whole when `who` drops them: an item (its key is in the path) that
 /// `who` alone set, all of whose fields `who` now leaves out, and that the config does not keep.
-fn whole_items(mine: &BTreeSet<Path>, gone: &[&Path], sets: &BTreeMap<Path, Value>, others: &[&Manager]) -> Vec<Path> {
+fn whole_items(
+    mine: &BTreeSet<Path>,
+    dropped: &[&Path],
+    sets: &BTreeMap<Path, Value>,
+    under: &BTreeSet<Path>,
+    others: &[&Manager],
+) -> Vec<Path> {
+    let dropped: BTreeSet<&Path> = dropped.iter().copied().collect();
     let mut whole: Vec<Path> = Vec::new();
-    for at in gone {
+    for at in &dropped {
         for end in 1..=at.len() {
             let item = &at[..end];
             let keyed = item.last().is_some_and(|step| step.starts_with("k:"));
             if !keyed || whole.iter().any(|known| known.as_slice() == item) {
                 continue;
             }
-            let here = |path: &&Path| path.starts_with(item);
-            let mut own = mine.iter().filter(here).peekable();
+            // (The paths under an item are one run of the sorted set, so each is found from its start.)
+            let mut own = mine.range(item.to_vec()..).take_while(|path| path.starts_with(item)).peekable();
             let alone = own.peek().is_some()
-                && own.all(|path| gone.contains(&path))
-                && !sets.keys().any(|path| path.len() >= item.len() && same_path(&path[..item.len()], item))
-                && !others.iter().any(|other| other.fields.iter().any(|path| path.starts_with(item)));
+                && own.all(|path| dropped.contains(path))
+                && !under.contains(item)
+                && !sets.contains_key(item)
+                && !others
+                    .iter()
+                    .any(|other| other.fields.range(item.to_vec()..).next().is_some_and(|path| path.starts_with(item)));
             if alone {
                 whole.push(item.to_vec());
             }
@@ -2149,9 +2171,16 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     let before = all.iter().position(|manager| manager.name == who);
     let mine = before.map(|at| all[at].fields.clone()).unwrap_or_default();
     let others: Vec<&Manager> = all.iter().filter(|other| other.name != who).collect();
+    // (A path that a set path lies under is not gone: a leaf that became a mapping, or a whole
+    // list owned as one field that is now set item by item, is still set.)
+    let under: BTreeSet<Path> = sets
+        .keys()
+        .flat_map(|set| (1..set.len()).map(move |end| set[..end].to_vec()))
+        .collect();
     let mut gone: Vec<&Path> = mine
         .iter()
-        .filter(|at| !sets.keys().any(|set| same_path(set, at)) && !others.iter().any(|other| other.fields.contains(*at)))
+        .filter(|at| !sets.contains_key(*at) && !under.contains(*at))
+        .filter(|at| !others.iter().any(|other| other.fields.contains(*at)))
         .filter(|at| !shielded(at, &others))
         .collect();
     gone.sort_by_key(|at| std::cmp::Reverse(at.len()));
@@ -2159,7 +2188,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     patched(&mut object, config, true, true);
     // (An item that goes whole goes first: its key is found while it is whole, and no field of it
     // is then left to look for by a key that a removal has just taken out.)
-    let whole = whole_items(&mine, &gone, &sets, &others);
+    let whole = whole_items(&mine, &gone, &sets, &under, &others);
     for item in &whole {
         unset(&mut object, item);
     }
@@ -5980,6 +6009,70 @@ spec: {role: writer, subjects: [carol]}
         let old: Value = serde_json::from_str(&text).unwrap();
         let again = apply(Some(old), config.clone(), "m", "v1", false).unwrap();
         assert_eq!(again["spec"]["ports"], config["spec"]["ports"], "{again}");
+    }
+
+    /// The object as an apply before ports had protocols left it: no port key says its protocol.
+    fn before_protocols(object: &Value) -> Value {
+        let text = object.to_string().replace(r#",\"protocol\":\"TCP\""#, "").replace(r#",\"protocol\":\"UDP\""#, "");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Ownership of ports from before they had protocols, as the one kind of field it was: a
+    /// whole list owned as one field keeps both protocols, and a port keyed as it was stays
+    /// one manager's to drop (or to keep) when another manager owns it too.
+    #[test]
+    fn an_apply_from_before_ports_had_protocols_owns_them_as_it_did() {
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" }, "spec": { "ports": ports } });
+        let both = json!([{ "name": "dns", "port": 53, "protocol": "UDP" }, { "name": "dns-tcp", "port": 53, "protocol": "TCP" }]);
+        // Stored by an apply that owned the whole list as one field, with TCP alone in it.
+        let live = json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": { "name": "dns", "managedFields": [{ "manager": "m", "operation": "Apply", "apiVersion": "v1",
+                "time": "2001-01-01T00:00:00Z", "fieldsType": "FieldsV1", "fieldsV1": { "f:spec": { "f:ports": {} } } }] },
+            "spec": { "ports": [{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }] },
+        });
+        let next = apply(Some(live), svc(both.clone()), "m", "v1", false).unwrap();
+        let ports = next["spec"]["ports"].as_array().unwrap();
+        assert!(ports.len() == 2 && both.as_array().unwrap().iter().all(|port| ports.contains(port)), "{next}");
+
+        // Two managers, both of port 80 from before ports had protocols.
+        let http = |target: u16| svc(json!([{ "name": "http", "port": 80, "targetPort": target }, { "name": "other", "port": 81 }]));
+        let a = apply(None, http(8080), "a", "v1", false).unwrap();
+        let ab = apply(Some(a), http(8080), "b", "v1", false).unwrap();
+        let old = before_protocols(&ab);
+        // (a drops port 80 and keeps 81: b still owns it, so it stays)
+        let dropped = apply(Some(old.clone()), svc(json!([{ "name": "other", "port": 81 }])), "a", "v1", false).unwrap();
+        assert!(
+            dropped["spec"]["ports"].as_array().unwrap().contains(&json!({ "name": "http", "port": 80, "targetPort": 8080 })),
+            "{dropped}"
+        );
+        // (a changes port 80's target: b owns it at 8080, so that is a conflict)
+        let changed = apply(Some(old), http(9090), "a", "v1", false).unwrap_err();
+        assert!(changed.why.contains("conflict with \"b\""), "{}", changed.why);
+    }
+
+    /// A field that goes from a leaf to a mapping (an `emptyDir` that gains a medium) is the new
+    /// field's: the old leaf is not gone, because a path set lies under it.
+    #[test]
+    fn a_leaf_that_gains_fields_is_kept() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let first = apply(None, pod(json!({})), "m", "v1", false).unwrap();
+        let next = apply(Some(first), pod(json!({ "medium": "Memory" })), "m", "v1", false).unwrap();
+        assert_eq!(next["spec"]["volumes"], json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]), "{next}");
+    }
+
+    /// A port from before protocols that was UDP alone, and is now TCP alone, is the UDP port
+    /// that goes: its old key names the item by number, and the live item says it is UDP.
+    #[test]
+    fn an_old_udp_port_changed_to_tcp_is_replaced() {
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "dns" }, "spec": { "ports": ports } });
+        let udp = apply(None, svc(json!([{ "name": "dns", "port": 53, "protocol": "UDP" }])), "m", "v1", false).unwrap();
+        let old = before_protocols(&udp);
+        let tcp = apply(Some(old), svc(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])), "m", "v1", false).unwrap();
+        assert_eq!(tcp["spec"]["ports"], json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]), "{tcp}");
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
