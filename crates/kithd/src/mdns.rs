@@ -247,6 +247,12 @@ fn join(fd: &impl AsFd, link: &Link) -> bool {
     setsockopt(fd, IpAddMembership, &IpMembershipRequest::new(GROUP, Some(link.addr))).is_ok()
 }
 
+/// The interface names `--mdns-interface` gives, without the empty ones: an empty value names none,
+/// so it is every interface, as none given is (`KITH_MDNS_INTERFACE=` is an empty value).
+fn named(only: Vec<String>) -> Vec<String> {
+    only.into_iter().filter(|name| !name.is_empty()).collect()
+}
+
 /// The interfaces that are up, carry multicast, have an IPv4 address and are not the loopback or
 /// a tunnel (the mesh's WireGuard is one: its peers are asked for names by other means); of
 /// those, only the ones in `only` when it names any (`--mdns-interface`).
@@ -361,6 +367,7 @@ async fn serve(
 /// Answer for the LAN names of the store's Services, until `stopping`: on every interface that
 /// qualifies, or only on those `only` names when it names any.
 pub async fn run(shared: Arc<Shared>, only: Vec<String>, stopping: watch::Receiver<bool>) {
+    let only = named(only);
     let Some(cluster) = &shared.cluster else { return };
     let prefix = crate::mesh::prefix(&cluster.me.ca);
     let opened = open(PORT)
@@ -681,6 +688,15 @@ mod tests {
         let mut limit = fresh();
         assert!((0..1000).all(|_| reply(&other, PORT, &links, &set, &mut limit, start).is_none()));
         assert!(reply(&ask, PORT, &links, &set, &mut limit, start).is_some());
+    }
+
+    /// An empty `KITH_MDNS_INTERFACE` names no interface, so it is every interface, as none given is
+    /// (T-1351); an empty name among others is dropped.
+    #[test]
+    fn mdns_an_empty_interface_name_is_no_name() {
+        assert!(named(vec![String::new()]).is_empty());
+        assert_eq!(named(vec!["enp3s0".into(), String::new()]), ["enp3s0"]);
+        assert!(named(Vec::new()).is_empty());
     }
 
     /// Named interfaces narrow the links; a name no interface has leaves none (never all).
