@@ -73,6 +73,16 @@ pub fn prefix(ca: &str) -> Ipv6Addr {
 
 /// The key in `path`.
 pub(crate) fn read_key(path: &std::path::Path) -> std::io::Result<Key> {
+    use std::os::unix::fs::MetadataExt;
+    // (With `--split` the serving part may make files in this directory, and not take root's away:
+    // one of its own under a key's name is no key of this node's. A link counts as what it is.)
+    let made = std::fs::symlink_metadata(path)?.uid();
+    if made == crate::confine::SERVING_ID && !crate::split::serving() {
+        return Err(std::io::Error::other(format!(
+            "{} was made by kithd's serving part: it is no key of the mesh (take it away)",
+            path.display()
+        )));
+    }
     let text = std::fs::read_to_string(path)?;
     key_of(text.trim()).ok_or_else(|| std::io::Error::other(format!("{} is not a key", path.display())))
 }
@@ -84,8 +94,14 @@ pub(crate) fn write_key(path: &std::path::Path, key: &Key) -> std::io::Result<()
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let new = path.with_extension("new");
+    // (A file of its own, never what is at that name: what a write that was cut short left goes, and
+    // a link the serving part put there is not followed.)
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    let mut file = options.write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+    let mut file = options.write(true).create_new(true).mode(0o600).open(&new)?;
     file.write_all(hex(key).as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&new, path)?;
@@ -886,7 +902,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
         if !said && let Err(e) = say(&shared, &node, "mesh", mine).await {
             eprintln!("kithd: mesh: telling the cluster this node's key: {e}");
         }
-        let forwards = || std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding");
+        let forwards = || std::fs::read_to_string(crate::split::proc("sys/net/ipv6/conf/all/forwarding"));
         if edge && !warned && forwards().is_ok_and(|on| on.trim() == "0") {
             warned = true;
             eprintln!(

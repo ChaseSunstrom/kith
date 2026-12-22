@@ -6,8 +6,11 @@
             # held to what it says: `kithd confine-probe DIR` (an exec unit, so as root) opens a
             # listener and a file in DIR, confines itself as the serving part does, then reads its own
             # status and mountinfo and tries what it must not do. With the filter, and with
-            # --no-filter (which leaves the filter alone and nothing else). Then kithd is killed
-            # with a pod running: it is started again, and the pod's process is the same.
+            # --no-filter (which leaves the filter alone and nothing else). The live serving part has the
+            # same status. Then each of the two processes is killed with a pod running: both are started
+            # again, and the pod's process is the same.
+            # Last the machine starts without the flag, and with it again: what the pod keeps in its
+            # Volume, written by an exec in it each time, is there in both.
             cat >"$work/apply.json" <<EOF
 [{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"confined"},"spec":{"retries":0,"template":{"exec":[
   {"name":"probe","command":["/proc/1/exe","confine-probe","/var/lib/kith/confined"]}]}}},
@@ -15,8 +18,11 @@
   {"name":"probe","command":["/proc/1/exe","confine-probe","/var/lib/kith/unfiltered","--no-filter"]}]}}},
  {"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"holding"},"spec":{"retries":0,"template":{"exec":[
   {"name":"probe","command":["/proc/1/exe","confine-probe","/var/lib/kith/holding","--hold-dir"]}]}}},
+ {"apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"ticks"},"spec":{"node":"n1","path":"ticks"}},
  {"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"ticker"},"spec":{"replicas":1,"template":{"pod":true,"containers":[
-  {"name":"tick","image":"kith.test/pod:1","command":["/bin/pod","tick"]}]}}}]
+  {"name":"tick","image":"kith.test/pod:1","command":["/bin/pod","tick"],"volumeMounts":[{"volume":"ticks","path":"/data"}]}]}}},
+ {"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"short"},"spec":{"replicas":1,"template":{"pod":true,"containers":[
+  {"name":"tick","image":"kith.test/pod:1","command":["/bin/pod","tick","3"]}]}}}]
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the probes and the pod were not applied"
             # JOB: what its probe said, one line each, with the tabs of the kernel's text spaces.
@@ -70,7 +76,28 @@ EOF
             [ "$(grep -o 'confine: status Seccomp: [0-9]' "$work/unfiltered.said" | cut -d ' ' -f 4)" = 0 ] || fail "unfiltered: a filter is on with --no-filter"
             grep -q 'confine: filter off' "$work/unfiltered.said" || fail "unfiltered: it did not say the filter is off"
             echo "vm.sh: the confined process: $(grep -o 'confine: \(setuid\|capability\|disk\|mount\|filter\|clone3\|clone\|ioctl\|socket\|procs\|proc-global\) [a-z]*' "$work/confined.said" | cut -d ' ' -f 2- | tr '\n' ';')" >&2
-            # kithd ended under a pod (--split): it is started again, and the pod goes on as the same process.
+            # The live serving part, which answered all of the above: the same words of the kernel's.
+            said_in "$work/n1.log" 'kithd: two processes (--split): the serving part is confined' || fail "kithd is not two processes: $(grep -a 'split' "$work/n1.log" | tail -n 5)"
+            cat >"$work/apply.json" <<EOF
+[{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"live"},"spec":{"retries":0,"template":{"exec":[
+  {"name":"status","command":["/var/lib/kith/tools/pod","status","kithd-serving"]}]}}}]
+EOF
+            any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that reads the serving part's status was not applied"
+            waited=0
+            until probed live | grep -q 'status: Seccomp:'; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 120 ] || fail "no process kithd-serving was found: $(probed live | head -n 20) $(units Job live)"
+                sleep 1
+            done
+            probed live >"$work/live.said"
+            for held in 'Uid: 4100 4100 4100 4100' 'Gid: 4100 4100 4100 4100' 'CapInh: 0000000000000000' \
+                'CapPrm: 0000000000000000' 'CapEff: 0000000000000000' 'CapBnd: 0000000000000000' \
+                'CapAmb: 0000000000000000' 'NoNewPrivs: 1' 'Seccomp: 2' 'parent: kithd'; do
+                grep -q "status: $held" "$work/live.said" || fail "the live serving part: not '$held': $(grep 'status: ' "$work/live.said" | tr '\n' ';')"
+            done
+            ! grep 'status: Groups:' "$work/live.said" | grep -q '[0-9]' || fail "the live serving part kept a group: $(grep 'status: Groups' "$work/live.said")"
+            # The root part killed under a pod: both are started again, and the pod goes on as the same process.
+            # (What kills runs on for a while: one that ended while no kithd ran is run again, and would kill again.)
             said() { any GET "/v1/logs/$1/default/$2${3:+?unit=$3}" 2>/dev/null; }
             waited=0
             until [ "$(said Workload ticker tick | grep -o 'tick [0-9]*' | wc -l)" -ge 3 ]; do
@@ -78,12 +105,20 @@ EOF
                 [ "$waited" -lt 300 ] || fail "the pod did not tick: $(said Workload ticker tick)"
                 sleep 1
             done
+            # A container that ends is started again, and its log goes on: the serving part opens again what
+            # is its container's user's by then.
+            waited=0
+            until [ "$(said Workload short tick | grep -o 'tick: process' | wc -l)" -ge 2 ]; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 120 ] || fail "a container that ended was not started again into its log: $(units Workload short) $(said Workload short tick)"
+                sleep 1
+            done
             before=$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')
             [ "$(printf '%s\n' "$before" | wc -l)" = 1 ] || fail "the pod did not say once which process it is: $before"
             booted=$(grep -ac 'Kernel command line' "$work/n1.log")
             cat >"$work/apply.json" <<EOF
 [{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"strike"},"spec":{"retries":0,"template":{"exec":[
-  {"name":"kill","command":["/var/lib/kith/tools/pod","kill","1","0"]}]}}}]
+  {"name":"kill","command":["/var/lib/kith/tools/pod","kill","1","30"]}]}}}]
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that kills kithd was not applied"
             waited=0
@@ -105,35 +140,89 @@ EOF
                 sleep 1
             done
             [ "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" = "$before" ] || fail "the pod's process was not the same after kithd was killed"
-            # The root part ended alone (the test build's hook: a file in the state directory closes the
-            # serving part's end of the socket): kithd ends with it, and the keeper starts both again.
+            # The serving part killed alone: the root part ends with it, and the keeper starts both again.
+            [ "$(said_count "$work/n1.log" 'kithd: two processes (--split): the serving part is confined' G)" -ge 2 ] || fail "kithd was not two processes again after it was killed"
             ends=$(said_count "$work/n1.log" 'kithd: init: kithd ended' G)
             cat >"$work/apply.json" <<EOF
-[{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"endroot"},"spec":{"retries":0,"template":{"exec":[
-  {"name":"put","command":["/var/lib/kith/tools/pod","put","/var/lib/kith/end-root-part","now"]}]}}}]
+[{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"strikeserving"},"spec":{"retries":0,"template":{"exec":[
+  {"name":"kill","command":["/var/lib/kith/tools/pod","kill","1","30","kithd-serving"]}]}}}]
 EOF
-            any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that ends the root part was not applied"
+            any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that kills the serving part was not applied"
             waited=0
             until [ "$(said_count "$work/n1.log" 'kithd: init: kithd ended' G)" -gt "$ends" ]; do
                 waited=$((waited + 1))
-                [ "$waited" -lt 1200 ] || fail "kithd did not end with its root part: $(grep -a 'root part' "$work/n1.log" | tail -n 3)"
+                [ "$waited" -lt 1200 ] || fail "kithd did not end with its serving part: $(grep -a 'serving part' "$work/n1.log" | tail -n 3)"
                 sleep 0.1
             done
-            said_in "$work/n1.log" 'kithd: the root part ended: ending, to start both parts again' || fail "kithd ended, but not as the root part's end: $(grep -a 'kithd' "$work/n1.log" | tail -n 5)"
+            said_in "$work/n1.log" 'kithd: the serving part ended (signal: 9' || fail "kithd ended, but not as the serving part's end: $(grep -a 'kithd' "$work/n1.log" | tail -n 5)"
             ended=$(date +%s%N)
             until patience=1 api 1 GET /v1/resources >/dev/null 2>&1; do
-                [ $(($(date +%s%N) - ended)) -lt 30000000000 ] || fail "kithd did not serve again within 30 s of its root part's end"
+                [ $(($(date +%s%N) - ended)) -lt 30000000000 ] || fail "kithd did not serve again within 30 s of its serving part's end"
                 sleep 0.05
             done
-            [ "$(grep -ac 'Kernel command line' "$work/n1.log")" = "$booted" ] || fail "the machine restarted when the root part ended"
+            [ "$(grep -ac 'Kernel command line' "$work/n1.log")" = "$booted" ] || fail "the machine restarted when the serving part ended"
             ticks=$(said Workload ticker tick | grep -o 'tick [0-9]*' | tail -n 1 | cut -d ' ' -f 2)
             waited=0
             until [ "$(said Workload ticker tick | grep -o 'tick [0-9]*' | tail -n 1 | cut -d ' ' -f 2)" -gt "$ticks" ] 2>/dev/null; do
                 waited=$((waited + 1))
-                [ "$waited" -lt 60 ] || fail "the pod did not tick on after the root part ended"
+                [ "$waited" -lt 60 ] || fail "the pod did not tick on after the serving part ended"
                 sleep 1
             done
-            [ "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" = "$before" ] || fail "the pod's process was not the same after the root part ended"
+            [ "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" = "$before" ] || fail "the pod's process was not the same after the serving part ended"
+            # A program run in the pod, which counts in its Volume how often it was run. (By a kith with TLS to a
+            # node, which the plain one has not: in a folder of its own.)
+            cargo build -q --manifest-path "$root/Cargo.toml" --target-dir "$root/target/remote" -p kith-cli --features remote >&2 || fail "no kith with TLS to a node"
+            mkdir -p "$work/root"
+            cp "$work/ca.pem" "$work/root/ca.crt" && cp "$work/cert.pem" "$work/root/root.crt"
+            (umask 077 && cp "$work/key.pem" "$work/root/root.key")
+            counts() { # STEP: the exec's answer, asked until the pod is there to run it in
+                waited=0
+                until counted=$("$root/target/remote/debug/kith" --server "127.0.0.1:$((port + 1))" --identity "$work/root" exec ticker-0 -- /bin/pod count /data 2>&1) && [ -n "$counted" ]; do
+                    waited=$((waited + 1))
+                    [ "$waited" -lt 120 ] || fail "nothing ran in the pod: $counted $(units Workload ticker)"
+                    sleep 1
+                done
+                case $counted in
+                *": step $1") echo "vm.sh: an exec in the pod says: $counted" >&2 ;;
+                *) fail "the pod's Volume is not as it was left: not step $1: $counted" ;;
+                esac
+            }
+            counts 1
+            # (What killed kithd is over: a start of the machine would run it again.)
+            for job in strike strikeserving; do
+                api 1 DELETE "/v1/resources/Job/default/$job" >/dev/null || fail "the Job $job was not deleted"
+            done
+            # MORE: the machine stopped as by its power button, and started with these arguments.
+            again() {
+                echo 'sendkey ctrl-alt-delete' | socat - "unix-connect:$work/keys1" >/dev/null || fail "QEMU's monitor of n1 did not answer"
+                waited=0
+                until said_in "$work/n1.log" 'reboot: Restarting system'; do
+                    waited=$((waited + 1))
+                    [ "$waited" -lt 600 ] || fail "kithd did not restart the machine when told: $(tail -n 5 "$work/n1.log")"
+                    sleep 0.2
+                done
+                ! grep -a 'the serving part has not stopped' "$work/n1.log" || fail "the serving part was killed for not stopping"
+                echo quit | socat - "unix-connect:$work/keys1" >/dev/null 2>&1 || true
+                # shellcheck disable=SC2086 # (a list)
+                wait $vms || true
+                cp "$work/n1.log" "$work/n1-before-$2.log"
+                vms='' more=$1
+                node 1 --claim
+                waited=0
+                until api 1 GET /v1/resources >/dev/null 2>&1; do
+                    waited=$((waited + 1))
+                    [ "$waited" -lt 300 ] || fail "n1 did not serve with '$1': $(tail -n 5 "$work/n1.log")"
+                    sleep 1
+                done
+            }
+            two='kithd: two processes (--split): the serving part is confined'
+            again --mesh one
+            counts 2
+            ! said_in "$work/n1.log" "$two" || fail "kithd is two processes with no --split"
+            again '--mesh --split' two
+            counts 3
+            said_in "$work/n1.log" "$two" || fail "kithd is not two processes again: $(grep -a 'split' "$work/n1.log" | tail -n 5)"
+            [ -n "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" ] || fail "the pod says nothing to the log after the way there and back"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
-            echo "vm.sh: ok: one node with --split: the confined process holds uid and gid 4100, no capability in any set, no_new_privs, a filter, its own state directory's mount alone (a root of proc and var); setuid, a capability, the node's disk, a mount, a namespace made by clone, clone3 and TIOCSTI refused; kithd killed under a pod, and its root part ended alone: started again each time, the pod the same process" >&2
+            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace made by clone, clone3 and TIOCSTI are refused to it; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; started without the flag and with it again, an exec in the pod found its Volume as it left it" >&2
             exit 0

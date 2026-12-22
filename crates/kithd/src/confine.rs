@@ -1,11 +1,13 @@
 //! The serving part's confinement (docs/adr-privilege.md, "The serving part"): what it still
-//! reaches once its listeners and its store are open is its own state directory, and nothing that
-//! makes the machine different.
+//! reaches is its own state directory, and nothing that makes the machine different.
 //!
-//! WHAT HOLDS TODAY: the confinement is built and held to what it says by `kithd confine-probe`
-//! (a test build, ci/vm/privilege.sh) and by the unit tests. NO LIVE SERVING PART IS CONFINED: the
-//! root part is still a thread of kithd, and `--split` does not yet start a serving process that
-//! calls [`serving`]. This module is in no release build.
+//! WHO CALLS IT: with `--split`, the serving part, as the first thing it does (`split.rs`): before
+//! an argument is read, a file of the store opened or a port listened on. What it is to have open
+//! that it could not open itself, the root part gives it. `kithd confine-probe` (a test build,
+//! ci/vm/privilege.sh) does the same steps on itself and tries what must fail.
+//!
+//! Besides the state directory the serving part is shown what [`System::shows`] lists, read only,
+//! no device of it to be opened and no program run (the probe is shown nothing).
 //!
 //! The steps are [`Steps`], run by [`serving`] in this order, each after the one before: a mount
 //! namespace holding only the state directory (no exec) and a `/proc` of its own that shows its own
@@ -30,14 +32,6 @@
 //! `kithd confine-probe DIR` is the process this is held to: it opens a listener and a file in `DIR`
 //! as root, confines itself, then says what it is (its status, its mounts) and what it still can do.
 //! (ci/vm/privilege.sh reads it.)
-#![cfg_attr(
-    not(feature = "confine-probe"),
-    allow(
-        dead_code,
-        reason = "the steps are run by the probe build alone until the serving process calls them"
-    )
-)]
-
 use std::path::{Path, PathBuf};
 
 /// The user and group id the serving part runs as: owner of its state directory, and of nothing else.
@@ -182,7 +176,20 @@ fn alone(threads: usize) -> Result<(), String> {
 }
 
 /// The steps on this process.
-pub struct System;
+#[derive(Default)]
+pub struct System {
+    /// What of the node is shown beside the state directory: each a directory or a file, and where
+    /// it is seen. Read only, `nosuid`, `nodev`, `noexec`; only that mount, not what is mounted below
+    /// it. One that is not there is left out.
+    pub shows: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Whether each place of `shows` comes before the ones that lie in it, so that no mount made later
+/// hides an earlier one.
+fn in_order(shows: &[(PathBuf, PathBuf)]) -> bool {
+    let hidden = |n: usize| shows[n + 1..].iter().any(|(_, later)| shows[n].1.starts_with(later));
+    !(0..shows.len()).any(hidden)
+}
 
 /// Where the new root is made, on the node's `/run` (a tmpfs, so what is left of it is a directory).
 const ROOT: &str = "/run/kith-serving";
@@ -221,6 +228,30 @@ impl Steps for System {
             std::fs::create_dir_all(&to).map_err(|e| said("a mount point")(&e))?;
             Ok(to)
         };
+        // What it is shown of the node, before the state directory (which may lie in one of these).
+        if !in_order(&self.shows) {
+            return Err("what is shown of the node hides another part of it".into());
+        }
+        let mut shown = Vec::new();
+        for (from, at) in &self.shows {
+            let Ok(meta) = std::fs::metadata(from) else { continue };
+            let to = root.join(plain(at)?);
+            let what = format!("showing {}", from.display());
+            // (A place there already is one of a mount before this one: `/sys/fs/cgroup` in `/sys`.)
+            if !to.exists() {
+                let made = match meta.is_dir() {
+                    true => std::fs::create_dir_all(&to),
+                    false => std::fs::create_dir_all(to.parent().unwrap_or(root))
+                        .and_then(|()| std::fs::File::create_new(&to).map(drop)),
+                };
+                made.map_err(|e| said(&what)(&e))?;
+            }
+            // (By the path as it resolves: `/etc/resolv.conf` may be a link, and a mount is made on a file.)
+            mount(Some(from), &to, none, MsFlags::MS_BIND, none).map_err(|e| said(&what)(&e))?;
+            let again = MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | flags;
+            mount(none, &to, none, again, none).map_err(|e| said(&what)(&e))?;
+            shown.push(at);
+        }
         // The state directory, the tree of it (what is mounted under it too: nothing).
         let to = made(keep)?;
         mount(Some(keep), &to, none, MsFlags::MS_BIND | MsFlags::MS_REC, none).map_err(|e| said("bind")(&e))?;
@@ -254,11 +285,15 @@ impl Steps for System {
         let ro = MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | flags;
         mount(none, "/", none, ro, none).map_err(|e| said("read only")(&e))?;
         let seen = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| said("mountinfo")(&e))?;
-        match lacking(&seen, keep, &["nosuid", "nodev", "noexec"]) {
-            None => Ok(()),
-            Some(line) => Err(format!(
+        if let Some(line) = lacking(&seen, keep, &["nosuid", "nodev", "noexec"]) {
+            return Err(format!(
                 "at the end the state directory's mount is not nosuid,nodev,noexec: {line}"
-            )),
+            ));
+        }
+        let held = |at: &&PathBuf| lacking(&seen, at, &["ro", "nosuid", "nodev", "noexec"]);
+        match shown.iter().find_map(held) {
+            Some(line) => Err(format!("what is shown of the node is not read only: {line}")),
+            None => Ok(()),
         }
     }
 
@@ -332,7 +367,7 @@ pub fn probe_shim() {
     let store = || std::fs::File::create(state.join("store")).map_err(|e| format!("the store: {e}"));
     let done = given
         .map_err(|e| format!("the state directory's owner: {e}"))
-        .and_then(|()| serving(&mut System, &plan, listeners, store));
+        .and_then(|()| serving(&mut System::default(), &plan, listeners, store));
     if let Some(dir) = hold {
         // (Refused, with the directory still open and nothing done: not a half-made confinement.)
         let refused = matches!(&done, Err(e) if e.contains("holds directories open"));

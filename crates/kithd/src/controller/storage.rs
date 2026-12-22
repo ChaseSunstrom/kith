@@ -48,6 +48,9 @@ const NEAR: u64 = 64 << 10;
 /// and is mounted to hold them (`-O quota,project`, `prjquota`), and kithd is root, who puts
 /// a pod's directories in its project. Elsewhere what a pod wrote is counted every 10 s.
 pub fn held_at_write(state: &Path) -> bool {
+    if let Some(told) = crate::split::told() {
+        return told.held;
+    }
     nix::unistd::getuid().is_root() && kith_dm_sys::projects_held(state)
 }
 
@@ -128,6 +131,9 @@ impl Projects {
     /// holds nothing yet. Done before each of its containers starts, so what it starts with
     /// is held.
     pub fn give(&mut self, pod: &str, limit: Option<u64>) -> std::io::Result<u32> {
+        if crate::split::serving() {
+            return crate::root_part::more::project(pod, limit);
+        }
         let dir = crate::files::of(&self.state, pod)?;
         let had = kith_dm_sys::project(&dir)?.0;
         let id = match had {
@@ -397,6 +403,9 @@ pub fn unlinked(pids: &[u32], roots: &[PathBuf], until: Until) -> (u64, bool) {
 /// Moves the directory `scratch` aside, to a new name beside it (`scratch.N`): what is made at
 /// `scratch` next is empty. False when there is none.
 pub fn aside(scratch: &Path) -> bool {
+    if crate::split::serving() {
+        return crate::root_part::more::aside(scratch.parent(), false);
+    }
     std::fs::rename(scratch, scratch_name(scratch)).is_ok()
 }
 
@@ -415,6 +424,10 @@ fn scratch_name(near: &Path) -> PathBuf {
 /// leftovers in `replicas/` make their levels beside the directory they remove: those trees are
 /// set aside in `gone/` and removed by `files::remove_gone`, not this.)
 pub fn sweep(replica: &Path, stop: &AtomicBool) {
+    if crate::split::serving() {
+        crate::root_part::more::aside(Some(replica), true);
+        return;
+    }
     sweep_until(replica, &|| stop.load(Ordering::Relaxed));
 }
 
@@ -445,6 +458,9 @@ fn sweep_until(replica: &Path, halted: &dyn Fn() -> bool) {
 /// keep open after deleting them, each within `SPELL`. It removes nothing: a scratch set aside
 /// is the sweep's (`sweep`, a job of its own), so a huge one holds no pod's count.
 pub fn measure(mut pod: Pod, roots: &[PathBuf], cgroups: &[PathBuf], stop: &AtomicBool) -> Pod {
+    if crate::split::serving() {
+        return crate::root_part::more::measured(pod, cgroups);
+    }
     // (Asked of the root part, which reads the project's numbers of the state disk it holds.)
     let usage = pod.held.then(|| crate::root_part::usage(&pod.id)).flatten();
     pod.held = usage.is_some();

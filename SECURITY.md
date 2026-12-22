@@ -543,7 +543,7 @@ Only the newest version is fixed. There are no security releases of older ones.
   the mount of an encrypted Volume), and a share, a backup, a replica, the volume files, an
   image and the controller's check read and write its contents through that held
   descriptor. A container's start works from the held descriptor too: the controller hands
-  it to the runtime (over the socket, in `--split`), which as root mounts, gives and binds
+  it to the runtime (with `--split` the root part opens it itself), which as root mounts, gives and binds
   the volume from it and never names the path again, so swapping the directory for a link
   after it is opened gets no bind or chown of what the link points at; the chown does not
   follow a link and leaves a file with another hard link alone (the start logs how many
@@ -627,20 +627,26 @@ The nested kithd shares the node's network, so its registry port meets the node'
 
 ## What splitting kithd in two would and would not change
 
-Design in `docs/adr-privilege.md` (T-0334). Built today: the node's own policy and the
-typed request list's seam (`crates/kithd/src/root_part.rs`, for listeners, pods and the mesh), in one
-process. There is no second process yet, so everything below is what the split is for,
-not what a node has. **No part of a live node is confined today.** The confinement the serving part
-will take is built (T-0811, `crates/kithd/src/confine.rs`: its own mount namespace holding only its
-state directory, no exec, with a `/proc` that shows its own process alone; a user and group that are
-not 0, no capability in any set, `no_new_privs`, a seccomp allow-list last) and held to what it says
-by a probe, `kithd confine-probe`, in a test build that no release has (`sh ci/vm.sh --test privilege`),
-and not applied to the serving part, which is a thread of the root part's process; `--split` is off by
-default, and until the two are processes a node has none of it. What stays open when it is applied: the
-serving part shares the node's network namespace, so it reaches the host's loopback and every abstract
-`AF_UNIX` socket (a `CLONE_NEWNET` after its listeners are open would close that if it makes no outbound
-connection; not done). The filter can be left out alone (`--no-filter`, on the probe only today, for
-a call the list lacks); without it a hole in the serving part has every system call its user may make.
+**A node has this only where it is started with `kithd --split`, which is off by default; without the
+flag kithd is one process with root, and nothing of it is confined.** The design, and what is built of
+it, is `docs/adr-privilege.md`; what a node does not do with the flag is in the
+[access guide](docs/guide/access.md#kithd-as-two-processes).
+
+With it the part that reads the network is a process of its own (`crates/kithd/src/split.rs`), confined
+before it reads an argument or opens a listener (`confine.rs`): a mount namespace with the state
+directory (no exec) and, read only, `/etc`, `/usr`, `/nix`, `/dev`, `/sys` and seven files of the node's
+`/proc`; a `/proc` that shows its own process alone; user and group 4100, no capability in any set,
+`no_new_privs`, and a seccomp allow-list last. Where a step of it fails nothing is served by it. What
+stays open:
+
+- It shares the node's network namespace, so it reaches the host's loopback and every abstract `AF_UNIX`
+  socket (it makes connections of its own, so a `CLONE_NEWNET` is not simply added).
+- It reads what of `/etc` and of the state directory is not root's alone, and the logs it writes. The
+  Volumes, the containers' own files, the release keys, the mesh's key and the state's key are root's.
+- On kith OS, where the confinement cannot be made the machine's first process goes on as one process
+  with root, with a warning in its log and nothing else: read the log, or look for the second process.
+- User 4100 is one a container that keeps the node's users could be given: the root part refuses a unit
+  that says it, or whose image says it by number. An image that says it by a name of its own is not found.
 
 **What the split does not change.** The part that reads the network still reads the
 store: every Secret of every namespace, and on a node that holds it the cluster's CA key.
@@ -667,7 +673,8 @@ holds whoever asks.
 
 **A hole in the root part** is the node, as kithd is today: its disks, its kernel, every
 container. The root part reads little (typed requests of at most 256 KiB, no unknown
-field, no async runtime, no network but the DHCP client's socket), so the bytes it parses
+field, no network but the DHCP client's socket and, before the split, what opens an
+encrypted state), so the bytes it parses
 are few; that is the whole of what the split buys it, and a request it accepts is still
 done as root.
 

@@ -149,6 +149,10 @@ pub struct Runtime {
     /// Where each unit started is written down, for a kithd started again to take it back
     /// ([`Runtime::adopt`]): set under a keeper (kith OS), where units outlive kithd.
     pub records: Option<PathBuf>,
+    /// The group that may write a container's output files beside the user they are given to: of who
+    /// opens them again for the next run and cuts them to their size, where that is another process
+    /// than this one and no root.
+    pub output_group: Option<u32>,
     /// Set once a create of a writable root, where kithd is not root, failed for the kernel's
     /// refusal of the overlay: every later one is read-only, without trying it again.
     overlay_refused: AtomicBool,
@@ -695,6 +699,7 @@ impl Runtime {
             // Not `current_exe()`: after an upgrade replaces the file, that names a path that is gone.
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         })
     }
@@ -1084,7 +1089,8 @@ impl Runtime {
             // opens the file again, and may only if it is its user's (the node's id of it).
             let base = shift.unwrap_or(0);
             for output in [&stdout, &stderr] {
-                std::os::unix::fs::fchown(output, Some(base + user.uid()), Some(base + user.gid())).ctx(&what)?;
+                let (user, group) = (base + user.uid(), base + user.gid());
+                give_output(output, user, group, self.output_group).ctx(&what)?;
             }
             // (A volume is its user's on disk as it is in the container: an id-mapped mount
             // shows its owners as they are. A new one is root's until given.)
@@ -1342,6 +1348,18 @@ pub struct Entered {
     _awaited: Awaited,
     /// The private child of the container's cgroup this process joined.
     entry: Option<EntryCgroup>,
+    /// It is the child of another process, which is asked for all of the above ([`Entered::far`]).
+    far: Option<Box<dyn Far>>,
+}
+
+/// A process another process of this machine entered a container with, as that one is asked of it.
+pub trait Far: Send + Sync {
+    /// It and all it started end.
+    fn end(&self);
+    /// Its terminal went away.
+    fn hangup(&self);
+    /// Blocks until it ends, as [`Entered::wait`].
+    fn wait(&self) -> std::result::Result<i32, String>;
 }
 
 /// A process nobody holds any more is ended: one whose handler was cancelled before it took the
@@ -1377,7 +1395,25 @@ impl Entered {
             reaped: AtomicBool::new(false),
             _awaited: awaited,
             entry: None,
+            far: None,
         })
+    }
+
+    /// One that runs elsewhere: `ends` are its input, output, error and terminal here, and `far`
+    /// is asked of the process itself.
+    pub fn far(ends: [Option<File>; 4], far: Box<dyn Far>) -> Entered {
+        let [stdin, stdout, stderr, tty] = ends;
+        Entered {
+            stdin,
+            stdout,
+            stderr,
+            tty,
+            pid: Pid::from_raw(0),
+            reaped: AtomicBool::new(false),
+            _awaited: Awaited(0),
+            entry: None,
+            far: Some(far),
+        }
     }
 
     pub fn pid(&self) -> i32 {
@@ -1395,6 +1431,9 @@ impl Entered {
     /// A terminal hangup may have ended the shell before the session closes.
     /// Its private cgroup still belongs to this entry until it is dropped.
     pub fn disconnect(&self) {
+        if let Some(far) = &self.far {
+            return far.end();
+        }
         if let Some(group) = &self.entry
             && kill_cgroup(group.path()).is_ok()
         {
@@ -1410,6 +1449,9 @@ impl Entered {
     /// Says goodbye to it as a terminal that went away does: SIGHUP to its process group, which a
     /// shell passes on to its jobs. (One that holds it off is for `kill`; same guard as there.)
     pub fn hangup(&self) {
+        if let Some(far) = &self.far {
+            return far.hangup();
+        }
         if !self.reaped.load(Ordering::SeqCst) {
             let _ = nix::sys::signal::kill(Pid::from_raw(-self.pid.as_raw()), nix::sys::signal::Signal::SIGHUP);
         }
@@ -1417,6 +1459,11 @@ impl Entered {
 
     /// Blocks until it ends: its exit code, or 128 + the signal that killed it.
     pub fn wait(&self) -> Result<i32> {
+        if let Some(far) = &self.far {
+            let code = far.wait().map_err(crate::Error)?;
+            self.reaped.store(true, Ordering::SeqCst);
+            return Ok(code);
+        }
         loop {
             match waitpid(self.pid, None) {
                 Err(nix::errno::Errno::EINTR) => {}
@@ -1640,7 +1687,7 @@ pub fn enter(root: &Path, id: &str, argv: &[String]) -> Result<Entered> {
 }
 
 /// What a process [`enter_with`] is asked beyond its program.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Options {
     /// A terminal (a pty of this many rows and columns) in place of the three pipes: the process
     /// leads a session of its own with the terminal as its controlling one.
@@ -1919,6 +1966,7 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         reaped: AtomicBool::new(false),
         _awaited: Awaited(pid.as_raw()),
         entry,
+        far: None,
     })
 }
 
@@ -3103,6 +3151,20 @@ impl Executor for Entry {
     ) -> std::result::Result<(), ExecutorSetEnvsError> {
         let vars: Vec<(String, String)> = envs.into_iter().collect();
         kith_dm_sys::replace_environ(&vars).map_err(|e| ExecutorSetEnvsError::Other(e.to_string()))
+    }
+}
+
+/// `output` made the user's and group's `user` and `group`; or the user's and `keeper`'s, who may then
+/// write it too (its mode is of who made it: after the change of owner, which takes bits off).
+fn give_output(output: &File, user: u32, group: u32, keeper: Option<u32>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::os::unix::fs::fchown(output, Some(user), Some(keeper.unwrap_or(group)))?;
+    match keeper {
+        Some(_) => {
+            let mode = output.metadata()?.permissions().mode();
+            output.set_permissions(std::fs::Permissions::from_mode(mode | 0o060))
+        }
+        None => Ok(()),
     }
 }
 
@@ -4304,6 +4366,31 @@ mod tests {
     /// Held by a test that takes ranges: those being taken are the process's, and a test that
     /// asks which is the lowest free must not meet another's.
     static RANGE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// (To this user and one of its groups: any other takes root.)
+    #[test]
+    fn the_output_of_a_container_may_be_written_by_who_keeps_it_as_well() {
+        use nix::unistd::{Gid, Uid};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = std::env::temp_dir().join(format!("kith-output-{}", std::process::id()));
+        let (uid, gid) = (Uid::current().as_raw(), Gid::current().as_raw());
+        for (keeper, mode) in [(None, 0o600), (Some(gid), 0o660)] {
+            let _ = fs::remove_file(&path);
+            let made = fs::OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path);
+            let output = made.unwrap();
+            give_output(&output, uid, gid, keeper).unwrap();
+            assert_eq!(
+                output.metadata().unwrap().permissions().mode() & 0o777,
+                mode,
+                "{keeper:?}"
+            );
+        }
+        fs::remove_file(&path).unwrap();
+    }
 
     /// The skip reason for a create that failed with `said`, if the host's cgroup (a CI runner's may take no
     /// pids limit) is why; None for any other failure, which the test must assert on. Noted by [`skip_note`].
@@ -8410,6 +8497,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: Some(records.clone()),
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         let own = Pid::this();
@@ -8831,6 +8919,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         // (Each is made as the lowest free range, so the one a take gives after its removal is the same.)
@@ -8946,6 +9035,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         fs::create_dir_all(root.join("state")).unwrap();
@@ -9021,6 +9111,7 @@ mod tests {
             images: ImageStore::new(root.0.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         fs::create_dir_all(root.0.join("state")).unwrap();
@@ -9095,6 +9186,7 @@ mod tests {
             images: ImageStore::new(root.0.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         let state = root.0.join("state/exec");
@@ -9145,6 +9237,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         let image = Image {
@@ -9203,6 +9296,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         fs::create_dir_all(root.join("state/job")).unwrap();

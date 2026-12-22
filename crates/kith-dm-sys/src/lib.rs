@@ -1110,6 +1110,23 @@ pub fn ambient_clear() -> Result<()> {
     }
 }
 
+/// Every descriptor of this process past the standard three is closed (`close_range`): what a
+/// program was started with and does not know of. For the first lines of `main`, when nothing of
+/// this process owns a descriptor yet: refused where there is more than one thread, which is as
+/// near to that as can be asked from here.
+pub fn close_inherited() -> Result<()> {
+    if std::fs::read_dir("/proc/self/task")?.count() != 1 {
+        return Err(Error::other(
+            "it has threads: what they hold is not to be closed under them",
+        ));
+    }
+    // SAFETY: close_range takes three numbers and reads no memory. (The listing above is closed.)
+    match unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) } {
+        0 => Ok(()),
+        _ => Err(Error::last_os_error()),
+    }
+}
+
 /// `unshare(CLONE_NEWNS)`: the calling thread is in a mount namespace of its own, a copy of the one
 /// it was in. Needs CAP_SYS_ADMIN. A thread made before keeps the old one.
 pub fn unshare_mounts() -> Result<()> {
@@ -1176,6 +1193,8 @@ fn serving_calls() -> Vec<i64> {
         libc::SYS_sendfile,
         libc::SYS_splice,
         libc::SYS_eventfd2,
+        // (What goes to the root part and is no file of the disk: a Secret, as a descriptor.)
+        libc::SYS_memfd_create,
         libc::SYS_epoll_create1,
         libc::SYS_epoll_ctl,
         libc::SYS_epoll_pwait,
@@ -1420,8 +1439,9 @@ const CLONE_NEW: u32 =
 /// What a serving part asks of `ioctl` (the request is the second argument): a socket or pipe
 /// made non-blocking or close-on-exec, the bytes waiting, and whether a stream is a terminal
 /// (`TCGETS`, which the C library asks to decide how to buffer) and its size (`TIOCGWINSZ`, 0x5413). Not `TIOCSTI` (pushing input
-/// into a terminal), `TIOCLINUX`, `TIOCSCTTY`, a terminal's settings, or a device's.
-const SERVING_IOCTLS: &[u32] = &[0x5421, 0x541B, 0x5451, 0x5450, 0x5401, 0x5413];
+/// into a terminal), `TIOCLINUX`, `TIOCSCTTY`, a terminal's settings, or a device's. The size may be set too
+/// (`TIOCSWINSZ`, 0x5414): a `kubectl exec` holds the terminal of what it runs.
+const SERVING_IOCTLS: &[u32] = &[0x5421, 0x541B, 0x5451, 0x5450, 0x5401, 0x5413, 0x5414];
 /// What it asks of `prctl` (the option is the first): a thread's name, the parent-death signal,
 /// dumpable and no_new_privs as asked or already set, the bounding set as read, the seccomp
 /// mode as read, the timer slack, `PR_SET_VMA` (the allocator names its maps) and the thread's

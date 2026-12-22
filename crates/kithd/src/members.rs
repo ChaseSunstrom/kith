@@ -67,7 +67,7 @@ fn merge(mine: &mut Heard, theirs: View, now: Instant) {
 impl Members {
     pub fn new(me: &str) -> Members {
         let cpu = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let meminfo = std::fs::read_to_string(crate::split::proc("meminfo")).unwrap_or_default();
         let total = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:"));
         let kib = total.and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<f64>().ok());
         Members {

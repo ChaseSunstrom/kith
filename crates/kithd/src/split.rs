@@ -1,0 +1,1351 @@
+//! `--split`: kithd as two processes (docs/adr-privilege.md, "What is built"). The one that is
+//! started is the root part: it boots, opens the state, holds the runtime, the units, the pods'
+//! networks and the keys of the disk and the mesh, and does nothing but the typed requests of
+//! `root_part`. The other, the serving part, is this same file started by it: it is everything that
+//! reads the network, as a user of its own, confined before it reads an argument.
+//!
+//! What the two have between them is four socket pairs. One is the serving part's standard input:
+//! by it the root part says what the node is ([`Told`]), with the other descriptors beside it, and
+//! afterwards what happens ([`Event`]). The other three carry requests (`root_part::serving`).
+//!
+//! Their lives are tied. The root part's end kills the serving part (`PR_SET_PDEATHSIG`, and the
+//! end of its input); the serving part's end, however it ends, ends the root part. What starts
+//! kithd (the keeper, systemd) starts both again, and what ran is taken back as after any end of
+//! kithd.
+//!
+//! Nothing of the state directory moves: the serving part's files are given to its user where they
+//! are ([`give`]), at each start, and given back when kithd is started without `--split`.
+
+use crate::confine::SERVING_ID;
+use crate::root_part::more::{self, More, Said};
+use crate::root_part::{Holding, Proto};
+use nix::sys::signal::Signal;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The hidden argument the serving part is started with.
+const SERVING: &str = "serving-part";
+/// How long the serving part has to say that it is confined.
+const READY: Duration = Duration::from_secs(60);
+/// The most a message of the first socket is.
+const MOST: usize = 256 * 1024;
+/// How long the serving part has to take one event before it is ended for not reading.
+const TAKEN: Duration = Duration::from_secs(10);
+/// How long the serving part has to stop once it is told to; past it, it is killed. (Whether the
+/// machine goes off is not for the part that is not trusted to say.)
+const STOPPED: Duration = Duration::from_secs(120);
+/// How often the units are asked whether they ended, besides when a child of this process did.
+const LOOK: Duration = Duration::from_secs(1);
+/// How often the tables of the pods are looked at.
+const GUARD: Duration = Duration::from_secs(60);
+
+/// What this kithd does not do with `--split`: each needs root in the part that reads the network
+/// still. Said at the start and where one of them is asked for.
+pub const NOT_YET: &str = "--people, --mdns, netboot, the house's address, exits, seats, Volumes that are shared, encrypted, backed up, copied, or read and written through the API, second disks, VMs, git Sources, a Workload's Identity, `kith run`, joining with --roaming, encrypting a node that runs, adding a FIDO2 key, and updates of kith OS";
+
+/// What a serving part says of a thing the root part does not do for it.
+pub fn lacks(what: &str) -> String {
+    format!("{what}: not on a node started with --split (take the flag away to have it here)")
+}
+
+/// What the root part tells the serving part of the node, once.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Told {
+    /// kithd's arguments, as they came to be (a node's config is among them).
+    pub words: Vec<String>,
+    pub state: PathBuf,
+    /// The root part's process.
+    pub root: i32,
+    /// kithd is the machine's first process.
+    pub first: bool,
+    /// This node's range of IPv4 Service addresses, as chosen, if it has one.
+    pub services: Option<String>,
+    /// The bounding set the root part cut itself to, if it did.
+    pub cut: Option<u64>,
+    /// The cgroups of the containers have the dmem controller.
+    pub dmem: bool,
+    /// The pods' storage limits are held as they write.
+    pub held: bool,
+    /// Why no container can run, where none can.
+    pub no_runtime: Option<String>,
+    /// What the kernel's modules came to at boot, for the Node's status.
+    pub modules: serde_json::Value,
+    /// The system this kithd is of is on trial (`os::on_trial`), until [`Event::Good`].
+    pub trial: bool,
+}
+
+/// What the root part tells of as it happens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+    /// The main process of a unit ended.
+    Ended { id: String, pid: i32, code: i32 },
+    /// A program entered with ended.
+    Left { token: u64, code: Result<i32, String> },
+    /// kithd is told to stop; `off`: the machine is to power off.
+    Stop { off: bool },
+    /// The system is on trial no more.
+    Good,
+}
+
+// ---- What both parts ask ----
+
+static TOLD: OnceLock<Told> = OnceLock::new();
+
+/// What the root part told, in the serving part; none in every other kithd.
+pub fn told() -> Option<&'static Told> {
+    TOLD.get()
+}
+
+/// Whether this process is the serving part.
+pub fn serving() -> bool {
+    told().is_some()
+}
+
+/// Whether the node is run as root: by this process, or by the root part of this one.
+pub fn root() -> bool {
+    serving() || nix::unistd::getuid().is_root()
+}
+
+/// The file `/proc/NAME` of the node, as this process sees it: the serving part's `/proc` has
+/// processes alone, and it is shown these few files beside it.
+pub fn proc(name: &str) -> PathBuf {
+    // (What `/proc/net` has is of a process's network, which both parts share, and is in its own
+    // directory: the kernel makes no mount of one of these files.)
+    let of = match (serving(), name.starts_with("net/")) {
+        (false, _) => "/proc",
+        (true, true) => "/proc/self",
+        (true, false) => NODE_PROC,
+    };
+    Path::new(of).join(name)
+}
+
+const NODE_PROC: &str = "/node/proc";
+/// The files of the node's `/proc` the serving part is shown: what the node has and does (its
+/// status), and two settings of its network.
+const SHOWN: [&str; 7] = [
+    "stat",
+    "meminfo",
+    "diskstats",
+    "loadavg",
+    "sys/kernel/hostname",
+    "sys/net/ipv6/bindv6only",
+    "sys/net/ipv6/conf/all/forwarding",
+];
+
+/// The address the network gave this machine.
+pub fn address() -> Option<std::net::Ipv4Addr> {
+    match serving() {
+        false => crate::init::address(),
+        true => match more::ask(More::Address, Vec::new()) {
+            Ok((Said::Address(address), _)) => address,
+            _ => None,
+        },
+    }
+}
+
+/// A listener on `at` taken from the root part, where this process may not have the port itself.
+pub fn low(at: std::net::SocketAddr, proto: Proto) -> Option<std::io::Result<OwnedFd>> {
+    (serving() && (1..1024).contains(&at.port())).then(|| more::open(at, proto))
+}
+
+/// A tcp listener on `at`, not blocking, from the root part where only root may have the port.
+pub fn tcp(at: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    if let Some(listener) = low(at, Proto::Tcp) {
+        return tokio::net::TcpListener::from_std(listener?.into());
+    }
+    // (As tokio's own `bind` makes one, with its line of 1024 waiting connections.)
+    let socket = match at.is_ipv4() {
+        true => tokio::net::TcpSocket::new_v4()?,
+        false => tokio::net::TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(at)?;
+    socket.listen(1024)
+}
+
+/// A tcp listener on `at` made by this process, not blocking, to hand on.
+pub fn tcp_here(at: std::net::SocketAddr) -> std::io::Result<OwnedFd> {
+    use nix::sys::socket::{Backlog, listen};
+    let listener = std::net::TcpListener::bind(at)?;
+    // (std's line is 128. A number over the C library's own most is refused here, and musl's is 128: then
+    // as long as the kernel lets it be.)
+    listen(&listener, Backlog::new(1024).unwrap_or(Backlog::MAXALLOWABLE))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener.into())
+}
+
+// ---- Whose files are whose ----
+
+/// Whether `name`, right under the state directory, is the serving part's: the store and Raft, what
+/// a worker has in their place, the audit log, the units' output, and what the node serves to others.
+fn serving_owns(name: &str) -> bool {
+    let whole = ["raft", "logs", "blobs", "sources", "pki"];
+    let begins = ["audit.log", "store.json", "view.json", "published."];
+    whole.contains(&name) || begins.iter().any(|begin| name.starts_with(begin))
+}
+
+/// The files of `pki` that stay root's: the private keys of the mesh and of the people's device,
+/// and what they are replaced through.
+fn root_keeps(name: &str) -> bool {
+    let begins = ["mesh.key", "mesh.next", "mesh.new", "people.key", "people.new"];
+    begins.contains(&name)
+}
+
+/// The directories of root's under the state directory: made before the serving part runs, so that
+/// none of the names is free for it, and for root alone.
+const ROOTS: [&str; 12] = [
+    "volumes",
+    "pods",
+    "replicas",
+    "gone",
+    "encrypted",
+    "volume-keys",
+    "volume-copies",
+    "vm-images",
+    "disks",
+    "seats",
+    "remote",
+    "os",
+];
+
+/// The files right under the state directory that root's part reads and trusts, and may have none of
+/// (`update.rs`): each with what says as much as none. They are made too, so that the names are taken.
+const SAY_NOTHING: [(&str, &str); 2] = [("os-release-keys", "# none kept yet\n"), ("os-release-floor", "0\n")];
+
+/// The state directory made ready for a serving part with the user and group `to`, or for a kithd
+/// that is one process again (`None`). Run when no serving part does. What is given is a file of one
+/// name or a directory, and no link is followed: what a serving part that was taken left under a name
+/// of root's is moved aside, and a link it made is removed.
+///
+/// Only root may; elsewhere, and on a state directory no serving part ever had, it does nothing.
+pub fn settle(state: &Path, to: Option<u32>) -> Result<(), String> {
+    settle_with(state, to, &Real)
+}
+
+/// Who may own what, as [`settle`] asks it (a test is not root, and gives nothing away).
+trait Owners {
+    /// The owner of what is at `path`, and how many names it has: a link's own, never what it names.
+    fn of(&self, path: &Path) -> std::io::Result<(u32, u64)>;
+    fn give(&self, path: &Path, user: u32) -> std::io::Result<()>;
+    /// The file at `path` made of the group `group` too, whoever's it is.
+    fn share(&self, path: &Path, group: u32) -> std::io::Result<()>;
+    /// Whose what is right now not given: root's.
+    fn root(&self) -> u32 {
+        0
+    }
+}
+
+struct Real;
+
+impl Owners for Real {
+    fn of(&self, path: &Path) -> std::io::Result<(u32, u64)> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((meta.uid(), meta.nlink()))
+    }
+    fn give(&self, path: &Path, user: u32) -> std::io::Result<()> {
+        lchown(path, Some(user), Some(user))
+    }
+    fn share(&self, path: &Path, group: u32) -> std::io::Result<()> {
+        lchown(path, None, Some(group))
+    }
+}
+
+fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(), String> {
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| failed(path, e))
+    };
+    let pki = state.join("pki");
+    // (The mark a serving part's start leaves: the sticky bit of `pki`, taken off last. Every start
+    // of kithd sets the mode of the state directory itself.)
+    let marked = || std::fs::symlink_metadata(&pki).is_ok_and(|meta| meta.is_dir() && meta.mode() & 0o1000 != 0);
+    if to.is_none() && !marked() {
+        return Ok(());
+    }
+    let user = to.unwrap_or(owners.root());
+    if to.is_some() {
+        for name in ROOTS.into_iter().chain(["runtime"]) {
+            let dir = state.join(name);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(there) if there.is_dir() && owners.of(&dir).is_ok_and(|(owner, _)| owner != SERVING_ID) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&dir).map_err(|e| failed(&dir, e))?;
+                }
+                // (Not a directory of root's: a name the serving part of before planted, or a link.)
+                _ => {
+                    aside(state, name)?;
+                    std::fs::create_dir(&dir).map_err(|e| failed(&dir, e))?;
+                }
+            }
+            if name != "runtime" {
+                mode(&dir, 0o700)?;
+            }
+        }
+        for name in ["pki", "raft", "logs", "blobs"] {
+            std::fs::create_dir_all(state.join(name)).map_err(|e| failed(&state.join(name), e))?;
+        }
+    }
+    for entry in std::fs::read_dir(state).map_err(|e| failed(state, e))?.flatten() {
+        let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+        if serving_owns(&name) {
+            give(&path, user, owners, &|within| name == "pki" && root_keeps(within))?;
+        } else if owners.of(&path).is_ok_and(|(owner, _)| owner == SERVING_ID) {
+            aside(state, &name)?;
+        }
+    }
+    // (A container's log is its user's, who may open it by name: the serving part, which opens it for
+    // the next run and cuts it, has it by its group, as the runtime gives those made from now on.)
+    if let Some(user) = to {
+        let logs = state.join("logs");
+        for entry in std::fs::read_dir(&logs).map_err(|e| failed(&logs, e))?.flatten() {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| failed(&path, e))?;
+            let (owner, names) = owners.of(&path).map_err(|e| failed(&path, e))?;
+            if meta.is_file() && names == 1 && owner != user {
+                owners.share(&path, user).map_err(|e| failed(&path, e))?;
+                mode(&path, (meta.mode() & 0o777) | 0o060)?;
+            }
+        }
+    }
+    for (name, nothing) in SAY_NOTHING {
+        let path = state.join(name);
+        let there = std::fs::symlink_metadata(&path).is_ok();
+        if to.is_some() && !there {
+            crate::pki::write_whole(&path, nothing.as_bytes()).map_err(|e| failed(&path, e))?;
+        }
+        // (A kithd that is one process has the file, or none, as before.)
+        if to.is_none() && std::fs::read_to_string(&path).is_ok_and(|text| text == nothing) {
+            std::fs::remove_file(&path).map_err(|e| failed(&path, e))?;
+        }
+    }
+    let runtime = state.join("runtime");
+    for (name, below) in [("blobs", true), ("refs", true), ("images", false)] {
+        let dir = runtime.join(name);
+        if to.is_some() {
+            std::fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        }
+        if below && dir.exists() {
+            give(&dir, user, owners, &|_| false)?;
+        }
+    }
+    let group = |path: &Path| owners_group(owners, path, user);
+    match to {
+        // (Group: the serving part's, which so passes and makes files of its own. Sticky: and
+        // takes no other's away.)
+        Some(_) => {
+            for dir in [&pki, state] {
+                group(dir)?;
+                mode(dir, 0o1770)?;
+            }
+            for (dir, bits) in [(runtime.clone(), 0o710), (runtime.join("images"), 0o750)] {
+                group(&dir)?;
+                mode(&dir, bits)?;
+            }
+            // (Each pull holds it shared, which takes the file opened to write.)
+            let lock = runtime.join("images/.lock");
+            let made = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock);
+            made.map_err(|e| failed(&lock, e))?;
+            group(&lock)?;
+            mode(&lock, 0o660)
+        }
+        None => {
+            for dir in [&runtime, state, &pki] {
+                group(dir)?;
+                mode(dir, 0o700)?;
+            }
+            for (at, bits) in [("images", 0o755), ("images/.lock", 0o644)] {
+                group(&runtime.join(at))?;
+                mode(&runtime.join(at), bits)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `path` stays root's, with `group` as its group.
+fn owners_group(owners: &dyn Owners, path: &Path, group: u32) -> Result<(), String> {
+    match owners.root() {
+        0 => lchown(path, Some(0), Some(group)).map_err(|e| format!("{}: {e}", path.display())),
+        _ => Ok(()),
+    }
+}
+
+/// `path`, and all under it but what `keeps` names, made `user`'s: what is root's or a serving
+/// part's now, and of nobody else. A link made by a serving part is removed (kithd makes none there),
+/// and what has a second name stays whose it is: the other may be of root's.
+fn give(path: &Path, user: u32, owners: &dyn Owners, keeps: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    // (A stack of its own, not calls: how deep it goes is the serving part's to say.)
+    let mut left = vec![path.to_path_buf()];
+    while let Some(at) = left.pop() {
+        let meta = match std::fs::symlink_metadata(&at) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            meta => meta.map_err(|e| failed(&at, e))?,
+        };
+        let (owner, names) = owners.of(&at).map_err(|e| failed(&at, e))?;
+        let ours = owner == owners.root() || owner == SERVING_ID;
+        let name = at.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if at.parent() == Some(path) && keeps(&name) {
+            // (One of root's names that is not root's file: planted, and never read as root's.)
+            if owner == SERVING_ID {
+                eprintln!(
+                    "kithd: {}: made by the serving part under a name of root's: removed",
+                    at.display()
+                );
+                std::fs::remove_file(&at)
+                    .or_else(|_| std::fs::remove_dir_all(&at))
+                    .map_err(|e| failed(&at, e))?;
+            }
+            continue;
+        }
+        if meta.is_symlink() || !(meta.is_dir() || meta.is_file()) {
+            if owner == SERVING_ID {
+                eprintln!(
+                    "kithd: {}: a link or a node the serving part made: removed",
+                    at.display()
+                );
+                std::fs::remove_file(&at).map_err(|e| failed(&at, e))?;
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&at).map_err(|e| failed(&at, e))? {
+                left.push(entry.map_err(|e| failed(&at, e))?.path());
+            }
+        } else if names != 1 {
+            continue;
+        }
+        if ours && owner != user {
+            owners.give(&at, user).map_err(|e| failed(&at, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// What is at `name` in the state directory moved out of the way, under a name nothing reads.
+fn aside(state: &Path, name: &str) -> Result<(), String> {
+    let from = state.join(name);
+    let to = (0..1000)
+        .map(|n| state.join(format!("{name}.not-roots-{n}")))
+        .find(|to| std::fs::symlink_metadata(to).is_err())
+        .ok_or_else(|| format!("{}: no name is free to move it to", from.display()))?;
+    if name.contains(".not-roots-") {
+        return Ok(());
+    }
+    eprintln!(
+        "kithd: {}: made by the serving part, or no directory, under a name that is not its own: moved to {}",
+        from.display(),
+        to.display()
+    );
+    std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", from.display()))
+}
+
+// ---- The root part ----
+
+/// Why a node with these arguments, or with this state, is not split: what it would then no
+/// longer do ([`NOT_YET`]).
+pub fn unsplittable(flags: &[(&str, bool)], state: &Path) -> Option<String> {
+    let given: Vec<&str> = flags
+        .iter()
+        .filter(|(_, given)| *given)
+        .map(|(flag, _)| *flag)
+        .collect();
+    if !given.is_empty() {
+        return Some(format!("{} is not done with --split yet", given.join(", ")));
+    }
+    let held = |dir: &str| std::fs::read_dir(state.join(dir)).is_ok_and(|mut entries| entries.next().is_some());
+    let kept = [
+        ("encrypted", "encrypted Volumes"),
+        ("volume-copies", "copies of other nodes' Volumes"),
+        ("vm-images", "VMs' disks"),
+        ("disks", "a second disk"),
+    ];
+    let kept: Vec<&str> = kept
+        .iter()
+        .filter(|(dir, _)| held(dir))
+        .map(|(_, what)| *what)
+        .collect();
+    (!kept.is_empty()).then(|| {
+        format!(
+            "this node holds {}, which is not served with --split yet",
+            kept.join(" and ")
+        )
+    })
+}
+
+/// What starts the serving part and is told to it.
+pub struct Start {
+    pub told: Told,
+    /// The admin socket, bound.
+    pub admin: OwnedFd,
+}
+
+/// A serving part that is confined and served.
+pub struct Running {
+    child: Child,
+    _awaited: kith_runtime::Awaited,
+    events: UnixDatagram,
+    lanes: [OwnedFd; 3],
+}
+
+/// Start the serving part, give it what it is to have, and wait until it says it is confined. Called
+/// on the thread that then waits for it: the kernel ends the serving part with the thread that made it.
+pub fn start(start: Start) -> Result<Running, String> {
+    let failed = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
+    let pair = || kith_dm_sys::socketpair().map_err(failed("a socket pair"));
+    let (events, input) = pair()?;
+    let (ours, theirs): (Vec<OwnedFd>, Vec<OwnedFd>) = [pair()?, pair()?, pair()?].into_iter().unzip();
+    let mut command = std::process::Command::new("/proc/self/exe");
+    command
+        .arg(SERVING)
+        .env_remove("KITH_KEPT")
+        .env_remove("KITH_END")
+        .current_dir("/")
+        .stdin(std::process::Stdio::from(input));
+    let spawned = kith_runtime::spawn_awaited(|| command.spawn(), |child: &Child| Some(child.id()));
+    // (The command holds the serving part's end: gone with it, so that its end is heard here.)
+    drop(command);
+    let (mut child, awaited) = spawned.map_err(failed("starting it"))?;
+    let ready = (|| {
+        let text = serde_json::to_vec(&start.told).map_err(|e| e.to_string())?;
+        if text.len() > MOST {
+            return Err(format!("kithd's arguments are {} bytes: at most {MOST}", text.len()));
+        }
+        let fds: Vec<_> = theirs.iter().chain([&start.admin]).map(AsFd::as_fd).collect();
+        let events = UnixDatagram::from(events);
+        events.set_write_timeout(Some(TAKEN)).map_err(|e| e.to_string())?;
+        events.set_read_timeout(Some(READY)).map_err(|e| e.to_string())?;
+        kith_dm_sys::send_fds(events.as_fd(), &text, &fds).map_err(|e| format!("telling it what it serves: {e}"))?;
+        let mut said = vec![0; 4096];
+        match kith_dm_sys::recv_fds(events.as_fd(), &mut said, 0) {
+            Ok((0, _)) => Err("it ended before it was confined (it says why above)".into()),
+            Ok((n, _)) => serde_json::from_slice::<Result<(), String>>(&said[..n])
+                .map_err(|e| format!("what it said of itself: {e}"))
+                .and_then(|said| said),
+            Err(e) => Err(format!(
+                "it did not say in {} s that it is confined: {e}",
+                READY.as_secs()
+            )),
+        }
+        .map(|()| events)
+    })();
+    match ready {
+        Ok(events) => Ok(Running {
+            child,
+            _awaited: awaited,
+            events,
+            lanes: ours.try_into().map_err(|_| "three sockets were made")?,
+        }),
+        Err(why) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(why)
+        }
+    }
+}
+
+/// How the serving part ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Over {
+    /// As it was told to, or by its own decision with nothing wrong.
+    Well,
+    /// Any other way, in words.
+    Failed(String),
+}
+
+/// What ended a wait of [`attend`].
+enum Woke {
+    Stop { off: bool },
+    Child,
+    Closed,
+}
+
+/// The root part's life from here: does the requests, tells what happens, passes on that kithd is to
+/// stop, and returns once the serving part has ended. Call it on the thread that started it.
+pub fn attend(
+    running: Running,
+    holding: Holding,
+    told: std::sync::mpsc::Receiver<Event>,
+    tell: std::sync::mpsc::Sender<Event>,
+    rt: &tokio::runtime::Runtime,
+    early: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+) -> Result<Over, String> {
+    let Running {
+        mut child,
+        _awaited,
+        events,
+        lanes,
+    } = running;
+    let holding = Arc::new(holding);
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let thread = |name: &str| std::thread::Builder::new().name(name.into());
+    let no_thread = |e: std::io::Error| format!("no thread for the root part: {e}");
+    for (lane, name) in lanes.into_iter().zip(["root-quick", "root-units", "root-bulk"]) {
+        let (holding, closed) = (holding.clone(), closed.clone());
+        let serve = move || {
+            // (A panic ends it as a closed socket does: a part that answers no more is no root part.)
+            let served = std::panic::AssertUnwindSafe(|| crate::root_part::serve_split(&holding, lane));
+            let panicked = std::panic::catch_unwind(served).is_err();
+            if panicked {
+                eprintln!("kithd: the root part ended in a panic: ending, to start both parts again");
+            }
+            closed.notify_one();
+        };
+        thread(name).spawn(serve).map_err(no_thread)?;
+    }
+    let ended = Arc::new((Mutex::new(false), Condvar::new()));
+    {
+        let (holding, ended, tell) = (holding.clone(), ended.clone(), tell.clone());
+        thread("root-units-end")
+            .spawn(move || watch(&holding, &ended, &tell))
+            .map_err(no_thread)?;
+    }
+    {
+        let closed = closed.clone();
+        thread("root-events")
+            .spawn(move || {
+                for event in told {
+                    let text = serde_json::to_vec(&event).expect("an event is JSON");
+                    if kith_dm_sys::send_fds(events.as_fd(), &text, &[]).is_err() {
+                        break;
+                    }
+                }
+                closed.notify_one();
+            })
+            .map_err(no_thread)?;
+    }
+    let mut asked: Option<Instant> = None;
+    let status = rt.block_on(async {
+        let (mut term, mut int) = early.map_or_else(crate::stops, Ok).map_err(|e| e.to_string())?;
+        let mut children =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).map_err(|e| e.to_string())?;
+        loop {
+            let woke = tokio::select! {
+                _ = term.recv() => Woke::Stop { off: true },
+                _ = int.recv() => Woke::Stop { off: false },
+                () = crate::init::BUTTON.notified() => {
+                    Woke::Stop { off: crate::init::POWER_OFF.load(std::sync::atomic::Ordering::Relaxed) }
+                }
+                _ = children.recv() => Woke::Child,
+                () = tokio::time::sleep(LOOK) => Woke::Child,
+                () = closed.notified() => Woke::Closed,
+            };
+            match woke {
+                Woke::Stop { off } => {
+                    if off {
+                        crate::init::POWER_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    asked.get_or_insert_with(Instant::now);
+                    let _ = tell.send(Event::Stop { off });
+                }
+                Woke::Child => {
+                    *ended.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    ended.1.notify_one();
+                }
+                // (It has gone, or was closed on: a moment to end by itself, and then it is ended.)
+                Woke::Closed => {
+                    let since = Instant::now();
+                    while matches!(child.try_wait(), Ok(None)) && since.elapsed() < Duration::from_secs(5) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    let _ = child.kill();
+                }
+            }
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Ok::<_, String>(status);
+            }
+            // (Looked at each `LOOK` at the latest.)
+            if asked.is_some_and(|since| since.elapsed() > STOPPED) {
+                eprintln!(
+                    "kithd: the serving part has not stopped in {} s: killed",
+                    STOPPED.as_secs()
+                );
+                let _ = child.kill();
+            }
+        }
+    })?;
+    Ok(over(asked.is_some(), &status))
+}
+
+/// What an end of the serving part is. Told to stop, it is over however it went.
+fn over(asked: bool, status: &std::process::ExitStatus) -> Over {
+    match asked || status.success() {
+        true => Over::Well,
+        false => Over::Failed(format!("the serving part ended ({status})")),
+    }
+}
+
+/// Tells of each unit's end, once, and collects the processes units left behind.
+fn watch(holding: &Holding, ended: &(Mutex<bool>, Condvar), tell: &std::sync::mpsc::Sender<Event>) {
+    let mut guarded = Instant::now();
+    let mut trial = crate::os::on_trial();
+    loop {
+        {
+            let held = ended.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut held, _) = ended
+                .1
+                .wait_timeout_while(held, LOOK, |ended| !*ended)
+                .unwrap_or_else(|e| e.into_inner());
+            *held = false;
+        }
+        let mut mains = Vec::new();
+        let mut gone = false;
+        holding.units.each(|id, made| {
+            if made.is_reaped() {
+                return;
+            }
+            let pid = made.pid();
+            match made.try_wait() {
+                Ok(None) => mains.push(pid),
+                Ok(Some(code)) => {
+                    let id = id.to_string();
+                    gone |= tell.send(Event::Ended { id, pid, code }).is_err();
+                }
+                // (As the controller has it of its own: an end that cannot be read is one.)
+                Err(why) => {
+                    eprintln!("kithd: {id}: {why}");
+                    let id = id.to_string();
+                    gone |= tell.send(Event::Ended { id, pid, code: -1 }).is_err();
+                }
+            }
+        });
+        if trial && !crate::os::on_trial() {
+            trial = false;
+            gone |= tell.send(Event::Good).is_err();
+        }
+        if gone {
+            return;
+        }
+        kith_runtime::reap_orphans(&mains);
+        if guarded.elapsed() >= GUARD {
+            guarded = Instant::now();
+            holding.pods.lock().expect("nothing panics holding the pods").guard();
+        }
+    }
+}
+
+/// How long the root part waits before it ends after a serving part that failed: nothing the first
+/// time, then a second, doubled each time to ten minutes, and begun again after ten minutes without.
+/// The count is a file of root's own in memory. (So a serving part that ends itself at will does not
+/// have the keeper see ten ends in a minute, which it counts against the running system: that count
+/// is what chooses the system that is started.)
+pub fn rest(count: &Path, now: Duration) -> Duration {
+    const LONGEST: Duration = Duration::from_secs(600);
+    let read = std::fs::read_to_string(count).ok();
+    let had = read.as_deref().and_then(|text| {
+        let (n, at) = text.trim().split_once(' ')?;
+        Some((n.parse::<u32>().ok()?, Duration::from_secs(at.parse().ok()?)))
+    });
+    let n = had
+        .filter(|(_, at)| now.saturating_sub(*at) < LONGEST * 2)
+        .map_or(0, |(n, _)| n.saturating_add(1));
+    let wait = match n {
+        0 => Duration::ZERO,
+        n => Duration::from_secs(1 << (n - 1).min(10)).min(LONGEST),
+    };
+    let until = now + wait;
+    // (The directory is the default socket's: with `--socket` elsewhere nothing made it.)
+    let _ = count.parent().map(std::fs::create_dir_all);
+    if let Err(e) = std::fs::write(count, format!("{n} {}", until.as_secs())) {
+        eprintln!("kithd: {}: {e}", count.display());
+    }
+    wait
+}
+
+/// Whether kithd is told to stop within `wait`, as [`attend`] is told.
+pub async fn stopped_within(wait: Duration) -> Result<bool, String> {
+    let (mut term, mut int) = crate::stops().map_err(|e| e.to_string())?;
+    tokio::select! {
+        _ = term.recv() => crate::init::POWER_OFF.store(true, std::sync::atomic::Ordering::Relaxed),
+        _ = int.recv() => {}
+        () = crate::init::BUTTON.notified() => {}
+        () = tokio::time::sleep(wait) => return Ok(false),
+    }
+    Ok(true)
+}
+
+// ---- The serving part ----
+
+/// What the serving part begins with.
+pub struct Begun {
+    pub lanes: [OwnedFd; 3],
+    pub admin: std::os::unix::net::UnixListener,
+}
+
+/// Started as the serving part (`kithd serving-part`)? Then it is confined here, before anything
+/// else, and what it was given comes back. It ends here where a step fails: half confined it serves
+/// nothing.
+pub fn take() -> Option<Begun> {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(SERVING)) {
+        return None;
+    }
+    let stop = |why: String| -> ! {
+        eprintln!("kithd: serving part: {why}");
+        std::process::exit(1)
+    };
+    // (All but the standard three: whatever the root part had open that was not said to close.)
+    let input = kith_dm_sys::close_inherited().and_then(|()| std::io::stdin().as_fd().try_clone_to_owned());
+    let begun = input
+        .map_err(|e| format!("its input: {e}"))
+        .and_then(|input| begin(UnixDatagram::from(input)));
+    match begun {
+        Ok(begun) => Some(begun),
+        Err(why) => stop(why),
+    }
+}
+
+/// What the serving part is shown of the node beside its state directory, read only.
+fn shows(first: bool) -> Vec<(PathBuf, PathBuf)> {
+    let same = |path: &str| (PathBuf::from(path), PathBuf::from(path));
+    // The certificates it trusts, the names it looks up, the system's own words of itself; what
+    // hardware the node has, and what its cgroups count.
+    let mut shows: Vec<(PathBuf, PathBuf)> = ["/etc", "/usr", "/nix", "/dev", "/sys", "/sys/fs/cgroup"]
+        .into_iter()
+        .map(same)
+        .collect();
+    // Where `/etc/resolv.conf` really is: the directory, for the file is replaced whole. (On kith OS
+    // that is `/run`, where all else is root's alone.)
+    let real = std::fs::read_link("/etc/resolv.conf")
+        .map(|to| Path::new("/etc").join(to))
+        .ok()
+        .and_then(|to| to.parent().and_then(|dir| dir.canonicalize().ok()));
+    if let Some(dir) = real.filter(|dir| !dir.starts_with("/etc") && !dir.starts_with("/usr"))
+        && (first || dir != Path::new("/run"))
+    {
+        shows.push((dir.clone(), dir));
+    }
+    let node = SHOWN.map(|name| (Path::new("/proc").join(name), Path::new(NODE_PROC).join(name)));
+    shows.extend(node);
+    shows
+}
+
+fn begin(input: UnixDatagram) -> Result<Begun, String> {
+    let text = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
+    input.set_read_timeout(Some(READY)).map_err(text("its input"))?;
+    let mut said = vec![0; MOST];
+    let (n, fds) = kith_dm_sys::recv_fds(input.as_fd(), &mut said, 8).map_err(text(
+        "what the root part says (it is started by kithd --split, never by hand)",
+    ))?;
+    let told: Told = serde_json::from_slice(&said[..n]).map_err(|e| format!("what the root part says: {e}"))?;
+    let [quick, units, bulk, admin] =
+        <[OwnedFd; 4]>::try_from(fds).map_err(|fds| format!("{} descriptors came, not 4", fds.len()))?;
+    // (What stops kithd is told to the root part, which tells this one: not heard twice.)
+    crate::keeper::leave_signals();
+    let _ = nix::sys::prctl::set_name(c"kithd-serving");
+    let plan = crate::confine::Plan {
+        state: told.state.clone(),
+        uid: SERVING_ID,
+        gid: SERVING_ID,
+        filter: true,
+    };
+    let mut steps = crate::confine::System {
+        shows: shows(told.first),
+    };
+    let confined = crate::confine::serving(&mut steps, &plan, || Ok(()), || Ok(())).map(drop);
+    // (After the user changed: the change takes it off. And the root part may have gone before it.)
+    let tied = confined.and_then(|()| {
+        nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).map_err(|e| format!("tying it to the root part: {e}"))?;
+        match nix::unistd::getppid().as_raw() == told.root {
+            true => Ok(()),
+            false => Err("the root part is gone".to_string()),
+        }
+    });
+    let answer = serde_json::to_vec(&tied).expect("words are JSON");
+    kith_dm_sys::send_fds(input.as_fd(), &answer, &[]).map_err(text("telling the root part"))?;
+    tied?;
+    input.set_read_timeout(None).map_err(text("its input"))?;
+    let admin = std::os::unix::net::UnixListener::from(admin);
+    // (Of a trial that is over nothing is heard: this process is then on none.)
+    crate::os::ON_SLOT.store(told.trial, std::sync::atomic::Ordering::Relaxed);
+    let _ = TOLD.set(told);
+    std::thread::Builder::new()
+        .name("root-said".into())
+        .spawn(move || hear(&input))
+        .map_err(text("hearing the root part"))?;
+    Ok(Begun {
+        lanes: [quick, units, bulk],
+        admin,
+    })
+}
+
+/// The units that ended and were not asked of yet: each with the process it was and how that ended.
+static ENDED: Mutex<BTreeMap<String, (i32, i32)>> = Mutex::new(BTreeMap::new());
+/// Told when a unit ended.
+pub static ENDS: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The programs entered with, by token: how each ended once it has, and those nobody asks of any more.
+#[derive(Default)]
+struct Entries {
+    ended: BTreeMap<u64, Result<i32, String>>,
+    forgotten: BTreeSet<u64>,
+    /// The root part is gone: none of them is heard of again.
+    over: bool,
+}
+
+static ENTRIES: (Mutex<Option<Entries>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+fn entries<T>(with: impl FnOnce(&mut Entries) -> T) -> T {
+    let mut held = ENTRIES.0.lock().unwrap_or_else(|e| e.into_inner());
+    with(held.get_or_insert_default())
+}
+
+/// Reads what the root part tells for as long as it lives, and ends the serving part with it.
+fn hear(input: &UnixDatagram) {
+    let mut stopping = false;
+    let mut said = vec![0; 64 * 1024];
+    while let Ok((n, _)) = kith_dm_sys::recv_fds(input.as_fd(), &mut said, 0) {
+        if n == 0 {
+            break;
+        }
+        match serde_json::from_slice(&said[..n]) {
+            // Told again while it stops: it ends now, and what still runs is for the next start.
+            Ok(Event::Stop { .. }) if stopping => {
+                eprintln!("kithd: told to stop twice: ending now, with what it had not stopped left to the next start");
+                std::process::exit(1);
+            }
+            Ok(event) => {
+                stopping |= matches!(event, Event::Stop { .. });
+                heard(event);
+            }
+            Err(e) => eprintln!("kithd: what the root part tells: {e}"),
+        }
+    }
+    eprintln!("kithd: the root part is gone: ending");
+    entries(|entries| entries.over = true);
+    ENTRIES.1.notify_all();
+    std::process::exit(1);
+}
+
+fn heard(event: Event) {
+    match event {
+        Event::Ended { id, pid, code } => {
+            let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+            ended.insert(id, (pid, code));
+            ENDS.notify_one();
+        }
+        Event::Left { token, code } => {
+            entries(|entries| {
+                if !entries.forgotten.remove(&token) {
+                    entries.ended.insert(token, code);
+                }
+            });
+            ENTRIES.1.notify_all();
+        }
+        Event::Good => crate::os::GOOD.store(true, std::sync::atomic::Ordering::Relaxed),
+        Event::Stop { off } => {
+            if off {
+                crate::init::POWER_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            // (Taken as the power button is: `serve` waits for one way to be told.)
+            crate::init::BUTTON.notify_one();
+        }
+    }
+}
+
+/// How the unit `id` ended, if it did: as the process `pid`, for the id is used again.
+pub fn ended(id: &str, pid: i32) -> Option<i32> {
+    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let (of, code) = *ended.get(id)?;
+    (of == pid).then(|| {
+        ended.remove(id);
+        code
+    })
+}
+
+/// The unit `id` was deleted: how it ended is nobody's to ask.
+pub fn deleted(id: &str, gone: bool) {
+    if gone {
+        ENDED.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+}
+
+/// Blocks until the program entered with as `token` ended: how.
+pub fn left(token: u64) -> Result<i32, String> {
+    let mut held = ENTRIES.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let entries = held.get_or_insert_default();
+        if let Some(code) = entries.ended.remove(&token) {
+            return code;
+        }
+        if entries.over {
+            return Err("the root part is gone".into());
+        }
+        held = ENTRIES.1.wait(held).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Nobody asks of the program `token` again: if its end was not heard or not taken, it is dropped.
+/// `ended`: its end was taken already, and no more is to come of it.
+pub fn forget(token: u64, ended: bool) {
+    entries(|entries| {
+        if entries.ended.remove(&token).is_none() && !ended {
+            entries.forgotten.insert(token);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Owners kept in a list, for a test that is not root: who a file is given to, and what was
+    /// given; what is not in it is root's (`77`). By the file and when it was made, for a name or a
+    /// number alone may be another's later.
+    #[derive(Default)]
+    struct Kept(RefCell<BTreeMap<File, u32>>);
+
+    type File = (u64, Option<std::time::SystemTime>);
+
+    const ROOT: u32 = 77;
+
+    impl Kept {
+        fn file(path: &Path) -> std::io::Result<(File, u64)> {
+            let meta = std::fs::symlink_metadata(path)?;
+            Ok(((meta.ino(), meta.created().ok()), meta.nlink()))
+        }
+
+        fn own(&self, path: &Path, user: u32) {
+            let (file, _) = Kept::file(path).unwrap();
+            self.0.borrow_mut().insert(file, user);
+        }
+    }
+
+    impl Owners for Kept {
+        fn of(&self, path: &Path) -> std::io::Result<(u32, u64)> {
+            let (file, names) = Kept::file(path)?;
+            Ok((self.0.borrow().get(&file).copied().unwrap_or(ROOT), names))
+        }
+        fn give(&self, path: &Path, user: u32) -> std::io::Result<()> {
+            self.own(path, user);
+            Ok(())
+        }
+        fn share(&self, path: &Path, group: u32) -> std::io::Result<()> {
+            assert_eq!((group, self.of(path)?.1), (SERVING_ID, 1), "{path:?}");
+            Ok(())
+        }
+        fn root(&self) -> u32 {
+            ROOT
+        }
+    }
+
+    fn state(name: &str) -> crate::scratch::Scratch {
+        let dir = crate::scratch::Scratch::new(&format!("kithd-split-{name}"));
+        for sub in ["raft/log", "pki", "logs", "volumes/default/data", "runtime/images"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for file in [
+            "raft/log/1",
+            "pki/ca.key",
+            "pki/mesh.key",
+            "audit.log",
+            "audit.log.1",
+            "store.json.imported",
+            "os-release-keys",
+            "volumes/default/data/x",
+        ] {
+            std::fs::write(dir.join(file), file).unwrap();
+        }
+        dir
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn the_state_a_node_has_is_given_where_it_is_and_roots_stays_roots() {
+        let dir = state("give");
+        let owners = Kept::default();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        let of = |name: &str| owners.of(&dir.join(name)).unwrap().0;
+        for theirs in [
+            "raft",
+            "raft/log",
+            "raft/log/1",
+            "pki/ca.key",
+            "logs",
+            "blobs",
+            "audit.log",
+            "audit.log.1",
+            "store.json.imported",
+            "runtime/blobs",
+            "runtime/refs",
+        ] {
+            assert_eq!(of(theirs), SERVING_ID, "{theirs}");
+        }
+        for roots in [
+            "pki/mesh.key",
+            "os-release-keys",
+            "volumes",
+            "volumes/default/data/x",
+            "runtime",
+            "runtime/images",
+            "encrypted",
+            "volume-keys",
+            "disks",
+        ] {
+            assert_eq!(of(roots), ROOT, "{roots}");
+        }
+        // Its own files are for it to make and replace, and nobody else's: sticky, and a group.
+        assert_eq!((mode(&dir), mode(&dir.join("pki"))), (0o1770, 0o1770));
+        assert_eq!(mode(&dir.join("volumes")), 0o700);
+        assert_eq!(std::fs::read_to_string(dir.join("raft/log/1")).unwrap(), "raft/log/1");
+        // Twice is the same as once.
+        let before = owners.0.borrow().clone();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        assert_eq!(before, *owners.0.borrow());
+    }
+
+    #[test]
+    fn the_log_of_a_container_stays_its_users_and_is_the_serving_parts_to_write() {
+        let dir = state("logs");
+        let owners = Kept::default();
+        let log = |name: &str| dir.join("logs").join(name);
+        for name in ["w_a_b_0_c.out", "w_a_b_0_c.err", "x_a_b_0_c.out"] {
+            std::fs::write(log(name), "said\n").unwrap();
+            std::fs::set_permissions(log(name), PermissionsExt::from_mode(0o644)).unwrap();
+        }
+        // One of a container's user, and one of its with a second name elsewhere.
+        let user = 165_536;
+        owners.own(&log("w_a_b_0_c.out"), user);
+        owners.own(&log("w_a_b_0_c.err"), user);
+        std::fs::hard_link(log("w_a_b_0_c.err"), dir.join("volumes/default/data/second")).unwrap();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        let of = |name: &str| (owners.of(&log(name)).unwrap().0, mode(&log(name)));
+        assert_eq!(of("w_a_b_0_c.out"), (user, 0o664));
+        assert_eq!(of("w_a_b_0_c.err"), (user, 0o644));
+        assert_eq!(of("x_a_b_0_c.out"), (SERVING_ID, 0o644));
+        // And back: the user keeps it, and root needs no leave.
+        settle_with(&dir, None, &owners).unwrap();
+        assert_eq!((of("w_a_b_0_c.out").0, of("x_a_b_0_c.out").0), (user, ROOT));
+    }
+
+    #[test]
+    fn a_node_that_is_one_process_again_has_all_of_it_back() {
+        let dir = state("back");
+        let owners = Kept::default();
+        // (A state no serving part ever had is not looked at.)
+        settle_with(&dir, None, &owners).unwrap();
+        assert!(owners.0.borrow().is_empty());
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        std::fs::write(dir.join("raft/log/2"), "new").unwrap();
+        owners.own(&dir.join("raft/log/2"), SERVING_ID);
+        // (As every start of kithd does, before it comes to this.)
+        std::fs::set_permissions(&*dir, PermissionsExt::from_mode(0o700)).unwrap();
+        settle_with(&dir, None, &owners).unwrap();
+        assert_eq!(owners.of(&dir.join("raft/log/1")).unwrap().0, ROOT);
+        assert!(owners.0.borrow().values().all(|owner| *owner == ROOT));
+        assert_eq!((mode(&dir), mode(&dir.join("pki"))), (0o700, 0o700));
+        assert_eq!(std::fs::read_to_string(dir.join("raft/log/2")).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pki/mesh.key")).unwrap(),
+            "pki/mesh.key"
+        );
+    }
+
+    #[test]
+    fn what_a_taken_serving_part_planted_is_not_given_nor_followed() {
+        let dir = state("planted");
+        let owners = Kept::default();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        let secret = dir.join("os-release-keys");
+        // A link in its own directory, a second name of a file of root's, a key of root's made anew,
+        // and names of root's taken while they were free.
+        std::os::unix::fs::symlink(&secret, dir.join("raft/link")).unwrap();
+        owners.own(&dir.join("raft/link"), SERVING_ID);
+        std::fs::hard_link(&secret, dir.join("raft/second")).unwrap();
+        std::fs::write(dir.join("pki/mesh.next"), "mine").unwrap();
+        owners.own(&dir.join("pki/mesh.next"), SERVING_ID);
+        std::fs::remove_dir(dir.join("disks")).unwrap();
+        std::os::unix::fs::symlink("/etc", dir.join("disks")).unwrap();
+        owners.own(&dir.join("disks"), SERVING_ID);
+        std::fs::write(dir.join("os-release-floor"), "9").unwrap();
+        owners.own(&dir.join("os-release-floor"), SERVING_ID);
+        for to in [Some(SERVING_ID), None] {
+            settle_with(&dir, to, &owners).unwrap();
+            assert!(
+                std::fs::symlink_metadata(dir.join("raft/link")).is_err(),
+                "a link stays"
+            );
+            assert_eq!(owners.of(&secret).unwrap().0, ROOT);
+            assert_eq!(
+                owners.of(&dir.join("raft/second")).unwrap().0,
+                ROOT,
+                "a second name was given"
+            );
+            assert!(
+                !dir.join("pki/mesh.next").exists(),
+                "a key of root's that is not root's"
+            );
+            // (Its name is taken by one of root's that says no more than none does, while there is a
+            // serving part to plant it again.)
+            let floor = std::fs::read_to_string(dir.join("os-release-floor")).ok();
+            assert_eq!(floor.as_deref(), to.map(|_| "0\n"));
+            assert!(std::fs::symlink_metadata(dir.join("disks")).unwrap().is_dir());
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("os-release-floor.not-roots-0")).unwrap(),
+            "9",
+            "moved, and not lost"
+        );
+    }
+
+    #[test]
+    fn a_floor_and_keys_that_hold_the_name_say_what_none_would() {
+        let dir = state("say-nothing");
+        std::fs::remove_file(dir.join("os-release-keys")).unwrap();
+        let owners = Kept::default();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        let (keys, floor) = (dir.join("os-release-keys"), dir.join("os-release-floor"));
+        assert!(keys.is_file() && floor.is_file());
+        assert_eq!(crate::update::keys_in(&keys), Ok(Vec::new()));
+        assert_eq!(crate::update::above(&floor, "0.1"), Ok(()));
+        // One process again: as it was. And what says something stays, either way.
+        settle_with(&dir, None, &owners).unwrap();
+        assert!(!keys.exists() && !floor.exists());
+        std::fs::write(&floor, "1.9\n").unwrap();
+        for to in [Some(SERVING_ID), None] {
+            settle_with(&dir, to, &owners).unwrap();
+            assert_eq!(std::fs::read_to_string(&floor).unwrap(), "1.9\n");
+        }
+    }
+
+    #[test]
+    fn a_node_whose_state_or_flags_ask_for_more_is_not_split() {
+        let dir = state("unsplittable");
+        assert_eq!(unsplittable(&[("--people", false)], &dir), None);
+        let why = unsplittable(&[("--people", true), ("--mdns", true), ("--dns", false)], &dir).unwrap();
+        assert!(
+            why.contains("--people, --mdns") && !why.contains("--dns,") && why.contains("--split"),
+            "{why}"
+        );
+        // (Empty, as a start with --split makes it, it says nothing.)
+        std::fs::create_dir_all(dir.join("encrypted/default")).unwrap();
+        assert!(unsplittable(&[], &dir).unwrap().contains("encrypted Volumes"));
+    }
+
+    #[test]
+    fn a_serving_part_that_keeps_failing_is_waited_for_longer_each_time_and_not_for_ever() {
+        let dir = crate::scratch::Scratch::new("kithd-split-rest");
+        let count = dir.join("ends");
+        let mut now = Duration::from_secs(1000);
+        let mut waits = Vec::new();
+        let mut within_a_minute = 0;
+        for _ in 0..14 {
+            let wait = rest(&count, now);
+            now += wait;
+            within_a_minute += usize::from(now < Duration::from_secs(1060));
+            waits.push(wait.as_secs());
+        }
+        assert_eq!(waits[..8], [0, 1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!(waits.last(), Some(&600), "{waits:?}");
+        assert!(within_a_minute < 10, "the keeper would count these: {waits:?}");
+        // After a long time without, it begins again.
+        assert_eq!(rest(&count, now + Duration::from_secs(3600)), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_end_of_a_unit_is_of_the_process_it_was_and_is_taken_once() {
+        ENDED.lock().unwrap().insert("split_test_0".into(), (41, 3));
+        assert_eq!(
+            ended("split_test_0", 42),
+            None,
+            "of the unit made before it under its id"
+        );
+        assert_eq!(ended("split_test_0", 41), Some(3));
+        assert_eq!(ended("split_test_0", 41), None);
+        ENDED.lock().unwrap().insert("split_test_1".into(), (41, 3));
+        deleted("split_test_1", false);
+        assert_eq!(
+            ended("split_test_1", 41),
+            Some(3),
+            "a delete that failed forgets nothing"
+        );
+    }
+
+    #[test]
+    fn the_end_of_an_entered_program_is_waited_for_and_one_nobody_waits_for_is_not_kept() {
+        let end = |token, code| heard(Event::Left { token, code });
+        // Told while it is waited for, and told before.
+        let waiting = std::thread::spawn(|| left(1 << 40));
+        end(1 << 40, Ok(7));
+        assert_eq!(waiting.join().unwrap(), Ok(7));
+        end(1 << 41, Err("lost".into()));
+        assert_eq!(left(1 << 41), Err("lost".into()));
+        // Let go of before its end came, or with the end not taken: nothing of it stays.
+        forget(1 << 42, false);
+        end(1 << 42, Ok(0));
+        end(1 << 43, Ok(0));
+        forget(1 << 43, false);
+        forget(1 << 41, true);
+        let kept =
+            |token: u64| entries(|entries| entries.ended.contains_key(&token) || entries.forgotten.contains(&token));
+        for token in [40, 41, 42, 43] {
+            assert!(!kept(1 << token), "{token} is kept");
+        }
+    }
+
+    /// (Held to this on musl too, by `ci/musl.sh --tests`: there `Backlog::new(1024)` is an error.)
+    #[tokio::test]
+    async fn a_listener_takes_connections_whichever_part_makes_it() {
+        for at in ["127.0.0.1:0", "[::]:0"] {
+            let at: std::net::SocketAddr = at.parse().unwrap();
+            let handed = tokio::net::TcpListener::from_std(tcp_here(at).unwrap().into()).unwrap();
+            for listener in [tcp(at).unwrap(), handed] {
+                // (By IPv4 for both: not every machine a test runs on has `::1`.)
+                let to = (std::net::Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+                let (made, taken) = tokio::join!(tokio::net::TcpStream::connect(to), listener.accept());
+                assert!(made.is_ok() && taken.is_ok(), "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_root_part_tells_reads_back_as_it_was() {
+        for event in [
+            Event::Ended {
+                id: "w_a_b_0_c".into(),
+                pid: 7,
+                code: -1,
+            },
+            Event::Left {
+                token: 9,
+                code: Err("gone".into()),
+            },
+            Event::Stop { off: true },
+            Event::Good,
+        ] {
+            let text = serde_json::to_vec(&event).unwrap();
+            assert_eq!(serde_json::from_slice::<Event>(&text).unwrap(), event);
+        }
+        // A part of another build, which has a field this one has not, is not half understood.
+        let mut told = serde_json::to_value(Told::default()).unwrap();
+        assert!(serde_json::from_value::<Told>(told.clone()).is_ok());
+        told["more"] = 1.into();
+        assert!(serde_json::from_value::<Told>(told).is_err());
+    }
+
+    #[test]
+    fn an_end_that_was_asked_for_is_well_and_any_other_failure_is_not() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw;
+        assert_eq!(over(false, &status(0)), Over::Well);
+        assert_eq!(over(true, &status(9)), Over::Well);
+        for failed in [9, 1 << 8] {
+            assert!(matches!(over(false, &status(failed)), Over::Failed(_)), "{failed}");
+        }
+    }
+}

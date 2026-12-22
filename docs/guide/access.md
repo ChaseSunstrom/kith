@@ -327,14 +327,7 @@ pod may publish: none unless listed, none under `hardened`). `no-` before a word
 are read left to right. On kith OS they go at the end of what the config partition says (` --
 --node-policy hardened`); elsewhere `KITH_NODE_POLICY` does too.
 
-`kithd --split` (or `KITH_SPLIT`, off by default) puts what needs root behind a typed request list
-and a socket, and holds the part that reads the network to a confinement of its own: its state
-directory alone in its mount namespace, a user that is not root, no capability, `no_new_privs` and
-a system call filter. It is not complete:
-until the two parts are processes the confinement is built and tested but not applied, and a node
-that runs `--split` has the socket and no more. Even applied, the serving part shares the node's
-network namespace (the host's loopback and abstract `AF_UNIX` sockets stay reachable).
-`docs/adr-privilege.md` says what is done.
+`kithd --split` runs the part that reads the network without root: see [kithd as two processes](#kithd-as-two-processes).
 
 A NodeWorkload (DaemonSet) gets a copy on each matching node whose policy allows its template.
 Its containers keep the node's users, so the scheduler skips `hardened` nodes unless you turn
@@ -353,3 +346,37 @@ an exec can hold `SYS_MODULE`, `SYS_ADMIN`, `SYS_PTRACE` or any other capability
 container's own set is its spec's. Not covered: kithd's own threads, root tracing root's
 processes or writing `/proc/sys` (`docs/adr-privilege.md`). What this is and is not a defence
 against: [SECURITY.md](../../SECURITY.md).
+
+### kithd as two processes
+
+`kithd --split` (or `KITH_SPLIT=true`) is off by default. With it kithd is two processes. The one
+you start keeps root and does only what is on a typed list. It starts the other, which does all that
+reads the network (the API, DNS, ingress, the store) as user 4100, with no capability, a system call
+filter, and a view of the node's files that has the state directory and no other disk. A hole there
+is then no longer root on the node. It is still the cluster's store. The part with root holds the
+node's policy above, so give both: `kithd --split --node-policy hardened`.
+
+To try it on a node, start its kithd again with the flag. On kith OS it goes where `--node-policy`
+does. Containers go on running. The log says `two processes (--split): the serving part is confined`.
+
+**To go back**, start kithd without the flag, or with `--split=false` after it. The files of the
+state directory that were given to user 4100 are root's again; nothing else differs.
+
+A node started with `--split` does not do these yet, and says so where one is asked for: `--people`,
+`--mdns`, netboot, the house's address, exits, seats, Volumes that are shared, encrypted, backed up,
+copied, or read and written through the API, second disks, VMs, git Sources, a Workload's Identity,
+`kith run`, joining with `--roaming`, encrypting a node that runs, adding a FIDO2 key, and updates of
+kith OS (start it without the flag to update).
+
+A node that is started with `--people` or `--mdns`, or that has an encrypted Volume, a copy of
+another node's Volume, a VM's disk or a second disk, is not split at all: kithd ends and says which
+it was. It ends too where the second process does not start. On kith OS, where nothing else would
+start the machine's kithd, it goes on as one process instead, with a warning in its log.
+
+If either process ends, the other does, and what started kithd (systemd, or kith OS) starts both
+again; containers go on. When the second one keeps failing, the first waits longer each time before
+it ends, up to 10 minutes, and says so.
+
+The second process is still on the node's network: it reaches what listens on the machine's
+loopback, and abstract `AF_UNIX` sockets. What is done and what is not is in
+[docs/adr-privilege.md](../adr-privilege.md).

@@ -827,6 +827,33 @@ pub fn images(state: &Path, dir: &Dir) -> Result<PathBuf, String> {
     Ok(state.join("vm-images").join(&dir.namespace).join(&dir.name))
 }
 
+/// The descriptor of the Volume directory `host` names, opened beneath the state directory by its
+/// parts as [`host_dir_under`] does; `None` where it is no Volume's of this node.
+pub(crate) fn held_under(state: &Path, host: &Path) -> Result<Option<OwnedFd>, String> {
+    let state = state
+        .canonicalize()
+        .map_err(|e| format!("cannot open {}: {e}", state.display()))?;
+    let Ok(rest) = host.strip_prefix(state.join("volumes")) else {
+        return Ok(None);
+    };
+    let rest = rest.to_str().ok_or("a Volume's directory that is no text")?;
+    let mut parts = rest.splitn(3, '/');
+    let (Some(namespace), Some(name)) = (parts.next(), parts.next()) else {
+        return Err(format!("{} is no Volume's directory", host.display()));
+    };
+    kith_api::check_name(namespace).and_then(|()| kith_api::check_name(name))?;
+    if crate::encrypted::made(&state, namespace, name) {
+        return Err(crate::split::lacks("an encrypted Volume"));
+    }
+    let failed = |e: std::io::Error| format!("cannot open {}: {e}", host.display());
+    let held = kith_dm_sys::beneath_across(&state, &format!("volumes/{namespace}/{name}")).map_err(failed)?;
+    let Some(path) = parts.next().filter(|path| !path.is_empty()) else {
+        return Ok(Some(held));
+    };
+    let anchor = format!("/proc/self/fd/{}", held.as_raw_fd());
+    kith_dm_sys::beneath(Path::new(&anchor), path).map(Some).map_err(failed)
+}
+
 #[cfg(test)]
 pub fn host_dir(state: &Path, dir: &Dir) -> Result<VolumeDir, String> {
     host_dir_under(state, dir, &crate::policy::get())

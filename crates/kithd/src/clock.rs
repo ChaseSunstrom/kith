@@ -463,8 +463,19 @@ pub async fn serve() -> axum::response::Response {
     now.into_response()
 }
 
+/// The clock set for a serving part that is a process of its own: the wall one, or (`rtc`) the hardware one.
+pub(crate) fn set_here(us: i64, rtc: bool) -> std::io::Result<()> {
+    match rtc {
+        true => set_rtc(us),
+        false => set(us),
+    }
+}
+
 /// Set the wall clock to `us` microseconds since 1970, where this node's policy lets it.
 fn set(us: i64) -> std::io::Result<()> {
+    if crate::split::serving() {
+        return crate::root_part::more::clock(us, false);
+    }
     set_under(&crate::policy::get(), us)
 }
 
@@ -482,6 +493,9 @@ fn set_under(policy: &crate::policy::Policy, us: i64) -> std::io::Result<()> {
 /// Set the hardware clock to `us` microseconds since 1970, where this node's policy lets it
 /// (after `set` did: a node that reboots starts from it, not from the firmware's hours).
 fn set_rtc(us: i64) -> std::io::Result<()> {
+    if crate::split::serving() {
+        return crate::root_part::more::clock(us, true);
+    }
     set_rtc_under(&crate::policy::get(), us)
 }
 

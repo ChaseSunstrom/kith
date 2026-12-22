@@ -492,10 +492,15 @@ fn write_private(path: &Path, text: &str) -> Fallible<()> {
 pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let new = path.with_extension("new");
+    // (A file of its own, never what is at that name: a directory may be one kithd's serving part makes
+    // files in, `--split`, and a link it put there is not followed by its root part.)
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&new)?;
     file.write_all(bytes)?;

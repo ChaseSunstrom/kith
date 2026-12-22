@@ -2,11 +2,16 @@
 //! and empty directories of its own. Each replica has one directory for them on the state
 //! disk and one in memory (a Secret's files, and a scratch that asks), and both go when
 //! the replica does.
+//!
+//! They are root's: a serving part that is a process of its own (`--split`) asks the root part for
+//! each, by the replica's name and the container's (`root_part::more`), and gets the path to mount.
 
+use crate::root_part::more::{self, More, Replica};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Under which every replica's directory is, in `state` and in [`memory`].
 pub(crate) const REPLICAS: &str = "replicas";
@@ -18,13 +23,16 @@ const DATA: &str = "..data";
 /// is asked what file system it is, and a Secret is not written to one with a disk under it.
 pub fn memory() -> Result<PathBuf, String> {
     let dir = memory_dir().ok_or("no directory in memory here (XDG_RUNTIME_DIR is not set)")?;
+    if crate::split::serving() {
+        return Ok(dir);
+    }
     in_memory(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(dir)
 }
 
 /// Where [`memory`] is, made or not.
 pub fn memory_dir() -> Option<PathBuf> {
-    let base = match nix::unistd::getuid().is_root() {
+    let base = match crate::split::root() {
         true => Some(PathBuf::from("/run")),
         false => std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
     };
@@ -49,6 +57,10 @@ fn in_memory(dir: &Path) -> io::Result<()> {
 /// The directory of the replica `replica` (its pod's id) under `base`, kithd's alone.
 pub fn of(base: &Path, replica: &str) -> io::Result<PathBuf> {
     let dir = base.join(REPLICAS).join(replica);
+    // (Made with what is asked for in it.)
+    if crate::split::serving() {
+        return Ok(dir);
+    }
     std::fs::create_dir_all(&dir)?;
     for dir in [dir.parent().unwrap_or(&dir), &dir] {
         std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700))?;
@@ -60,6 +72,15 @@ pub fn of(base: &Path, replica: &str) -> io::Result<PathBuf> {
 /// containers may write, or (`private`) its container's user's alone, whose the runtime makes it
 /// before the container starts ([`kith_runtime::Mount::private`]).
 pub fn scratch(base: &Path, replica: &str, name: &str, private: bool) -> io::Result<PathBuf> {
+    if crate::split::serving() {
+        let ask = More::Scratch {
+            replica: replica.into(),
+            name: name.into(),
+            memory: Some(base) == memory_dir().as_deref(),
+            private,
+        };
+        return more::path(ask).map_err(io::Error::other);
+    }
     let dir = of(base, replica)?.join("scratch").join(name);
     std::fs::create_dir_all(&dir)?;
     // (Whoever its containers are: nobody else reaches it, under directories that are kithd's alone.)
@@ -80,6 +101,11 @@ pub fn scratch(base: &Path, replica: &str, name: &str, private: bool) -> io::Res
 /// to name, so whoever reads sees all of the old or all of the new. They are made the
 /// user's that `dir` is (the container's, once it was given to it).
 pub fn write(dir: &Path, files: &BTreeMap<String, String>, mode: u32) -> io::Result<()> {
+    if crate::split::serving() {
+        return replica_of(dir)
+            .and_then(|at| more::write(at, files, mode).map_err(io::Error::other))
+            .map(drop);
+    }
     std::fs::create_dir_all(dir)?;
     let (uid, gid) = std::fs::metadata(dir).map(|has| (has.uid(), has.gid()))?;
     let own = |path: &Path| match std::os::unix::fs::lchown(path, Some(uid), Some(gid)) {
@@ -138,9 +164,33 @@ pub fn write(dir: &Path, files: &BTreeMap<String, String>, mode: u32) -> io::Res
     Ok(())
 }
 
+/// Which directory of a replica's files `dir` is (`BASE/replicas/REPLICA/files/CONTAINER/NAME`), as it is
+/// asked of the root part.
+fn replica_of(dir: &Path) -> io::Result<Replica> {
+    let of = |base: &Path| -> Option<Vec<String>> {
+        let rest = dir.strip_prefix(base.join(REPLICAS)).ok()?;
+        Some(rest.iter().map(|part| part.to_string_lossy().into_owned()).collect())
+    };
+    let memory = memory_dir().and_then(|memory| of(&memory));
+    let state = crate::split::told().and_then(|told| of(&told.state));
+    match (memory.is_some(), memory.or(state).as_deref()) {
+        (memory, Some([replica, files, container, name])) if files == "files" => Ok(Replica {
+            replica: replica.clone(),
+            container: container.clone(),
+            name: name.clone(),
+            memory,
+        }),
+        _ => Err(io::Error::other(format!("{} is no replica's files", dir.display()))),
+    }
+}
+
 /// The file `path` of what [`write`] put in `dir`, as it is now: for mounting it alone.
 pub fn one(dir: &Path, path: &str) -> io::Result<PathBuf> {
     kith_api::kinds::inside("subPath", path).map_err(io::Error::other)?;
+    if crate::split::serving() {
+        let (at, path) = (replica_of(dir)?, path.to_string());
+        return more::path(More::File { at, path }).map_err(io::Error::other);
+    }
     let file = dir.join(std::fs::read_link(dir.join(DATA))?).join(path);
     match std::fs::symlink_metadata(&file)?.is_file() {
         true => Ok(file),
@@ -170,8 +220,20 @@ pub fn set_aside(path: &Path) -> io::Result<()> {
     std::fs::rename(path, gone.join(format!("{name}.{nanos}")))
 }
 
+/// Whether the root part said that something waits to be removed, and what it was told stays, last.
+static PENDING: AtomicBool = AtomicBool::new(false);
+static KEPT: std::sync::Mutex<Option<BTreeSet<String>>> = std::sync::Mutex::new(None);
+
+/// Something was set aside by the root part, beside what a sweep asked.
+pub fn pend() {
+    PENDING.store(true, Ordering::Relaxed);
+}
+
 /// Whether any directory is set aside, under one of `bases`, and not removed yet.
 pub fn gone_pending(bases: &[&Path]) -> bool {
+    if crate::split::serving() {
+        return PENDING.load(Ordering::Relaxed);
+    }
     bases
         .iter()
         .any(|base| std::fs::read_dir(base.join(GONE)).is_ok_and(|mut entries| entries.next().is_some()))
@@ -180,6 +242,25 @@ pub fn gone_pending(bases: &[&Path]) -> bool {
 /// Set aside the directory of every replica that is not in `keep`, under each of `bases` (see
 /// [`set_aside`]): the removal is [`remove_gone`]'s, so a sweep never waits on a tree.
 pub fn sweep(bases: &[&Path], keep: &BTreeSet<String>) {
+    if crate::split::serving() {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        // (Asked when it is another set than the last, and while something waits.)
+        if kept.as_ref() == Some(keep) && !PENDING.load(Ordering::Relaxed) {
+            return;
+        }
+        let ask = More::ReplicasKeep { replicas: keep.clone() };
+        match more::yes(ask) {
+            Ok(pending) => {
+                PENDING.store(pending, Ordering::Relaxed);
+                *kept = Some(keep.clone());
+            }
+            Err(e) => {
+                eprintln!("kithd: setting aside the files of replicas that are gone: {e}");
+                *kept = None;
+            }
+        }
+        return;
+    }
     for base in bases {
         let all: Vec<_> = std::fs::read_dir(base.join(REPLICAS))
             .into_iter()
@@ -203,6 +284,18 @@ pub fn sweep(bases: &[&Path], keep: &BTreeSet<String>) {
 /// kithd that stopped midway leaves what it had not removed here, for the next one to remove.
 /// Returns whether an error left one behind (it is tried again, after a tick: see the controller).
 pub fn remove_gone(base: &Path, halted: &dyn Fn() -> bool) -> bool {
+    if crate::split::serving() {
+        // (Both bases at once, asked with the first.)
+        if Some(base) == memory_dir().as_deref() || halted() {
+            return false;
+        }
+        let failed = more::yes(More::RemoveGone).unwrap_or_else(|e| {
+            eprintln!("kithd: removing what was set aside: {e}");
+            true
+        });
+        PENDING.store(failed, Ordering::Relaxed);
+        return failed;
+    }
     let mut failed = false;
     for entry in std::fs::read_dir(base.join(GONE)).into_iter().flatten().flatten() {
         if halted() {

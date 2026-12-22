@@ -380,6 +380,9 @@ fn set(value: serde_json::Value) {
 
 /// What this node's modules image gave, for its Node's status: null where its system has none.
 pub fn status() -> serde_json::Value {
+    if let Some(told) = crate::split::told() {
+        return told.modules.clone();
+    }
     STATUS.lock().expect("nothing panics holding the status").clone()
 }
 
