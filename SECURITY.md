@@ -652,7 +652,8 @@ part ends whatever is left of it before it looks at its files again. What stays 
   counts as root's only where nobody else can have written it (`split::read_own`). That needs
   `fs.protected_hardlinks=1`: with 0, the kernel's own default, any user may give a file of root's another
   name, under which it is read for a key or outlives root's removal of it. kith OS sets it, and kithd does
-  not split where it is not 1. The next key of the mesh is in no file, and a file of root's found among the
+  not split where it is not 1. The next key of the mesh is in no file but
+  for its public half, and a file of root's found among the
   serving part's own is not handed over.
 - On kith OS a node that was never split goes on as one process with root where it cannot be split, with a
   warning in its log and nothing else. Once a serving part has run on a node, it never does so by itself:

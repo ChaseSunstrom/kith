@@ -298,6 +298,61 @@ EOF
             ! grep -a 'made by the serving part' "$work/n1.log" || fail "what is the node's own was moved aside at a plain start"
             said_in "$work/n1.log" "is the serving part's too (resgid=4100)" || fail "the serving part has no part in what the disk keeps back: $(grep -a 'keeps back' "$work/n1.log")"
             [ -n "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" ] || fail "the pod says nothing to the log after the way there and back"
+            # NODE FIELD: what that Node says of itself: `at`, where it is; or a field of its mesh.
+            node_says() {
+                any GET /v1/resources 2>/dev/null | python3 -c '
+import json, sys
+try:
+    found = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+found = found if isinstance(found, list) else found.get("resources", found.get("items", []))
+for r in found:
+    if r["kind"] == "Node" and r["metadata"]["name"] == sys.argv[1]:
+        status = r.get("status") or {}
+        print((status.get("lan") or status.get("address")) if sys.argv[2] == "at" else (status.get("mesh") or {}).get(sys.argv[2]) or "-")
+' "$1" "$2"
+            }
+            # A node that is where its lease says, then with another one: the cards are the root part's, and
+            # what the cluster has of the node is the serving part's to say.
+            for leased in 10.0.2.50 10.0.2.51; do
+                again '--mesh --split' "$leased"
+                said_in "$work/n1.log" "$two" || fail "kithd is not two processes with an address by DHCP"
+                waited=0
+                until [ "$(node_says n1 at)" = "$leased:7443" ]; do
+                    waited=$((waited + 1))
+                    [ "$waited" -lt 120 ] || fail "n1 has the lease $leased and says it is at $(node_says n1 at): $(grep -a 'DHCP\|address' "$work/n1.log" | tail -n 5)"
+                    sleep 1
+                done
+            done
+            leased=''
+            # The mesh's key replaced, with a peer that is two processes too.
+            again '--mesh --split' fixed
+            join=$(api 1 POST /v1/tokens | field token) || fail "no join token for a second node"
+            node 2 "--join 10.9.0.1:7443 --token $join"
+            waited=0
+            until [ "$(node_says n2 key)" != - ] && [ -n "$(node_says n2 key)" ]; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 300 ] || fail "n2 did not join the mesh: $(grep -a 'kithd' "$work/n2.log" | tail -n 8)"
+                sleep 1
+            done
+            before=$(node_says n1 key)
+            any GET /v1/resources | python3 -c '
+import json, sys
+found = json.load(sys.stdin)
+found = found if isinstance(found, list) else found.get("resources", found.get("items", []))
+node = next(r for r in found if r["kind"] == "Node" and r["metadata"]["name"] == "n1")
+node["spec"].setdefault("mesh", {})["rotate"] = "guest"
+print(json.dumps([{k: node[k] for k in ("apiVersion", "kind", "metadata", "spec")}]))
+' >"$work/apply.json"
+            any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Node that asks for another key was not applied"
+            waited=0
+            until [ "$(node_says n1 rotated)" = guest ]; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 400 ] || fail "n1 did not replace its mesh key: $(grep -a 'kithd: mesh' "$work/n1.log" | tail -n 8)"
+                sleep 1
+            done
+            [ "$(node_says n1 key)" != "$before" ] || fail "n1 says it replaced its mesh key, and has the one from before"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
-            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; started without the flag and with it again, an exec in the pod found its Volume as it left it" >&2
+            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; started without the flag and with it again, an exec in the pod found its Volume as it left it; with an address by DHCP it says where it is, and says so again after another lease; with a second node it replaced its mesh key" >&2
             exit 0

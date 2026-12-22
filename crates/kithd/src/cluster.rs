@@ -1851,7 +1851,7 @@ pub async fn follow_lease(
         let wanted = if let Some(at) = advertise {
             at
         } else {
-            let asking = crate::split::awaiting_boot_lease();
+            let asking = crate::split::awaiting_boot_lease().await;
             let card = publishing_card(saved.as_ref(), held, port, &leased.borrow_and_update(), founder, asking);
             let Some(card) = card else {
                 if asking {

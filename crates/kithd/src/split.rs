@@ -196,18 +196,19 @@ async fn pass_leases(
 }
 
 /// `init::awaiting_boot_lease` of the node. With a root part of its own the leases it had when it said so are
-/// in [`leases`] when this returns: a card that is waited for no more is not one without a lease.
-pub fn awaiting_boot_lease() -> bool {
-    match serving() {
-        false => crate::init::awaiting_boot_lease(),
-        true => match more::ask(More::Leases, Vec::new()) {
-            Ok((Said::Leases { asking, live }, _)) => {
-                heard_leases(live);
-                asking
-            }
-            // (Not known: asked again in a second.)
-            _ => true,
-        },
+/// in [`leases`] when this returns: a card that is waited for no more is not one without a lease. (Asked off
+/// the thread that serves: the root part may have another request in hand.)
+pub async fn awaiting_boot_lease() -> bool {
+    if !serving() {
+        return crate::init::awaiting_boot_lease();
+    }
+    match tokio::task::spawn_blocking(|| more::ask(More::Leases, Vec::new())).await {
+        Ok(Ok((Said::Leases { asking, live }, _))) => {
+            heard_leases(live);
+            asking
+        }
+        // (Not known: asked again in a second.)
+        _ => true,
     }
 }
 

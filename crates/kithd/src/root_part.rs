@@ -1277,6 +1277,14 @@ pub trait Hands {
         let made = || (*next()).ok_or("this kithd made no key that is to replace the mesh's");
         match step {
             KeyStep::Make => {
+                // (An interface that is on a new key goes back first: a start knows it by the last one made.)
+                let held = DEVICE.lock().expect("nothing panics holding the device").is_some();
+                if held {
+                    let old = crate::mesh::read_key(key).map_err(io)?;
+                    if device(|device| device.public_key())? != kith_mesh::public_of(&old).map_err(io)? {
+                        return Err("the interface is on a new key: that is reverted or committed first".into());
+                    }
+                }
                 let made = crate::mesh::random_key().map_err(io)?;
                 let public = kith_mesh::public_of(&made).map_err(io)?;
                 crate::mesh::write_key(&crate::mesh::next_path(key), &public).map_err(io)?;
@@ -2610,6 +2618,8 @@ mod tests {
         let new = Nobody.mesh_key(KeyStep::Make, &key).unwrap().unwrap();
         assert!(new != original);
         assert!(Nobody.mesh_key(KeyStep::Use, &key).unwrap() == Some(new));
+        // (Another now would be the one a start knows the interface by, which is on this one.)
+        assert!(Nobody.mesh_key(KeyStep::Make, &key).unwrap_err().contains("reverted"));
         // A new process starts with no handle. The kernel retains the interface.
         let again = || {
             DEVICE.lock().unwrap().take();

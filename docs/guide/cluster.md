@@ -260,6 +260,9 @@ know:
   kithd recognizes the pending key in `mesh.next` and restores the key in
   `mesh.key`. If the Node still requests a rotation it has yet to acknowledge,
   it tries again. Take the name off once it says `rotated`.
+  If the kithd you start after such a crash is an older one, it does not know that key, says that
+  `kith0` "has a different key", and the node has no mesh: `ip link del kith0`, and start kithd
+  again. (A restart of the machine does the same.)
 - It changes the node's key only. The cluster's CA and certificates stay, so `kith node` access
   and kithd's TLS are unchanged; there is no pre-shared key.
 
