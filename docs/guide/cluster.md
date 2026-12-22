@@ -279,7 +279,10 @@ A Service also has an IPv4 address, `status.addressV4`, for a client with no IPv
 it the first free address of the Service range (`--service-range ADDRESS/BITS` or
 `KITH_SERVICE_RANGE`, default `100.87.0.0/16`; give every node the same one), and the Service's name
 answers it as an A record beside the AAAA. kithd holds it on the loopback as a /32 and relays a
-connection to it as it does one to the mesh address. The range is
+connection to it as it does one to the mesh address. On a node with `--ingress`, ports 80 and 443
+of that address are the ingress's (as those of the mesh address are): a connection to them is
+relayed to the Service from a mesh peer or from a client on the node's own loopback, and any other
+client gets the ingress's answer. The range is
 refused if it overlaps the pod range, the people ranges or a network a link of the node holds (a
 default that overlaps is dropped with a warning: that node serves no IPv4 for Services and answers
 no A record, the others do). The default `100.87.0.0/16` is inside `100.64.0.0/10`, the shared
