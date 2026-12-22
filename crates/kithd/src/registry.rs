@@ -855,6 +855,8 @@ async fn round(shared: &Shared, asked: &mut BTreeMap<Wanted, tokio::time::Instan
     };
     asked.retain(|was, at| wanted.contains(was) && at.elapsed() < poll);
     let mut said: BTreeMap<String, (&str, Option<String>)> = BTreeMap::new();
+    // (The wants this round has asked, as far as it went.)
+    let mut answered: Vec<Wanted> = Vec::new();
     for wanted in wanted {
         if asked.contains_key(&wanted) {
             continue;
@@ -871,7 +873,14 @@ async fn round(shared: &Shared, asked: &mut BTreeMap<Wanted, tokio::time::Instan
                         // this node leads no more.)
                         match shared.submit_node_here(Command::Apply { resources, at }).await {
                             Ok(true) => Ok(()),
-                            Ok(false) => return,
+                            Ok(false) => {
+                                // (The statuses this round did not say are not said: the wants it asked are asked
+                                // again by the next round that leads, not left as asked.)
+                                for was in &answered {
+                                    asked.remove(was);
+                                }
+                                return;
+                            }
                             Err(e) => Err(e.to_string()),
                         }
                     }
@@ -890,6 +899,7 @@ async fn round(shared: &Shared, asked: &mut BTreeMap<Wanted, tokio::time::Instan
         if now.1.is_none() {
             *now = (state, message);
         }
+        answered.push(wanted.clone());
         asked.insert(wanted, tokio::time::Instant::now());
     }
     report(shared, said).await;
