@@ -1585,6 +1585,7 @@ pub async fn register_first(
     id: u64,
     print: &str,
     more: serde_json::Value,
+    follow: bool,
 ) -> Result<bool, kith_api::store::Error> {
     committed_here(shared).await?;
     let (has_none, own) = {
@@ -1605,6 +1606,19 @@ pub async fn register_first(
     if own == Some(true) {
         eprintln!("kithd: node {name}: the Node of that name holds another node's certificate: not written over");
         return Ok(false);
+    }
+    // On restart the first DHCP offer can be for a different card.
+    // Let the lease follower choose the endpoint of an existing node.
+    if follow && own == Some(false) {
+        let state = shared.store.lock().expect("nothing panics holding the store");
+        if state
+            .store
+            .get(&node_key(name))
+            .and_then(|n| n.status.as_ref())
+            .is_some_and(|s| s["certificate"] == print && endpoint(s).is_some())
+        {
+            return Ok(true);
+        }
     }
     register(shared, name, address, id, print, more).await.map(|()| true)
 }
@@ -1647,19 +1661,57 @@ async fn register(
     shared.submit_node(Command::Patch { statuses }).await.map(drop)
 }
 
-/// A roaming node keeps its IPv6 mesh address. A different advertised port
-/// also belongs to the operator, regardless of how the machine got its lease.
-fn lease_moves(held: SocketAddr, port: u16, ip: std::net::Ipv4Addr) -> bool {
-    matches!(held, SocketAddr::V4(old) if old.port()==port && *old.ip()!=ip)
+/// The endpoint this replica published, bound to the same node key and
+/// physical card across reboots. An interface index is local to one boot.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+struct Published {
+    certificate: String,
+    mac: [u8; 6],
+    address: SocketAddr,
 }
 
-/// Publish a moved lease as a status patch on our existing Node. Renewing the
-/// same address wakes no task. A failed write is retried until shutdown or a new lease.
+fn selected_lease(
+    old: Option<&Published>,
+    held: SocketAddr,
+    port: u16,
+    live: &[crate::init::Lease],
+) -> Option<crate::init::Lease> {
+    if !held.is_ipv4() || held.port() != port {
+        return None;
+    }
+    // On the first boot with tracking, identify the card by the address
+    // that actually reached the cluster. Behind NAT it may match none.
+    let mut matching = live.iter().filter(|card| match old {
+        None => held.ip() == card.ip,
+        Some(known) => card.mac == known.mac && (held == known.address || held.ip() == card.ip),
+    });
+    let found = *matching.next()?;
+    if matching.next().is_some() || live.iter().filter(|x| x.mac == found.mac).count() != 1 {
+        return None;
+    }
+    Some(found)
+}
+
+fn endpoint(status: &serde_json::Value) -> Option<(&'static str, SocketAddr)> {
+    let active = status["address"].as_str()?.parse::<SocketAddr>().ok()?;
+    if active.is_ipv6()
+        && let Some(lan) = status["lan"].as_str()
+    {
+        return Some(("lan", lan.parse().ok()?));
+    }
+    Some(("address", active))
+}
+
+/// Wait for the committed registration before choosing a card. Recheck
+/// after a write and on the slow tick: the leader can move the endpoint
+/// between address and lan without the DHCP client hearing anything.
 pub async fn follow_lease(
     shared: &Shared,
     name: &str,
     port: u16,
-    mut leased: tokio::sync::watch::Receiver<Option<std::net::Ipv4Addr>>,
+    advertise: Option<SocketAddr>,
+    state: &std::path::Path,
+    mut leased: tokio::sync::watch::Receiver<Vec<crate::init::Lease>>,
     mut stopping: tokio::sync::watch::Receiver<bool>,
 ) {
     let Some(cluster) = shared.cluster.as_ref() else { return };
@@ -1667,58 +1719,89 @@ pub async fn follow_lease(
         return;
     };
     let key = node_key(name);
+    let file = state.join("published-lease.json");
+    let mut saved = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Published>(&b).ok())
+        .filter(|p| p.certificate == print);
+    let mut caught_up = false;
+    let mut retry_now = true;
+    let mut just_wrote = false;
     while !*stopping.borrow() {
-        let ip = *leased.borrow_and_update();
-        let mut retry = false;
-        if let Some(ip) = ip {
-            let held = {
-                let state = shared.store.lock().expect("nothing panics holding the store");
-                let node = state.store.get(&key);
-                if node.is_some_and(|n| n.spec["roaming"] == true || n.spec["trust"] == "worker") {
-                    return;
-                }
-                let status = node.and_then(|n| n.status.as_ref());
-                if status.is_some_and(|s| s["certificate"].is_string() && s["certificate"] != print) {
-                    return;
-                }
-                status.filter(|s| s["certificate"] == print).and_then(|s| {
-                    let active: SocketAddr = s["address"].as_str()?.parse().ok()?;
-                    // to_mesh moves the LAN endpoint aside while the API
-                    // uses the tunnel. Keep the tunnel address in place.
-                    if active.is_ipv6()
-                        && active.port() == port
-                        && let Some(lan) = s["lan"].as_str().and_then(|at| at.parse().ok())
-                    {
-                        return Some(("lan", lan));
-                    }
-                    Some(("address", active))
-                })
-            };
-            match held {
-                // A fresh follower can still be waiting for its registration.
-                None => retry = true,
-                Some((field, old)) if lease_moves(old, port, ip) => {
-                    let address = SocketAddr::from((ip, port)).to_string();
-                    let fields = serde_json::Map::from_iter([(field.into(), address.clone().into())]);
-                    let write = shared.submit_node(Command::Patch {
-                        statuses: vec![(key.clone(), fields)],
-                    });
-                    let result = tokio::select! {
-                        result=write => result,
-                        _=stopping.changed() => return,
-                    };
-                    if let Err(e) = result {
-                        eprintln!("kithd: reporting the new lease at {address}: {e}");
-                        retry = true;
-                    }
-                }
-                Some(_) => {}
+        if !retry_now {
+            just_wrote = false;
+            tokio::select! {
+                changed=leased.changed() => if changed.is_err() {return},
+                _=stopping.changed() => return,
+                ()=tokio::time::sleep(Duration::from_secs(30)) => {}
             }
         }
-        tokio::select! {
-            changed=leased.changed() => if changed.is_err() {return},
+        retry_now = false;
+        if !caught_up {
+            tokio::select! {
+                result=committed_here(shared) => if result.is_err() {continue},
+                _=stopping.changed() => return,
+            }
+            caught_up = true;
+        }
+        let (field, held) = {
+            let state = shared.store.lock().expect("nothing panics holding the store");
+            let Some(node) = state.store.get(&key) else { continue };
+            if node.spec["roaming"] == true || node.spec["trust"] == "worker" {
+                return;
+            }
+            let Some(status) = node.status.as_ref() else { continue };
+            if status["certificate"] != print {
+                return;
+            }
+            let Some(endpoint) = endpoint(status) else { continue };
+            endpoint
+        };
+        let wanted = if let Some(at) = advertise {
+            at
+        } else {
+            let card = selected_lease(saved.as_ref(), held, port, &leased.borrow_and_update());
+            let Some(card) = card else { continue };
+            let at = SocketAddr::from((card.ip, port));
+            if held == at {
+                let current = Published {
+                    certificate: print.clone(),
+                    mac: card.mac,
+                    address: at,
+                };
+                if saved.as_ref() != Some(&current) {
+                    let bytes = serde_json::to_vec(&current).expect("a lease serializes");
+                    if let Err(e) = pki::write_whole(&file, &bytes) {
+                        eprintln!("kithd: saving the advertised lease: {e}");
+                        continue;
+                    }
+                    saved = Some(current);
+                }
+            }
+            at
+        };
+        if held == wanted || just_wrote {
+            continue;
+        }
+        let fields = serde_json::Map::from_iter([(field.into(), wanted.to_string().into())]);
+        let write = shared.submit_node(Command::Patch {
+            statuses: vec![(key.clone(), fields)],
+        });
+        let result = tokio::select! {
+            result=write => result,
             _=stopping.changed() => return,
-            ()=tokio::time::sleep(Duration::from_secs(30)), if retry => {}
+        };
+        match result {
+            Err(e) => {
+                caught_up = false;
+                eprintln!("kithd: reporting the advertised address: {e}");
+            }
+            Ok(_) => {
+                // Do not record the move until it has applied locally. A
+                // racing mesh change may still have kept the old endpoint.
+                just_wrote = true;
+                retry_now = true;
+            }
         }
     }
 }
@@ -2288,6 +2371,50 @@ pub(crate) mod pinned_peer {
         assert!(any.unwrap().status().is_success() && to_x.load(Ordering::SeqCst) == 1);
     }
 
+    fn leased_card(id: u8, ip: std::net::Ipv4Addr) -> crate::init::Lease {
+        crate::init::Lease { mac: [id; 6], ip }
+    }
+
+    #[tokio::test]
+    async fn initial_lease_does_not_replace_a_translated_address_or_another_cards_address() {
+        use std::net::Ipv4Addr;
+        let ca = pki::Ca::create().unwrap();
+        let shared = shared_of("lease-other", Cluster::new(node(&ca, "a"), Some(ca)).unwrap(), &[]).await;
+        let dir = crate::scratch::Scratch::new("lease");
+        let port = 7000;
+        let first = Ipv4Addr::LOCALHOST;
+        let joined = SocketAddr::from((Ipv4Addr::from(u32::from(first) + 1), port)).to_string();
+        let print = pki::print_of(&shared.cluster.as_ref().unwrap().me.cert).unwrap();
+        register(
+            &shared,
+            "a",
+            &joined,
+            kith_store::node_id("a"),
+            &print,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let (lease, hears) = tokio::sync::watch::channel(vec![leased_card(1, first)]);
+        drop(lease);
+        let (_stop, stopping) = tokio::sync::watch::channel(false);
+        follow_lease(&shared, "a", port, None, &dir, hears, stopping).await;
+        assert!(!dir.join("published-lease.json").exists());
+        let chosen = SocketAddr::from((first, port + 1));
+        {
+            let state = shared.store.lock().unwrap();
+            let status = state.store.get("Node/a").unwrap().status.as_ref().unwrap();
+            assert_eq!(status["address"], joined, "a first lease is not a move");
+        }
+        let (lease, hears) = tokio::sync::watch::channel(vec![]);
+        drop(lease);
+        let (_stop, stopping) = tokio::sync::watch::channel(false);
+        follow_lease(&shared, "a", port, Some(chosen), &dir, hears, stopping).await;
+        let state = shared.store.lock().unwrap();
+        let status = state.store.get("Node/a").unwrap().status.as_ref().unwrap();
+        assert_eq!(status["address"], chosen.to_string());
+    }
+
     #[tokio::test]
     async fn lease_retry_stops_without_registering_a_missing_node_or_changing_a_replacement() {
         use std::net::Ipv4Addr;
@@ -2296,8 +2423,9 @@ pub(crate) mod pinned_peer {
         let shared = shared_of("lease-missing", cluster, &[]).await;
         let old = Ipv4Addr::LOCALHOST;
         let new = Ipv4Addr::from(u32::from(old) + 1);
+        let dir = crate::scratch::Scratch::new("lease");
         let port = 7000;
-        let (leased, hears) = tokio::sync::watch::channel(Some(new));
+        let (leased, hears) = tokio::sync::watch::channel(vec![leased_card(1, new)]);
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let timeout = Duration::from_secs(5);
         let drive = async {
@@ -2305,7 +2433,7 @@ pub(crate) mod pinned_peer {
             stop.send_replace(true);
         };
         tokio::time::timeout(timeout, async {
-            tokio::join!(biased; follow_lease(&shared, "a", port, hears, stopping), drive);
+            tokio::join!(biased; follow_lease(&shared, "a", port, None, &dir, hears, stopping), drive);
         })
         .await
         .expect("shutdown interrupts a pending retry");
@@ -2323,9 +2451,12 @@ pub(crate) mod pinned_peer {
         .await
         .unwrap();
         let (_stop, stopping) = tokio::sync::watch::channel(false);
-        tokio::time::timeout(timeout, follow_lease(&shared, "a", port, leased.subscribe(), stopping))
-            .await
-            .expect("the old owner must stop");
+        tokio::time::timeout(
+            timeout,
+            follow_lease(&shared, "a", port, None, &dir, leased.subscribe(), stopping),
+        )
+        .await
+        .expect("the old owner must stop");
         let state = shared.store.lock().unwrap();
         let status = state.store.get("Node/a").unwrap().status.as_ref().unwrap();
         assert_eq!(status["address"], replacement);
@@ -2338,6 +2469,7 @@ pub(crate) mod pinned_peer {
         let ca = pki::Ca::create().unwrap();
         let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
         let shared = shared_of("lease-fallback", cluster, &[]).await;
+        let dir = crate::scratch::Scratch::new("lease");
         let port = 7000;
         let old = Ipv4Addr::LOCALHOST;
         let new = Ipv4Addr::from(u32::from(old) + 1);
@@ -2354,10 +2486,17 @@ pub(crate) mod pinned_peer {
         )
         .await
         .unwrap();
-        let (lease, hears) = tokio::sync::watch::channel(Some(new));
-        drop(lease);
+        let other = leased_card(2, Ipv4Addr::from(13));
         let (_stop, stopping) = tokio::sync::watch::channel(false);
-        follow_lease(&shared, "a", port, hears, stopping).await;
+        for ip in [old, new] {
+            let (lease, hears) = tokio::sync::watch::channel(vec![other, leased_card(1, ip)]);
+            drop(lease);
+            follow_lease(&shared, "a", port, None, &dir, hears, stopping.clone()).await;
+            let saved: Published =
+                serde_json::from_slice(&std::fs::read(dir.join("published-lease.json")).unwrap()).unwrap();
+            assert_eq!(saved.mac, [1; 6]);
+            assert_eq!(saved.address.to_string(), at(ip));
+        }
         let state = shared.store.lock().unwrap();
         let status = state.store.get("Node/a").unwrap().status.as_ref().unwrap();
         assert_eq!(status["address"], mesh);
@@ -2373,6 +2512,7 @@ pub(crate) mod pinned_peer {
         let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
         let shared = shared_of("lease-moved", cluster, &[]).await;
         let id = kith_store::node_id("a");
+        let dir = crate::scratch::Scratch::new("lease");
         let port = 7000;
         let at = |addr: Ipv4Addr| SocketAddr::from((addr, port)).to_string();
         let old = Ipv4Addr::LOCALHOST;
@@ -2381,10 +2521,17 @@ pub(crate) mod pinned_peer {
         register(&shared, "a", &at(old), id, &print, serde_json::json!({}))
             .await
             .unwrap();
-        let (leased, hears) = tokio::sync::watch::channel(Some(old));
+        let (leased, hears) = tokio::sync::watch::channel(vec![leased_card(1, old)]);
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let drive = async {
-            leased.send_replace(Some(new));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !dir.join("published-lease.json").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            leased.send_replace(vec![leased_card(1, new)]);
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let node = shared.store.lock().unwrap().store.get("Node/a").unwrap().clone();
@@ -2399,12 +2546,13 @@ pub(crate) mod pinned_peer {
             .await
             .expect("the new lease must replace the old address");
             let mesh = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-            assert!(!lease_moves(mesh, port, new));
-            assert!(!lease_moves(SocketAddr::from((old, port + 1)), port, new));
-            assert!(!lease_moves(SocketAddr::from((new, port)), port, new));
+            let live = [leased_card(1, new)];
+            assert!(selected_lease(None, mesh, port, &live).is_none());
+            assert!(selected_lease(None, SocketAddr::from((new, port + 1)), port, &live).is_none());
+            assert!(selected_lease(None, SocketAddr::from((new, port)), port, &live).is_some());
             stop.send_replace(true);
         };
-        tokio::join!(follow_lease(&shared, "a", port, hears, stopping), drive);
+        tokio::join!(follow_lease(&shared, "a", port, None, &dir, hears, stopping), drive);
     }
 
     /// The node a cluster started on makes its Node when the store holds none at all (the start
@@ -2421,13 +2569,13 @@ pub(crate) mod pinned_peer {
             node.map(|status| status["address"].as_str().unwrap().to_string())
         };
         assert!(
-            register_first(&shared, "a", "127.0.0.1:1", 1, "p", serde_json::Value::Null)
+            register_first(&shared, "a", "127.0.0.1:1", 1, "p", serde_json::Value::Null, false)
                 .await
                 .unwrap()
         );
         assert_eq!(address(&shared).as_deref(), Some("127.0.0.1:1"));
         assert!(
-            register_first(&shared, "a", "127.0.0.1:2", 1, "p", serde_json::Value::Null)
+            register_first(&shared, "a", "127.0.0.1:2", 1, "p", serde_json::Value::Null, false)
                 .await
                 .unwrap()
         );
@@ -2441,7 +2589,7 @@ pub(crate) mod pinned_peer {
         let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
         let shared = shared_of("first-node-deleted", cluster, &[at("b", "127.0.0.1:3", None)]).await;
         for _ in 0..2 {
-            let put = register_first(&shared, "a", "127.0.0.1:1", 1, "p", serde_json::Value::Null);
+            let put = register_first(&shared, "a", "127.0.0.1:1", 1, "p", serde_json::Value::Null, false);
             assert!(!put.await.unwrap());
             assert!(shared.store.lock().unwrap().store.get("Node/a").is_none());
         }
@@ -2455,7 +2603,7 @@ pub(crate) mod pinned_peer {
         let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
         let others = [at("a", "127.0.0.1:9", Some("joiner".into()))];
         let shared = shared_of("first-node-joiner", cluster, &others).await;
-        let put = register_first(&shared, "a", "127.0.0.1:1", 1, "p", serde_json::Value::Null);
+        let put = register_first(&shared, "a", "127.0.0.1:1", 1, "p", serde_json::Value::Null, false);
         assert!(!put.await.unwrap());
         let state = shared.store.lock().unwrap();
         let status = state.store.get("Node/a").unwrap().status.clone().unwrap();
@@ -3699,7 +3847,7 @@ mod tests {
         let a = pinned_peer::node(&ca, "a");
         let dir = crate::scratch::Scratch::new("kithd-same-term");
         async fn put(shared: &Shared) -> Result<bool, kith_api::store::Error> {
-            register_first(shared, "a", "127.0.0.1:1", 1, "p", serde_json::Value::Null).await
+            register_first(shared, "a", "127.0.0.1:1", 1, "p", serde_json::Value::Null, false).await
         }
         let open = |ca| async {
             let cluster = Cluster::new(a.clone(), Some(ca)).unwrap();

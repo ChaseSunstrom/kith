@@ -36,13 +36,17 @@ As process 1, kithd:
   reconsidered when none is waited for). At startup, a scan that finds a card gone
   drops its address. The next boot card with a lease can then name the node. If the
   card with `kith.ip` returns before that choice, its address takes precedence.
-  After registration, a control node follows its DHCP lease. When the selected IPv4
-  address changes, the node reports the new address on the same port. While the
-  API uses the mesh, the new lease updates the LAN fallback in `status.lan`.
-  The mesh address stays in place. While there is no lease, the cluster keeps the
-  last address. This needs a listener on all addresses.
-  A fixed address, an explicit `--advertise`, a roaming node’s mesh address and a
-  worker’s address stay as configured.
+  After registration, a control node listening on all addresses remembers the card
+  whose lease matches the LAN address the cluster uses. It saves the card and
+  address in `published-lease.json` in its state directory. If the lease changes,
+  even during a restart, the node catches up and reports the new IPv4 address on
+  the same port. While the API uses the mesh, this updates only `status.lan`.
+  The node keeps its last address when that card is missing. A different card
+  getting a lease first does not take its place.
+  On the first boot with this feature, a translated address behind NAT may match
+  no lease. The node keeps the registered address. To choose one explicitly, start
+  the control node with `--advertise ADDR:PORT`. Fixed addresses, roaming nodes
+  and workers do not follow a DHCP lease.
   A veth, bridge or tunnel that kithd makes is never asked. (The kernel has PCIe hot-plug, so a card
   put in a slot of a running machine appears; on Intel the IOMMU is off by default, so a PCIe or
   ExpressCard device plugged into a running machine can read all its memory there.) IPv6 on a link is the

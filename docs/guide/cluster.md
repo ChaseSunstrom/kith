@@ -121,8 +121,9 @@ the plan allowed 0.3 ms).
   every address (`[::]:7443`, when `bindv6only` is 0 and `--listen` is not given), says so
   (`status.mesh.api`), and once the leader has a handshake with it from the last three minutes
   the leader records its address as the mesh one (derived from the CA and the name, never the
-  node's own claim); the LAN address it joined at stays in `status.lan`, where the tunnel's
-  endpoint and ingress DNS still read it. It only answers IPv4, loopback and its own mesh
+  node's own claim). The current LAN address moves to `status.lan`. A new lease on
+  the same card or an explicit `--advertise` updates that field. The tunnel endpoint
+  and ingress DNS still read it. It only answers IPv4, loopback and its own mesh
   address on that socket, not another IPv6 address of the machine. A node left out of this (no
   `--mesh`, or listening on one address) stays at its LAN address, and so does a worker; a node
   with no mesh key does not hold the others back, but the leader stays on the LAN while a control
@@ -147,8 +148,9 @@ kithd --join HOME:7443 --token "$(…)" --mesh --roaming
 ```
 
 If the join fails, kithd removes the WireGuard interface it created for that attempt.
-An interface that was already there stays in place. Keep the state directory for a retry
-so the node uses the same key.
+An existing interface stays in place. If its key differs from the key in this node's
+state, kithd refuses the join before changing the interface. Keep the state directory
+for a retry so the node uses the same key.
 
 The cluster then reaches it at its mesh address, through the tunnel it opens from wherever it is
 (`spec.roaming: true` on its Node). A roaming node never votes, and what it runs stays its own
@@ -745,8 +747,11 @@ under `NS/NAME` for the first node by name and `NS/NAME@NODE` for each other.
 - When only a ConfigMap or Secret changes an environment value, each node rolls its own
   replicas independently. A NodeWorkload still updates all at once.
 - A change whose answer was lost with the leader may or may not have happened: `kith get`.
-- Joining needs an empty `--state`; a node that changes address needs `kith delete node/NAME`
-  and a new token. A join that failed before it finished (no leader, a refusal, kithd stopped)
+- Start a new node with an empty `--state`. To change a control node’s LAN address,
+  restart it with `--advertise ADDR:PORT` and its existing state. It must still reach
+  the cluster and catch up. On kith OS the address can also follow the registered
+  card’s DHCP lease. See [Network cards](os.md).
+  A join that failed before it finished (no leader, a refusal, kithd stopped)
   has not spent its token: the same name and token join again while the token lasts (an hour).
   A join that finished but whose reply was lost has spent it, and its node needs
   `kith delete node/NAME` and a new token. An empty Node made by hand (an empty spec, no labels,

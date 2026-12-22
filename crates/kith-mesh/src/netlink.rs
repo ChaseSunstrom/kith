@@ -155,6 +155,14 @@ impl Device {
     /// is something else is left alone, and an error.
     pub fn ensure(name: &str, key: &Key, port: u16, address: Ipv6Addr) -> Result<Device> {
         let mut device = Device::make(name)?;
+        // Opening somebody else's link never grants permission to
+        // rekey it, change its port or add an address.
+        if !device.created() && device.public_key()? != public_of(key)? {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("WireGuard interface {name} has a different key"),
+            ));
+        }
         let configure = (|| {
             device.set(vec![
                 WireguardAttribute::PrivateKey(*key),
@@ -222,6 +230,22 @@ impl Device {
                 Err(e) => return Err(e),
             }
         }
+        Self::finish_lookup(name, created, Self::inspect(name, make, created))
+    }
+
+    fn finish_lookup(name: &str, created: bool, result: Result<Option<Device>>) -> Result<Option<Device>> {
+        if created && let Err(why) = &result {
+            // GetLink can fail before we learn the index. Only this call's
+            // successful exclusive create permits removal by name.
+            let gone = RouteNetlinkMessage::DelLink(link(0, Some(name)));
+            if let Err(e) = ask_route(gone, NLM_F_ACK) {
+                return Err(Error::other(format!("{why}, removing {name}: {e}")));
+            }
+        }
+        result
+    }
+
+    fn inspect(name: &str, make: bool, created: bool) -> Result<Option<Device>> {
         let found = match ask_route(RouteNetlinkMessage::GetLink(link(0, Some(name))), NLM_F_ACK) {
             // (Not there, and not made: the kernel says there is no such device.)
             Err(e) if !make && e.raw_os_error() == Some(nix::errno::Errno::ENODEV as i32) => return Ok(None),
@@ -436,6 +460,12 @@ pub fn public_of(key: &Key) -> Result<Key> {
     // (At most 14 characters; no `kp` or `kx` start, which are the pods'.)
     let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000;
     let mut device = Device::make(&format!("wgk{:x}n{n}", std::process::id()))?;
+    if !device.created() {
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "temporary WireGuard name already in use",
+        ));
+    }
     let public = device
         .set(vec![WireguardAttribute::PrivateKey(*key)])
         .and_then(|()| device.public_key());
@@ -755,6 +785,43 @@ mod tests {
     /// How to run the tests that need a network namespace of their own (CI runs them so, see ci.yml).
     const LO_ONLY_HOW: &str =
         "not root of a network namespace of its own: unshare -Urn cargo test -p kith-mesh --lib lo_only";
+
+    #[test]
+    fn lo_only_existing_mesh_keeps_its_own_key_and_port() {
+        if !crate::netns::own() {
+            return crate::netns::skip("lo_only_existing_mesh_keeps_its_own_key_and_port", LO_ONLY_HOW);
+        }
+        let name = "wg-lease-test";
+        let ip = Ipv6Addr::from(0xfd00u128 << 112 | 1);
+        let mut original = Device::ensure(name, &[7; 32], 33131, ip).unwrap();
+        assert!(original.created());
+        let public = original.public_key().unwrap();
+        let attempt = Device::ensure(name, &[9; 32], 33132, ip);
+        let after = (original.public_key().unwrap(), original.listen_port().unwrap());
+        let same = Device::ensure(name, &[7; 32], 33131, ip);
+        original.remove().unwrap();
+        assert!(
+            attempt.is_err(),
+            "a different state must not take an existing interface"
+        );
+        assert!(after.0 == public && after.1 == 33131);
+        assert!(!same.unwrap().created());
+    }
+
+    #[test]
+    fn lo_only_lookup_failure_cleans_up_an_exclusive_create() {
+        if !crate::netns::own() {
+            return crate::netns::skip("lo_only_lookup_failure_cleans_up_an_exclusive_create", LO_ONLY_HOW);
+        }
+        let name = "wg-failed-open";
+        let made = Device::make(name).unwrap();
+        assert!(made.created());
+        for created in [false, true] {
+            let failed = Device::finish_lookup(name, created, Err(Error::other("GetLink unavailable")));
+            assert!(failed.is_err());
+            assert_eq!(Device::open(name).unwrap().is_none(), created);
+        }
+    }
 
     /// Takes off what a test put on the loopback, when it ends or panics.
     struct Clean;

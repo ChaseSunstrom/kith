@@ -4615,3 +4615,40 @@ fn roaming_laptop_behind_nat_keeps_the_store_when_it_moves() {
     let line = status.lines().find(|line| line.starts_with("mesh:      laptop at fd"));
     assert!(line.is_some_and(|line| line.ends_with(", direct")), "{status}");
 }
+
+#[test]
+fn a_joined_node_publishes_an_explicit_address_after_restart() {
+    let test = "joined-advertise";
+    let alpha = Node::start(test, "alpha", &[]);
+    wait_for("first node to lead", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let token = alpha.ok(&["node", "token"]);
+    let mut beta = Node::start(test, "beta", &["--join", &alpha.address(), "--token", token.trim()]);
+    // With only two control nodes, beta is a learner until a third joins.
+    wait_for("beta to apply its registration", || {
+        beta.kith(&["get", "node/beta"]).0 == 0 && beta.nodes().len() == 2
+    });
+    // Both address forms reach the same listener. The original stays
+    // reachable while beta catches up and applies its operator's choice.
+    let mapped = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+    let advertised = std::net::SocketAddr::from((mapped, beta.port)).to_string();
+    assert_ne!(beta.address(), advertised);
+    beta.stop();
+    beta.child = Node::spawn(&beta.dir, "beta", beta.port, &["--advertise", &advertised]);
+    wait_for("both replicas to see beta's advertised address", || {
+        [&alpha, &beta].into_iter().all(|node| {
+            node.kith(&["get", "node"]).0 == 0
+                && node
+                    .nodes()
+                    .iter()
+                    .any(|(name, address)| name == "beta" && address == &advertised)
+        })
+    });
+    let body = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {name: published}\nspec: {data: {a: b}}\n";
+    std::fs::write(alpha.dir.join("check.yaml"), body).unwrap();
+    alpha.ok(&["apply", "-f", "check.yaml"]);
+    wait_for("replication through the new address", || {
+        beta.kith(&["get", "configmap/published"]).0 == 0
+    });
+}

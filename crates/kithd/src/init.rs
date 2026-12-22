@@ -134,9 +134,15 @@ pub fn address() -> Option<Ipv4Addr> {
     held().address()
 }
 
-/// Subscribe under the same lock that selects the initial address. A renewal
-/// between registration and subscription is visible in the initial value.
-pub fn leases() -> tokio::sync::watch::Receiver<Option<Ipv4Addr>> {
+/// All live DHCP leases. The card that reaches the cluster need not
+/// have been the first to answer. Its index can change across boots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Lease {
+    pub mac: [u8; 6],
+    pub ip: Ipv4Addr,
+}
+
+pub fn leases() -> tokio::sync::watch::Receiver<Vec<Lease>> {
     held().changes()
 }
 
@@ -973,10 +979,11 @@ impl Boot {
         for card in self.asking {
             let index = card.index;
             waiting().push((index, card.name.clone(), std::time::Instant::now()));
+            let mac = card.mac;
             let keep = crate::dhcp::keep(
                 card,
                 self.name.clone(),
-                got(self.dns, false, index),
+                got(self.dns, false, index, mac),
                 way_of(index, false),
                 move || held().holds_way(index),
                 |_| Ok(()),
@@ -1021,7 +1028,8 @@ struct Held {
     late: Vec<u32>,
     /// Eligible addresses in lease order. A fixed address takes precedence.
     addresses: Vec<(u32, Ipv4Addr)>,
-    changes: Option<tokio::sync::watch::Sender<Option<Ipv4Addr>>>,
+    live: Vec<(u32, Lease)>,
+    changes: Option<tokio::sync::watch::Sender<Vec<Lease>>>,
     /// Only the latest late lease refused while a boot card is asking.
     pending: Option<(u32, Ipv4Addr)>,
     /// Each DHCP callback belongs to one appearance of its card, even if an index is reused.
@@ -1040,22 +1048,29 @@ impl Held {
         self.addresses.first().map(|&(_, address)| address)
     }
 
-    fn changes(&mut self) -> tokio::sync::watch::Receiver<Option<Ipv4Addr>> {
-        let address = self.address();
+    fn changes(&mut self) -> tokio::sync::watch::Receiver<Vec<Lease>> {
         self.changes
-            .get_or_insert_with(|| tokio::sync::watch::channel(address).0)
+            .get_or_insert_with(|| tokio::sync::watch::channel(self.live.iter().map(|(_, lease)| *lease).collect()).0)
             .subscribe()
     }
 
-    fn publish_address(&self) {
+    fn leased(&mut self, index: u32, lease: Lease) {
+        if let Some((_, old)) = self.live.iter_mut().find(|(card, _)| *card == index) {
+            if *old == lease {
+                return;
+            }
+            *old = lease;
+        } else {
+            self.live.push((index, lease));
+        }
+        self.publish_leases();
+    }
+
+    fn publish_leases(&self) {
         if let Some(changes) = &self.changes {
-            let address = self.address();
-            changes.send_if_modified(|old| {
-                if *old == address {
-                    return false;
-                }
-                *old = address;
-                true
+            changes.send_modify(|live| {
+                live.clear();
+                live.extend(self.live.iter().map(|(_, lease)| *lease));
             });
         }
     }
@@ -1063,7 +1078,6 @@ impl Held {
     fn fixed_address(&mut self, index: u32, address: Ipv4Addr) {
         self.addresses.retain(|(card, _)| *card != index);
         self.addresses.insert(0, (index, address));
-        self.publish_address();
     }
 
     /// Remember every boot lease so the next card can take over on unplug. Renew in place.
@@ -1080,7 +1094,6 @@ impl Held {
         } else if asking && self.address().is_none() {
             self.pending = Some((index, address));
         }
-        self.publish_address();
     }
 
     fn name_pending(&mut self, waited: bool) {
@@ -1156,10 +1169,13 @@ impl Held {
         self.late.retain(|card| *card != index);
         self.addresses.retain(|(card, _)| *card != index);
         self.watchers.retain(|(card, _)| *card != index);
+        if let Some(at) = self.live.iter().position(|(card, _)| *card == index) {
+            self.live.swap_remove(at);
+            self.publish_leases();
+        }
         if self.pending.is_some_and(|(card, _)| card == index) {
             self.pending = None;
         }
-        self.publish_address();
     }
 
     /// A card may renew its own gateway. A late card yields to any other holder,
@@ -1239,7 +1255,7 @@ fn took(has: Has, may: Has, gave: Has) -> Has {
 /// What a lease changes on this node. (A name server on the command line is one the
 /// network's own may not replace.) A card that came `late` changes only what [`may`] allows.
 /// `index` is the card's: what it gave is kept under it, for when it is unplugged.
-fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Lease) + Send + 'static {
+fn got(told: Option<IpAddr>, late: bool, index: u32, mac: [u8; 6]) -> impl Fn(&crate::dhcp::Lease) + Send + 'static {
     let callback = held().watch(index);
     move |lease| {
         let mut held = held();
@@ -1252,6 +1268,7 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
         }
         let asking = late && boot_asking(&waiting(), std::time::Instant::now(), has_carrier);
         held.lease_address(index, lease.address, late, asking);
+        held.leased(index, Lease { mac, ip: lease.address });
         let servers: Vec<IpAddr> = match told {
             Some(server) => vec![server],
             None => lease.dns.iter().copied().map(IpAddr::from).collect(),
@@ -1680,10 +1697,11 @@ async fn rescan(
                 card.name
             );
             let (index, admit) = (card.index, admit_late(card.index));
+            let mac = card.mac;
             let keep = crate::dhcp::keep(
                 card,
                 name.clone(),
-                got(dns, true, index),
+                got(dns, true, index, mac),
                 way_of(index, true),
                 move || held().holds_way(index),
                 admit,
@@ -2475,21 +2493,26 @@ mod tests {
     }
 
     #[test]
-    fn lease_changes_publish_only_a_new_selected_address() {
+    fn lease_changes_publish_each_card_once_and_forget_unplugged_cards() {
         let mut cards = Held::default();
-        let (a, b, c) = (Ipv4Addr::from(1), Ipv4Addr::from(2), Ipv4Addr::from(3));
-        cards.lease_address(1, a, false, false);
+        let make = |card, ip: u32| Lease {
+            mac: [card; 6],
+            ip: Ipv4Addr::from(ip),
+        };
+        let (a, b, c) = (make(1, 1), make(2, 2), make(1, 3));
+        cards.leased(1, a);
         let mut changes = cards.changes();
-        assert_eq!(*changes.borrow_and_update(), Some(a));
-        cards.lease_address(2, b, false, false);
-        cards.lease_address(1, a, false, false);
+        assert_eq!(*changes.borrow_and_update(), [a]);
+        cards.leased(2, b);
+        assert_eq!(*changes.borrow_and_update(), [a, b]);
+        cards.leased(1, a);
         assert!(!changes.has_changed().unwrap());
-        cards.lease_address(1, c, false, false);
-        assert_eq!(*changes.borrow_and_update(), Some(c));
+        cards.leased(1, c);
+        assert_eq!(*changes.borrow_and_update(), [c, b]);
         cards.forget(1);
-        assert_eq!(*changes.borrow_and_update(), Some(b));
+        assert_eq!(*changes.borrow_and_update(), [b]);
         cards.forget(2);
-        assert_eq!(*changes.borrow_and_update(), None);
+        assert!(changes.borrow_and_update().is_empty());
     }
 
     #[test]

@@ -410,8 +410,9 @@ impl Resource {
     }
 
     /// The address on the LAN that a Node's peers reach it at: the host of `status.lan` once the
-    /// leader has moved `status.address` to the node's mesh address (it keeps the one it saw there),
-    /// else of `status.address`, which the control node that admitted it saw. None for a roaming
+    /// leader has moved `status.address` to the node's mesh address, else of `status.address`.
+    /// Initially observed at admission, it can change with the advertised address or a lease.
+    /// None for a roaming
     /// Node (its address is on the mesh) and for one not admitted yet, and for an address that is no
     /// place on a LAN (this machine's own, or none). An IPv4 address that was seen in IPv6's clothes
     /// is given as the IPv4 one it is.

@@ -1392,7 +1392,11 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             let served = axum::serve(listener, app).with_graceful_shutdown(async move { drop(stop.changed().await) });
             let served = within(served, stopping.clone());
             let members = raft::tend_members(shared.clone(), stopping.clone());
-            // The node the cluster started on says where it is; one that joined was written down as it did.
+            // The founding node registers itself. A joined node starts at
+            // the address seen by the issuer. Both can publish an explicit
+            // override or follow the lease of the card recorded on disk.
+            let follow = (follows_lease && address.ip().is_unspecified() || args.advertise.is_some())
+                && shared.view.borrow().is_none();
             let registered = async {
                 if cluster.ca.is_some() {
                     let reachable = advertise.clone().unwrap_or(address.to_string());
@@ -1401,8 +1405,15 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
                     let registered = match pki::print_of(&cluster.me.cert) {
                         Ok(print) => {
                             let more = serde_json::json!({ "ca": true });
-                            let registered =
-                                cluster::register_first(&shared, &cluster.me.name, &reachable, id, &print, more);
+                            let registered = cluster::register_first(
+                                &shared,
+                                &cluster.me.name,
+                                &reachable,
+                                id,
+                                &print,
+                                more,
+                                follow,
+                            );
                             // (It waits for a leader, for longer than a shutdown may take.)
                             let mut stopping = stopping.clone();
                             tokio::select! {
@@ -1416,11 +1427,13 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
                         eprintln!("kithd: telling the cluster this node is at {reachable}: {e}");
                     }
                 }
-                if follows_lease && address.ip().is_unspecified() && shared.view.borrow().is_none() {
+                if follow {
                     cluster::follow_lease(
                         &shared,
                         &cluster.me.name,
                         address.port(),
+                        args.advertise,
+                        &state,
                         init::leases(),
                         stopping.clone(),
                     )

@@ -1274,7 +1274,16 @@ impl Shared {
         // Two nodes may both have seen the same idle Service. Only one can
         // record its start before the other checks the committed status.
         let order = crate::ingress::starting_order(command);
-        let alone = order.is_some() || changes_access(command);
+        // A lease or explicit advertisement changes the endpoint that
+        // to_mesh copies between address and lan. Include forwarded node
+        // writes, whose outer command is signed.
+        let fields = match command {
+            Command::Signed { command, .. } => command.as_ref(),
+            plain => plain,
+        };
+        let endpoint = matches!(fields,Command::Patch {statuses} if statuses.iter().any(|(key,patch)|
+            key.starts_with("Node/") && (patch.contains_key("address") || patch.contains_key("lan"))));
+        let alone = order.is_some() || changes_access(command) || endpoint;
         let caller = who.filter(|who| who.identity().is_some());
         if caller.is_none() && !alone {
             return Ok(None);
@@ -2155,6 +2164,10 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
             lost.insert(id);
         }
     }
+    // An address update in flight can make a mesh switch stale before
+    // it reaches Raft. If busy, check the routes on the next tick. Hold
+    // the turn through apply only when a route actually has to change.
+    let mut switching = None;
     if let Some(cluster) = &shared.cluster {
         let prefix = crate::mesh::prefix(&cluster.me.ca);
         // (Handshakes with the nodes this one calls: it is for it to say it can reach a node there.)
@@ -2165,8 +2178,14 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
         // (The mesh's own look comes a few seconds after the start: no handshake is not yet a stale one.)
         static LOOKING_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let settled = LOOKING_SINCE.get_or_init(Instant::now).elapsed().as_secs() >= 2 * SHOOK;
-        let store = shared.store.lock().expect("nothing panics holding the store");
-        statuses.extend(to_mesh(&store.store, prefix, &cluster.me.name, &shook, settled));
+        if let Ok(turn) = shared.order.try_write() {
+            let store = shared.store.lock().expect("nothing panics holding the store");
+            let moves = to_mesh(&store.store, prefix, &cluster.me.name, &shook, settled);
+            if !moves.is_empty() {
+                switching = Some(turn);
+                statuses.extend(moves);
+            }
+        }
     }
     if !statuses.is_empty() {
         // Put here, never forwarded: a forward that finds a new leader reaches it as this node's own
@@ -2187,6 +2206,7 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
             Err(_) => return Err("writing down which nodes are there: no majority in time".into()),
         }
     }
+    drop(switching);
     let membership = metrics.membership_config.membership();
     let known: BTreeMap<NodeId, BasicNode> =
         crate::resource_index(membership.nodes().map(|(id, node)| (*id, node.clone())));
@@ -4621,6 +4641,31 @@ mod tests {
     /// A node that joined over the LAN and says it has the mesh and serves the API on it is moved
     /// to the address its name gives there, once the leader has shaken hands with it and every node
     /// is on the mesh; its LAN address is kept beside; what it says of the address is not believed.
+    #[tokio::test]
+    async fn an_address_patch_waits_while_the_leader_switches_the_mesh_endpoint() {
+        let (shared, _ca) = leading("lease-switch", &[]).await;
+        for field in ["lan", "address"] {
+            let command = Command::Patch {
+                statuses: vec![(
+                    "Node/lease-switch".into(),
+                    serde_json::Map::from_iter([(field.into(), "endpoint".into())]),
+                )],
+            };
+            let held = shared.order.write().await;
+            let waiting = shared.turn(&command, None);
+            tokio::pin!(waiting);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+                    .await
+                    .is_err()
+            );
+            drop(held);
+            let turn = waiting.await.unwrap();
+            assert!(turn.is_some());
+            assert!(shared.order.try_write().is_err());
+        }
+    }
+
     #[test]
     fn a_lan_node_is_moved_to_its_mesh_address() {
         use serde_json::json;
