@@ -728,10 +728,13 @@ impl ImageStore {
         Ok(saved)
     }
 
-    /// The image last resolved here, with no pull, network or writes. A pull reports why
-    /// a note in a newer format cannot be read.
-    pub fn here(&self, reference: &str) -> Option<Image> {
-        self.cached(&parse_reference(reference).ok()?).ok().flatten()
+    /// The image last resolved here, with no pull, network or writes. A note in a format this
+    /// build cannot read is an error that says so, not no image: that is not the same answer.
+    pub fn here(&self, reference: &str) -> Result<Option<Image>> {
+        match parse_reference(reference) {
+            Ok(reference) => self.cached(&reference),
+            Err(_) => Ok(None),
+        }
     }
 
     fn cached(&self, reference: &Reference) -> Result<Option<Image>> {
@@ -1645,7 +1648,7 @@ mod tests {
         let reference: Reference = long.parse().unwrap();
         assert!(store.ref_file(&reference).is_err());
         assert!(store.cached(&reference).unwrap().is_none());
-        assert!(store.here(&long).is_none());
+        assert!(store.here(&long).unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1812,7 +1815,11 @@ mod tests {
         fs::write(&file, future.to_string()).unwrap();
         let error = store.cached(&reference).unwrap_err().to_string();
         assert!(error.contains(&format!("format {}", INDEX_FORMAT + 1)), "{error}");
-        assert!(store.here("busybox").is_none());
+        // A note past this build's format is said so by `here`, not taken for no image; an image
+        // that has no note at all is still none.
+        let said = store.here("busybox").unwrap_err().to_string();
+        assert!(said.contains(&format!("format {}", INDEX_FORMAT + 1)), "{said}");
+        assert!(store.here("alpine").unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 
