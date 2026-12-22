@@ -6,12 +6,19 @@ directory is refused.
 
 | Setting | Flag, env | Default |
 |---|---|---|
-| Socket | `--socket`, `KITH_SOCKET` | `$XDG_RUNTIME_DIR/kith/kithd.sock` |
+| Socket | `--socket`, `KITH_SOCKET` | `/run/kith/kithd.sock` as root, else `$XDG_RUNTIME_DIR/kith/kithd.sock` |
 | State directory | `--state`, `KITH_STATE` | `~/.local/state/kith/raft` |
 | How long `kith` waits (a change that timed out may still have been applied) | `--timeout`, `KITH_TIMEOUT` (s) | 30 |
 | How long an unused image is kept | `--image-grace` (s) | a day |
 | State disk kept free | `--storage-reserve` (bytes) | as root: 5% of the disk, at most 1 GiB; else 0 |
 | Log file size before it is moved aside | `--log-cap` (bytes) | 10 MiB |
+
+**After the socket moved (root).** Root's default socket is `/run/kith/kithd.sock`, which it was not before
+(it was `$XDG_RUNTIME_DIR/kith/kithd.sock` when a root login session had that variable). A kithd that was
+started before this change and still runs keeps serving the old path: restart it, then `kith` finds it.
+`kith` names the old path when the new one does not answer, and a new kithd will not start beside a kithd
+on it, unless `--socket` is given. A kithd that root runs only inside a user namespace (`unshare -r`) and that is started without
+`--socket` or `KITH_SOCKET` needs `/run/kith` to be writable; pass `--socket` there.
 
 - **The store** is a log synced to disk before a change is answered, plus a snapshot now and then:
   the store a cluster uses, with this node as its only member. `kith --store FILE` edits a plain
@@ -81,6 +88,8 @@ no other image has.
 - **What stays.** An image a unit has a slot for or a container is made from, and every image
   while a pull is under way. Time between a Job's or CronJob's runs counts as unused.
 - **After removal** the image is pulled again when a unit needs it (`pullPolicy: never` fails).
+  If an older Kith unpacked only the first gzip member of a layer, remove that incomplete image
+  and pull it again. Upgrading Kith leaves the cached copy in place.
   A node off its network (a laptop) wants `--image-grace 0`, which keeps every image.
 
 #### Is an image known to be vulnerable
@@ -276,7 +285,9 @@ spec:
   the log's Ed25519 key, the first line of its checkpoints, and the name a checkpoint's signature
   is by. Then a Rekor v2 entry is taken only if its inclusion proof reaches the root of a
   checkpoint that key signed for that origin, and the entry it proves is this signature; another
-  key, origin or root is refused, naming which. An identity with no `tlog` takes its entries as before.
+  key, origin or root is refused, naming which. The entry must be a `dsse` or a `hashedrekord` of
+  apiVersion 0.0.1, the kinds kith reads: another kind is refused, naming it. An identity with no
+  `tlog` takes its entries as before.
   What this proves and what it
   does not: [SECURITY.md](../../SECURITY.md#what-is-not-defended) and
   [docs/adr-keyless.md](../../docs/adr-keyless.md).

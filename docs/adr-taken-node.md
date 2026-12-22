@@ -5,7 +5,11 @@
 Kith checks signed requests at the receiving node, limits the writes a node can make
 for itself and checks replicated commands on each member. The CLI can sign a request.
 The cluster defaults to `open`. For enforcement, update all members to a release with
-the same checks, confirm the store has reached format 4 and set `spec.signing: required`.
+the same checks, confirm the store has reached format 5 and set `spec.signing: required`.
+
+**Format 5.** Every replica checks how long the leader held a signed request against
+the proposal time in the log. The leader supplies that time. It is separate from the
+signer's expiry and from the time used for resource revisions.
 
 **Format 4.** A bare command has no `Signed` envelope. With signing required,
 `access_sign::bare` enforces the full set of refusals from T-0825, T-0849 and T-0850.
@@ -284,9 +288,10 @@ Every node, applying an entry, decides the same way from the entry and its own s
 3. Checks the nonce. Nonces are kept in the store, per signer, with their `expires`. A nonce
    seen is refused. An entry whose `expires` is five minutes or more before the newest
    `expires` of the same signer is refused, and nonces that old are dropped.
-4. Takes time from the envelope's `expires`. Never the clock: two nodes must decide alike.
+4. Compares the signed expiry with the leader's proposal time from format 5 onward.
+   The replicas use the stored values even on replay, so their clocks cannot change the result.
 
-Kept per signer, a forged far-future `expires` spoils only the forger's own key. A refused
+A signer's far-future `expires` affects only that signer's nonce book. A refused
 entry is applied as nothing, on every node alike, and counted in the audit log. The stores
 stay equal because every input to the decision is in the store or the entry.
 
@@ -413,13 +418,22 @@ Slice 2 makes the entry mean something:
   entry at apply; one that checks it would take it, and the stores would part in a rolling
   upgrade. So the leader proposes `MarkChecked` only once every member says it reads 4
   (as for 2 and 3), and below 4 every node refuses a Signed entry, as T-0779's does.
-- **The leader writes it.** At format 4, a signed apply, delete or rollback the leader
+- **Format 5 (`MarkTimed`).** The leader waits for every member and joining node to
+  report it can read format 5. A slot still on trial holds back the change. For each
+  signed proposal the leader supplies `proposed_at` in Unix seconds, replacing any
+  time supplied by a forwarding node. The replicas refuse a missing time, a signature
+  that expired more than 300 seconds (`SIGNED_SKEW`) before that time, or a proposal
+  more than 300 seconds behind the latest accepted time. Exactly 300 seconds is
+  allowed for each of these checks. The per-signer nonce rule still applies.
+  Taking the nonce records the larger of the previous and proposed times. Snapshots
+  keep it and importing resources cannot reset it.
+- **The leader writes it.** From format 4, a signed apply, delete or rollback the leader
   applies goes in the log as `Signed`, with the header, method, path (query included) and
   body (base64) it came with, around the command (`Shared::write_as`). Below format 4 it
   is written bare. Any other signed route (a drain, a `kith run`) stays bare, as before.
 - **Every node checks it at apply** (`access_sign::admit`, run under the store's lock by
   the hook main.rs hands the state machine), in this order, from the entry and its store
-  only: the signature holds by the store's keys (`access_sign::signature`: `verify` split,
+  only. After the time checks above, the signature holds by the store's keys (`access_sign::signature`: `verify` split,
   no clock and no nonce); the target is `*` or the node that wrote the entry; the method,
   path and body make the carried command over that store (re-derived as the route does:
   `stamped`, a release's history for its rollback; never trusted); `Grants::of` lets the
@@ -436,7 +450,7 @@ Slice 2 makes the entry mean something:
   without bound. Time is only the entries' `expires`.
 - **Only the leader moves the format and writes Signed.** `/v1/raft/write` and a control
   node's own writes (`own_writes::checked`) refuse a Signed entry from any other node, and
-  a `Mark`, `MarkSigned` or `MarkChecked` above the store's format. One at or below it is a
+  a `Mark`, `MarkSigned`, `MarkChecked` or `MarkTimed` above the store's format. One at or below it is a
   no-op and is taken: an older follower's relayed write waits on a `Mark` as its barrier.
   This build's barrier is an empty `Patch`.
 - **What slice 2 leaves:**
@@ -445,13 +459,12 @@ Slice 2 makes the entry mean something:
     other bare spec write by slice 6 (below).
   - A Signed entry's `at` is not compared on `Apply` or `Rollback`: the revision and
     `born` the leader stamps are taken as carried.
-  - A header held back can be applied late, past its `expires`, and after a newer one
-    from the same signer. Apply has no clock. Each signer's book is measured only by
-    that signer's newest `expires`, so a header stays good until the book holds one
-    expiring 300 s (`SIGNED_SKEW`) or more after it.
-  - A newest `expires` across all signers was weighed and not done. One signer, or a
-    taken leader, writing a far-future `expires` would lock every other signer out for
-    good.
+  - Through format 4 a held request can still be applied after expiry until the
+    same signer advances its nonce book. Format 5 bounds backdating once a newer
+    signed entry advances the stored time. A compromised leader that withholds all
+    newer signed entries can still claim an old time. There is no independent
+    wall clock at apply. A leader with a valid signature expiring far in the future
+    can also advance the stored time too far and prevent later signed writes.
   - A definition or a key that changes between the write and its apply can refuse a
     write the leader took. The signer sends it again.
   - A refused entry replayed from the log is audited again.

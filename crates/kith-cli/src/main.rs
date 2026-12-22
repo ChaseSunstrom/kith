@@ -31,7 +31,7 @@ use wire::{Route, Wire};
     about = "Configure a kith cluster through declarative resources"
 )]
 struct Cli {
-    /// kithd's socket [default: $XDG_RUNTIME_DIR/kith/kithd.sock, or /run/kith/kithd.sock]
+    /// kithd's socket [default: /run/kith/kithd.sock as root, else $XDG_RUNTIME_DIR/kith/kithd.sock]
     #[arg(long, env = "KITH_SOCKET", global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
     /// Give up when kithd has not answered for this many seconds
@@ -405,6 +405,14 @@ enum BlobCommand {
 
 #[derive(Subcommand)]
 enum VolumeCommand {
+    /// Hand a replicated volume to an existing copy after a final sync
+    Move {
+        name: String,
+        #[arg(long, value_name = "NODE")]
+        to: String,
+        #[arg(short, long, default_value = DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
     /// Copy what is in the directory PATH (or the file PATH) into the Volume NAME, beside
     /// what is there; with - as PATH, a tar from standard input
     Put {
@@ -1185,8 +1193,28 @@ fn connect(kithd: &Kithd) -> Result<Wire, String> {
     // A kithd that accepts and then says nothing must not hang a script forever.
     Wire::connect(&kithd.route, Some(kithd.timeout)).map_err(|e| {
         let name = kithd.route.name();
-        format!("error: cannot reach kithd at {name}: {e}\nStart kithd, or work on a store file with --store FILE.")
+        let older = match kithd.route {
+            Route::Socket(_) => older_socket_hint(),
+            _ => String::new(),
+        };
+        format!(
+            "error: cannot reach kithd at {name}: {e}{older}\nStart kithd, or work on a store file with --store FILE."
+        )
     })
+}
+
+/// Review 5: root's socket moved from `$XDG_RUNTIME_DIR/kith/kithd.sock` to `/run/kith/kithd.sock`, so a kithd
+/// started before the move may still serve the old path. Named when it is there, with the way out.
+fn older_socket_hint() -> String {
+    let root = nix::unistd::getuid().is_root();
+    match kith_api::previous_root_socket(root).filter(|old| old.exists()) {
+        Some(old) => format!(
+            "\nAn older kithd may still serve {}: restart it (root's socket moved), or give --socket {}",
+            old.display(),
+            old.display()
+        ),
+        None => String::new(),
+    }
 }
 
 /// What a reply that is not a yes says: API errors are `{"error": "..."}`; anything else
@@ -1589,7 +1617,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
         let server = cli.server.clone().or_else(|| chosen.as_ref().map(|c| c.server.clone()));
         let identity = cli.identity.clone().or_else(|| chosen.map(|c| c.identity));
-        match (&cli.store, server, cli.socket.clone().or_else(kith_api::default_socket)) {
+        let root = nix::unistd::getuid().is_root();
+        match (
+            &cli.store,
+            server,
+            cli.socket.clone().or_else(|| kith_api::default_socket(root)),
+        ) {
             (Some(path), _, _) => Ok(Backend::Local(path.clone())),
             (None, Some(server), _) => match identity {
                 Some(identity) => Ok(Backend::Daemon(Kithd {
@@ -1623,7 +1656,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Docker {
             command: DockerCommand::Serve { listen, node },
         } => {
-            let path = match listen.or_else(|| kith_api::default_socket().map(|s| s.with_file_name("docker.sock"))) {
+            let root = nix::unistd::getuid().is_root();
+            let path = match listen.or_else(|| kith_api::default_socket(root).map(|s| s.with_file_name("docker.sock")))
+            {
                 Some(path) => path,
                 None => return fail("no place for the socket: set --listen PATH"),
             };
@@ -2013,6 +2048,42 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let route =
                 |namespace: &str, name: &str| format!("/v1/volumes/{}/{}/files", escape(namespace), escape(name));
             match command {
+                VolumeCommand::Move { name, to, namespace } => {
+                    for part in [&name, &namespace, &to] {
+                        kith_api::check_name(part)?;
+                    }
+                    let mut client = kithd;
+                    let start = std::time::Instant::now();
+                    let path = format!("/v1/volume-move/{namespace}/{name}?to={to}");
+                    let _: serde_json::Value = request(&client, "POST", &path, b"")?;
+                    let path = format!("/v1/resources/Volume/{namespace}/{name}");
+                    loop {
+                        client.timeout = timeout.saturating_sub(start.elapsed());
+                        if client.timeout.is_zero() {
+                            return fail(format!(
+                                "{name}: still waiting for {to} to become primary (--timeout). Check the Volume status before retrying"
+                            ));
+                        }
+                        let result: serde_json::Value = request(&client, "GET", &path, b"")?;
+                        let status = &result["status"];
+                        if status["primary"] == to {
+                            println!("{name}: {to} is now primary");
+                            break;
+                        }
+                        let error = &status["move-error"];
+                        if error["to"] == to {
+                            return fail(format!(
+                                "{name}: {}",
+                                error["why"].as_str().unwrap_or("handover failed")
+                            ));
+                        }
+                        std::thread::sleep(
+                            timeout
+                                .saturating_sub(start.elapsed())
+                                .min(std::time::Duration::from_secs(1)),
+                        );
+                    }
+                }
                 VolumeCommand::Put { name, path, namespace } => {
                     let route = route(&namespace, &name);
                     let done = if path.as_os_str() == "-" {

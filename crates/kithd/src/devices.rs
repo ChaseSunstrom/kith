@@ -473,6 +473,9 @@ fn ours(resource: &Resource, node: &str) -> bool {
     discovered(resource) && resource.spec["node"] == node
 }
 
+/// The session chooses its socket names. A hardware scan cannot infer them.
+pub(crate) const SEAT_SOCKETS: [&str; 2] = ["wayland", "pipewire"];
+
 /// Labels a scan must leave unchanged, including the namespace grant. The
 /// ordered map lets the worker check compare both sets without allocating.
 pub(crate) fn admin_labels(resource: &Resource) -> impl Iterator<Item = (&String, &String)> {
@@ -514,6 +517,13 @@ fn changes(store: &Store, node: &str, found: &[Resource]) -> (Vec<Resource>, Vec
                 let mut wanted = new.clone();
                 for (key, value) in admin_labels(live) {
                     wanted.metadata.labels.insert(key.clone(), value.clone());
+                }
+                if live.kind == "Seat" {
+                    for field in SEAT_SOCKETS {
+                        if let Some(name) = live.spec.get(field) {
+                            wanted.spec[field] = name.clone();
+                        }
+                    }
                 }
                 if live.metadata.labels != wanted.metadata.labels || live.spec != wanted.spec {
                     apply.push(wanted);
@@ -1180,6 +1190,30 @@ mod tests {
         assert_eq!(named.len(), devices - 1);
         assert!(!named.contains(&forged.metadata.name) && !named.contains("n1-gpu-disk"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seat_sockets_survive_discovery_and_device_changes() {
+        let root = tree("sockets");
+        laptop(&root);
+        let mut found = scan(&root, "n1");
+        let mut store = Store::default();
+        for mut resource in found.clone() {
+            if resource.kind == "Seat" {
+                resource.spec["wayland"] = serde_json::json!("wayland-5");
+                resource.spec["pipewire"] = serde_json::json!("pw_1");
+            }
+            store.apply(resource).unwrap();
+        }
+        assert!(changes(&store, "n1", &found).0.is_empty());
+        let seat = found.iter_mut().find(|r| r.kind == "Seat").unwrap();
+        seat.spec["devices"] = serde_json::json!([]);
+        let (updates, _, _) = changes(&store, "n1", &found);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].spec["wayland"], "wayland-5");
+        assert_eq!(updates[0].spec["pipewire"], "pw_1");
+        assert_eq!(updates[0].spec["devices"], serde_json::json!([]));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

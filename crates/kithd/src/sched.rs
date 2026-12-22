@@ -467,10 +467,11 @@ pub(crate) fn handovers(
     let mut plan = BTreeMap::new();
     let lost = |node: &str| seen(node).1;
     for (key, dir, _) in crate::volumes::replicated(store) {
-        if !away.contains(&dir.node) {
+        let status = store.get(&key).and_then(|volume| volume.status.as_ref());
+        let requested = status.and_then(|s| s["move"].as_str());
+        if !away.contains(&dir.node) && requested.is_none() {
             continue;
         }
-        let status = store.get(&key).and_then(|volume| volume.status.as_ref());
         let error = status.and_then(|status| status["handover-error"]["why"].as_str());
         let idle = status.is_none_or(|status| status["handover"].is_null());
         let target = crate::replicas::handover_target(store, &key, &dir, &|node| away.contains(node), &lost);
@@ -728,11 +729,7 @@ pub async fn run(shared: Arc<Shared>, grace: Duration, mut stopping: watch::Rece
                 .any(|node| has_record(&node.spec, kith_sched::DRAIN));
             let handing = store.list(Some("Volume")).any(|volume| {
                 let status = volume.status.as_ref();
-                status.is_some_and(|status| {
-                    crate::replicas::FIELDS[3..]
-                        .iter()
-                        .any(|field| !status[*field].is_null())
-                })
+                status.is_some_and(|status| crate::replicas::HANDOVER.iter().any(|field| !status[*field].is_null()))
             });
             let plan = if draining || handing {
                 handovers(store, &seen, grace, None, false)
