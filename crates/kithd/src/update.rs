@@ -49,6 +49,8 @@ pub struct Node {
     /// A seat of it that last said `active` or `fullscreen` (its name, and which); none for a node
     /// whose seats are idle, say nothing or are not there.
     pub seat: Option<(String, String)>,
+    /// The UpdatePlan whose cordon for the OS update the node carries now, if one does.
+    pub cordon_by: Option<String>,
 }
 
 /// What [`step`] wants written.
@@ -290,6 +292,7 @@ pub fn step_among(
     going_voters: &mut BTreeSet<String>,
 ) -> Decided {
     let spec = &plan.spec;
+    let plan_name = plan.metadata.name.as_str();
     let old = plan.status.as_ref();
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
     let mut states: BTreeMap<String, String> = crate::resource_index(
@@ -356,22 +359,41 @@ pub fn step_among(
     let kept_of = release
         .map(|(_, of)| of.to_string())
         .or_else(|| text(old.map(|status| &status["of"])));
-    let done = |phase: &str, reason: String, states, since, cordoned: Vec<String>, cordon, held: Held| Decided {
-        status: Map::from_iter([
-            ("phase".to_string(), json!(phase)),
-            ("reason".to_string(), json!(reason)),
-            ("release".to_string(), json!(kept_release)),
-            ("of".to_string(), json!(kept_of)),
-            ("nodes".to_string(), json!(states)),
-            ("since".to_string(), json!(since)),
-            ("cordoned".to_string(), json!(cordoned)),
-            ("drained".to_string(), json!(held.drained)),
-            ("undraining".to_string(), json!(held.lifting)),
-            ("gaveUp".to_string(), json!(held.gave)),
-            ("idleSince".to_string(), json!(held.idle)),
-        ]),
-        cordon,
-        drain: held.drain,
+    let done = |phase: &str,
+                reason: String,
+                states,
+                since,
+                cordoned: Vec<String>,
+                mut cordon: Vec<(String, bool)>,
+                held: Held| {
+        // A cordon this plan put on a node that it no longer holds (not in `cordoned`) is lifted here,
+        // on every pass: the status that dropped the node is written before the write that lifts its
+        // cordon, which can be lost, and the Node says whose cordon it is.
+        for node in nodes {
+            let lost = node.cordon_by.as_deref() == Some(plan_name)
+                && !cordoned.contains(&node.name)
+                && !cordon.iter().any(|(name, _)| *name == node.name);
+            if lost {
+                cordon.push((node.name.clone(), false));
+            }
+        }
+        Decided {
+            status: Map::from_iter([
+                ("phase".to_string(), json!(phase)),
+                ("reason".to_string(), json!(reason)),
+                ("release".to_string(), json!(kept_release)),
+                ("of".to_string(), json!(kept_of)),
+                ("nodes".to_string(), json!(states)),
+                ("since".to_string(), json!(since)),
+                ("cordoned".to_string(), json!(cordoned)),
+                ("drained".to_string(), json!(held.drained)),
+                ("undraining".to_string(), json!(held.lifting)),
+                ("gaveUp".to_string(), json!(held.gave)),
+                ("idleSince".to_string(), json!(held.idle)),
+            ]),
+            cordon,
+            drain: held.drain,
+        }
     };
     let Some((target, of)) = release else {
         let why = format!("there is no OSRelease {}", spec["release"].as_str().unwrap_or_default());
@@ -887,6 +909,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                         Vec::new()
                     },
                     labels: node.metadata.labels.clone(),
+                    cordon_by: stamped_by(&node.spec, crate::sched::UPDATE_CORDON).map(str::to_string),
                     version: text(os.map(|os| &os["version"])),
                     failed: text(os.map(|os| &os["failed"]))
                         .map(|version| (version, text(os.map(|os| &os["why"])).unwrap_or_default())),
@@ -3246,6 +3269,34 @@ mod tests {
         some[1].up = false;
         let decided = step(&plan(json!({}), None), Some(("2", "next@1")), &some, 0);
         assert_eq!(states(&decided), [("a".to_string(), "done".to_string())]);
+    }
+
+    /// A cordon a live plan put on a node it no longer updates is lifted at the next pass, though the
+    /// status that named the node was written and the write that lifted it was lost: the Node says
+    /// whose cordon it is, and a node the plan still holds keeps its own.
+    #[test]
+    fn a_live_plans_cordon_is_lifted_from_a_node_it_no_longer_holds() {
+        let mut left = node("left", "1", false);
+        left.cordon_by = Some("p".into());
+        let mut a = node("a", "1", false);
+        a.labels.insert("ring".into(), "a".into());
+        let nodes = vec![left, a];
+        let decided = step(
+            &plan(json!({ "selector": { "ring": "a" } }), None),
+            Some(("2", "next@1")),
+            &nodes,
+            0,
+        );
+        assert!(
+            decided.cordon.contains(&("left".to_string(), false)),
+            "{:?}",
+            decided.cordon
+        );
+        assert!(
+            !decided.cordon.contains(&("a".to_string(), false)),
+            "{:?}",
+            decided.cordon
+        );
     }
 
     #[test]
