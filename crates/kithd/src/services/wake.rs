@@ -695,8 +695,7 @@ spec:
         let held_name = service(0);
         let _held = naps
             .hold(&held_name)
-            .ok()
-            .expect("a Service that may sleep can be held");
+            .unwrap_or_else(|_| panic!("a Service that may sleep can be held"));
         let (seen, wake) = naps.say(2000);
         assert!(
             shape(&Value::Object(seen.clone())).is_ok(),

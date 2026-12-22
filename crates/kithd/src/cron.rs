@@ -132,7 +132,10 @@ pub fn job_for(cron: &Resource, name: String) -> Resource {
 
 /// `asked` is what a write of these resources is asked of the store (`Shared::asked_of`): a Job it
 /// refuses is not made.
-fn plan(store: &Store, at: u64, asked: &dyn Fn(&Store, &[Resource]) -> Result<(), String>) -> Step {
+/// What a write of these resources is asked of the store (`Shared::asked_of`).
+type Asked<'a> = dyn Fn(&Store, &[Resource]) -> Result<(), String> + 'a;
+
+fn plan(store: &Store, at: u64, asked: &Asked<'_>) -> Step {
     let mut step = Step::default();
     // The Jobs that were made for something, by its key.
     let mut jobs: BTreeMap<&str, Vec<&Resource>> = BTreeMap::new();
@@ -307,7 +310,8 @@ async fn round(shared: &Shared, at: u64) {
     if !statuses.is_empty() {
         match shared.write_here(Command::Patch { statuses }).await {
             Ok(true) => {}
-            Ok(false) => return,
+            // (This node leads no more: the round is over, and the next leader writes the status.)
+            Ok(false) => {}
             Err(e) => eprintln!("kithd: a CronJob's status: {e}"),
         }
     }
