@@ -158,7 +158,10 @@ spec:
     secret: s3-keys                    # a Secret here with accessKey and secretKey
 </code></pre><p>Requests are signed (AWS Signature Version 4) and go over <code>https://</code> only, to the internet or the LAN, not to the node itself, a link-local address or the mesh; redirects are not followed. On AWS (an endpoint under <code>amazonaws.com</code>) each archive is sent in one PUT, which AWS takes up to 5 GiB: a bigger archive is refused before it is sent, and <code>status.message</code> says its size and that limit. It is tried again after <code>every</code> (six hours with none), since the archive is made whole each time. Other S3-compatible stores are not held to that limit; a multipart upload is not made yet. Whoever may apply a Backup chooses where the volumes go, so it needs <code>get</code> on <code>Volume</code> and <code>Secret</code> as well as <code>apply</code> on <code>Backup</code>.</p></li><li><p>Kith can make up to three backups at once on a node. A restore waits for active archives. Stop workloads using the destination before restoring.</p></li><li><p><code>kith backup restore nightly</code> restores the newest archive into the original volume. Use <code>--at SECONDS</code> to choose an <code>at</code> value from <code>status.backups</code>. You need <code>apply</code> on <code>Backup</code> and <code>Volume</code>. Files keep their owner, mode and times, with setuid and setgid cleared.</p></li><li><p><code>kith backup restore nightly --into spare</code> writes to an existing Volume in the same namespace. The destination determines the node and size limit. A restore requires an empty destination by default.</p></li><li><p><strong><code>--replace</code> discards the destination’s current files.</strong> Add this flag to the preceding command only if you want to replace the contents of <code>spare</code>. Kith unpacks beside the old directory, then swaps the two and removes the displaced directory. Leave room for both copies. If unpacking or the swap fails, the original directory stays in place.</p></li><li><p>A file with holes (a VM's disk image) is archived as its data and a map of where it goes: the holes are not read, kept or sent, and they are holes again after a restore. A kithd from before this refuses to restore such an archive when the file has more than four runs of data, and says so. An image's layers, a replica's copy and a download still have every byte.</p></li><li><p>An archive holds files, directories and links (never followed); pipes, sockets and devices are left out. A volume more than 128 directories deep, or with a file kithd cannot read, is not archived: the Backup's status says which.</p></li><li><p>Not yet: the archive is of the directory as it is while read, not a snapshot: stop what writes to it for an exact backup, and the workloads that use a volume before restoring it. Deleting a Backup leaves what it made.</p></li></ul>
 <p><strong>Smaller, and encrypted.</strong> Once every node runs this version (an older one makes no copy of a Backup that says either):</p>
-<pre><code class="language-yaml">spec:
+<pre><code class="language-yaml">apiVersion: kith.dev/v1
+kind: Backup
+metadata: { name: nightly }
+spec:
   volume: data
   schedule: "0 3 * * *"
   incremental: true              # only what changed since the last whole copy
@@ -191,6 +194,50 @@ spec:
 kith package render packages/kith-build --name app --set node=n1 --set from=debian-kith-build \
     --set builder=registry.example/tools:1 --set 'script=cp /src/app /out/app' | kith apply -f -
 </code></pre></li><li><p>Kith builds an Image once per spec and Job run. Deleting and recreating the Job starts a new run even with the same spec. Nodes keep tags they have pulled, so use a new tag for a rollout.</p></li><li><p>An Image's <code>status.message</code> names a missing Volume or a Job that has yet to succeed. A failed build reports the error and the delay before the next attempt. Retries wait 1 minute, then 5, then 25, then 30 minutes until a build succeeds.</p></li><li><p>What runs in a namespace runs that namespace's Images only: a template in <code>web</code> naming <code>localhost:5000/default/hello:1</code> is not started, and says why. Writing an Image takes leave to read its Volume, including when a Release or controller creates the Image.</p></li><li><p>Not yet: <code>docker push</code> into this registry (it takes nothing from outside kithd), or a registry other machines can reach. A Dockerfile is built as below.</p></li></ul>
+<p><strong>From a Dockerfile, to a registry of your own.</strong> kith has no builder: a Job runs <a href="https://buildah.io">buildah</a>, as a plain user in a user namespace of its own, and pushes what it made.</p>
+<pre><code class="language-yaml">apiVersion: kith.dev/v1
+kind: ConfigMap
+metadata: { name: hello-src }
+spec:
+  data:
+    Dockerfile: |
+      FROM docker.io/library/alpine:3.20
+      RUN echo built &gt; /hello
+      CMD ["cat", "/hello"]
+---
+apiVersion: kith.dev/v1
+kind: Job
+metadata: { name: hello-image }
+spec:
+  retries: 0
+  template:
+    containers:
+      - name: build
+        image: quay.io/buildah/stable:v1.42
+        runAsUser: 1000
+        userNamespaces: true       # needs the right `unconfined`: see Who may do what
+        command:
+          - unshare
+          - -Urm
+          - sh
+          - -ec
+          - |
+            cd /src
+            buildah build --tag localhost/out:1 .
+            buildah push --authfile /auth/config.json localhost/out:1 "$TO"
+        env:
+          - { name: TO, value: "docker://registry.example/team/hello:1" }
+          - { name: HOME, value: /tmp }
+          - { name: TMPDIR, value: /var/lib/containers }
+          - { name: BUILDAH_ISOLATION, value: rootless }
+          - { name: STORAGE_DRIVER, value: vfs }
+          - { name: STORAGE_OPTS, value: vfs.ignore_chown_errors=true }
+        volumeMounts:
+          - { configMap: hello-src, path: /src }
+          - { secret: registry-login, path: /auth }      # config.json, as `podman login` writes it
+          - { scratch: work, path: /var/lib/containers }
+</code></pre>
+<ul><li>That namespace holds one user, so every file in the image is root's, and a <code>RUN</code> step that becomes another user fails. Name another user at run time with <code>runAsUser</code>.</li><li>The node pulls it from there like any other image: <code>image: registry.example/team/hello:1</code>.</li></ul>
 <h3 id="remote-apps">Remote apps <a class="anchor" href="#remote-apps" aria-label="Link to this section">#</a></h3>
 <p><code>kith run --on NODE|SELECTOR [--via PROGRAM] -- APP [ARGS…]</code> runs a graphical app on another node and opens its window on this machine, through <a href="https://gitlab.freedesktop.org/mstoeckl/waypipe">waypipe</a> over the mesh. <code>--on</code> is a node's name, or labels (<code>role=display,zone=lab</code>) for the first ready Node, by name, that has them; <code>--via</code> names the program that carries the window (default <code>waypipe</code>). The command line is passed as written, never through a shell.</p>
 <ul><li><strong>waypipe must be installed on both ends</strong> (kith does not ship it). The windows are tagged for your compositor as a sandboxed program's (<code>waypipe --secctx dev.kith.run</code>, Wayland's security-context-v1), so that it keeps them from reading the screen or typing as you. A waypipe before 0.9, a compositor without that protocol or another <code>--via</code> program does not take the tag: the app then starts without it, and <code>kith run</code> says so.</li><li><strong>Who may:</strong> only who may run the node itself: a Role rule with <code>verbs: [exec]</code> on <code>kinds: [Node]</code> and no <code>namespaces</code> (<code>admin</code> has it). The app runs as kithd's user on the node, outside any container, so a right in one namespace is never enough. It is checked on the node you ask; the other node accepts the hop only from a cluster node, asks its own store whether the caller may, and writes its own audit entry with both names (it takes the first node's word for who asked: see SECURITY.md).</li><li><strong>How:</strong> <code>kith</code> asks its kithd for a tunnel (<code>POST /v1/run</code>); kithd runs the app under <code>waypipe server</code>, <code>kith</code> runs <code>waypipe client</code>, and the two are joined. Either end closing kills the app and what it started: each run has its own cgroup on the node (where kithd has one delegated to it), so a program that left its session with <code>setsid()</code> is ended too. Node to node, the connection has TCP keepalive, so a node that vanishes without a word is noticed in about a minute. If kithd is killed or restarted, the runs it had are left going until the next kithd starts with the same state directory, which ends them and removes what they left (a kithd with another state directory beside it keeps its own runs). The command line is in the audit log: pass no secret.</li><li><strong>Exit status:</strong> <code>kith run</code> ends with the carrier's exit status (the local <code>waypipe client</code>, or the <code>--via</code> program), not the app's: the app's own status does not cross the tunnel. A carrier that a signal ended gives 128 plus the signal. An interrupt (Ctrl-C, SIGTERM) kills the carrier, removes its directory and ends with 128 plus the signal.</li><li><strong>Not tested for real:</strong> this was built and tested against stand-in programs. Real waypipe has not been run with it: which side of the pair listens, and what its client exits with, are as its manual says.</li><li>Not yet: one <code>kith run</code> carries one connection; the app's exit status is not returned.</li></ul>

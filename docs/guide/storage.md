@@ -455,6 +455,9 @@ spec:
 Backup that says either):
 
 ```yaml
+apiVersion: kith.dev/v1
+kind: Backup
+metadata: { name: nightly }
 spec:
   volume: data
   schedule: "0 3 * * *"
@@ -550,6 +553,57 @@ spec:
   read its Volume, including when a Release or controller creates the Image.
 - Not yet: `docker push` into this registry (it takes nothing from outside kithd), or a registry other
   machines can reach. A Dockerfile is built as below.
+
+**From a Dockerfile, to a registry of your own.** kith has no builder: a Job runs
+[buildah](https://buildah.io), as a plain user in a user namespace of its own, and pushes what it made.
+
+```yaml
+apiVersion: kith.dev/v1
+kind: ConfigMap
+metadata: { name: hello-src }
+spec:
+  data:
+    Dockerfile: |
+      FROM docker.io/library/alpine:3.20
+      RUN echo built > /hello
+      CMD ["cat", "/hello"]
+---
+apiVersion: kith.dev/v1
+kind: Job
+metadata: { name: hello-image }
+spec:
+  retries: 0
+  template:
+    containers:
+      - name: build
+        image: quay.io/buildah/stable:v1.42
+        runAsUser: 1000
+        userNamespaces: true       # needs the right `unconfined`: see Who may do what
+        command:
+          - unshare
+          - -Urm
+          - sh
+          - -ec
+          - |
+            cd /src
+            buildah build --tag localhost/out:1 .
+            buildah push --authfile /auth/config.json localhost/out:1 "$TO"
+        env:
+          - { name: TO, value: "docker://registry.example/team/hello:1" }
+          - { name: HOME, value: /tmp }
+          - { name: TMPDIR, value: /var/lib/containers }
+          - { name: BUILDAH_ISOLATION, value: rootless }
+          - { name: STORAGE_DRIVER, value: vfs }
+          - { name: STORAGE_OPTS, value: vfs.ignore_chown_errors=true }
+        volumeMounts:
+          - { configMap: hello-src, path: /src }
+          - { secret: registry-login, path: /auth }      # config.json, as `podman login` writes it
+          - { scratch: work, path: /var/lib/containers }
+```
+
+- That namespace holds one user, so every file in the image is root's, and a `RUN` step that becomes
+  another user fails. Name another user at run time with `runAsUser`.
+- The node pulls it from there like any other image: `image: registry.example/team/hello:1`.
 
 ### Remote apps
 
