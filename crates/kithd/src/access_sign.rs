@@ -44,6 +44,14 @@ const ROOM: usize = 128;
 /// node fills [`ROOM`] for the others.
 const PER_NODE: usize = 96;
 
+/// The MiB the signed bodies of Identities may hold at once, all together: a room of their own, so that
+/// no person or pod takes any of what the nodes, or the admin's socket, wait for.
+const IDENTITIES_ROOM: usize = 64;
+
+/// The most of a signed body an Identity sends (what an apply takes: `api::router`), and all that
+/// one Identity may hold of [`IDENTITIES_ROOM`], however many requests it sends.
+const PER_IDENTITY: usize = 16 << 20;
+
 /// How long a signed body may go without a byte of it arriving (a peer that stops sending holds
 /// its room no longer than this): the patience every other body is given (`raft.rs`).
 const BODY_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
@@ -69,11 +77,14 @@ fn body_deadline(most: usize, declared: bool) -> std::time::Duration {
 }
 
 /// The rooms a signed body is read into: the room of the kind of request (the admin's socket's,
-/// or the TLS port's), and, on the TLS port, the share of that room its sender's node may hold.
+/// or the TLS port's, the nodes' or the Identities'), and, on the TLS port, the share of that room
+/// its sender may hold.
 #[derive(Clone)]
 pub struct Rooms {
     all: Arc<tokio::sync::Semaphore>,
     node: Option<Arc<tokio::sync::Semaphore>>,
+    /// The most of one body that is read.
+    most: usize,
 }
 
 /// The rooms of the admin's socket: a peer node holds none of them.
@@ -84,7 +95,11 @@ static LOCAL: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
 static PEERS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(ROOM)));
 
-/// Each node's share of the TLS port's room, made when the node first sends.
+/// The room of the TLS port that Identities share, apart from the nodes'.
+static IDENTITIES: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(IDENTITIES_ROOM)));
+
+/// Each node's and each Identity's share of its room on the TLS port, made when it first sends.
 static SHARES: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -94,18 +109,25 @@ impl Rooms {
         Rooms {
             all: LOCAL.clone(),
             node: None,
+            most: LIMIT,
         }
     }
 
     /// The TLS port's room, for a request `node` sent.
     pub fn peer(node: &str) -> Rooms {
-        let mut shares = SHARES.lock().expect("nothing panics holding the shares");
-        let share = shares
-            .entry(node.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PER_NODE)));
         Rooms {
             all: PEERS.clone(),
-            node: Some(share.clone()),
+            node: Some(share(node.to_string(), PER_NODE)),
+            most: LIMIT,
+        }
+    }
+
+    /// The Identities' room, for a request the Identity `name` sent. (No node has a name with a space.)
+    pub fn identity(name: &str) -> Rooms {
+        Rooms {
+            all: IDENTITIES.clone(),
+            node: Some(share(format!("Identity {name}"), PER_IDENTITY >> 20)),
+            most: PER_IDENTITY,
         }
     }
 
@@ -142,6 +164,15 @@ impl Rooms {
     }
 }
 
+/// The share of `whose` in [`SHARES`], of `pages` MiB.
+fn share(whose: String, pages: usize) -> Arc<tokio::sync::Semaphore> {
+    let mut shares = SHARES.lock().expect("nothing panics holding the shares");
+    let share = shares.entry(whose);
+    share
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(pages)))
+        .clone()
+}
+
 /// The MiB of a room a signed body holds: taken from its kind's room, and from its sender's
 /// share, until its signature has been checked and, relayed, until the relay has answered.
 #[derive(Debug)]
@@ -169,12 +200,9 @@ impl Room {
 }
 
 /// The MiB a body takes from its room while it is read: what its `Content-Length` says, or
-/// [`LIMIT`] where it says none; and the most of it read.
-fn held(length: Option<&str>) -> (u32, usize) {
-    let bytes = length
-        .and_then(|length| length.parse().ok())
-        .unwrap_or(LIMIT)
-        .min(LIMIT);
+/// `most` (its room's) where it says none; and the most of it read.
+fn held(length: Option<&str>, most: usize) -> (u32, usize) {
+    let bytes = length.and_then(|length| length.parse().ok()).unwrap_or(most).min(most);
     (bytes.div_ceil(1 << 20).max(1) as u32, bytes)
 }
 
@@ -923,7 +951,7 @@ async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::B
         .is_some();
     let (pages, most) = match body.is_end_stream() {
         true => (1, 0),
-        false => held(length.and_then(|length| length.to_str().ok())),
+        false => held(length.and_then(|length| length.to_str().ok()), rooms.most),
     };
     let room = rooms.hold(pages).await?;
     let mut chunks = std::pin::pin!(body.into_data_stream());
@@ -954,7 +982,7 @@ async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::B
             )
         })?;
         if bytes.len() + chunk.len() > most {
-            let why = format!("a signed request's body is at most {} MiB", LIMIT >> 20);
+            let why = format!("a signed request's body is at most {} MiB here", rooms.most >> 20);
             return Err((StatusCode::PAYLOAD_TOO_LARGE, why));
         }
         bytes.extend_from_slice(&chunk);
@@ -1055,18 +1083,39 @@ pub async fn passed(
     )
 }
 
-/// The admin's signature on a request an Identity sent on the TLS port itself: the passphrase was
-/// typed where that Identity's certificate is (`kith --server` from a laptop). None: unsigned, so the
-/// Identity asks by its Roles. One that does not hold is refused under `required`, and under `open`
-/// is none, as at the local socket. (All Identities share one node's part of the port's room.)
-pub async fn direct(shared: &Shared, request: Request) -> (Request, Result<Option<Signed>, (StatusCode, String)>) {
+/// The admin's signature on a request the Identity `caller` sent on the TLS port itself: the
+/// passphrase was typed where that Identity's certificate is (`kith --server` from a laptop). None:
+/// unsigned, so the Identity asks by its Roles. One that does not hold is refused under `required`, and
+/// under `open` is none, as at the local socket; either way it is audited, and so is one that holds, as
+/// what is done with it is written as the admin's. The route is asked before the body is read.
+pub async fn direct(
+    shared: &Shared,
+    caller: &Caller,
+    request: Request,
+) -> (Request, Result<Option<Signed>, (StatusCode, String)>) {
     let Some(header) = header(&request) else {
         return (request, Ok(None));
     };
     let (method, path) = (request.method().to_string(), path(&request));
-    let (request, bytes, room) = match read(request, &Rooms::peer("an Identity")).await {
+    let audit = |outcome: Result<(), String>| {
+        let what = format!("{method} {}", path.split('?').next().unwrap_or(""));
+        shared.audit.record(caller, "signed", vec![what], outcome);
+    };
+    if !kith_api::signed_over_tls(&method, &path) {
+        let why = format!(
+            "refused: over TLS the admin's signature is taken only with a change the log keeps as it was \
+             signed, and with a restore. This is asked by the Roles of {caller}: send it with no {SIGNED}"
+        );
+        audit(Err(why.clone()));
+        return (request, Err((StatusCode::FORBIDDEN, why)));
+    }
+    let name = caller.identity().unwrap_or_default();
+    let (request, bytes, room) = match read(request, &Rooms::identity(name)).await {
         Ok(read) => read,
-        Err(refused) => return (Request::new(Body::empty()), Err(refused)),
+        Err((status, why)) => {
+            audit(Err(why.clone()));
+            return (Request::new(Body::empty()), Err((status, why)));
+        }
     };
     let asked = Asked {
         method: &method,
@@ -1081,6 +1130,7 @@ pub async fn direct(shared: &Shared, request: Request) -> (Request, Result<Optio
             signed.who
         )),
     });
+    audit(checked.as_ref().map(drop).map_err(String::clone));
     let signed = match checked {
         Ok(signed) => Ok(Some(signed.relayed(&method, &path, &bytes, room))),
         Err(why) if requires(shared) => Err((StatusCode::UNAUTHORIZED, format!("refused: {why}"))),
@@ -1089,16 +1139,17 @@ pub async fn direct(shared: &Shared, request: Request) -> (Request, Result<Optio
     (request, signed)
 }
 
-/// What a signer on the TLS port asks first (`kith --server`): the cluster's id, and whether a change
-/// must be signed. No more of the node's status, which is the local socket's.
+/// What a signer on the TLS port asks first (`kith --server`): the cluster's id, whether it says a
+/// change must be signed, and whether one that is not is refused yet (a store below format 4 still
+/// takes it). No more of the node's status, which is the local socket's.
 pub async fn signing(State(shared): State<Arc<Shared>>) -> axum::Json<serde_json::Value> {
     let cluster = shared.cluster.as_ref();
     let id = cluster.and_then(|cluster| crate::pki::fingerprint(&cluster.me.ca).ok());
-    let signing = match requires(&shared) {
-        true => "required",
-        false => "open",
-    };
-    axum::Json(serde_json::json!({ "clusterId": id, "signing": signing }))
+    let state = shared.store.lock().expect("a handler panicked holding the store");
+    let required = required(&state.store);
+    let signing = if required { "required" } else { "open" };
+    let refused = required && state.store.checking();
+    axum::Json(serde_json::json!({ "clusterId": id, "signing": signing, "bareRefused": refused }))
 }
 
 /// Is an unsigned call at the local socket taken under `required`, as the node, which reads?
@@ -1330,6 +1381,7 @@ mod tests {
         let rooms = Rooms {
             all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
             node: None,
+            most: LIMIT,
         };
         let read = tokio::time::timeout(std::time::Duration::from_secs(10), read(stalled("100663296"), &rooms));
         let refused = read.await.expect("a stalled body is never let go");
@@ -1344,6 +1396,7 @@ mod tests {
         let rooms = Rooms {
             all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
             node: None,
+            most: LIMIT,
         };
         let (_, _, room) = read(sent("GET", None, Body::empty()), &rooms).await.unwrap();
         assert_eq!((room.pages, rooms.all.available_permits()), (1, ROOM - 1));
@@ -1355,6 +1408,7 @@ mod tests {
         let rooms = Rooms {
             all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
             node: None,
+            most: LIMIT,
         };
         let (_, bytes, room) = read(sent("POST", None, Body::from("abc")), &rooms).await.unwrap();
         assert_eq!(&bytes[..], b"abc");
@@ -1425,6 +1479,7 @@ mod tests {
         let rooms = Rooms {
             all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
             node: None,
+            most: LIMIT,
         };
         let trickle = futures_util::stream::unfold(0u32, |n| async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1453,6 +1508,7 @@ mod tests {
         let rooms = Rooms {
             all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
             node: None,
+            most: LIMIT,
         };
         let parts = futures_util::stream::unfold(0u32, |n| async move {
             if n == 4 {
@@ -1478,6 +1534,7 @@ mod tests {
         let rooms = Rooms {
             all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
             node: None,
+            most: LIMIT,
         };
         let broken = futures_util::stream::iter(vec![
             Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(b"ab")),
@@ -1569,11 +1626,11 @@ mod tests {
     /// this one (Ed25519 is deterministic): a signer elsewhere can be held to it.
     #[test]
     fn signed_bodies_hold_what_they_say_up_to_the_limit() {
-        assert_eq!(held(Some("0")), (1, 0));
-        assert_eq!(held(Some("1048577")), (2, 1048577));
+        assert_eq!(held(Some("0"), LIMIT), (1, 0));
+        assert_eq!(held(Some("1048577"), LIMIT), (2, 1048577));
         // No length, one that is not a number, or one past the limit: the limit.
         for length in [None, Some("lots"), Some("1000000000")] {
-            assert_eq!(held(length), (96, LIMIT), "{length:?}");
+            assert_eq!(held(length, LIMIT), (96, LIMIT), "{length:?}");
         }
     }
 
@@ -3034,23 +3091,42 @@ mod tests {
         let held = |key: &str| shared.store.lock().unwrap().store.get(key).cloned();
         let batch = |resource: Resource| serde_json::to_vec(&[resource]).unwrap();
 
+        // While the cluster is open a signature that does not hold is none: alice's Roles decide, and the
+        // audit log says that one came.
+        let config = batch(map("open"));
+        let other = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+        let (code, said) = send(
+            "POST",
+            "/v1/apply",
+            &config,
+            Some(by(&other, 90, "POST", "/v1/apply", &config)),
+        )
+        .await;
+        assert!(code == 403 && said.contains("no Role"), "{code} {said}");
+        let log = shared.audit.tail(10).unwrap();
+        let bad = log.iter().find(|line| line["verb"] == "signed").expect("it is audited");
+        assert!(bad["who"] == "alice" && bad["ok"] == false, "{bad}");
+
         // The turn to `required` is itself the admin's to sign, while the cluster is open.
         let (code, said) = send("GET", "/v1/signing", b"", None).await;
         assert_eq!(code, 200, "{said}");
         let status: serde_json::Value = serde_json::from_str(&said).unwrap();
         assert_eq!(
             status,
-            serde_json::json!({ "clusterId": cluster_id, "signing": "open" })
+            serde_json::json!({ "clusterId": cluster_id, "signing": "open", "bareRefused": false })
         );
         let (code, said) = signed(1, "POST", "/v1/apply", &batch(cluster(", signing: required"))).await;
         assert_eq!(code, 200, "{said}");
-        assert!(send("GET", "/v1/signing", b"", None).await.1.contains("\"required\""));
+        let status: serde_json::Value = serde_json::from_str(&send("GET", "/v1/signing", b"", None).await.1).unwrap();
+        assert_eq!(
+            status,
+            serde_json::json!({ "clusterId": cluster_id, "signing": "required", "bareRefused": true })
+        );
 
         // Alice alone may nothing, signed or not by a key that is not the admin's.
         let new = batch(a_node("spare", "{ unschedulable: true }"));
         let (code, said) = send("POST", "/v1/apply", &new, None).await;
         assert!(code == 403 && held("Node/spare").is_none(), "{code} {said}");
-        let other = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
         let forged = by(&other, 2, "POST", "/v1/apply", &new);
         let (code, said) = send("POST", "/v1/apply", &new, Some(forged)).await;
         assert!(code == 401 && said.contains("not local socket's"), "{code} {said}");
@@ -3084,6 +3160,40 @@ mod tests {
         let restore = "/v1/backups/default/none/restore";
         assert_eq!(send("POST", restore, b"", None).await.0, 403);
         assert_eq!(signed(8, "POST", restore, b"").await.0, 404);
+        // And by alice's own Roles, unsigned, once she has them: a restore writes no spec.
+        let mut roles = Vec::new();
+        for text in [
+            "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: keeper}\nspec: {rules: [{kinds: [Backup, Volume], verbs: [apply]}]}\n",
+            "apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-keeps}\nspec: {role: keeper, subjects: [alice]}\n",
+        ] {
+            roles.push(resource(text));
+        }
+        let (code, said) = signed(9, "POST", "/v1/apply", &serde_json::to_vec(&roles).unwrap()).await;
+        assert_eq!(code, 200, "{said}");
+        assert_eq!(send("POST", restore, b"", None).await.0, 404);
+
+        // Anywhere else the admin's signature is refused, whoever brings it: a node that was sent one for
+        // every node (a `kith run`'s) has no use of it here. It is not so much as read.
+        for (n, method, path) in [
+            (20, "POST", "/v1/run"),
+            (21, "POST", "/v1/tokens"),
+            (22, "POST", "/v1/drain/spare?do=drain"),
+            (23, "POST", "/v1/lock/spare?do=wipe"),
+            (24, "PUT", "/v1/blobs?namespace=default"),
+            (25, "POST", "/v1/backups/default/none/now"),
+            (26, "GET", "/v1/resources"),
+            (27, "GET", "/v1/exec/default/p?command=sh"),
+        ] {
+            let (code, said) = signed(n, method, path, b"").await;
+            assert!(
+                code == 403 && said.contains("the admin's signature is taken only with"),
+                "{method} {path}: {code} {said}"
+            );
+        }
+        // Nor is more read than an apply takes.
+        let large = vec![b' '; PER_IDENTITY + 1];
+        let (code, said) = signed(28, "POST", "/v1/apply", &large).await;
+        assert!(code == 413 && said.contains("at most 16 MiB"), "{code} {said}");
 
         // The log says under whose certificate the admin's signature came.
         let log = shared.audit.tail(100).unwrap();
@@ -3096,6 +3206,50 @@ mod tests {
             })
         };
         assert!(came("alice", "signed") && came("local socket", "delete"), "{log:?}");
+    }
+
+    /// Under `required` a store below format 4 still takes a change nobody signed: `kith --server` is told,
+    /// and asks for no passphrase it does not need.
+    #[tokio::test]
+    async fn signing_says_whether_a_bare_change_is_refused_yet() {
+        let dir = crate::scratch::Scratch::new("kithd-signing-says");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300));
+        let shared = shared.await.unwrap();
+        let said = async || signing(State(shared.clone())).await.0;
+        assert_eq!(said().await["bareRefused"], false);
+        shared.store.lock().unwrap().store = store_with(admin().public_key().as_ref(), ", signing: required");
+        let early = said().await;
+        assert!(
+            early["signing"] == "required" && early["bareRefused"] == false,
+            "{early}"
+        );
+        kith_store::run(&mut shared.store.lock().unwrap().store, Command::MarkChecked).unwrap();
+        assert_eq!(said().await["bareRefused"], true);
+    }
+
+    /// An Identity that stalls as many bodies as it may holds its own share alone: another Identity's
+    /// signed request is read, and a node's, and the admin's socket's.
+    #[tokio::test]
+    async fn an_identity_that_stalls_holds_no_room_of_anyone_else() {
+        let stalls = tokio::spawn(async {
+            let rooms = Rooms::identity("room-staller");
+            let each = || read(stalled("100663296"), &rooms);
+            tokio::join!(each(), each(), each(), each(), each(), each())
+        });
+        let share = Rooms::identity("room-staller").node.unwrap();
+        while share.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+        for rooms in [Rooms::identity("room-other"), Rooms::peer("room-node"), Rooms::local()] {
+            let soon = std::time::Duration::from_secs(2);
+            let read = tokio::time::timeout(soon, read(sent("POST", Some("3"), Body::from("abc")), &rooms));
+            assert!(read.await.expect("it waits for no one").is_ok());
+        }
+        assert!(
+            IDENTITIES.available_permits() >= IDENTITIES_ROOM - 2 * (PER_IDENTITY >> 20),
+            "one Identity holds its share and no more"
+        );
+        stalls.abort();
     }
 
     /// A Node's apply and deletion signed by the admin, with a change of access beside them, hold in a

@@ -47,16 +47,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The id of the cluster whose CA certificate is `ca` (DER): its SHA-256 print, as kithd has it.
-#[cfg(feature = "remote")]
-pub fn cluster_id(ca: &[u8]) -> String {
-    hex(digest::digest(&SHA256, ca).as_ref())
+/// The SHA-256 of `bytes`, in hex: a cluster's id is its CA certificate's (DER), as kithd has it.
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(digest::digest(&SHA256, bytes).as_ref())
 }
 
 /// The bytes a signature is over: kithd's `access_sign::bytes`, to the byte, for the local
 /// socket (the name the admin signs by, over TLS too: the only signer this kith is).
 fn message(cluster: &str, target: &str, asked: &Request, expires: u64, nonce: &str) -> String {
-    let body = hex(digest::digest(&SHA256, asked.body).as_ref());
+    let body = sha256(asked.body);
     let (method, path) = (asked.method, asked.path);
     format!("kith-signed-v1\n{cluster}\n{target}\n{method}\n{path}\n{body}\nlocal socket\n{expires}\n{nonce}\n")
 }

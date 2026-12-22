@@ -1142,15 +1142,20 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   - **Under the Cluster's `spec.signing: required` a node's word for who asked stands only
     with their signature** (docs/adr-taken-node.md, layer 1). The admin's Ed25519 key is
     the Cluster's `spec.adminKey`; a caller's `x-kith-signed` header binds the cluster,
-    the node it is for, the method, path, body, who, an expiry at most ten minutes ahead
+    the node it is for (`kith` signs for every node, `*`), the method, path, body, who, an expiry at most ten minutes ahead
     and a nonce each node takes once. What `x-kith-for` names on a passed-on request
     (a unit's output, a Volume's files, a passphrase, a restore, `kith run`'s hop, a write
     passed to the leader for an Identity) is refused unsigned, naming the node that passed
     it, and written in the audit log; the local socket unsigned is the node itself, which
-    reads, and writes nothing. Over TLS an Identity's request that carries the admin's
-    signature is the admin's (`kith --server`, the passphrase typed on the laptop): whoever
-    holds the passphrase and any Identity's certificate may do everything, and the audit
-    log names that Identity. `spec.adminKey`, once set, and `spec.signing` change only by
+    reads, and writes nothing. Over TLS an Identity's apply, delete, rollback or restore
+    that carries the admin's signature is the admin's (`kith --server`, the passphrase typed
+    on the laptop): whoever holds the passphrase and any Identity's certificate may change
+    everything, and the audit log names that Identity. On every other route the signature is
+    refused, so a node that was sent one cannot use it again on another. A restore needs none
+    where the Identity's Roles allow it (apply on the Backup and the Volume) and the node
+    asked has the volume: it changes a volume's files, not a spec. A laptop is not to sign
+    what a taken node made up: `kith` shows what it built from a node's answers, and signs it
+    only after a yes. `spec.adminKey`, once set, and `spec.signing` change only by
     a write the admin signed; the first key is written unsigned (trust on first use), and
     `open`, the default, takes everything as before.
     At store format 4 with signing required, each member refuses every bare `Apply`,

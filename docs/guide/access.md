@@ -159,21 +159,39 @@ something else, is refused before anything is sent. The identity directory must 
 `NAME.key` and its `NAME.crt`; a key that anyone but its owner can read is refused, and `kith`
 says the `chmod 600` to run. The Roles of the identity decide what it may do, as above.
 
-**On a cluster that says `spec.signing: required`** an `apply`, `delete`, `rollback` or
-`backup restore` over `--server` asks for the admin's passphrase, as at a node's socket, and signs the
-change with it. The change is then the admin's, whatever the Roles of the identity allow, so an identity that may
-only read is enough on the laptop. The passphrase and the key made from it stay on the laptop. This
-shuts out a machine that was taken, from anywhere, through any other control node:
+**On a cluster that says `spec.signing: required`** a change over `--server` asks for the admin's
+passphrase, as at a node's socket, and is signed with it. It is then the admin's, whatever the Roles of
+the identity allow, so an identity that may only read is enough on the laptop. The passphrase and the key
+made from it stay on the laptop. This shuts out a machine that was taken, from anywhere, through any
+other control node:
 
 ```sh
 kith --server HOST:PORT --identity ~/alice delete node/n2
 The admin's passphrase, which signs this change:
 ```
 
-Both the laptop's `kith` and the node need this version: an older node refuses the change as unsigned.
-The audit log has a `signed` line that names the identity it came under. `get`, `logs` and `apply
---dry-run` ask for no passphrase. An identity's certificate (`kith identity cert`) and the CA's (`kith ca
-export`) are made on a node only.
+- **What you typed is signed at once:** `apply -f`, `delete`, `rollback --to`, `launch`, `package push`,
+  `machine create --node`.
+- **What is made of the node's answers is shown first.** `switch`, `rollback --base`, `source approve`,
+  `controller set`, `admin key`, `machine run`, `machine rm` and `machine create` with no `--node` read
+  from the node you call and write that back, and a taken node answers what it likes. `kith` prints all
+  that would be signed and asks for a `yes`. With no terminal it sends nothing.
+- **The Roles still decide the rest**, with no passphrase: `get`, `diff`, `apply --dry-run`, `run`, a
+  volume's files. So does `backup restore`: it writes no spec, so whoever may apply the Backup and
+  the Volume may restore. `kith` asks for the passphrase only where kithd says the Roles are not enough,
+  which is so when the volume is on another node than the one you call.
+- **On a node only:** `kith identity cert`, `kith ca export`, and changes through `kith docker serve`
+  (over `--server` it serves reads).
+
+In a script, give the passphrase as one line on stdin, and each manifest as a file: with `apply -f -`
+stdin holds the manifest, and the change is refused. A cluster with no admin's key yet gets one with
+`kith admin key`, once. `kith logs` of a unit on another node than the one you call is refused under
+`required`: call the node it runs on.
+
+The node needs this version too: an older one never asks for the signature, and the change is refused as
+unsigned (`kith` says so). The audit log has a `signed` line for each signature, with the identity it
+came under and whether it held. While the cluster is `open`, one that does not hold counts for nothing:
+the Roles decide.
 
 ### Contexts: a name for a cluster
 

@@ -381,7 +381,7 @@ fn client_config(identity: &Path) -> io::Result<Arc<rustls::ClientConfig>> {
 /// checked against ([`dial`]): what is signed for it holds in no other cluster, whatever the node says.
 #[cfg(feature = "remote")]
 pub fn cluster_id(dir: &Path) -> io::Result<String> {
-    cluster_ca(dir).map(|ca| crate::signing::cluster_id(&ca))
+    cluster_ca(dir).map(|ca| crate::signing::sha256(&ca))
 }
 
 #[cfg(not(feature = "remote"))]
@@ -395,10 +395,12 @@ pub fn cluster_id(_: &std::path::Path) -> io::Result<String> {
 fn cluster_ca(dir: &Path) -> io::Result<rustls::pki_types::CertificateDer<'static>> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     let path = dir.join("ca.crt");
+    // (Said by its name: this is found while a node is being called, and is none of the node's doing.)
+    let unread = |e| io::Error::other(format!("{}, the cluster's CA certificate: {e}", path.display()));
     let cas = CertificateDer::pem_file_iter(&path)
-        .map_err(io::Error::other)?
+        .map_err(unread)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(io::Error::other)?;
+        .map_err(unread)?;
     let [ca] = cas.as_slice() else {
         return Err(io::Error::other(format!(
             "{} needs exactly one certificate (the cluster CA), found {}",

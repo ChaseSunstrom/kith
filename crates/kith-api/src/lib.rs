@@ -75,6 +75,27 @@ pub fn passed_on(method: &str, path: &str) -> bool {
     }
 }
 
+/// Does the admin's signature go with `method` `path` over an Identity's connection (`kith --server`)?
+/// Only with a change that a log entry carries as it was signed, whose nonce every node then keeps, and
+/// with a restore. A signature is for every node, so on any other route a taken node that was sent one
+/// could send it again to another: a `kith run`, say, and hold what it runs. The one list for kithd,
+/// which refuses the signature elsewhere, and the CLI, which signs these: a route the log comes to
+/// carry signed is one line here, and one row in this list's test.
+pub fn signed_over_tls(method: &str, path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or("");
+    let parts: Vec<&str> = route.strip_prefix("/v1/").unwrap_or("").split('/').collect();
+    matches!(
+        (method, &parts[..]),
+        ("POST", ["apply"])
+            | ("DELETE", ["resources", _, ..])
+            | ("POST", ["rollback", _, ..])
+            | (
+                "POST",
+                ["backups", _, _, "restore"] | ["backups", _, _, "restore-to", _]
+            )
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "generate", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -514,22 +514,15 @@ pub async fn caller(
         }
     } else if caller.identity().is_some() {
         // An Identity's request with the admin's signature on it is the admin's, whoever's certificate
-        // it came under. (The audit log says whose: what is done is written as the admin's.)
-        let what = vec![format!("{} {}", request.method(), request.uri().path())];
-        let (direct, checked) = crate::access_sign::direct(&shared, request).await;
+        // it came under.
+        let (direct, checked) = crate::access_sign::direct(&shared, &caller, request).await;
         request = direct;
-        match checked {
-            Ok(scope) => {
-                if scope.is_some() {
-                    shared.audit.record(&caller, "signed", what, Ok(()));
-                    caller = Caller::Admin;
-                }
-                signed = scope;
-            }
-            Err((status, why)) => {
-                shared.audit.record(&caller, "signed", what, Err(why.clone()));
-                return refuse(status, why).into_response();
-            }
+        signed = match checked {
+            Ok(scope) => scope,
+            Err((status, why)) => return refuse(status, why).into_response(),
+        };
+        if signed.is_some() {
+            caller = Caller::Admin;
         }
     }
     if let Some(subject) = &peer.subject {
