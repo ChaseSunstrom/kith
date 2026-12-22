@@ -2507,6 +2507,82 @@ fn a_failed_stdout_write_is_an_error_not_a_success() {
     assert!(err.contains("stdout"), "the failed write is said on stderr: {err}");
 }
 
+/// A current context that cannot be used ends the command: what was meant for its cluster is not
+/// done to the kithd of this machine, whose socket is there and answers.
+#[test]
+fn a_current_context_that_cannot_be_used_does_not_fall_back_to_this_machine() {
+    let sb = Sandbox::short("ctx-gone");
+    let (socket, seen) = fake_kithd(&sb, |_, _, _| "[]".into());
+    let run = sb.path().join("run/kith");
+    std::fs::create_dir_all(&run).unwrap();
+    std::os::unix::fs::symlink(&socket.0, run.join("kithd.sock")).unwrap();
+    std::fs::create_dir(sb.path().join("alice")).unwrap();
+    let kith = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+            .args(args)
+            .current_dir(sb.path())
+            .env("HOME", sb.path().join("home"))
+            .env("XDG_RUNTIME_DIR", sb.path().join("run"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("KITH_STORE")
+            .env_remove("KITH_SERVER")
+            .env_remove("KITH_IDENTITY")
+            .env_remove("KITH_CONTEXT")
+            .env_remove("KITH_SOCKET")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // (Root's socket is another one, whatever its runtime directory says.)
+    if std::fs::read_to_string("/proc/self/status").is_ok_and(|text| text.contains("\nUid:\t0\t")) {
+        return;
+    }
+    // (No file: this machine's kithd is what is meant.)
+    let (code, err) = kith(&["delete", "workload", "web"]);
+    assert!(
+        !seen.lock().unwrap().is_empty(),
+        "this machine's kithd was not asked: {code} {err}"
+    );
+    let add = [
+        "context",
+        "add",
+        "lab",
+        "--server",
+        "lab.test:7443",
+        "--identity",
+        "alice",
+    ];
+    assert_eq!(kith(&add).0, 0);
+    assert_eq!(kith(&["context", "use", "lab"]).0, 0);
+    let file = sb.path().join("home/.config/kith/contexts.yaml");
+    let refused = |why: &str| {
+        seen.lock().unwrap().clear();
+        let (code, err) = kith(&["delete", "workload", "web"]);
+        assert_eq!(code, 2, "{why}: {err}");
+        assert!(
+            err.contains("contexts.yaml") && err.contains("--socket"),
+            "{why}: {err}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "{why}: this machine's kithd was asked");
+    };
+    std::fs::remove_dir(sb.path().join("alice")).unwrap();
+    refused("the identity directory is gone");
+    // What the refusal says to repair it with is not refused itself.
+    let two = add.map(|word| if word == "lab" { "two" } else { word });
+    std::fs::create_dir(sb.path().join("alice")).unwrap();
+    assert_eq!(kith(&two).0, 0);
+    std::fs::remove_dir(sb.path().join("alice")).unwrap();
+    for repair in [["context", "rm", "two"], ["context", "rm", "lab"]] {
+        let (code, err) = kith(&repair);
+        assert_eq!(code, 0, "{repair:?}: {err}");
+    }
+    std::fs::write(&file, "contexts: [1, 2]\n").unwrap();
+    refused("the file is no list of contexts");
+}
+
 /// The private key of `kith identity cert` is in a file of its owner's alone, whatever was at its
 /// name: one that others may read, or a link to somebody's file, gets nothing of it.
 #[test]

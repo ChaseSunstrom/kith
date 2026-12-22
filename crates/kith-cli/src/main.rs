@@ -1775,13 +1775,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         let wanted = cli.context.is_some() || (cli.store.is_none() && cli.server.is_none() && cli.socket.is_none());
         let chosen = match (wanted, cli.context.is_some()) {
             (true, true) => context::pick(&context::file()?, cli.context.as_deref())?,
-            // (The file's own current context is not asked for: one that cannot be read is said, and kith goes on without it.)
-            (true, false) => context::file()
-                .and_then(|file| context::pick(&file, None))
-                .unwrap_or_else(|e| {
-                    eprintln!("kith: {e} (going on without a context)");
-                    None
-                }),
+            // (No HOME is no file, as for a service. A file that is there and cannot be used ends it:
+            // what was meant for its cluster would change the one on this machine.)
+            (true, false) => match context::file() {
+                Ok(file) => context::pick(&file, None).map_err(|e| {
+                    format!("{e} (kith context use or rm repairs it; --socket PATH calls the kithd of this machine)")
+                })?,
+                Err(_) => None,
+            },
             (false, _) => None,
         };
         // (An explicit --socket is not sent to a context's server.)
