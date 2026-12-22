@@ -843,7 +843,7 @@ pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut sto
 /// Take out of `wanted` the ports below 1024 and those kithd serves on itself here (`own`:
 /// either protocol), each with why, for the log. (The apply refuses them too, but only
 /// kithd's defaults, and a Workload stored by an older kithd was not asked.)
-fn refuse_own(wanted: &mut BTreeMap<(bool, u16), Vec<Asker>>, own: &[(u16, &str)]) -> Vec<String> {
+fn refuse_own(wanted: &mut PortAskers, own: &[(u16, &str)]) -> Vec<String> {
     let mut refused = Vec::new();
     wanted.retain(|&(_, port), pods| {
         let why = match own.iter().find(|(served, _)| *served == port) {
@@ -897,11 +897,7 @@ fn current(shared: &Shared) -> bool {
 /// neither takes the port nor stops it. A port is kept until no Workload or Job of the
 /// namespace asks for it in the store (`asking`; `None` while the store is not yet as new
 /// as it was, see [`as_new`]: nothing is let go then).
-fn keep_for(
-    kept: &mut BTreeMap<(bool, u16), String>,
-    asking: Option<&Asking>,
-    asked: &mut BTreeMap<(bool, u16), Vec<Asker>>,
-) -> Vec<String> {
+fn keep_for(kept: &mut BTreeMap<(bool, u16), String>, asking: Option<&Asking>, asked: &mut PortAskers) -> Vec<String> {
     if let Some(asking) = asking {
         kept.retain(|port, namespace| asking.contains(&(*port, namespace.clone())));
     }
@@ -926,6 +922,12 @@ const PORTS: usize = 64;
 /// A pod asking for a published port: its id, its number, and its namespace.
 type Asker = (String, u16, String);
 
+/// A replica's canonical id, namespace and published ports (UDP flag and port number).
+type PortRequest = (String, String, Vec<(bool, u16)>);
+type PortAskers = BTreeMap<(bool, u16), Vec<Asker>>;
+/// The live pod id for each canonical replica id.
+type LivePods = BTreeMap<String, String>;
+
 /// The published ports (UDP, and the number) asked for in the store, each with the namespace asking.
 type Asking = BTreeSet<((bool, u16), String)>;
 
@@ -937,7 +939,7 @@ type Asking = BTreeSet<((bool, u16), String)>;
 /// namespaces ask for a port none had, none has it: the apply refuses that, but not a
 /// Release's or a Source's writing. After a restart [`keep_for`] has left one namespace's.)
 fn chosen(
-    asked: BTreeMap<(bool, u16), Vec<Asker>>,
+    asked: PortAskers,
     held: &BTreeMap<(bool, u16), Asker>,
     refused: &mut Vec<String>,
 ) -> BTreeMap<(bool, u16), Asker> {
@@ -1031,7 +1033,7 @@ pub fn unshared(store: &kith_api::store::Store, resources: &[kith_api::Resource]
 /// pods that asks for it in the store, on whichever node and however many of them; the
 /// pods of this node that ask for each, in the store's order; and the live pod of each
 /// (see [`answering`]).
-fn published(shared: &Shared) -> (Asking, BTreeMap<(bool, u16), Vec<Asker>>, BTreeMap<String, String>) {
+fn published(shared: &Shared) -> (Asking, PortAskers, LivePods) {
     let mut asked = Vec::new();
     let mut asking = BTreeSet::new();
     {
@@ -1068,10 +1070,7 @@ fn published(shared: &Shared) -> (Asking, BTreeMap<(bool, u16), Vec<Asker>>, BTr
 /// second generation, while a rolling update has started one beside the old): that pod's number
 /// is the one its port is relayed to, so the live id is given with it, read under the same lock.
 /// The canonical id is what asks, and what keeps a port with its replica (`chosen`).
-fn answering(
-    pods: &Pods,
-    asked: Vec<(String, String, Vec<(bool, u16)>)>,
-) -> (BTreeMap<(bool, u16), Vec<Asker>>, BTreeMap<String, String>) {
+fn answering(pods: &Pods, asked: Vec<PortRequest>) -> (PortAskers, LivePods) {
     let mut wanted: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut lives = BTreeMap::new();
     for (id, namespace, ports) in asked {
