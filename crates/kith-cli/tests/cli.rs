@@ -1453,7 +1453,7 @@ fn fake_kithd(
             let mut words = head.split(' ');
             let (method, path) = (words.next().unwrap(), words.next().unwrap());
             let reply = match path {
-                "/v1/cluster" => r#"{"signing":"open"}"#.to_string(),
+                "/v1/cluster" => r#"{"signing":"open","clusterId":"c-test"}"#.to_string(),
                 _ => {
                     kept.lock().unwrap().push(format!("{method} {path} {body}"));
                     answer(method, path, &body)
@@ -1528,6 +1528,83 @@ fn node_lock_escapes_the_name_on_the_wire() {
             "{request}"
         );
     }
+}
+
+/// `kith admin key` derives the admin's key from the passphrase it is given. An empty one, a blank
+/// line or nothing at all on stdin, is refused before anything is derived or written. (Run under
+/// `setsid`: no controlling terminal, so a run from a terminal does not wait for typing.)
+#[test]
+fn admin_key_refuses_an_empty_passphrase_and_writes_nothing() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let sb = Sandbox::short("admin-key");
+    let cluster = r#"[{"apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"c"},"spec":{}}]"#;
+    let (socket, seen) = fake_kithd(&sb, move |method, _, _| match method {
+        "GET" => cluster.into(),
+        _ => "{}".into(),
+    });
+    for input in [None, Some("\n")] {
+        let mut child = Command::new("setsid")
+            .args(["-w", env!("CARGO_BIN_EXE_kith"), "admin", "key"])
+            .env("KITH_SOCKET", &*socket)
+            .env_remove("KITH_STORE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(text) = input {
+            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{input:?}: an empty passphrase must be refused: {err}");
+        assert!(seen.lock().unwrap().is_empty(), "{input:?}: nothing is written: {:?}", seen.lock().unwrap());
+    }
+}
+
+/// `kith rollback --base REV` sends revision `to` as an apply laid over REV, the head it read: the
+/// store refuses that if the head moved, so the undo is decided on what the user saw (T-1547).
+#[test]
+fn rollback_base_sends_the_old_revision_as_an_apply_over_the_head_read() {
+    let sb = Sandbox::short("rollback-base");
+    let revision = |n: u64, v: &str| {
+        format!(
+            r#"{{"at":{n},"resource":{{"apiVersion":"kith.dev/v1","kind":"ConfigMap","metadata":{{"name":"c","namespace":"default","revision":{n}}},"spec":{{"data":{{"v":"{v}"}}}}}}}}"#
+        )
+    };
+    let history = format!("[{},{}]", revision(1, "1"), revision(2, "2"));
+    let change = r#"[{"action":"updated","after":{"apiVersion":"kith.dev/v1","kind":"ConfigMap","metadata":{"name":"c","namespace":"default","revision":4},"spec":{"data":{"v":"1"}}}}]"#;
+    let (socket, seen) = fake_kithd(&sb, move |method, path, _| {
+        if method == "GET" && path.starts_with("/v1/history/") {
+            history.clone()
+        } else {
+            change.into()
+        }
+    });
+    let (code, out, err) = kith_at(&socket.0, &["rollback", "ConfigMap/c", "--to", "1", "--base", "3"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("rolled back to revision 1"), "{out}");
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "a history read and one apply, no rollback: {requests:?}");
+    assert!(requests[0].starts_with("GET /v1/history/"), "{requests:?}");
+    assert!(requests[1].starts_with("POST /v1/apply "), "{requests:?}");
+    assert!(requests[1].contains(r#""revision":3"#) && requests[1].contains(r#""v":"1""#), "{requests:?}");
+}
+
+/// `kith audit` prints one row per entry, whatever a refused caller sent: a kind or name with a
+/// newline or an escape sequence is shown with `?` in its place, not as text the terminal obeys.
+#[test]
+fn audit_prints_one_row_per_entry_whatever_a_caller_sent() {
+    let sb = Sandbox::short("audit-rows");
+    let entries = r#"[{"at":1,"who":"mallory","verb":"apply","what":["ConfigMap/x\nDID  ok\u001b[2J"],"ok":false,"error":"refused\nforged"}]"#;
+    let (socket, _) = fake_kithd(&sb, move |_, _, _| entries.into());
+    let (code, out, err) = kith_at(&socket.0, &["audit"]);
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "a header and one row: {out:?}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(lines[1].contains("ConfigMap/x?DID  ok?[2J"), "{out:?}");
 }
 
 fn bare(
