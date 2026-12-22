@@ -73,17 +73,9 @@ pub fn prefix(ca: &str) -> Ipv6Addr {
 
 /// The key in `path`.
 pub(crate) fn read_key(path: &std::path::Path) -> std::io::Result<Key> {
-    use std::os::unix::fs::MetadataExt;
-    // (With `--split` the serving part may make files in this directory, and not take root's away:
-    // one of its own under a key's name is no key of this node's. A link counts as what it is.)
-    let made = std::fs::symlink_metadata(path)?.uid();
-    if made == crate::confine::SERVING_ID && !crate::split::serving() {
-        return Err(std::io::Error::other(format!(
-            "{} was made by kithd's serving part: it is no key of the mesh (take it away)",
-            path.display()
-        )));
-    }
-    let text = std::fs::read_to_string(path)?;
+    // (With `--split` the serving part may put files in this directory, and not take root's away: one
+    // it chose under a key's name is no key of this node's.)
+    let text = crate::split::read_own(path)?;
     key_of(text.trim()).ok_or_else(|| std::io::Error::other(format!("{} is not a key", path.display())))
 }
 

@@ -195,13 +195,20 @@ const RAN: &str = "os/serving-part";
 
 /// Whether a serving part has run on this state: its files are then what a process that reads the
 /// network left there, and are not for root to serve from until an operator says so, by taking
-/// `--split` away.
+/// `--split` away. ([`RAN`] says it, and so does the mark on `pki`: one of the first kithds that split
+/// left that alone.)
 pub fn ran(state: &Path) -> bool {
     match std::fs::read_to_string(state.join(RAN)) {
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound || marked(state),
         // (Written before the first one is started: with none yet.)
         Ok(text) => text.split_whitespace().nth(3) != Some("0"),
     }
+}
+
+/// The mark [`settle`] leaves for a serving part, taken off last when the files are root's again: the
+/// sticky bit of `pki`. (Every start of kithd sets the mode of the state directory itself.)
+fn marked(state: &Path) -> bool {
+    std::fs::symlink_metadata(state.join("pki")).is_ok_and(|pki| pki.is_dir() && pki.mode() & 0o1000 != 0)
 }
 
 /// Before the first start of a serving part on this state: written down that its files may be given,
@@ -332,10 +339,46 @@ const ROOTS: [&str; 12] = [
 /// (`update.rs`): each with what says as much as none. They are made too, so that the names are taken.
 const SAY_NOTHING: [(&str, &str); 2] = [("os-release-keys", "# none kept yet\n"), ("os-release-floor", "0\n")];
 
-/// Whether what is at `path` was made there by a serving part, so that the root part does not take it
-/// for a file of its own.
+/// Whether a file is root's own (kithd's, where it is not root): nobody else can have written what is in
+/// it. Who made it is not enough to ask: the serving part may move or link into a directory of its own what
+/// it did not make and may write, a container's log or the images' lock.
+fn roots_own(meta: &std::fs::Metadata) -> bool {
+    meta.is_file() && meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o022 == 0
+}
+
+/// Whether somebody else may make files beside `path`, as the serving part may in the state directory and
+/// in `pki`. Where nobody may, whoever put a file there may put any.
+fn beside_others(path: &Path) -> bool {
+    let dir = path.parent().and_then(|dir| std::fs::metadata(dir).ok());
+    dir.is_some_and(|dir| dir.mode() & 0o022 != 0)
+}
+
+/// Whether what is at `path` may have been put there or written by a serving part, so that the root part
+/// does not take it for a file of its own.
 pub fn planted(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.uid() == SERVING_ID)
+    beside_others(path) && std::fs::symlink_metadata(path).is_ok_and(|meta| !roots_own(&meta))
+}
+
+/// The text of root's own file at `path`, a secret of its own: an error for one that is [`planted`], or that
+/// has another name. What is asked is the file that is read, and no link is followed to it.
+pub fn read_own(path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !beside_others(path) {
+        return std::fs::read_to_string(path);
+    }
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits())
+        .open(path)?;
+    let meta = file.metadata()?;
+    match roots_own(&meta) && meta.nlink() == 1 {
+        true => std::io::read_to_string(file),
+        false => Err(std::io::Error::other(format!(
+            "{} is not root's alone: kithd's serving part may have put it there (take it away)",
+            path.display()
+        ))),
+    }
 }
 
 /// The state directory made ready for a serving part with the user and group `to`, or for a kithd
@@ -343,7 +386,8 @@ pub fn planted(path: &Path) -> bool {
 /// file of one name or a directory, and no link is followed: each directory is gone into by the
 /// descriptor of the one above it, and given by its own. What a serving part that was taken left under
 /// a name of root's, or in the place of a directory of its own, is moved aside, and a link it made is
-/// removed: nothing it leaves keeps the next start from its work.
+/// removed: nothing it leaves keeps the next start from its work. A link of root's own is the operator's,
+/// and an error where a directory has to be ([`directory`]).
 ///
 /// Only root may; elsewhere, and on a state directory no serving part ever had, it does nothing.
 pub fn settle(state: &Path, to: Option<u32>) -> Result<(), String> {
@@ -410,18 +454,15 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
         dir: by_fd::open(state).map_err(|e| format!("{}: {e}", state.display()))?,
         path: state.to_path_buf(),
     };
-    let bits = |at: &File| at.metadata().map(|meta| (meta.is_dir(), meta.mode()));
-    // (The mark a serving part's start leaves: the sticky bit of `pki`, taken off last. Every start
-    // of kithd sets the mode of the state directory itself.)
-    let marked =
-        || matches!(top.at("pki"), Ok(Some(pki)) if bits(&pki).is_ok_and(|(dir, mode)| dir && mode & 0o1000 != 0));
-    if to.is_none() && !marked() && std::fs::symlink_metadata(state.join(RAN)).is_err() {
+    if to.is_none() && !marked(state) && std::fs::symlink_metadata(state.join(RAN)).is_err() {
         return Ok(());
     }
+    // (Before there was any, nothing here is a serving part's doing.)
+    let ran = ran(state);
     let user = to.unwrap_or(owners.root());
     if to.is_some() {
         for name in ROOTS.into_iter().chain(["runtime"]) {
-            // (One of root's, or not one yet: a name the serving part of before planted, or a link.)
+            // (One of root's, or not one yet: a name the serving part of before planted.)
             let dir = directory(&top, &top, name, owners, &|owner| owner != SERVING_ID)?;
             if name != "runtime" {
                 by_fd::mode(&dir, 0o700).map_err(top.failed(name))?;
@@ -434,13 +475,11 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
     for name in by_fd::names(&top.dir).map_err(top.failed(""))? {
         let told = name.to_string_lossy();
         if serving_owns(&told) {
-            give(&top, &top, &name, user, owners, &|within| {
+            give(&top, &top, &name, user, owners, ran, &|within| {
                 told == "pki" && root_keeps(within)
             })?;
-        } else if let Some(there) = top.at(&name)?
-            && owners.of(&there).map_err(top.failed(&name))? == SERVING_ID
-        {
-            aside(&top, &top, &name)?;
+        } else if let Some(there) = top.at(&name)? {
+            keep_or_aside(&top, &top, &name, &there, owners, ran)?;
         }
     }
     // (A container's log is its user's, who may open it by name: the serving part, which opens it for
@@ -483,7 +522,14 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
                 })?;
             }
             if name != "images" {
-                give(&top, runtime, name.as_ref(), user, owners, &|_| false)?;
+                if to.is_some() && name == "blobs" {
+                    let blobs = Place {
+                        dir: by_fd::dir(&runtime.dir, name).map_err(runtime.failed(name))?,
+                        path: runtime.path.join(name),
+                    };
+                    directory(&top, &blobs, "sha256", owners, &|_| true)?;
+                }
+                give(&top, runtime, name.as_ref(), user, owners, ran, &|_| false)?;
             }
         }
     }
@@ -507,6 +553,17 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
             path: state.join("runtime/images"),
         }),
     };
+    // (One the serving part may write, and gave another name, stays the one it may write: this is another
+    // from here, so that none is taken for root's own once this one's mode is root's alone.)
+    if let Some(images) = &images
+        && let Some(lock) = images.at(".lock")?
+        && lock.metadata().map_err(images.failed(".lock"))?.nlink() != 1
+    {
+        by_fd::within(&images.dir, ".lock")
+            .and_then(std::fs::remove_file)
+            .and_then(|()| by_fd::new(&images.dir, ".lock", 0o600))
+            .map_err(images.failed(".lock"))?;
+    }
     match to {
         // (Group: the serving part's, which so passes and makes files of its own. Sticky: and
         // takes no other's away.)
@@ -541,9 +598,10 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
     }
 }
 
-/// The directory `name` in `place`, made where there is none. What a serving part put there and is no
-/// directory, or one it may not own (`fit`), is moved aside first. What somebody else put there stays,
-/// and is an error: a link of the operator's to another disk is where the node's data is.
+/// The directory `name` in `place`, made where there is none. What is there and is no directory, or one of
+/// an owner that is not `fit`, is moved aside first, whoever's it is: a serving part may put a container's
+/// log there. But a link of root's own is the operator's (a serving part makes none that is), and says
+/// where the node's data is: that is an error, and it stays.
 fn directory(
     top: &Place,
     place: &Place,
@@ -552,14 +610,14 @@ fn directory(
     fit: &dyn Fn(u32) -> bool,
 ) -> Result<File, String> {
     if let Some(there) = place.at(name)? {
-        let is_dir = there.metadata().map_err(place.failed(name))?.is_dir();
+        let meta = there.metadata().map_err(place.failed(name))?;
         let owner = owners.of(&there).map_err(place.failed(name))?;
-        if is_dir && fit(owner) {
+        if meta.is_dir() && fit(owner) {
             return Ok(there);
         }
-        if owner != SERVING_ID {
+        if meta.is_symlink() && owner == owners.root() {
             return Err(format!(
-                "{} is no directory (a link?), and not of the serving part's making: with --split it has to be one",
+                "{} is a link, and with --split it has to be a directory: mount what it leads to there (a bind mount), or take --split away",
                 place.path.join(name).display()
             ));
         }
@@ -568,18 +626,45 @@ fn directory(
     by_fd::made(&place.dir, name).map_err(place.failed(name))
 }
 
+/// `there`, which has the name `name` in `place` that is not the serving part's to have, stays if it is
+/// root's own and is moved aside if not: one a serving part made, or one it moved or linked there and may
+/// write ([`roots_own`]). A file nobody but root can have written stays with a second name too: taken away
+/// for it, a second name would be all it takes to have the node forget what the file says. `ran`: a serving
+/// part has run here; before that nothing is its doing, and what more than root may write is made root's
+/// alone to write.
+fn keep_or_aside(
+    top: &Place,
+    place: &Place,
+    name: &std::ffi::OsStr,
+    there: &File,
+    owners: &dyn Owners,
+    ran: bool,
+) -> Result<(), String> {
+    let meta = there.metadata().map_err(place.failed(name))?;
+    let owner = owners.of(there).map_err(place.failed(name))?;
+    let loose = meta.is_file() && meta.mode() & 0o022 != 0;
+    match owner {
+        SERVING_ID => aside(top, place, name),
+        owner if owner != owners.root() && ran && !meta.is_dir() => aside(top, place, name),
+        owner if owner == owners.root() && loose && ran => aside(top, place, name),
+        owner if owner == owners.root() && loose => by_fd::mode(there, meta.mode() & 0o755).map_err(place.failed(name)),
+        _ => Ok(()),
+    }
+}
+
 /// How deep a serving part's files go: past it is nothing kithd made, and each step holds a descriptor.
 const DEEP: usize = 200;
 
 /// `name` in `place`, and all under it but what `keeps` names, made `user`'s: what is root's or a serving
 /// part's now, and of nobody else. A link made by a serving part is removed (kithd makes none there),
-/// and what has a second name stays whose it is: the other may be of root's.
+/// and what has a second name stays whose it is: the other may be of root's. `ran` as for [`keep_or_aside`].
 fn give(
     top: &Place,
     place: &Place,
     name: &std::ffi::OsStr,
     user: u32,
     owners: &dyn Owners,
+    ran: bool,
     keeps: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
     let begin = Place {
@@ -600,15 +685,7 @@ fn give(
         let said = |what: &str| eprintln!("kithd: {}: {what}", place.path.join(&name).display());
         let depth = into_depth(&place.path, &top.path);
         if depth == 1 && keeps(&name.to_string_lossy()) {
-            // (One of root's names that is not root's file: planted, and never read as root's.)
-            if theirs && meta.is_dir() {
-                aside(top, place, &name)?;
-            } else if theirs {
-                said("made by the serving part under a name of root's: removed");
-                by_fd::within(&place.dir, &name)
-                    .and_then(std::fs::remove_file)
-                    .map_err(place.failed(&name))?;
-            }
+            keep_or_aside(top, place, &name, &there, owners, ran)?;
             continue;
         }
         if !(meta.is_dir() || meta.is_file()) {
@@ -698,6 +775,15 @@ pub fn way_on(ran: bool, first: bool) -> Back {
     }
 }
 
+/// Whether there is anything but directories in `dir`, a few deep.
+fn a_file_in(dir: &Path) -> bool {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.into_iter().any(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => a_file_in(&entry.path()),
+        _ => true,
+    })
+}
+
 /// Why a node with these arguments, or with this state, is not split: what it would then no
 /// longer do ([`NOT_YET`]).
 pub fn unsplittable(flags: &[(&str, bool)], state: &Path) -> Option<String> {
@@ -717,9 +803,14 @@ pub fn unsplittable(flags: &[(&str, bool)], state: &Path) -> Option<String> {
         ("vm-images", "VMs' disks"),
         ("disks", "a second disk"),
     ];
+    // (Keys are files: one that was given up leaves the directories it was in.)
+    let holds = |dir: &str| match dir {
+        "volume-keys" => a_file_in(&state.join(dir)),
+        dir => held(dir),
+    };
     let kept: Vec<&str> = kept
         .iter()
-        .filter(|(dir, _)| held(dir))
+        .filter(|(dir, _)| holds(dir))
         .map(|(_, what)| *what)
         .collect();
     (!kept.is_empty()).then(|| {
@@ -1547,6 +1638,104 @@ mod tests {
         alone(&dir).unwrap();
     }
 
+    /// What a serving part may move and did not make: a container's log, which is its user's, and the
+    /// images' lock by a second name, which is root's and of its group.
+    #[test]
+    fn what_a_taken_serving_part_moved_there_is_no_file_of_roots_and_keeps_no_start_from_its_work() {
+        const CONTAINERS: u32 = 165_536;
+        let mode = |path: &Path, mode: u32| std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        for foreign in ["log", "lock"] {
+            let dir = state(foreign);
+            let owners = Kept::default();
+            begins(&dir).unwrap();
+            write_ran(&dir, Some(i32::MAX as u32)).unwrap();
+            settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+            let put = |name: &str| {
+                let at = dir.join(name);
+                let _ = std::fs::remove_dir_all(&at);
+                match foreign {
+                    "log" => {
+                        std::fs::write(&at, "chosen").unwrap();
+                        mode(&at, 0o660);
+                        owners.own(&at, CONTAINERS);
+                    }
+                    _ => {
+                        let lock = dir.join("runtime/images/.lock");
+                        std::fs::write(&lock, "chosen").unwrap();
+                        std::fs::hard_link(&lock, &at).unwrap();
+                    }
+                }
+            };
+            // Under names of root's, and in the place of its own directories.
+            let names = [
+                "pki/mesh.next",
+                "pki/people.key",
+                "tpm-lockout",
+                "raft",
+                "blobs",
+                "logs",
+                "runtime/refs",
+            ];
+            names.iter().for_each(|name| put(name));
+            for to in [Some(SERVING_ID), None] {
+                settle_with(&dir, to, &owners).unwrap();
+                for name in ["pki/mesh.next", "pki/people.key", "tpm-lockout"] {
+                    assert!(!dir.join(name).exists(), "{foreign}: {name} is taken for root's");
+                }
+                for name in ["raft", "blobs", "logs", "runtime/refs", "runtime/blobs/sha256"] {
+                    assert!(dir.join(name).is_dir(), "{foreign}: {name}");
+                }
+            }
+            // (Root's lock is one nobody else has a name of: what they have is not made root's alone.)
+            let lock = std::fs::metadata(dir.join("runtime/images/.lock")).unwrap();
+            assert_eq!((lock.nlink(), lock.mode() & 0o777), (1, 0o644));
+        }
+        // Before any serving part ran, a file of root's that more may write is made root's alone.
+        let dir = state("loose");
+        let owners = Kept::default();
+        mode(&dir.join("pki/mesh.key"), 0o664);
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pki/mesh.key")).unwrap(),
+            "pki/mesh.key"
+        );
+        assert_eq!(super::tests::mode(&dir.join("pki/mesh.key")), 0o644);
+        // And a second name alone takes nothing of root's away: no release floor goes for one.
+        write_ran(&dir, Some(i32::MAX as u32)).unwrap();
+        std::fs::write(dir.join("os-release-floor"), "1.9\n").unwrap();
+        mode(&dir.join("os-release-floor"), 0o600);
+        std::fs::hard_link(dir.join("os-release-floor"), dir.join("raft/second")).unwrap();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("os-release-floor")).unwrap(), "1.9\n");
+    }
+
+    #[test]
+    fn a_link_of_the_operators_is_an_error_that_says_what_to_do_and_stays() {
+        let dir = state("operators-link");
+        let elsewhere = crate::scratch::Scratch::new("kithd-split-elsewhere");
+        for name in ["volumes", "raft"] {
+            let _ = std::fs::remove_dir_all(dir.join(name));
+            std::os::unix::fs::symlink(&*elsewhere, dir.join(name)).unwrap();
+            let why = settle_with(&dir, Some(SERVING_ID), &Kept::default()).unwrap_err();
+            let at = dir.join(name).display().to_string();
+            assert!(
+                why.contains(&at) && why.contains("bind mount") && why.contains("--split"),
+                "{why}"
+            );
+            assert!(std::fs::symlink_metadata(dir.join(name)).unwrap().is_symlink());
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+
+    /// A start that ended before one of the first kithds that split wrote down that a serving part ran.
+    #[test]
+    fn the_mark_on_pki_alone_says_that_a_serving_part_ran() {
+        let dir = state("marked");
+        assert!(!ran(&dir));
+        std::fs::set_permissions(dir.join("pki"), PermissionsExt::from_mode(0o1770)).unwrap();
+        assert!(ran(&dir));
+    }
+
     #[test]
     fn what_a_taken_serving_part_planted_is_not_given_nor_followed() {
         let dir = state("planted");
@@ -1614,6 +1803,91 @@ mod tests {
         }
     }
 
+    /// Every name kithd's code gives something right under the state directory is sorted: the serving part's
+    /// (`serving_owns`), or root's. One that is not is moved aside at each start with `--split`, or cannot be
+    /// read by the part that wrote it. A new one is put in `serving_owns` if the serving part writes it, and
+    /// in this list if the root part, or a kithd that is one process, does.
+    #[test]
+    fn whose_each_name_right_under_the_state_directory_is_is_said() {
+        const ROOT_FILES: [&str; 5] = [
+            "volume-gone.json",
+            "os-update.json",
+            "tpm-lockout",
+            "os-release-keys",
+            "os-release-floor",
+        ];
+        // (A name of `pki`, which are sorted by `root_keeps`, and one of `kithd confine-probe`'s own directory.)
+        const ELSEWHERE: [&str; 2] = ["mesh-peers.json", "store"];
+        fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => sources(&path, found),
+                    false => found.push(path),
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut names = BTreeMap::new();
+        for file in files
+            .iter()
+            .filter(|file| file.extension().is_some_and(|ext| ext == "rs"))
+        {
+            if file.iter().any(|part| part == "tests" || part == "tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(file).unwrap();
+            // (No test's: a module of `cfg(test)` is passed over to the brace that closes it.)
+            let (mut of_tests, mut closes) = (false, None);
+            for line in text.lines().filter(|line| !line.trim_start().starts_with("//")) {
+                if let Some(brace) = &closes {
+                    if line == brace {
+                        closes = None;
+                    }
+                    continue;
+                }
+                let word = line.trim_start();
+                if of_tests && !word.starts_with('#') {
+                    of_tests = false;
+                    if word.contains("mod ") && word.ends_with('{') {
+                        closes = Some(format!("{}}}", &line[..line.len() - word.len()]));
+                        continue;
+                    }
+                }
+                of_tests |= word.starts_with("#[cfg(") && word.contains("test") && !word.contains("not(test");
+                // What is joined to the directory by name; and, whatever it is joined to, a name of a file
+                // of state (`continuity.json`).
+                let joined = line
+                    .split("state.join(\"")
+                    .skip(1)
+                    .filter_map(|rest| rest.split('"').next());
+                let kept = line.split('"').skip(1).step_by(2).filter(|word| {
+                    let stem = word.strip_suffix(".json").unwrap_or_default();
+                    !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                });
+                for name in joined.chain(kept) {
+                    names.entry(name.to_string()).or_insert_with(|| file.clone());
+                }
+            }
+        }
+        assert!(
+            names.contains_key("raft") && names.contains_key("view.json"),
+            "{names:?}"
+        );
+        let sorted = |name: &str| {
+            let first = name.split('/').next().unwrap_or_default();
+            serving_owns(first)
+                || ROOTS.contains(&first)
+                || first == "runtime"
+                || ROOT_FILES.contains(&name)
+                || ELSEWHERE.contains(&name)
+        };
+        let not: Vec<_> = names.iter().filter(|(name, _)| !sorted(name)).collect();
+        assert!(not.is_empty(), "nobody's under the state directory: {not:?}");
+        assert!(!ROOT_FILES.iter().any(|name| serving_owns(name)));
+    }
+
     #[test]
     fn a_node_whose_state_or_flags_ask_for_more_is_not_split() {
         let dir = state("unsplittable");
@@ -1628,7 +1902,13 @@ mod tests {
         assert!(unsplittable(&[], &dir).unwrap().contains("encrypted Volumes"));
         // (The copy of another node's key is asked of this one when that node has started again.)
         std::fs::remove_dir_all(dir.join("encrypted")).unwrap();
-        std::fs::create_dir_all(dir.join("volume-keys/default")).unwrap();
+        std::fs::create_dir_all(dir.join("volume-keys/n2/default")).unwrap();
+        assert_eq!(
+            unsplittable(&[], &dir),
+            None,
+            "the directories of a key that was given up"
+        );
+        std::fs::write(dir.join("volume-keys/n2/default/data"), "x").unwrap();
         assert!(unsplittable(&[], &dir).unwrap().contains("keys of other nodes"));
     }
 

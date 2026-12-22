@@ -952,3 +952,57 @@ fn no_reply_of_the_root_part_carries_the_states_key_or_the_records_secret() {
         .request(more(More::Lock(crate::crypt::Lock::Recovery)));
     assert!(why.unwrap_err().contains("not encrypted"));
 }
+
+/// Played as a serving part that was taken: the next key of the mesh is one it knows, put where the root
+/// part makes its own, by a file it may write and did not make. The mesh does not go over to it.
+#[test]
+fn a_taken_peer_does_not_choose_the_meshs_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let (book, state) = book("chosen-key");
+    let holding = Held3::default();
+    let root = holding.root(&book);
+    let mode = |path: &Path, mode: u32| std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+    let pki = on_disk(state.join("pki"));
+    mode(&pki, 0o1770);
+    let (key, next) = (pki.join("mesh.key"), pki.join("mesh.next"));
+    let known = "ab".repeat(32);
+    let use_it = || {
+        let steps = [KeyStep::Use, KeyStep::Commit];
+        steps.map(|step| root.hands.mesh_key(step, &key).unwrap_err())
+    };
+    // The lock of the images, which is root's and of the peer's group, by a second name.
+    let lock = on_disk(state.join("runtime/images")).join(".lock");
+    std::fs::write(&lock, &known).unwrap();
+    mode(&lock, 0o660);
+    std::fs::hard_link(&lock, &next).unwrap();
+    for why in use_it() {
+        assert!(why.contains("not root's alone"), "{why}");
+    }
+    // The same once it has no other name; and one whose mode says nothing, by its second name.
+    std::fs::remove_file(&lock).unwrap();
+    assert!(use_it().iter().all(|why| why.contains("not root's alone")));
+    std::fs::remove_file(&next).unwrap();
+    std::fs::write(&next, &known).unwrap();
+    mode(&next, 0o600);
+    std::fs::hard_link(&next, state.join("raft")).unwrap();
+    assert!(use_it().iter().all(|why| why.contains("not root's alone")));
+    std::fs::remove_file(state.join("raft")).unwrap();
+    // A container's log moved there, as the runtime leaves it: its user's, and the peer's group's to write.
+    std::fs::remove_file(&next).unwrap();
+    let log = on_disk(state.join("logs")).join("w_a_b_0_c.out");
+    std::fs::write(&log, &known).unwrap();
+    mode(&log, 0o660);
+    std::fs::rename(&log, &next).unwrap();
+    assert!(use_it().iter().all(|why| why.contains("not root's alone")));
+    // A link, and a pipe that would be waited on.
+    std::fs::remove_file(&next).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", &next).unwrap();
+    assert!(use_it().iter().all(|why| !why.contains("mesh is not up")));
+    std::fs::remove_file(&next).unwrap();
+    nix::unistd::mkfifo(&next, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    assert!(use_it().iter().all(|why| why.contains("not root's alone")));
+    std::fs::remove_file(&next).unwrap();
+    // The key the root part makes is taken: it comes as far as the interface, which this test has not.
+    crate::mesh::make_key(&next).unwrap();
+    assert!(use_it().iter().all(|why| !why.contains("root's alone")));
+}

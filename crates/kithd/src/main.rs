@@ -1256,13 +1256,17 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     // The root part's own word for where a mount may be (`root_part::check_create`).
     root_part::set_state(state.clone());
     // What a serving part of before left is looked through before anything here is read or made: a link
-    // it put where a directory was is not one of the node's. (Where it cannot be, the start of the next
-    // one, or of the one process, says so once more and decides.)
+    // it put where a directory was is not one of the node's. Where that cannot be done, nothing here goes
+    // on: the machine's first process says why, waits and tries again, and any other ends.
     if nix::unistd::getuid().is_root()
         && split::ran(&state)
         && let Err(e) = split::settle(&state, args.split.then_some(confine::SERVING_ID))
     {
-        eprintln!("kithd: the serving part's files: {e}");
+        let why = format!("the files of the serving part that ran on this node: {e}");
+        return match first_process {
+            true => again_later(&why, &rt),
+            false => Err(why),
+        };
     }
     // Nobody answered and the state is ours: a socket here is a dead kithd's. Anything else is not ours to remove.
     use std::os::unix::fs::FileTypeExt;
