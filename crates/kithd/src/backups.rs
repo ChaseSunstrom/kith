@@ -878,34 +878,27 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     let archived = tokio::task::spawn_blocking(move || archive(from.held(), &into)).await;
     let (blob, size) = archived.map_err(|e| e.to_string())??;
     let Some(bucket) = bucket else {
-        let key = format!("Blob/{}/{blob}", job.namespace);
-        let there = shared
-            .store
-            .lock()
-            .expect("a handler panicked holding the store")
-            .store
-            .get(&key)
-            .is_some();
-        // (The same bytes as a Blob that is there: it is that Blob, whoever made it.)
-        if !there {
-            let mut spec = json!({ "size": size });
-            if let Some(copies) = job.spec.copies {
-                spec["copies"] = copies.into();
-            }
-            let wanted = json!({
-                "apiVersion": "kith.dev/v1", "kind": "Blob",
-                "metadata": { "name": blob, "namespace": job.namespace, "annotations": { crate::blobs::MADE_BY: crate::blobs::BACKUP } },
-                "spec": spec,
-            });
-            let resources = vec![serde_json::from_value(wanted).map_err(|e| e.to_string())?];
-            let applied = crate::raft::as_node(shared.write(Command::Apply {
-                resources,
-                at: kith_api::store::now(),
-            }))
-            .await;
-            applied.map_err(|e| e.to_string())?;
+        // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
+        // raised to what this Backup asks where this node may raise it.)
+        let node = job.dir.node.as_str();
+        let refused = crate::blobs::write_wanted(shared, |store| {
+            let wanted = crate::blobs::wanted(
+                store,
+                node,
+                &job.namespace,
+                &blob,
+                size,
+                crate::blobs::BACKUP,
+                job.spec.copies,
+            )?;
+            Ok(vec![wanted])
+        })
+        .await?;
+        let mut entry = json!({ "at": at, "size": size, "blob": blob });
+        if !refused.is_empty() {
+            entry["message"] = crate::blobs::copies_message(&refused);
         }
-        return Ok(json!({ "at": at, "size": size, "blob": blob }));
+        return Ok(entry);
     };
     // (The file is no Blob's: the blob store removes it in ten minutes.)
     let object = format!("{}{}/{}-{}.tar", bucket.prefix, job.namespace, job.name, stamp(at));

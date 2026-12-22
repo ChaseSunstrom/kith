@@ -219,30 +219,24 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
     let (blobs, spec) = (crate::blobs::dir(shared), job.spec.clone());
     let packed = tokio::task::spawn_blocking(move || pack(from.held(), &blobs, &spec)).await;
     let pieces = packed.map_err(|e| e.to_string())??;
-    let mut resources = Vec::new();
-    for (_, blob, size) in &pieces {
-        let key = format!("Blob/{}/{blob}", job.namespace);
-        let state = shared.store.lock().expect("a handler panicked holding the store");
-        // (The same bytes as a Blob that is there: it is that Blob, whoever made it.)
-        if state.store.get(&key).is_some() {
-            continue;
+    // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
+    // raised to what this Image asks where this node may raise it.)
+    let refused = crate::blobs::write_wanted(shared, |store| {
+        let mut wanted = Vec::new();
+        for (_, blob, size) in &pieces {
+            wanted.push(crate::blobs::wanted(
+                store,
+                job.dir.node.as_str(),
+                &job.namespace,
+                blob,
+                *size,
+                crate::blobs::IMAGE,
+                job.spec.copies,
+            )?);
         }
-        let mut spec = json!({ "size": size });
-        if let Some(copies) = job.spec.copies {
-            spec["copies"] = copies.into();
-        }
-        let wanted = json!({
-            "apiVersion": "kith.dev/v1", "kind": "Blob",
-            "metadata": { "name": blob, "namespace": job.namespace, "annotations": { crate::blobs::MADE_BY: crate::blobs::IMAGE } },
-            "spec": spec,
-        });
-        resources.push(serde_json::from_value(wanted).map_err(|e| e.to_string())?);
-    }
-    if !resources.is_empty() {
-        let at = kith_api::store::now();
-        let applied = crate::raft::as_node(shared.write(Command::Apply { resources, at })).await;
-        applied.map_err(|e| e.to_string())?;
-    }
+        Ok(wanted)
+    })
+    .await?;
     let [layer, config, manifest] = &pieces;
     let named: serde_json::Map<String, Value> = pieces
         .iter()
@@ -250,7 +244,7 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
         .collect();
     Ok(json!({
         "digest": format!("sha256:{}", manifest.0), "size": layer.2 + config.2 + manifest.2,
-        "blobs": named, "of": job.of, "message": null, "tried": null, "failures": null,
+        "blobs": named, "of": job.of, "message": crate::blobs::copies_message(&refused),"tried": null, "failures": null,
     }))
 }
 
@@ -791,6 +785,8 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    // (These pull into this process, as a test of the images must.)
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use kith_api::Resource;
 

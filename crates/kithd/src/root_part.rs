@@ -1846,7 +1846,7 @@ impl<H: Hands> Direct<'_, H> {
                     .map_err(|e| e.to_string())
             }
             Request::Packages { reference } => {
-                let image = store.here(&reference).ok_or_else(|| {
+                let image = store.here(&reference).map_err(|e| e.to_string())?.ok_or_else(|| {
                     format!("{reference} is not on this node (nothing is pulled for a scan: pull it first)")
                 })?;
                 // (The rootfs is the store's own path, derived from the image's digest.)
@@ -4537,6 +4537,18 @@ mod tests {
         assert!(check(&ask("a\nb")).is_err());
         assert!(root.request(ask("../../etc/passwd")).is_err());
         assert_eq!(book.crossed(Kind::Packages), 3);
+        // A note of a format this kithd does not read is said so; it is not taken for an image that
+        // is not here (that would send the caller to pull, and say nothing of why).
+        let mut newer = note.clone();
+        newer["format"] = 2.into();
+        std::fs::write(
+            store.root().join("refs/docker.io%2flibrary%2fbusybox:latest"),
+            newer.to_string(),
+        )
+        .unwrap();
+        let why = root.request(ask("busybox:latest")).unwrap_err();
+        assert!(why.contains("is in format 2"), "{why}");
+        assert!(!why.contains("is not on this node"), "{why}");
         let _ = state;
     }
 
