@@ -2068,6 +2068,31 @@ fn shielded(at: &Path, others: &[&Manager]) -> bool {
             .any(|other| other.fields.iter().any(|theirs| theirs.starts_with(parent)))
 }
 
+/// The items of a list that go whole when `who` drops them: an item (its key is in the path) that
+/// `who` alone set, all of whose fields `who` now leaves out, and that the config does not keep.
+fn whole_items(mine: &BTreeSet<Path>, gone: &[&Path], sets: &BTreeMap<Path, Value>, others: &[&Manager]) -> Vec<Path> {
+    let mut whole: Vec<Path> = Vec::new();
+    for at in gone {
+        for end in 1..=at.len() {
+            let item = &at[..end];
+            let keyed = item.last().is_some_and(|step| step.starts_with("k:"));
+            if !keyed || whole.iter().any(|known| known.as_slice() == item) {
+                continue;
+            }
+            let here = |path: &&Path| path.starts_with(item);
+            let mut own = mine.iter().filter(here).peekable();
+            let alone = own.peek().is_some()
+                && own.all(|path| gone.contains(&path))
+                && !sets.keys().any(|path| path.starts_with(item))
+                && !others.iter().any(|other| other.fields.iter().any(|path| path.starts_with(item)));
+            if alone {
+                whole.push(item.to_vec());
+            }
+        }
+    }
+    whole
+}
+
 /// What `live` (none: not there) comes to when `who` applies `config` to it: the fields `who`
 /// sets, over what is there; the fields `who` set before and leaves out of it taken out, where
 /// no other manager has them. Another manager's field `who` would change is a conflict, but
@@ -2105,9 +2130,16 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
         .collect();
     gone.sort_by_key(|at| std::cmp::Reverse(at.len()));
     let mut object = live.clone();
-    patched(&mut object, config, true);
+    // (An item that goes whole goes first: its key is found while it is whole, and no field of it
+    // is then left to look for by a key that a removal has just taken out.)
+    let whole = whole_items(&mine, &gone, &sets, &others);
+    for item in &whole {
+        unset(&mut object, item);
+    }
     for at in gone {
-        unset(&mut object, at);
+        if !whole.iter().any(|item| at.starts_with(item)) {
+            unset(&mut object, at);
+        }
     }
     let fields: BTreeSet<Path> = sets.into_keys().collect();
     // (Kubernetes dates a manager by its last change: a repeat of an apply is not one.)
@@ -5846,6 +5878,52 @@ spec: {role: writer, subjects: [carol]}
             taken += 1;
         }
         assert_eq!(taken, MANAGERS, "one manager more than {MANAGERS} is refused");
+    }
+
+    /// A manager that drops an item it alone set takes the whole item out, where the item's key
+    /// sorts before its other fields (a variable's name, a mount's path, a port's number): the
+    /// key is gone before those fields are, and the item could not be found by it again.
+    #[test]
+    fn applying_without_an_item_takes_the_whole_item_out() {
+        let deployment = |env: Value, mounts: Value| {
+            json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web" },
+                "spec": { "template": { "spec": { "containers": [
+                    { "name": "c", "image": "i", "env": env, "volumeMounts": mounts },
+                ] } } } })
+        };
+        let first = apply(
+            None,
+            deployment(
+                json!([{ "name": "A", "value": "1" }, { "name": "B", "value": "2" }]),
+                json!([{ "name": "x", "mountPath": "/x" }, { "name": "y", "mountPath": "/y" }]),
+            ),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let next = apply(
+            Some(first),
+            deployment(json!([{ "name": "A", "value": "1" }]), json!([{ "name": "x", "mountPath": "/x" }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let c = &next["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(c["env"], json!([{ "name": "A", "value": "1" }]), "{next}");
+        assert_eq!(c["volumeMounts"], json!([{ "name": "x", "mountPath": "/x" }]), "{next}");
+        let svc = |ports: Value| json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "s" }, "spec": { "ports": ports } });
+        let both = apply(
+            None,
+            svc(json!([{ "name": "http", "port": 80, "targetPort": 8080 }, { "name": "metrics", "port": 9100, "targetPort": 9100 }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let one = apply(Some(both), svc(json!([{ "name": "http", "port": 80, "targetPort": 8080 }])), "m", "v1", false).unwrap();
+        assert_eq!(one["spec"]["ports"], json!([{ "name": "http", "port": 80, "targetPort": 8080 }]), "{one}");
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
