@@ -1388,8 +1388,9 @@ enum Forward {
 
 /// What a leader's answer (not a 429) to a forwarded write is: its reply and index; a refusal
 /// of this node itself (401, 403: asking again gets the same, and the leader's words say why) at
-/// once; a `null` (not the leader any more) asked again; and any other status (a 5xx) asked
-/// again, with the leader, the status and its words as the reason, which the failure keeps.
+/// once, and so a 413 (too large) or a 422 (not a Command), which the leader refuses for good; a
+/// `null` (not the leader any more) asked again; and any other status (a 5xx) asked again, with the
+/// leader, the status and its words as the reason, which the failure keeps.
 fn answered(status: reqwest::StatusCode, said: &str, at: &str) -> Forward {
     if matches!(status.as_u16(), 401 | 403) {
         let words: String = words_of(said).chars().take(300).collect();
@@ -1945,8 +1946,6 @@ async fn tend_once(shared: &Shared) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// A leader's refusal of this node (401, 403) ends a forwarded write at once with the leader's
-    /// words; a 5xx or a `null` is asked again; a reply and an index are the answer.
     /// A refusal that says no words still says its status, and a 5xx says to look before it is tried
     /// again (the leader may have made the change).
     #[test]
@@ -1962,6 +1961,9 @@ mod tests {
         }
     }
 
+    /// A leader's refusal of this node (401, 403) ends a forwarded write at once with the leader's
+    /// words; a 5xx or a `null` is asked again; a reply and an index are the answer. Too large (413)
+    /// and not a Command (422) are refused at once too.
     #[test]
     fn a_leaders_refusal_is_not_asked_again() {
         use reqwest::StatusCode as S;
@@ -1995,10 +1997,13 @@ mod tests {
         for (status, said) in [(S::PAYLOAD_TOO_LARGE, ""), (S::UNPROCESSABLE_ENTITY, "not a Command")] {
             match answered(status, said, "10.0.0.3:1") {
                 Forward::Failed(Error::Invalid(why)) => {
-                    assert!(
-                        why.contains(&status.as_u16().to_string()) || why.contains(said),
-                        "{why}"
-                    )
+                    // (With no words, the reason is the status: that is what must be named.)
+                    let named = if said.is_empty() {
+                        status.as_u16().to_string()
+                    } else {
+                        said.to_string()
+                    };
+                    assert!(why.contains(&named), "{why}");
                 }
                 _ => panic!("{status} is asked again"),
             }
