@@ -616,9 +616,9 @@ fn unix(text: &[u8]) -> Option<i64> {
 /// Whether a timestamp (DER) is within the limits: at most STAMP bytes, constructed elements
 /// nested at most STAMP_DEPTH deep (the response is depth 0), at most STAMP_CERTS certificates,
 /// and no BER. Else why not, to follow "its timestamp".
-fn limits(der: &[u8]) -> std::result::Result<(), &'static str> {
+fn limits(der: &[u8]) -> std::result::Result<(), String> {
     if der.len() > STAMP {
-        return Err("is over 16 KiB");
+        return Err("is over 16 KiB".into());
     }
     nest(der, 0)
 }
@@ -626,25 +626,26 @@ fn limits(der: &[u8]) -> std::result::Result<(), &'static str> {
 /// The elements of `input`, each at `depth`, and what they hold. The certificates (the SignedData's
 /// [0], at depth 4) are counted and not entered, nor are an attribute's values (a SET after its
 /// OID): real tokens carry deep ones there, and the reader takes only the digest from them.
-fn nest(input: &[u8], depth: usize) -> std::result::Result<(), &'static str> {
+fn nest(input: &[u8], depth: usize) -> std::result::Result<(), String> {
     let (mut rest, mut last) = (input, 0);
     while !rest.is_empty() {
         let Some((tag, contents, after)) = element(rest) else {
             return Err(match rest.get(1) {
                 Some(0x80) => "is BER, not DER (an indefinite length)",
-                Some(&first @ 0x81..=0x83) if non_minimal(&rest[2..], first) => {
+                Some(&first @ 0x81..=0x83) if long_non_minimal(&rest[2..], first) => {
                     "is not DER (a length written in more bytes than it needs)"
                 }
                 _ => "cannot be read",
-            });
+            }
+            .into());
         };
         if tag == 0xa0 && depth == 4 {
             if elements(contents).count() > STAMP_CERTS {
-                return Err("holds more than 4 certificates");
+                return Err("holds more than 4 certificates".into());
             }
         } else if tag & 0x20 != 0 && !(tag == 0x31 && last == 0x06) {
             if depth > STAMP_DEPTH {
-                return Err("nests deeper than 10");
+                return Err(format!("nests deeper than {STAMP_DEPTH}"));
             }
             nest(contents, depth + 1)?;
         }
@@ -654,9 +655,9 @@ fn nest(input: &[u8], depth: usize) -> std::result::Result<(), &'static str> {
 }
 
 /// Reads a TimeStampResp: granted, a SignedData of one SignerInfo with signed attributes and
-/// a TSTInfo of a SHA-256 imprint. None for anything else, or bytes cut or past its end.
-fn stamp(der: &[u8]) -> Option<Stamp<'_>> {
-    limits(der).ok()?;
+/// a TSTInfo of a SHA-256 imprint. None for anything else, or bytes cut or past its end. The
+/// limits are the caller's to check first (`stamped` does, once).
+fn read_stamp(der: &[u8]) -> Option<Stamp<'_>> {
     let (response, rest) = expect(der, 0x30)?;
     let (status, token) = expect(response, 0x30)?;
     let (status, _) = expect(status, 0x02)?;
@@ -756,6 +757,13 @@ fn stamp(der: &[u8]) -> Option<Stamp<'_>> {
     })
 }
 
+/// [`read_stamp`] of a timestamp checked against the limits first, as `stamped` checks it.
+#[cfg(test)]
+fn stamp(der: &[u8]) -> Option<Stamp<'_>> {
+    limits(der).ok()?;
+    read_stamp(der)
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times a timestamp's signer was searched for on this thread (a test counts them).
@@ -768,7 +776,7 @@ thread_local! {
 /// tried per root.
 fn stamped(der: &[u8], signed: &Signed, tsa: &[CertificateDer]) -> std::result::Result<i64, String> {
     limits(der).map_err(|why| format!("its timestamp {why}"))?;
-    let read = stamp(der).ok_or("its timestamp cannot be read")?;
+    let read = read_stamp(der).ok_or("its timestamp cannot be read")?;
     // The imprint is a hash of this signature (the one the timestamp is for).
     if read.imprint != sha256(&signed.signature) {
         return Err("its timestamp is of another signature".into());
@@ -804,7 +812,14 @@ fn stamped(der: &[u8], signed: &Signed, tsa: &[CertificateDer]) -> std::result::
     let at = u64::try_from(read.time).map_err(|_| "its timestamp is of before 1970")?;
     let when = UnixTime::since_unix_epoch(std::time::Duration::from_secs(at));
     let usage = webpki::KeyUsage::required(TIME_STAMPING);
-    let chain = [webpki::ring::ECDSA_P256_SHA256, webpki::ring::ECDSA_P384_SHA384];
+    // (The chain's signatures: ECDSA, and RSA, as a TSA's chain is often signed. The Fulcio chain
+    // in `check` takes ECDSA only, and is not widened.)
+    let chain = [
+        webpki::ring::ECDSA_P256_SHA256,
+        webpki::ring::ECDSA_P384_SHA384,
+        webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+        webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+    ];
     let mut refused: Vec<String> = Vec::new();
     for root in tsa {
         let Ok(anchor) = webpki::anchor_from_trusted_cert(root) else {
@@ -896,8 +911,8 @@ fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         0..=0x7f => (usize::from(first), rest),
         0x81..=0x83 => {
             let (bytes, rest) = rest.split_at_checked(usize::from(first & 0x7f))?;
-            let len = bytes.iter().fold(0usize, |len, &byte| len << 8 | usize::from(byte));
-            if non_minimal(bytes, first) {
+            let len = long_value(bytes);
+            if non_minimal(len, bytes) {
                 return None;
             }
             (len, rest)
@@ -908,14 +923,23 @@ fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, contents, rest))
 }
 
-/// Whether a long-form length (`first` is its 0x81..=0x83 byte, `after` what follows it) is
-/// written in more bytes than DER allows: DER uses the fewest, and the long form only from 128.
-fn non_minimal(after: &[u8], first: u8) -> bool {
-    let Some(bytes) = after.get(..usize::from(first & 0x7f)) else {
-        return false;
-    };
-    let len = bytes.iter().fold(0usize, |len, &byte| len << 8 | usize::from(byte));
+/// The value of a long-form length, from its bytes (big-endian).
+fn long_value(bytes: &[u8]) -> usize {
+    bytes.iter().fold(0usize, |len, &byte| len << 8 | usize::from(byte))
+}
+
+/// Whether a long-form length of value `len` and bytes `bytes` is written in more bytes than DER
+/// allows: DER uses the fewest, and the long form only from 128.
+fn non_minimal(len: usize, bytes: &[u8]) -> bool {
     len < 0x80 || bytes[0] == 0
+}
+
+/// Whether the long-form length that `first` (0x81..=0x83) says, its bytes being the start of
+/// `after`, is written in more bytes than DER allows.
+fn long_non_minimal(after: &[u8], first: u8) -> bool {
+    after
+        .get(..usize::from(first & 0x7f))
+        .is_some_and(|bytes| non_minimal(long_value(bytes), bytes))
 }
 
 /// The elements one after another in `input`.
@@ -1166,6 +1190,38 @@ pub(crate) mod tests {
         let rng = SystemRandom::new();
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key.serialize_der(), &rng).unwrap();
         pair.sign(&rng, bytes).unwrap().as_ref().to_vec()
+    }
+
+    /// The key a timestamp authority signs with: ECDSA (P-256, as `sign`), or RSA (PKCS#8, with
+    /// SHA-256 and PKCS#1 v1.5, as an RSA chain's TSA signs).
+    #[derive(Clone, Copy)]
+    enum TsaKey<'a> {
+        Ecdsa(&'a KeyPair),
+        Rsa(&'a [u8]),
+    }
+
+    impl TsaKey<'_> {
+        fn sign(self, bytes: &[u8]) -> Vec<u8> {
+            match self {
+                TsaKey::Ecdsa(key) => sign(key, bytes),
+                TsaKey::Rsa(pkcs8) => {
+                    let pair = ring::signature::RsaKeyPair::from_pkcs8(pkcs8).unwrap();
+                    let mut signature = vec![0; pair.public().modulus_len()];
+                    let padding = &ring::signature::RSA_PKCS1_SHA256;
+                    pair.sign(padding, &SystemRandom::new(), bytes, &mut signature).unwrap();
+                    signature
+                }
+            }
+        }
+
+        /// The DER AlgorithmIdentifier of the signature: ecdsa-with-SHA256, or sha256WithRSAEncryption.
+        fn algorithm(self) -> Vec<u8> {
+            let (oid, params): (&[u8], &[u8]) = match self {
+                TsaKey::Ecdsa(_) => (&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02], &[]),
+                TsaKey::Rsa(_) => (&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b], &[0x05, 0]),
+            };
+            der(0x30, [der(0x06, oid.to_vec()), params.to_vec()].concat())
+        }
     }
 
     pub const ISSUED: &str = "https://token.actions.githubusercontent.com";
@@ -1597,6 +1653,11 @@ pub(crate) mod tests {
     /// (seconds after the start), signed by `key` whose certificate is `cert`. `fault` says
     /// what it gets wrong: "digest" (the signed attributes' messageDigest) or "signature".
     fn response(cert: &[u8], key: &KeyPair, imprint: &[u8], at: u64, fault: &str) -> Vec<u8> {
+        response_by(cert, TsaKey::Ecdsa(key), imprint, at, fault)
+    }
+
+    /// [`response`], signed by `key`.
+    fn response_by(cert: &[u8], key: TsaKey, imprint: &[u8], at: u64, fault: &str) -> Vec<u8> {
         let oid = |bytes: &[u8]| der(0x06, bytes.to_vec());
         let int = |n: u8| der(0x02, vec![n]);
         let sha256_alg = der(0x30, [oid(SHA256_OID), vec![0x05, 0]].concat());
@@ -1618,8 +1679,7 @@ pub(crate) mod tests {
         ]
         .concat();
         let over = der(0x31, attrs.clone());
-        let signature = sign(
-            key,
+        let signature = key.sign(
             if fault == "signature" {
                 b"another attributes"
             } else {
@@ -1647,7 +1707,7 @@ pub(crate) mod tests {
             der(0x30, vec![])
         };
         let sid = der(0x30, [name, int(1)].concat());
-        let ecdsa = der(0x30, oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+        let algorithm = key.algorithm();
         let info = der(
             0x30,
             [
@@ -1655,7 +1715,7 @@ pub(crate) mod tests {
                 sid,
                 sha256_alg.clone(),
                 der(0xa0, attrs),
-                ecdsa,
+                algorithm,
                 der(0x04, signature),
                 // Unsigned attributes, which the reader skips: `levels` of nesting or a blob.
                 match fault {
@@ -1689,11 +1749,16 @@ pub(crate) mod tests {
     /// A bundle of Rekor v2's kind: no promise from the log, and the TSA's timestamp over its
     /// signature instead (made by `tsa`'s certificate `cert`, `at` seconds after the start).
     fn v2(made: &Making, cert: &[u8], key: &KeyPair, imprint: Option<&[u8]>, at: u64, fault: &str) -> Value {
+        v2_by(made, cert, TsaKey::Ecdsa(key), imprint, at, fault)
+    }
+
+    /// [`v2`], its timestamp signed by `key`.
+    fn v2_by(made: &Making, cert: &[u8], key: TsaKey, imprint: Option<&[u8]>, at: u64, fault: &str) -> Value {
         let mut bundle = made.bundle();
         let signature = STANDARD
             .decode(bundle["dsseEnvelope"]["signatures"][0]["sig"].as_str().unwrap())
             .unwrap();
-        let stamp = response(cert, key, imprint.unwrap_or(&signature), at, fault);
+        let stamp = response_by(cert, key, imprint.unwrap_or(&signature), at, fault);
         bundle["verificationMaterial"]["tlogEntries"][0]["inclusionPromise"] = Value::Null;
         bundle["verificationMaterial"]["timestampVerificationData"] =
             serde_json::json!({ "rfc3161Timestamps": [{ "signedTimestamp": STANDARD.encode(stamp) }] });
@@ -1734,6 +1799,38 @@ pub(crate) mod tests {
         bare["verificationMaterial"]["tlogEntries"][0]["inclusionPromise"] = Value::Null;
         let said = super::bundle(bare.to_string().as_bytes()).err().unwrap();
         assert!(said.contains("Rekor v2"), "{said}");
+    }
+
+    /// The RSA fixtures (test keys, made with openssl for these tests only): a TSA root, another
+    /// root, a timestamping signer of the first root, and the signer's key (PKCS#8).
+    fn rsa_tsa() -> (CertificateDer<'static>, CertificateDer<'static>, Vec<u8>, Vec<u8>) {
+        let root = CertificateDer::from(include_bytes!("testdata/rsa-tsa-root.der").to_vec());
+        let other = CertificateDer::from(include_bytes!("testdata/rsa-tsa-other-root.der").to_vec());
+        let signer = include_bytes!("testdata/rsa-tsa-signer.der").to_vec();
+        (root, other, signer, include_bytes!("testdata/rsa-tsa-signer.pk8").to_vec())
+    }
+
+    /// A timestamp whose signer's key is RSA (as an RSA chain's TSA's is) is taken under the RSA
+    /// root the rule names, at the time it gives, and refused under another RSA root.
+    #[test]
+    fn a_timestamp_from_an_rsa_tsa_is_taken_under_its_rsa_root() {
+        let (authority, log) = (Authority::new(), Log::new());
+        let who = named(WHO, ISSUED, &authority, &log);
+        let (root, other, signer, key) = rsa_tsa();
+        let made = Making {
+            at: START + 120,
+            ..Making::new(&authority, &log, DIGEST)
+        };
+        let bundle = v2_by(&made, &signer, TsaKey::Rsa(&key), None, 300, "");
+        let taken = |root: &CertificateDer| -> std::result::Result<i64, String> {
+            let rule = identity(&with_tsa(&who, &[root])).unwrap();
+            let mut signed = super::bundle(bundle.to_string().as_bytes())?;
+            verify(&mut signed, DIGEST, &rule)?;
+            Ok(signed.stamped.unwrap())
+        };
+        assert_eq!(taken(&root), Ok((START + 300) as i64));
+        let said = taken(&other).unwrap_err();
+        assert!(said.contains("not from the authority named"), "{said}");
     }
 
     /// An identity's text with the `tsa` field: the roots' certificates (PEM).
