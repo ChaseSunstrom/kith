@@ -396,6 +396,12 @@ spec:
 - The volume's node packs the directory as the image's one layer and keeps it as Blobs. `kith
   get image hello -o yaml` has the `digest` when it is made, or a `message` saying why not.
   Its `copies` raise the Blobs it keeps when it is made again; they never lower one.
+  An image unpacked by an earlier kithd keeps its tree: its marker has no unpack version, and
+  nothing unpacks it again on update. Unpacking every image on every node at once would be a
+  disk burst on each of them, and a tree that running containers use cannot be replaced under
+  them. To take up a fix in such an image, delete the Image that names it (`kith delete
+  image/NAME`), let the node's image store drop the tree once no Image names it, and apply the
+  Image again, so it is pulled and unpacked anew.
 - **The registry** is on `127.0.0.1:5000` of every node (`--registry-port`; 0 turns it off), a
   read-only OCI registry: `localhost:5000/NAMESPACE/NAME:TAG` is the Image `NAME` of
   `NAMESPACE`. It answers kithd's own pull and nothing else on the node: it speaks TLS under a

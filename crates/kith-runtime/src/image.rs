@@ -38,6 +38,10 @@ fn not_what_it_names(digest: &str) -> String {
 /// The newest format of a `refs/` note this build reads (and writes): a note with no number is 1.
 pub const INDEX_FORMAT: u32 = 1;
 
+/// The version of how an image is unpacked, written in its marker (`config.json`). A marker with
+/// none is from before this was kept; such trees are not unpacked again (see the guide).
+pub const UNPACK_VERSION: u32 = 2;
+
 /// `Err` for a `refs/` note of a format past [`INDEX_FORMAT`]; no `"format"` is 1 (T-0219).
 fn refuse_newer_json(file: &Path, note: Option<&serde_json::Value>) -> Result<()> {
     let format = note
@@ -1175,9 +1179,10 @@ fn unpack_with(
         rustix::fs::syncfs(&tree).ctx("unpacking")?;
         durable("tree");
         // The marker that the image is complete, so it is written last. It says the layers
-        // it was made of: a removal takes the ones no other image was.
+        // it was made of, and the unpack that made it: a removal takes the ones no other image
+        // was, and a later unpack can tell the trees an earlier one left.
         let marker = staging.join("config.json");
-        let text = serde_json::json!({ "layers": names });
+        let text = serde_json::json!({ "layers": names, "unpack": UNPACK_VERSION });
         fs::write(&marker, text.to_string()).ctx("unpacking")?;
         File::open(&marker).and_then(|file| file.sync_all()).ctx("unpacking")?;
         durable("config");
