@@ -259,7 +259,8 @@ spec: { networks: [10.1.0.0/24], services: ["*"], dns: 10.1.0.53, exit: nl-1 }
 `networks` are ranges of the home (only inside what `--people-networks A,B` names on that node;
 none named, none reached), `api: true` the node's API port, and `exit` an [Exit](workloads.md#a-pod-behind-a-vpn-exit)
 that lists the level (`levels: [family]`), so the level's internet leaves by that VPN
-provider's tunnel and by no other.
+provider's tunnel and by no other. A range in `networks` never does, a public one included: it is
+reached by a route of the node's own to it, or not at all.
 
 Then add the phone, from the one command or from the web UI's "Add a peer", which draws a QR
 code to scan:

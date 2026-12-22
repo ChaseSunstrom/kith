@@ -450,7 +450,7 @@ EOF
         # the server its pods ask sits behind the gateway, 10.0.2.2, which restrict=on blocks.
         # unrestricted: this test's nodes keep their card out open; the value is put back after.)
         # (access: the first node ends the people's tunnels, which phones on its LAN reach.)
-        [ "$test" != access ] || first='--people --people-endpoint 10.9.0.1:51821'
+        [ "$test" != access ] || first='--people --people-endpoint 10.9.0.1:51821 --people-networks 198.51.100.0/24'
         keep=${net_restrict-,restrict=on}
         # (latecard: the same, for a lease with a name server: a restricted network gives none, as it gives no router.)
         { [ "$test" != pods ] && [ "$test" != latecard ]; } || net_restrict=''

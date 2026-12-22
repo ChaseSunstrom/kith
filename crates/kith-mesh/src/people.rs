@@ -351,6 +351,9 @@ fn level_out(level: &Level, mesh: &str, own: &[(IpAddr, u8)]) -> Vec<Vec<u8>> {
             ]
             .concat(),
         );
+        // By any of those it goes nowhere: a public range is the internet's too, which the last rule
+        // would let out by the Exit's link.
+        rules.push([reach(network, bits, true), verdict(0)].concat());
     }
     rules.extend(private(true));
     for &(network, bits) in own {
@@ -878,6 +881,10 @@ pub(crate) mod tests {
         assert!(out[named_range].contains_slice(&not_begins(7, "kx")));
         let to = [nfproto(2), named(7, "kx3"), verdict(1)].concat();
         let exit = out.iter().position(|r| *r == to).expect("the internet goes out kx3");
+        // (192.0.2.0/24 is public space: no rule for private ranges stops it on its way there.)
+        let dropped = [reach(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24, true), verdict(0)].concat();
+        let dropped = out.iter().position(|r| *r == dropped).expect("the range by another link is dropped");
+        assert!(named_range < dropped && dropped < exit);
         let private = out
             .iter()
             .position(|r| {

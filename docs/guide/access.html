@@ -144,7 +144,7 @@ kind: AccessLevel
 metadata: { name: family }
 spec: { networks: [10.1.0.0/24], services: ["*"], dns: 10.1.0.53, exit: nl-1 }
 </code></pre>
-<p><code>networks</code> are ranges of the home (only inside what <code>--people-networks A,B</code> names on that node; none named, none reached), <code>api: true</code> the node's API port, and <code>exit</code> an <a href="workloads.html#a-pod-behind-a-vpn-exit">Exit</a> that lists the level (<code>levels: [family]</code>), so the level's internet leaves by that VPN provider's tunnel and by no other.</p>
+<p><code>networks</code> are ranges of the home (only inside what <code>--people-networks A,B</code> names on that node; none named, none reached), <code>api: true</code> the node's API port, and <code>exit</code> an <a href="workloads.html#a-pod-behind-a-vpn-exit">Exit</a> that lists the level (<code>levels: [family]</code>), so the level's internet leaves by that VPN provider's tunnel and by no other. A range in <code>networks</code> never does, a public one included: it is reached by a route of the node's own to it, or not at all.</p>
 <p>Then add the phone, from the one command or from the web UI's "Add a peer", which draws a QR code to scan:</p>
 <pre><code class="language-sh">kith apply -f levels.yaml
 kith peer add phone-1 --node n1 --level guest     # prints the configuration, once
