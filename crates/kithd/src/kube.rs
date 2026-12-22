@@ -1573,7 +1573,12 @@ fn patched(live: &mut Value, patch: Value, strategic: bool) {
             }
             continue;
         }
-        let by = value.as_array().and_then(|items| merge_key(&field, items.first()?));
+        // (A list whose items do not all carry its key is not merged item by item: each item is
+        // one the next apply could not find again, so the list is replaced, as with no key.)
+        let by = value.as_array().and_then(|items| {
+            let by = merge_key(&field, items.first()?)?;
+            items.iter().all(|item| !item[by].is_null()).then_some(by)
+        });
         match (value, by.filter(|_| strategic)) {
             (Value::Null, _) => drop(into.remove(&field)),
             (Value::Array(items), Some(by)) => merged(into.entry(field).or_insert(Value::Null), items, by),
@@ -2437,6 +2442,11 @@ fn held_as(
 ) -> Result<(Vec<Resource>, Vec<String>), Vec<String>> {
     let primary = key(kind, namespace, name);
     let who = format!("{}/{name}:", kind.kind);
+    // What the store keeps of the object is its text, read back by serde_json at 128 levels at most: an object
+    // nested deeper (its managedFields follow its field paths) is refused now, not kept where nothing reads it.
+    if serde_json::from_str::<Value>(&sent.to_string()).is_err() {
+        return Err(vec![format!("{who} is nested too deep for kith to read it back")]);
+    }
     let place = namespace.unwrap_or(kith_api::DEFAULT_NAMESPACE);
     let live = store.get(&primary);
     let made = live.and_then(|live| live.metadata.annotations.get(MADE)).cloned();
@@ -6330,5 +6340,250 @@ spec: {role: writer, subjects: [carol]}
         assert!(!may_be_history("x", Some("x-y-0123456789")));
         assert!(!may_be_history("x", Some("x")));
         assert!(!may_be_history("x", Some("xy-0123456789")));
+    }
+}
+
+/// The rules of the apply path, over generated manifests (kith-rules): what the write path
+/// accepts is read back at every depth, and applying the same file again leaves the stored
+/// object as it was, also for an object as an older version stored it (without managedFields).
+#[cfg(test)]
+mod rules {
+    use super::*;
+    use kith_rules::{Rng, check};
+
+    const KEYS: [&str; 14] = [
+        "name", "port", "protocol", "targetPort", "ports", "selector", "data", "labels", "rules", "host", "paths",
+        "value", "items", "x",
+    ];
+    const WORDS: [&str; 8] = ["", "a", "TCP", "80", "10.0.0.1", "None", "true", "djE="];
+
+    /// The manifest of each kind a client applies: a valid base, which `graft` then changes.
+    fn base(kind: &str) -> Value {
+        let pod = json!({ "restartPolicy": "Never", "containers": [{ "name": "j", "image": "busybox" }] });
+        match kind {
+            "Service" => json!({ "spec": { "selector": { "app": "web" }, "ports": [{ "port": 80, "protocol": "TCP" }] } }),
+            "ConfigMap" => json!({ "data": { "k": "v" } }),
+            "Secret" => json!({ "data": { "k": "djE=" } }),
+            "PersistentVolumeClaim" => json!({ "spec": { "accessModes": ["ReadWriteOnce"], "resources": { "requests": { "storage": "1Gi" } } } }),
+            "Deployment" | "StatefulSet" | "DaemonSet" => json!({ "spec": { "replicas": 1, "selector": { "matchLabels": { "app": "web" } }, "template": { "metadata": { "labels": { "app": "web" } }, "spec": { "containers": [{ "name": "web", "image": "nginx" }] } } } }),
+            "Job" => json!({ "spec": { "template": { "spec": pod } } }),
+            "CronJob" => json!({ "spec": { "schedule": "* * * * *", "jobTemplate": { "spec": { "template": { "spec": pod } } } } }),
+            "Ingress" => json!({ "spec": { "rules": [{ "host": "a.example", "http": { "paths": [{ "path": "/", "pathType": "Prefix", "backend": { "service": { "name": "web", "port": { "number": 80 } } } }] } }] } }),
+            "Role" | "ClusterRole" => json!({ "rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["get"] }] }),
+            "RoleBinding" | "ClusterRoleBinding" => json!({ "roleRef": { "kind": "Role", "name": "r", "apiGroup": "rbac.authorization.k8s.io" }, "subjects": [{ "kind": "ServiceAccount", "name": "s", "namespace": "default" }] }),
+            "IngressClass" => json!({ "spec": { "controller": "kith.dev/ingress" } }),
+            "PodDisruptionBudget" => json!({ "spec": { "minAvailable": 1, "selector": { "matchLabels": { "app": "web" } } } }),
+            _ => json!({}),
+        }
+    }
+
+    fn gen_value(rng: &mut Rng, depth: u32) -> Value {
+        match rng.below(if depth == 0 { 4 } else { 7 }) {
+            0 => Value::Null,
+            1 => json!(rng.below(100)),
+            2 => json!(rng.chance(2)),
+            3 => json!(rng.pick(&WORDS)),
+            4 => {
+                let mut items = Vec::new();
+                for _ in 0..rng.below(3) {
+                    items.push(gen_value(rng, depth - 1));
+                }
+                Value::Array(items)
+            }
+            _ => {
+                let mut fields = serde_json::Map::new();
+                for _ in 0..=rng.below(3) {
+                    fields.insert(rng.pick(&KEYS).to_string(), gen_value(rng, depth - 1));
+                }
+                Value::Object(fields)
+            }
+        }
+    }
+
+    /// Puts a random field into a random object of `at`, down to `depth` levels.
+    fn graft(rng: &mut Rng, at: &mut Value, depth: u32) {
+        let Some(fields) = at.as_object_mut() else { return };
+        if rng.chance(2) {
+            fields.insert(rng.pick(&KEYS).to_string(), gen_value(rng, 4));
+        }
+        if depth > 0 && !fields.is_empty() {
+            let keys: Vec<String> = fields.keys().cloned().collect();
+            let key = rng.pick(&keys).clone();
+            if let Some(child) = fields.get_mut(&key) {
+                graft(rng, child, depth - 1);
+            }
+        }
+    }
+
+    fn gen_manifest(rng: &mut Rng) -> Value {
+        let kinds: Vec<&Kind> = KINDS.iter().filter(|kind| !matches!(kind.held, Held::Made)).collect();
+        let kind = *rng.pick(&kinds);
+        let mut object = base(kind.kind);
+        object["apiVersion"] = version_of(kind.group).into();
+        object["kind"] = kind.kind.into();
+        object["metadata"] = json!({ "name": *rng.pick(&["web", "a-b"]), "namespace": "default" });
+        for _ in 0..rng.below(4) {
+            graft(rng, &mut object, 4);
+        }
+        // A field nested deep: serde_json reads 128 levels, and what the store keeps of an object (with its
+        // managedFields, which follow its field paths) is read back from text, so it can be too deep to read.
+        if rng.chance(4) {
+            let mut chain = json!(1);
+            for _ in 0..110 + rng.below(30) {
+                chain = json!({ "x": chain });
+            }
+            object["x"] = chain;
+        }
+        object
+    }
+
+    /// Smaller manifests: without a field, with a field replaced by null, and with a part of a
+    /// list or a map dropped.
+    fn shrink(value: &Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        match value {
+            Value::Object(fields) => {
+                for key in fields.keys() {
+                    let mut smaller = fields.clone();
+                    smaller.remove(key);
+                    out.push(Value::Object(smaller));
+                }
+                for (key, child) in fields {
+                    for smaller in shrink(child) {
+                        let mut copy = fields.clone();
+                        copy.insert(key.clone(), smaller);
+                        out.push(Value::Object(copy));
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for at in 0..items.len() {
+                    let mut smaller = items.clone();
+                    smaller.remove(at);
+                    out.push(Value::Array(smaller));
+                }
+                for (at, child) in items.iter().enumerate() {
+                    for smaller in shrink(child) {
+                        let mut copy = items.clone();
+                        copy[at] = smaller;
+                        out.push(Value::Array(copy));
+                    }
+                }
+            }
+            Value::Null => {}
+            _ => out.push(Value::Null),
+        }
+        out
+    }
+
+    fn kind_of(manifest: &Value) -> Option<&'static Kind> {
+        KINDS.iter().find(|kind| {
+            manifest["kind"] == kind.kind
+                && manifest["apiVersion"] == version_of(kind.group)
+                && !matches!(kind.held, Held::Made)
+        })
+    }
+
+    /// The write path for one object, as the handler runs it for an apply: the body is what is
+    /// sent, laid over `was` (the stored object, as `raw` gives it), and held as kith resources.
+    fn write(
+        store: &Store,
+        kind: &'static Kind,
+        name: &str,
+        was: Option<Value>,
+        body: &Value,
+    ) -> Result<(Vec<Resource>, Value), String> {
+        let namespace = kind.namespaced.then_some(kith_api::DEFAULT_NAMESPACE);
+        let mut sent = body.clone();
+        sent["apiVersion"] = version_of(kind.group).into();
+        sent["kind"] = kind.kind.into();
+        sent["metadata"]["name"] = name.into();
+        if let Some(sent) = sent.as_object_mut() {
+            sent.remove("status");
+        }
+        let object = apply(was, sent, "rule", &version_of(kind.group), false)
+            .map_err(|_| "the apply refuses the object".to_string())?;
+        let (resources, _) = held_as(store, kind, namespace, name, &object).map_err(|why| why.join("; "))?;
+        Ok((resources, object))
+    }
+
+    fn stored(resources: Vec<Resource>) -> Result<Store, String> {
+        let mut store = Store::default();
+        for resource in resources {
+            store.apply(resource).map_err(|e| e.to_string())?;
+        }
+        Ok(store)
+    }
+
+    /// The stored object of `key`, read back: it must be readable by `raw` and by `served`.
+    fn read_back(store: &Store, key: &str) -> Result<Value, String> {
+        let resource = store.get(key).ok_or_else(|| format!("{key} is not stored"))?;
+        let (_, object) = raw(resource).ok_or_else(|| format!("{key} is stored, but raw cannot read it back"))?;
+        served(resource).ok_or_else(|| format!("{key} is stored, but served cannot read it back"))?;
+        Ok(object)
+    }
+
+    /// `true` when the rule applies: the write path accepts the manifest.
+    fn rule(manifest: &Value) -> Result<bool, String> {
+        // The request is read first: a body that does not parse (serde_json reads 128 levels) is not accepted.
+        if serde_json::from_str::<Value>(&manifest.to_string()).is_err() {
+            return Ok(false);
+        }
+        let Some(kind) = kind_of(manifest) else { return Ok(false) };
+        let name = manifest["metadata"]["name"].as_str().unwrap_or_default().to_string();
+        // A name the store refuses is refused before the write path (the request's checks), so it is not this rule's.
+        let valid = !name.is_empty()
+            && name.len() <= 63
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name.ends_with(|c: char| c.is_ascii_alphanumeric());
+        if !valid {
+            return Ok(false);
+        }
+        let namespace = kind.namespaced.then_some(kith_api::DEFAULT_NAMESPACE);
+        let Ok((first, _)) = write(&Store::default(), kind, &name, None, manifest) else {
+            return Ok(false);
+        };
+        let primary = key(kind, namespace, &name);
+        let store = stored(first)?;
+        let once = read_back(&store, &primary)?;
+        // Applying the same file again leaves the stored object as it is.
+        let (again, _) = write(&store, kind, &name, Some(once.clone()), manifest)
+            .map_err(|why| format!("the same file, accepted once, is refused again: {why}"))?;
+        let twice = read_back(&stored(again)?, &primary)?;
+        if twice != once {
+            return Err(format!("the second apply changed the stored object:\n    before {once}\n    after  {twice}"));
+        }
+        // An object an older version stored has no managedFields: the first apply over it may
+        // change it, but a second apply of the same file must not.
+        let mut older = once.clone();
+        older["metadata"].as_object_mut().map(|meta| meta.remove("managedFields"));
+        let Ok((from_old, _)) = write(&store, kind, &name, Some(older.clone()), manifest) else {
+            return Err("an object stored by an older version is refused by the same file".into());
+        };
+        let then = read_back(&stored(from_old)?, &primary)?;
+        let (settled, _) = write(&store, kind, &name, Some(then.clone()), manifest)
+            .map_err(|why| format!("the second apply over an older object is refused: {why}"))?;
+        let last = read_back(&stored(settled)?, &primary)?;
+        if last != then {
+            return Err(format!(
+                "over an object an older version stored, the second apply changed it again:\n    after first  {then}\n    after second {last}"
+            ));
+        }
+        Ok(true)
+    }
+
+    #[test]
+    fn apply_round_trip_leaves_the_stored_object_unchanged() {
+        let ran = check(
+            "apply then read back then apply again",
+            40,
+            1500,
+            150,
+            gen_manifest,
+            shrink,
+            rule,
+        );
+        eprintln!("apply rule: {ran:?}");
     }
 }
