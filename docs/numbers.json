@@ -4,27 +4,27 @@
  "apply.peak.budget": 4,
  "by_crate": {
   "kithd": [
-   162300,
-   2121
+   163201,
+   2139
   ],
   "kith-cli": [
-   13458,
-   166
+   13701,
+   169
   ],
   "kith-api": [
-   8502,
-   84
+   8565,
+   85
   ],
   "kith-lsp": [
    898,
    1
   ],
   "kith-yaml": [
-   1211,
+   1214,
    13
   ],
   "kith-packages": [
-   1232,
+   1234,
    15
   ],
   "kith-sched": [
@@ -32,8 +32,8 @@
    21
   ],
   "kith-runtime": [
-   15403,
-   167
+   15440,
+   168
   ],
   "kith-dns": [
    3574,
@@ -56,8 +56,8 @@
    31
   ],
   "kith-docker": [
-   5411,
-   76
+   5463,
+   77
   ],
   "kith-dm-sys": [
    3421,
@@ -168,8 +168,8 @@
  ],
  "remote.on": "2026-12",
  "remote.tests": 376,
- "rust_lines": 231636,
- "tests": 2911,
+ "rust_lines": 232937,
+ "tests": 2935,
  "version": "1.0.0",
  "vm_tests": 41
 }
