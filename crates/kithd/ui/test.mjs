@@ -736,7 +736,7 @@ for (const path of ['constructor', '__proto__', 'spec.__proto__', 'spec.toString
 }
 assert.equal(at(JSON.parse('{"__proto__":{"a":1}}'), '__proto__.a'), 1, 'a field that is really called so is one');
 assert.equal(own([5], '0'), 5);
-assert.deepEqual(prune({ constructor: {} }, {}), undefined);
+assert.deepEqual(prune({ constructor: { name: '' } }, {}), {}, 'what was there before had no such field');
 assert.deepEqual(resolve({ $ref: '#/$defs/constructor' }, { $defs: {} }).schema, {});
 assert.equal(short({ a: [1, 'b', null], c: true }), '{"a":[1,"b",null],"c":true}');
 assert.equal(short('plain'), 'plain');

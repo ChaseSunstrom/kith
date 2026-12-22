@@ -203,15 +203,15 @@ const PARTS = { tiles: 'tiles', pulse: 'pulse-part', charts: 'charts', activity:
  *  `kith-system` lays them out: for everybody who may read it, and for the rest as they come. */
 function drawPanels() {
   if (state.view !== 'dash') return;
-  const views = panelsView({ h, resources: state.resources });
   // (Drawn again only when they say something else: a link in them keeps its focus.)
-  const drawn = views.map((view) => view.outerHTML).join('');
-  if (drawn !== drawPanels.drawn) $('panels').replaceChildren(...views);
+  const said = panelsView({ h: (...what) => what, resources: state.resources });
+  const drawn = JSON.stringify(said);
+  if (drawn !== drawPanels.drawn) $('panels').replaceChildren(...panelsView({ h, resources: state.resources }));
   drawPanels.drawn = drawn;
   const layout = state.resources.find((r) => keyOf(r) === 'ConfigMap/kith-system/kith-ui')?.spec?.data?.overview;
   const shown = overviewParts(layout, Object.keys(PARTS));
   for (const [part, id] of Object.entries(PARTS)) {
-    $(id).hidden = !shown.includes(part) || (part === 'panels' && !views.length);
+    $(id).hidden = !shown.includes(part) || (part === 'panels' && !said.length);
   }
   // (Moved only when the order is another: a part that is moved starts its animation again.)
   const order = shown.join(' ');
