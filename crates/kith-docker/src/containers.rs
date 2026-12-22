@@ -316,6 +316,13 @@ impl Containers {
         }
         let mut labels = labels_of(config, LABEL, name);
         images::label_reference(config, &mut labels);
+        // The Volumes this container mounts, read before the template takes the container.
+        let mounted: Vec<String> = container["volumeMounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|mount| mount["volume"].as_str().map(str::to_string))
+            .collect();
         let mut template = template(container, "always");
         if named_network {
             template["pod"] = json!(true);
@@ -333,6 +340,16 @@ impl Containers {
             made.push(key("Service", name));
             self.put(service).map_err(|e| message(400, e))?;
         }
+        // A Volume removed between its check and this write is gone before the Workload is
+        // there: the create takes back what it made, so no container mounts a Volume that is not.
+        for volume in &mounted {
+            if self.get(&key("Volume", volume))?.is_none() {
+                return Err(message(
+                    409,
+                    format!("kith: volume {volume} was removed while the container was made"),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -340,12 +357,26 @@ impl Containers {
     fn list(&self, query: &str) -> Out {
         let filter = Labels::parse(query)?;
         let all = flag(query, "all");
-        let items: Vec<Value> = self
+        // `-l` and `-n N`: the newest N containers, stopped or not, newest first (`limit` 0 or less
+        // is no limit). Without one, the running ones (or all with `all`).
+        let limit = match param(query, "limit") {
+            None => 0,
+            Some(limit) => limit
+                .parse::<i64>()
+                .map_err(|_| message(400, format!("kith: limit {limit} is not a number")))?,
+        };
+        let mut found: Vec<Value> = self
             .records()?
-            .iter()
-            .filter(|doc| filter.matches(&doc["metadata"]["labels"]) && (all || state(doc).running))
-            .map(list_item)
+            .into_iter()
+            .filter(|doc| filter.matches(&doc["metadata"]["labels"]))
             .collect();
+        if limit > 0 {
+            found.sort_by_key(|doc| std::cmp::Reverse(created(doc)));
+            found.truncate(limit as usize);
+        } else {
+            found.retain(|doc| all || state(doc).running);
+        }
+        let items: Vec<Value> = found.iter().map(list_item).collect();
         Ok(json_reply(200, Value::Array(items).to_string()))
     }
 
@@ -371,14 +402,27 @@ impl Containers {
     /// The code `name` stops with: once it is not running, and, with `after`, has been started since
     /// that many starts. A container removed meanwhile stopped with 137 (removed with force).
     fn exit_of(&self, name: &str, after: Option<u64>, gone: &mut dyn FnMut() -> bool) -> Result<i64, Reply> {
+        // (A read that fails is tried again, as `follow` tries: kithd restarting or dropping one
+        // request is no reason to end a wait of an hour. Reads failing in a row end it.)
+        let mut failures = 0;
         loop {
             if gone() {
                 return Err(message(499, "kith: the client hung up"));
             }
             let doc = match self.find(name) {
-                Ok(doc) => doc,
+                Ok(doc) => {
+                    failures = 0;
+                    doc
+                }
                 Err(not_found) if not_found.status == 404 => return Ok(137),
-                Err(other) => return Err(other),
+                Err(other) => {
+                    failures += 1;
+                    if failures >= EXIT_READ_FAILURES {
+                        return Err(other);
+                    }
+                    std::thread::sleep(WAIT_POLL);
+                    continue;
+                }
             };
             let st = state(&doc);
             if !st.running && after.is_none_or(|n| starts(&doc) > n) {
@@ -400,7 +444,9 @@ impl Containers {
                 if !state(&doc).running {
                     return Err(message(409, format!("Container {name} is not running")));
                 }
-                self.halt(&doc, signal_exit(query))?
+                // (Before anything is written: a signal that does not stop is refused, not taken as one.)
+                let code = signal_exit(query)?;
+                self.halt(&doc, code)?
             }
             // (The route passes only these four actions: this is restart.)
             _ => {
@@ -533,9 +579,22 @@ impl Containers {
         let new_key = key(new["kind"].as_str().unwrap_or(""), &name);
         self.not_foreign(&new_key)?;
         self.put(new).map_err(store_failed)?;
-        if let Err(e) = self.store.delete(&key(old_kind, &name)) {
-            let _ = self.store.delete(&new_key);
-            return Err(store_failed(e));
+        let old_key = key(old_kind, &name);
+        if let Err(e) = self.store.delete(&old_key) {
+            // A delete that went through with its reply lost leaves the old one gone: the new one
+            // stays. Still there: the new one goes back. Unknown: both stay, and the error says so.
+            match self.store.get(&old_key) {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    let _ = self.store.delete(&new_key);
+                    return Err(store_failed(e));
+                }
+                Err(read) => {
+                    return Err(store_failed(format!(
+                        "{e}; reading {old_key} then failed too ({read}): both are left"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -567,6 +626,8 @@ const ANN_BINDS: &str = "kith.dev/docker-binds";
 const ANN_TTY: &str = "kith.dev/docker-tty";
 /// How often `wait` looks again.
 const WAIT_POLL: Duration = Duration::from_millis(200);
+/// Reads of a container's state that may fail in a row before a wait gives up (as `follow` does).
+const EXIT_READ_FAILURES: u32 = 20;
 const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
 fn store_failed(e: String) -> Reply {
@@ -744,11 +805,25 @@ fn job_from(parked: &Value) -> Value {
     doc
 }
 
-/// The code `kill` stops with: 143 for TERM, 137 for KILL (and anything else).
-fn signal_exit(query: &str) -> i64 {
-    match param(query, "signal") {
-        Some("SIGTERM" | "TERM" | "15") => 143,
-        _ => 137,
+/// The code `kill` stops with, for the signals that stop a container, as a shell reports them
+/// (128 and the number): KILL (the default), TERM, INT and QUIT, with or without `SIG`, or by number.
+/// Any other signal (HUP and USR1 reload a service, and kithd has no signal call) is refused with
+/// 501, naming it: the container keeps running, and the caller is not told it stopped.
+fn signal_exit(query: &str) -> Result<i64, Reply> {
+    let named = param(query, "signal")
+        .filter(|signal| !signal.is_empty())
+        .unwrap_or("KILL");
+    let upper = named.to_ascii_uppercase();
+    let bare = upper.strip_prefix("SIG").unwrap_or(&upper);
+    match bare {
+        "KILL" | "9" => Ok(137),
+        "TERM" | "15" => Ok(143),
+        "INT" | "2" => Ok(130),
+        "QUIT" | "3" => Ok(131),
+        _ => Err(message(
+            501,
+            format!("kith: kill with signal {named} is not supported: only KILL, TERM, INT and QUIT stop a container"),
+        )),
     }
 }
 
@@ -955,11 +1030,23 @@ fn container_of(config: &Value, name: &str) -> Result<Value, Reply> {
     c.insert("image".into(), config["Image"].clone());
     let entrypoint = string_list(&config["Entrypoint"], "Entrypoint")?;
     let command = string_list(&config["Cmd"], "Cmd")?;
-    if !entrypoint.is_empty() {
-        c.insert("command".into(), json!(entrypoint));
-    }
-    if !command.is_empty() {
-        c.insert("args".into(), json!(command));
+    // `--entrypoint ""` arrives as [""], which Docker reads as "no entrypoint": the Cmd is then the
+    // program itself, with no args (an args-only spec would bring the image's entrypoint back).
+    if entrypoint.len() == 1 && entrypoint[0].is_empty() {
+        if command.is_empty() {
+            return Err(message(
+                400,
+                "kith: --entrypoint \"\" needs a command: the program to run",
+            ));
+        }
+        c.insert("command".into(), json!(command));
+    } else {
+        if !entrypoint.is_empty() {
+            c.insert("command".into(), json!(entrypoint));
+        }
+        if !command.is_empty() {
+            c.insert("args".into(), json!(command));
+        }
     }
     let env = env_of(&config["Env"])?;
     if !env.is_empty() {
@@ -2815,6 +2902,313 @@ mod tests {
         assert!(said.to_string().contains("relative"));
         assert_eq!(mem.get(key).unwrap(), Some(old));
         assert!(mem.get("Workload/docker/web").unwrap().is_none());
+    }
+
+    /// A store as kithd is at format 6: a Volume a Workload mounts is not deleted (the refusal says
+    /// "is mounted by"). `race` runs once, at `on`: before a Workload is applied (`apply Workload`),
+    /// or after a kind's list was answered (`list Workload`): another client's write landing in between.
+    struct Racing {
+        mem: MemStore,
+        on: &'static str,
+        race: Mutex<Option<Race>>,
+    }
+
+    /// What another client does at the race point.
+    type Race = Box<dyn FnOnce(&MemStore) + Send>;
+
+    impl Racing {
+        fn new(mem: &MemStore, on: &'static str, race: impl FnOnce(&MemStore) + Send + 'static) -> Racing {
+            Racing {
+                mem: mem.clone(),
+                on,
+                race: Mutex::new(Some(Box::new(race))),
+            }
+        }
+
+        fn between(&self, op: &str) {
+            if op != self.on {
+                return;
+            }
+            let race = self.race.lock().unwrap().take();
+            if let Some(race) = race {
+                race(&self.mem);
+            }
+        }
+    }
+
+    impl Store for Racing {
+        fn get(&self, key: &str) -> Result<Option<Value>, String> {
+            self.mem.get(key)
+        }
+        fn list(&self, kind: &str, namespace: &str) -> Result<Vec<Value>, String> {
+            let listed = self.mem.list(kind, namespace);
+            self.between(&format!("list {kind}"));
+            listed
+        }
+        fn apply(&self, doc: Value) -> Result<(), String> {
+            self.between(&format!("apply {}", doc["kind"].as_str().unwrap_or("")));
+            self.mem.apply(doc)
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            if let Some(name) = key.strip_prefix("Volume/").and_then(|rest| rest.rsplit('/').next()) {
+                let needle = format!("\"volume\":\"{name}\"");
+                let users = ["Workload", "Job", "CronJob"]
+                    .into_iter()
+                    .flat_map(|kind| self.mem.list(kind, NAMESPACE).unwrap_or_default());
+                if let Some(user) = users.into_iter().find(|doc| doc.to_string().contains(&needle)) {
+                    return Err(format!("{key} is mounted by {}", key_of(&user)));
+                }
+            }
+            self.mem.delete(key)
+        }
+        fn node(&self) -> Option<String> {
+            Some("node-a".into())
+        }
+    }
+
+    /// A create that finds its Volume and then loses it to a removal, before its Workload is
+    /// written, makes no container: the Workload is taken back and the create says why (T-1752).
+    #[test]
+    fn a_create_whose_volume_goes_meanwhile_makes_no_container() {
+        let mem = MemStore::default();
+        let plain = Containers::new(Box::new(mem.clone()));
+        assert_eq!(call(&plain, "POST", "/volumes/create", r#"{"Name":"data"}"#).0, 201);
+        let gone = key("Volume", "data");
+        let racing = Racing::new(&mem, "apply Workload", move |mem| {
+            mem.0.lock().unwrap().remove(&gone);
+        });
+        let c = Containers::new(Box::new(racing));
+        let run = r#"{"Image":"alpine","HostConfig":{"Binds":["data:/data"]}}"#;
+        let (status, said) = call(&c, "POST", "/containers/create?name=web", run);
+        assert_eq!(status, 409, "{said}");
+        assert!(said.to_string().contains("data"), "{said}");
+        assert!(
+            mem.get("Workload/docker/web").unwrap().is_none(),
+            "a mount without its Volume"
+        );
+    }
+
+    /// A remove whose check finds nothing that mounts its Volume, and which a Workload that mounts
+    /// it overtakes, is refused by the store: the Volume stays, and the remove says it is in use.
+    #[test]
+    fn a_remove_overtaken_by_a_mount_is_refused_by_the_store() {
+        let mem = MemStore::default();
+        let plain = Containers::new(Box::new(mem.clone()));
+        assert_eq!(call(&plain, "POST", "/volumes/create", r#"{"Name":"data"}"#).0, 201);
+        let mounting = json!({
+            "kind": "Workload", "apiVersion": "kith.dev/v1",
+            "metadata": {"name": "web", "namespace": NAMESPACE},
+            "spec": {"template": {"containers": [{"volumeMounts": [{"volume": "data", "path": "/data"}]}]}},
+        });
+        let racing = Racing::new(&mem, "list Workload", move |mem| {
+            mem.0.lock().unwrap().insert("Workload/docker/web".into(), mounting);
+        });
+        let c = Containers::new(Box::new(racing));
+        let (status, said) = call(&c, "DELETE", "/volumes/data", "");
+        assert_eq!(status, 409, "{said}");
+        assert!(
+            mem.get(&key("Volume", "data")).unwrap().is_some(),
+            "the mounted Volume was removed"
+        );
+    }
+
+    /// A signal that does not stop a container is refused, and the container keeps running (kithd
+    /// has no signal call): a reload with HUP must not stop a service (the finding on kill).
+    #[test]
+    fn a_kill_by_a_signal_that_does_not_stop_is_refused_and_the_container_runs_on() {
+        let (mem, c) = fixture();
+        call(&c, "POST", "/containers/create?name=web", WEB);
+        call(&c, "POST", "/containers/web/start", "");
+        for signal in ["HUP", "SIGUSR1", "10"] {
+            let (status, said) = call(&c, "POST", &format!("/containers/web/kill?signal={signal}"), "");
+            assert_eq!(status, 501, "{signal}: {said}");
+            assert!(said.to_string().contains(signal), "{said}");
+        }
+        assert!(state(&mem.get("Workload/docker/web").unwrap().unwrap()).running);
+        // The signals that stop a container still do, each with the code its shell gives.
+        assert_eq!(call(&c, "POST", "/containers/web/kill?signal=SIGQUIT", "").0, 204);
+        let stopped = mem.get("Workload/docker/web").unwrap().unwrap();
+        assert_eq!(annotation(&stopped, ANN_EXIT), "131");
+    }
+
+    /// `ps -l` and `ps -n N` answer the newest containers, stopped ones too, not every one (the
+    /// finding on limit).
+    #[test]
+    fn ps_with_a_limit_answers_the_newest_container_stopped_or_not() {
+        let (mem, c) = fixture();
+        for (rank, name) in ["a", "b", "c"].into_iter().enumerate() {
+            assert_eq!(call(&c, "POST", &format!("/containers/create?name={name}"), WEB).0, 201);
+            let mut doc = mem.get(&format!("Workload/docker/{name}")).unwrap().unwrap();
+            set_annotation(&mut doc, ANN_CREATED, &(rank + 1).to_string());
+            mem.apply(doc).unwrap();
+        }
+        call(&c, "POST", "/containers/a/start", "");
+        let (status, listed) = call(&c, "GET", "/containers/json?limit=1", "");
+        assert_eq!(status, 200);
+        assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+        assert_eq!(listed[0]["Id"], json!(container_id(NAMESPACE, "c")), "{listed}");
+        let (_, two) = call(&c, "GET", "/containers/json?limit=2", "");
+        assert_eq!(two.as_array().map(Vec::len), Some(2), "{two}");
+        // Without a limit, only the running ones, as before.
+        let (_, running) = call(&c, "GET", "/containers/json", "");
+        assert_eq!(running.as_array().map(Vec::len), Some(1), "{running}");
+        assert_eq!(call(&c, "GET", "/containers/json?limit=x", "").0, 400);
+    }
+
+    /// A store whose next `fail` reads fail, as a kithd that restarts or drops one request does.
+    struct Flaky {
+        mem: MemStore,
+        fail: Arc<Mutex<u32>>,
+    }
+
+    impl Store for Flaky {
+        fn get(&self, key: &str) -> Result<Option<Value>, String> {
+            let mut fail = self.fail.lock().unwrap();
+            if *fail > 0 {
+                *fail -= 1;
+                return Err("kithd restarted".into());
+            }
+            drop(fail);
+            self.mem.get(key)
+        }
+        fn list(&self, kind: &str, namespace: &str) -> Result<Vec<Value>, String> {
+            self.mem.list(kind, namespace)
+        }
+        fn apply(&self, doc: Value) -> Result<(), String> {
+            self.mem.apply(doc)
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.mem.delete(key)
+        }
+        fn node(&self) -> Option<String> {
+            Some("node-a".into())
+        }
+    }
+
+    /// A `docker wait` that loses one read to a restart answers the container's code, not the
+    /// restart's error (the finding on exit_of): the wait goes on.
+    #[test]
+    fn a_wait_that_loses_one_read_still_answers_the_real_code() {
+        let mem = MemStore::default();
+        let fail = Arc::new(Mutex::new(0));
+        let c = Containers::new(Box::new(Flaky {
+            mem: mem.clone(),
+            fail: fail.clone(),
+        }));
+        call(&c, "POST", "/containers/create?name=web", WEB);
+        call(&c, "POST", "/containers/web/start", "");
+        let stop = Containers::new(Box::new(mem.clone()));
+        let mut polls = 0;
+        let reply = c
+            .route("POST", "/containers/web/wait", "", b"", &mut || {
+                polls += 1;
+                if polls == 1 {
+                    *fail.lock().unwrap() = 1;
+                }
+                if polls == 2 {
+                    call(&stop, "POST", "/containers/web/stop", "");
+                }
+                false
+            })
+            .expect("answered");
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!((reply.status, body), (200, json!({"StatusCode": 143, "Error": null})));
+    }
+
+    /// A wait whose reads keep failing gives up with the store's error, not a container's code (the
+    /// streamed wait says it in a body with exit code 125: `live.rs`, not reachable from this test).
+    #[test]
+    fn a_wait_that_cannot_read_gives_up_with_the_store_error() {
+        let mem = MemStore::default();
+        let fail = Arc::new(Mutex::new(0));
+        let c = Containers::new(Box::new(Flaky {
+            mem: mem.clone(),
+            fail: fail.clone(),
+        }));
+        call(&c, "POST", "/containers/create?name=web", WEB);
+        call(&c, "POST", "/containers/web/start", "");
+        let mut polls = 0;
+        let reply = c
+            .route("POST", "/containers/web/wait", "", b"", &mut || {
+                polls += 1;
+                if polls == 1 {
+                    *fail.lock().unwrap() = 1_000;
+                }
+                false
+            })
+            .expect("answered");
+        assert_eq!(reply.status, 500);
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert!(body.to_string().contains("kithd restarted"), "{body}");
+    }
+
+    #[test]
+    fn signals_are_read_whatever_their_case() {
+        assert_eq!(signal_exit("signal=term").ok(), Some(143));
+        assert_eq!(signal_exit("signal=sigint").ok(), Some(130));
+        assert_eq!(signal_exit("signal=Quit").ok(), Some(131));
+        assert_eq!(signal_exit("").ok(), Some(137));
+        assert!(signal_exit("signal=hup").is_err());
+    }
+
+    /// `--entrypoint ""` is an empty entrypoint: the command is the Cmd, with no args (the finding
+    /// on the empty program name). Without a Cmd it is refused.
+    #[test]
+    fn an_empty_entrypoint_makes_the_cmd_the_command() {
+        let (mem, c) = fixture();
+        let run = r#"{"Image":"alpine","Entrypoint":[""],"Cmd":["sh"]}"#;
+        assert_eq!(call(&c, "POST", "/containers/create?name=web", run).0, 201);
+        let container = &mem.get("Workload/docker/web").unwrap().unwrap()["spec"]["template"]["containers"][0];
+        assert_eq!(container["command"], json!(["sh"]), "{container}");
+        assert!(container["args"].is_null(), "{container}");
+        let bare = r#"{"Image":"alpine","Entrypoint":[""]}"#;
+        assert_eq!(call(&c, "POST", "/containers/create?name=bare", bare).0, 400);
+    }
+
+    /// A stop whose delete of a Job went through, but whose reply was lost, keeps the container: the
+    /// Job is gone and the parked Workload stays (the finding on convert). A delete that did not
+    /// go through is rolled back, as before.
+    #[test]
+    fn a_stop_whose_delete_reply_is_lost_keeps_the_container() {
+        struct LostReply(MemStore, Arc<Mutex<bool>>);
+        impl Store for LostReply {
+            fn get(&self, key: &str) -> Result<Option<Value>, String> {
+                self.0.get(key)
+            }
+            fn list(&self, kind: &str, namespace: &str) -> Result<Vec<Value>, String> {
+                self.0.list(kind, namespace)
+            }
+            fn apply(&self, doc: Value) -> Result<(), String> {
+                self.0.apply(doc)
+            }
+            fn delete(&self, key: &str) -> Result<(), String> {
+                let mut armed = self.1.lock().unwrap();
+                if *armed && key.starts_with("Job/") {
+                    *armed = false;
+                    self.0.delete(key)?;
+                    return Err("the reply was lost".into());
+                }
+                self.0.delete(key)
+            }
+            fn node(&self) -> Option<String> {
+                Some("node-a".into())
+            }
+        }
+        let mem = MemStore::default();
+        let armed = Arc::new(Mutex::new(false));
+        let c = Containers::new(Box::new(LostReply(mem.clone(), armed.clone())));
+        let job = r#"{"Image":"alpine","HostConfig":{"RestartPolicy":{"Name":"no"}}}"#;
+        assert_eq!(call(&c, "POST", "/containers/create?name=once", job).0, 201);
+        assert_eq!(call(&c, "POST", "/containers/once/start", "").0, 204);
+        *armed.lock().unwrap() = true;
+        let (status, said) = call(&c, "POST", "/containers/once/stop", "");
+        assert_eq!(status, 204, "{said}");
+        assert!(mem.get("Job/docker/once").unwrap().is_none());
+        assert_eq!(
+            call(&c, "GET", "/containers/once/json", "").0,
+            200,
+            "the container is gone"
+        );
     }
 
     /// A store with no node (kith docker serve without --node): the Volume names no node.

@@ -11,7 +11,18 @@ use kith_api::Resource;
 use kith_api::store::Store;
 use kith_store::Command;
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
+
+/// Whether a rule that a batch adds to what apply accepts runs on `store`: the store's own format
+/// is at least `format` (`kith_store::format_of`). This is the one place that says what such a
+/// rule is decided by. Only the log's marks raise the format, and each node reads it from its own
+/// store, so every node decides an entry the same way, replays included, with no clock, file or
+/// build version involved. A batch's rule is written as
+/// `if decided_at(store, kith_store::GUARDED) { the new rule } else { the rule older builds keep }`.
+pub fn decided_at(store: &Store, format: u32) -> bool {
+    kith_store::format_of(store) >= format
+}
 
 /// Every kind kith knows, and whether a control node may write one of its own as itself. A kind
 /// marked no is refused whatever it names; one marked yes is still checked field by field.
@@ -326,13 +337,14 @@ fn rules(
         // an older follower's relayed write ends with, a no-op, and taken (this build's is an
         // empty Patch). A signed entry is the leader's to write from the request it checked:
         // never another node's own write.
-        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed => {
+        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded => {
             let made = kith_store::came_in(&command);
             match kith_store::format_of(store) >= made {
                 true => Ok(command),
                 false => Err(refused("the store's format", "only the leader changes it")),
             }
         }
+        Command::DeleteVolume { key } => Err(refused(key, "a control node does not delete a volume")),
         Command::Signed { .. } => Err(refused("a signed change", "only the leader writes them")),
     }
 }
@@ -450,6 +462,9 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
     }
     match command {
         Command::Apply { resources, .. } => {
+            if decided_at(store, kith_store::GUARDED) {
+                within_limit(store, resources)?;
+            }
             let decided: Vec<_> = resources.iter().map(|r| mine(store, prefix, by, r)).collect();
             // (A thing refused here is refused whatever the rest: not left to what a node holds.)
             decided.iter().flatten().cloned().collect::<Result<(), _>>()?;
@@ -468,6 +483,57 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
         _ => {}
     }
     rules(store, Some(prefix), &|_| false, by.0, command.clone()).map(drop)
+}
+
+/// The most resources one owner may take in one node's Apply at format 6: a render's limit as it stood
+/// when format 6 was raised. Its own constant, not `sources::RESOURCES_LIMIT`: the decision of an
+/// entry in the log must not move when that tuning limit does. It changes only behind a new format.
+pub(crate) const GUARDED_LIMIT: usize = 2000;
+
+/// What a node's Apply may give one owner at format 6 (called only where [`decided_at`] says so):
+/// at most `GUARDED_LIMIT` resources sent, and at most twice that with the ones the store keeps for
+/// the owner that this Apply does not replace. The prune of what a render no longer makes runs after
+/// the Apply (`releases::carry_out`), so a render that renames everything must fit both at once.
+fn within_limit(store: &Store, resources: &[Resource]) -> Result<(), String> {
+    let mut sent: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for resource in resources {
+        if let Some(of) = crate::releases::owner(resource) {
+            sent.entry(of).or_default().insert(resource.key());
+        }
+    }
+    // (Nothing sent has an owner: nothing to count, and the store is not read.)
+    if sent.is_empty() {
+        return Ok(());
+    }
+    let mut kept: BTreeMap<&str, usize> = BTreeMap::new();
+    for held in store.list(None) {
+        let Some(of) = crate::releases::owner(held) else {
+            continue;
+        };
+        if sent.get(of).is_some_and(|names| !names.contains(&held.key())) {
+            *kept.entry(of).or_default() += 1;
+        }
+    }
+    for (of, names) in &sent {
+        let (count, others) = (names.len(), kept.get(of).copied().unwrap_or(0));
+        if count > GUARDED_LIMIT {
+            return Err(not_made(
+                of,
+                format!("it sends {count} resources, and a render may make {GUARDED_LIMIT} at most"),
+            ));
+        }
+        if count + others > 2 * GUARDED_LIMIT {
+            return Err(not_made(
+                of,
+                format!(
+                    "it sends {count} and the store keeps {others} more for it, {} in all (at most {} together): delete the old ones first",
+                    count + others,
+                    2 * GUARDED_LIMIT
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// May `node` take away `key`, the leaf of a LAN name that no exposed Service names any more
@@ -560,7 +626,14 @@ fn within(store: &Store, of: &str, resource: &Resource) -> Result<(), String> {
     let owner = store.get(of).ok_or_else(|| format!("{of} is not there"))?;
     let home = owner.metadata.namespace.as_deref();
     let of_source = is(&owner.kind, &["Source"]);
-    if of_source && home == Some("kith-system") {
+    // (At format 6 the exception is for a Source a person wrote: a node's write to a Source it wrote
+    // is held to the namespace rule below, as the older rule did not hold it.)
+    let person_wrote = owner
+        .metadata
+        .annotations
+        .get(crate::releases::WRITER)
+        .is_some_and(|who| !who.starts_with("node "));
+    if of_source && home == Some("kith-system") && (!decided_at(store, kith_store::GUARDED) || person_wrote) {
         return Ok(());
     }
     let kind = resource.kind.as_str();
@@ -2864,5 +2937,140 @@ mod tests {
             said.is_err(),
             "a leaf the LAN root did not make is not taken away: {said:?}"
         );
+    }
+}
+
+/// The rules a node's own signed writes meet at format 6 (T-1699): a kith-system Source's
+/// exception only where a person wrote the Source, and a count of what one owner takes. Each is
+/// held to what it decided before, at format 5, as an older build decides it.
+#[cfg(test)]
+mod guarded_rules {
+    use super::*;
+
+    /// A store at format 5, or at format 6 (`guarded`), with a kith-system Source `sys` that
+    /// `written_by` wrote (its WRITER annotation).
+    fn store_with_source(guarded: bool, written_by: &str) -> Store {
+        let mut store = Store::default();
+        kith_store::run(&mut store, Command::MarkTimed).unwrap();
+        if guarded {
+            kith_store::run(&mut store, Command::MarkGuarded).unwrap();
+        }
+        let source = serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "Source",
+            "metadata": { "name": "sys", "namespace": "kith-system",
+                "annotations": { crate::releases::WRITER: written_by } },
+            "spec": { "git": { "url": "https://example.org/a.git" }, "path": "x" },
+        });
+        store.apply(serde_json::from_value(source).unwrap()).unwrap();
+        store
+    }
+
+    /// A Node, which is in no namespace: only a kith-system Source may make one, and only where
+    /// the exception holds.
+    fn node_of(of: &str) -> Resource {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "Node",
+            "metadata": { "name": "made", "annotations": { crate::releases::OWNER: of } },
+            "spec": {},
+        }))
+        .unwrap()
+    }
+
+    const SOURCE: &str = "Source/kith-system/sys";
+
+    /// At format 5 the exception stands whoever wrote the Source: a node's write is kept.
+    #[test]
+    fn at_format_5_a_node_written_kith_system_source_still_makes_anything() {
+        for written_by in ["node a", "local socket"] {
+            let store = store_with_source(false, written_by);
+            assert_eq!(within(&store, SOURCE, &node_of(SOURCE)), Ok(()), "{written_by}");
+        }
+    }
+
+    /// At format 6 the exception holds only for a Source a person wrote: one a node wrote makes
+    /// nothing in no namespace, and the person's still makes what it likes.
+    #[test]
+    fn at_format_6_a_node_written_kith_system_source_makes_only_what_its_namespace_holds() {
+        let node_wrote = store_with_source(true, "node a");
+        let refused = within(&node_wrote, SOURCE, &node_of(SOURCE)).unwrap_err();
+        assert!(refused.contains("in no namespace"), "{refused}");
+        let person_wrote = store_with_source(true, "local socket");
+        assert_eq!(within(&person_wrote, SOURCE, &node_of(SOURCE)), Ok(()));
+    }
+
+    /// `n` ConfigMaps of the Source `sys` in kith-system, as a node's Apply would send them.
+    fn made_by_sys(n: usize) -> Vec<Resource> {
+        (0..n)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "apiVersion": "kith.dev/v1", "kind": "ConfigMap",
+                    "metadata": { "name": format!("c{i}"), "namespace": "kith-system",
+                        "annotations": { crate::releases::OWNER: SOURCE } },
+                    "spec": { "data": {} },
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// A node's Apply of more than a render may make, for one owner, is refused at format 6 and
+    /// is not counted at format 5, where it is decided as before.
+    #[test]
+    fn a_node_apply_past_the_render_limit_is_refused_at_format_6_only() {
+        let limit = GUARDED_LIMIT;
+        let apply = Command::Apply {
+            resources: made_by_sys(limit + 1),
+            at: 1,
+        };
+        let prefix = Ipv6Addr::LOCALHOST;
+        let guarded = store_with_source(true, "local socket");
+        let why = signed(&guarded, prefix, ("a", true), &apply).unwrap_err();
+        assert!(why.contains("a render may make"), "{why}");
+        let plain = store_with_source(false, "local socket");
+        let why = signed(&plain, prefix, ("a", true), &apply).err().unwrap_or_default();
+        assert!(!why.contains("a render may make"), "format 5 counted the owner: {why}");
+        let at_limit = Command::Apply {
+            resources: made_by_sys(limit),
+            at: 1,
+        };
+        let why = signed(&guarded, prefix, ("a", true), &at_limit)
+            .err()
+            .unwrap_or_default();
+        assert!(!why.contains("a render may make"), "at the limit: {why}");
+    }
+
+    /// A render that renames everything (its old names are pruned after the Apply) fits while the
+    /// new and the kept together stay within twice the limit; past it, the Apply says what to do (the
+    /// finding that the count of kept resources stuck such an upgrade for ever).
+    #[test]
+    fn a_render_that_renames_everything_fits_within_twice_the_limit() {
+        let prefix = Ipv6Addr::LOCALHOST;
+        let holding = |n: usize| {
+            let mut store = store_with_source(true, "local socket");
+            for old in made_by_sys(n) {
+                let renamed = serde_json::to_value(&old).unwrap();
+                let mut renamed = renamed;
+                renamed["metadata"]["name"] = serde_json::json!(format!("old{}", old.metadata.name));
+                store.apply(serde_json::from_value(renamed).unwrap()).unwrap();
+            }
+            store
+        };
+        let apply = |n: usize| Command::Apply {
+            resources: made_by_sys(n),
+            at: 1,
+        };
+        let full = holding(GUARDED_LIMIT);
+        let why = signed(&full, prefix, ("a", true), &apply(GUARDED_LIMIT))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            !why.contains("a render may make") && !why.contains("delete the old ones"),
+            "{why}"
+        );
+        let why = signed(&full, prefix, ("a", true), &apply(GUARDED_LIMIT + 1)).unwrap_err();
+        assert!(why.contains("a render may make"), "{why}");
+        let crowded = holding(2 * GUARDED_LIMIT - 500);
+        let why = signed(&crowded, prefix, ("a", true), &apply(1500)).unwrap_err();
+        assert!(why.contains("delete the old ones first"), "{why}");
     }
 }

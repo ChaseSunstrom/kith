@@ -389,6 +389,10 @@ NetworkPolicies let in counts as a connection or wakes anything; a refused one i
   hook (the kernel would not count the connection), so it does not have the same-node fast path.
 - A Workload that was never seen idle is counted from when the leader first saw it awake, so a
   new Workload does not sleep at once.
+- **Rolling update.** Every node applies the same rule to each report that keeps `asleep` (and the
+  scheduler's `nodes` and `unschedulable`), so during an OS update use scale to zero only once every
+  node runs a kithd that knows this rule: a kithd that does not keep `asleep` would store another
+  status for the same entry.
 
 ### Rolling updates
 

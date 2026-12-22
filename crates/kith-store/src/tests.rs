@@ -193,6 +193,49 @@ fn node_ids_are_stable_and_distinct() {
     assert_eq!(ids.len(), 1000);
 }
 
+/// `reported`'s rule, pinned as literal outputs: what a node's report keeps of the scheduler's
+/// `nodes` and `unschedulable` and the leader's `asleep`, and what it takes from the node's own.
+/// The rule runs at every replica's apply, so a member on another build would store another
+/// status for the same entry. A change to it needs a format gate first (a mark, and `came_in`
+/// for the command it changes), so an older build keeps the rule it reads. Then, and only then,
+/// the literals move (T-1373).
+#[test]
+fn reported_keeps_the_scheduler_and_the_leaders_fields_pinned() {
+    use serde_json::json;
+    let unit = |node: &str, replica: u32, ready: bool| json!({ "node": node, "replica": replica, "ready": ready });
+    let old = json!({
+        "nodes": ["n1"], "unschedulable": true, "asleep": false,
+        "containers": [unit("n1", 0, true)], "ready": 1,
+    });
+    let said = json!({ "containers": [{ "replica": 1, "ready": false }], "nodes": ["n9"], "asleep": true });
+    assert_eq!(
+        reported(Some(old.clone()), "n2", Some(said)),
+        json!({
+            "containers": [unit("n1", 0, true), unit("n2", 1, false)],
+            "nodes": ["n1"], "unschedulable": true, "asleep": false, "ready": 1,
+        }),
+        "reported() changed: gate it behind a format first (T-1373)"
+    );
+    assert_eq!(
+        reported(Some(old.clone()), "n1", None),
+        json!({
+            "nodes": ["n1"], "unschedulable": true, "asleep": false,
+            "containers": [], "ready": 0,
+        }),
+        "reported() changed: gate it behind a format first (T-1373)"
+    );
+    // A status that has none of them keeps none, whatever the node says of them.
+    assert_eq!(
+        reported(
+            Some(json!({})),
+            "n1",
+            Some(json!({ "state": "running", "asleep": true, "nodes": ["x"] }))
+        ),
+        json!({ "state": "running", "containers": [] }),
+        "reported() changed: gate it behind a format first (T-1373)"
+    );
+}
+
 #[test]
 fn nodes_report_on_one_status() {
     use serde_json::json;
@@ -542,6 +585,444 @@ fn format_5_entry_time_survives_the_snapshot_and_log_tail() {
     let (read, dir) = read_whole(FIXTURE_5, fixture_5_entries(), SNAPSHOT_5);
     assert_eq!(read.entry_time(), Some(1350));
     assert_eq!(formats(&dir.0), (5, 5));
+}
+
+/// A state as format 6's builds wrote it: format 5's log, then the mark that keeps the rules of
+/// format 6, a Volume, a Workload that mounts it and a blank. Its snapshot ends after the Workload.
+const FIXTURE_6: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/format-6");
+const SNAPSHOT_6: usize = 27;
+
+fn fixture_6_entries() -> Vec<openraft::Entry<TypeConfig>> {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let mut entries = fixture_5_entries();
+    let volume_apply = Command::Apply {
+        resources: vec![volume("scratch")],
+        at: 1600,
+    };
+    let workload_apply = Command::Apply {
+        resources: vec![mounting("runner", "scratch")],
+        at: 1601,
+    };
+    for payload in [
+        EntryPayload::Normal(Command::MarkGuarded),
+        EntryPayload::Normal(volume_apply),
+        EntryPayload::Normal(workload_apply),
+        EntryPayload::Blank,
+    ] {
+        let log_id = LogId::new(CommittedLeaderId::new(5, 7), entries.len() as u64 + 1);
+        entries.push(Entry { log_id, payload });
+    }
+    entries
+}
+
+/// A Volume `name` in the default namespace.
+fn volume(name: &str) -> kith_api::Resource {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "kith.dev/v1", "kind": "Volume",
+        "metadata": { "name": name, "namespace": "default" }, "spec": { "node": "n1", "path": "/var/lib/kith/vol" },
+    }))
+    .unwrap()
+}
+
+/// A Workload `name` in the default namespace that mounts Volume `volume` at /data.
+fn mounting(name: &str, volume: &str) -> kith_api::Resource {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "kith.dev/v1", "kind": "Workload",
+        "metadata": { "name": name, "namespace": "default" },
+        "spec": { "template": { "containers": [{ "name": "run", "image": "img",
+            "volumeMounts": [{ "volume": volume, "path": "/data" }] }] } },
+    }))
+    .unwrap()
+}
+
+#[test]
+fn format_6_state_is_read_whole_by_this_build() {
+    let (read, dir) = read_whole(FIXTURE_6, fixture_6_entries(), SNAPSHOT_6);
+    assert!(read.guarded() && read.entry_time().is_some());
+    assert!(read.get("Volume/default/scratch").is_some());
+    assert!(read.get("Workload/default/runner").is_some());
+    assert_eq!(formats(&dir.0), (6, 6));
+}
+
+/// Format 6's fixture, written once by this ignored test (`-- --ignored format_6_fixture`).
+#[test]
+#[ignore = "writes fixtures/format-6, once"]
+fn format_6_fixture_is_written() {
+    use openraft::RaftSnapshotBuilder;
+    use openraft::storage::{RaftLogStorage, RaftStateMachine};
+    let dir = std::path::Path::new(FIXTURE_6);
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::create_dir(dir).expect("this format's fixture is there already, and stays as it was written");
+    let mut log = Log::open(&dir.join("log.redb")).unwrap();
+    let mut machine = Machine::open(dir, Arc::new(|_: Option<Vec<String>>| {}), any()).unwrap();
+    let entries = fixture_6_entries();
+    log.put(entries.clone()).unwrap();
+    block(async {
+        log.save_vote(&fixture_vote()).await.unwrap();
+        log.save_committed(entries.last().map(|entry| entry.log_id))
+            .await
+            .unwrap();
+        machine.apply(entries[..SNAPSHOT_6].to_vec()).await.unwrap();
+        machine.build_snapshot().await.unwrap();
+        log.purge(entries[PURGED - 1].log_id).await.unwrap();
+    });
+}
+
+/// A store in format 5 (MarkTimed) with a Volume and a Workload that mounts it.
+fn mounted_at_5() -> Store {
+    let mut store = Store::default();
+    run(&mut store, Command::MarkTimed).unwrap();
+    let both = vec![volume("scratch"), mounting("runner", "scratch")];
+    run(
+        &mut store,
+        Command::Apply {
+            resources: both,
+            at: 10,
+        },
+    )
+    .unwrap();
+    store
+}
+
+/// DeleteVolume is format 6's: before it, the store refuses it and changes nothing, as a build
+/// that cannot read it would (the leader sends none until every member reads 6).
+#[test]
+fn delete_volume_is_refused_before_format_6() {
+    let mut store = Store::default();
+    run(&mut store, Command::MarkTimed).unwrap();
+    run(
+        &mut store,
+        Command::Apply {
+            resources: vec![volume("scratch")],
+            at: 10,
+        },
+    )
+    .unwrap();
+    let key = "Volume/default/scratch";
+    assert!(run(&mut store, Command::DeleteVolume { key: key.into() }).is_err());
+    assert!(store.get(key).is_some(), "a refused volume delete removed it");
+    assert_eq!(crate::format_of(&store), 5);
+}
+
+/// At format 6 a Volume that a Workload mounts is kept, and once nothing mounts it the same
+/// command deletes it.
+#[test]
+fn delete_volume_keeps_a_mounted_volume_and_deletes_an_unmounted_one() {
+    let mut store = mounted_at_5();
+    run(&mut store, Command::MarkGuarded).unwrap();
+    assert_eq!(crate::format_of(&store), 6);
+    let key = "Volume/default/scratch";
+    let refused = run(&mut store, Command::DeleteVolume { key: key.into() });
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    assert!(store.get(key).is_some());
+    run(
+        &mut store,
+        Command::Delete {
+            key: "Workload/default/runner".into(),
+        },
+    )
+    .unwrap();
+    let gone = run(&mut store, Command::DeleteVolume { key: key.into() });
+    assert!(matches!(gone, Ok(crate::Done::Deleted(_))), "{gone:?}");
+    assert!(store.get(key).is_none());
+}
+
+/// Delete keeps its meaning at every format: a mounted Volume goes at 5 and at 6, since its
+/// replay is what an old log says. Only DeleteVolume asks about mounts.
+#[test]
+fn delete_is_unchanged_by_mounts_at_every_format() {
+    for guarded in [false, true] {
+        let mut store = mounted_at_5();
+        if guarded {
+            run(&mut store, Command::MarkGuarded).unwrap();
+        }
+        let gone = run(
+            &mut store,
+            Command::Delete {
+                key: "Volume/default/scratch".into(),
+            },
+        );
+        assert!(
+            matches!(gone, Ok(crate::Done::Deleted(_))),
+            "guarded {guarded}: {gone:?}"
+        );
+    }
+}
+
+/// The format-6 mark survives a snapshot and an Import that brings a store whole. A store with
+/// no mark (format 5) stays 5 through the same round trip.
+#[test]
+fn guard_survives_import_and_snapshot() {
+    let mut store = mounted_at_5();
+    run(&mut store, Command::MarkGuarded).unwrap();
+    let json = serde_json::to_value(&store).unwrap();
+    assert_eq!(json["guarded"], true);
+    let back: Store = serde_json::from_value(json).unwrap();
+    assert_eq!(crate::format_of(&back), 6);
+    run(
+        &mut store,
+        Command::Import {
+            store: Store::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(crate::format_of(&store), 6, "an import dropped the mark");
+    let plain: Store = serde_json::from_value(serde_json::to_value(mounted_at_5()).unwrap()).unwrap();
+    assert_eq!(crate::format_of(&plain), 5);
+}
+
+/// A resource as the store holds it (no validation: this checks what a name resolves to, not the kinds).
+fn raw(
+    kind: &str,
+    namespace: &str,
+    name: &str,
+    spec: serde_json::Value,
+    status: Option<serde_json::Value>,
+) -> kith_api::Resource {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "kith.dev/v1", "kind": kind,
+        "metadata": { "name": name, "namespace": namespace },
+        "spec": spec, "status": status,
+    }))
+    .unwrap()
+}
+
+/// DeleteVolume refuses a Volume that a user reaches by any name kithd resolves (its own name, a
+/// per-replica mount's `name-N`, a VolumeClaim bound to it or not yet bound, a VM disk, a
+/// NodeWorkload), and deletes one none of them reaches: a claim bound elsewhere, another namespace,
+/// a name that only looks like a replica's.
+#[test]
+fn delete_volume_refuses_every_way_a_name_resolves_to_it() {
+    use serde_json::json;
+    let mount = |volume: &str| {
+        json!({"template": {"containers": [{"name": "run", "image": "img",
+            "volumeMounts": [{"volume": volume, "path": "/d"}]}]}})
+    };
+    let each = |volume: &str| {
+        json!({"template": {"containers": [{"name": "run", "image": "img",
+            "volumeMounts": [{"volume": volume, "path": "/d", "perReplica": true}]}]}})
+    };
+    let vms =
+        |volume: &str| json!({"template": {"vms": [{"name": "vm", "disks": [{"volume": volume, "size": "1Gi"}]}]}});
+    // (what it is, the Volume deleted, the resources beside it, whether that is refused)
+    let cases: Vec<(&str, &str, Vec<kith_api::Resource>, bool)> = vec![
+        (
+            "its own name",
+            "fast",
+            vec![raw("Workload", "default", "web", mount("fast"), None)],
+            true,
+        ),
+        (
+            "a per-replica mount",
+            "data-1",
+            vec![raw("Workload", "default", "web", each("data"), None)],
+            true,
+        ),
+        (
+            "a plain mount does not reach a numbered name",
+            "data-1",
+            vec![raw("Workload", "default", "web", mount("data"), None)],
+            false,
+        ),
+        (
+            "a Job that is over holds nothing",
+            "fast",
+            vec![raw(
+                "Job",
+                "default",
+                "once",
+                mount("fast"),
+                Some(json!({"state": "succeeded"})),
+            )],
+            false,
+        ),
+        (
+            "a Job that runs holds its Volume",
+            "fast",
+            vec![raw(
+                "Job",
+                "default",
+                "once",
+                mount("fast"),
+                Some(json!({"state": "running"})),
+            )],
+            true,
+        ),
+        (
+            "a claim bound to it",
+            "fast",
+            vec![
+                raw("Workload", "default", "web", mount("db"), None),
+                raw(
+                    "VolumeClaim",
+                    "default",
+                    "db",
+                    json!({}),
+                    Some(json!({"volume": "fast"})),
+                ),
+            ],
+            true,
+        ),
+        (
+            "a claim not yet bound",
+            "fast",
+            vec![
+                raw("Workload", "default", "web", mount("db"), None),
+                raw("VolumeClaim", "default", "db", json!({}), None),
+            ],
+            true,
+        ),
+        (
+            "a VM disk",
+            "fast",
+            vec![raw("Workload", "default", "vm", vms("fast"), None)],
+            true,
+        ),
+        (
+            "a NodeWorkload",
+            "fast",
+            vec![raw("NodeWorkload", "default", "n", mount("fast"), None)],
+            true,
+        ),
+        (
+            "a claim bound elsewhere",
+            "fast",
+            vec![
+                raw("Workload", "default", "web", mount("db"), None),
+                raw(
+                    "VolumeClaim",
+                    "default",
+                    "db",
+                    json!({}),
+                    Some(json!({"volume": "other"})),
+                ),
+            ],
+            false,
+        ),
+        (
+            "a user in another namespace",
+            "fast",
+            vec![raw("Workload", "elsewhere", "web", mount("fast"), None)],
+            false,
+        ),
+        (
+            "a name that only looks like a replica's",
+            "fastish",
+            vec![raw("Workload", "default", "web", mount("fast"), None)],
+            false,
+        ),
+    ];
+    for (what, target, beside, refused) in cases {
+        let mut store = Store::default();
+        run(&mut store, Command::MarkTimed).unwrap();
+        run(&mut store, Command::MarkGuarded).unwrap();
+        store.put(raw(
+            "Volume",
+            "default",
+            target,
+            json!({"node": "n1", "path": "/v"}),
+            None,
+        ));
+        for resource in beside {
+            store.put(resource);
+        }
+        let key = format!("Volume/default/{target}");
+        let answer = run(&mut store, Command::DeleteVolume { key: key.clone() });
+        assert_eq!(answer.is_err(), refused, "{what}: {answer:?}");
+        assert_eq!(
+            store.get(&key).is_some(),
+            refused,
+            "{what}: the Volume is still there, or not"
+        );
+    }
+}
+
+/// The refusal names the user, and the claim the match goes through, and says when the claim is not
+/// bound yet (so an operator can see what to do).
+#[test]
+fn the_refusal_names_the_claim_a_mount_goes_through() {
+    use serde_json::json;
+    let mount = json!({"template": {"containers": [{"name": "run", "image": "img",
+        "volumeMounts": [{"volume": "db", "path": "/d"}]}]}});
+    let mut store = Store::default();
+    run(&mut store, Command::MarkTimed).unwrap();
+    run(&mut store, Command::MarkGuarded).unwrap();
+    store.put(raw(
+        "Volume",
+        "default",
+        "fast",
+        json!({"node": "n1", "path": "/v"}),
+        None,
+    ));
+    store.put(raw("Workload", "default", "web", mount.clone(), None));
+    store.put(raw("VolumeClaim", "default", "db", json!({}), None));
+    let refused = run(
+        &mut store,
+        Command::DeleteVolume {
+            key: "Volume/default/fast".into(),
+        },
+    )
+    .unwrap_err();
+    let said = refused.to_string();
+    assert!(
+        said.contains("Workload/default/web through VolumeClaim/default/db"),
+        "{said}"
+    );
+    assert!(said.contains("not bound yet"), "{said}");
+    store.put(raw(
+        "VolumeClaim",
+        "default",
+        "db",
+        json!({}),
+        Some(json!({"volume": "fast"})),
+    ));
+    let refused = run(
+        &mut store,
+        Command::DeleteVolume {
+            key: "Volume/default/fast".into(),
+        },
+    )
+    .unwrap_err();
+    let said = refused.to_string();
+    assert!(
+        said.contains("VolumeClaim/default/db") && !said.contains("not bound"),
+        "{said}"
+    );
+}
+
+/// A build that knows only format 5 is given a snapshot stamped 6 by a sender: it refuses the snapshot,
+/// as it refuses the file, with the same message (`newer_than`, which install_snapshot makes with its
+/// own format); a build that knows 6 takes it, and a format-5 state is taken by both.
+#[test]
+fn a_build_that_knows_five_refuses_a_snapshot_stamped_six() {
+    let file = std::path::Path::new("snapshot.json");
+    let mut six = crate::State::default();
+    run(&mut six.store, Command::MarkTimed).unwrap();
+    run(&mut six.store, Command::MarkGuarded).unwrap();
+    let refused = crate::machine::newer_than(&six, file, 5).expect("a build that knows 5 refuses 6");
+    assert!(
+        refused.contains("format 6") && refused.contains("up to format 5"),
+        "{refused}"
+    );
+    assert!(crate::machine::newer_than(&six, file, 6).is_none());
+    let mut five = crate::State::default();
+    run(&mut five.store, Command::MarkTimed).unwrap();
+    assert!(crate::machine::newer_than(&five, file, 5).is_none());
+    assert!(crate::machine::newer_than(&five, file, 6).is_none());
+}
+
+/// A build that knows only format 5 refuses a file or snapshot stamped 6: the same call every older
+/// build makes with its own number, which is what keeps the leader from moving a store to 6 while a
+/// member reads 5 (its READS header says 5, and `tend_format` waits for it).
+#[test]
+fn a_build_that_knows_five_refuses_six() {
+    let file = std::path::Path::new("snapshot.json");
+    let refused = crate::refuse_newer(file, 6, 5).unwrap_err();
+    assert!(
+        refused.contains("format 6") && refused.contains("up to format 5"),
+        "{refused}"
+    );
+    assert!(crate::refuse_newer(file, 5, 5).is_ok());
 }
 
 /// A copy of the state in `fixture`, opened by this build: the log reads as `entries`,
@@ -1844,6 +2325,8 @@ fn slot(command: &Command) -> usize {
         Command::Signed { .. } => 9,
         Command::MarkChecked => 10,
         Command::MarkTimed => 11,
+        Command::MarkGuarded => 12,
+        Command::DeleteVolume { .. } => 13,
     }
 }
 
@@ -1855,7 +2338,7 @@ fn every_command_has_a_format() {
     // Raise this with each variant added: `samples` and `pinned` are typed by it, so a sample or
     // a pin missing after the raise is a compile error, and the set check below fails a sample
     // whose slot is not one of 0..VARIANTS.
-    const VARIANTS: usize = 12;
+    const VARIANTS: usize = 14;
     let one = || vec![("Config/default/a".to_string(), None)];
     let samples: [Command; VARIANTS] = [
         Command::Apply {
@@ -1882,6 +2365,10 @@ fn every_command_has_a_format() {
         Command::MarkSigned,
         Command::MarkChecked,
         Command::MarkTimed,
+        Command::MarkGuarded,
+        Command::DeleteVolume {
+            key: "Volume/default/k".into(),
+        },
     ];
     let slots: std::collections::BTreeSet<usize> = samples.iter().map(slot).collect();
     let all: std::collections::BTreeSet<usize> = (0..VARIANTS).collect();
@@ -1894,7 +2381,7 @@ fn every_command_has_a_format() {
     );
     // The format each sample came in, written out by hand in the order of `samples`: every
     // variant is held to its own number, not only the marks (a change to `came_in` alone fails).
-    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5];
+    let pinned: [u32; VARIANTS] = [1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6];
     for (sample, format) in samples.iter().zip(pinned) {
         assert_eq!(came_in(sample), format, "{sample:?} came in at another format");
     }
@@ -1909,7 +2396,7 @@ fn every_command_has_a_format() {
     for mark in samples.iter().filter(|c| {
         matches!(
             c,
-            Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed
+            Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded
         )
     }) {
         let scratch = Scratch::new();
@@ -1923,6 +2410,140 @@ fn every_command_has_a_format() {
         .unwrap();
         drop(log);
         assert_eq!(formats(&scratch.0).0, came_in(mark), "{mark:?}");
+    }
+}
+
+/// Each command's edge inputs, run on a fixed store in each mark state (format 1 to 5): what each
+/// leaves, as its reply, the statuses of two resources and the store's format, against literals.
+/// The literals are today's meaning. A change to one fails here, and what it needs is a new format
+/// (a mark and `came_in`), not an edit of these literals: an older build would read the new meaning
+/// as the old one (T-1593). The Patch-with-null row is the one a change to Patch's nulls breaks.
+#[test]
+fn every_command_keeps_its_meaning_in_each_format() {
+    use serde_json::{Value, json};
+    // (format, the marks that bring the store to it)
+    let states: [(u32, Vec<Command>); 6] = [
+        (1, vec![]),
+        (2, vec![Command::Mark]),
+        (3, vec![Command::MarkSigned]),
+        (4, vec![Command::MarkChecked]),
+        (5, vec![Command::MarkTimed]),
+        (6, vec![Command::MarkTimed, Command::MarkGuarded]),
+    ];
+    // Each row: a name, the command, and what it leaves for the store's format `n` (the signed
+    // row is refused below 3 and at 5, where its proposal time is missing).
+    let a = config("a", "1").key();
+    let b = config("b", "2").key();
+    // (What a row is: a name, the command, and what it leaves for each format.)
+    type Row = (&'static str, Command, fn(u32) -> Value);
+    let rows: Vec<Row> = vec![
+        (
+            "patch: a null over a field",
+            Command::Patch {
+                statuses: vec![(a.clone(), serde_json::from_value(json!({"x": null})).unwrap())],
+            },
+            |_| json!({"reply": "ok", "a": {"x": null, "y": 2}, "b": null}),
+        ),
+        (
+            "patch: a field of no status",
+            Command::Patch {
+                statuses: vec![(b.clone(), serde_json::from_value(json!({"z": 3})).unwrap())],
+            },
+            |_| json!({"reply": "ok", "a": {"x": 1, "y": 2}, "b": {"z": 3}}),
+        ),
+        (
+            "patch: a null into no status",
+            Command::Patch {
+                statuses: vec![(b.clone(), serde_json::from_value(json!({"z": null})).unwrap())],
+            },
+            |_| json!({"reply": "ok", "a": {"x": 1, "y": 2}, "b": {"z": null}}),
+        ),
+        (
+            "status: none takes the status out",
+            Command::Status {
+                statuses: vec![(a.clone(), None)],
+            },
+            |_| json!({"reply": "ok", "a": null, "b": null}),
+        ),
+        (
+            "report: none from a node that runs nothing",
+            Command::Report {
+                node: "n1".into(),
+                statuses: vec![(a.clone(), None)],
+            },
+            |_| json!({"reply": "ok", "a": {"x": 1, "y": 2, "ready": 0, "containers": []}, "b": null}),
+        ),
+        (
+            "rollback: to a revision there is not",
+            Command::Rollback {
+                key: a.clone(),
+                to: 999,
+                at: 1,
+            },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "delete: a key there is not",
+            Command::Delete {
+                key: "ConfigMap/default/missing".into(),
+            },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "delete: a key there is",
+            Command::Delete { key: b.clone() },
+            |_| json!({"reply": "ok", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "delete volume: a key that is no Volume is refused at every format",
+            Command::DeleteVolume { key: a.clone() },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "signed: refused below format 3 and at 5 (no proposal time)",
+            signed(
+                "ann",
+                1000,
+                7,
+                Command::Status {
+                    statuses: vec![(a.clone(), Some(json!({"s": 1})))],
+                },
+            ),
+            |n| match n {
+                3 | 4 => json!({"reply": "ok", "a": {"s": 1}, "b": null}),
+                _ => json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
+            },
+        ),
+    ];
+    for (format, marks) in states {
+        for (name, command, want) in &rows {
+            let mut store = Store::default();
+            store.put(config("a", "1"));
+            store.put(config("b", "2"));
+            run(
+                &mut store,
+                Command::Status {
+                    statuses: vec![(a.clone(), Some(json!({"x": 1, "y": 2})))],
+                },
+            )
+            .unwrap();
+            for mark in &marks {
+                run(&mut store, mark.clone()).unwrap();
+            }
+            let reply = run(&mut store, command.clone());
+            let status = |key: &str| store.get(key).and_then(|r| r.status.clone());
+            let got = json!({
+                "reply": if reply.is_ok() { "ok" } else { "refused" },
+                "a": status(&a),
+                "b": status(&b),
+            });
+            let want = want(format);
+            assert_eq!(
+                got, want,
+                "{name} in format {format}: a changed meaning needs a new format (a mark and came_in), not a new literal"
+            );
+            assert_eq!(crate::format_of(&store), format, "{name}: the store's format moved");
+        }
     }
 }
 

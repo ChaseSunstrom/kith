@@ -33,6 +33,13 @@ spec:
   delete the claim and apply it again.
 - `provision: true` on a claim with no Volume makes one of its name and size on the ready node
   with the fewest Volumes. Whoever applies such a claim must be allowed to apply a Volume.
+- Once every node runs store format 6, `kith delete Volume/NS/NAME` (and `docker volume rm`) is refused with 409 while
+  a Workload, Job, CronJob or NodeWorkload in that namespace uses the Volume: by its name, by a per-replica mount's
+  `NAME-0`, `NAME-1`... (only a mount marked `perReplica`), through a claim bound to it (or not yet bound, which counts
+  as in use), or as a VM disk. A Job that is over holds nothing and does not count. The refusal names the user and the
+  claim it goes through, and is decided in the log, so a mount made at the same time cannot be left without its Volume. A deletion kithd
+  makes itself (a prune, a claim that is gone) is not refused: it is as before, and it does not wait for the mount to
+  go. Below format 6 the delete is as before.
 - Deleting a claim that provisioned its Volume deletes the Volume and its data on its node
   (only the directory kithd made for it; a link inside that points elsewhere is removed, not
   followed), as Kubernetes does by default. To keep the data, put the annotation
