@@ -487,7 +487,10 @@ mod tests {
         let ca_params = || {
             let mut params = rcgen::CertificateParams::default();
             params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::DigitalSignature];
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
             params
         };
         let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -563,7 +566,10 @@ mod tests {
                 break;
             }
         }
-        assert!(link.tls.conn.wants_write(), "the socket never filled, so nothing was left to send");
+        assert!(
+            link.tls.conn.wants_write(),
+            "the socket never filled, so nothing was left to send"
+        );
 
         // kithd reads again; the wait for its reply must send what is left.
         drain.send(()).unwrap();
@@ -573,7 +579,10 @@ mod tests {
             let _ = link.read(&mut reply);
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(!link.tls.conn.wants_write(), "a read left part of the request in TLS, unsent");
+        assert!(
+            !link.tls.conn.wants_write(),
+            "a read left part of the request in TLS, unsent"
+        );
         drop(link);
         assert_eq!(kithd.join().unwrap(), written, "kithd got every byte kith wrote");
     }

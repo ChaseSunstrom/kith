@@ -1432,7 +1432,10 @@ mod tests {
         let j = mem.get("Job/docker/once").unwrap().expect("a Job named once");
         assert_eq!(j["metadata"]["labels"][LABEL], "once");
         assert_eq!(j["spec"]["template"]["restartPolicy"], "never");
-        assert_eq!(j["spec"]["retries"], 0, "run once: kithd's default of 3 would run it again");
+        assert_eq!(
+            j["spec"]["retries"], 0,
+            "run once: kithd's default of 3 would run it again"
+        );
         assert!(
             mem.get("Workload/docker/once").unwrap().is_none(),
             "the parked Workload is gone"
@@ -1912,7 +1915,11 @@ mod tests {
         let (_, bad) = call(&c, "GET", "/containers/bad/json", "");
         assert_eq!(bad["State"]["ExitCode"].as_i64(), Some(3));
         let (_, late) = call(&c, "GET", "/containers/late/json", "");
-        assert_eq!(late["State"]["ExitCode"].as_i64(), Some(1), "no code named: 1, as before");
+        assert_eq!(
+            late["State"]["ExitCode"].as_i64(),
+            Some(1),
+            "no code named: 1, as before"
+        );
     }
 
     #[test]
@@ -2202,7 +2209,8 @@ mod tests {
                 assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
                 std::thread::sleep(Duration::from_millis(400));
                 let mut job = mem.get("Job/docker/once").unwrap().unwrap();
-                job["status"] = json!({"state": "failed", "containers": [], "message": "run 0, once: exited with code 7"});
+                job["status"] =
+                    json!({"state": "failed", "containers": [], "message": "run 0, once: exited with code 7"});
                 mem.apply(job).unwrap();
             });
             let got = streamed(c, "POST", "/containers/once/wait?condition=next-exit", "", b"");
