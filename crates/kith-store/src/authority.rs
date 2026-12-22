@@ -135,8 +135,7 @@ fn protected(command: &Command) -> Vec<String> {
         | Command::MarkHooks
         | Command::MarkRegistration
         | Command::MarkDrain
-        | Command::MarkMoves
-        | Command::MarkFiles
+        | Command::MarkFields
         | Command::Register { .. }
         | Command::DeleteNow { .. } => Vec::new(),
     }

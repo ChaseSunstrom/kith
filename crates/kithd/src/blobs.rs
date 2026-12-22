@@ -284,7 +284,7 @@ impl Spilled {
 /// - a Package with an owner ([`spills`]);
 /// - a file whose Blob a user put here, who may take it away;
 /// - all of it, while no majority takes the files;
-/// - all of it, until every member reads a file kept so ([`kith_store::KEPT_FILES`]): an older one
+/// - all of it, until every member reads a file kept so ([`kith_store::FIELDS`]): an older one
 ///   that led would stop at it.
 pub(crate) async fn spill(shared: &Shared, command: Command) -> Result<(Command, Spilled), String> {
     let touched = |package: &kith_api::Resource| spills(package) || references(package).next().is_some();
@@ -299,7 +299,7 @@ pub(crate) async fn spill(shared: &Shared, command: Command) -> Result<(Command,
     let held = SPILLING.read().await;
     let read_by_all = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        crate::own_writes::decided_at(&state.store, kith_store::KEPT_FILES)
+        crate::own_writes::decided_at(&state.store, kith_store::FIELDS)
     };
     // Each file kept: its Package's place in `resources`, its path, and its blob's name and size.
     let mut kept: Vec<(usize, String, String, u64)> = Vec::new();
@@ -2906,18 +2906,18 @@ mod tests {
             .collect()
     }
 
-    /// Every member reads a file kept as a blob from format 12 on: before its mark none is made, for a
+    /// Every member reads a file kept as a blob from format 11 on: before its mark none is made, for a
     /// build of an earlier format that led would stop at it.
     #[tokio::test]
     async fn no_file_is_a_blob_before_every_member_reads_one() {
         let (shared, _dir) = shared_with_blobs("spill-before", &[]).await;
         let text = "e".repeat(SPILL_MIN);
-        for mark in [Command::MarkRegistration, Command::MarkDrain, Command::MarkMoves] {
+        for mark in [Command::MarkRegistration, Command::MarkDrain] {
             shared.write_at(mark).await.unwrap();
             shared.submit(apply(package("1.0.0", &text))).await.unwrap();
             assert_eq!(big_of(&shared), text);
         }
-        shared.write_at(Command::MarkFiles).await.unwrap();
+        shared.write_at(Command::MarkFields).await.unwrap();
         shared.submit(apply(package("1.0.0", &text))).await.unwrap();
         assert!(reference(&big_of(&shared)).is_some());
     }
@@ -2927,7 +2927,7 @@ mod tests {
     #[tokio::test]
     async fn a_blob_of_a_packages_file_is_the_packages() {
         let (shared, _dir) = shared_with_blobs("spill-held", &[]).await;
-        shared.write_at(Command::MarkFiles).await.unwrap();
+        shared.write_at(Command::MarkFields).await.unwrap();
         let text = "h".repeat(SPILL_MIN);
         shared.submit(apply(package("1.0.0", &text))).await.unwrap();
         let key = format!("Blob/{SYSTEM}/{}", name_of(text.as_bytes()));
@@ -2969,7 +2969,7 @@ mod tests {
         let (shared, _dir) = shared_with_blobs("spill", &[]).await;
         let (first, second) = ("x".repeat(SPILL_MIN), "y".repeat(SPILL_MIN));
         let write = |command| shared.submit_as(command, Some(&Caller::Admin));
-        shared.write_at(Command::MarkFiles).await.unwrap();
+        shared.write_at(Command::MarkFields).await.unwrap();
         let told = write(apply(package("1.0.0", &first))).await.unwrap();
         let kith_store::Done::Changes(changes) = told else {
             panic!("an apply is answered with its changes");
@@ -3011,7 +3011,7 @@ mod tests {
     #[tokio::test]
     async fn a_package_names_no_blob_but_its_own_and_relies_on_none_of_a_users() {
         let (shared, _dir) = shared_with_blobs("spill-own", &[]).await;
-        shared.write_at(Command::MarkFiles).await.unwrap();
+        shared.write_at(Command::MarkFields).await.unwrap();
         let text = "z".repeat(SPILL_MIN);
         let put = upload(&shared, SYSTEM, Body::from(text.clone())).await.unwrap();
         let name = put["name"].as_str().unwrap().to_string();
@@ -3034,7 +3034,7 @@ mod tests {
     #[tokio::test]
     async fn a_signed_or_an_owned_package_keeps_its_text() {
         let (shared, _dir) = shared_with_blobs("spill-as-is", &[]).await;
-        shared.write_at(Command::MarkFiles).await.unwrap();
+        shared.write_at(Command::MarkFields).await.unwrap();
         let text = "s".repeat(SPILL_MIN);
         let signed = Command::Signed {
             proposed_at: None,

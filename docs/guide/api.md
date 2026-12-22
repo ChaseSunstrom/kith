@@ -231,7 +231,7 @@ spec: { map: dust, players: 8 }
 | **Who applies** | A Source or package may apply resources of a defined kind; a Source in `kith-system` may bring the definition along. |
 | **Versions** | `spec.versions: [{ version: v2, schema: … }]` adds versions beside `version`. Each resource says which it is of in its `apiVersion` and is held to that one's schema; it can be written over as another. Nothing is converted: a controller sees each resource as it was written. There is one resource of a name, whatever its version. When a version is taken out, what is stored of it stays, and its next write has to be of a version there is. |
 | **`status`** | `spec.statusSchema` (optional, the same subset) is the shape of the `status` the kind's [controller](#controllers-and-admission-in-webassembly) answers. An answer that does not fit is refused whole, with the reason in `status.controller.message`: nothing it asks for is made or removed. The fields kithd adds itself (`resources`, `controller`) are not in it. |
-| **After an update** | `versions` and `statusSchema` are taken only after every node is updated ([format 12](os.md) of the store), and refused with that reason until then. |
+| **After an update** | `versions` and `statusSchema` are taken only after every node is updated ([format 11](os.md) of the store), and refused with that reason until then. |
 
 ### Controllers and admission, in WebAssembly
 

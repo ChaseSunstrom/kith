@@ -577,8 +577,7 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
         marks.get(&6) == Some(&"MarkGuarded")
             && marks.get(&9) == Some(&"MarkRegistration")
             && marks.get(&10) == Some(&"MarkDrain")
-            && marks.get(&11) == Some(&"MarkMoves")
-            && marks.get(&12) == Some(&"MarkFiles")
+            && marks.get(&11) == Some(&"MarkFields")
             && marks.keys().copied().eq(2..=kith_store::FORMAT)
     };
     let marked = |node: &Node| running_log_entries(node).is_some_and(|log| complete(&log));
@@ -833,7 +832,7 @@ fn a_packages_big_file_outlives_the_leader() {
         })
     });
     wait_for("the format of kept files", || {
-        running_log_entries(&alpha).is_some_and(|log| log.contains("\"MarkFiles\""))
+        running_log_entries(&alpha).is_some_and(|log| log.contains("\"MarkFields\""))
     });
 
     let package = gamma.dir.join("web");
@@ -934,11 +933,11 @@ fn an_older_node_holds_back_what_it_cannot_read() {
             .1
             .contains(&text)
     });
-    assert!(!marked("\"MarkFiles\""));
+    assert!(!marked("\"MarkFields\""));
 
     alpha.stop();
     alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
-    wait_for("the format of kept files", || marked("\"MarkFiles\""));
+    wait_for("the format of kept files", || marked("\"MarkFields\""));
     let named = push("1.0.1");
     assert!(named.contains("this_text_is_kept_as_a_blob") && !named.contains(&text));
     beta.ok(&["apply", "-f", "source.yaml"]);

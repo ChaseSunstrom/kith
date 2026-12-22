@@ -395,11 +395,11 @@ in that state, which is not open when the stick is read. Use the cluster's updat
 ### What an update keeps: the format of the store
 
 ```sh
-cargo test -p kith-store format        # this build reads a state written in formats 1 to 12
+cargo test -p kith-store format        # this build reads a state written in formats 1 to 11
 ```
 
 A node's copy of the cluster's resources is two files in its state, `raft/log.redb` and
-`raft/snapshot.json`, each saying its format, 1 through 12 (a file from before the number is 1).
+`raft/snapshot.json`, each saying its format, 1 through 11 (a file from before the number is 1).
 Format 2 keeps when each resource was first made, apart from its history (which is trimmed): it
 says which of two Services naming one host was there first. A state stays in format 1 until the
 cluster's leader marks the store with one entry in the log, once every other node that keeps the
@@ -410,7 +410,7 @@ files. So:
 
 1. Before updating, back the store up on **every voter**, one at a time.
    Record the voter names and the current store format. Stop kithd on one voter, copy its entire
-   `raft/` directory, and `blobs/` beside it (the big files of Packages are there from format 12
+   `raft/` directory, and `blobs/` beside it (the big files of Packages are there from format 11
    on), and label the copy with that node's name. Restart kithd and
    wait for that voter to catch up before stopping the next. Keep the copies
    together as one backup. Finish this step before starting the first update.
@@ -461,13 +461,12 @@ With required signing,
 a dry run can still show the plan before the upgrade. After the mark, use
 a build that reads format 10 or restore the backup from before the upgrade.
 
-**Format 12** starts at `MarkFiles`. It comes after format 11, which is
-`MarkMoves`. From the mark on, a pushed Package's
+**Format 11** starts at `MarkFields`. From the mark on, a pushed Package's
 [big files are blobs](packages.md) beside the store and not text in it, and
 these fields are taken: a Source's `credentials` and `git.signers`, and a
 KindDefinition's `statusSchema` and `versions`. Until then they are refused, for
 a node that is not updated would refuse them after the others had taken them.
-After the mark, use a build that reads format 12 or restore the backup from
+After the mark, use a build that reads format 11 or restore the backup from
 before the upgrade.
 
 **Restoring a whole cluster** discards changes made since the backup. Never start
@@ -499,7 +498,7 @@ Service edited more than a hundred times before may count as newer than one that
 Where that matters, keep the host with its Namespace's `hosts` before updating.
 
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
-  `format-12` are a state as each format writes it. A build that changes what is written takes the next
+  `format-11` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.

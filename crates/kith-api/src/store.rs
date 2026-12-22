@@ -164,14 +164,10 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     signed_drain: bool,
-    /// Nodes say how VMs move after the format 11 mark.
+    /// Every member knows the fields of format 11, and a Package's file kept as a blob, after its mark.
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
-    moves: bool,
-    /// Every member reads a Package's file kept as a blob after the format 12 mark.
-    #[cfg(feature = "signing")]
-    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
-    kept_files: bool,
+    fields: bool,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -193,8 +189,7 @@ impl PartialEq for Store {
                     store.hooks,
                     store.registration,
                     store.signed_drain,
-                    store.moves,
-                    store.kept_files,
+                    store.fields,
                 )
             };
             if self.signers != other.signers || marks(self) != marks(other) {
@@ -500,23 +495,13 @@ impl Store {
     }
 
     #[cfg(feature = "signing")]
-    pub fn mark_files(&mut self) {
-        self.kept_files = true;
+    pub fn mark_fields(&mut self) {
+        self.fields = true;
     }
 
     #[cfg(feature = "signing")]
-    pub fn kept_files(&self) -> bool {
-        self.kept_files
-    }
-
-    #[cfg(feature = "signing")]
-    pub fn mark_moves(&mut self) {
-        self.moves = true;
-    }
-
-    #[cfg(feature = "signing")]
-    pub fn moves(&self) -> bool {
-        self.moves
+    pub fn fields(&self) -> bool {
+        self.fields
     }
 
     #[cfg(feature = "signing")]
@@ -541,8 +526,7 @@ impl Store {
         self.hooks = from.hooks;
         self.registration = from.registration;
         self.signed_drain = from.signed_drain;
-        self.moves = from.moves;
-        self.kept_files = from.kept_files;
+        self.fields = from.fields;
     }
 
     /// From the format 7 mark on, keep the signed requests with the replicated state.

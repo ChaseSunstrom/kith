@@ -688,7 +688,7 @@ fn understood(store: &Store, resources: &[Resource]) -> Result<(), String> {
         ("KindDefinition", "/statusSchema"),
         ("KindDefinition", "/versions"),
     ];
-    if crate::own_writes::decided_at(store, kith_store::KEPT_FILES) {
+    if crate::own_writes::decided_at(store, kith_store::FIELDS) {
         return Ok(());
     }
     let new = |resource: &Resource, (kind, at): &(&str, &str)| {
@@ -702,7 +702,7 @@ fn understood(store: &Store, resources: &[Resource]) -> Result<(), String> {
                 resource.key(),
                 at.replace('/', "."),
                 kith_store::format_of(store),
-                kith_store::KEPT_FILES,
+                kith_store::FIELDS,
             ));
         }
     }
@@ -2106,7 +2106,7 @@ spec: {size: 1Gi}
     async fn new_fields_wait_for_every_node_to_be_updated() {
         let dir = crate::scratch::Scratch::new("kithd-new-fields");
         let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
-        shared.write_at(Command::MarkMoves).await.unwrap();
+        shared.write_at(Command::MarkDrain).await.unwrap();
         let read = |text: &str| vec![kith_api::Resource::from_source(text).unwrap().remove(0).unwrap()];
         let source = |more: &str| {
             let head = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: s }\n";
@@ -2141,7 +2141,7 @@ spec: {size: 1Gi}
             let done = applied(&shared, &Caller::Admin, resources.clone()).await.map(drop);
             for said in [dry, done] {
                 let Err(ApiError::Store(Error::Invalid(why))) = said else {
-                    panic!("{field} was taken in format 11");
+                    panic!("{field} was taken in format 10");
                 };
                 assert!(
                     why.contains(field) && why.contains("after every node is updated"),
@@ -2149,7 +2149,7 @@ spec: {size: 1Gi}
                 );
             }
         }
-        shared.write_at(Command::MarkFiles).await.unwrap();
+        shared.write_at(Command::MarkFields).await.unwrap();
         for (resources, field) in new {
             assert!(applied(&shared, &Caller::Admin, resources).await.is_ok(), "{field}");
         }
