@@ -1999,8 +1999,35 @@ fn install_with(
     put: &impl Fn(bool, &[connect::Entry]) -> std::io::Result<()>,
     say: &mut impl FnMut(String),
 ) {
+    entries.retain(|entry| {
+        entry
+            .elsewhere
+            .is_none_or(|port| listening.contains_key(&(entry.service.0, port)))
+    });
     let (last, v4) = match kernel {
-        Kernel::Off => return,
+        Kernel::Off => {
+            // (Refused, and emptied: kithd passes every connection itself. The program is put again at
+            // each round that has entries to pass, and only a refusal that is new is said.)
+            if entries.is_empty() {
+                return;
+            }
+            let attached = connect::attach_with(&entries, put);
+            if attached.v6.is_err() {
+                // (What was put is emptied again, and nothing is said: the refusal was said at its first.)
+                let _ = connect::attach_with(&[], put);
+                return;
+            }
+            say("kithd: services: the kernel's program passes connections again".into());
+            let no4 = match attached.v4 {
+                Ok(()) => V4::Works,
+                Err(e) => {
+                    say(format!("kithd: services: the kernel's IPv4 program: {e}"));
+                    V4::Refused
+                }
+            };
+            *kernel = Kernel::Has(entries, no4);
+            return;
+        }
         Kernel::Stuck => {
             if connect::attach_with(&[], put).all().is_ok() {
                 say(
@@ -2017,17 +2044,13 @@ fn install_with(
         say("kithd: services: the kernel's IPv4 program is emptied at last".into());
         *v4 = V4::Refused;
     }
-    entries.retain(|entry| {
-        entry
-            .elsewhere
-            .is_none_or(|port| listening.contains_key(&(entry.service.0, port)))
-    });
     if entries == *last {
         return;
     }
     let said_v4 = *v4 != V4::Works;
     let attached = connect::attach_with(&entries, put);
     if let Err(e) = attached.v6 {
+        // (Off is not the end: the program is put again at a later round that has entries to pass.)
         *kernel = match connect::attach_with(&[], put).all() {
             Ok(()) => {
                 say(format!(
@@ -2080,6 +2103,10 @@ struct Plan {
     others: Vec<Backend>,
     elsewhere: Option<u16>,
 }
+
+/// The most entries of the kernel's program (the root part's limit for a table, which it refuses
+/// past): the rest are for kithd's proxy.
+const MOST_KERNEL_ENTRIES: usize = crate::root_part::MOST_SERVICE_ENTRIES;
 
 /// The most replicas here of one Service port the kernel's program picks between (each
 /// is a few instructions, and a jump over them has to fit).
@@ -2207,6 +2234,11 @@ fn kernel_entries(
         };
         if let Some(port) = plan.elsewhere {
             wanted.insert((plan.service.0, port), plan.others.clone());
+        }
+        // (The root part refuses a table with more entries than its limit, which would leave the
+        // program empty: the ones past it are left to kithd's own proxy, and their ports still listen.)
+        if entries.len() == MOST_KERNEL_ENTRIES {
+            continue;
         }
         let all = (plan.here.len() + plan.others.len()) as u32;
         entries.push(connect::Entry {
@@ -4998,6 +5030,74 @@ fn an_ipv4_program_that_could_not_be_emptied_is_emptied_again() {
     install_with(&mut kernel, entries, &no_listeners, &put, &mut |t| said.push(t));
     assert!(matches!(kernel, Kernel::Has(_, V4::Refused)), "emptied at last");
     assert_eq!(said.len(), 2, "said: {said:?}");
+}
+
+/// A program the kernel refused is not given up: at a later round with entries to pass it is put
+/// again, and each of the two is said once (the refusal, and that it passes again).
+#[test]
+fn a_refused_program_is_put_again_at_a_later_round() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let address: IpAddr = "fd00::1".parse().unwrap();
+    let entries = vec![connect::Entry {
+        service: (address, 80),
+        here: vec![SocketAddr::new(address, 8080)],
+        all: 1,
+        elsewhere: None,
+    }];
+    let refuse6 = AtomicBool::new(true);
+    // (A table with entries is refused; emptying it is not.)
+    let put = |v4: bool, entries: &[connect::Entry]| -> std::io::Result<()> {
+        if !v4 && !entries.is_empty() && refuse6.load(Relaxed) {
+            Err(std::io::Error::other("no hook"))
+        } else {
+            Ok(())
+        }
+    };
+    let no_listeners = BTreeMap::new();
+    let mut said = Vec::new();
+    let mut kernel = Kernel::Has(Vec::new(), V4::Works);
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    assert!(matches!(kernel, Kernel::Off), "refused, and emptied");
+    // Still refused at the next round: nothing new is said.
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    assert!(matches!(kernel, Kernel::Off), "still refused");
+    assert_eq!(said.len(), 1, "{said:?}");
+    // The hook takes it at a later round: the program passes the entries again.
+    refuse6.store(false, Relaxed);
+    install_with(&mut kernel, entries.clone(), &no_listeners, &put, &mut |t| said.push(t));
+    let Kernel::Has(last, _) = &kernel else {
+        panic!("the program is not put again: {} said", said.len())
+    };
+    assert_eq!(*last, entries);
+    assert_eq!(said.len(), 2, "{said:?}");
+}
+
+/// The kernel's program has at most the root part's limit of entries (1024, which it refuses past):
+/// the ones past it are left to kithd's proxy, and a port of one of them still listens for the other
+/// nodes' backends.
+#[test]
+fn kernel_entries_are_at_most_the_root_parts_limit() {
+    let plans: Vec<Plan> = (1..=1025u32)
+        .map(|n| Plan {
+            service: (IpAddr::V4(std::net::Ipv4Addr::from(0x6457_0000 + n)), 80),
+            here: Vec::new(),
+            others: Vec::new(),
+            elsewhere: None,
+        })
+        .chain(std::iter::once(Plan {
+            service: (IpAddr::V4(std::net::Ipv4Addr::new(100, 87, 9, 9)), 81),
+            here: Vec::new(),
+            others: vec![("b".to_string(), 80, "Workload/default/web".to_string(), None)],
+            elsewhere: Some(9000),
+        }))
+        .collect();
+    let mut wanted = Table::new();
+    let entries = kernel_entries(&plans, &mut Probed::new(), &BTreeMap::new(), &mut wanted);
+    assert_eq!(entries.len(), 1024, "the root part's limit");
+    assert!(
+        wanted.contains_key(&(IpAddr::V4(std::net::Ipv4Addr::new(100, 87, 9, 9)), 9000)),
+        "the port past the limit still listens"
+    );
 }
 
 /// A Service `name` in `namespace`, as an Apply has it.
