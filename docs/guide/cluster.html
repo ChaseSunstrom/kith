@@ -60,6 +60,7 @@ kith node status                                   # who leads the store, who vo
 <p><strong>A laptop</strong> is a node that comes and goes:</p>
 <pre><code class="language-sh">kithd --join HOME:7443 --token "$(…)" --mesh --roaming
 </code></pre>
+<p>If the join fails, kithd removes the WireGuard interface it created for that attempt. An interface that was already there stays in place. Keep the state directory for a retry so the node uses the same key.</p>
 <p>The cluster then reaches it at its mesh address, through the tunnel it opens from wherever it is (<code>spec.roaming: true</code> on its Node). A roaming node never votes, and what it runs stays its own however long it is away: nothing moves after <code>--lost-after</code>, and nothing new is placed until it is back. For one gone for good, <code>kith delete node/NAME</code>. It must reach at least one node directly (a public address, or UDP 51820 forwarded at home). Two nodes both behind NAT call each other where an edge node saw them, which opens a direct path through most home routers; behind a NAT that gives a new port for each address it sends to, they meet through an edge node instead. To forbid that:</p>
 <pre><code class="language-yaml">spec:
   roaming: true

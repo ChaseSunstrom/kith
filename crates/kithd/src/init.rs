@@ -134,6 +134,12 @@ pub fn address() -> Option<Ipv4Addr> {
     held().address()
 }
 
+/// Subscribe under the same lock that selects the initial address. A renewal
+/// between registration and subscription is visible in the initial value.
+pub fn leases() -> tokio::sync::watch::Receiver<Option<Ipv4Addr>> {
+    held().changes()
+}
+
 /// What a node's `config` partition says (the installer wrote it): more of the kernel
 /// command line, as its `kith.` words and kithd's own arguments. Of the first only a
 /// name and addresses: which slot runs, and whether to install, is the image's to say.
@@ -955,6 +961,10 @@ async fn state_then(open: &tokio::sync::Notify, wait: std::time::Duration) {
 }
 
 impl Boot {
+    pub fn uses_dhcp(&self) -> bool {
+        self.fixed.is_none()
+    }
+
     /// Ask for as long as kithd runs (it serves meanwhile). Call inside the runtime.
     pub fn network(self) {
         power_button();
@@ -1011,6 +1021,7 @@ struct Held {
     late: Vec<u32>,
     /// Eligible addresses in lease order. A fixed address takes precedence.
     addresses: Vec<(u32, Ipv4Addr)>,
+    changes: Option<tokio::sync::watch::Sender<Option<Ipv4Addr>>>,
     /// Only the latest late lease refused while a boot card is asking.
     pending: Option<(u32, Ipv4Addr)>,
     /// Each DHCP callback belongs to one appearance of its card, even if an index is reused.
@@ -1029,9 +1040,30 @@ impl Held {
         self.addresses.first().map(|&(_, address)| address)
     }
 
+    fn changes(&mut self) -> tokio::sync::watch::Receiver<Option<Ipv4Addr>> {
+        let address = self.address();
+        self.changes
+            .get_or_insert_with(|| tokio::sync::watch::channel(address).0)
+            .subscribe()
+    }
+
+    fn publish_address(&self) {
+        if let Some(changes) = &self.changes {
+            let address = self.address();
+            changes.send_if_modified(|old| {
+                if *old == address {
+                    return false;
+                }
+                *old = address;
+                true
+            });
+        }
+    }
+
     fn fixed_address(&mut self, index: u32, address: Ipv4Addr) {
         self.addresses.retain(|(card, _)| *card != index);
         self.addresses.insert(0, (index, address));
+        self.publish_address();
     }
 
     /// Remember every boot lease so the next card can take over on unplug. Renew in place.
@@ -1048,6 +1080,7 @@ impl Held {
         } else if asking && self.address().is_none() {
             self.pending = Some((index, address));
         }
+        self.publish_address();
     }
 
     fn name_pending(&mut self, waited: bool) {
@@ -1126,6 +1159,7 @@ impl Held {
         if self.pending.is_some_and(|(card, _)| card == index) {
             self.pending = None;
         }
+        self.publish_address();
     }
 
     /// A card may renew its own gateway. A late card yields to any other holder,
@@ -2438,6 +2472,24 @@ mod tests {
         assert_eq!(indexes(&late(&[1], &found, |_| true)), [2]);
         // eth1 is unplugged: its index is gone from the dump, and eth0's is not.
         assert_eq!(gone(&[1, 2], &found[..1]), [2]);
+    }
+
+    #[test]
+    fn lease_changes_publish_only_a_new_selected_address() {
+        let mut cards = Held::default();
+        let (a, b, c) = (Ipv4Addr::from(1), Ipv4Addr::from(2), Ipv4Addr::from(3));
+        cards.lease_address(1, a, false, false);
+        let mut changes = cards.changes();
+        assert_eq!(*changes.borrow_and_update(), Some(a));
+        cards.lease_address(2, b, false, false);
+        cards.lease_address(1, a, false, false);
+        assert!(!changes.has_changed().unwrap());
+        cards.lease_address(1, c, false, false);
+        assert_eq!(*changes.borrow_and_update(), Some(c));
+        cards.forget(1);
+        assert_eq!(*changes.borrow_and_update(), Some(b));
+        cards.forget(2);
+        assert_eq!(*changes.borrow_and_update(), None);
     }
 
     #[test]

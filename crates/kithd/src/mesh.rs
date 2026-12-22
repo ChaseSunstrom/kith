@@ -131,17 +131,55 @@ pub(crate) fn make_key(path: &std::path::Path) -> std::io::Result<Key> {
     write_key(path, &key).map(|()| key)
 }
 
-/// For a node about to join as one that roams: its interface, up before it is a member, and
-/// the public key the cluster is to know it by (hex). The cluster's addresses come from its
-/// CA, which the join `token` names.
-pub fn key_before_joining(options: &Options, token: &str, name: &str) -> Result<String, String> {
+/// Dropping an unfinished join, including on cancellation, releases just the
+/// interface it created. The root part holds the device by link index.
+pub struct Joining<F: FnOnce() -> Result<(), String>>(Option<F>);
+
+impl<F: FnOnce() -> Result<(), String>> Joining<F> {
+    pub fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce() -> Result<(), String>> Drop for Joining<F> {
+    fn drop(&mut self) {
+        if let Some(down) = self.0.take() {
+            match down() {
+                Ok(()) => eprintln!("kithd: mesh: removed the interface made for this join"),
+                Err(e) => eprintln!("kithd: mesh: removing the interface made for this join: {e}"),
+            }
+        }
+    }
+}
+
+type JoinResult<F> = Result<(String, Joining<F>), String>;
+
+fn key_before_joining<F: FnOnce() -> Result<(), String>>(
+    up: impl FnOnce() -> Result<(Key, bool), String>,
+    down: F,
+) -> JoinResult<F> {
+    let (key, created) = up()?;
+    Ok((hex(&key), Joining(created.then_some(down))))
+}
+
+/// The public key and the link that should survive only a successful join.
+pub fn join_interface<'a>(
+    options: &'a Options,
+    token: &str,
+    name: &str,
+) -> JoinResult<impl FnOnce() -> Result<(), String> + 'a> {
     let (_, pinned, _) = crate::pki::token_parts(token)?;
     let prefix = kith_mesh::prefix(pinned.as_bytes());
     let address = kith_mesh::node_address(prefix, name);
-    let up = told_root(options, name, prefix)
-        .and_then(|()| crate::root_part::mesh_key(&crate::root_part::Direct::new(), &options.interface, address));
     let hint = "--roaming takes the mesh: the kernel's WireGuard and CAP_NET_ADMIN";
-    up.map(|key| hex(&key)).map_err(|e| format!("no mesh: {e} ({hint})"))
+    key_before_joining(
+        || {
+            told_root(options, name, prefix)?;
+            crate::root_part::join_key(&options.interface, address)
+        },
+        || crate::root_part::mesh_down(&crate::root_part::Direct::new(), &options.interface),
+    )
+    .map_err(|e| format!("no mesh: {e} ({hint})"))
 }
 
 /// The root part told what the node was started with: the interface, its port and key file, the
@@ -1187,6 +1225,9 @@ mod spec_tests {
         let id = shared.raft.metrics().borrow().id;
         let leads = shared.raft.wait(Some(Duration::from_secs(30)));
         leads.current_leader(id, "leads").await.unwrap();
+        say(&shared, "Node/mf-a", "mesh", json!({"port":4000,"key":"ab".repeat(32)}))
+            .await
+            .unwrap();
         shared.mesh_port.send_replace(Some(4000));
         let options = Options {
             interface: "kith0".into(),
@@ -1202,6 +1243,56 @@ mod spec_tests {
         let status = state.store.get("Node/mf-a").and_then(|node| node.status.clone());
         let error = status.as_ref().and_then(|status| status["mesh"]["error"].as_str());
         assert!(error.is_some_and(|e| e.contains("no mesh")), "{status:?}");
+        assert_eq!(
+            status.unwrap()["mesh"].as_object().unwrap().len(),
+            1,
+            "old mesh key and port were cleared"
+        );
+    }
+
+    #[tokio::test]
+    async fn left_clears_mesh_and_keeps_the_rest() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let me = crate::cluster::pinned_peer::node(&ca, "ml-b");
+        let up = crate::view::Upstream {
+            name: "ml-b".into(),
+            address: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1)).to_string(),
+            certificate: None,
+        };
+        let cluster = crate::cluster::Cluster::new(me, Some(ca)).unwrap();
+        let shared = crate::cluster::pinned_peer::shared_of("mesh-left", cluster, &[up]).await;
+        let id = shared.raft.metrics().borrow().id;
+        let leads = shared.raft.wait(Some(Duration::from_secs(30)));
+        leads.current_leader(id, "leads").await.unwrap();
+        let (stop, stopping) = watch::channel(false);
+        say(
+            &shared,
+            "Node/ml-b",
+            "mesh",
+            json!({ "key": "ab".repeat(32), "port": 4000 }),
+        )
+        .await
+        .unwrap();
+        say(&shared, "Node/ml-b", "peopleNotes", json!("kept")).await.unwrap();
+        *shared.mesh.lock().unwrap() = json!([{ "node": "x" }]);
+        left(shared.clone(), "mesh", stopping.clone()).await;
+        let status = |shared: &Shared| {
+            let state = shared.store.lock().unwrap();
+            state
+                .store
+                .get("Node/ml-b")
+                .and_then(|node| node.status.clone())
+                .unwrap()
+        };
+        let said = status(&shared);
+        assert!(said["mesh"].is_null());
+        assert_eq!(said["peopleNotes"], "kept");
+        assert_eq!(said["address"], "127.0.0.1:1");
+        assert!(shared.mesh.lock().unwrap().is_null());
+        // (Nothing to take back: it returns at once, and the status is as it was.)
+        left(shared.clone(), "mesh", stopping).await;
+        assert_eq!(status(&shared), said);
+        drop(stop);
     }
 
     /// A node with no cluster has no mesh, and what listens by the mesh's port is not told of one (T-1569).
@@ -1312,6 +1403,81 @@ mod tests {
     /// `store` with what Node c says replaced.
     fn store_with(store: &Store, status: Value) -> Store {
         store_with_node(store, "Node/c", status)
+    }
+    #[test]
+    fn a_refused_join_takes_down_only_what_it_made() {
+        use std::cell::Cell;
+        let removed = Cell::new(0);
+        let down = || {
+            removed.set(removed.get() + 1);
+            Ok(())
+        };
+        // A failed lookup is not proof of ownership.
+        assert!(key_before_joining(|| Err("cannot determine ownership".into()), down).is_err());
+        assert_eq!(removed.get(), 0);
+        for created in [false, true] {
+            for success in [false, true] {
+                removed.set(0);
+                let (key, link) = key_before_joining(|| Ok(([1; 32], created)), down).unwrap();
+                assert_eq!(key, "01".repeat(32));
+                assert_eq!(removed.get(), 0, "kept until the join returns");
+                if success {
+                    link.keep();
+                } else {
+                    drop(link);
+                }
+                assert_eq!(removed.get(), usize::from(created && !success));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pair_that_does_not_reach_each_other_goes_through_the_edge_at_both_ends() {
+        let mut store = Store::default();
+        for (name, roles) in [("a", ""), ("b", "edge"), ("c", "")] {
+            let text = format!(
+                "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {{ name: {name} }}\nspec: {{ roles: [{roles}] }}\n"
+            );
+            store
+                .apply(kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap())
+                .unwrap();
+        }
+        let key = |byte: u8| hex(&[byte; 32]);
+        for (name, byte, reaches) in [("a", 1, json!([])), ("b", 2, json!(["a", "c"])), ("c", 3, json!([]))] {
+            let at = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7400 + u16::from(byte))).to_string();
+            let status = json!({ "address": at, "mesh": { "key": key(byte), "port": 51820, "reaches": reaches } });
+            store.set_status(&format!("Node/{name}"), Some(status)).unwrap();
+        }
+        let prefix = kith_mesh::prefix(b"a cluster's CA");
+        let (start, mut known) = (Instant::now(), BTreeMap::new());
+        members(&store, &BTreeMap::new(), &mut known, start);
+        // (Past the three minutes new peers are given: only a handshake lately counts as reached.)
+        let (later, fresh) = (start + QUIET, Some(Duration::from_secs(20)));
+        let net = |name: &str| std::net::IpAddr::V6(kith_mesh::node_net(prefix, name));
+        // What `me` is to have: for each peer, by name, the nodes it carries.
+        let peers_of = |me: &str, shook: BTreeMap<Key, Option<Duration>>| {
+            let got = members(&store, &shook, &mut known.clone(), later);
+            let name = |key: Key| got.iter().find(|member| member.key == key).unwrap().name.clone();
+            let wanted = kith_mesh::wanted(prefix, me, &got);
+            wanted
+                .into_iter()
+                .map(|peer| {
+                    (
+                        name(peer.key),
+                        peer.allowed.into_iter().map(|(net, _)| net).collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        // a answers b and not c; c answers b and not a; b answers both.
+        let a = peers_of("a", BTreeMap::from([([2; 32], fresh), ([3; 32], None)]));
+        let c = peers_of("c", BTreeMap::from([([2; 32], fresh), ([1; 32], None)]));
+        let b = peers_of("b", BTreeMap::from([([1; 32], fresh), ([3; 32], fresh)]));
+        assert_eq!(a["b"], [net("b"), net("c")]);
+        assert!(a["c"].is_empty());
+        assert_eq!(c["b"], [net("b"), net("a")]);
+        assert!(c["a"].is_empty());
+        assert_eq!((&b["a"], &b["c"]), (&vec![net("a")], &vec![net("c")]));
     }
 
     /// A node says it keeps connections and takes links, which is what the other nodes' kithds read

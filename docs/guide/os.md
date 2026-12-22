@@ -36,7 +36,11 @@ As process 1, kithd:
   reconsidered when none is waited for). At startup, a scan that finds a card gone
   drops its address. The next boot card with a lease can then name the node. If the
   card with `kith.ip` returns before that choice, its address takes precedence.
-  Unplugging a card after registration does not move the node to a new address.
+  After registration, a control node follows its DHCP lease. When the selected IPv4
+  address changes, the node reports the new address on the same port. While there is
+  no lease, the cluster keeps the last address. This needs a listener on all addresses.
+  A fixed address, an explicit `--advertise`, a roaming node’s mesh address and a
+  worker’s address stay as configured.
   A veth, bridge or tunnel that kithd makes is never asked. (The kernel has PCIe hot-plug, so a card
   put in a slot of a running machine appears; on Intel the IOMMU is off by default, so a PCIe or
   ExpressCard device plugged into a running machine can read all its memory there.) IPv6 on a link is the

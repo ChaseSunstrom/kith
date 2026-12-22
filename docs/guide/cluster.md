@@ -146,6 +146,10 @@ the plan allowed 0.3 ms).
 kithd --join HOME:7443 --token "$(…)" --mesh --roaming
 ```
 
+If the join fails, kithd removes the WireGuard interface it created for that attempt.
+An interface that was already there stays in place. Keep the state directory for a retry
+so the node uses the same key.
+
 The cluster then reaches it at its mesh address, through the tunnel it opens from wherever it is
 (`spec.roaming: true` on its Node). A roaming node never votes, and what it runs stays its own
 however long it is away: nothing moves after `--lost-after`, and nothing new is placed until it

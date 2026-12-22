@@ -1124,7 +1124,17 @@ pub trait Hands {
     fn mesh_up(&self, interface: &str, key: &Path, port: u16, address: Ipv6Addr) -> Result<kith_mesh::Key, String> {
         let private = crate::mesh::private_key(key).map_err(|e| e.to_string())?;
         let mut device = kith_mesh::Device::ensure(interface, &private, port, address).map_err(|e| e.to_string())?;
-        let public = device.public_key().map_err(|e| e.to_string())?;
+        let public = match device.public_key() {
+            Ok(key) => key,
+            Err(e) => {
+                if device.created() {
+                    device
+                        .remove()
+                        .map_err(|down| format!("{e}, taking the interface down: {down}"))?;
+                }
+                return Err(e.to_string());
+            }
+        };
         *DEVICE.lock().expect("nothing panics holding the device") = Some(device);
         Ok(public)
     }
@@ -2217,6 +2227,15 @@ pub fn mesh_key<R: Root>(root: &R, interface: &str, address: Ipv6Addr) -> Result
         Reply::Key(key) => Ok(key),
         _ => Err("the root part answered a request for the mesh with something else".into()),
     }
+}
+
+/// Joining runs before the controller starts. Only the handle from this
+/// MeshUp can be in DEVICE, and the kernel has already decided ownership.
+pub fn join_key(interface: &str, address: Ipv6Addr) -> Result<(kith_mesh::Key, bool), String> {
+    let public = mesh_key(&Direct::new(), interface, address)?;
+    let device = DEVICE.lock().expect("nothing panics holding the device");
+    let made = device.as_ref().ok_or("the mesh is not up")?.created();
+    Ok((public, made))
 }
 
 /// When each peer of the mesh last shook hands.

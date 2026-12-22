@@ -34,6 +34,7 @@ pub struct Seen {
 /// A WireGuard interface of this machine.
 pub struct Device {
     index: u32,
+    created: bool,
     family: u16,
     /// The peers as last set, once they have been.
     had: Option<BTreeMap<Key, Peer>>,
@@ -143,19 +144,33 @@ pub(crate) fn link(index: u32, name: Option<&str>) -> LinkMessage {
 }
 
 impl Device {
+    /// True only after the kernel acknowledged this handle's exclusive create.
+    /// An open or an existing interface never gives ownership to a failed join.
+    pub fn created(&self) -> bool {
+        self.created
+    }
+
     /// The WireGuard interface `name`, made if it is not there, with this private key,
     /// UDP port and address (of a cluster's /48), and up. An interface of that name that
     /// is something else is left alone, and an error.
     pub fn ensure(name: &str, key: &Key, port: u16, address: Ipv6Addr) -> Result<Device> {
         let mut device = Device::make(name)?;
-        device.set(vec![
-            WireguardAttribute::PrivateKey(*key),
-            WireguardAttribute::ListenPort(port),
-        ])?;
+        let configure = (|| {
+            device.set(vec![
+                WireguardAttribute::PrivateKey(*key),
+                WireguardAttribute::ListenPort(port),
+            ])?;
 
-        // (The /48 on the interface is the route to every other node too.)
-        put_address(device.index, address, MESH_BITS, true)?;
-        up(device.index)?;
+            // (The /48 on the interface is the route to every other node too.)
+            put_address(device.index, address, MESH_BITS, true)?;
+            up(device.index)
+        })();
+        if let Err(e) = configure {
+            if device.created() {
+                device.remove()?;
+            }
+            return Err(e);
+        }
         Ok(device)
     }
 
@@ -195,14 +210,16 @@ impl Device {
     /// The WireGuard interface `name`: made first if `make` is set and it is not there. `None`
     /// when it is not there and was not made.
     fn lookup(name: &str, make: bool) -> Result<Option<Device>> {
+        let mut created = false;
         if make {
             let mut new = link(0, Some(name));
             let kind = LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Wireguard)]);
             new.attributes.push(kind);
             let made = ask_route(RouteNetlinkMessage::NewLink(new), NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
             match made {
-                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
-                _ => {}
+                Ok(_) => created = true,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
             }
         }
         let found = match ask_route(RouteNetlinkMessage::GetLink(link(0, Some(name))), NLM_F_ACK) {
@@ -237,6 +254,7 @@ impl Device {
         let family = id.next().ok_or_else(|| Error::other("the kernel has no WireGuard"))?;
         Ok(Some(Device {
             index,
+            created,
             family,
             had: None,
             held: BTreeSet::new(),

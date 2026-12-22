@@ -1647,6 +1647,73 @@ async fn register(
     shared.submit_node(Command::Patch { statuses }).await.map(drop)
 }
 
+/// A roaming node keeps its IPv6 mesh address. A different advertised port
+/// also belongs to the operator, regardless of how the machine got its lease.
+fn lease_moves(held: SocketAddr, port: u16, ip: std::net::Ipv4Addr) -> bool {
+    matches!(held, SocketAddr::V4(old) if old.port()==port && *old.ip()!=ip)
+}
+
+/// Publish a moved lease as a status patch on our existing Node. Renewing the
+/// same address wakes no task. A failed write is retried until shutdown or a new lease.
+pub async fn follow_lease(
+    shared: &Shared,
+    name: &str,
+    port: u16,
+    mut leased: tokio::sync::watch::Receiver<Option<std::net::Ipv4Addr>>,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
+    let Some(cluster) = shared.cluster.as_ref() else { return };
+    let Ok(print) = pki::print_of(&cluster.me.cert) else {
+        return;
+    };
+    let key = node_key(name);
+    while !*stopping.borrow() {
+        let ip = *leased.borrow_and_update();
+        let mut retry = false;
+        if let Some(ip) = ip {
+            let held = {
+                let state = shared.store.lock().expect("nothing panics holding the store");
+                let node = state.store.get(&key);
+                if node.is_some_and(|n| n.spec["roaming"] == true || n.spec["trust"] == "worker") {
+                    return;
+                }
+                let status = node.and_then(|n| n.status.as_ref());
+                if status.is_some_and(|s| s["certificate"].is_string() && s["certificate"] != print) {
+                    return;
+                }
+                status
+                    .filter(|s| s["certificate"] == print)
+                    .and_then(|s| s["address"].as_str()?.parse().ok())
+            };
+            match held {
+                // A fresh follower can still be waiting for its registration.
+                None => retry = true,
+                Some(old) if lease_moves(old, port, ip) => {
+                    let address = SocketAddr::from((ip, port)).to_string();
+                    let fields = serde_json::Map::from_iter([("address".into(), address.clone().into())]);
+                    let write = shared.submit_node(Command::Patch {
+                        statuses: vec![(key.clone(), fields)],
+                    });
+                    let result = tokio::select! {
+                        result=write => result,
+                        _=stopping.changed() => return,
+                    };
+                    if let Err(e) = result {
+                        eprintln!("kithd: reporting the new lease at {address}: {e}");
+                        retry = true;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        tokio::select! {
+            changed=leased.changed() => if changed.is_err() {return},
+            _=stopping.changed() => return,
+            ()=tokio::time::sleep(Duration::from_secs(30)), if retry => {}
+        }
+    }
+}
+
 /// Why `name` may not be a node: its Raft id ([`kith_store::node_id`]) is the one a Node of the
 /// store says it has, or one of the members of the cluster.
 fn taken_raft_id(shared: &Shared, name: &str) -> Option<String> {
@@ -2173,6 +2240,91 @@ pub(crate) mod pinned_peer {
         // The plain client takes any node of the cluster: it is not for what is meant for one.
         let any = cluster.client.post(format!("https://{taken}/v1/secret")).send().await;
         assert!(any.unwrap().status().is_success() && to_x.load(Ordering::SeqCst) == 1);
+    }
+
+    #[tokio::test]
+    async fn lease_retry_stops_without_registering_a_missing_node_or_changing_a_replacement() {
+        use std::net::Ipv4Addr;
+        let ca = pki::Ca::create().unwrap();
+        let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let shared = shared_of("lease-missing", cluster, &[]).await;
+        let old = Ipv4Addr::LOCALHOST;
+        let new = Ipv4Addr::from(u32::from(old) + 1);
+        let port = 7000;
+        let (leased, hears) = tokio::sync::watch::channel(Some(new));
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let timeout = Duration::from_secs(5);
+        let drive = async {
+            tokio::task::yield_now().await;
+            stop.send_replace(true);
+        };
+        tokio::time::timeout(timeout, async {
+            tokio::join!(biased; follow_lease(&shared, "a", port, hears, stopping), drive);
+        })
+        .await
+        .expect("shutdown interrupts a pending retry");
+        assert!(shared.store.lock().unwrap().store.get("Node/a").is_none());
+
+        let replacement = SocketAddr::from((old, port)).to_string();
+        register(
+            &shared,
+            "a",
+            &replacement,
+            kith_store::node_id("a"),
+            "another-key",
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let (_stop, stopping) = tokio::sync::watch::channel(false);
+        tokio::time::timeout(timeout, follow_lease(&shared, "a", port, leased.subscribe(), stopping))
+            .await
+            .expect("the old owner must stop");
+        let state = shared.store.lock().unwrap();
+        let status = state.store.get("Node/a").unwrap().status.as_ref().unwrap();
+        assert_eq!(status["address"], replacement);
+        assert_eq!(status["certificate"], "another-key");
+    }
+
+    #[tokio::test]
+    async fn a_moved_lease_is_told_to_the_cluster() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let ca = pki::Ca::create().unwrap();
+        let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
+        let shared = shared_of("lease-moved", cluster, &[]).await;
+        let id = kith_store::node_id("a");
+        let port = 7000;
+        let at = |addr: Ipv4Addr| SocketAddr::from((addr, port)).to_string();
+        let old = Ipv4Addr::LOCALHOST;
+        let new = Ipv4Addr::from(u32::from(old) + 1);
+        let print = pki::print_of(&shared.cluster.as_ref().unwrap().me.cert).unwrap();
+        register(&shared, "a", &at(old), id, &print, serde_json::json!({}))
+            .await
+            .unwrap();
+        let (leased, hears) = tokio::sync::watch::channel(Some(old));
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let drive = async {
+            leased.send_replace(Some(new));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let node = shared.store.lock().unwrap().store.get("Node/a").unwrap().clone();
+                    let status = node.status.unwrap();
+                    if status["address"] == at(new) {
+                        assert_eq!(status["certificate"], print);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the new lease must replace the old address");
+            let mesh = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+            assert!(!lease_moves(mesh, port, new));
+            assert!(!lease_moves(SocketAddr::from((old, port + 1)), port, new));
+            assert!(!lease_moves(SocketAddr::from((new, port)), port, new));
+            stop.send_replace(true);
+        };
+        tokio::join!(follow_lease(&shared, "a", port, hears, stopping), drive);
     }
 
     /// The node a cluster started on makes its Node when the store holds none at all (the start

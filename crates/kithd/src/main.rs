@@ -740,6 +740,10 @@ async fn membership(
         }
     };
     pki::valid_name(&name).map_err(|e| format!("{e} (set --name)"))?;
+    // The first view, mesh peers and identity must all survive a restart
+    // before the joiner can hand the interface to the controller.
+    let options;
+    let mut joining = None;
     let (me, ca) = match &args.join {
         Some(address) => {
             // Its store would be another cluster's: nothing of it could be kept.
@@ -752,7 +756,7 @@ async fn membership(
             }
             let port = tcp.local_addr().map_err(|e| e.to_string())?.port();
             let token = args.token.as_deref().expect("clap requires --token with --join");
-            let options = args
+            options = args
                 .mesh
                 .filter(|_| args.roaming)
                 .map(|port| mesh_options(args, state, port));
@@ -760,7 +764,8 @@ async fn membership(
                 Some(options) => {
                     let made = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
                     made.map_err(|e| format!("creating {}: {e}", dir.display()))?;
-                    let key = mesh::key_before_joining(options, token, &name)?;
+                    let (key, link) = mesh::join_interface(options, token, &name)?;
+                    joining = Some(link);
                     Some(cluster::OnMesh {
                         key,
                         port: options.port,
@@ -806,7 +811,11 @@ async fn membership(
         }
     };
     pki::save(&dir, &me, ca.as_ref())?;
-    Ok((Some(cluster::Cluster::new(me, ca)?), Some(tcp)))
+    let cluster = cluster::Cluster::new(me, ca)?;
+    if let Some(link) = joining {
+        link.keep();
+    }
+    Ok((Some(cluster), Some(tcp)))
 }
 
 /// Open this node's replica of the store and start Raft on it.
@@ -1001,6 +1010,7 @@ fn tied(serve: impl FnOnce(), exit: impl FnOnce(i32)) {
 
 fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     let first_process = boot.is_some();
+    let follows_lease = boot.as_ref().is_some_and(init::Boot::uses_dhcp) && args.advertise.is_none();
     if let Some(why) = people_refusal(&args, nix::unistd::getuid().is_root()) {
         return Err(why);
     }
@@ -1383,7 +1393,6 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             let served = within(served, stopping.clone());
             let members = raft::tend_members(shared.clone(), stopping.clone());
             // The node the cluster started on says where it is; one that joined was written down as it did.
-            // ponytail: so a joined node that moves has to be deleted and joined again.
             let registered = async {
                 if cluster.ca.is_some() {
                     let reachable = advertise.clone().unwrap_or(address.to_string());
@@ -1406,6 +1415,16 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
                     if let Err(e) = registered {
                         eprintln!("kithd: telling the cluster this node is at {reachable}: {e}");
                     }
+                }
+                if follows_lease && address.ip().is_unspecified() && shared.view.borrow().is_none() {
+                    cluster::follow_lease(
+                        &shared,
+                        &cluster.me.name,
+                        address.port(),
+                        init::leases(),
+                        stopping.clone(),
+                    )
+                    .await;
                 }
             };
             let pings = members::run(shared.clone(), stopping.clone());
