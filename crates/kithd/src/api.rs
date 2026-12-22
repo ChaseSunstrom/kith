@@ -546,6 +546,7 @@ pub(crate) async fn plan(
     resources: Vec<Resource>,
 ) -> Result<Vec<Change>, ApiError> {
     submitted(&resources)?;
+    asked_node_keys(shared, caller, &resources)?;
     let resources = stamped_by(shared, caller, resources);
     allowed(shared, caller, |store| takes(store, &resources))?;
     // (Never closed.) Waiters queue: the page's checks, one per edit, are each worth an answer.
@@ -595,6 +596,37 @@ fn submitted(resources: &[Resource]) -> Result<(), ApiError> {
     refused.map_err(|why| ApiError::Store(Error::Invalid(why)))
 }
 
+/// Why `caller` may not apply `resources`, for a NodeKey that is not its own node's. A node
+/// writes its own key through its worker (`worker.rs`), not here, and the `kith node` verbs
+/// (`crypt.rs`) decide their writes with their own asking. A person's apply, the local
+/// socket's or another node's would change the key around them (T-1339).
+fn node_key_refused(caller: &Caller, resources: &[Resource]) -> Option<String> {
+    resources
+        .iter()
+        .filter(|resource| resource.kind == "NodeKey")
+        .find(|key| !matches!(caller, Caller::Node(name) if *name == key.metadata.name))
+        .map(|key| {
+            format!(
+                "{caller} may not apply NodeKey/{}: `kith node lock`, `unlock`, `seal`, `wipe` and `duress` change a node's key",
+                key.metadata.name
+            )
+        })
+}
+
+/// [`node_key_refused`] as a refusal, logged as any refusal is.
+fn asked_node_keys(shared: &Shared, caller: &Caller, resources: &[Resource]) -> Result<(), ApiError> {
+    let Some(why) = node_key_refused(caller, resources) else {
+        return Ok(());
+    };
+    let keys = resources
+        .iter()
+        .filter(|resource| resource.kind == "NodeKey")
+        .map(Resource::key)
+        .collect();
+    shared.audit.record(caller, "apply", keys, Err(why.clone()));
+    Err(ApiError::Refused(why))
+}
+
 async fn apply(
     State(shared): State<Arc<Shared>>,
     Extension(caller): Extension<Caller>,
@@ -616,6 +648,7 @@ pub(crate) async fn applied(
 ) -> Result<Vec<Change>, ApiError> {
     kith_runtime::timeline::mark("api");
     submitted(&resources)?;
+    asked_node_keys(shared, caller, &resources)?;
     let resources = stamped_by(shared, caller, resources);
     // Each resource of the body is asked about: one that is not allowed refuses them all.
     allowed(shared, caller, |store| takes(store, &resources))?;
@@ -1908,6 +1941,47 @@ spec: {}
             assert_eq!(was(key), (Some("bob".into()), Some(bobs_key(0).1)), "{key}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A NodeKey is applied by its own node alone: the local socket's admin, a person with a
+    /// Role that allows it, and another node are refused by an apply and by a dry run, and
+    /// each refusal is logged. The `kith node` verbs decide their own writes (`crypt.rs`),
+    /// so they are not an apply here (T-1339).
+    #[tokio::test]
+    async fn a_node_key_is_applied_by_its_own_node_alone() {
+        let dir = crate::scratch::Scratch::new("kithd-node-key-apply");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        {
+            let mut state = shared.store.lock().unwrap();
+            let grant = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: keeper}\n\
+                         spec: {rules: [{kinds: [NodeKey], verbs: [apply, get]}]}\n---\n\
+                         apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-keeper}\n\
+                         spec: {role: keeper, subjects: [bob]}\n---\n\
+                         apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: bob}\nspec: {}\n";
+            for resource in Resource::from_source(grant).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let key = || -> Vec<Resource> {
+            Resource::from_source("apiVersion: kith.dev/v1\nkind: NodeKey\nmetadata: {name: n1}\nspec: {id: QUFB}\n")
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap)
+                .collect()
+        };
+        for caller in [Caller::Admin, Caller::Identity("bob".into()), Caller::Node("n2".into())] {
+            match applied(&shared, &caller, key()).await {
+                Err(ApiError::Refused(why)) => assert!(why.contains("kith node lock"), "{caller}: {why}"),
+                Ok(_) => panic!("{caller} applied a NodeKey by hand"),
+                Err(_) => panic!("{caller}: a NodeKey apply failed for another reason"),
+            }
+            match plan(&shared, &caller, key()).await {
+                Err(ApiError::Refused(_)) => {}
+                Ok(_) => panic!("{caller}: a dry run of a NodeKey apply passed"),
+                Err(_) => panic!("{caller}: a dry run of a NodeKey apply failed for another reason"),
+            }
+        }
+        // (A node's own key is written by its worker, which is not this API: a node has no grants here.)
     }
 
     /// The print of the writer Identity's key is written beside its name, whatever the

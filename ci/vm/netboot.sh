@@ -644,8 +644,25 @@ with open(sys.argv[1], "r+b") as disk:
                     all=$(api POST /v1/duress | field code) || fail "no duress code for the whole cluster was made"
                     comes '"duressAll": *true' "the machine did not take the cluster's duress code to its record"
                     id=$(key | python3 -c 'import json, sys; print(json.load(sys.stdin)["spec"]["id"], end="")')
-                    printf '[{"apiVersion":"kith.dev/v1","kind":"NodeKey","metadata":{"name":"kith-000902"},"spec":{"id":"%s","forgotten":true}}]' "$id" >"$work/forgotten.json"
-                    api POST /v1/apply -H 'Content-Type: application/json' --data-binary "@$work/forgotten.json" >/dev/null
+                    # The forget the code makes is `POST /v1/forget`: a number first, then the number signed
+                    # by the key the all-code makes (crypt.rs `duress_key`, `forgetting`). A NodeKey applied
+                    # by hand is refused now, so nothing here writes one.
+                    nonce=$(api POST /v1/forget -H 'Content-Type: application/json' --data "{\"id\":\"$id\"}" | field nonce) || fail "the cluster gave no number to forget the machine's key with"
+                    python3 - "$id" "$nonce" "$all" "$work" <<'PY' >"$work/forget.json" || fail "the cluster's duress code did not sign the forget"
+import hashlib, hmac, json, subprocess, sys
+
+id, nonce, code, work = sys.argv[1:5]
+prk = hmac.new(b"kith-lock duress", bytes.fromhex(code.replace("-", "")), hashlib.sha256).digest()
+seed = hmac.new(prk, b"sign\x01", hashlib.sha256).digest()
+with open(f"{work}/duress.der", "wb") as der:
+    der.write(bytes.fromhex("302e020100300506032b657004220420") + seed)
+subprocess.run(["openssl", "pkey", "-inform", "DER", "-in", f"{work}/duress.der", "-out", f"{work}/duress.pem"], check=True)
+with open(f"{work}/forget.txt", "wb") as text:
+    text.write(b"kith-forget " + id.encode() + b" " + bytes.fromhex(nonce))
+subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", f"{work}/duress.pem", "-rawin", "-in", f"{work}/forget.txt", "-out", f"{work}/forget.sig"], check=True)
+print(json.dumps({"id": id, "nonce": nonce, "signature": open(f"{work}/forget.sig", "rb").read().hex()}))
+PY
+                    api POST /v1/forget -H 'Content-Type: application/json' --data-binary "@$work/forget.json" >/dev/null
                     hears beta2 'kithd: the cluster has forgotten the key of this node'
                     sleep 5
                     ! key | grep -q '"wrapped"' || fail "the machine gave the cluster the key it had forgotten"
