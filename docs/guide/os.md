@@ -652,7 +652,8 @@ other answer is asked again, never taken as no. The last question says whether t
 encrypted, so the answer is seen before the disk is written.
 
 The disk it was started from is never listed. A removable disk is installed on when named, but
-`only` never means one. The disk's size is read again just before it is written, and a disk of
+`only` never means one. A disk whose sectors are not 512 bytes (a 4Kn disk, say) is refused by
+name before anything on it is erased: kith OS does not start from one. The disk's size is read again just before it is written, and a disk of
 another size, or a disk named by serial that now gives another, writes nothing; nor does a
 name not typed twice the same. It then copies kith OS to
 the disk, reads it back to check, and powers off: take the stick out and start it.

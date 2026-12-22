@@ -1276,6 +1276,7 @@ mod tests {
             model: String::new(),
             serial: String::new(),
             removable: false,
+            logical_block: 512,
         }];
         let (_, config) = crate::install::plan(&told, &disks, 300 << 20, 1 << 20).unwrap();
         assert!(crate::init::configured(&config).1.contains(&"--mesh".to_string()));

@@ -533,6 +533,7 @@ mod tests {
             model: String::new(),
             serial: serial.into(),
             removable: false,
+            logical_block: 512,
         }
     }
 

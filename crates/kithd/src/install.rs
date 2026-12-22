@@ -44,6 +44,9 @@ pub struct Disk {
     pub serial: String,
     /// A stick or a card reader (`removable` in sysfs): never the disk `only` means.
     pub removable: bool,
+    /// The logical sector size, in bytes (`queue/logical_block_size`): kith OS is written for 512;
+    /// 0 where the disk says nothing.
+    pub logical_block: u64,
 }
 
 impl std::fmt::Display for Disk {
@@ -83,6 +86,7 @@ pub fn disks(sys: &Path, booted: Option<&str>) -> Vec<Disk> {
                 model: said(&entry.path(), "device/model"),
                 serial: serial(&entry.path()),
                 removable: said(&entry.path(), "removable") != "0",
+                logical_block: said(&entry.path(), "queue/logical_block_size").parse().unwrap_or(0),
                 name,
                 bytes,
             })
@@ -300,6 +304,17 @@ pub fn plan(answers: &Answers, disks: &[Disk], image: u64, room: u64) -> Result<
             _ => format!("no disk {name} to install on; there is: {}", listed()),
         })?,
     };
+    // (Refused before anything is erased: kith OS's partition table is laid out for 512-byte
+    // sectors, and on a disk of others it would not be found, the install said done.)
+    match disk.logical_block {
+        512 => {}
+        0 => return Err(format!("{disk}: its sector size cannot be read, so kith OS cannot be written to it")),
+        bytes => {
+            return Err(format!(
+                "{disk} has {bytes}-byte sectors: kith OS is written for 512-byte sectors, and would not start from it"
+            ));
+        }
+    }
     if let Some(size) = answers.size.filter(|size| *size != disk.bytes) {
         return Err(format!(
             "{disk} is not the disk that was named: that one held {size} bytes. This kernel names the disks otherwise"
@@ -611,6 +626,7 @@ pub fn config_image(image: &File, yaml: &str) -> Result<String, String> {
         model: String::new(),
         serial: wanted.strip_prefix("serial:").unwrap_or_default().trim().into(),
         removable: false,
+        logical_block: 512,
     };
     let (_, config) = plan(&answers, &[stand_in], length, room)?;
     put_config(image, at, room, &config)?;
@@ -1292,6 +1308,7 @@ mod tests {
             model: "Test".into(),
             serial: String::new(),
             removable: false,
+            logical_block: 512,
         }
     }
 
@@ -1719,6 +1736,43 @@ mod tests {
         assert!(told.is_ok(), "{told:?}");
         // Disk, Name, Address, Join (its address and its token), Encryption, Erase: fb::STOPS.
         assert_eq!(stops, [0, 1, 2, 3, 3, 4, 5]);
+    }
+
+    /// A disk whose logical sectors are not 512 bytes, or whose size of them cannot be read, is
+    /// refused by the plan, which names the sector size, before anything on it is erased: kith
+    /// OS's table is laid out for 512 (a 4Kn disk would boot to nothing, and say it installed).
+    #[test]
+    fn a_disk_of_other_than_512_byte_sectors_is_refused_by_the_plan() {
+        let mut big = disk("sda", 8);
+        big.logical_block = 4096;
+        let why = plan(&answers("disk: sda\n").unwrap(), std::slice::from_ref(&big), 300 << 20, 1 << 20).unwrap_err();
+        assert!(why.contains("4096"), "{why}");
+        let mut unknown = disk("sdb", 8);
+        unknown.logical_block = 0;
+        let why = plan(&answers("disk: sdb\n").unwrap(), std::slice::from_ref(&unknown), 300 << 20, 1 << 20).unwrap_err();
+        assert!(why.contains("sector"), "{why}");
+        let mut usual = disk("sdc", 8);
+        usual.logical_block = 512;
+        assert!(plan(&answers("disk: sdc\n").unwrap(), std::slice::from_ref(&usual), 300 << 20, 1 << 20).is_ok());
+    }
+
+    /// The sector size is read from the disk's own queue file, where the kernel says it.
+    #[test]
+    fn disks_read_the_logical_sector_size_from_sysfs() {
+        let dir = std::env::temp_dir().join(format!("kith-install-sys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, queue) in [("sda", Some("4096")), ("sdb", None)] {
+            let block = dir.join(name);
+            std::fs::create_dir_all(block.join("queue")).unwrap();
+            std::fs::write(block.join("size"), "16777216\n").unwrap();
+            if let Some(queue) = queue {
+                std::fs::write(block.join("queue/logical_block_size"), format!("{queue}\n")).unwrap();
+            }
+        }
+        let found = disks(&dir, None);
+        let size = |name: &str| found.iter().find(|disk| disk.name == name).unwrap().logical_block;
+        assert_eq!((size("sda"), size("sdb")), (4096, 0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A disk image of 64 sectors with a GPT whose third partition is `config`, 4 sectors at sector 40.
@@ -2156,6 +2210,7 @@ mod mesh_answer {
             name: "sda".into(),
             bytes: 8 << 30,
             removable: false,
+            logical_block: 512,
             model: String::new(),
             serial: String::new(),
         }];
