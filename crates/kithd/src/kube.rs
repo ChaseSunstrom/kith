@@ -1625,6 +1625,39 @@ fn merged(have: &mut Value, items: Vec<Value>, by: &str) {
 // ponytail: one budget for the whole patch; per-copy limits if a real patch ever meets these.
 const PATCH_OPS: usize = 256;
 const PATCH_COPY_BYTES: usize = 16 << 20;
+/// How many levels a patch's value may nest from the root: serde_json's parse limit, which the
+/// recursive walks of a value elsewhere (to_string, clone, drop) are safe at.
+const PATCH_DEPTH: usize = 128;
+
+/// How many levels `value` nests below itself, walked without recursion and no further than
+/// `cap`, so the walk of a value is bounded as the value is.
+fn nesting(value: &Value, cap: usize) -> usize {
+    let (mut deepest, mut stack) = (0, vec![(value, 0)]);
+    while let Some((value, level)) = stack.pop() {
+        if level > deepest {
+            deepest = level;
+            if deepest > cap {
+                break;
+            }
+        }
+        match value {
+            Value::Object(map) => stack.extend(map.values().map(|child| (child, level + 1))),
+            Value::Array(items) => stack.extend(items.iter().map(|child| (child, level + 1))),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// Refuses `value` put at `pointer` if it would nest past [`PATCH_DEPTH`] levels from the root,
+/// before it is built, copied or dropped.
+fn too_deep(pointer: &str, value: &Value) -> Result<(), String> {
+    let steps = pointer.matches('/').count();
+    if steps + nesting(value, PATCH_DEPTH) > PATCH_DEPTH {
+        return Err(format!("{pointer}: the value would nest past {PATCH_DEPTH} levels"));
+    }
+    Ok(())
+}
 
 /// RFC 6902's operations applied in order to a copy of `live`, which is what comes back. One
 /// that fails (a `test` not so, a path not there, a pointer not written as one) refuses the
@@ -1655,9 +1688,14 @@ fn json_patch(live: &Value, ops: &Value) -> Result<Value, String> {
                 .ok_or_else(|| format!("{kind} {pointer}: needs a from"))
         };
         match kind {
-            "add" => insert(&mut doc, pointer, value()?)?,
+            "add" => {
+                let value = value()?;
+                too_deep(pointer, &value)?;
+                insert(&mut doc, pointer, value)?;
+            }
             "replace" => {
                 let value = value()?;
+                too_deep(pointer, &value)?;
                 *find(&mut doc, pointer)? = value;
             }
             "remove" => drop(take(&mut doc, pointer)?),
@@ -1669,6 +1707,7 @@ fn json_patch(live: &Value, ops: &Value) -> Result<Value, String> {
             }
             "copy" => {
                 let made = find(&mut doc, source()?)?;
+                too_deep(pointer, made)?;
                 copied += made.to_string().len();
                 if copied > PATCH_COPY_BYTES {
                     return Err(format!(
@@ -1685,6 +1724,7 @@ fn json_patch(live: &Value, ops: &Value) -> Result<Value, String> {
                     return Err(format!("move {pointer}: {from} is above it"));
                 }
                 let moved = take(&mut doc, from)?;
+                too_deep(pointer, &moved)?;
                 insert(&mut doc, pointer, moved)?;
             }
             other => return Err(format!("{other}: not one of add, remove, replace, move, copy, test")),
@@ -4064,6 +4104,24 @@ spec: {role: writer, subjects: [carol]}
             .map(|n| json!({ "op": "copy", "from": "/big", "path": format!("/c{n}") }))
             .collect();
         assert!(json_patch(&live, &Value::Array(copies)).is_err_and(|e| e.contains("copies")));
+    }
+
+    /// Each operation adds one small level under the last, so no value is near serde's parse
+    /// limit, but the document nests one level deeper each time: past [`PATCH_DEPTH`] the patch is
+    /// refused, before anything deeper is built, copied or dropped (each of which recurses).
+    #[test]
+    fn json_patch_bounds_how_deep_its_values_nest() {
+        let mut ops = vec![json!({ "op": "add", "path": "/a", "value": {} })];
+        let mut pointer = "/a".to_string();
+        for _ in 0..200 {
+            ops.push(json!({ "op": "add", "path": pointer, "value": { "d": {} } }));
+            pointer.push_str("/d");
+        }
+        let got = json_patch(&json!({}), &Value::Array(ops.clone()));
+        assert!(got.as_ref().is_err_and(|e| e.contains("levels")), "{got:?}");
+        // The first operations, not yet past the bound, are fine.
+        let ok = json_patch(&json!({}), &Value::Array(ops[..100].to_vec()));
+        assert!(ok.is_ok(), "{ok:?}");
     }
 
     #[test]
