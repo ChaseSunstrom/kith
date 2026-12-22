@@ -185,9 +185,6 @@ impl Containers {
         }
         let wants = wanted(query)?;
         let (stream, mut out) = hijacked(reader, tty(&doc))?;
-        if out.start().is_err() {
-            return Ok(());
-        }
         let name = name_of(&doc).to_string();
         let st = state(&doc);
         let mut doc = doc;
@@ -202,13 +199,19 @@ impl Containers {
         // (the runs before this one are not sent again). `logs` sends what the read gives, now. A read
         // that fails keeps no place, and the tap reads from Tail(0) at its first read that works.
         let mut tap = (!created).then(|| self.tap(&doc, wants, if logs { LogFrom::Start } else { LogFrom::Tail(0) }));
-        if let Some(early) = tap.as_mut().filter(|_| !st.running) {
-            let (backlog, _) = early.poll(&*self.store);
-            if logs {
-                for (piece, data) in backlog {
-                    if out.put(piece, &data).is_err() {
-                        return Ok(());
-                    }
+        // A start -a client can replace the Job as soon as it reads
+        // 101. Establish both log positions before announcing readiness.
+        let backlog = match tap.as_mut() {
+            Some(early) if !st.running => early.poll(&*self.store).0,
+            _ => Vec::new(),
+        };
+        if out.start().is_err() {
+            return Ok(());
+        }
+        if logs {
+            for (piece, data) in backlog {
+                if out.put(piece, &data).is_err() {
+                    return Ok(());
                 }
             }
         }

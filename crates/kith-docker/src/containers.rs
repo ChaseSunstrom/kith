@@ -1381,7 +1381,7 @@ fn rfc3339(secs: i64) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, atomic::AtomicBool};
 
     /// The store the tests look at: documents by "Kind/namespace/name".
     #[derive(Default, Clone)]
@@ -2055,24 +2055,29 @@ mod tests {
         out: Arc<Mutex<[Vec<u8>; 2]>>,
         session: Mutex<Option<Session>>,
         ran: Ran,
-        /// Pauses the next Job that is written (a restart deletes the Job, then writes the new one).
-        pause_job: Arc<Mutex<Option<Duration>>>,
+        /// Hold a replacement Job until the attach has seen its parked Workload.
+        pause_job: Arc<AtomicBool>,
         /// How many log reads were made.
         reads: Arc<AtomicU64>,
     }
 
     impl Store for Live {
         fn get(&self, key: &str) -> Result<Option<Value>, String> {
-            self.mem.get(key)
+            let doc = self.mem.get(key)?;
+            if key.starts_with("Workload/") && doc.is_some() {
+                self.pause_job.store(false, Ordering::SeqCst);
+            }
+            Ok(doc)
         }
         fn list(&self, kind: &str, namespace: &str) -> Result<Vec<Value>, String> {
             self.mem.list(kind, namespace)
         }
         fn apply(&self, doc: Value) -> Result<(), String> {
             if doc["kind"] == "Job" {
-                let pause = self.pause_job.lock().unwrap().take();
-                if let Some(pause) = pause {
-                    std::thread::sleep(pause);
+                let until = Instant::now() + Duration::from_secs(10);
+                while self.pause_job.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < until, "attach never observed the parked Workload");
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
             self.mem.apply(doc)
@@ -2122,7 +2127,7 @@ mod tests {
         c: Containers,
         out: Arc<Mutex<[Vec<u8>; 2]>>,
         ran: Ran,
-        pause_job: Arc<Mutex<Option<Duration>>>,
+        pause_job: Arc<AtomicBool>,
         reads: Arc<AtomicU64>,
     }
 
@@ -2133,7 +2138,7 @@ mod tests {
             Arc::new(Mutex::new([Vec::new(), Vec::new()])),
             Arc::new(Mutex::new(Vec::new())),
         );
-        let (pause_job, reads) = (Arc::new(Mutex::new(None)), Arc::new(AtomicU64::new(0)));
+        let (pause_job, reads) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let store = Live {
             mem: mem.clone(),
             out: out.clone(),
@@ -2391,9 +2396,8 @@ mod tests {
         assert_eq!(unframe(after_head(&raw)), [(1, "again\n".to_string())]);
     }
 
-    /// A finished Job starts again while an attach waits for its start, and the new Job is written
-    /// after a pause: the Workload parked in the meantime is not the start, so the attach follows the
-    /// new Job and sends its run.
+    /// A client may restart the Job as soon as it receives 101. The old
+    /// cursor must be ready then, and the parked Workload is not the start.
     #[test]
     fn attach_waiting_while_a_job_is_restarted_sends_the_new_run() {
         let rig = live(None);
@@ -2412,23 +2416,61 @@ mod tests {
         let mut job = rig.mem.get("Job/docker/once").unwrap().unwrap();
         job["status"] = json!({"state": "succeeded"});
         rig.mem.apply(job).unwrap();
-        *rig.pause_job.lock().unwrap() = Some(Duration::from_millis(800));
-        let (c, mem, out) = (&rig.c, rig.mem.clone(), rig.out.clone());
-        let (_, raw) = std::thread::scope(|scope| {
-            let starter = scope.spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
-                assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
-                out.lock().unwrap()[0].extend(b"again\n");
-                std::thread::sleep(Duration::from_millis(400));
-                let mut job = mem.get("Job/docker/once").unwrap().unwrap();
-                job["status"] = json!({"state": "succeeded"});
-                mem.apply(job).unwrap();
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::io::BufRead as _;
+        use std::os::fd::AsFd;
+
+        rig.pause_job.store(true, Ordering::SeqCst);
+        let (client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let c = &rig.c;
+        std::thread::scope(|scope| {
+            // Block the old log read. Even a fast client cannot have
+            // received permission to restart yet.
+            let held = rig.out.lock().unwrap();
+            let attach = scope.spawn(move || {
+                let mut reader = BufReader::new(Clocked {
+                    stream: server,
+                    until: Instant::now() + Duration::from_secs(60),
+                });
+                c.stream(
+                    "POST",
+                    "/containers/once/attach",
+                    "stream=1&stdout=1&stderr=1",
+                    b"",
+                    &mut reader,
+                )
+                .unwrap()
+                .unwrap();
             });
-            let got = streamed(c, "POST", "/containers/once/attach?stream=1&stdout=1&stderr=1", "", b"");
-            starter.join().unwrap();
-            got
+            let mut client = BufReader::new(client);
+            let until = Instant::now() + Duration::from_secs(10);
+            while rig.reads.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < until, "attach never tried the old log");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let early = poll(
+                &mut [PollFd::new(client.get_ref().as_fd(), PollFlags::POLLIN)],
+                PollTimeout::ZERO,
+            )
+            .unwrap();
+            drop(held);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(client.read_line(&mut head).unwrap(), 0);
+            }
+            assert!(head.starts_with("HTTP/1.1 101"));
+            assert_eq!(call(c, "POST", "/containers/once/start", "").0, 204);
+            rig.out.lock().unwrap()[0].extend(b"again\n");
+            let mut job = rig.mem.get("Job/docker/once").unwrap().unwrap();
+            job["status"] = json!({"state": "succeeded"});
+            rig.mem.apply(job).unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).unwrap();
+            attach.join().unwrap();
+            assert_eq!(early, 0, "101 escaped before the old log cursor was established");
+            assert_eq!(unframe(&raw), [(1, "again\n".to_string())]);
         });
-        assert_eq!(unframe(after_head(&raw)), [(1, "again\n".to_string())]);
     }
 
     /// `logs=1` with `stream=1` on a stopped container reads its log before the wait for the start:

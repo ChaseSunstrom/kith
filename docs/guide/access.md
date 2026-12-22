@@ -192,12 +192,19 @@ The admin's passphrase, which signs this change:
 
 In a script, give the passphrase as one line on stdin, and each manifest as a file: with `apply -f -`
 stdin holds the manifest, and the change is refused. A cluster with no admin's key yet gets one with
-`kith admin key`, once. `kith logs` of a unit on another node than the one you call is refused under
-`required`: call the node it runs on.
+`kith admin key`, once. Under `required`, `kith logs` of a unit on
+another node than the one you call asks for the passphrase as well, at a node's socket and over
+`--server`: that node gives the output only for the admin's signature, made for it alone. `kubectl logs` and
+`exec`, a replica's restart (`kubectl delete pod`), `volume get`, `volume put` and `image scan` of another
+node's things are still refused there: call that node. On an open cluster `kith --server` asks for the passphrase only for
+a change of [who signs](#signed-writes-specsigning-required-and-open).
 
 The node needs this version too: an older one never asks for the signature, and the change is refused as
-unsigned (`kith` says so). The audit log has a `signed` line for each signature, with the identity it
-came under and whether it held. While the cluster is `open`, one that does not hold counts for nothing:
+unsigned (`kith` says so). The audit log has a `signed` line for each signature with the identity it
+came under and whether it held. Of the ones `kith logs` sends for another node, each that does not hold has
+its line, and those that do have one a minute for each identity, unit and signer, with how many came since
+the last. An identity that reads more than 32 units in a minute has one line for the rest, and past 256 in
+all the rest share one under `several callers`. While the cluster is `open`, one that does not hold counts for nothing:
 the Roles decide.
 
 ### Contexts: a name for a cluster
@@ -318,6 +325,15 @@ with no signature. A change of status is not one, and is kept, but for one that 
 Node's certificate or raft id: that is refused too. A refused write changes
 nothing and is audited. To make a change under `required`, sign it as a change with the
 admin's key; or set `spec.signing: open` first, and back after.
+
+**Turning it on.** Set the admin's key once with `kith admin key`, then `kith apply` the Cluster with
+that `adminKey` and `signing: required`, on a node or with `--server`. A change of `spec.signing`, either
+way, and of a key that is set is taken only signed with the key that is there, on an open cluster too:
+`kith` asks for its passphrase, and for no other change to an open cluster (through a node that has not
+caught up, and cannot say how the cluster is set, it asks too: an empty line sends the change unsigned).
+With no key set, no passphrase or another one it says so, and nothing changes. A rollback of the Cluster
+first says what it does to the key and to `signing`, as the node you call tells it. `kith admin key` on a cluster that has a key asks for the
+new passphrase, then for the one until now.
 
 What the cluster writes for itself is signed by the node's own key and held to what it comes
 from: a Release's or a Source's renders, a fetched package, a rolling update's cordon, a

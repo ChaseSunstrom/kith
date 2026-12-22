@@ -80,6 +80,47 @@ join token": update the joiner first.)
   ends up on all three. It does not show lying disks, torn writes, a lossy network or real
   hardware.
 
+### When a voter returns
+
+**A returning machine can still act on old rights until it catches up.**
+With required signing, a control node compares access records and Node identities
+with its other voters after restart or a long loss of contact. This check gives
+a warning. Requests, replication, snapshot installation, leader work and worker
+views continue. Two healthy voters can still serve while the third is under repair.
+
+Run `kith node status` on the returning host. A message saying **not current**
+names any voter that has yet to answer or explains what differed. The daemon
+also logs the warning. A laptop asking for signing status gets `current: false`
+while confirmation is pending. A brief delay can mean another voter is still
+applying the log. An older voter can also lack the comparison route. Update
+one voter at a time. Keep `continuity.json` with the matching state during a
+restore. The first copy of a store still needs a trusted source.
+
+If a warning persists, compare live Nodes and access rules with independent
+records on a trusted machine. Check names, certificates, trust settings and
+the signed voter list. Keep a suspect machine isolated until you can account
+for the difference. Restore contact with a voter under repair. If a voter is
+gone for good, use the normal signed change to the complete voter list.
+
+If a voter rejoins with a different key, check the replacement's identity
+independently. **Sign the complete voter list again** after the replacement
+has joined, even if the names stayed the same. The returning voter still
+compares with the other machines whose keys it remembers.
+
+If every previous voter key changed, that machine has no independent
+confirmation left. Check the new membership and access rules against trusted
+records. With a healthy trusted majority, follow the node replacement steps
+above to rejoin the affected machine from that majority. If you cannot
+establish a trusted majority, recover from a trusted whole-cluster backup
+as described in the [OS guide](os.md).
+
+After changing existing access rules or deleting an access resource or Node,
+`kith` asks the daemon to check the result on the machines it knows.
+**Write succeeded** means the change already committed. If the report names a
+machine, check that machine independently before relying on a withdrawal.
+Repeating the write cannot establish what a disconnected machine has seen.
+A compromised daemon can omit a machine or give a false account of the replies.
+
 ### Where work runs
 
 - The leader places each Workload replica on a node with room (`resources`), matching its

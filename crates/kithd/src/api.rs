@@ -92,6 +92,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/signing", get(crate::access_sign::signing))
         .route("/v1/watch", get(watch))
         .route("/v1/resources", get(list))
+        .route("/v1/access-readback", post(crate::continuity::readback::check))
         .route("/v1/resources/{*key}", get(get_one).delete(delete))
         .route("/v1/history/{*key}", get(history))
         .route("/v1/rollback/{*key}", post(rollback))
@@ -410,7 +411,11 @@ pub(crate) fn unheld(rights: Vec<Right>, store: &Store, may: impl Fn(&Right) -> 
 
 /// A refusal, with the reason, unless `caller` has each of `rights`. The refusal goes in
 /// the audit log.
-fn allowed(shared: &Shared, caller: &Caller, rights: impl FnOnce(&Store) -> Vec<Right>) -> Result<(), ApiError> {
+pub(crate) fn allowed(
+    shared: &Shared,
+    caller: &Caller,
+    rights: impl FnOnce(&Store) -> Vec<Right>,
+) -> Result<(), ApiError> {
     let (refused, stored) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let grants = Grants::of(caller, &state.store);
@@ -1457,10 +1462,16 @@ async fn logs(
     Extension(caller): Extension<Caller>,
     Path(key): Path<String>,
     Query(options): Query<LogOptions>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
 ) -> Reply<serde_json::Value> {
     // What a unit wrote is read by who may read the resource that runs it.
     permit_key(&shared, &caller, Verb::Get, &key)?;
-    output(&shared, &caller, &key, &options).await
+    let there = headers.get(crate::access_sign::THERE).map(|header| {
+        let path = uri.path_and_query().map_or(uri.path(), |path| path.as_str());
+        (header.to_str().unwrap_or_default(), kith_api::logs_there(path))
+    });
+    output_there(&shared, &caller, &key, &options, there).await
 }
 
 /// Which of `ids` has the log file of `logs` written to last, on either stream; none when none has a file.
@@ -1481,6 +1492,19 @@ pub(crate) async fn output(
     key: &str,
     options: &LogOptions,
 ) -> Reply<serde_json::Value> {
+    output_there(shared, caller, key, options, None).await
+}
+
+/// [`output`], where another node has it asked for with `there` under `spec.signing: required`: the
+/// signature the caller made for that node, and the path it is over.
+async fn output_there(
+    shared: &Arc<Shared>,
+    caller: &Caller,
+    key: &str,
+    options: &LogOptions,
+    there: Option<(&str, String)>,
+) -> Reply<serde_json::Value> {
+    let signed = there.filter(|_| crate::access_sign::requires(shared));
     // A replica that runs on another node: its output is there.
     let elsewhere = shared.cluster.as_ref().filter(|_| !options.here).and_then(|cluster| {
         let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -1512,11 +1536,15 @@ pub(crate) async fn output(
         };
         // (That node, and no other at its address: the output of a unit may hold secrets.)
         let client = cluster.to(&there).map_err(|e| ApiError::Store(Error::Io(e)))?;
-        let asked = crate::access_sign::pass_on(client.get(url))
-            .header(crate::access::FOR, caller.to_string())
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await;
+        let call = match &signed {
+            Some((header, path)) => {
+                let call = client.get(format!("https://{}{path}", there.address));
+                crate::access_sign::pass_on_there(shared, caller, call, (&node, key), path, header)
+                    .map_err(ApiError::Refused)?
+            }
+            None => crate::access_sign::pass_on(client.get(url)).header(crate::access::FOR, caller.to_string()),
+        };
+        let asked = call.timeout(std::time::Duration::from_secs(10)).send().await;
         let answer = passed_on_answer(asked, &format!("{key} replica {}", options.replica), &node)?;
         return answer.json().await.map(Json).map_err(failed);
     }

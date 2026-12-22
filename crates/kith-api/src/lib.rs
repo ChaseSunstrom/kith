@@ -121,6 +121,16 @@ pub fn passed_on(method: &str, path: &str) -> bool {
     }
 }
 
+/// The header with the signature `kith logs` makes for the node a unit runs on, where that is not the node
+/// it asks: `x-kith-signed` there, over [`logs_there`].
+pub const SIGNED_THERE: &str = "x-kith-signed-there";
+
+/// The path a node asks another for the output that `path` asks it for.
+pub fn logs_there(path: &str) -> String {
+    let and = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{and}here=true")
+}
+
 /// Does the admin's signature go with `method` `path` over an Identity's connection (`kith --server`)?
 /// Only with a change that a log entry carries as it was signed, whose nonce every node then keeps, and
 /// with a restore. A signature is for every node, so on any other route a taken node that was sent one
@@ -227,21 +237,32 @@ pub struct KindInfo {
     generated: fn() -> Value,
 }
 
-impl KindInfo {
-    /// JSON Schema of a whole resource of this kind, out of `v1.schema.json`.
-    pub fn schema(&self) -> Value {
-        // ponytail: the whole file is read for each call (about 60 KB; the web UI asks for every
-        // kind in one request). Read it once into a `OnceLock` if that ever shows in a profile: it
-        // would then stay in memory, which is why it is not.
-        let all: Value = serde_json::from_str(SCHEMAS).expect("the tests read v1.schema.json");
-        let mut schema = all["kinds"][self.kind].clone();
+/// A request can read many kinds from one parse of the built-in schemas.
+/// The first lookup parses the catalogue. Dropping it releases the whole tree.
+#[derive(Default)]
+pub struct Schemas(std::cell::OnceCell<Value>);
+
+impl Schemas {
+    /// Return an independent schema, including the definitions it references.
+    pub fn get(&self, kind: &KindInfo) -> Value {
+        let all = self
+            .0
+            .get_or_init(|| serde_json::from_str(SCHEMAS).expect("the tests read v1.schema.json"));
+        let mut schema = all["kinds"][kind.kind].clone();
         // With the definitions it uses, and the ones those use.
         let mut defs = serde_json::Map::new();
-        reach(&schema, &all, &mut defs);
+        reach(&schema, all, &mut defs);
         if !defs.is_empty() {
             schema["$defs"] = defs.into();
         }
         schema
+    }
+}
+
+impl KindInfo {
+    /// JSON Schema of a whole resource of this kind, out of `v1.schema.json`.
+    pub fn schema(&self) -> Value {
+        Schemas::default().get(self)
     }
 
     /// The same, made from the code: what `v1.schema.json` is written from and held to.

@@ -1,4 +1,4 @@
-//! Several kithd on one machine, as a cluster. Opt-in like the other e2e tests:
+//! Several kithd on one machine, as a cluster. Include the opt-in cases with
 //!
 //! ```sh
 //! KITH_E2E=1 cargo test -p kithd --test cluster
@@ -10,6 +10,12 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::unique;
+
+// Cargo sets the test attribute at build time. A separately invoked binary
+// (including --ignored) still needs the explicit opt-in at run time.
+fn require_e2e() {
+    assert!(std::env::var_os("KITH_E2E").is_some(), "set KITH_E2E=1");
+}
 
 /// How many times its base a deadline is given: the 1-minute load average over the CPU count,
 /// at least 1 and at most 4 (a host loaded past that is not waited on for ever).
@@ -245,12 +251,10 @@ fn status_without_certificate(address: &str, path: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn nodes_join_over_mutual_tls() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "join";
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -729,12 +733,10 @@ fn files_holding(dir: &Path, texts: &[&str]) -> Vec<std::path::PathBuf> {
     found
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn the_store_survives_its_leader() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "raft";
     let mut alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -1344,12 +1346,10 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_memb
     });
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_blob_put_on_one_node_is_held_by_two_and_read_through_any() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "blob";
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -1420,12 +1420,10 @@ fn a_blob_put_on_one_node_is_held_by_two_and_read_through_any() {
     assert!(code != 0, "{err}");
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_backup_of_a_volume_is_held_by_two_nodes_and_restored_through_another() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "backup";
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -1474,12 +1472,10 @@ fn a_backup_of_a_volume_is_held_by_two_nodes_and_restored_through_another() {
     assert!(code != 0 && err.contains("no such backup"), "{err}");
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn volume_files_go_in_and_come_out_through_another_node() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "volume-files";
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -1578,12 +1574,10 @@ fn volume_files_go_in_and_come_out_through_another_node() {
     assert!(!data.join(".kith-put").exists());
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn relays_reach_the_node_they_name() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "relays";
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -1638,12 +1632,10 @@ fn relays_reach_the_node_they_name() {
     assert!(!gamma.dir.join("state/volumes/default/data").exists());
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn replicas_move_round_trip_syncs_the_latest_files() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "volume-move";
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("one voter", || {
@@ -1679,12 +1671,10 @@ fn replicas_move_round_trip_syncs_the_latest_files() {
     assert!(has(&alpha, "back"));
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_volumes_replica_has_its_files_and_takes_over_when_its_node_is_lost() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "replica";
     let mut alpha = Node::start(test, "alpha", &["--lost-after", "3"]);
     wait_for("alpha to list itself", || {
@@ -1743,12 +1733,10 @@ fn a_volumes_replica_has_its_files_and_takes_over_when_its_node_is_lost() {
 /// A worker (`spec.trust`, said by whoever made its join token) never votes however much of
 /// the store it has, a control node made one stops, the CA key stays where the cluster was
 /// started, and the last control node is not made a worker.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn ca_key_stays_with_the_control_nodes_and_a_worker_never_votes() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "trust";
     let mut alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -1917,6 +1905,81 @@ fn admin_key() -> ring::signature::Ed25519KeyPair {
     ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap()
 }
 
+/// `kith apply` turns signing on with the passphrase `kith admin key` was given, and kithd takes that
+/// signature: no passphrase or another changes nothing, and no other change to the open cluster asks for one.
+#[test]
+fn kith_apply_turns_signing_on_with_the_admins_passphrase() {
+    use std::io::Write;
+    let alpha = Node::start("kith_turns_signing_on", "alpha", &[]);
+    wait_for("alpha to list itself", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    // (`setsid`: with no terminal to ask at, the passphrase is read from stdin.)
+    let typed = |args: &[&str], passphrase: &str| {
+        let mut kith = Command::new("setsid")
+            .arg("--wait")
+            .arg(Path::new(env!("CARGO_BIN_EXE_kithd")).with_file_name("kith"))
+            .args(args)
+            .current_dir(&alpha.dir)
+            .env("KITH_SOCKET", "kithd.sock")
+            .env_remove("KITH_STORE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // (One that asks for none may be gone before it is written.)
+        let _ = kith.stdin.take().unwrap().write_all(passphrase.as_bytes());
+        let out = kith.wait_with_output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8_lossy(&said).into_owned())
+    };
+    let file = |kind: &str, name: &str, spec: serde_json::Value| {
+        let text = serde_json::json!({ "apiVersion": "kith.dev/v1", "kind": kind, "metadata": { "name": name }, "spec": spec });
+        std::fs::write(alpha.dir.join("file.yaml"), text.to_string()).unwrap();
+    };
+    let apply = ["apply", "-f", "file.yaml"];
+    let cluster = || -> serde_json::Value {
+        let shown = alpha.ok(&["get", "cluster/home", "-o", "json"]);
+        serde_json::from_str::<serde_json::Value>(&shown).unwrap()["spec"].take()
+    };
+    file("Cluster", "home", serde_json::json!({}));
+    alpha.ok(&apply);
+    let (done, said) = typed(&["admin", "key"], "correct horse\n");
+    assert!(done, "{said}");
+    let key = cluster()["adminKey"].as_str().expect("the key is set").to_string();
+    // The same Cluster, and anything else, asks for nothing.
+    file(
+        "Cluster",
+        "home",
+        serde_json::json!({ "adminKey": key, "signing": "open" }),
+    );
+    let (done, said) = typed(&apply, "");
+    assert!(done, "{said}");
+    file("ConfigMap", "c", serde_json::json!({ "data": { "a": "b" } }));
+    let (done, said) = typed(&apply, "");
+    assert!(done, "{said}");
+
+    file(
+        "Cluster",
+        "home",
+        serde_json::json!({ "adminKey": key, "signing": "required" }),
+    );
+    for (passphrase, why) in [("", "no passphrase was given"), ("another\n", "is not the one")] {
+        let (done, said) = typed(&apply, passphrase);
+        assert!(!done && said.contains(why), "{said}");
+        assert_eq!(cluster()["signing"], "open");
+    }
+    let (done, said) = typed(&apply, "correct horse\n");
+    assert!(done, "{said}");
+    assert_eq!(cluster()["signing"], "required");
+    file("ConfigMap", "c", serde_json::json!({ "data": { "a": "c" } }));
+    let (done, said) = typed(&apply, "");
+    assert!(!done && said.contains("no passphrase was given"), "{said}");
+    let (done, said) = typed(&apply, "correct horse\n");
+    assert!(done, "{said}");
+}
+
 /// Under the Cluster's `spec.signing: required` a node's word for who asked stands only with
 /// their signature, made for the node it reaches (docs/adr-taken-node.md). The test plays a
 /// taken beta with beta's certificate, and the admin with the key of seed [7; 32].
@@ -1957,11 +2020,16 @@ fn signed_hops_alone_stand_once_signing_is_required() {
     alpha.ok(&["apply", "-f", "cluster.yaml"]);
     let other = "ab".repeat(32);
     for (key, more) in [(key.as_str(), ", signing: required"), (other.as_str(), "")] {
-        std::fs::write(alpha.dir.join("cluster.yaml"), cluster(key, more)).unwrap();
-        let (code, _, err) = alpha.kith(&["apply", "-f", "cluster.yaml"]);
+        let signing = if more.is_empty() { "open" } else { "required" };
+        // (Of kithd itself: `kith apply` asks for the passphrase that signs it, and sends it signed.)
+        let body = serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" },
+            "spec": { "adminKey": key, "signing": signing } }]);
+        let mut curl = Command::new("curl");
+        curl.current_dir(&alpha.dir).args(["--unix-socket", "kithd.sock"]);
+        let (code, said) = ask(curl, "POST", "http://kithd/v1/apply", &[], Some(&body.to_string()));
         assert!(
-            code != 0 && err.contains("changed only by a write the admin signed"),
-            "{err}"
+            code != "200" && said.contains("changed only by a write the admin signed"),
+            "{code} {said}"
         );
     }
     // Signed at the local socket, it is; and that signature is good once.
@@ -2066,13 +2134,11 @@ fn signed_hops_alone_stand_once_signing_is_required() {
 /// to scan on beta says the image is not on beta, which only beta can know, and nothing is
 /// pulled. Under `signing: required` beta's word for a caller is refused unless the admin signed
 /// it for alpha; signed, the scan reaches alpha and says the image is not on alpha.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_scan_named_for_another_node_is_passed_on_to_it() {
     use ring::signature::KeyPair;
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let (test, signed, by) = ("scan_hop", "x-kith-signed", "x-kith-for");
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -2543,12 +2609,10 @@ fn signed_release_rollback_through_a_follower_is_taken_as_the_admins() {
 /// node that has the volume checks the signature the admin made, over the path the admin signed,
 /// and takes it as the admin's under `signing: required`. A restore whose path is not the one
 /// signed is refused where the volume is, and restores nothing.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn signed_restore_through_another_node_is_taken_under_required_signing() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     use ring::signature::KeyPair;
     let (test, signed, by) = ("signed_restore", "x-kith-signed", "x-kith-for");
     let alpha = Node::start(test, "alpha", &[]);
@@ -2758,12 +2822,10 @@ fn the_status_names_the_cluster_and_whether_writes_must_be_signed() {
 /// Role allows, and refuses it the moment the store says otherwise. The test plays the
 /// worker's part with its certificate: the container's image is one nobody serves, so the
 /// worker asks for nothing itself (e2e.rs has a container that runs as an Identity).
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_workload_runs_as_an_identity() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "runsas";
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -2881,12 +2943,10 @@ fn a_workload_runs_as_an_identity() {
 /// the ring: a plan rolls again when its OSRelease changes), and is refused, 403, any
 /// UpdatePlan write and an OSRelease of another name: to apply, get or delete (a list shows
 /// it the canary alone), the same for a name that is stored and one that is not.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn role_names_canary_only() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let alpha = Node::start("rolenames", "alpha", &[]);
     wait_for("alpha to list itself", || {
         alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
@@ -3000,12 +3060,10 @@ fn role_names_canary_only() {
 /// A worker's own units are still said to run, and what is not a worker's to write is
 /// refused on the route nodes write by, whatever its certificate is admitted to; the other
 /// node routes hand it no blob nothing on it names and no Volume it is no replica of.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_worker_writes_only_what_it_says_of_itself() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     use serde_json::json;
     let test = "wlist";
     let alpha = Node::start(test, "alpha", &[]);
@@ -3111,12 +3169,10 @@ fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
 /// no other, on its disk and in what it answers; it lets go of that Secret when the Workload
 /// leaves, comes back up from its view with no control node in reach, and follows another
 /// control node when the one it followed is gone.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn worker_holds_no_secret_that_nothing_placed_on_it_names() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "view";
     let (mine, other) = ("the-word-of-what-runs-on-the-worker", "the-word-of-what-runs-elsewhere");
     let mut alpha = Node::start(test, "alpha", &[]);
@@ -3258,12 +3314,10 @@ impl Drop for Stop {
 /// ordered. It writes no Secret and orders nothing; a plain worker is sent no host's
 /// certificate and may not start serving ingress. (In a network namespace of its own, where
 /// it may listen on ports 80 and 443.)
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let name = "ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret";
     if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
         let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
@@ -3451,12 +3505,10 @@ fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
     assert!(said.contains("kith node token --worker --ingress"), "{said}");
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_node_that_is_down_is_not_made_a_voter() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "down";
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -3493,12 +3545,10 @@ fn a_node_that_is_down_is_not_made_a_voter() {
 /// asking took any node it had not heard of, and passes this too: it keeps the asking from
 /// shutting a joiner out. That a deleted node is refused is
 /// `vouched_lets_in_a_joiner_and_not_a_deleted_node`, in cluster.rs, against voters made up.)
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn away_during_a_join_catches_up_from_the_joiner() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "away";
     let mut alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -3598,12 +3648,10 @@ fn away_during_a_join_catches_up_from_the_joiner() {
     }
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn workloads_move_off_a_lost_node() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "failover";
     // Lost is lost after ten seconds without a word, whatever smaller number is given.
     let quick = ["--lost-after", "1"];
@@ -3695,12 +3743,10 @@ fn workloads_move_off_a_lost_node() {
 /// (Behind KITH_E2E, as it starts three kithds. Nothing is pulled: the container has an image
 /// that never is, so it only says where the Workload is placed; the exec unit beside it is
 /// what runs, and writes the key it was given where the test reads it.)
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn session_survives_its_node() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     // (Lost is lost after ten seconds without a word, whatever smaller number is given.)
     const LOST_AFTER: u64 = 10;
     const RECONCILE: u64 = 5;
@@ -3810,12 +3856,10 @@ fn session_survives_its_node() {
 /// The same recipe under a planned drain of the node that has the Volume: the copy is brought up
 /// to date and handed the Volume, and the Workload starts on that node with every file written
 /// before the drain (not only those of the last sync), in seconds and not a lost-after.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn session_moves_on_a_drain_with_nothing_lost() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "session-drain";
     let mut alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -3887,12 +3931,10 @@ fn a_node_says_what_it_serves_and_a_start_without_the_flag_takes_it_off() {
     });
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_drain_moves_what_can_move_and_undrain_lets_a_replica_back() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     let test = "drain";
     let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
@@ -3973,12 +4015,10 @@ fn a_drain_moves_what_can_move_and_undrain_lets_a_replica_back() {
     });
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn node_workload_runs_on_every_matching_node() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     // (A short name: a socket's path has to fit in 107 bytes.)
     let test = "everynode";
     let alpha = Node::start(test, "alpha", &[]);
@@ -4076,12 +4116,10 @@ fn node_workload_runs_on_every_matching_node() {
 /// A node that joins as one that roams (a laptop): the cluster is told its mesh key as it
 /// joins and writes it down at its mesh address, it is told who to call, and the store then
 /// comes to it over the mesh, not at the address it happened to join from.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn roaming_node_is_sent_the_store_over_the_mesh() {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return;
-    }
+    require_e2e();
     if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
         let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
         if !unshare(&["true"]).is_ok_and(|status| status.success()) {
@@ -4162,6 +4200,7 @@ fn roaming_node_is_sent_the_store_over_the_mesh() {
 /// A node that joined over the LAN (no mesh in its join) and has the mesh on, serving on every
 /// address: once it says its key the leader records it at its mesh address (its LAN one kept
 /// beside), and the store goes on coming to it, now over the mesh.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn mesh_address_of_a_lan_joined_node() {
     // (Straight to stderr: the test harness keeps what eprintln! says of a test that passes.)
@@ -4172,9 +4211,7 @@ fn mesh_address_of_a_lan_joined_node() {
             "SKIP mesh_address_of_a_lan_joined_node: {why}"
         ));
     };
-    if std::env::var_os("KITH_E2E").is_none() {
-        return skip("set KITH_E2E=1");
-    }
+    require_e2e();
     if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
         let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
         if !unshare(&["true"]).is_ok_and(|status| status.success()) {
@@ -4224,6 +4261,7 @@ fn mesh_address_of_a_lan_joined_node() {
 
 /// Each node has its own network namespace. The mesh refuses loopback endpoints.
 /// Both peers must shake hands and remove only their own interface when stopping.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn nodes_mesh() {
     if !in_rig("nodes_mesh") {
@@ -4283,6 +4321,7 @@ fn nodes_mesh() {
 /// the cluster's Node says the new key, the peer has it and not the old, and the key file is the
 /// new one (0600). (Runs in the rig's namespaces, a node in each, as the mesh does not call a
 /// peer at a loopback address; the failures, where the old key stays, are `mesh.rs`'s own tests.)
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn mesh_key_rotates() {
     use base64::Engine;
@@ -4421,10 +4460,7 @@ fn sh(command: &str) {
 /// interfaces and namespaces; true in that second run. False when that was it, or
 /// the test is skipped (the reason is on stderr).
 fn in_rig(test: &str) -> bool {
-    if std::env::var_os("KITH_E2E").is_none() {
-        eprintln!("skipped: set KITH_E2E=1");
-        return false;
-    }
+    require_e2e();
     if std::env::var_os("KITH_IN_NAMESPACE").is_some() {
         return true;
     }
@@ -4548,6 +4584,7 @@ impl Rig {
 
 /// Three nodes, one behind a NAT. The leader's link is cut: the others pick another leader
 /// and go on, and when the link is back the old leader follows, with what it missed.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn rig_partition_moves_the_leader() {
     if !in_rig("rig_partition_moves_the_leader") {
@@ -4609,6 +4646,7 @@ fn rig_partition_moves_the_leader() {
 /// Not covered: the relay through an edge node. A member silent for three minutes
 /// (`QUIET` in mesh.rs, not a flag) is routed through an edge node, and a test of that would
 /// wait three minutes; the choice of the relay has its unit tests in kith-mesh.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn rig_nat_node_joins_and_meshes() {
     if !in_rig("rig_nat_node_joins_and_meshes") {
@@ -4640,6 +4678,7 @@ fn registration_ready(node: &Node) -> bool {
     running_log_entries(node).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkRegistration"}"#))
 }
 
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_roaming_join_uses_signed_registration_when_the_issuer_follows() {
     if !in_rig("a_roaming_join_uses_signed_registration_when_the_issuer_follows") {
@@ -4710,6 +4749,7 @@ fn a_roaming_join_uses_signed_registration_when_the_issuer_follows() {
 /// A laptop behind a NAT, with nothing let in to it: it joins as a node that roams, is sent
 /// the store through the tunnel it opened, and still is after it moves (another address
 /// behind the NAT, another one in front of it).
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn roaming_laptop_behind_nat_keeps_the_store_when_it_moves() {
     if !in_rig("roaming_laptop_behind_nat_keeps_the_store_when_it_moves") {
@@ -4815,6 +4855,210 @@ fn moved_listener(test: &str, voter: bool) {
     wait_for("replication through the new address", || {
         beta.kith(&["get", "configmap/published"]).0 == 0
     });
+}
+
+/// Even with a voter out for repair, the two that restart are a
+/// majority and must still answer reads and apply ordinary writes.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn returning_voters_can_retire_a_dead_peer_and_keep_serving_both_survivors() {
+    recover_pair("held_voters", Some(&["alpha", "beta", "gamma"]), Via::Leader);
+}
+
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn returning_voters_can_use_applied_membership_without_a_list() {
+    recover_pair("held_members", None, Via::Leader);
+}
+
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn returning_voters_can_use_applied_membership_with_an_empty_list() {
+    recover_pair("held_empty", Some(&[]), Via::Laptop);
+}
+
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn returning_voters_can_relay_a_signed_removal_through_a_follower() {
+    recover_pair("held_follower", Some(&["alpha", "beta", "gamma"]), Via::Follower);
+}
+
+enum Via {
+    Leader,
+    Follower,
+    Laptop,
+}
+
+fn recover_pair(test: &str, listed: Option<&[&str]>, via: Via) {
+    let relay = !matches!(via, Via::Leader);
+    let remote = matches!(via, Via::Laptop);
+    require_e2e();
+    let (mut alpha, mut beta, mut gamma, id, key) = three_with_admin(test);
+    let status = |node: &Node| node.kith(&["node", "status"]);
+    let current = |node: &Node| {
+        let (rc, _, err) = status(node);
+        rc == 0 && !err.contains("not current")
+    };
+    wait_for("the access history format", || {
+        [&alpha, &beta, &gamma]
+            .iter()
+            .all(|n| running_log_entries(n).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkWitnessed"}"#)))
+    });
+    let cluster = |voters: &[&str]| {
+        serde_json::json!([{"apiVersion":"kith.dev/v1","kind":"Cluster",
+        "metadata":{"name":"home"}, "spec":{"adminKey":key, "signing":"required", "voters":voters}}])
+    };
+    let apply = |n: &Node, nonce, body: serde_json::Value| as_admin(n, &id, "/v1/apply", nonce, &body.to_string()).0;
+    let laptop = alpha.dir.join("laptop");
+    if remote {
+        std::fs::create_dir(&laptop).unwrap();
+        alpha.ok(&["identity", "cert", "alice", "--out", "laptop"]);
+        wait_for("the laptop identity on each replica", || {
+            [&alpha, &beta, &gamma]
+                .iter()
+                .all(|n| n.kith(&["get", "identity/alice", "-o", "json"]).1.contains("publicKey"))
+        });
+    }
+    let mut initial = cluster(listed.unwrap_or_default());
+    if listed.is_none() {
+        initial[0]["spec"].as_object_mut().unwrap().remove("voters");
+    }
+    assert_eq!(apply(&alpha, 1, initial), "200");
+    let pins = |node: &Node| node.dir.join("state/continuity.json");
+    wait_for("all voters to confirm the access history", || {
+        [&alpha, &beta, &gamma].iter().all(|n| pins(n).is_file() && current(n))
+    });
+    gamma.stop();
+    beta.stop();
+    alpha.stop();
+    // Reconstruct one replica's missing pins from the applied membership.
+    std::fs::remove_file(pins(&alpha)).unwrap();
+    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
+    beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
+    wait_for("both survivors to elect a leader", || {
+        [&alpha, &beta].iter().all(|n| {
+            let line = status(n).1;
+            line.contains("leader:    alpha") || line.contains("leader:    beta")
+        })
+    });
+    for (i, node) in [&alpha, &beta].into_iter().enumerate() {
+        let (rc, read, _) = node.kith(&["get", "cluster/home", "-o", "json"]);
+        assert_eq!(rc, 0, "a surviving voter must keep serving reads");
+        assert!(read.contains("required"));
+        let name = format!("survivor-{i}");
+        let ordinary = serde_json::json!([{"apiVersion":"kith.dev/v1", "kind":"ConfigMap",
+            "metadata":{"name":name}, "spec":{"data":{"key":"live"}}}]);
+        assert_eq!(apply(node, 11 + i as u32, ordinary), "200");
+        wait_for("both survivors to read each ordinary write", || {
+            [&alpha, &beta].iter().all(|n| {
+                n.kith(&["get", &format!("configmap/{name}"), "-o", "json"])
+                    .1
+                    .contains("live")
+            })
+        });
+    }
+    wait_for("both survivors to report the missing voter", || {
+        [&alpha, &beta].iter().all(|node| {
+            let (rc, _, why) = status(node);
+            rc == 0 && why.contains("not current") && why.contains("gamma")
+        })
+    });
+    let leader = if status(&alpha).1.contains("leader:    alpha") {
+        &alpha
+    } else {
+        &beta
+    };
+    let via = if relay {
+        if std::ptr::eq(leader, &alpha) { &beta } else { &alpha }
+    } else {
+        leader
+    };
+    let remaining = cluster(&["alpha", "beta"]);
+    if remote {
+        // The same TLS Identity and admin signature a laptop supplies.
+        // Neither survivor needs a shell or local console approval.
+        let request = |method: &str, path: &str, headers: &[(&str, &str)], body: Option<&str>| {
+            let mut curl = Command::new("curl");
+            curl.arg("--cert").arg(laptop.join("alice.crt"));
+            curl.arg("--key").arg(laptop.join("alice.key"));
+            ask(curl, method, &format!("https://{}{path}", via.address()), headers, body)
+        };
+        let (code, said) = request("GET", "/v1/signing", &[], None);
+        assert_eq!(code, "200");
+        let status: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(status["current"], false);
+        assert_eq!(status["signing"], "required");
+        let body = remaining.to_string();
+        let path = "/v1/apply";
+        let (code, _) = request("POST", path, &[], Some(&body));
+        assert_eq!(code, "403");
+        let header = signed_by_admin(&id, "*", "POST", path, body.as_bytes(), 4);
+        assert_eq!(
+            request("POST", path, &[("x-kith-signed", &header)], Some(&body)).0,
+            "200"
+        );
+    } else {
+        assert_eq!(apply(via, 4, remaining), "200");
+    }
+    wait_for("both survivors to confirm the reduced list", || {
+        [&alpha, &beta]
+            .iter()
+            .all(|node| current(node) && status(node).1.lines().any(|line| line == "voters:    alpha, beta"))
+    });
+    let mut after = cluster(&["alpha", "beta"]);
+    after[0]["metadata"]["annotations"] = serde_json::json!({"checked":"after"});
+    assert_eq!(apply(leader, 5, after), "200");
+    wait_for("an ordinary signed write after the return", || {
+        [&alpha, &beta]
+            .iter()
+            .all(|n| n.kith(&["get", "cluster/home", "-o", "json"]).1.contains("checked"))
+    });
+}
+
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn voters_stay_available_when_only_the_leader_was_lost() {
+    require_e2e();
+    let (mut alpha, beta, gamma, id, key) = three_with_admin("online_majority");
+    let signing = serde_json::json!([{ "apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"home"},
+        "spec":{"adminKey":key,"signing":"required","voters":["alpha","beta","gamma"]} }])
+    .to_string();
+    assert_eq!(as_admin(&alpha, &id, "/v1/apply", 1, &signing).0, "200");
+    let status = |node: &Node| node.kith(&["node", "status"]);
+    wait_for("all three to compare before losing the leader", || {
+        [&alpha, &beta, &gamma].iter().all(|n| {
+            let (rc, out, err) = status(n);
+            n.dir.join("state/continuity.json").is_file()
+                && rc == 0
+                && out.contains("leader:    alpha")
+                && !err.contains("not current")
+        })
+    });
+    alpha.child.kill().unwrap();
+    alpha.child.wait().unwrap();
+    wait_for("the surviving pair to elect a leader", || {
+        let b = status(&beta).1;
+        let c = status(&gamma).1;
+        ["leader:    beta", "leader:    gamma"]
+            .iter()
+            .any(|lead| b.contains(lead) && c.contains(lead))
+    });
+    wait_for("both online voters to serve without the former leader", || {
+        [&beta, &gamma].iter().all(|n| {
+            let (rc, _, err) = status(n);
+            rc == 0 && !err.contains("not current")
+        })
+    });
+    for (i, node) in [&beta, &gamma].into_iter().enumerate() {
+        let name = format!("online-{i}");
+        let body=serde_json::json!([{"apiVersion":"kith.dev/v1","kind":"ConfigMap","metadata":{"name":name},"spec":{"data":{"tick":"one"}}}]).to_string();
+        assert_eq!(as_admin(node, &id, "/v1/apply", 2 + i as u32, &body).0, "200");
+        wait_for("both survivors to show the new write", || {
+            [&beta, &gamma]
+                .iter()
+                .all(|n| n.kith(&["get", &format!("configmap/{name}")]).0 == 0)
+        });
+    }
 }
 
 /// The admin signs the operation only. The Node it affects is the one in
