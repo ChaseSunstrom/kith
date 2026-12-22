@@ -90,7 +90,15 @@ fn waiting(store: &Store) -> Vec<(String, serde_json::Map<String, Value>)> {
         let reason = if store.get(&volume).is_none() {
             Some(format!("waiting for {volume}"))
         } else {
-            let from = pending.is_none().then(|| base_of(store, image).err()).flatten();
+            // (An image that is made lists the layers under it: it needs the other no more.)
+            let from = image.spec["from"].as_str();
+            let gone = from.is_some_and(|from| store.get(&format!("Image/{namespace}/{from}")).is_none());
+            let ran = job.as_ref().and_then(|key| succeeded(store.get(key)?)).unwrap_or(0);
+            let made = status["of"].as_str().and_then(|of| of.split_once('-'));
+            let done = gone && made.is_some_and(|(own, _)| own == made_of(&image.spec, ran));
+            let from = (pending.is_none() && !done)
+                .then(|| base_of(store, image).err())
+                .flatten();
             pending.map(|key| format!("waiting for {key} to succeed")).or(from)
         };
         if let Some(reason) = reason {
@@ -107,6 +115,11 @@ fn waiting(store: &Store) -> Vec<(String, serde_json::Map<String, Value>)> {
         }
     }
     statuses
+}
+
+/// What an Image is made of that is its own, hashed: the spec, and which run of the Job filled the volume.
+fn made_of(spec: &Value, ran: u64) -> String {
+    blake3::hash(format!("{spec}/{ran}").as_bytes()).to_hex()[..16].to_string()
 }
 
 /// How many Images may be under one another.
@@ -184,13 +197,13 @@ fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
             Some(job) => succeeded(store.get(&format!("Job/{namespace}/{job}"))?)?,
             None => 0,
         };
-        // What it is made of: the spec, and which run of the Job filled the volume.
         let base = base_of(store, image).ok()?;
-        let under = base
-            .as_ref()
-            .map_or(String::new(), |base| format!("/{}", base.manifest));
-        let of = format!("{}/{ran}{under}", image.spec);
-        let of = blake3::hash(of.as_bytes()).to_hex()[..16].to_string();
+        let own = made_of(&image.spec, ran);
+        // (And the image under it, by its manifest.)
+        let of = match &base {
+            Some(base) => format!("{own}-{}", base.manifest),
+            None => own,
+        };
         // (Made once, unless a Blob of it is gone: one let go of as unlisted in the instant between
         // a make that reused it and the status that lists it. Made again, it is put back.)
         let whole = status["blobs"].as_object().is_none_or(|blobs| {
@@ -1822,6 +1835,7 @@ mod tests {
     #[tokio::test]
     async fn an_image_from_another_is_its_layers_and_one_more() {
         let (shared, _dir) = crate::blobs::shared_with_blobs("image-from", &[]).await;
+        shared.write_at(Command::MarkFields).await.unwrap();
         let state = shared.logs.parent().unwrap().to_path_buf();
         let me = shared.members.me().to_string();
         let resource = |kind: &str, name: &str, spec: Value| {
@@ -1911,6 +1925,24 @@ mod tests {
         let manifest = read(&status("top"), &status("top")["digest"]);
         let config = read(&status("top"), &manifest["config"]["digest"]);
         assert_eq!(config["config"]["Cmd"], json!(["-c"]));
+        // The one under it goes: this one is whole without it, and waits for nothing. Asked for
+        // otherwise than it was made, it does.
+        shared
+            .submit_node(Command::Delete {
+                key: "Image/default/base".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(round(202).await, Vec::<String>::new());
+        assert!(
+            status("top")["message"].is_null() && status("top")["waiting"].is_null(),
+            "{}",
+            status("top")
+        );
+        let other = json!({ "volume": "top", "from": "base", "tag": "2" });
+        apply(json!([resource("Image", "top", other)])).await.unwrap();
+        round(203).await;
+        assert_eq!(status("top")["message"], "waiting for Image/default/base");
         // An entrypoint of its own does away with the arguments of the other's.
         let own: ImageSpec = serde_json::from_value(json!({ "volume": "v", "entrypoint": ["/app"] })).unwrap();
         let run = run_config(&own, Some(&config["config"]));
