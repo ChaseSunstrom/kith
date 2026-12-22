@@ -617,6 +617,9 @@ struct Copies {
     list: Vec<(String, Vec<String>)>,
     last: Option<String>,
     done: BTreeSet<String>,
+    /// Why each name that is still wanted was last not copied, and what of that no round has said yet.
+    failed: BTreeMap<String, String>,
+    unsaid: Vec<String>,
 }
 
 impl Copies {
@@ -624,6 +627,20 @@ impl Copies {
     fn set_round(&mut self, list: Vec<(String, Vec<String>)>) {
         self.list = list;
         self.done.clear();
+        // (In name order: see `refill`.)
+        let wanted = |name: &String| self.list.binary_search_by(|(other, _)| other.cmp(name)).is_ok();
+        self.failed.retain(|name, _| wanted(name));
+    }
+
+    /// The failures since this was last asked, as one line. One that goes on is said once, until its
+    /// blob is copied or no longer wanted; another blob's copy ending well takes none of them away.
+    fn news(&mut self) -> Option<String> {
+        let unsaid = std::mem::take(&mut self.unsaid);
+        let first = unsaid.first()?;
+        Some(match unsaid.len() - 1 {
+            0 => first.clone(),
+            more => format!("{first} (and {more} more blobs were not copied)"),
+        })
     }
 
     /// Takes a round's list, and starts what the free slots allow (the tests read a round whole; `run`
@@ -670,6 +687,16 @@ impl Copies {
             Err(e) => (self.flying.remove(&e.id()), Some(e.to_string())),
         };
         if let Some(name) = name {
+            match &why {
+                None => {
+                    self.failed.remove(&name);
+                }
+                Some(why) if self.failed.get(&name) != Some(why) => {
+                    self.failed.insert(name.clone(), why.clone());
+                    self.unsaid.push(why.clone());
+                }
+                Some(_) => {}
+            }
             self.done.insert(name);
         }
         why
@@ -794,6 +821,37 @@ async fn wake(copies: &mut Copies, round_at: tokio::time::Instant, stopping: &mu
     }
 }
 
+/// When the next round is due: `ROUND` after the last one began, or after it ended where it took longer
+/// than that (a write waits for a leader, say), so that there is a pause between any two.
+struct Rounds {
+    due: tokio::time::Instant,
+    /// A round was given out, and what it did is over when the next wait begins.
+    ran: bool,
+}
+
+impl Rounds {
+    fn new() -> Rounds {
+        Rounds {
+            due: tokio::time::Instant::now() + ROUND,
+            ran: false,
+        }
+    }
+
+    async fn wake(&mut self, copies: &mut Copies, stopping: &mut watch::Receiver<bool>) -> Wake {
+        let now = tokio::time::Instant::now();
+        // (Only after a round: a copy that ended when the round was due does not put it off.)
+        if std::mem::take(&mut self.ran) && self.due <= now {
+            self.due = now + ROUND;
+        }
+        let woken = wake(copies, self.due, stopping).await;
+        if matches!(woken, Wake::Round) {
+            self.due = tokio::time::Instant::now() + ROUND;
+            self.ran = true;
+        }
+        woken
+    }
+}
+
 /// Keeps what this node should hold, lets go of what it need not, and says which it has.
 pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let (dir, me) = (dir(&shared), shared.members.me().to_string());
@@ -802,23 +860,26 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     // The blobs a Blob has named since this kithd started.
     let mut named_once: BTreeSet<String> = BTreeSet::new();
     // The copies in flight, kept across rounds (see `Copies`). The holders of the round's list, for
-    // a slot that frees between rounds; and what those copies said since the last round.
+    // a slot that frees between rounds.
     let mut copies = Copies::default();
     let mut peers: BTreeMap<String, Contact> = BTreeMap::new();
-    // The last copy error, kept until a copy succeeds or nothing is wanted: a holder that stalls is said once.
-    let mut pending = String::new();
-    // When the next round is due. It is set when a round runs, and copies ending do not move it.
-    let mut round_at = tokio::time::Instant::now() + ROUND;
+    // (Copies ending do not move the next round.)
+    let mut rounds = Rounds::new();
     loop {
-        match wake(&mut copies, round_at, &mut stopping).await {
+        match rounds.wake(&mut copies, &mut stopping).await {
             Wake::Stopped => return,
             // (A slot is refilled as soon as its copy ends, not once per round.)
             Wake::Ended(ended) => {
-                pending = copies.ended(ended).unwrap_or_default();
+                copies.ended(ended);
                 start_copies(&mut copies, &shared, &dir, &peers);
                 continue;
             }
-            Wake::Round => round_at = tokio::time::Instant::now() + ROUND,
+            Wake::Round => {}
+        }
+        // (A copy still going says nothing yet, and does not hold the round: what this node holds is
+        // said at each round meanwhile.)
+        if let Some(news) = copies.news() {
+            eprintln!("kithd: {news}");
         }
         let (wants, addresses, workers) = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -863,12 +924,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         for name in removes {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        // (What the copies that ended since the last round said. A copy still going says nothing yet,
-        // and does not hold the round: what this node holds is said at each round meanwhile.)
-        if fetches.is_empty() {
-            pending.clear();
-        }
-        let mut saying = pending.clone();
+        let mut saying = String::new();
         if shared.cluster.is_some() {
             peers = addresses.clone();
             copies.set_round(fetches);
@@ -2267,6 +2323,64 @@ mod tests {
         assert_eq!(have, BTreeSet::from([whole]));
         assert!(others.is_empty(), "the copy given up left {others:?}");
         let _ = std::fs::remove_dir_all(dir(&shared));
+    }
+
+    /// What a copy failed for is said by the next round, though another ended well after it; once, for
+    /// as long as it goes on; and again when it fails after a copy that did not.
+    #[tokio::test]
+    async fn a_failed_copy_is_said_once_whatever_the_others_did() {
+        let bad = std::cell::Cell::new(true);
+        let mut start = |tasks: &mut tokio::task::JoinSet<CopyEnd>, name: String, _from: Vec<String>| {
+            let fails = bad.get() && name == "d";
+            tasks
+                .spawn(async move {
+                    if fails {
+                        Err("d has no live holder".to_string())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .id()
+        };
+        let mut copies = Copies::default();
+        let mut said = Vec::new();
+        for failing in [true, true, false, true] {
+            bad.set(failing);
+            copies.round(round_of(&["d", "g", "h"]), &mut start);
+            while let Some(ended) = copies.tasks.join_next_with_id().await {
+                copies.ended(ended);
+            }
+            said.push(copies.news());
+        }
+        let d = || Some("d has no live holder".to_string());
+        assert_eq!(said, [d(), None, None, d()]);
+        // (Several at once are one line, and one no longer wanted is new when it is wanted again.)
+        copies.round(Vec::new(), &mut start);
+        copies.round(round_of(&["d"]), &mut start);
+        let ended = copies.tasks.join_next_with_id().await.unwrap();
+        copies.ended(ended);
+        assert_eq!(copies.news(), d());
+    }
+
+    /// A round that took longer than ROUND (its write waited for a leader) is followed by a whole
+    /// ROUND's wait, and not by the next at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_took_long_is_followed_by_a_pause() {
+        let (_keep, mut stopping) = watch::channel(false);
+        let mut copies = Copies::default();
+        let mut rounds = Rounds::new();
+        for took in [ROUND * 4, Duration::from_secs(1), ROUND * 2] {
+            assert!(matches!(rounds.wake(&mut copies, &mut stopping).await, Wake::Round));
+            let began = tokio::time::Instant::now();
+            tokio::time::advance(took).await;
+            let ended = tokio::time::Instant::now();
+            assert!(matches!(rounds.wake(&mut copies, &mut stopping).await, Wake::Round));
+            let (since_began, since_ended) = (began.elapsed(), ended.elapsed());
+            match took > ROUND {
+                true => assert!(since_ended >= ROUND, "{since_ended:?} after a round of {took:?}"),
+                false => assert!(since_began <= ROUND + Duration::from_millis(5), "{since_began:?}"),
+            }
+        }
     }
 
     /// A copy moving the floor in each window goes on, however long it takes (a slow line finishes);
