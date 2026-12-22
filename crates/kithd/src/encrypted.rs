@@ -862,7 +862,8 @@ pub fn close(state: &Path) {
 }
 
 /// See to one volume of this node: open it if it is not, and every so often give its key
-/// to the nodes there are. What was done, if anything was.
+/// to the nodes there are. What was done, if anything was. A stop ends its waits for other nodes, and
+/// nothing is begun after it; what is under way on this node's own disk is finished.
 async fn tend(
     cluster: Option<&crate::cluster::Cluster>,
     peers: &[Upstream],
@@ -870,6 +871,7 @@ async fn tend(
     (dir, size): (&Dir, u64),
     key: &mut Option<VolumeKey>,
     spread: bool,
+    stopping: &mut watch::Receiver<bool>,
 ) -> Result<Option<&'static str>, String> {
     let is_open = open(&root(state, &dir.namespace, &dir.name));
     if is_open && !spread {
@@ -892,8 +894,8 @@ async fn tend(
             }
         };
         match &*key {
-            Some(key) if is_open => drop(give(&client, &peer.address, dir, key).await),
-            _ => said.push(ask(&client, &peer.address, dir).await),
+            Some(key) if is_open => drop(unless_stopped(stopping, give(&client, &peer.address, dir, key)).await),
+            _ => said.extend(unless_stopped(stopping, ask(&client, &peer.address, dir)).await),
         }
     }
     if is_open {
@@ -903,6 +905,10 @@ async fn tend(
             _ => None,
         });
         *key = key.take().or(learned);
+        return Ok(None);
+    }
+    // (Who was not asked may have the key: nothing is planned on what the others said.)
+    if *stopping.borrow() {
         return Ok(None);
     }
     let exists = backing(state, &dir.namespace, &dir.name).exists();
@@ -921,7 +927,11 @@ async fn tend(
             let mut keepers = 0;
             for peer in peers {
                 let client = cluster.expect("a node answered").to(peer)?;
-                keepers += usize::from(give(&client, &peer.address, &dir, &new).await);
+                let kept = unless_stopped(stopping, give(&client, &peer.address, &dir, &new)).await;
+                keepers += usize::from(kept == Some(true));
+            }
+            if *stopping.borrow() {
+                return Ok(None);
             }
             if keepers == 0 {
                 return Err("no other node took its key to keep".into());
@@ -1260,20 +1270,26 @@ async fn stopped(stopping: &mut watch::Receiver<bool>) {
     let _ = stopping.wait_for(|stop| *stop).await;
 }
 
+/// What `work` gives. None: the node is stopping, and `work`, a wait for another node, is given up.
+async fn unless_stopped<T>(stopping: &mut watch::Receiver<bool>, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stopped(stopping) => None,
+        done = work => Some(done),
+    }
+}
+
 /// Waits for `barrier`, for [`BARRIER_WAIT`] at most (a late one is an error, like one that says no).
 /// None: the node is stopping, and a shutdown is not kept waiting on a barrier.
 async fn past_barrier(
     barrier: impl Future<Output = Result<(), String>>,
     stopping: &mut watch::Receiver<bool>,
 ) -> Option<Result<Passed, String>> {
-    tokio::select! {
-        biased;
-        () = stopped(stopping) => None,
-        done = tokio::time::timeout(BARRIER_WAIT, barrier) => Some(match done {
-            Ok(said) => said.map(Passed),
-            Err(_) => Err(format!("no answer in {} s", BARRIER_WAIT.as_secs())),
-        }),
-    }
+    let done = unless_stopped(stopping, tokio::time::timeout(BARRIER_WAIT, barrier)).await?;
+    Some(match done {
+        Ok(said) => said.map(Passed),
+        Err(_) => Err(format!("no answer in {} s", BARRIER_WAIT.as_secs())),
+    })
 }
 
 /// Whether a key copy the timers say is due is erased now: only past the barrier, and only where
@@ -1282,36 +1298,62 @@ fn erase_due(copy: &Found, store: &Store, _: &Passed, lost: impl Fn(&str) -> Opt
     copy.absent(store, lost) == Some(true)
 }
 
-/// Deletes the volume keys this node kept as a control node, if `worker` (asked now, past the barrier)
-/// still says it is a worker. Says whether they were deleted.
-fn remove_worker_keys(state: &Path, _: &Passed, worker: impl FnOnce() -> bool) -> std::io::Result<bool> {
-    let kept = state.join("volume-keys");
-    if !kept.exists() || !worker() {
-        return Ok(false);
-    }
-    std::fs::remove_dir_all(&kept).map(|()| true)
+/// Asks the store whether what is to go is still to go, and makes the step it is given while the store is
+/// locked for that answer, so nothing comes between the two. False: it stays, and no step was made. The
+/// step is a rename at most: a slow disk is not waited for under the store's lock.
+type Gone<'a> = &'a dyn Fn(&dyn Fn() -> std::io::Result<()>) -> std::io::Result<bool>;
+
+/// The end of the name of what is on its way out: renamed so under the store's lock and deleted outside
+/// it. (A `~` is in no Volume's name.) What a start finds of it was given up before: [`sweep_retired`].
+const RETIRED: &str = "~gone";
+
+/// Where the worker's folder of keys is while it is deleted.
+fn retired_keys(state: &Path) -> PathBuf {
+    state.join(format!("volume-keys{RETIRED}"))
 }
 
-/// [`forget`] of what a round found, if it is still the file the timers saw: false when it is another, or
-/// gone. A key copy is looked at and erased under its folder's lock ([`lock_copies`]), so that a key
-/// put there in the meantime, for a Volume made again, is not the one written over.
-fn forget_found(state: &Path, copy: &Found) -> std::io::Result<bool> {
-    let folder = copy.path.parent().filter(|_| copy.owner.is_some());
-    let _guard = match folder.map(lock_copies).transpose() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        guard => guard?,
-    };
-    if !copy.unchanged() {
+/// Deletes the retired folder of keys, if there is one.
+fn sweep_retired_keys(state: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(retired_keys(state)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
+/// Deletes what an earlier start had retired and did not get to delete.
+fn sweep_retired(state: &Path) {
+    let said = |at: &Path, e: std::io::Error| eprintln!("kithd: {} is not deleted: {e}", at.display());
+    if let Err(e) = sweep_retired_keys(state) {
+        said(&retired_keys(state), e);
+    }
+    for (_, folder) in folders(&state.join("encrypted")) {
+        for (name, path, _) in files(&folder, true) {
+            if name.starts_with('.')
+                && name.ends_with(RETIRED)
+                && let Err(e) = std::fs::remove_file(&path)
+            {
+                said(&path, e);
+            }
+        }
+    }
+}
+
+/// Deletes the volume keys this node kept as a control node, if the store (`worker`, asked past the
+/// barrier) still says it is a worker. Says whether they were deleted. The folder is given another
+/// name in that moment: a key put here once the node is a control node again is in a new one.
+fn remove_worker_keys(state: &Path, _: &Passed, worker: Gone) -> std::io::Result<bool> {
+    sweep_retired_keys(state)?;
+    let kept = state.join("volume-keys");
+    if !kept.exists() || !worker(&|| std::fs::rename(&kept, retired_keys(state)))? {
         return Ok(false);
     }
-    forget(state, &copy.path).map(|()| true)
+    sweep_retired_keys(state).map(|()| true)
 }
 
 /// The erase part of a round, and the only way to it: what is `due` goes once `barrier` has passed, if the
-/// store, read again after it, still says so. That answer is taken under the store's lock right before
-/// each erase, and the erase (`forget`) is made outside it: a slow disk can hold it up for long.
-/// Without the barrier nothing goes, and the round goes on. Gives the paths that were erased; None: the
-/// node is stopping, and the round ends.
+/// store, read again after it, still says so ([`Gone`]). The erase (`forget`) is made outside the store's
+/// lock: a slow disk can hold it up for long. Without the barrier nothing goes, and the round goes on.
+/// Gives the paths that were erased; None: the node is stopping, and the round ends.
 async fn erase_round(
     shared: &Arc<Shared>,
     state: &Path,
@@ -1319,7 +1361,7 @@ async fn erase_round(
     barrier: impl Future<Output = Result<(), String>>,
     stopping: &mut watch::Receiver<bool>,
     unsaid: &mut BTreeMap<String, String>,
-    forget: impl Fn(&Path, &Found) -> std::io::Result<bool> + Send + 'static,
+    forget: impl Fn(&Path, &Found, Gone) -> std::io::Result<bool> + Send + 'static,
 ) -> Option<Vec<PathBuf>> {
     if due.copies.is_empty() && !due.worker_keys {
         return Some(Vec::new());
@@ -1339,28 +1381,30 @@ async fn erase_round(
     let (shared, at, stop) = (shared.clone(), state.to_path_buf(), stopping.clone());
     let step = tokio::task::spawn_blocking(move || {
         let worker_keys = match due.worker_keys {
-            true => remove_worker_keys(&at, &passed, || {
+            true => remove_worker_keys(&at, &passed, &|step| {
                 let held = shared.store.lock().expect("a handler panicked holding the store");
-                crate::access::is_worker(&held.store, shared.members.me())
+                match crate::access::is_worker(&held.store, shared.members.me()) {
+                    true => step().map(|()| true),
+                    false => Ok(false),
+                }
             }),
             false => Ok(false),
         };
-        let goes = |copy: &Found| {
-            // (A stop is not kept waiting on the copies that are left: they are due at the next start.)
-            if *stop.borrow() || shared.raft.metrics().borrow().current_leader.is_none() {
-                return false;
-            }
-            let held = shared.store.lock().expect("a handler panicked holding the store");
-            erase_due(copy, &held.store, &passed, |owner| {
-                shared.members.lost_for(owner, std::time::Instant::now())
-            })
-        };
         let mut copies = Vec::new();
         for copy in due.copies {
-            if !goes(&copy) {
-                continue;
+            // (A stop is not kept waiting on the copies that are left: they are due at the next start.)
+            if *stop.borrow() || shared.raft.metrics().borrow().current_leader.is_none() {
+                break;
             }
-            match forget(&at, &copy) {
+            let gone = |step: &dyn Fn() -> std::io::Result<()>| {
+                let held = shared.store.lock().expect("a handler panicked holding the store");
+                let lost = |owner: &str| shared.members.lost_for(owner, std::time::Instant::now());
+                match erase_due(&copy, &held.store, &passed, lost) {
+                    true => step().map(|()| true),
+                    false => Ok(false),
+                }
+            };
+            match forget(&at, &copy, &gone) {
                 Ok(false) => {}
                 done => copies.push((done, copy.path)),
             }
@@ -1434,22 +1478,36 @@ fn erase(path: &Path) -> std::io::Result<()> {
 /// root unmounted if that is mounted, and its mapping removed if there is one (whether or not
 /// the root is mounted: an unmount that went through and a removal that did not leave a mapping
 /// over the file). One still in use stays open and is an error, to be tried again at the next
-/// round, and the file stays. One that is not there is erased.
-fn forget(state: &Path, path: &Path) -> std::io::Result<()> {
+/// round, and the file stays. One that is not there is erased. False: it is not the file the timers saw,
+/// or the store does not say that it is `gone` any more, and it stays.
+/// The store is asked about a key copy under the lock of the copy's folder ([`lock_copies`]), which the
+/// erase then keeps: a key that this node says it keeps, for a Volume made again, was put before
+/// (and the store has that Volume) or is put after (and is a new file).
+fn forget(state: &Path, copy: &Found, gone: Gone) -> std::io::Result<bool> {
+    let folder = copy.path.parent().filter(|_| copy.owner.is_some());
+    let _guard = match folder.map(lock_copies).transpose() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        guard => guard?,
+    };
+    if !copy.unchanged() || !gone(&|| Ok(()))? {
+        return Ok(false);
+    }
     let umount = |at: &Path| nix::mount::umount(at).map_err(std::io::Error::from);
-    forget_with(state, path, &umount, &kith_dm_sys::remove)
+    forget_with(state, &copy.path, &umount, &kith_dm_sys::remove, gone)
 }
 
 /// [`forget`], with `umount` (a volume's root) and `unmap` (its mapping's name) to close it. A
-/// mapping that is not there (no such device, or no device mapper at all) is closed.
+/// mapping that is not there (no such device, or no device mapper at all) is closed. Closing takes
+/// its time, so the store is asked again after it, and the file is retired in that moment.
 fn forget_with(
     state: &Path,
     path: &Path,
     umount: &dyn Fn(&Path) -> std::io::Result<()>,
     unmap: &dyn Fn(&str) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+    gone: Gone,
+) -> std::io::Result<bool> {
     if path.starts_with(state.join("volume-keys")) {
-        return erase(path);
+        return erase(path).map(|()| true);
     }
     let named = |path: &Path| path.file_name()?.to_str().map(str::to_string);
     if let (Some(name), Some(namespace)) = (named(path), path.parent().and_then(named)) {
@@ -1466,9 +1524,15 @@ fn forget_with(
             done => done?,
         }
     }
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        done => done,
+    let retired = path.with_file_name(format!(".{}{RETIRED}", named(path).unwrap_or_default()));
+    let done = match gone(&|| std::fs::rename(path, &retired)) {
+        Ok(true) => std::fs::remove_file(&retired),
+        Ok(false) => return Ok(false),
+        Err(e) => Err(e),
+    };
+    match done {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        done => done.map(|()| true),
     }
 }
 
@@ -1498,11 +1562,16 @@ async fn rounds<F: Future<Output = Result<(), String>>>(
     // Carry time across restarts, but use elapsed time within this process.
     let mut timers = Timers::load(&state);
     let mut clock = RetentionClock::default();
-    // The copies kept before this node had a secret to wrap them with, wrapped now (once), before the first round.
-    if let Some(secret) = crate::crypt::holder() {
-        let at = state.clone();
-        let _ = tokio::task::spawn_blocking(move || seal_bare(&at, secret)).await;
-    }
+    // What the last start was deleting goes first. Then the copies kept before this node had a secret to wrap them
+    // with are wrapped (once), before the first round.
+    let at = state.clone();
+    let ready = tokio::task::spawn_blocking(move || {
+        sweep_retired(&at);
+        if let Some(secret) = crate::crypt::holder() {
+            seal_bare(&at, secret);
+        }
+    });
+    let _ = ready.await;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(ROUND) => {}
@@ -1523,7 +1592,9 @@ async fn rounds<F: Future<Output = Result<(), String>>>(
             let held = shared.store.lock().expect("a handler panicked holding the store");
             // A worker that was a control node before deletes what it kept then, once its store has
             // caught up (below): a store that is behind may not yet know what it is a worker of.
-            let worker_keys = crate::access::is_worker(&held.store, &me) && state.join("volume-keys").exists();
+            // (Or what is left of it, where the last round could not delete it all.)
+            let kept = state.join("volume-keys").exists() || retired_keys(&state).exists();
+            let worker_keys = kept && crate::access::is_worker(&held.store, &me);
             let now = std::time::Instant::now();
             let leader = led && shared.raft.metrics().borrow().current_leader.is_some();
             let forgot = match clock.seconds(now, crate::clock::now_us()) {
@@ -1575,7 +1646,7 @@ async fn rounds<F: Future<Output = Result<(), String>>>(
         };
         let copies = if viewed || timers.dirty { Vec::new() } else { forgot };
         let due = Due { copies, worker_keys };
-        let erased = erase_round(&shared, &state, due, current, &mut stopping, &mut unsaid, forget_found);
+        let erased = erase_round(&shared, &state, due, current, &mut stopping, &mut unsaid, forget);
         let Some(erased) = erased.await else { return };
         for path in erased {
             // (Its key goes from memory too: that is for a volume's own file.)
@@ -1592,7 +1663,10 @@ async fn rounds<F: Future<Output = Result<(), String>>>(
         });
         if let Some((key, fields)) = write {
             let statuses = vec![(key.clone(), fields)];
-            let done = shared.submit(kith_store::Command::Patch { statuses }).await;
+            let write = shared.submit(kith_store::Command::Patch { statuses });
+            let Some(done) = unless_stopped(&mut stopping, write).await else {
+                return;
+            };
             let failed = done.err().map(|e| e.to_string());
             if news(&mut unsaid, &key, failed.as_deref()) {
                 eprintln!(
@@ -1610,7 +1684,8 @@ async fn rounds<F: Future<Output = Result<(), String>>>(
             }
             let name = format!("{}/{}", dir.namespace, dir.name);
             let key = keys.entry(name.clone()).or_default();
-            let outcome = tend(cluster, &peers, &state, (&dir, size), key, round.is_multiple_of(SPREAD)).await;
+            let spread = round.is_multiple_of(SPREAD);
+            let outcome = tend(cluster, &peers, &state, (&dir, size), key, spread, &mut stopping).await;
             match &outcome {
                 Ok(None) => {}
                 Ok(Some(what)) => {
@@ -1632,7 +1707,10 @@ async fn rounds<F: Future<Output = Result<(), String>>>(
             };
             if let Some((key, fields)) = write {
                 let statuses = vec![(key.clone(), fields)];
-                let done = shared.submit(kith_store::Command::Patch { statuses }).await;
+                let write = shared.submit(kith_store::Command::Patch { statuses });
+                let Some(done) = unless_stopped(&mut stopping, write).await else {
+                    return;
+                };
                 let failed = done.err().map(|e| e.to_string());
                 if news(&mut unsaid, &key, failed.as_deref()) {
                     eprintln!(
@@ -1647,8 +1725,24 @@ async fn rounds<F: Future<Output = Result<(), String>>>(
 
 #[cfg(test)]
 mod tests {
+    use super::barrier::gone_now;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// [`super::forget_with`] of what the store says is gone, however often it is asked.
+    fn forget_with(
+        state: &Path,
+        path: &Path,
+        umount: &dyn Fn(&Path) -> std::io::Result<()>,
+        unmap: &dyn Fn(&str) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        super::forget_with(state, path, umount, unmap, &gone_now)
+    }
+
+    /// The erase of the key copy at `path`, which has nothing to close.
+    fn forget(state: &Path, path: &Path) -> std::io::Result<bool> {
+        forget_with(state, path, &|_| unreachable!(), &|_| unreachable!())
+    }
 
     /// A kept key file is raw bytes in format 1 (what a kithd before the stamp wrote, and still
     /// writes); a later format begins with its stamp. One newer than this kithd reads is refused,
@@ -1760,8 +1854,10 @@ mod tests {
         std::fs::create_dir_all(&keys).unwrap();
         std::fs::write(keys.join("vault"), b"key").unwrap();
         let control = store_of("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: me}\nspec: {}\n");
-        let says =
-            |store: &Store| remove_worker_keys(&state, &Passed(()), || crate::access::is_worker(store, "me")).unwrap();
+        let says = |store: &Store| {
+            let worker = crate::access::is_worker(store, "me");
+            remove_worker_keys(&state, &Passed(()), &|step| Ok(worker && gone_now(step)?)).unwrap()
+        };
         assert!(!says(&control));
         assert!(state.join("volume-keys").exists(), "a control node keeps its keys");
         let worker = store_of("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: me}\nspec: {trust: worker}\n");
@@ -3520,6 +3616,11 @@ mod barrier {
         shared
     }
 
+    /// What a store says of a thing that is gone ([`Gone`]).
+    pub(super) fn gone_now(step: &dyn Fn() -> std::io::Result<()>) -> std::io::Result<bool> {
+        step().map(|()| true)
+    }
+
     fn apply(shared: &Shared, text: &str) {
         let resource = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
         shared.store.lock().unwrap().store.apply(resource).unwrap();
@@ -3570,15 +3671,7 @@ mod barrier {
             // A barrier that says no: nothing is erased, it is said, and the round goes on.
             let (stop, mut stopping) = watch::channel(false);
             let no = async { Err("no quorum".to_string()) };
-            let erased = erase_round(
-                &shared,
-                &state,
-                due(&state),
-                no,
-                &mut stopping,
-                &mut unsaid,
-                forget_found,
-            );
+            let erased = erase_round(&shared, &state, due(&state), no, &mut stopping, &mut unsaid, forget);
             assert_eq!(erased.await, Some(Vec::new()), "{what}: a failing barrier");
             assert!(kept.exists(), "{what}: a failing barrier erases nothing");
             assert_eq!(unsaid.get(BARRIER).map(String::as_str), Some("no quorum"));
@@ -3589,15 +3682,7 @@ mod barrier {
                 tokio::time::sleep(BARRIER_WAIT * 2).await;
                 Ok(())
             };
-            let erased = erase_round(
-                &shared,
-                &state,
-                due(&state),
-                late,
-                &mut stopping,
-                &mut unsaid,
-                forget_found,
-            );
+            let erased = erase_round(&shared, &state, due(&state), late, &mut stopping, &mut unsaid, forget);
             assert_eq!(erased.await, Some(Vec::new()), "{what}: a late barrier");
             assert!(kept.exists(), "{what}: a late barrier erases nothing");
             assert!(
@@ -3613,15 +3698,7 @@ mod barrier {
                 stop.send_replace(true);
                 std::future::pending().await
             };
-            let erased = erase_round(
-                &shared,
-                &state,
-                due(&state),
-                stops,
-                &mut stopping,
-                &mut unsaid,
-                forget_found,
-            );
+            let erased = erase_round(&shared, &state, due(&state), stops, &mut stopping, &mut unsaid, forget);
             assert_eq!(erased.await, None, "{what}: a stop ends the round");
             assert!(begun.elapsed() < BARRIER_WAIT, "{what}: a stop is not kept waiting");
             assert!(kept.exists(), "{what}: a stop erases nothing");
@@ -3629,15 +3706,7 @@ mod barrier {
             // The control: past a barrier that passes, the same goes.
             let (_stop, mut stopping) = watch::channel(false);
             let yes = async { Ok(()) };
-            let erased = erase_round(
-                &shared,
-                &state,
-                due(&state),
-                yes,
-                &mut stopping,
-                &mut unsaid,
-                forget_found,
-            );
+            let erased = erase_round(&shared, &state, due(&state), yes, &mut stopping, &mut unsaid, forget);
             assert!(erased.await.is_some(), "{what}: past the barrier");
             assert!(!kept.exists(), "{what}: past the barrier it goes");
             assert!(!unsaid.contains_key(BARRIER), "{what}: and the fault is over");
@@ -3662,7 +3731,7 @@ mod barrier {
                 apply(&shared, brought);
                 Ok(())
             };
-            let erased = erase_round(&shared, &state, due, barrier, &mut stopping, &mut unsaid, forget_found);
+            let erased = erase_round(&shared, &state, due, barrier, &mut stopping, &mut unsaid, forget);
             assert_eq!(erased.await, Some(Vec::new()), "{what}");
             assert!(kept.exists(), "{what}");
         }
@@ -3676,7 +3745,8 @@ mod barrier {
         let (_stop, mut stopping) = watch::channel(false);
         let free = Arc::new(AtomicUsize::new(0));
         let (store, seen) = (shared.store.clone(), free.clone());
-        let slow = move |_: &Path, _: &Found| {
+        let slow = move |_: &Path, _: &Found, gone: Gone| {
+            assert!(gone(&|| Ok(()))?, "the store says it is gone");
             // (Raft's own hold of the store is a short one: asked again for two seconds.)
             let until = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < until {
@@ -3704,7 +3774,7 @@ mod barrier {
         let begun = Arc::new(AtomicUsize::new(0));
         let (free, held) = std::sync::mpsc::channel::<()>();
         let (held, count) = (std::sync::Mutex::new(held), begun.clone());
-        let hangs = move |_: &Path, _: &Found| {
+        let hangs = move |_: &Path, _: &Found, _: Gone| {
             count.fetch_add(1, Ordering::SeqCst);
             stop.send_replace(true);
             let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
@@ -3731,19 +3801,151 @@ mod barrier {
         let state = Scratch::new("kith-barrier-other");
         let copy = copy_in(&state);
         let writer = lock_copies(copy.path.parent().unwrap()).unwrap();
-        assert!(forget_found(&state, &copy).is_err(), "a writer has the folder");
+        assert!(forget(&state, &copy, &gone_now).is_err(), "a writer has the folder");
         assert!(copy.unchanged());
         drop(writer);
         let new = copy.path.with_file_name(".vol.new");
         std::fs::write(&new, [9u8; KEY]).unwrap();
         std::fs::rename(&new, &copy.path).unwrap();
-        assert!(!forget_found(&state, &copy).unwrap());
+        assert!(!forget(&state, &copy, &gone_now).unwrap());
         assert_eq!(std::fs::read(&copy.path).unwrap(), [9u8; KEY]);
         // The file the round saw goes, and a folder that is gone has nothing to erase.
         let copy = found(&state).pop().unwrap();
-        assert!(forget_found(&state, &copy).unwrap() && !copy.path.exists());
+        assert!(forget(&state, &copy, &gone_now).unwrap() && !copy.path.exists());
         std::fs::remove_dir_all(state.join("volume-keys")).unwrap();
-        assert!(!forget_found(&state, &copy).unwrap());
+        assert!(!forget(&state, &copy, &gone_now).unwrap());
+    }
+
+    /// The store is asked about a copy while its folder is locked, so a node told that its key is kept has
+    /// it kept: the Volume is made again and the same key is put again, before the erase looks (the store has
+    /// the Volume then, and the copy stays) or while it does (the put is refused, and is made again).
+    #[test]
+    fn a_key_said_to_be_kept_is_not_erased() {
+        let state = Scratch::new("kith-barrier-kept");
+        let dir = Dir {
+            namespace: "ns".into(),
+            name: "vol".into(),
+            node: "gone".into(),
+            path: String::new(),
+            encrypted: true,
+        };
+        let copy = copy_in(&state);
+        let kept = std::cell::Cell::new(None);
+        // The put comes at the moment the store is asked, and the store was asked before the Volume was there.
+        let gone = |step: &dyn Fn() -> std::io::Result<()>| {
+            kept.set(Some(keep_under(&state, &dir, &[7u8; KEY], None).is_ok()));
+            gone_now(step)
+        };
+        let erased = forget(&state, &copy, &gone).unwrap();
+        let there = copy.path.exists();
+        assert!(
+            kept.get() != Some(true) || there,
+            "erased ({erased}) after its owner was told it is kept"
+        );
+        // Not gone, says the store: it stays.
+        let copy = copy_in(&state);
+        assert!(!forget(&state, &copy, &|_| Ok(false)).unwrap());
+        assert!(copy.unchanged());
+    }
+
+    /// The worker's folder is out of the way in the moment the store says worker: a key put after that, by a
+    /// node that is a control node again, is in a new folder. What an earlier start left is no hindrance.
+    #[test]
+    fn a_key_put_while_a_workers_folder_is_deleted_stays() {
+        let state = Scratch::new("kith-barrier-folder");
+        let kept = copy_in(&state).path;
+        std::fs::create_dir_all(retired_keys(&state).join("old/ns")).unwrap();
+        let put = |step: &dyn Fn() -> std::io::Result<()>| {
+            step()?;
+            copy_in(&state);
+            Ok(true)
+        };
+        assert!(remove_worker_keys(&state, &Passed(()), &put).unwrap());
+        assert!(kept.exists(), "the key put again went with the old folder");
+        assert!(!retired_keys(&state).exists());
+    }
+
+    /// A volume's file is retired in the moment the store says its Volume is gone, asked again once it is closed:
+    /// a Volume made again while the unmount took its time keeps it, and one made after gets a new file.
+    #[test]
+    fn a_volume_made_again_while_its_file_is_closed_keeps_the_file() {
+        let state = Scratch::new("kith-barrier-file");
+        let path = backing(&state, "ns", "vol");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"old").unwrap();
+        let made = std::cell::Cell::new(false);
+        let unmap = |_: &str| {
+            made.set(true);
+            Ok(())
+        };
+        let gone = |step: &dyn Fn() -> std::io::Result<()>| Ok(!made.get() && gone_now(step)?);
+        assert!(!forget_with(&state, &path, &|_| Ok(()), &unmap, &gone).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let after = |step: &dyn Fn() -> std::io::Result<()>| {
+            step()?;
+            std::fs::write(&path, b"new").map(|()| true)
+        };
+        assert!(forget_with(&state, &path, &|_| Ok(()), &|_| Ok(()), &after).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(inside(path.parent().unwrap(), true).len(), 1, "the old one is deleted");
+    }
+
+    /// What a start was deleting when it ended goes at the next, and nothing else does.
+    #[test]
+    fn a_start_deletes_what_was_retired() {
+        let state = Scratch::new("kith-barrier-sweep");
+        let kept = copy_in(&state).path;
+        std::fs::create_dir_all(retired_keys(&state).join("gone/ns")).unwrap();
+        let folder = state.join("encrypted/ns");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["vol", ".vol~gone", ".vol.new"] {
+            std::fs::write(folder.join(name), b"file").unwrap();
+        }
+        sweep_retired(&state);
+        assert!(kept.exists() && !retired_keys(&state).exists());
+        let mut left: Vec<String> = inside(&folder, true).into_iter().map(|(name, _)| name).collect();
+        left.sort();
+        assert_eq!(left, [".vol.new", "vol"]);
+    }
+
+    /// The loop ends when the stop comes while a volume waits for a node that does not answer.
+    #[tokio::test]
+    async fn the_loop_ends_at_a_stop_while_it_asks_for_a_key() {
+        let shared = leader("barrier-ask").await;
+        let state = Scratch::new("kith-barrier-ask");
+        // It takes the connection and says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        apply(
+            &shared,
+            "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: n2}\nspec: {}\n",
+        );
+        let status = serde_json::json!({ "address": silent.local_addr().unwrap().to_string(), "state": "ready" });
+        let set = shared.store.lock().unwrap().store.set_status("Node/n2", Some(status));
+        set.unwrap();
+        apply(&shared, &VOLUME.replace("node: gone", "node: n1"));
+        let (stop, stopping) = watch::channel(false);
+        let looped = rounds(shared.clone(), state.to_path_buf(), stopping, || async { Ok(()) });
+        let stops = async {
+            // (The connection is held: closed, it would be an answer.)
+            let asked = loop {
+                match silent.accept() {
+                    Ok((asked, _)) => break asked,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            };
+            stop.send_replace(true);
+            (tokio::time::Instant::now(), asked)
+        };
+        let both = async { tokio::join!(looped, stops) };
+        let ended = tokio::time::timeout(Duration::from_secs(120), both).await;
+        let ((), (told, _)) = ended.expect("the node was asked, and the loop ends");
+        assert!(
+            told.elapsed() < QUIET / 2,
+            "it waited for the node: {:?}",
+            told.elapsed()
+        );
+        assert!(!state.join("encrypted").exists(), "nothing is made after a stop");
     }
 
     /// A state with a copy whose day is over, as the journal of an earlier start says.
