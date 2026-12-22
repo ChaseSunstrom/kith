@@ -287,6 +287,15 @@ impl Ca {
 
     /// The certificate of user `name` for `public` (PEM, a P-256 public key the person made): the
     /// CA signs the key and never has the private half.
+    /// Is `public` (PEM) a P-256 public key a person may certify (the same check `issue_user_key`
+    /// makes): refused before anything else is done with a request that sends it.
+    pub fn check_user_key(public: &str) -> Fallible<()> {
+        use rustls::pki_types::pem::PemObject;
+        let spki = rustls::pki_types::SubjectPublicKeyInfoDer::from_pem_slice(public.as_bytes());
+        let spki = spki.map_err(|e| format!("the publicKey is not a public key in PEM: {e}"))?;
+        p256_point(spki.as_ref()).map(drop)
+    }
+
     pub fn issue_user_key(&self, name: &str, public: &str) -> Fallible<String> {
         use rustls::pki_types::pem::PemObject;
         valid_name(name)?;
@@ -1234,6 +1243,14 @@ mod tests {
         };
         assert!(name == "bob" && same_key(&theirs, &shown));
         assert!(ca.issue_user_key("bob", "not a key").is_err());
+        // (Checked before a claim spends its token, so the same check is made on its own.)
+        assert!(Ca::check_user_key(&theirs).is_ok());
+        assert!(Ca::check_user_key("not a key").is_err());
+        let p384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        assert!(
+            Ca::check_user_key(&p384.public_key_pem()).is_err(),
+            "a P-384 key is not a P-256 one"
+        );
 
         let me = Identity {
             name: "alpha".into(),

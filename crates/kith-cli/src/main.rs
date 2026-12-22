@@ -396,6 +396,10 @@ enum IdentityCommand {
         /// The directory to write them in
         #[arg(long, default_value = ".")]
         out: PathBuf,
+        /// Make the key on the node that holds the CA, as before (a cluster below store format 7
+        /// refuses the key made here: this is the way to make the certificate until it is raised)
+        #[arg(long)]
+        node_key: bool,
     },
 }
 
@@ -2471,7 +2475,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             println!("The Cluster's spec.adminKey is set: writes signed with this passphrase are its admin's");
         }
         Command::Identity {
-            command: IdentityCommand::Cert { name, out },
+            command: IdentityCommand::Cert { name, out, node_key },
         } => {
             let Backend::Daemon(kithd) = backend()? else {
                 return fail("certificates are made by kithd: leave out --store");
@@ -2479,8 +2483,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             // The key is made here: only its public half is sent, which kithd signs, and the private
             // half never leaves this machine (T-1407). A kithd older than this makes the key itself,
             // and says so by its reply's key, which is then the one written.
-            let (private, public) = person_key()?;
-            let body = serde_json::json!({ "publicKey": public }).to_string();
+            // (`--node-key`: no key is sent, and the node makes it, as it did before.)
+            let (private, body) = match node_key {
+                true => (String::new(), String::new()),
+                false => {
+                    let (private, public) = person_key()?;
+                    (private, serde_json::json!({ "publicKey": public }).to_string())
+                }
+            };
             let made: serde_json::Value = request(
                 &kithd,
                 "POST",

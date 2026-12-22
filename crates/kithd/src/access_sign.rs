@@ -51,6 +51,15 @@ const BODY_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
 /// How long a signed body waits for its room before it is answered 503, the same as its patience.
 const ROOM_PATIENCE: std::time::Duration = crate::raft::BODY_PATIENCE;
 
+/// The rate, in bytes a second, a signed body must at least keep up to be read whole: its whole
+/// deadline is [`BODY_PATIENCE`] plus its declared size at this rate.
+const MIN_RATE: usize = if cfg!(test) { 16 << 10 } else { 1 << 20 };
+
+/// The deadline a signed body of `most` bytes has for all of it (see [`read`]).
+fn body_deadline(most: usize) -> std::time::Duration {
+    BODY_PATIENCE + std::time::Duration::from_secs((most / MIN_RATE) as u64)
+}
+
 /// The rooms a signed body is read into: the room of the kind of request (the admin's socket's,
 /// or the TLS port's), and, on the TLS port, the share of that room its sender's node may hold.
 #[derive(Clone)]
@@ -467,12 +476,46 @@ fn certified(
     body: &[u8],
     carried: &Command,
 ) -> Result<(), String> {
+    certified_at(kith_store::format_of(store), store, signer, name, method, body, carried)
+}
+
+/// The store format from which a certificate entry may carry the key the admin sent. Until then a
+/// build before it refuses every such body, so the same entry would split the members. The rule
+/// that raises FORMAT to this (with its replicated mark) is the store-format batch's.
+pub const KEY_SENT_FORMAT: u32 = 7;
+
+/// Why a certificate with a key the person made is refused at `format`: the cluster's format has to
+/// be raised first, and the command without a local key (its node's own) still works.
+pub fn key_sent_refusal(format: u32) -> String {
+    format!(
+        "a certificate for a key the person made is refused: this cluster's store format is {format}, \
+         and it has to be raised to {KEY_SENT_FORMAT} first (every member must be updated before it is); \
+         `kith identity cert NAME --node-key` makes the key on the node and still works"
+    )
+}
+
+/// [`certified`] for a store at `format`.
+fn certified_at(
+    format: u32,
+    store: &Store,
+    signer: &Caller,
+    name: &str,
+    method: &str,
+    body: &[u8],
+    carried: &Command,
+) -> Result<(), String> {
     let differs = || format!("the command it carries is not what a certificate for {name} makes");
     // The admin's POST, with no body (the key is the node's own, which it carries) or with the key
-    // the person made (T-1407): the Identity must then carry that key and no other.
+    // the person made (T-1407): the Identity must then carry that key and no other. Before
+    // KEY_SENT_FORMAT the build before this one refuses every such body, so no member takes one.
     let sent = match body.is_empty() {
         true => None,
-        false => Some(crate::cluster::certificate_key(body).map_err(|e| format!("a certificate for {name}: {e}"))?),
+        false => {
+            if format < KEY_SENT_FORMAT {
+                return Err(key_sent_refusal(format));
+            }
+            Some(crate::cluster::certificate_key(body).map_err(|e| format!("a certificate for {name}: {e}"))?)
+        }
     };
     if method != "POST" || *signer != Caller::Admin {
         return Err(format!(
@@ -786,7 +829,7 @@ pub fn pass_on(call: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
 /// the signature has been checked. A body with nothing in it holds one MiB; one that says its
 /// length holds that; one that says none holds [`LIMIT`] while it is read, and gives back the rest
 /// once it is. A refusal says why, by its status: 503 for a full room, 408 for a body that stopped
-/// arriving, 413 for one too large.
+/// arriving or ran past its deadline, 413 for a length limit alone, 400 for a body that broke off.
 async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::Bytes, Room), (StatusCode, String)> {
     use futures_util::StreamExt;
     use hyper::body::Body as _;
@@ -799,16 +842,28 @@ async fn read(request: Request, rooms: &Rooms) -> Result<(Request, axum::body::B
     let room = rooms.hold(pages).await?;
     let mut chunks = std::pin::pin!(body.into_data_stream());
     let mut bytes = Vec::new();
-    while let Some(chunk) = tokio::time::timeout(BODY_PATIENCE, chunks.next()).await.map_err(|_| {
-        let why = format!(
-            "a signed request's body did not arrive for {} s, and is let go",
-            BODY_PATIENCE.as_secs()
-        );
-        (StatusCode::REQUEST_TIMEOUT, why)
-    })? {
+    // The whole body has a deadline too, scaled to what it declares by the rate it must at least
+    // keep: a peer that trickles holds its room no longer than that, though no gap is long enough
+    // to be let go by [`BODY_PATIENCE`].
+    let deadline = tokio::time::Instant::now() + body_deadline(most);
+    loop {
+        let next = tokio::time::timeout(BODY_PATIENCE, tokio::time::timeout_at(deadline, chunks.next())).await;
+        let chunk = match next {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) | Err(_) => {
+                let why = format!(
+                    "a signed request's body was not sent in time (its gaps {} s, its whole {} s), and is let go",
+                    BODY_PATIENCE.as_secs(),
+                    body_deadline(most).as_secs()
+                );
+                return Err((StatusCode::REQUEST_TIMEOUT, why));
+            }
+        };
+        // (413 is for a length limit alone: a body that breaks off is a broken request.)
         let chunk = chunk.map_err(|e| {
             (
-                StatusCode::PAYLOAD_TOO_LARGE,
+                StatusCode::BAD_REQUEST,
                 format!("a signed request's body is not read: {e}"),
             )
         })?;
@@ -1169,32 +1224,172 @@ mod tests {
         assert_eq!((room.pages, rooms.all.available_permits()), (1, ROOM - 1));
     }
 
-    /// A peer node that stalls its large bodies fills only its own share of the TLS port's room:
-    /// the admin's socket and the other nodes still have theirs, and a stalled one is let go.
+    /// A peer node that fills its own share of the TLS port's room (through `Rooms::peer`, the share
+    /// that node name really has) makes a second body from that node wait, while another node's
+    /// body, through its own share, and the admin's socket are served at once.
     #[tokio::test]
-    async fn a_stalled_peer_holds_only_its_share_and_the_admin_keeps_the_room() {
-        let tls = Arc::new(tokio::sync::Semaphore::new(ROOM));
-        let share = Arc::new(tokio::sync::Semaphore::new(PER_NODE));
-        let peer = Rooms {
-            all: tls.clone(),
-            node: Some(share.clone()),
-        };
-        let _stalled = tokio::spawn(async move {
-            let _held = read(stalled("100663296"), &peer).await;
+    async fn a_peer_that_fills_its_share_waits_while_another_node_is_served() {
+        // (The share is made by `Rooms::peer` for the name, before the filler runs: read it here.)
+        let share = Rooms::peer("share-test-a");
+        let share = share.node.expect("a peer has a share of the TLS room");
+        let filler = tokio::spawn(async {
+            let rooms = Rooms::peer("share-test-a");
+            read(stalled("100663296"), &rooms).await
         });
-        let small = sent("POST", Some("2"), Body::from("ab"));
-        let local = Rooms::local();
-        let answered = tokio::time::timeout(std::time::Duration::from_secs(1), read(small, &local)).await;
-        let answered = answered.expect("the admin's socket is not held by a peer's stalled body");
-        assert!(answered.is_ok());
-        let other = Rooms {
-            all: tls.clone(),
-            node: Some(Arc::new(tokio::sync::Semaphore::new(PER_NODE))),
+        let full = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while share.available_permits() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        full.expect("the stalled body of node a holds its whole share");
+        let second = tokio::spawn(async {
+            let rooms = Rooms::peer("share-test-a");
+            read(stalled("1048576"), &rooms).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!second.is_finished(), "a second body from node a waits for its share");
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read(sent("POST", Some("2"), Body::from("ab")), &Rooms::peer("share-test-b")),
+        )
+        .await;
+        assert!(other.expect("node b is not held by node a's share").is_ok());
+        let local = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read(sent("POST", Some("2"), Body::from("ab")), &Rooms::local()),
+        )
+        .await;
+        assert!(local.expect("the admin's socket is not held by node a").is_ok());
+        filler.abort();
+        second.abort();
+    }
+
+    /// The whole body has a deadline scaled to its declared size: one that trickles a byte at a time
+    /// is let go at it, though no gap between its bytes is long enough to be let go.
+    #[tokio::test]
+    async fn a_body_that_trickles_is_let_go_at_the_deadline_its_declared_size_gives_it() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
         };
-        let small = sent("POST", Some("2"), Body::from("ab"));
-        let answered = tokio::time::timeout(std::time::Duration::from_secs(1), read(small, &other)).await;
-        let answered = answered.expect("another node is not held by a peer's stalled body");
-        assert!(answered.is_ok());
+        let trickle = futures_util::stream::unfold(0u32, |n| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Some((
+                Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(b"x")),
+                n + 1,
+            ))
+        });
+        let started = std::time::Instant::now();
+        let read = read(sent("POST", Some("65536"), Body::from_stream(trickle)), &rooms);
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(30), read).await;
+        let (status, _) = refused
+            .expect("a trickling body is never let go")
+            .err()
+            .expect("refused");
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(rooms.all.available_permits(), ROOM, "its room is given back");
+    }
+
+    /// An honest body of the same declared size, arriving at the minimum rate or above it, is read
+    /// whole: its deadline is not the trickler's.
+    #[tokio::test]
+    async fn a_slow_body_at_the_minimum_rate_is_read_whole() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let parts = futures_util::stream::unfold(0u32, |n| async move {
+            if n == 4 {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Some((
+                Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(vec![7u8; 16384])),
+                n + 1,
+            ))
+        });
+        let read = read(sent("POST", Some("65536"), Body::from_stream(parts)), &rooms);
+        let (_, bytes, _) = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+            .await
+            .expect("an honest body is read")
+            .unwrap();
+        assert_eq!(bytes.len(), 65536);
+    }
+
+    /// A body that breaks off is a broken request (400); 413 is for a length limit alone.
+    #[tokio::test]
+    async fn a_body_that_breaks_off_is_400_and_one_over_its_length_is_413() {
+        let rooms = Rooms {
+            all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
+            node: None,
+        };
+        let broken = futures_util::stream::iter(vec![
+            Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(b"ab")),
+            Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")),
+        ]);
+        let (status, _) = read(sent("POST", Some("10"), Body::from_stream(broken)), &rooms)
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = read(sent("POST", Some("2"), Body::from("abcde")), &rooms)
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// (Format gate) A certificate entry that carries the key the admin sent is refused where the
+    /// store is format 4, as the build before it refuses every such body, and taken where the store
+    /// is at [`KEY_SENT_FORMAT`]. (No store is at that format until its marks exist: the decision is
+    /// tested as the format it is made on.)
+    #[test]
+    fn a_certificate_entry_with_a_key_is_refused_at_format_4_and_taken_at_format_7() {
+        let theirs = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let theirs = theirs.public_key_pem();
+        let body = serde_json::json!({ "publicKey": theirs }).to_string();
+        let entry = certificate_entry(
+            "alice",
+            5,
+            body.as_bytes(),
+            body.as_bytes(),
+            certified_identity("alice", &theirs),
+        );
+        let mut at_four = required_store();
+        assert_eq!(
+            feed(&mut at_four, std::slice::from_ref(&entry)),
+            [false],
+            "refused at format 4"
+        );
+        assert!(at_four.get("Identity/alice").is_none());
+        let carried = certified_identity("alice", &theirs);
+        let store = required_store();
+        let taken = certified_at(
+            KEY_SENT_FORMAT,
+            &store,
+            &Caller::Admin,
+            "alice",
+            "POST",
+            body.as_bytes(),
+            &carried,
+        );
+        assert!(taken.is_ok(), "taken at format {KEY_SENT_FORMAT}: {taken:?}");
+        let before = certified_at(
+            KEY_SENT_FORMAT - 1,
+            &store,
+            &Caller::Admin,
+            "alice",
+            "POST",
+            body.as_bytes(),
+            &carried,
+        );
+        assert!(before.is_err(), "refused one format below it");
     }
 
     /// The header, signed by `sign` over `message` (as [`bytes`] makes it, or changed).
@@ -2062,24 +2257,22 @@ mod tests {
             body.as_bytes(),
             certified_identity("alice", &theirs),
         );
+        // Below KEY_SENT_FORMAT the entry is refused whatever it carries (the format gate's own test
+        // says so); the key rules are those of KEY_SENT_FORMAT, asked of it directly.
         let mut one = required_store();
-        assert_eq!(feed(&mut one, std::slice::from_ref(&good)), [true]);
-        assert_eq!(one.get("Identity/alice").unwrap().spec["publicKey"], theirs.as_str());
+        assert_eq!(feed(&mut one, std::slice::from_ref(&good)), [false]);
+        assert!(one.get("Identity/alice").is_none());
+        let store = required_store();
+        let carried = certified_identity("alice", &theirs);
+        let at = |carried: &Command, body: &[u8]| {
+            certified_at(KEY_SENT_FORMAT, &store, &Caller::Admin, "alice", "POST", body, carried)
+        };
+        assert!(at(&carried, body.as_bytes()).is_ok(), "the key sent is the key held");
         // Another key in the Identity than the body's: refused.
-        let swapped = certificate_entry(
-            "alice",
-            2,
-            body.as_bytes(),
-            body.as_bytes(),
-            certified_identity("alice", &other),
-        );
-        let mut two = required_store();
-        assert_eq!(feed(&mut two, &[swapped]), [false]);
+        assert!(at(&certified_identity("alice", &other), body.as_bytes()).is_err());
         // A body that is not a P-256 key: refused, whatever the Identity says.
         let junk = b"{\"publicKey\":\"not a key\"}";
-        let junk = certificate_entry("alice", 3, junk, junk, certified_identity("alice", "not a key"));
-        let mut three = required_store();
-        assert_eq!(feed(&mut three, &[junk]), [false]);
+        assert!(at(&certified_identity("alice", "not a key"), junk).is_err());
     }
 
     /// The certificate route's entry, signed by the admin, is taken on every node alike and

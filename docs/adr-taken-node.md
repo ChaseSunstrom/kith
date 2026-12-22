@@ -481,7 +481,13 @@ nodes too, and a replay decides alike.
   `{"publicKey": PEM}`: the key the person made (`kith identity cert` makes it on the
   person's machine, and only its public half is sent, so the CA node never sees the private
   half; the reply has no key). The CA node signs that key and writes the Identity (with its
-  `publicKey`) as a Signed entry around the request. Every node takes it through `certified`:
+  `publicKey`) as a Signed entry around the request. That entry is taken only from store format
+  7 (`KEY_SENT_FORMAT`, which the store-format batch raises FORMAT to, with its mark): a build
+  before it refuses every body there, so below 7 the route refuses the key before anything is
+  written, the leader refuses to propose it, and `certified` refuses it at apply, all with the
+  same message. The command still works with `--node-key` (the node makes the key, as before).
+  Unsigned requests are bare Applies, which every build decides alike, so they are not gated.
+  Every node takes it through `certified`:
   one `Apply` of the Identity as the store has it, with only a valid P-256 `publicKey`
   changed, and that key the one the admin signed. A forged or changed entry is refused. An
   empty body is still accepted, as older clients send it: the node makes the key, and the

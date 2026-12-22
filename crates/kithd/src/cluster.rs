@@ -1046,6 +1046,11 @@ async fn claim(State(shared): State<Arc<Shared>>, Json(request): Json<ClaimReque
         return Err(refuse(StatusCode::FORBIDDEN, refused));
     }
     pki::valid_name(&request.name).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    // A key the claimant sent is checked before the token is spent: a malformed one is refused with
+    // the token still good.
+    if let Some(public) = &request.public_key {
+        pki::Ca::check_user_key(public).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    }
     // Only a cluster nobody administers yet: a token printed before the socket's admin
     // made an Identity must not give that Identity's name, or a Role, to someone else.
     if claimed(&shared) {
@@ -1097,6 +1102,30 @@ pub fn offer_claim(shared: &Shared) {
     }
 }
 
+/// What a certificate request answers when its entry is refused for a nonce used already, after a
+/// retry: the first try may have been logged, so it is success where the Identity holds the key that
+/// was sent, and says so where it does not. Any other refusal is said as it is.
+pub(crate) fn settled_after_retry(
+    store: &kith_api::store::Store,
+    name: &str,
+    public: &str,
+    error: &str,
+) -> Result<(), String> {
+    if !error.contains("was seen already") {
+        return Err(error.to_string());
+    }
+    let held = store
+        .get(&format!("Identity/{name}"))
+        .and_then(|identity| identity.spec["publicKey"].as_str());
+    match held == Some(public) {
+        true => Ok(()),
+        false => Err(format!(
+            "{error}: the first try may have taken effect, and {name} does not hold the key sent yet here: \
+             run the command again to see"
+        )),
+    }
+}
+
 /// A certificate for Identity `name`, applied together with `more` (what it is granted). For the
 /// key `public` (PEM) a person made, it is signed and the reply has no key; else a key is made here.
 async fn issue(
@@ -1111,6 +1140,18 @@ async fn issue(
     let Some(ca) = &cluster.ca else {
         return Err(refuse(StatusCode::CONFLICT, CA_ELSEWHERE));
     };
+    // A signed request's key is an entry the members take only from KEY_SENT_FORMAT: refused here,
+    // before anything is written, while this cluster is below it. (An unsigned request is a bare
+    // Apply, which every build decides alike: it is not refused.)
+    if public.is_some() && crate::access_sign::current().is_some() {
+        let format = kith_store::format_of(&shared.store.lock().expect("a handler panicked holding the store").store);
+        if format < crate::access_sign::KEY_SENT_FORMAT {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                crate::access_sign::key_sent_refusal(format),
+            ));
+        }
+    }
     let (cert, key, public) = match public {
         Some(public) => {
             let cert = ca.issue_user_key(name, public);
@@ -1132,7 +1173,7 @@ async fn issue(
         state.store.get(&key_of).cloned()
     };
     let mut identity = identity.unwrap_or_else(|| crate::access_sign::new_identity(name));
-    identity.spec["publicKey"] = public.into();
+    identity.spec["publicKey"] = public.clone().into();
     let resources = std::iter::once(identity).chain(more).collect();
     // (As the admin's, not this node's own: a control node that is not the leader passes it on,
     // and the leader holds a node's own writes to what it holds. `claim` cannot be the Identity's
@@ -1150,7 +1191,16 @@ async fn issue(
         .await;
     let said = done.as_ref().map(drop).map_err(ToString::to_string);
     shared.audit.record(&caller, what, vec![key_of], said);
-    done.map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // A nonce used already is a retry whose first try may have been logged: settled by the key the
+    // Identity holds, else said as it may be.
+    let settled = match &done {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let state = shared.store.lock().expect("a handler panicked holding the store");
+            settled_after_retry(&state.store, name, &public, &e.to_string())
+        }
+    };
+    settled.map_err(|why| refuse(StatusCode::INTERNAL_SERVER_ERROR, why))?;
     let ca = cluster.me.ca.clone();
     Ok(Json(Joined {
         ca,
@@ -2963,6 +3013,39 @@ mod tests {
 
     /// (T-1407) A certificate request's body names one key: `{"publicKey": PEM}`, and nothing else
     /// is read as one (a body with another field is refused, not taken for the key alone).
+    /// (Retry) A nonce used already, after a retry, is success where the Identity holds the key that
+    /// was sent (the first try was logged), and says the first try may have taken effect where it
+    /// does not hold it yet. Another refusal is said as it is.
+    #[test]
+    fn a_used_nonce_after_a_retry_is_success_only_where_the_key_is_held() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem();
+        let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem();
+        let quoted = serde_json::to_string(&key).unwrap();
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {{name: alice}}\nspec: {{publicKey: {quoted}}}\n"
+        );
+        let mut store = kith_api::store::Store::default();
+        store
+            .apply(kith_api::Resource::from_source(&text).unwrap().remove(0).unwrap())
+            .unwrap();
+        let used =
+            "refused: a signed entry: the nonce 00112233445566778899aabbccddee01 of local socket was seen already";
+        assert!(
+            settled_after_retry(&store, "alice", &key, used).is_ok(),
+            "held: success"
+        );
+        let unsettled = settled_after_retry(&store, "alice", &other, used).unwrap_err();
+        assert!(unsettled.contains("may have taken effect"), "{unsettled}");
+        assert_eq!(
+            settled_after_retry(&store, "alice", &key, "not a nonce").unwrap_err(),
+            "not a nonce"
+        );
+    }
+
     #[test]
     fn a_certificate_request_names_exactly_its_public_key() {
         assert_eq!(certificate_key(br#"{"publicKey":"PEM"}"#).unwrap(), "PEM");

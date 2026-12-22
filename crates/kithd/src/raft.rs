@@ -3344,12 +3344,17 @@ mod tests {
             }
         };
         let from_admin = [(access::FOR, "local socket")];
-        let said = send(entry("00112233445566778899aabbccddee01", &body), &from_admin).await;
-        assert!(matches!(said, Some((Ok(_), index)) if index > 0), "{said:?}");
-        let held = shared.store.lock().unwrap().store.get("Identity/alice").unwrap().spec["publicKey"].clone();
-        assert_eq!(held, key.as_str(), "the Identity has the key the person made");
-
+        // Below KEY_SENT_FORMAT the leader refuses to propose a certificate with a key: nothing is
+        // logged, and the Identity is not written. (Taken at format 7 is tested on `certified_at`.)
         let before = last_log(&shared);
+        let said = send(entry("00112233445566778899aabbccddee01", &body), &from_admin).await;
+        assert!(
+            matches!(&said, Some((Err(Error::Invalid(why)), 0)) if why.contains("store format")),
+            "{said:?}"
+        );
+        assert_eq!(last_log(&shared), before, "a refused certificate is not logged");
+        assert!(shared.store.lock().unwrap().store.get("Identity/alice").unwrap().spec["publicKey"] != key.as_str());
+
         let forged = entry("00112233445566778899aabbccddee02", r#"{"publicKey":"someone else"}"#);
         let said = send(forged, &from_admin).await;
         assert!(
