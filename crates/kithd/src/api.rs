@@ -620,6 +620,17 @@ pub(crate) async fn applied(
     let resources = stamped_by(shared, caller, resources);
     // Each resource of the body is asked about: one that is not allowed refuses them all.
     allowed(shared, caller, |store| takes(store, &resources))?;
+    // A Release being deleted is not applied over: its deletion finishes first, and then the same
+    // apply makes it again.
+    {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        let releases = resources.iter().filter(|resource| resource.kind == "Release");
+        let there = releases.filter_map(|resource| state.store.get(&resource.key()));
+        if let Some(live) = there.into_iter().find(|live| crate::releases::deleting(live)) {
+            let why = format!("{} is being deleted: apply it again once it is gone", live.key());
+            return Err(ApiError::Store(Error::Invalid(why)));
+        }
+    }
     // (After the right is asked: what a refusal says of the store is for whoever may write to it.)
     {
         let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -889,11 +900,29 @@ async fn get_one(
     read(&shared, |store| store.get(&key).cloned().ok_or(Error::NotFound(key)))
 }
 
+#[derive(Deserialize)]
+struct DeleteOptions {
+    /// Skip a Release's delete hooks: its deletion is finished before the Delete is asked.
+    #[serde(default)]
+    now: bool,
+}
+
 async fn delete(
     State(shared): State<Arc<Shared>>,
     Extension(caller): Extension<Caller>,
     Path(key): Path<String>,
+    Query(options): Query<DeleteOptions>,
 ) -> Reply<Resource> {
+    if options.now && key.starts_with("Release/") {
+        // (Asked as a Delete first: the finish is only set for one who may delete the Release.)
+        permit_key(&shared, &caller, Verb::Delete, &key)?;
+        let fields = serde_json::json!({ "deleting": true, "hooksFinished": true });
+        let statuses = vec![(key.clone(), fields.as_object().cloned().unwrap_or_default())];
+        shared
+            .submit(Command::Patch { statuses })
+            .await
+            .map_err(ApiError::Store)?;
+    }
     deleted(&shared, &caller, key).await.map(Json)
 }
 
@@ -1552,6 +1581,79 @@ spec: {size: 1Gi}
         );
         deleted(&shared, &Caller::Admin, key.into()).await.ok().unwrap();
         assert!(kept(&shared).is_some(), "asked again, it is still kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kith delete --now` skips a Release's delete hooks: it is removed at once. Without it, the same
+    /// Release with delete hooks is only marked.
+    #[tokio::test]
+    async fn delete_now_skips_the_delete_hooks_of_a_release() {
+        let dir = std::env::temp_dir().join(format!("kithd-release-now-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
+        let key = "Release/shop/mine";
+        let with_hooks = serde_json::json!({ "deleteHooks": true }).as_object().unwrap().clone();
+        let there = |shared: &Arc<Shared>| shared.store.lock().unwrap().store.get(key).cloned();
+        let release = || kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        applied(&shared, &Caller::Admin, vec![release()]).await.ok().unwrap();
+        shared
+            .submit(Command::Patch {
+                statuses: vec![(key.to_string(), with_hooks.clone())],
+            })
+            .await
+            .ok()
+            .unwrap();
+        let plain = DeleteOptions { now: false };
+        let _ = delete(
+            State(shared.clone()),
+            Extension(Caller::Admin),
+            Path(key.into()),
+            Query(plain),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(
+            there(&shared).and_then(|r| r.status).map(|s| s["deleting"].clone()),
+            Some(serde_json::json!(true))
+        );
+        let now = DeleteOptions { now: true };
+        let _ = delete(
+            State(shared.clone()),
+            Extension(Caller::Admin),
+            Path(key.into()),
+            Query(now),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert!(there(&shared).is_none(), "skipping the hooks removes it at once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Release being deleted is not applied over: the apply is refused with what to do, and nothing
+    /// changes; once it is gone, the same apply makes it again.
+    #[tokio::test]
+    async fn applying_a_release_being_deleted_is_refused() {
+        let dir = std::env::temp_dir().join(format!("kithd-release-apply-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let text = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: mine, namespace: shop }\nspec: { package: { name: maps } }\n";
+        let release = || kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        applied(&shared, &Caller::Admin, vec![release()]).await.ok().unwrap();
+        let key = "Release/shop/mine";
+        let fields = serde_json::json!({ "deleting": true }).as_object().unwrap().clone();
+        shared
+            .submit(Command::Patch {
+                statuses: vec![(key.to_string(), fields)],
+            })
+            .await
+            .ok()
+            .unwrap();
+        let refused = applied(&shared, &Caller::Admin, vec![release()]).await;
+        let Err(ApiError::Store(Error::Invalid(why))) = refused else {
+            panic!("a Release being deleted is not applied over");
+        };
+        assert!(why.contains("being deleted"), "{why}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

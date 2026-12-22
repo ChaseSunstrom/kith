@@ -2985,7 +2985,15 @@ async fn delete(
         };
         api::permit(&call.shared, &call.caller, Verb::Delete, places).map_err(refusal)?;
         for key in keys {
-            api::deleted(&call.shared, &call.caller, key).await.map_err(refusal)?;
+            let gone = api::deleted(&call.shared, &call.caller, key).await.map_err(refusal)?;
+            // A Release with delete hooks is kept, marked, until they ran: it is not deleted yet.
+            let marked = gone
+                .status
+                .as_ref()
+                .is_some_and(|status| status["deleting"] == true && status["hooksFinished"] != true);
+            if marked {
+                hints.push(format!("{}: being deleted, its delete hooks run first", gone.key()));
+            }
         }
         // The Services an Ingress exposed are read again without it.
         if kind.kind == "Ingress" {
