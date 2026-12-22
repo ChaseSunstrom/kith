@@ -1583,4 +1583,62 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
         assert!(said.is_empty());
         assert!(back(&mut said, "n1", "10.9.0.1:7443").is_none());
     }
+
+    /// A worker's view, taken whole and then changed. A whole view is no delta (the log cannot say
+    /// what it moved), and across a change the log holds exactly the keys it put and the keys it
+    /// took away: if one of them is dropped, a page on this worker keeps a deleted resource.
+    #[tokio::test]
+    async fn a_follower_logs_a_change_by_its_keys_and_not_across_a_whole_view() {
+        let dir = crate::scratch::Scratch::new("kithd-view-follower-log");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let config = |name: &str| -> Resource {
+            serde_json::from_value(json!({
+                "apiVersion": "kith.dev/v1", "kind": "ConfigMap",
+                "metadata": { "name": name, "namespace": "default" }, "spec": { "data": { "value": "1" } },
+            }))
+            .unwrap()
+        };
+        let mut follower = Follower {
+            shared: &shared,
+            state: &dir,
+            first: &None,
+            stale: false,
+            saved: Instant::now(),
+            kept: false,
+            said: String::new(),
+        };
+        let start = *shared.generation.borrow();
+        follower
+            .take(Sent::Whole {
+                at: 1,
+                resources: vec![config("a")],
+            })
+            .await
+            .unwrap();
+        let whole = *shared.generation.borrow();
+        assert_eq!(shared.moves.lock().unwrap().since(start, whole), None);
+
+        follower
+            .take(Sent::Changed {
+                at: 2,
+                put: vec![config("b")],
+                gone: vec!["ConfigMap/default/a".into()],
+            })
+            .await
+            .unwrap();
+        let changed = *shared.generation.borrow();
+        let moved = shared
+            .moves
+            .lock()
+            .unwrap()
+            .since(whole, changed)
+            .map(|keys| keys.into_iter().map(String::from).collect::<Vec<_>>());
+        assert_eq!(
+            moved,
+            Some(vec![
+                "ConfigMap/default/a".to_string(),
+                "ConfigMap/default/b".to_string()
+            ])
+        );
+    }
 }
