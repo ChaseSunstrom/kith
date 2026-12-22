@@ -354,6 +354,8 @@ pub struct Shared {
     pub restarts: Mutex<std::collections::BTreeSet<(String, u32)>>,
     /// The tunnels of the Exits this node holds.
     pub exits: Mutex<exits::Exits>,
+    /// The exec sessions open on this node, by caller: the caps are this node's.
+    pub sessions: Arc<pod_exec::Sessions>,
     /// Dry runs (`/v1/diff`, `apply?dryRun`) at once, from asking admission to the answer:
     /// the page asks on every edit, and each asks the kinds' WASM. The rest wait their turn.
     pub dry_runs: tokio::sync::Semaphore,
@@ -844,6 +846,7 @@ async fn replica(
         pods: Mutex::default(),
         restarts: Mutex::default(),
         exits: Mutex::default(),
+        sessions: Arc::default(),
         dry_runs: tokio::sync::Semaphore::new(DRY_RUNS),
         order: tokio::sync::RwLock::default(),
         nonces: access_sign::Nonces::default(),
