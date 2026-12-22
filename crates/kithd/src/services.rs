@@ -268,6 +268,23 @@ fn stray_key(at: SocketAddrV6) -> (IpAddr, u16) {
     }
 }
 
+/// How long a refused stray waits before its refusal is logged again.
+const REFUSED_LOG: Duration = Duration::from_secs(60);
+/// When a refused stray was last logged (see [`stray_log_due`]).
+static REFUSED_STRAY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether a refused stray may be logged now: once in each [`REFUSED_LOG`], by the time `last` holds.
+fn stray_log_due(last: &Mutex<Option<std::time::Instant>>, now: std::time::Instant) -> bool {
+    let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match *last {
+        Some(at) if now.saturating_duration_since(at) < REFUSED_LOG => false,
+        _ => {
+            *last = Some(now);
+            true
+        }
+    }
+}
+
 /// The port of `workload` a connection to the Service port `port` goes to.
 fn target_of(port: &kith_api::kinds::ServicePort, workload: &Resource) -> Option<u16> {
     match &port.target_port {
@@ -901,6 +918,10 @@ impl Proxy {
     async fn stray_from(&self, stream: TcpStream, at: SocketAddrV6, from: Ipv6Addr) {
         if self.stray_takes(from) {
             self.serve(stray_key(at), stream).await;
+        } else if stray_log_due(&REFUSED_STRAY, std::time::Instant::now()) {
+            eprintln!(
+                "kithd: services: a connection the ingress handed over from {from} is refused (not ours, nor a person)"
+            );
         }
     }
 
@@ -2465,6 +2486,20 @@ mod tests {
             heard, "answer",
             "a person's connection is served as the listeners serve one"
         );
+    }
+
+    /// A refused stray is logged at once, and then once in each window: a flood of refused strays is
+    /// one line a minute, not one per connection.
+    #[test]
+    fn a_refused_stray_is_logged_once_in_each_window() {
+        let last = Mutex::new(None);
+        let t0 = std::time::Instant::now();
+        assert!(stray_log_due(&last, t0), "the first refusal is logged");
+        assert!(
+            !stray_log_due(&last, t0 + Duration::from_secs(1)),
+            "one in the same window is not"
+        );
+        assert!(stray_log_due(&last, t0 + REFUSED_LOG), "the next window's is");
     }
 
     /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
@@ -4983,15 +5018,36 @@ async fn a_port_a_host_wildcard_listener_holds_is_not_open_to_pods() {
     );
 }
 
-/// Stopping a run leaves nothing open to the pods: the set it last gave them is not kept (T-1335).
+/// Stopping a run leaves nothing open to the pods: the Service the run held open for the ingress
+/// (its port 443, which kithd does not listen on) is not kept in the set once the run has stopped (T-1335).
 #[tokio::test]
 async fn a_stopped_run_leaves_no_service_open_to_the_pods() {
     let shared = crate::services::tests::state_with_web("stopped-run-open").await;
-    crate::pods::open_to(&shared, vec![(IpAddr::from([127, 0, 0, 1]), 9)]);
+    crate::services::tests::apply(
+        &shared,
+        "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web }\nspec: { selector: { app: web }, ports: [{ port: 443, targetPort: 8080 }] }\n",
+    );
+    shared
+        .store
+        .lock()
+        .unwrap()
+        .store
+        .set_status(
+            "Workload/default/web",
+            Some(json!({ "containers": [{ "name": "main", "replica": 0, "node": "a", "ready": true, "address": "fd00::9" }] })),
+        )
+        .unwrap();
     let (stop, stopping) = watch::channel(false);
     let (strays_tx, strays) = mpsc::unbounded_channel::<TcpStream>();
     let running = tokio::spawn(run(shared.clone(), false, Some(strays), stopping));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // (With the ingress's strays, port 443 of the Service is held for the ingress: open to the pods, unbound.)
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while crate::pods::open_services(&shared).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the Service's port 443 is open to the pods while the run holds it");
     stop.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(20), running)
         .await

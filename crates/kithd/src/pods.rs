@@ -503,8 +503,10 @@ impl Pods {
     }
 }
 
-/// A connection to `port` of a pod, or (`None`, or a pod with no network of its own) of
-/// this machine: on the loopback either way, so what listens only there is reached.
+/// A connection to `port` of a pod, or of this machine (`None`: on the loopback). A pod made here is
+/// reached through its own namespace. A pod not made is refused where kithd is root, since its
+/// network is the pod's own; where kithd is not root, pods share the node's network and it is the
+/// loopback that reaches its replica (see [`connect_with`]).
 //
 // A socket made inside a pod's namespace takes a thread and a `setns`: so they are made
 // ahead, [`BATCH`] to a request of the root part (`root_part::Request::Sockets`), and a
@@ -539,7 +541,8 @@ async fn connect_with(pod: Option<(&Shared, &str)>, port: u16, shared_network: b
 }
 
 /// A connection to `port` of pod `id` through the pod's own namespace and no other way: a pod this node has not
-/// made (pending, or between two makings) is an error, where [`connect`] would reach this machine's loopback.
+/// made (pending, or between two makings) is an error, whether or not kithd is root. (Where kithd is not root,
+/// [`connect`] reaches the loopback for such a pod, as its replica shares the node's network.)
 pub async fn connect_made(pods: &std::sync::Mutex<Pods>, id: &str, port: u16) -> std::io::Result<TcpStream> {
     if !pods
         .lock()
@@ -1931,7 +1934,8 @@ mod tests {
         assert_eq!(spare, 0, "the new pod's pool holds the old one's sockets");
     }
 
-    /// A pod that is not made has no way to its port: not the host's loopback, where something listens.
+    /// Where kithd is root a pod that is not made is refused, not this machine's loopback; where pods
+    /// share the node's network the loopback is their replica's, so it is reached (T-1422).
     #[tokio::test]
     async fn connect_to_a_pod_not_made_is_refused_where_kithd_is_root_and_the_loopback_where_pods_share() {
         let ca = crate::pki::Ca::create().unwrap();
@@ -1955,6 +1959,7 @@ mod tests {
         assert!(connect_with(None, port, false).await.is_ok(), "no pod: the loopback");
     }
 
+    /// A pod that is not made has no way to its port: not the host's loopback, where something listens.
     #[tokio::test]
     async fn connect_made_refuses_a_pod_that_is_not_made_and_does_not_fall_back_to_the_loopback() {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
