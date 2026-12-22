@@ -1577,7 +1577,10 @@ fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
         let by = value.as_array().and_then(|items| merge_key(&field, items.first()?));
         match (value, by.filter(|_| strategic)) {
             (Value::Null, _) => drop(into.remove(&field)),
-            (Value::Array(items), Some(by)) => merged(into.entry(field).or_insert(Value::Null), items, by, ssa),
+            // (Under apply a list no key names one item by is one field, set whole, as its owner sent it.)
+            (Value::Array(items), Some(by)) if !ssa || items.is_empty() || keyed(&field, &items).is_some() => {
+                merged(into.entry(field).or_insert(Value::Null), items, by, ssa);
+            }
             (Value::Object(part), _) if strategic && part.get("$patch").is_some_and(|how| how == "delete") => {
                 into.remove(&field);
             }
@@ -6073,6 +6076,19 @@ spec: {role: writer, subjects: [carol]}
         let old = before_protocols(&udp);
         let tcp = apply(Some(old), svc(json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }])), "m", "v1", false).unwrap();
         assert_eq!(tcp["spec"]["ports"], json!([{ "name": "dns-tcp", "port": 53, "protocol": "TCP" }]), "{tcp}");
+    }
+
+    /// A list whose items no key tells apart (two variables with one name) is one field, set
+    /// whole as its owner sent it: it is not merged item by item into one.
+    #[test]
+    fn an_apply_sets_a_list_with_no_key_whole() {
+        let web = |env: Value| {
+            json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web" },
+                "spec": { "template": { "spec": { "containers": [{ "name": "c", "image": "i", "env": env }] } } } })
+        };
+        let sent = json!([{ "name": "A", "value": "1" }, { "name": "A", "value": "2" }]);
+        let got = apply(None, web(sent.clone()), "m", "v1", false).unwrap();
+        assert_eq!(got["spec"]["template"]["spec"]["containers"][0]["env"], sent, "{got}");
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and
