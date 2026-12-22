@@ -1634,6 +1634,7 @@ impl Controller {
             let crate::claims::Granted {
                 devices,
                 seat,
+                sockets,
                 classes,
                 dmem,
                 refused: unusable,
@@ -1817,7 +1818,12 @@ impl Controller {
                         Run::Exec(_) => Vec::new(),
                     };
                     let said = env.iter().map(value).collect::<Result<Vec<_>, String>>()?;
-                    Ok(from.into_iter().chain(said).collect::<Vec<_>>())
+                    let mut values = from;
+                    values.extend(said);
+                    if matches!(unit, Run::Container(_)) {
+                        seat_env(&mut values, &sockets);
+                    }
+                    Ok(values)
                 })
                 .collect();
             let files: Vec<_> = units.iter().map(|unit| files_of(shared, &namespace, unit)).collect();
@@ -3450,6 +3456,16 @@ fn env_value(shared: &Shared, namespace: &str, var: &EnvVar) -> Result<String, S
     ))
 }
 
+/// Add the seat's defaults after envFrom and explicit variables. A value
+/// from the workload, even an empty one, takes precedence.
+fn seat_env(env: &mut Vec<(String, String)>, sockets: &[(&str, String)]) {
+    for (name, socket) in sockets {
+        if !env.iter().any(|(set, _)| set == name) {
+            env.push(((*name).into(), format!("/run/seat/{socket}")));
+        }
+    }
+}
+
 /// The variables a container's `envFrom` comes to: every key of each map, in their order.
 fn env_from(shared: &Shared, namespace: &str, c: &Container) -> Result<Vec<(String, String)>, String> {
     let mut env = Vec::new();
@@ -4106,6 +4122,33 @@ fn signers(rules: &[(String, Vec<String>)], image: &str, template: &[String]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claims_seat_env_sets_wayland_and_pipewire_unless_the_workload_does() {
+        let sockets = [
+            ("WAYLAND_DISPLAY", "wayland-2".into()),
+            ("PIPEWIRE_REMOTE", "pw_1".into()),
+        ];
+        let mut env = Vec::new();
+        seat_env(&mut env, &sockets);
+        assert_eq!(
+            env,
+            [
+                ("WAYLAND_DISPLAY".into(), "/run/seat/wayland-2".into()),
+                ("PIPEWIRE_REMOTE".into(), "/run/seat/pw_1".into())
+            ]
+        );
+        let mut custom = vec![
+            ("WAYLAND_DISPLAY".into(), String::new()),
+            ("XDG_RUNTIME_DIR".into(), "/custom".into()),
+        ];
+        seat_env(&mut custom, &sockets);
+        seat_env(&mut custom, &sockets);
+        assert_eq!(custom.len(), 3);
+        assert_eq!(custom[0].1, "");
+        assert_eq!(custom[1].1, "/custom");
+        assert_eq!(custom[2], env[1]);
+    }
 
     fn rolling_owner(status: &Value) -> Resource {
         serde_json::from_value(json!({

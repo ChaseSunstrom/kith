@@ -3823,6 +3823,20 @@
           },
           "description": "Names of the `Device`s grouped into this seat."
         },
+        "wayland": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Name of the Wayland socket in /run/seat for client containers."
+        },
+        "pipewire": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Name of the PipeWire socket in /run/seat for client containers."
+        },
         "reserve": {
           "anyOf": [
             {

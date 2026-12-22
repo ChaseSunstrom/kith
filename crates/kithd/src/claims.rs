@@ -36,6 +36,8 @@ pub struct Granted {
     pub devices: Vec<PathBuf>,
     /// The seat whose directory it has at `/run/seat`, and whether to read only.
     pub seat: Option<(String, bool)>,
+    /// Environment variable and socket name for clients of this seat only.
+    pub sockets: Vec<(&'static str, String)>,
     /// Each Device it draws on here, and its class: the node's own policy may hand out none
     /// of a class, and what holds one is then not run (`policy::Policy::device`).
     pub classes: Vec<(String, DeviceClass)>,
@@ -619,7 +621,18 @@ fn granted_with(
         let drawn = held.seat.as_ref().filter(|(_, client)| *client);
         let drawn = drawn.and_then(|(seat, _)| store.get(&format!("Seat/{seat}")));
         let drawn = drawn.and_then(|seat| serde_json::from_value::<SeatSpec>(seat.spec.clone()).ok());
-        let drawn = drawn.map(|seat| seat.devices).unwrap_or_default();
+        let mut sockets = Vec::new();
+        let drawn = drawn
+            .map(|seat| {
+                if let Some(name) = seat.wayland {
+                    sockets.push(("WAYLAND_DISPLAY", name));
+                }
+                if let Some(name) = seat.pipewire {
+                    sockets.push(("PIPEWIRE_REMOTE", name));
+                }
+                seat.devices
+            })
+            .unwrap_or_default();
         let (mut paths, mut classes, mut refused) = (BTreeSet::new(), Vec::new(), Vec::new());
         let all = held.devices.iter().map(|name| (name, true));
         for (name, whole) in all.chain(drawn.iter().map(|name| (name, false))) {
@@ -686,6 +699,7 @@ fn granted_with(
             Granted {
                 devices,
                 seat,
+                sockets,
                 classes,
                 dmem,
                 refused,
@@ -1197,6 +1211,36 @@ spec: { node: b, devices: [b-usb0] }
         assert_eq!(
             resolve(&store).owners["Workload/ops/w"],
             Err("there is no DeviceClaim by-node".into())
+        );
+    }
+
+    #[test]
+    fn claims_client_carries_its_seats_socket_names() {
+        let mut s = store(
+            &[
+                claim("desk", "{ seat: a-seat0 }"),
+                claim("apps", "{ seat: a-seat0, access: client }"),
+                workload("session", "[desk]"),
+                workload("editor", "[apps]"),
+            ]
+            .concat(),
+        );
+        settle(&mut s);
+        let here = |s: &Store| granted(s, "a", Path::new("/no-devices"));
+        let client = "Workload/default/editor";
+        assert!(here(&s)[client].sockets.is_empty());
+        let mut seat = s.get("Seat/a-seat0").unwrap().clone();
+        seat.spec["wayland"] = json!("wayland-2");
+        seat.spec["pipewire"] = json!("pw_1");
+        s.apply(seat).unwrap();
+        let after = here(&s);
+        assert!(after["Workload/default/session"].sockets.is_empty());
+        assert_eq!(
+            after[client].sockets,
+            [
+                ("WAYLAND_DISPLAY", "wayland-2".to_string()),
+                ("PIPEWIRE_REMOTE", "pw_1".to_string())
+            ]
         );
     }
 

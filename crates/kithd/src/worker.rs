@@ -771,6 +771,13 @@ pub(crate) fn apply(store: &Store, who: &Worker, resource: &mut Resource) -> Res
                     "only an admin can set labels outside discovery, including kith.dev/namespaces",
                 ));
             }
+            if resource.kind == "Seat"
+                && crate::devices::SEAT_SOCKETS
+                    .iter()
+                    .any(|field| resource.spec.get(*field) != live.and_then(|seat| seat.spec.get(*field)))
+            {
+                return Err(refused(&key, "only an admin can set the seat's socket names"));
+            }
             // A Device's class is what its hardware was found to be: a live one keeps the class it has.
             if live.is_some_and(|live| live.spec["class"] != resource.spec["class"]) {
                 return Err(refused(&key, "its class is the one its hardware was found with"));
@@ -1900,6 +1907,39 @@ spec: { volume: there, every: 1d }
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn seat_sockets_of_a_discovered_seat_are_the_admins_to_choose() {
+        let mut store = store();
+        let seat = |socket: Option<&str>| {
+            let mut resource: Resource = serde_json::from_value(json!({
+                "apiVersion":"kith.dev/v1","kind":"Seat",
+                "metadata":{"name":"w-seat0","labels":{DISCOVERED:"true"}},
+                "spec":{"node":"w","devices":[]}
+            }))
+            .unwrap();
+            if let Some(name) = socket {
+                resource.spec["wayland"] = json!(name);
+            }
+            resource
+        };
+        let change = |store: &Store, socket| {
+            try_as(
+                store,
+                "w",
+                Command::Apply {
+                    resources: vec![seat(socket)],
+                    at: 0,
+                },
+            )
+        };
+        assert!(change(&store, None).is_ok());
+        assert!(change(&store, Some("app")).is_err());
+        store.apply(seat(Some("desk"))).unwrap();
+        assert!(change(&store, Some("desk")).is_ok());
+        assert!(change(&store, Some("app")).is_err());
+        assert!(change(&store, None).is_err());
     }
 
     /// A discovered name is the node's with the longest name that starts it: `w` cannot make
